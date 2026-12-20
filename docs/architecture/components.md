@@ -27,6 +27,8 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [FlowStore](../../app/persistence/flows.py) 在插入前、[ControlService.resume](../../app/controler/workflow/service.py) 在重置轮次前执行相同检查。所有写入端在事务内锁定 `runtime_settings` 单行，随后用独立的 READ COMMITTED 查询统计 `flows.state <> 'archived'`。锁一直保留到外层提交，涵盖首个 Attempt、可选 INITIAL 及 Agent 父子关系。归档提交自然减少用量。Worker 分配、已有任务续办与重试不取这把锁。
 
+行锁只能串行化准入。REPEATABLE READ 等事务级快照可能仍然看到前一个事务提交前的用量。配额检查读取当前事务的 `transaction_isolation`，只有 `read committed` 允许新增占用。其他值返回 `flow_quota_requires_read_committed`，不修改调用方的隔离级别。只读查询、归档和已有任务的正常重试不受此检查影响。
+
 [Agent fork](../../app/controler/workers/flow/service.py) 在唯一截点确定后先检查余量，避免满额时生成推理 Job。摘要期间没有预留名额，最终创建仍需竞争。如果此时已满，保留已完成的独立推理记录，拒绝创建子任务。
 
 升级时停用旧版 Controller 和管理 CLI，使用新版本初始化数据库后再开放写入。v3 增量更新为现有库添加默认值 20。已超限时保留全部任务，不强制归档。详见[配额演练](../feature-walkthroughs/first-delivery.md#确认全局剩余名额)。

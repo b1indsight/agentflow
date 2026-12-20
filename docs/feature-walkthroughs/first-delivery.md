@@ -12,6 +12,8 @@
 
 在测试环境让两个不同仓库同时提交任务。核对只有一方拿到新 ID，另一方收到 HTTP 409 和 `flow_quota_exceeded`。控制台会保留输入，CLI 非零退出，Agent 的 `create_flow` 和 `fork_flow` 返回相同错误码。[Issue 标签触发](../operations/webhook-inbox.md)需另查收件箱。等任务真正归档且用量低于上限后手动再试。见[多入口竞争测试](../../tests/test_console_api.py)和[跨事务回滚测试](../../tests/test_workflow_transactions.py)。
 
+如果提示 `flow_quota_requires_read_committed`，即使额度充足也无法创建或重开。用 Controller 或管理 CLI 实际使用的数据库连接执行 `SHOW transaction_isolation`，确认写入事务采用 `read committed`。修正连接配置并更新连接池后再试。提高额度或归档任务无法修复隔离级别错误。见[旧快照回归测试](../../tests/test_workflow_transactions.py)。
+
 ## 提前创建有前置依赖的 Flow
 
 在 A 的首次编码中，让 Agent 分别用 `create_flow` 从 `main` 创建日期列 B 和时区配置 C。拿到两个 ID 后，立即调用 `create_flow(task_content="按配置时区导出日期", base_branch="main", depends_on=[b, c])`。这里的 `b`、`c` 代表上两次返回的整数 ID。省略分支时默认用 A 的工作分支。

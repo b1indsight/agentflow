@@ -184,6 +184,11 @@ class LockedFlow:
                 and self.flow.current_attempt_id == attempt_id)
 
 
+class FlowQuotaIsolationError(RuntimeError):
+    def __init__(self) -> None:
+        super().__init__("flow_quota_requires_read_committed")
+
+
 class FlowQuotaExceeded(Exception):
     def __init__(self) -> None:
         super().__init__("flow_quota_exceeded")
@@ -237,6 +242,9 @@ class FlowStore(Repository):
 
     def check_flow_capacity(self) -> None:
         """Read-only preflight for expensive work. Never reserves a slot."""
+        # A row lock cannot refresh a transaction-wide snapshot, even after the prior holder commits.
+        if self._db.scalar("SHOW transaction_isolation") != "read committed":
+            raise FlowQuotaIsolationError()
         used, limit = self.quota()
         if used >= limit:
             raise FlowQuotaExceeded()

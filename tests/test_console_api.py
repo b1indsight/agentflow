@@ -314,6 +314,21 @@ def test_manual_creation_without_issue_is_atomic_visible_and_owner_only(console_
     assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
 
 
+def test_creation_reports_incompatible_isolation_even_with_free_slots(
+    console_runtime, client, headers, store, recording_resources,
+):
+    console_runtime.github = RecordingGitHub()
+    with store.database.transaction() as tx:
+        tx.exec("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        console_runtime.database = tx
+        response = client.post("/api/flows", headers=headers, json={
+            "repo": "owner/repo", "installation_id": 42, "task_content": "new task",
+        })
+    assert response.status_code == 409
+    assert response.json() == {"detail": "flow_quota_requires_read_committed"}
+    assert store.flows.quota() == (0, 20)
+
+
 def test_last_global_slot_across_creation_paths(
     console_runtime, client, headers, prepared_initial, store, service, monkeypatch,
 ):

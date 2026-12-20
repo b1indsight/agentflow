@@ -17,7 +17,7 @@ from app.controler.workflow.service import ControlService
 from app.github import GitHubApp, GitHubError, retry_delay
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.database import Database
-from app.persistence.flows import FlowQuotaExceeded
+from app.persistence.flows import FlowQuotaExceeded, FlowQuotaIsolationError
 from app.persistence.webhooks import WebhookStore
 from app.persistence.workers import SettingsStore, TextSetting
 
@@ -90,7 +90,7 @@ class WebhookConsumer:
                         raise RuntimeError("webhook claim changed")
             except Exception as error:  # noqa: BLE001 -- each failure has durable retry/blocked state
                 inbox.fail(item, type(error).__name__, permanent=isinstance(
-                    error, (KeyError, TypeError, ValueError, ValidationError, FlowQuotaExceeded),
+                    error, (KeyError, TypeError, ValueError, ValidationError, FlowQuotaExceeded, FlowQuotaIsolationError),
                 ))
                 logger.warning("webhook processing failed: reason={}", type(error).__name__)
             else:

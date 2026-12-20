@@ -46,7 +46,13 @@ from app.github import repositories as repo_api
 from app.persistence.assignments import AssignmentStore
 from app.persistence.console import ConsoleStore
 from app.persistence.database import Database
-from app.persistence.flows import AttemptStore, FlowQuotaExceeded, FlowStore, InvalidDependency
+from app.persistence.flows import (
+    AttemptStore,
+    FlowQuotaExceeded,
+    FlowQuotaIsolationError,
+    FlowStore,
+    InvalidDependency,
+)
 from app.persistence.jobs import JobStore
 from app.persistence.results import ToolCallStore
 from app.persistence.stops import StopStore
@@ -170,7 +176,7 @@ class FlowToolService:
         # Avoid starting a durable inference job when full. Creation rechecks under lock.
         try:
             await asyncio.to_thread(self.flows.check_flow_capacity)
-        except FlowQuotaExceeded as exc:
+        except (FlowQuotaExceeded, FlowQuotaIsolationError) as exc:
             raise FlowToolRejected(FlowToolErrorKind.CONFLICT, str(exc)) from exc
         command = await summarize(self.database, history)
         return await asyncio.to_thread(
@@ -214,7 +220,7 @@ class FlowToolService:
                     task_content=command.task_content, coding_agent=backend, coding_model=command.model,
                     depends_on=command.depends_on,
                 )
-            except FlowQuotaExceeded as exc:
+            except (FlowQuotaExceeded, FlowQuotaIsolationError) as exc:
                 raise FlowToolRejected(FlowToolErrorKind.CONFLICT, str(exc)) from exc
             except InvalidDependency as exc:
                 raise FlowToolRejected(FlowToolErrorKind.INVALID_REQUEST, "invalid_dependency") from exc

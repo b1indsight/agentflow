@@ -103,7 +103,7 @@ def project_retry(repo: str) -> None:
 def _store() -> Iterator[Store]:
     from app.controler.config import ServerSettings
     from app.controler.workflow.service import FlowReadOnly
-    from app.persistence.flows import FlowQuotaExceeded
+    from app.persistence.flows import FlowQuotaExceeded, FlowQuotaIsolationError
     from app.persistence.store import Store
 
     settings = ServerSettings()  # type: ignore[call-arg]
@@ -114,7 +114,7 @@ def _store() -> Iterator[Store]:
     except FlowQuotaExceeded as error:
         typer.echo(f"{error}: global Flow limit reached, retry after a Flow is archived", err=True)
         raise typer.Exit(1) from None
-    except FlowReadOnly as error:
+    except (FlowReadOnly, FlowQuotaIsolationError) as error:
         typer.echo(str(error), err=True)
         raise typer.Exit(1) from None
     finally:

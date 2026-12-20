@@ -205,6 +205,32 @@ def test_admin_cli_creates_only_valid_task_inputs(store, monkeypatch, source):
         assert store.flows.quota() == (1, 1)
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_stale_snapshot_cannot_claim_last_slot(store, service, resume):
+    archived = store.flows.create_flow("owner/repo", 7, 42)
+    service.cancel(archived)
+    for number in range(1, 20):
+        store.flows.create_flow("other/repo", number, 43)
+
+    # A second connection takes the last slot after the first has fixed its snapshot.
+    with store.transaction() as stale:
+        stale.database.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        assert stale.flows.quota() == (19, 20)
+        assert service.create_flow("other/repo", 20, 43)
+        assert stale.flows.quota() == (19, 20)
+        caller = ControlService(database=stale.database)
+        with pytest.raises(RuntimeError, match="flow_quota_requires_read_committed"):
+            if resume:
+                caller.resume(archived, expected_attempt_id=archived.required_attempt_id)
+            else:
+                caller.create_flow("owner/repo", 8, 42)
+
+    assert store.flows.quota() == (20, 20)
+    assert store.flows.get_flow(archived.id).state is models.FlowState.ARCHIVED
+    assert store.database.scalar("SELECT count(*) FROM attempts") == 21
+    assert store.database.scalar("SELECT count(*) FROM jobs") == 1
+
+
 @pytest.mark.parametrize("rollback", [True, False])
 def test_outer_commit_controls_last_slot(store, rollback):
     from time import monotonic

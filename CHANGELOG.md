@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- 修复旧事务快照可能导致未归档 Flow 超额的问题。新建和重开要求数据库写入事务使用 READ COMMITTED，配置不符时明确拒绝。
+
 - Controller 全局默认允许 20 个未归档 Flow。用 `agentflow flow quota` 查看用量，`--limit` 调整上限。满额拒绝新建和重新开工，归档后释放名额。Issue 触发被拒绝时请按[收件箱说明](docs/operations/webhook-inbox.md)处理。
 
 - 控制台侧栏和 Inbox 用透明的圆角线框立方体显示任务状态。进行中时立方体水平自转，切换阶段时任务行在可见分组之间滑动。开启减少动态效果后直接更新状态。
