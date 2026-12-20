@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 from collections import defaultdict
@@ -312,6 +313,22 @@ class RepositoryWorkspaces:
         path = self._directory(self._owned(binding))
         await filesystem_operation(shutil.rmtree, path)
         self._save(self._owned(binding).model_copy(update={"directory_identity": None}))
+
+    async def file_operation[T](self, binding: WorkspaceBinding, operation: Callable[[int], T],
+                                *, active: Callable[[], bool] | None = None) -> T:
+        """Fence checkout reuse until even a cancelled filesystem operation has finished."""
+        async with self._repository_locks[binding.repository]:
+            _, path = self._ready(binding)
+            if active is not None and not active():
+                raise WorkspaceOwnershipError("workspace", "assignment ended")
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                stat = os.fstat(fd)
+                if (stat.st_dev, stat.st_ino) != self._opened_directories[path]:
+                    raise WorkspaceOwnershipError("workspace", "workspace directory changed")
+                return await filesystem_operation(operation, fd)
+            finally:
+                os.close(fd)
 
     async def get(
         self, binding: WorkspaceBinding, *,

@@ -10,6 +10,7 @@ from pydantic import Field, field_validator, model_validator
 from app.contracts.catalog import ModelId
 from app.contracts.console import Phase, StartWait
 from app.contracts.conversation import HistoryItem
+from app.contracts.files import MAX_FILE_BASE64, FileError, FileId
 from app.contracts.protocol.common import (
     ExecutionIdentity,
     ProtocolModel,
@@ -136,7 +137,7 @@ def flow_tool_names(*, allow_open_pr: bool = True, allow_commands: bool = True) 
     if allow_open_pr:
         names.extend(("open_pr", "search_flows"))
     if allow_commands:
-        names.extend(("read_flow_history", "get_flow_info", "merge_pr", *FLOW_COMMANDS))
+        names.extend(("register_file", "read_file", "read_flow_history", "get_flow_info", "merge_pr", *FLOW_COMMANDS))
     return names
 
 
@@ -153,7 +154,43 @@ class SendCodingCommandCall(_ExecutionCall):
 
 
 type FlowCommandCall = CreateFlowCall | SendCodingCommandCall | ForkFlowCall
-type FlowCall = FlowCommandCall | FlowSearchCall | FlowHistoryCall | FlowInfoCall | MergeCall
+
+
+class RegisterFile(ProtocolModel):
+    path: str = Field(min_length=1, max_length=4096)
+
+
+class ReadFile(ProtocolModel):
+    file_ref: FileId
+
+
+class RegisterFileCall(ToolCall):
+    method: Literal["flow.register_file"]
+    arguments: ExecutionIdentity
+    file_id: FileId
+
+
+class ReadFileCall(ToolCall):
+    method: Literal["flow.read_file"]
+    arguments: ExecutionIdentity
+    file_ref: FileId
+
+
+class RegisterFileResult(ToolResult):
+    _outcome_spec = ("file_ref", "error", "expected file reference or error")
+    method: Literal["flow.register_file"]
+    file_ref: FileId | None = None
+    error: FileError | None = None
+
+
+class ReadFileResult(ToolResult):
+    _outcome_spec = ("content_base64", "error", "expected content or error")
+    method: Literal["flow.read_file"]
+    content_base64: str | None = Field(default=None, max_length=MAX_FILE_BASE64)
+    error: FileError | None = None
+
+
+type FlowCall = RegisterFileCall | ReadFileCall | FlowCommandCall | FlowSearchCall | FlowHistoryCall | FlowInfoCall | MergeCall
 
 
 class FlowCommandResult(ToolResult):

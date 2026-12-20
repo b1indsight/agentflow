@@ -30,7 +30,7 @@ from app.contracts.conversation import (
     HistoryPage,
     HistoryQuery,
 )
-from app.contracts.files import FileFailure
+from app.contracts.files import FileFailure, decode_file
 from app.contracts.protocol.common import (
     ExecutionIdentity,
     StopFence,
@@ -40,6 +40,7 @@ from app.contracts.protocol.common import (
 )
 from app.contracts.protocol.execution import (
     AssignmentArguments,
+    CodingTask,
     MissingExecution,
     WorkspaceInitTask,
 )
@@ -69,6 +70,12 @@ from app.contracts.protocol.tools import (
     MergeOutcome,
     MergePR,
     MergeResult,
+    ReadFile,
+    ReadFileCall,
+    ReadFileResult,
+    RegisterFile,
+    RegisterFileCall,
+    RegisterFileResult,
 )
 from app.contracts.protocol.workspace import RenewPushCredential, RenewPushCredentialResult
 from app.contracts.validation import parse_server_input
@@ -80,6 +87,7 @@ from app.domain.inference_models import (
     InferenceTask,
 )
 from app.domain.models import CodingBackend, PushCapability
+from app.worker import transfer
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.amp.archive import AmpThreadArchives
@@ -344,7 +352,7 @@ class WorkerRuntime:
         return WorkerExecution(
             worker_id=self.worker_id, executor=executor, state=state,
             on_change=self.notify, history=self._read_flow_history, search=self._search_flows, command=self._flow_command,
-            info=self._get_flow_info, merge=self._merge,
+            info=self._get_flow_info, merge=self._merge, transfer=self._transfer_file,
         )
 
     def lookup_execution(self, job_id: int, token: str | None = None) -> WorkerExecution | None:
@@ -529,6 +537,34 @@ class WorkerRuntime:
             raise VcsVerificationError("capability", "push credential renewal denied")
         return response.secret
 
+    async def _transfer_file(self, identity: ExecutionIdentity, query: ReadFile | RegisterFile) -> dict[str, object]:
+        execution = self.lookup_execution(identity.job_id, identity.assignment_token)
+        assignment = execution.lease() if execution else None
+        if not execution or not assignment or not isinstance(assignment.task, CodingTask):
+            raise WorkerProtocolError("inactive coding assignment")
+        binding = assignment.binding
+        attempt = assignment.task.attempt_id
+        try:
+            if isinstance(query, RegisterFile):
+                handle = await transfer.operate(
+                    self.workspaces, binding, lambda root: transfer.register(root, self.files, binding, attempt, query.path),
+                    active=lambda: execution.lease() is assignment,
+                )
+                registration = RegisterFileCall(**call_header(), arguments=identity, method="flow.register_file",
+                                                file_id=handle)
+                registered = await self._flow_request(registration, RegisterFileResult)
+                return {"file_ref": registered.file_ref}
+            call = ReadFileCall(**call_header(), arguments=identity, method="flow.read_file", file_ref=query.file_ref)
+            response = await self._flow_request(call, ReadFileResult)
+            assert response.content_base64 is not None
+            content = decode_file(response.content_base64)
+            return await transfer.operate(
+                self.workspaces, binding, lambda root: transfer.receive(root, content),
+                active=lambda: execution.lease() is assignment,
+            )
+        except FileFailure as exc:
+            raise WorkerProtocolError(exc.code) from None
+
     async def _read_flow_history(
         self, identity: ExecutionIdentity, query: FlowHistoryQuery,
     ) -> FlowHistoryPage:
@@ -567,7 +603,9 @@ class WorkerRuntime:
         assert response.result is not None
         return response.result
 
-    async def _flow_request[R: (FlowSearchResult, FlowHistoryResult, FlowInfoResult, FlowCommandResult, MergeResult)](
+    async def _flow_request[R: (
+        ReadFileResult, RegisterFileResult, FlowSearchResult, FlowHistoryResult, FlowInfoResult, FlowCommandResult, MergeResult,
+    )](
         self, call: FlowCall, reply_type: type[R],
     ) -> R:
         try:
@@ -576,7 +614,7 @@ class WorkerRuntime:
             if isinstance(call, (ForkFlowCall, MergeCall)):
                 timeout = FORK_TIMEOUT_SECONDS + 5.0
             else:
-                timeout = 40.0 if discover or isinstance(call, (FlowInfoCall, FlowHistoryCall)) else 10.0
+                timeout = 40.0 if discover or isinstance(call, (FlowInfoCall, FlowHistoryCall, ReadFileCall)) else 10.0
             response = await self._request_server(call, reply_type, timeout=timeout)
         except TimeoutError:
             raise WorkerProtocolError("Flow tool timed out") from None

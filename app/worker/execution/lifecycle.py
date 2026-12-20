@@ -36,6 +36,8 @@ from app.contracts.protocol.tools import (
     GetFlowInfo,
     MergeOutcome,
     MergePR,
+    ReadFile,
+    RegisterFile,
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import JobState
@@ -83,6 +85,7 @@ class WorkerExecution:
         info: Callable[[ExecutionIdentity, GetFlowInfo], Awaitable[FlowInfo]] | None = None,
         merge: Callable[[ExecutionIdentity, MergePR], Awaitable[MergeOutcome]] | None = None,
         command: Callable[[ExecutionIdentity, FlowCommand], Awaitable[FlowCommandOutcome]] | None = None,
+        transfer: Callable[[ExecutionIdentity, ReadFile | RegisterFile], Awaitable[dict[str, object]]] | None = None,
         history: Callable[[ExecutionIdentity, FlowHistoryQuery], Awaitable[FlowHistoryPage]] | None = None,
         search: Callable[[ExecutionIdentity, FlowSearchQuery], Awaitable[FlowSearchPage]] | None = None,
     ) -> None:
@@ -94,6 +97,7 @@ class WorkerExecution:
         self._merge = merge
         self._command = command
         self._history = history
+        self._transfer = transfer
         self._search = search
         self._execution: asyncio.Task[ExecutionResult] | None = None
         self._cancel_requested = False
@@ -291,6 +295,9 @@ class WorkerExecution:
         ):
             raise WorkerProtocolError("result acknowledgement does not match terminal journal")
         self.state.acknowledge(accepted.job_id, JobState(accepted.state))
+
+    async def transfer_file(self, query: ReadFile | RegisterFile) -> dict[str, object]:
+        return await self._live_call(self._transfer, query)
 
     async def read_flow_history(self, query: FlowHistoryQuery) -> FlowHistoryPage:
         return await self._live_call(self._history, query)

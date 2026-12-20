@@ -27,6 +27,8 @@ from app.contracts.protocol.tools import (
     GetFlowInfo,
     MergeOutcome,
     MergePR,
+    ReadFile,
+    RegisterFile,
     flow_tool_names,
 )
 from app.domain.delivery_models import DeliveryReceipt
@@ -40,6 +42,8 @@ class FlowToolCaller(Protocol):
     async def merge(self, query: MergePR) -> MergeOutcome: ...
 
     async def flow_command(self, command: FlowCommand) -> FlowCommandOutcome: ...
+
+    async def transfer_file(self, query: ReadFile | RegisterFile) -> dict[str, object]: ...
 
     async def read_flow_history(self, query: FlowHistoryQuery) -> FlowHistoryPage: ...
 
@@ -169,6 +173,16 @@ class WorkerMCP:
                 "inputSchema": {"type": "object", "properties": {"message": {"type": "string", "minLength": 1, "maxLength": 4000}},
                                 "required": ["message"], "additionalProperties": False},
             }, {
+                "name": "register_file",
+                "description": "Share a non-code workspace file (relative path, up to 2 MiB). Pass file_ref "
+                               "to another same-repository Flow while this workspace remains available. Use PRs for code.",
+                "inputSchema": RegisterFile.model_json_schema(),
+            }, {
+                "name": "read_file",
+                "description": "Fetch a non-code file_ref into a new received/ file. Returns path and size_bytes. "
+                               "Do not commit the received file. Does not wake the source Flow.",
+                "inputSchema": ReadFile.model_json_schema(),
+            }, {
                 "name": "read_flow_history",
                 "description": (
                     "Read the latest public messages and masked tool status of a Flow's current Attempt "
@@ -226,6 +240,10 @@ class WorkerMCP:
                     self._require_unfinished()
                     merged = await self.caller.merge(MergePR.model_validate(arguments))
                     data = merged.model_dump(mode="json")
+            elif name in ("read_file", "register_file"):
+                self._require_unfinished()
+                query = ReadFile.model_validate(arguments) if name == "read_file" else RegisterFile.model_validate(arguments)
+                data = await self.caller.transfer_file(query)
             elif name == "read_flow_history":
                 history = await self.caller.read_flow_history(FlowHistoryQuery.model_validate(arguments))
                 data = history.model_dump(mode="json")

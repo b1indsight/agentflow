@@ -37,6 +37,9 @@ class UnexpectedFlowTools:
     async def merge(self, query):
         raise AssertionError("unexpected merge")
 
+    async def transfer_file(self, query):
+        raise AssertionError("unexpected file transfer")
+
     async def read_flow_history(self, query):
         raise AssertionError("unexpected history request")
 

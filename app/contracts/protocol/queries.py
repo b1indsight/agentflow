@@ -10,7 +10,7 @@ from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import ConversationError, HistoryPage, SessionId
 from app.contracts.files import MAX_FILE_BASE64, FileError, FileId
 from app.contracts.protocol.common import ProtocolModel, ToolCall, ToolResult
-from app.domain.models import CodingBackend
+from app.domain.models import CodingBackend, WorkspaceBinding
 
 
 class HistoryArguments(ProtocolModel):
@@ -51,6 +51,7 @@ class FileRegister(ToolCall):
 
 class FileQuery(ToolCall):
     method: Literal["worker.file_read"]
+    binding: WorkspaceBinding | None = None
     file_id: FileId
 
 

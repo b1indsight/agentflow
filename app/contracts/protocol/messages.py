@@ -64,6 +64,10 @@ from app.contracts.protocol.tools import (
     ForkFlowCall,
     MergeCall,
     MergeResult,
+    ReadFileCall,
+    ReadFileResult,
+    RegisterFileCall,
+    RegisterFileResult,
     SendCodingCommandCall,
 )
 from app.contracts.protocol.workspace import (
@@ -96,12 +100,14 @@ type WorkerResults = (
 
 type ServerCalls = (
     SessionStarted | Started | AcceptResultRequest | AcceptStop | FileRegister
+    | RegisterFileCall | ReadFileCall
     | ForkFlowCall | CreateFlowCall | SendCodingCommandCall | FlowHistoryCall | FlowInfoCall | MergeCall | FlowSearchCall | RenewPushCredential
 )
 
 
 type ServerResults = (
     AcceptResultResponse | StopAccepted | FileRegistered
+    | RegisterFileResult | ReadFileResult
     | FlowCommandResult | FlowHistoryResult | FlowInfoResult | MergeResult | FlowSearchResult | RenewPushCredentialResult
 )
 

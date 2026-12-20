@@ -360,6 +360,7 @@ BASE_BRANCH_UPGRADE = (
 
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
+    ("worker_file_links", "owner"): "ALTER TABLE worker_file_links ADD COLUMN IF NOT EXISTS owner JSONB",
     ("jobs", "observed_session_id"): "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS observed_session_id TEXT",
     ("attempts", "awaiting_input"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS awaiting_input BOOLEAN NOT NULL DEFAULT FALSE",
     ("flows", "base_branch"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT 'main'",

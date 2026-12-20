@@ -69,9 +69,14 @@ class LocalFile(BaseModel):
 def _read(path: Path, expected: LocalFile | None = None) -> tuple[LocalFile, bytes]:
     # Opening nonblocking prevents a replaced file/FIFO from hanging a worker thread.
     descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    return read_descriptor(descriptor, path, expected)
+
+
+def read_descriptor(descriptor: int, path: Path, expected: LocalFile | None, *, single_link: bool = False
+                    ) -> tuple[LocalFile, bytes]:
     with os.fdopen(descriptor, "rb") as stream:
         metadata = os.fstat(stream.fileno())
-        if not stat.S_ISREG(metadata.st_mode):
+        if not stat.S_ISREG(metadata.st_mode) or (single_link and metadata.st_nlink != 1):
             raise FileFailure("file_unreadable")
         identity = LocalFile(path=path, device=metadata.st_dev, inode=metadata.st_ino)
         if expected is not None and identity != expected:

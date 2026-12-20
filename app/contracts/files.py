@@ -1,10 +1,11 @@
 """Path-free file-link identifiers, transfer limits and operational errors."""
 
+import base64
 from typing import Annotated, Literal
 
 from pydantic import Field
 
-# Base64 plus the envelope stays below the worker WebSocket's 1 MiB frame limit.
+# Size limits apply to original bytes and their padded Base64 representation.
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_FILE_BASE64 = 4 * ((MAX_FILE_BYTES + 2) // 3)
 FileId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
@@ -21,3 +22,13 @@ class FileFailure(Exception):
     def __init__(self, code: FileError) -> None:
         self.code = code
         super().__init__(code)
+
+
+def decode_file(encoded: str) -> bytes:
+    try:
+        content = base64.b64decode(encoded, validate=True)
+    except ValueError:
+        raise FileFailure("invalid_response") from None
+    if len(content) > MAX_FILE_BYTES:
+        raise FileFailure("invalid_response")
+    return content

@@ -24,6 +24,7 @@ from app.contracts.console import (
     SourceStatus,
     StartWait,
 )
+from app.domain.models import WorkspaceBinding
 from app.domain.prerequisites import BaselineRequest, Prerequisites, cycle_dependents
 from app.persistence.console_page import Cursor, slice_page, source_statuses
 from app.persistence.database import Database, Repository, Row, required, stored_job_kind
@@ -422,7 +423,14 @@ class ConsoleStore(Repository):
         self._db.exec("SELECT console_refresh(%s,TRUE)", (flow_id,))
 
 
+class FileOwner(BaseModel):
+    installation_id: int
+    attempt_id: int
+    binding: WorkspaceBinding
+
+
 class FileLink(BaseModel):
+    owner: FileOwner | None = None
     link_id: str
     worker_id: str
     file_id: str
@@ -431,16 +439,16 @@ class FileLink(BaseModel):
 class FileLinkStore(Repository):
     """Map public link IDs to authenticated worker identities and private handles."""
 
-    def register(self, worker_id: str, file_id: str) -> FileLink:
+    def register(self, worker_id: str, file_id: str, owner: FileOwner | None = None) -> FileLink:
         return required(self._db.one(
-            "INSERT INTO worker_file_links(link_id,worker_id,file_id) VALUES (%s,%s,%s)"
+            "INSERT INTO worker_file_links(link_id,worker_id,file_id,owner) VALUES (%s,%s,%s,%s::jsonb)"
             " ON CONFLICT(worker_id,file_id) DO UPDATE SET file_id=EXCLUDED.file_id"
-            " RETURNING link_id,worker_id,file_id",
-            (uuid4().hex, worker_id, file_id), model=FileLink,
+            " RETURNING link_id,worker_id,file_id,owner",
+            (uuid4().hex, worker_id, file_id, owner.model_dump_json() if owner else None), model=FileLink,
         ))
 
     def get(self, link_id: str) -> FileLink | None:
         return self._db.one(
-            "SELECT link_id,worker_id,file_id FROM worker_file_links WHERE link_id=%s",
+            "SELECT link_id,worker_id,file_id,owner FROM worker_file_links WHERE link_id=%s",
             (link_id,), model=FileLink,
         )

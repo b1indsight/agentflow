@@ -160,3 +160,9 @@ uv run pytest -q -rs tests/test_boundaries.py tests/test_workflow_transactions.p
 ## 历史依据
 
 [重写前的说明](https://github.com/b1indsight/agentflow/blob/870a9bf35d6f2f4883f3f31d0f88108d96477d3b/docs/architecture/components.md)
+
+## Agent 文件读取
+
+[Worker 的文件操作](../../app/worker/transfer.py)在工作区锁内按目录描述符访问文件，复用本地文件检查和 SQLite 句柄。注册时[控制端文件服务](../../app/controler/workers/files.py)从当前编码分配推导归属，写入 `worker_file_links.owner`。旧记录此列为空，继续仅供控制台下载。
+
+协议 v60 的 `flow.read_file` 使用同一安装和仓库下的引用。控制端在请求前和发送回复前检查调用分配、源 Attempt 和工作区代次。它通过原连接的 `worker.file_read` 取回当前字节，不写入持久层。同机请求也在 Session 串行回调之外等待源 Worker。源端比对本地登记和工作区库存，接收端在自己的工作区创建新文件。见[操作演练](../feature-walkthroughs/README.md#把一份报告交给另一台-worker)。

@@ -184,7 +184,10 @@ class ServerRuntime:
             )
             flow = self.create_flow_callbacks(callbacks)
             skills = WorkerSkillSync(callbacks, SettingsStore(self.database), self.github)
-            files = ServerFileCallbacks(worker_id=worker_id, session=session, store=self.files.store)
+            files = ServerFileCallbacks(
+                worker_id=worker_id, session=session, files=self.files, tools=self.tools,
+                matches_current=callbacks.matches_current, is_stopping=callbacks.is_stopping,
+            )
         except BaseException:
             await session.close()
             raise
