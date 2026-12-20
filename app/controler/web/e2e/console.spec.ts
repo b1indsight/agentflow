@@ -691,6 +691,11 @@ test("resizing the sidebar keeps long Inbox titles within two lines", async ({
     expect(lines).toBeCloseTo(2, 1);
     await expect(title).toHaveAttribute("title", item.title);
     const bounds = (await row.boundingBox())!;
+    // An inset on the scroll container used to leave a strip beside selected rows.
+    const edge = await rail.evaluate(
+      (el) => el.getBoundingClientRect().left + el.clientWidth,
+    );
+    expect(bounds.x + bounds.width).toBe(edge);
     for (const part of [title, row.locator(".meta")]) {
       const box = (await part.boundingBox())!;
       expect(box.x).toBeGreaterThanOrEqual(bounds.x);

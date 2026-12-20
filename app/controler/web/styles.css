@@ -1010,15 +1010,12 @@ svg {
   display: none;
 }
 @media (min-width: 761px) {
-  .rail-scroll {
-    /* Keep the scrollbar outside the divider's pointer target. */
-    margin-right: 4px;
-  }
   .rail-divider {
     display: block;
     position: absolute;
     inset-block: 0;
-    right: -4px;
+    /* Start at the rail border so the whole scrollbar remains draggable. */
+    left: 100%;
     width: 8px;
     z-index: 2;
     cursor: col-resize;
@@ -1030,7 +1027,6 @@ svg {
     display: block;
     width: 2px;
     height: 100%;
-    margin: auto;
     background: var(--accent);
   }
   .detail-shell.rail-collapsed .rail {
