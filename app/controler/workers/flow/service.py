@@ -30,6 +30,7 @@ from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history, summarize
 from app.controler.workers.history import HistorySource
 from app.controler.workflow.creation import FlowService
+from app.controler.workflow.queries import FlowQueries
 from app.controler.workflow.service import AgentTaskRejected, ControlService, FlowReadOnly
 from app.domain.delivery_models import DeliveryReceipt, OpenedDelivery, PreparedDelivery
 from app.domain.models import (
@@ -44,7 +45,6 @@ from app.domain.models import (
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
 from app.persistence.assignments import AssignmentStore
-from app.persistence.console import ConsoleStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore, InvalidDependency
 from app.persistence.jobs import JobStore
@@ -68,10 +68,10 @@ class FlowToolService:
         github: GitHubApp,
         *,
         database: Database,
-        console: ConsoleStore | None = None,
+        queries: FlowQueries,
     ) -> None:
         self.database = database
-        self.console = console or ConsoleStore(database)
+        self.queries = queries
         self.attempts = AttemptStore(database)
         self.tool_calls = ToolCallStore(database)
         self.flows = FlowStore(database)
@@ -240,8 +240,8 @@ class FlowToolService:
         with self.database.read_snapshot() as tx:
             try:
                 flow, _ = self._require_source(tx, request, worker_id, connection_epoch)
-                page = self.console.using(tx).flows(
-                    repo_scope=flow.repo, q=request.query.q, limit=request.query.limit, cursor=request.query.cursor,
+                page = self.queries.flows(
+                    tx=tx, repo_scope=flow.repo, q=request.query.q, limit=request.query.limit, cursor=request.query.cursor,
                 )
             except FlowToolRejected as exc:
                 return FlowSearchResult(**header, method=request.method, error=str(exc))

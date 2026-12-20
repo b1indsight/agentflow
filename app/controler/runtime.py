@@ -32,6 +32,7 @@ from app.controler.workers.skills import WorkerSkillSync
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.inference import InferencePending, JobInference
+from app.controler.workflow.queries import FlowQueries
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.scheduler import FlowSchedulingService
 from app.controler.workflow.service import ControlService
@@ -76,8 +77,9 @@ class ServerRuntime:
             database=database,
         )
         self.flow_scheduler = FlowSchedulingService(database, github)
-        self.console_store = ConsoleStore(database, baseline_wait=self.flow_scheduler.baseline_wait)
-        self.tools = FlowToolService(github, database=database, console=self.console_store)
+        self.console_store = ConsoleStore(database)
+        self.flow_queries = FlowQueries(self.flow_scheduler)
+        self.tools = FlowToolService(github, database=database, queries=self.flow_queries)
         self.gateway = Gateway[WorkerMessageUnion, ServerMessageUnion]()
         self.worker_sessions: dict[ServerCallbacks, WorkerSkillSync] = {}
         conversations = ConversationBroker(self.gateway)

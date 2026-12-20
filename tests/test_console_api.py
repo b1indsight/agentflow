@@ -25,6 +25,8 @@ from app.controler.console.events import REPLAY_LIMIT, FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.http.api import create_app
 from app.controler.workers.conversation import ConversationService
+from app.controler.workflow.queries import FlowQueries
+from app.controler.workflow.scheduler import FlowSchedulingService
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import InferenceMessage, InferenceTask
@@ -80,6 +82,7 @@ def console_runtime(store):
         startup=lambda: None,
         shutdown=issuer.auth.close,
         console_store=ConsoleStore(store._db),
+        flow_queries=FlowQueries(FlowSchedulingService(store._db, Mock())),
         console=ConsoleSynchronizer(SimpleNamespace(), SimpleNamespace(), database=store._db),
         conversations=SimpleNamespace(read=AsyncMock()),
         worker_sessions=set(),

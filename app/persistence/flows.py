@@ -34,7 +34,7 @@ from app.domain.models import (
 )
 from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
-from app.persistence.database import Database, Repository, required
+from app.persistence.database import Database, Repository, Row, required
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
 from app.persistence.session_archives import SessionArchiveStore
 
@@ -185,6 +185,17 @@ class LockedFlow:
 
 class InvalidDependency(ValueError):
     """Do not disclose whether an inaccessible target exists."""
+
+
+# Admission is permanent across Attempts, even if the first INITIAL was cancelled.
+AWAITING_START_SQL = (
+    "cardinality(f.depends_on)>0 AND NOT EXISTS"
+    " (SELECT FROM jobs j WHERE j.flow_id=f.id AND j.kind='initial')"
+)
+_ACTIVE_START = (
+    "f.state='queued' AND NOT f.history_only"
+    f" AND f.archive_reason IS NULL AND f.current_attempt_id IS NOT NULL AND {AWAITING_START_SQL}"
+)
 
 
 class FlowStore(Repository):
@@ -582,3 +593,42 @@ class FlowStore(Repository):
                     tx.exec("UPDATE flows SET archive_reason='succeeded' WHERE id=%s", (flow_id,))
                 added = True
             return added
+
+    def start_candidates(self, flow_ids: list[int] | None = None) -> list[Flow]:
+        """Read all queued first starts or just the requested page and its active ancestors."""
+        active = f"SELECT f.* FROM flows f WHERE {_ACTIVE_START}"
+        if flow_ids is None:
+            return self._db.all(active + " ORDER BY f.id", model=Flow)
+        # UNION visits shared ancestors once and terminates even on corrupt cycles.
+        return self._db.all(
+            f"WITH RECURSIVE active AS NOT MATERIALIZED ({active}), reachable(id) AS ("
+            " SELECT id FROM active WHERE id=ANY(%s)"
+            " UNION SELECT unnest(a.depends_on::bigint[]) FROM reachable r JOIN active a ON a.id=r.id)"
+            " SELECT a.* FROM active a JOIN reachable r ON r.id=a.id", (flow_ids,), model=Flow,
+        )
+
+    def upstream_evidence(self, ids: set[int]) -> dict[int, Row]:
+        """Read current attempt, delivery and archive facts once per upstream."""
+        return {row["id"]: row for row in self._db.all(
+            "SELECT f.id,f.current_attempt_id,f.state,f.history_only,f.archive_reason,f.repo,f.installation_id,"
+            " a.delivery_state,a.delivery_pr_number,a.delivery_merged_at,a.delivery_merge_commit_sha,"
+            " archive.metadata AS archive,correction.metadata AS correction"
+            " FROM flows f JOIN attempts a ON a.id=f.current_attempt_id AND a.flow_id=f.id"
+            " LEFT JOIN console_activity archive ON archive.flow_id=f.id AND archive.attempt_id=a.id"
+            " AND archive.source='flow' AND archive.kind='archive'"
+            " LEFT JOIN console_activity correction ON correction.flow_id=f.id AND correction.attempt_id=a.id"
+            " AND correction.source='flow' AND correction.kind='archive_correction'"
+            " WHERE f.id=ANY(%s)", (list(ids),),
+        )}
+
+    def lock_start(self, flow: Flow) -> bool:
+        """Lock in ID order, then recheck the candidate against a fresh statement snapshot."""
+        self._db.all("SELECT id FROM flows WHERE id=ANY(%s) ORDER BY id FOR NO KEY UPDATE",
+                     ([flow.id, *flow.depends_on],))
+        # Use a new statement after waiting for locks to see another scheduler's committed INITIAL.
+        return self._db.exists(
+            f"SELECT FROM flows f WHERE {_ACTIVE_START} AND f.id=%s AND f.current_attempt_id=%s"
+            " AND repo=%s AND installation_id IS NOT DISTINCT FROM %s AND base_branch=%s"
+            " AND depends_on::bigint[]=%s::bigint[]",
+            (flow.id, flow.required_attempt_id, flow.repo, flow.installation_id, flow.base_branch, flow.depends_on),
+        )

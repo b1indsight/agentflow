@@ -10,11 +10,11 @@ from pydantic import ValidationError
 from app.contracts.protocol.tools import CreateFlow, SendCodingCommand
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.creation import FlowService
-from app.controler.workflow.scheduler import FlowSchedulingService, select_starts
+from app.controler.workflow.queries import FlowQueries
+from app.controler.workflow.scheduler import FlowSchedulingService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, JobKind
 from app.github import GitHubError, GitHubErrorKind, Repository
-from app.persistence.console import ConsoleStore
 from app.persistence.flows import InvalidDependency
 from tests.flow_fixtures import apply_flow_event, sql_exec, sql_one
 from tests.github import RecordingGitHub
@@ -54,7 +54,7 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
         "depends_on": [str(b.id), str(c.id)], "kind": "text[]",
     }
     assert d.depends_on == [b.id, c.id] and b.depends_on == c.depends_on == []
-    console = runtime.console_store
+    console = runtime.flow_queries
     children = console.detail(parent.id).child_flow_ids
     assert sorted(children[:2]) == sorted([b.id, c.id]) and children[2:] == [d.id]
     for child in (b, c):
@@ -71,7 +71,12 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
     await call(command=SendCodingCommand(flow_id=d.id, instruction="Also test UTC"))
     pr_b, pr_c = make_pr(store, b, 11), make_pr(store, c, 12)
     before = console.detail(d.id).state_version
-    runtime.service.on_merged(c, "merge-c", merge_payload(c, pr_c))
+    with runtime.database.read_snapshot() as tx:
+        # MCP authorization already established the snapshot before the upstream commit.
+        assert store.flows.using(tx).get_flow(c.id).archive_reason is None
+        runtime.service.on_merged(c, "merge-c", merge_payload(c, pr_c))
+        page = console.flows(tx=tx)
+        assert next(i for i in page.items if i.id == d.id).start_wait.pending == [b.id, c.id]
     assert console.detail(d.id).start_wait.pending == [b.id]
     instruction, = store.jobs.list_jobs(d.id)
     assert instruction.payload["awaiting_turn"]
@@ -98,7 +103,7 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
     assert next(i for i in (await call(str(d.id))).page.items if i.id == d.id).start_wait == wait
     assert next(i for i in console.flows().items if i.id == d.id).start_wait == wait
     restarted = FlowSchedulingService(runtime.database, github)
-    fresh = ConsoleStore(runtime.database, baseline_wait=restarted.baseline_wait)
+    fresh = FlowQueries(restarted)
     assert fresh.detail(d.id).start_wait.baseline.reason == "checking"
     assert console.detail(d.id).state_version == before
     compare.assert_awaited_once_with(pr_c.merge_commit_sha, pr_b.merge_commit_sha)
@@ -148,7 +153,7 @@ async def test_cancel_resume_and_late_merge_during_verification(store, delegatio
     merge = make_pr(store, b, 19)
     runtime.service.cancel(b)
     d = await create("downstream", b.id)
-    console = ConsoleStore(store.database)
+    console = runtime.flow_queries
     assert console.detail(d.id).start_wait.blocked[0].reason == "abandoned"
     runtime.service.on_merged(b, "correct", merge_payload(b, merge))
     github.refs["main"] = "f" * 40
@@ -177,7 +182,7 @@ async def test_old_attempt_cannot_release_and_enqueue_rollback_is_recoverable(st
     resumed = runtime.service.resume(b, expected_attempt_id=b.required_attempt_id)
     runtime.service.on_merged(b, "old", merge_payload(b, merge))
     d = await create("dependent", b.id)
-    console = ConsoleStore(store.database)
+    console = runtime.flow_queries
     assert console.detail(d.id).start_wait.pending == [b.id]
     runtime.service.finish(resumed, reason=ArchiveReason.SUCCEEDED, summary="conclusion",
                            expected_attempt_id=resumed.required_attempt_id)
@@ -195,6 +200,7 @@ async def test_old_attempt_cannot_release_and_enqueue_rollback_is_recoverable(st
     await runtime.flow_scheduler.schedule_once()
     for flow in (d, e):
         initial, = store.jobs.list_jobs(flow.id)
+        assert console.detail(flow.id).start_wait is None
         assert initial.kind is JobKind.INITIAL and "base_sha" not in initial.payload["workspace_init"]
 
 
@@ -207,7 +213,7 @@ async def test_upstream_reopen_during_remote_read_invalidates_start(store, deleg
     runtime.service.finish(other, reason=ArchiveReason.SUCCEEDED, summary="done",
                            expected_attempt_id=other.required_attempt_id)
     d = await create("downstream", b.id, other.id)
-    console = runtime.console_store
+    console = runtime.flow_queries
     await runtime.flow_scheduler.schedule_once()
     assert console.detail(d.id).start_wait.baseline.reason == "branch_missing"
     # A new attempt invalidates the backoff even when the required merge SHA is unchanged.
@@ -261,11 +267,11 @@ async def test_invalid_edges_leave_no_child_or_attempt(store, delegation):
     assert store.flows.get_flow(parent.id).child_flow_ids == [old.id, child.id]
     other_parent = store.flows.create_flow(parent.repo, 4, parent.installation_id)
     dependent = await create("other parent", other_parent.id)
-    assert ConsoleStore(store.database).detail(dependent.id).start_wait.pending == [other_parent.id]
+    assert runtime.flow_queries.detail(dependent.id).start_wait.pending == [other_parent.id]
 
 
 async def test_topological_frontier_beyond_blocked_prefix(store, delegation, monkeypatch):
-    parent, create, _, runtime, _ = delegation
+    parent, create, call, runtime, github = delegation
     for n in range(32):
         await create(f"waiting {n}", parent.id)
     # The page, including shared upstream evidence, has a fixed query count.
@@ -279,28 +285,43 @@ async def test_topological_frontier_beyond_blocked_prefix(store, delegation, mon
             return query(db, statement, *args, **kwargs)
 
         patch.setattr(database, "_query", record)
-        one = runtime.console_store.flows(limit=1)
+        one = runtime.flow_queries.flows(limit=1)
         single_reads = len(reads)
         reads.clear()
-        many = runtime.console_store.flows(limit=32)
+        many = runtime.flow_queries.flows(limit=32)
         assert len(reads) == single_reads
         assert one.counts == many.counts and one.has_more and many.has_more
         assert len(many.items) == 32 and all(item.start_wait.pending == [parent.id] for item in many.items)
     b, c = await create("dates"), await create("timezone")
     d, f = await create("combined", b.id, c.id), await create("dates only", b.id)
     g = await create("join", d.id, f.id)
-    for upstream in (c, b):
-        runtime.service.finish(upstream, reason=ArchiveReason.SUCCEEDED, summary="done",
-                               expected_attempt_id=upstream.required_attempt_id)
-    nodes = runtime.flow_scheduler.starts.snapshot()
+    runtime.service.finish(c, reason=ArchiveReason.SUCCEEDED, summary="done", expected_attempt_id=c.required_attempt_id)
+    merge = make_pr(store, b, 52)
+    runtime.service.on_merged(b, "merge-b", merge_payload(b, merge))
+    github.refs["main"] = merge.merge_commit_sha
+    queries = runtime.flow_queries
+    before = len(github.resource_calls)
+    for _ in range(2):
+        page = {item.id: item.start_wait for item in queries.flows().items}
+        for flow in (d, f, g):
+            item = next(i for i in (await call(str(flow.id))).page.items if i.id == flow.id)
+            assert item.start_wait == page[flow.id] == queries.detail(flow.id).start_wait
+            assert not store.jobs.list_jobs(flow.id)
+        assert page[d.id].baseline.reason == page[f.id].baseline.reason == "checking"
+        assert page[g.id].pending == [d.id, f.id]
+    assert len(github.resource_calls) == before
+    with runtime.database.read_snapshot() as tx:
+        assert set(runtime.flow_scheduler.start_waits(tx, [g.id])) == {g.id}
+        nodes = runtime.flow_scheduler.snapshot(tx)
     for graph in (nodes, dict(reversed(nodes.items()))):
-        assert {node.flow.id for node in select_starts(graph)} == {d.id, f.id}
+        assert {node.flow.id for node in runtime.flow_scheduler.select_starts(graph)} == {d.id, f.id}
     await runtime.flow_scheduler.schedule_once()
     for flow in (d, f):
         initial, = store.jobs.list_jobs(flow.id)
+        assert queries.detail(flow.id).start_wait is None
         assert initial.kind is JobKind.INITIAL
     assert not store.jobs.list_jobs(g.id)
-    assert ConsoleStore(store.database).detail(g.id).start_wait.pending == [d.id, f.id]
+    assert runtime.flow_queries.detail(g.id).start_wait.pending == [d.id, f.id]
 
 
 async def test_cycle_blocks_only_affected_component(store, delegation):
@@ -314,14 +335,14 @@ async def test_cycle_blocks_only_affected_component(store, delegation):
     missing = await create("lost upstream", b.id)
     absent = missing.id + 1
     sql_exec(store, "UPDATE flows SET depends_on=array_append(depends_on,%s) WHERE id=%s", (str(absent), missing.id))
-    detail = runtime.console_store.detail(missing.id)
+    detail = runtime.flow_queries.detail(missing.id)
     assert detail.depends_on == [b.id, absent]
     block, = detail.start_wait.blocked
     assert block.flow_id == absent and block.reason == "unavailable"
     sql_exec(store, "UPDATE flows SET depends_on=array_append(depends_on,%s) WHERE id=%s", (str(y.id), x.id))
     for flow, upstream in ((x, y), (y, x), (z, y)):
         assert not store.jobs.list_jobs(flow.id)
-        wait = ConsoleStore(store.database).detail(flow.id).start_wait
+        wait = runtime.flow_queries.detail(flow.id).start_wait
         assert not wait.pending
         block, = wait.blocked
         assert block.flow_id == upstream.id and block.reason == "unavailable"
@@ -341,7 +362,7 @@ async def test_restart_uses_initial_history_across_attempts(store, delegation):
     assert instruction.payload["awaiting_turn"]
     runtime.service.cancel(x)
     resumed = runtime.service.resume(x, expected_attempt_id=x.required_attempt_id)
-    console = runtime.console_store
+    console = runtime.flow_queries
     assert console.detail(x.id).start_wait.pending == [b.id]
     assert not any(job.kind is JobKind.INITIAL for job in store.jobs.list_jobs(x.id))
 

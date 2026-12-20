@@ -80,15 +80,15 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ### 有 ID 的任务为什么还没有初始化作业？
 
-[创建服务](../../app/controler/workflow/creation.py)在同一事务里创建 Flow 和首个 Attempt。[FlowStore](../../app/persistence/flows.py#L211-L236)按整数 ID 批量核对目标，插入时按声明顺序将 ID 转成字符串写入 `flows.depends_on TEXT[]`。[Flow 模型](../../app/domain/models.py#L117-L164)读取时还原整数。[StartStore](../../app/persistence/starts.py#L99-L129)按 Flow ID 查询所有 Attempt 的 INITIAL 作业。依赖非空且从未有 INITIAL 入队时，创建与重开跳过立即初始化。查询和调度按同一规则选取等待中的 Flow，批量加载上游当前 Attempt 的交付、归档及更正事实。[数据库监听器](../../app/persistence/database.py#L444-L512)将 Flow 提交和监听重连统一发布为变更信号。创建、重开和归档路径只提交业务状态。
+[创建服务](../../app/controler/workflow/creation.py)在同一事务里创建 Flow 和首个 Attempt。[FlowStore](../../app/persistence/flows.py#L222-L247)按整数 ID 批量核对目标，插入时按声明顺序将 ID 转成字符串写入 `flows.depends_on TEXT[]`。[Flow 模型](../../app/domain/models.py#L117-L164)读取时还原整数。[JobStore](../../app/persistence/jobs.py#L234-L239)检查该 Flow 历次 Attempt 是否已有 INITIAL。依赖非空且从未有 INITIAL 入队时，创建与重开跳过立即初始化。[FlowStore](../../app/persistence/flows.py#L597-L623)按同一判据筛选等待中的 Flow，批量读取前置的交付、归档和更正事实。[数据库监听器](../../app/persistence/database.py#L444-L512)将 Flow 提交和监听重连统一发布为变更信号。创建、重开和归档路径只提交业务状态。
 
-[Flow 调度](../../app/controler/workflow/scheduler.py#L45-L51)和[结果恢复、租约回收、评审检查](../../app/controler/runtime.py#L241-L300)共用 [`periodic`](../../app/controler/tasks.py#L10-L24)，各自在独立任务中运行。Flow 调度和结果恢复立即开始，租约回收和周期性评审检查先等一个周期。每轮结束后再计时。Flow 调度在读取快照前订阅变更，执行期间收到的通知会合并为下一轮。等待超时后也会重建依赖图，以补偿丢失的通知或远端变化。见[并发恢复测试](../../tests/test_recovery_concurrency.py#L168-L212)。
+[Flow 调度](../../app/controler/workflow/scheduler.py#L175-L188)和[结果恢复、租约回收、评审检查](../../app/controler/runtime.py#L243-L302)共用 [`periodic`](../../app/controler/tasks.py#L10-L24)，各自在独立任务中运行。Flow 调度和结果恢复立即开始，租约回收和周期性评审检查先等一个周期。每轮结束后再计时。Flow 调度在读取快照前订阅变更，执行期间收到的通知会合并为下一轮。等待超时后也会重建依赖图，以补偿丢失的通知或远端变化。见[并发恢复测试](../../tests/test_recovery_concurrency.py#L168-L212)。
 
-调度服务每轮在一个只读快照中批量加载依赖边和共享上游，按拓扑顺序选出直接前置都已成功的任务。仅对选中任务分批核验共同基线。没有可领取的 INITIAL 就不会触发工作区需求。
+[FlowSchedulingService](../../app/controler/workflow/scheduler.py#L108-L169)从本轮快照构建依赖图，判断上游是否成功并隔离异常环，按拓扑顺序选出直接前置都已成功的任务。仅对选中任务分批核验共同基线。没有可领取的 INITIAL 就不会触发工作区需求。
 
-[控制台和 MCP 搜索](../../app/persistence/console.py#L269-L292)在同一只读快照里按页加载当前依赖和上游证据，复用调度器的环检测和成功判据。只有查询响应包含 `start_wait`。远端基线检查失败时，调度器在进程内保留退避原因。查询只读取输入一致、尚未过期的原因，不访问 GitHub。
+[FlowQueries](../../app/controler/workflow/queries.py)为控制台列表、详情和 MCP 搜索组合查询结果。它先通过 [ConsoleStore](../../app/persistence/console.py)读取当前页或详情，再将同一快照和相关 ID 交给调度服务的 `start_waits`。查询只展开相关依赖，沿用调度时的环检测和成功判据。MCP 搜索与调用方授权共用快照。只有查询响应包含 `start_wait`。远端基线检查失败时，调度服务只返回输入一致且尚未过期的退避原因。读取等待原因不请求 GitHub，也不派发作业。
 
-已交付 PR 的上游须实际合并且成功归档。所有上游成功后，控制端在事务外验证目标分支的同一提交包含全部合并 SHA，再锁定相关 Flow 并复核当前轮次与证据。[取得锁后重新查询](../../app/persistence/starts.py#L157-L168)该 Flow 的 INITIAL 历史，确保能看到等锁期间其他实例提交的作业。确认尚未放行后，持锁将携带已核验 SHA 的 INITIAL 入队并提交。重启时由这条作业证明已放行。无 PR 的显式成功结论不提供 SHA。见[并发与回滚测试](../../tests/test_flow_starts.py)。
+已交付 PR 的上游须实际合并且成功归档。所有上游成功后，控制端在事务外验证目标分支的同一提交包含全部合并 SHA，再锁定相关 Flow 并复核当前轮次与证据。[取得锁后重新查询](../../app/persistence/flows.py#L624-L634)该 Flow 的 INITIAL 历史，确保能看到等锁期间其他实例提交的作业。确认尚未放行后，持锁将携带已核验 SHA 的 INITIAL 入队并提交。重启时由这条作业证明已放行。无 PR 的显式成功结论不提供 SHA。见[并发与回滚测试](../../tests/test_flow_starts.py)。
 
 ### 有损 fork 怎样复用推理和创建流程？
 

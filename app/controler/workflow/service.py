@@ -41,7 +41,6 @@ from app.persistence.jobs import JobStore
 from app.persistence.reconciliation import ReconcileStore
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
-from app.persistence.starts import StartStore
 from app.persistence.stops import StopStore
 from app.persistence.webhooks import WebhookStore
 from app.persistence.workers import WorkerStore
@@ -144,7 +143,7 @@ class ControlService:
                 )
             else:
                 if reason is ArchiveReason.SUCCEEDED:
-                    if StartStore(tx).awaiting_start(fresh):
+                    if JobStore(tx).awaiting_start(fresh):
                         raise ValueError("cannot finish before start dependencies are satisfied")
                     if not summary.strip():
                         raise ValueError("successful completion requires a conclusion")
@@ -384,7 +383,7 @@ class ControlService:
                 if result_store_tx.retry_failed_effects(job.id):
                     return True
                 raise RetryRejected("retry_result_pending", "archive notification is awaiting reconciliation")
-            if StartStore(tx).awaiting_start(fresh):
+            if jobs_tx.awaiting_start(fresh):
                 return False
             delivery = attempts_tx.get_delivery(fresh.id)
             if (StopStore(tx).has_pending(fresh.id)
