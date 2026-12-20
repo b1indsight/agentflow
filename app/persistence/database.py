@@ -28,7 +28,7 @@ from app.persistence.schema import (
     BASE_BRANCH_UPGRADE,
     COLUMN_ADDITIONS,
     DISPATCH_NOTIFY,
-    INITIAL_JOB_INDEX,
+    JOB_FLOW_KIND_INDEX,
     MERGE_SCHEMA,
     REVIEW_BATCH_JOB_INDEX,
     SCHEMAS,
@@ -169,8 +169,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                 "base_ref,base_sha,head_sha,response_sha FROM pr_merges"
                 " WHERE state IN ('sending','unknown','verified')"
             )
-    if "ix_jobs_initial_flow" not in relations:
-        updates.append(INITIAL_JOB_INDEX)
+    if "ix_jobs_flow_kind" not in relations:
+        updates.append(JOB_FLOW_KIND_INDEX)
     if ("flows", "depends_on") not in columns:
         updates.extend((CONSOLE_REFRESH,
                         ("SELECT console_refresh(id) FROM flows WHERE NOT history_only"

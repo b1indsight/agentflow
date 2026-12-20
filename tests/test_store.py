@@ -40,6 +40,12 @@ def test_startup_does_not_repair_an_incomplete_current_schema(store):
 
 
 def test_child_flow_ids_survive_upgrade_and_restart(store):
+    flow_kind_index = (
+        "SELECT NOT indisunique AND indpred IS NULL AND indnkeyatts=2"
+        " AND pg_get_indexdef(indexrelid,1,true)='flow_id' AND pg_get_indexdef(indexrelid,2,true)='kind'"
+        " FROM pg_index WHERE indrelid='jobs'::regclass AND indexrelid=to_regclass('ix_jobs_flow_kind')"
+    )
+    assert store.database.scalar(flow_kind_index)
     # A legacy link must migrate once without overwriting later changes on startup.
     parent, first, second = [store.flows.create_flow("owner/repo", n, 42) for n in range(1, 4)]
     initial = enqueue_job(store, first.id, JobKind.INITIAL)
@@ -47,9 +53,9 @@ def test_child_flow_ids_survive_upgrade_and_restart(store):
     sql_exec(store, "CREATE OR REPLACE FUNCTION console_refresh(identity bigint, baseline boolean DEFAULT false)"
                     " RETURNS void AS $$ BEGIN RETURN; END; $$ LANGUAGE plpgsql")
     sql_exec(store, "ALTER TABLE flows DROP COLUMN child_flow_ids, DROP COLUMN depends_on")
-    sql_exec(store, "DROP INDEX ix_jobs_initial_flow")
+    sql_exec(store, "DROP INDEX ix_jobs_flow_kind")
     store.init_db()
-    assert store.database.scalar("SELECT to_regclass('ix_jobs_initial_flow')")
+    assert store.database.scalar(flow_kind_index)
     assert [job.id for job in store.jobs.list_jobs(first.id)] == [initial.id]
     assert store.flows.get_flow(parent.id).depends_on == []
     assert store.flows.get_flow(parent.id).child_flow_ids == [first.id]

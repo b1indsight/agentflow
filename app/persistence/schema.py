@@ -454,14 +454,14 @@ CREATE TABLE IF NOT EXISTS pr_merge_writes (
 );
 """
 
-INITIAL_JOB_INDEX = "CREATE INDEX IF NOT EXISTS ix_jobs_initial_flow ON jobs(flow_id) WHERE kind='initial';"
+JOB_FLOW_KIND_INDEX = "CREATE INDEX IF NOT EXISTS ix_jobs_flow_kind ON jobs(flow_id, kind);"
 
 SCHEMAS = (
     SCHEMA,
     MERGE_SCHEMA,
     WORKER_IDENTITIES,
     *COLUMN_ADDITIONS.values(),
-    INITIAL_JOB_INDEX,
+    JOB_FLOW_KIND_INDEX,
     STOP_SCHEMA,
     DISPATCH_NOTIFY,
     RESULT_SCHEMA,

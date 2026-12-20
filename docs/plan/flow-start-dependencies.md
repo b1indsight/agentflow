@@ -213,7 +213,7 @@ FlowToolService(github, *, database, console)
 
 [创建与重开](../../app/controler/workflow/attempts.py#L30-L45)、手工结束、重试、查询和调度共用首次放行判据。移除 Flow 模型和调度路径中对 `start_released_attempt_id` 的依赖，取消单独的放行写入。等待原因继续在查询时计算。
 
-- 新库和现有库使用同一份结构定义。沿用[启动时的结构检查](../../app/persistence/database.py#L141-L177)，缺少时增加 `flows.depends_on TEXT[] NOT NULL DEFAULT '{}'` 和 `jobs(flow_id) WHERE kind='initial'` 非唯一部分索引。索引加速跨 Attempt 查询，同时允许正常重试和重开。
+- 新库和现有库使用同一份结构定义。沿用[启动时的结构检查](../../app/persistence/database.py#L141-L177)，缺少时增加 `flows.depends_on TEXT[] NOT NULL DEFAULT '{}'` 和 `jobs(flow_id, kind)` 非唯一联合索引。按 Flow 查询全部作业、查找编码作业和跨 Attempt 检查首次启动都能使用该索引。索引覆盖所有作业，会增加存储和写入成本。
 - 从 main 升级时更新 [`console_refresh`](../../app/persistence/console_schema.py#L58-L94)，让已有子项在控制台可见。保留历史 `child_flow_ids` 及其自引用兼容逻辑。原有 Flow 的依赖默认为空，不从子项推导依赖，不改动历史作业或触发重新排队。
 - 本 PR 的中间版本未部署。移除仅服务于这些版本的启动拦截、`scripts/remove_flow_start_check.py`、离线迁移用例和部署说明，清理变更日志中的相关提示。升级无需删表、删列或手工运行脚本，保留[更新器的通用保护](../../scripts/server_update/column-check.py#L157-L166)。
 
@@ -226,7 +226,7 @@ FlowToolService(github, *, database, console)
 | 注入 X 和 Y 相互依赖的异常数据，Z 只依赖 Y，查询页仅含 Z，另有独立可运行分支 | 未启动调度器时，Z 的 `blocked` 已列出 Y，原因为 `unavailable`。调度时 X、Y、Z 均不放行，独立分支正常入队。父子自引用和多个节点共享前置均不产生误报。 |
 | MCP 完成权限校验后 C 才合入，随后读取当前页 | 本页与等待原因均沿用授权时的快照，下一次搜索才反映 C 的合入。 |
 | 远端核验失败，随后过期再出现另一种失败 | 查询依次显示原失败、`checking`、新失败。查询过程中没有新增 GitHub 请求、作业或等待状态写入。 |
-| 新建库、从 main 升级后再次启动 | 两条路径均有 `depends_on TEXT[]` 和 INITIAL 非唯一部分索引。旧 Flow 的依赖为空，原有子项可见，作业数量不变。再次启动无需修改表结构。 |
+| 新建库、从 main 升级后再次启动 | 两条路径均有 `depends_on TEXT[]` 和 `jobs(flow_id, kind)` 非唯一联合索引。旧 Flow 的依赖为空，原有子项可见，作业数量不变。再次启动无需修改表结构。 |
 | 新建 D 按顺序依赖 202、201，启动前重启 Controller | D 保存 `["202", "201"]`，查询按原顺序返回 `[202, 201]`，两个前置均满足后才可放行。 |
 | 重启时 X 依赖已满足且基线可用，Y 的前置未完成，Z 已有 INITIAL | 首轮只选中 X。Y 的等待原因可查询且变化时不更新 Y 的行版本或控制台投影。Z 保留原作业，不重复入队。 |
 | 当前页多个下游共享前置，暂停调度后前置受阻、恢复或重开 | 详情、列表和 MCP 搜索立即一致。已打开的详情收到前置通知后刷新。批量读取不随同层下游个数逐个增加查询，分页和计数不变。 |
