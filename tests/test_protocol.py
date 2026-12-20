@@ -8,10 +8,19 @@ from pydantic import JsonValue, ValidationError
 
 from app.contracts.protocol import execution, messages
 from app.contracts.protocol.common import PROTOCOL_VERSION, call_header, result_header
-from app.contracts.protocol.tools import FlowToolRequest, FlowToolResponse
+from app.contracts.protocol.tools import FlowToolRequest, FlowToolResponse, SendCodingCommand
 from app.contracts.protocol.workspace import FlowArchived
 from app.domain.models import Job, JobKind, JobState
 from tests.wire import server_message, worker_message
+
+
+@pytest.mark.parametrize("fields", [
+    {"source": "user:alice"}, {"source_attempt_id": 1}, {"turn": {"source": "flow:123"}},
+    *({"notify": [ref]} for ref in ("user:", "user:a b", "flow:0", "flow:01", "flow:9223372036854775808", "bot:x")),
+])
+def test_agent_cannot_supply_attribution_or_malformed_recipients(fields):
+    with pytest.raises(ValidationError):
+        SendCodingCommand(flow_id=42, instruction="Add tests", **fields)
 
 
 def test_execute_request_requires_a_claim_and_its_own_attempt() -> None:

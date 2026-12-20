@@ -16,6 +16,7 @@ from app.contracts.input_images import image_ref
 from app.contracts.protocol.execution import CodingTask, Succeeded, terminal_digest
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import EffectState, ResultPending
+from app.contracts.turn import TurnContext
 from app.controler.review.context import build_review_context
 from app.controler.workflow.lifecycle import prove_reopen
 from app.controler.workflow.revisions import verify_revision_result
@@ -729,10 +730,12 @@ async def test_console_retries_reconcile_previous_work_without_repeating_request
 ):
     flow, subject, _ = browser_recovery
     original = "Increment the version once."
-    service.append_agent_task(flow.id, original, str(uuid4()))
+    turn = TurnContext(source="flow:123", source_attempt_id=17, request_id=str(uuid4()), notify=["user:alice"])
+    service.append_agent_task(flow.id, original, turn.request_id, turn=turn)
     for index in range(3):
         job = store.assignments.assign_job("worker-a", str(index), "epoch")
         task = await subject.prepare(job)
+        assert task.turn == turn
         assert task.task_content.count(original) == 1
         assert "/private/backend.stderr" not in task.task_content
         if index:

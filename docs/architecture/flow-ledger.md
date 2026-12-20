@@ -13,6 +13,8 @@
 
 ## 一条状态、一本账、几种不同的历史
 
+创建事实和追加消息沿用各自的活动渠道 `flow` 和 `agent_task`。[活动存储](../../app/persistence/activity.py)在标量元数据字段 `metadata.turn` 中保存 JSON 字符串，author 显示已验证的发起方。来源 Attempt 属于发起方，活动的 attempt_id 属于目标。旧作者标签保留原样，缺少快照时来源未知。状态重放排除 turn，父子关系仍由创建路径维护。
+
 | 想知道什么 | 应该读哪里 |
 |---|---|
 | 任务现在能不能继续？当前执行是哪一轮？ | `flows.state` 和 `flows.current_attempt_id`。工作流在事务里锁住当前行后作决定。 |

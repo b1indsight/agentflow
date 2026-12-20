@@ -166,6 +166,7 @@ async def test_flow_commands_create_locally_and_send_across_repositories_and_ins
     assert target.task_content == create.task_content
     initial, = store.jobs.list_jobs(target.id)
     assert initial.kind is JobKind.INITIAL
+    assert initial.payload["turn"]["request_id"].replace("-", "") == created.reply_to
     missing = await call(command=tools.SendCodingCommand(flow_id=target.id + 1, instruction="Add tests"))
     assert missing.error == "flow_not_found"
     other = store.flows.create_flow("other/repo", 1, 99)

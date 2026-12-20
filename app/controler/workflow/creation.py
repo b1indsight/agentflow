@@ -4,6 +4,7 @@
 from loguru import logger
 
 from app.contracts.input_images import attach_refs
+from app.contracts.turn import TurnContext
 from app.controler.workflow.attempts import AttemptService
 from app.domain.models import CodingBackend, Flow
 from app.persistence.activity import AgentInputStore
@@ -17,7 +18,7 @@ class FlowService:
 
     def create_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None,
-        *, base_branch: str | None = None, base_sha: str | None = None,
+        *, turn: TurnContext | None = None, base_branch: str | None = None, base_sha: str | None = None,
         depends_on: list[int] | None = None,
         task_content: str | None = None, images: list[str] | None = None,
         coding_agent: CodingBackend | None = None, coding_model: str | None = None,
@@ -39,7 +40,7 @@ class FlowService:
             if images:
                 AgentInputStore(tx).save_images(flow.id, images)
             flow = AttemptService(tx).create_attempt(
-                flow, coding_agent=coding_agent, coding_model=coding_model, base_sha=base_sha,
+                flow, turn=turn, coding_agent=coding_agent, coding_model=coding_model, base_sha=base_sha,
             )
         logger.info("flow {} created (queued) for {}", flow.id, repo)
         return flow

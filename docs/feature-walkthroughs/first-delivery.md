@@ -8,6 +8,8 @@
 
 ## 提前创建有前置依赖的 Flow
 
+用 A 调用 `create_flow` 创建等待依赖的 B。核对 B 创建活动的作者为 A。即使等待期间取消再恢复，首次放行时的 INITIAL 和随后编码任务仍引用 A 发起时的 Attempt。首次启动后再重新开工不会自动沿用 A。用控制台创建时，作者为登录用户的 `user:<sub>`。见[延迟启动测试](../../tests/test_flow_starts.py)和[用户创建测试](../../tests/test_console_api.py)。
+
 在 A 的首次编码中，让 Agent 分别用 `create_flow` 从 `main` 创建日期列 B 和时区配置 C。拿到两个 ID 后，立即调用 `create_flow(task_content="按配置时区导出日期", base_branch="main", depends_on=[b, c])`。这里的 `b`、`c` 代表上两次返回的整数 ID。省略分支时默认用 A 的工作分支。
 
 1. 用 `search_flows(q=str(d))` 找到 ID 等于 D 的条目。A 的子项包含 B、C、D。B、C 可并行。D 保持排队，详情和搜索按传入顺序显示整数 ID，此时不占工作区。若传入 `depends_on=[str(b), c]`，请求会被拒绝，A 的子项不变。见[输入校验测试](../../tests/test_flow_starts.py#L252-L275)。

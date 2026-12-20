@@ -19,6 +19,7 @@ from app.contracts.console import (
     InferenceNoticePage,
 )
 from app.contracts.input_images import image_ref
+from app.contracts.turn import TurnContext
 from app.domain.flow_policy import ORIGIN_KINDS, FlowFact
 from app.domain.inference_models import InferenceSummary
 from app.domain.models import Flow
@@ -144,6 +145,7 @@ class ActivityStore(Repository):
         *,
         occurred_at: datetime,
         metadata: dict[str, str | int | bool | None],
+        turn: TurnContext | None = None,
     ) -> bool:
         """Append one immutable Flow ledger fact, sharing the ordinary publication fence.
 
@@ -166,9 +168,11 @@ class ActivityStore(Repository):
             else:
                 # Repeatable transitions are identified by the version this lock reserves.
                 key = f"flow:{flow_id}:fact:{head['activity_version'] + 1}"
+            if turn:
+                metadata = {**metadata, "turn": turn.model_dump_json()}
             item = Observation(
                 key=key, attempt_id=attempt_id, source="flow", kind=kind,
-                occurred_at=occurred_at, updated_at=occurred_at, author="AgentFlow",
+                occurred_at=occurred_at, updated_at=occurred_at, author=turn.source if turn else "AgentFlow",
                 title=_FLOW_FACT_TITLES[kind], metadata=metadata,
             )
             activity = ActivityStore(tx)
@@ -602,24 +606,35 @@ class AgentInputStore(Repository):
             (flow_id, refs, refs),
         )]
 
-    def previous(self, flow_id: int, request_id: str) -> str | None:
-        body: str | None = self._db.scalar(
-            "SELECT body FROM console_activity WHERE flow_id=%s AND source='agent_task' AND key=%s"
+    def first_turn(self, flow_id: int) -> TurnContext | None:
+        """A deferred start can move to a new Attempt before any INITIAL exists."""
+        saved = self._db.scalar(
+            "SELECT metadata->>'turn' FROM console_activity WHERE flow_id=%s AND source='flow' AND kind='created'"
+            " AND NOT EXISTS (SELECT FROM jobs WHERE flow_id=%s AND kind='initial')",
+            (flow_id, flow_id),
+        )
+        return TurnContext.model_validate_json(saved) if saved else None
+
+    def previous(self, flow_id: int, request_id: str) -> tuple[str, TurnContext | None] | None:
+        row = self._db.one(
+            "SELECT body,metadata->>'turn' AS turn FROM console_activity WHERE flow_id=%s AND source='agent_task' AND key=%s"
             " ORDER BY version DESC LIMIT 1", (flow_id, f"agent_task:{request_id}"),
         )
-        if body is not None:
-            return body
+        if row is not None:
+            return row["body"], TurnContext.model_validate_json(row["turn"]) if row["turn"] else None
         # A legacy request may be identified only by its original job payload.
-        return self._db.scalar(
+        body = self._db.scalar(
             "SELECT payload->>'instruction' FROM jobs WHERE flow_id=%s AND "
             "COALESCE(payload->>'agent_task_request_id',payload->>'console_request_id')=%s ORDER BY id LIMIT 1",
             (flow_id, request_id),
         )
+        return (body, None) if body is not None else None
 
-    def record(self, flow: Flow, request_id: str, instruction: str) -> None:
+    def record(self, flow: Flow, request_id: str, instruction: str, turn: TurnContext | None = None) -> None:
         now = self._db.now()
         ActivityStore(self._db).append(flow.id, Observation(
             key=f"agent_task:{request_id}", source="agent_task", kind="message",
-            attempt_id=flow.current_attempt_id, author="user", body=instruction,
-            occurred_at=now, updated_at=now, metadata={"attempt_id": flow.current_attempt_id},
+            attempt_id=flow.current_attempt_id, author=turn.source if turn else "user", body=instruction,
+            occurred_at=now, updated_at=now,
+            metadata={"attempt_id": flow.current_attempt_id, **({"turn": turn.model_dump_json()} if turn else {})},
         ))

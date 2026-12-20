@@ -18,6 +18,7 @@ from pydantic import (
 )
 
 from app.contracts.input_images import InputImage
+from app.contracts.turn import IdentityRef
 from app.domain.branches import flow_base_branch
 from app.domain.inference_models import AdapterVersion, FailureCode, StopReason
 from app.domain.models import (
@@ -103,6 +104,7 @@ class UpdateWorkerAgentRequest(ConsoleModel):
 class CreateFlowRequest(FlowTarget):
     """Manual intake accepts exactly one live Issue or bounded direct task."""
 
+    notify: list[IdentityRef] = Field(default_factory=list, exclude_if=lambda refs: not refs)
     base_branch: str | None = None
     coding_agent: CodingBackend | None = None
     issue_number: int | None = Field(default=None, strict=True, gt=0)
@@ -147,6 +149,7 @@ class RetryRequest(ConsoleModel):
 class AppendAgentTaskRequest(ConsoleModel):
     """An idempotent Agent task instruction for an existing Flow."""
 
+    notify: list[IdentityRef] = Field(default_factory=list, exclude_if=lambda refs: not refs)
     request_id: UUID
     images: list[InputImage] = Field(default_factory=list, max_length=4)
     instruction: Annotated[
