@@ -96,15 +96,26 @@ def start_order(nodes: dict[int, PendingStart]) -> tuple[list[int], set[int]]:
     return order, nodes.keys() - set(order)
 
 
+# Admission is permanent across Attempts, even if the first INITIAL was cancelled.
+_WAITING = (
+    "cardinality(f.depends_on)>0 AND NOT EXISTS"
+    " (SELECT FROM jobs j WHERE j.flow_id=f.id AND j.kind='initial')"
+)
+_ACTIVE = (
+    "f.state='queued' AND NOT f.history_only"
+    f" AND f.archive_reason IS NULL AND f.current_attempt_id IS NOT NULL AND {_WAITING}"
+)
+
+
 class StartStore(Repository):
+    def awaiting_start(self, flow: Flow) -> bool:
+        return bool(flow.depends_on) and self._db.exists(
+            f"SELECT FROM flows f WHERE f.id=%s AND {_WAITING}", (flow.id,),
+        )
+
     def snapshot(self, flow_ids: list[int] | None = None) -> dict[int, PendingStart]:
         """Load the active graph, optionally restricted to a page and its active ancestors."""
-        active = (
-            "SELECT f.* FROM flows f WHERE state='queued' AND NOT history_only"
-            " AND archive_reason IS NULL AND current_attempt_id IS NOT NULL"
-            " AND start_released_attempt_id IS NULL"
-            " AND cardinality(f.depends_on)>0"
-        )
+        active = f"SELECT f.* FROM flows f WHERE {_ACTIVE}"
         with self._db.read_snapshot() as tx:
             if flow_ids is None:
                 rows = tx.all(active + " ORDER BY f.id")
@@ -148,9 +159,9 @@ class StartStore(Repository):
         flow = node.flow
         self._db.all("SELECT id FROM flows WHERE id=ANY(%s) ORDER BY id FOR NO KEY UPDATE",
                      ([flow.id, *node.facts.evidence],))
+        # Use a new statement after waiting for locks to see another scheduler's committed INITIAL.
         return self._db.exists(
-            "SELECT FROM flows WHERE id=%s AND current_attempt_id=%s AND state='queued'"
-            " AND NOT history_only AND archive_reason IS NULL AND start_released_attempt_id IS NULL"
+            f"SELECT FROM flows f WHERE {_ACTIVE} AND f.id=%s AND f.current_attempt_id=%s"
             " AND repo=%s AND installation_id IS NOT DISTINCT FROM %s AND base_branch=%s"
             " AND depends_on::bigint[]=%s::bigint[]",
             (flow.id, flow.required_attempt_id, flow.repo, flow.installation_id, flow.base_branch, flow.depends_on),

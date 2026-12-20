@@ -160,7 +160,7 @@ StartWait:
 | `FlowSchedulingService.schedule_once()` | 每次重新构图、拓扑排序并选出候选，核验基线后提交首次放行。拓扑选取只读内存快照，可独立验证选取结果。 |
 | [Job 领取与工作区分配](../../app/persistence/assignments.py#L122-L151) | 沿用现有 Worker 容量、执行权限和绑定规则。只消费已经入队的作业，不遍历依赖图。 |
 
-[调度服务](../../app/controler/workflow/scheduler.py#L46-L52)通过[公共定时循环](../../app/controler/tasks.py#L10-L24)统一处理启动、变更通知和超时。每轮先订阅[数据库监听器的 Flow 变更信号](../../app/persistence/database.py#L444-L512)，再读取快照。监听重连、创建依赖和上游状态变化都通过这个信号触发复查。调度期间收到的连续通知合并为下一轮。周期性重建可补偿通知丢失和仅远端分支发生变化的情况。等待中的任务无论原因如何变化都不写回。
+[调度服务](../../app/controler/workflow/scheduler.py#L45-L51)通过[公共定时循环](../../app/controler/tasks.py#L10-L24)统一处理启动、变更通知和超时。每轮先订阅[数据库监听器的 Flow 变更信号](../../app/persistence/database.py#L444-L512)，再读取快照。监听重连、创建依赖和上游状态变化都通过这个信号触发复查。调度期间收到的连续通知合并为下一轮。周期性重建可补偿通知丢失和仅远端分支发生变化的情况。等待中的任务无论原因如何变化都不写回。
 
 ### 每轮先构图，再选取
 
@@ -173,14 +173,14 @@ StartWait:
 ### 放行、取消与恢复
 
 - **首次放行判据。** `depends_on` 非空，并且同一 Flow 的所有 Attempt 中均不存在 `kind='initial'` 的作业时，首次启动依赖仍生效。首次 INITIAL 入队事务提交即为放行，无需等待 Worker 领取或完成。已失败、已取消的 INITIAL 也算。追加指令、归档及其他作业均不算。[当前 Attempt 的初始化查询](../../app/persistence/jobs.py#L234-L238)仍用于重试取基线，不能用来判断整个 Flow 是否已经放行。
-- 远端读取结束后，每个候选各自进入短事务。[按 ID 顺序锁定下游和上游](../../app/persistence/starts.py#L145-L157)后，用独立的后续查询复核历史 INITIAL、下游依赖数组、当前 Attempt、可写性、排队状态及上游成功证据。这样等锁的调度实例能读到前一个事务刚提交的作业。已存在 INITIAL 或快照失效时退出。
-- 持锁到[首次 INITIAL 入队](../../app/controler/workflow/attempts.py#L46-L53)事务提交。提交前崩溃会回滚，下轮仍能选中该 Flow。提交后崩溃由已有作业恢复机制继续。并发调度实例至多一个提交首次作业。[正常初始化重试](../../app/controler/workflow/service.py#L441-L466)仍复用已验证基线。
+- 远端读取结束后，每个候选各自进入短事务。[按 ID 顺序锁定下游和上游](../../app/persistence/starts.py#L157-L168)后，用独立的后续查询复核历史 INITIAL、下游依赖数组、当前 Attempt、可写性、排队状态及上游成功证据。这样等锁的调度实例能读到前一个事务刚提交的作业。已存在 INITIAL 或快照失效时退出。
+- 持锁到[首次 INITIAL 入队](../../app/controler/workflow/attempts.py#L47-L54)事务提交。提交前崩溃会回滚，下轮仍能选中该 Flow。提交后崩溃由已有作业恢复机制继续。并发调度实例至多一个提交首次作业。[正常初始化重试](../../app/controler/workflow/service.py#L441-L466)仍复用已验证基线。
 - [取消 D](../../app/controler/workflow/service.py#L112-L160)不影响 A、B、C。取消先提交则旧决定失效，放行先提交则沿用停派和回收。等待时拒绝手工成功结束和绕过等待的重试。[显式重开](../../app/controler/workflow/service.py#L161-L194)仍检查原 Attempt、归档和释放状态。首次放行前取消的 D 重开后重新进入图，已放行的 D 重开沿用普通初始化。
 - [追加指令](../../app/controler/workflow/service.py#L252-L310)仍按请求 ID 入队。等待中的指令保持为不可领取的 `awaiting_turn`。正常启动后按现有会话条件处理。上游成功不会给运行中的 D 或父 Flow 注入指令。
 
 ### 新库与从 main 升级
 
-[创建与重开](../../app/controler/workflow/attempts.py#L29-L44)、手工结束、重试、查询和调度共用首次放行判据。移除 Flow 模型和调度路径中对 `start_released_attempt_id` 的依赖，取消单独的放行写入。等待原因继续在查询时计算。
+[创建与重开](../../app/controler/workflow/attempts.py#L30-L45)、手工结束、重试、查询和调度共用首次放行判据。移除 Flow 模型和调度路径中对 `start_released_attempt_id` 的依赖，取消单独的放行写入。等待原因继续在查询时计算。
 
 - 新库和现有库使用同一份结构定义。沿用[启动时的结构检查](../../app/persistence/database.py#L141-L177)，缺少时增加 `flows.depends_on TEXT[] NOT NULL DEFAULT '{}'` 和 `jobs(flow_id) WHERE kind='initial'` 非唯一部分索引。索引加速跨 Attempt 查询，同时允许正常重试和重开。
 - 从 main 升级时更新 [`console_refresh`](../../app/persistence/console_schema.py#L58-L94)，让已有子项在控制台可见。保留历史 `child_flow_ids` 及其自引用兼容逻辑。原有 Flow 的依赖默认为空，不从子项推导依赖，不改动历史作业或触发重新排队。

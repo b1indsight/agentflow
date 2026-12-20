@@ -10,10 +10,10 @@
 
 在 A 的首次编码中，让 Agent 分别用 `create_flow` 从 `main` 创建日期列 B 和时区配置 C。拿到两个 ID 后，立即调用 `create_flow(task_content="按配置时区导出日期", base_branch="main", depends_on=[b, c])`。这里的 `b`、`c` 代表上两次返回的整数 ID。省略分支时默认用 A 的工作分支。
 
-1. 用 `search_flows(q=str(d))` 找到 ID 等于 D 的条目。A 的子项包含 B、C、D。B、C 可并行。D 保持排队，详情和搜索按传入顺序显示整数 ID，此时不占工作区。若传入 `depends_on=[str(b), c]`，请求会被拒绝，A 的子项不变。见[输入校验测试](../../tests/test_flow_starts.py#L234-L258)。
+1. 用 `search_flows(q=str(d))` 找到 ID 等于 D 的条目。A 的子项包含 B、C、D。B、C 可并行。D 保持排队，详情和搜索按传入顺序显示整数 ID，此时不占工作区。若传入 `depends_on=[str(b), c]`，请求会被拒绝，A 的子项不变。见[输入校验测试](../../tests/test_flow_starts.py#L241-L265)。
 2. 打开 D 的详情，只合入 C。再次搜索时，`start_wait.pending` 应只剩 B，无需等下一轮调度。B 执行失败时，详情随 B 的通知更新，列表和搜索的 `blocked` 也会列出 B。B 恢复执行后重新出现在 `pending` 中。打开 PR、通过检查或关闭未合并的 PR 都不能替代合并。
-3. 合入 B 后，控制端检查 `main`。若 `baseline.reason` 为 `missing_merge`，核对 `missing_flow_ids` 列出的交付是否已进入该分支。用户自行处理合并，调度器只读取证据。验证通过后 `start_wait` 为空，D 自动排入初始化队列。检查首次检出能读到两项改动。
-4. 另起一组任务，在 B、C 完成前再建 F 只依赖 B，G 依赖 D、F。若 B、C 在同一轮调度前都已成功，D 和 F 可以同轮启动。此时 G 仍显示两个前置待完成。等 D、F 都成功后，G 自动进入下一轮候选。见[同轮选取与异常环隔离测试](../../tests/test_flow_starts.py#L260-L324)。
+3. 合入 B 后，控制端检查 `main`。若 `baseline.reason` 为 `missing_merge`，核对 `missing_flow_ids` 列出的交付是否已进入该分支。用户自行处理合并，调度器只读取证据。验证通过后 `start_wait` 为空，D 自动排入初始化队列。重启控制端，检查 D 仍只有一个 INITIAL。检查首次检出能读到两项改动。
+4. 另起一组任务，在 B、C 完成前再建 F 只依赖 B，G 依赖 D、F。若 B、C 在同一轮调度前都已成功，D 和 F 可以同轮启动。此时 G 仍显示两个前置待完成。等 D、F 都成功后，G 自动进入下一轮候选。见[同轮选取与异常环隔离测试](../../tests/test_flow_starts.py#L267-L332)。
 
 [远程 MCP 创建和查询](../../tests/test_remote_e2e.py) · [放行与异常恢复](../../tests/test_flow_starts.py) · [冷启动和旧缓存的检出](../../tests/test_worker_workspaces.py)
 

@@ -269,13 +269,6 @@ class FlowStore(Repository):
     def get_flow(self, flow_id: int) -> Flow | None:
         return self._db.one("SELECT * FROM flows WHERE id=%s", (flow_id,), model=Flow)
 
-    def release_start(self, flow: Flow) -> bool:
-        return self._db.exec(
-            "UPDATE flows SET start_released_attempt_id=current_attempt_id"
-            " WHERE id=%s AND current_attempt_id=%s AND start_released_attempt_id IS NULL",
-            (flow.id, flow.required_attempt_id),
-        ) == 1
-
     def set_child_flow_ids(self, flow_id: int, child_flow_ids: list[int]) -> Flow:
         """Replace child links in order, checking references since arrays cannot have foreign keys."""
         flow = self._db.one(

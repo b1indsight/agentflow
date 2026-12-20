@@ -28,10 +28,10 @@ from app.persistence.schema import (
     BASE_BRANCH_UPGRADE,
     COLUMN_ADDITIONS,
     DISPATCH_NOTIFY,
+    INITIAL_JOB_INDEX,
     MERGE_SCHEMA,
     REVIEW_BATCH_JOB_INDEX,
     SCHEMAS,
-    START_DEPENDENCIES,
     WORKER_IDENTITIES,
 )
 
@@ -169,10 +169,10 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                 "base_ref,base_sha,head_sha,response_sha FROM pr_merges"
                 " WHERE state IN ('sending','unknown','verified')"
             )
-    if "flow_start_dependencies" in tables:
-        raise ValueError("Migrate Flow dependencies offline with python -m scripts.remove_flow_start_check")
-    if ("flows", "depends_on") not in columns or ("flows", "start_released_attempt_id") not in columns:
-        updates.extend((START_DEPENDENCIES, CONSOLE_REFRESH,
+    if "ix_jobs_initial_flow" not in relations:
+        updates.append(INITIAL_JOB_INDEX)
+    if ("flows", "depends_on") not in columns:
+        updates.extend((CONSOLE_REFRESH,
                         ("SELECT console_refresh(id) FROM flows WHERE NOT history_only"
                          " AND child_flow_ids IS NOT NULL ORDER BY id")))
     if "worker_identities" not in tables:

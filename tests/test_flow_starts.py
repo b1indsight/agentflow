@@ -16,7 +16,6 @@ from app.domain.models import ArchiveReason, DeliveryState, JobKind
 from app.github import GitHubError, GitHubErrorKind, Repository
 from app.persistence.console import ConsoleStore
 from app.persistence.flows import InvalidDependency
-from scripts.remove_flow_start_check import migrate
 from tests.flow_fixtures import apply_flow_event, sql_exec, sql_one
 from tests.github import RecordingGitHub
 from tests.test_flow_archive_activity import MERGE, merge_payload
@@ -55,7 +54,6 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
         "depends_on": [str(b.id), str(c.id)], "kind": "text[]",
     }
     assert d.depends_on == [b.id, c.id] and b.depends_on == c.depends_on == []
-    assert not store.database.scalar("SELECT to_regclass('flow_start_dependencies')")
     console = runtime.console_store
     children = console.detail(parent.id).child_flow_ids
     assert sorted(children[:2]) == sorted([b.id, c.id]) and children[2:] == [d.id]
@@ -135,8 +133,13 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
     await runtime.flow_scheduler.schedule_once()
     assert len(store.jobs.list_jobs(d.id)) == 2
     runtime.service.cancel(d)
-    runtime.service.resume(d, expected_attempt_id=d.required_attempt_id)
-    assert len([job for job in store.jobs.list_jobs(d.id) if job.kind is JobKind.INITIAL]) == 2
+    resumed = runtime.service.resume(d, expected_attempt_id=d.required_attempt_id)
+    detail = console.detail(d.id)
+    assert detail.depends_on == [b.id, c.id] and detail.start_wait is None
+    await restarted.schedule_once()
+    assert sorted(job.attempt_id for job in store.jobs.list_jobs(d.id) if job.kind is JobKind.INITIAL) == [
+        d.required_attempt_id, resumed.required_attempt_id,
+    ]
 
 
 async def test_cancel_resume_and_late_merge_during_verification(store, delegation, monkeypatch):
@@ -180,11 +183,15 @@ async def test_old_attempt_cannot_release_and_enqueue_rollback_is_recoverable(st
                            expected_attempt_id=resumed.required_attempt_id)
     e = await create("already done", b.id)
     with monkeypatch.context() as patch:
+        enqueue = AttemptService.enqueue_initial
+
         def interrupt(*args, **kwargs):
-            raise RuntimeError("before enqueue")
+            enqueue(*args, **kwargs)
+            raise RuntimeError("after enqueue, before commit")
+
         patch.setattr(AttemptService, "enqueue_initial", interrupt)
         await runtime.flow_scheduler.schedule_once()
-    assert all(console.detail(flow.id).start_wait for flow in (d, e))
+    assert all(not store.jobs.list_jobs(flow.id) and console.detail(flow.id).start_wait for flow in (d, e))
     await runtime.flow_scheduler.schedule_once()
     for flow in (d, e):
         initial, = store.jobs.list_jobs(flow.id)
@@ -324,70 +331,37 @@ async def test_cycle_blocks_only_affected_component(store, delegation):
     assert initial.kind is JobKind.INITIAL
 
 
-@pytest.mark.parametrize("legacy", ["edges", "wait", "deadline"])
-async def test_offline_upgrade_ignores_old_deadlines_and_preserves_release(store, delegation, legacy):
-    parent, create, _, runtime, github = delegation
-    b = await create("done")
+async def test_restart_uses_initial_history_across_attempts(store, delegation):
+    parent, create, call, runtime, github = delegation
+    b = await create("upstream")
+    x = await create("reopened before admission", b.id)
+    y = await create("pending", b.id, parent.id)
+    await call(command=SendCodingCommand(flow_id=x.id, instruction="Include UTC"))
+    instruction, = store.jobs.list_jobs(x.id)
+    assert instruction.payload["awaiting_turn"]
+    runtime.service.cancel(x)
+    resumed = runtime.service.resume(x, expected_attempt_id=x.required_attempt_id)
+    console = runtime.console_store
+    assert console.detail(x.id).start_wait.pending == [b.id]
+    assert not any(job.kind is JobKind.INITIAL for job in store.jobs.list_jobs(x.id))
+
+    z = await create("admitted", b.id)
     runtime.service.finish(b, reason=ArchiveReason.SUCCEEDED, summary="done", expected_attempt_id=b.required_attempt_id)
-    z = await create("released", b.id)
     await runtime.flow_scheduler.schedule_once()
     initial, = store.jobs.list_jobs(z.id)
-    x, y = await create("ready", b.id), await create("pending", b.id, parent.id)
-    sql_exec(store, "CREATE TABLE flow_start_dependencies AS"
-                    " SELECT f.id AS flow_id, d.id::bigint AS upstream_flow_id, d.pos AS position"
-                    " FROM flows f, unnest(f.depends_on) WITH ORDINALITY d(id,pos) ORDER BY d.pos DESC")
-    sql_exec(store, "CREATE INDEX ix_start_upstream ON flow_start_dependencies(upstream_flow_id)")
-    with pytest.raises(ValueError, match="offline"):
-        store.init_db()
-    with store.database.connection() as conn, conn.transaction(force_rollback=True):
-        conn.execute("UPDATE flows SET depends_on='{}' WHERE id=%s", (y.id,))
-        with pytest.raises(ValueError, match="disagree"):
-            migrate(conn)
-        assert conn.execute("SELECT FROM flow_start_dependencies").fetchone() is not None
-    sql_exec(store, "CREATE OR REPLACE FUNCTION console_refresh(identity bigint, baseline boolean DEFAULT false)"
-                    " RETURNS void AS $$ BEGIN PERFORM flow_id FROM flow_start_dependencies; END; $$ LANGUAGE plpgsql")
-    sql_exec(store, "ALTER TABLE flows DROP COLUMN depends_on")
-    if legacy != "edges":
-        sql_exec(store, "ALTER TABLE flows ADD COLUMN start_wait JSONB")
-        sql_exec(store, "UPDATE console_flows SET facts=facts || jsonb_build_object("
-                        "'start_wait','{}'::jsonb,'action','waiting_dependencies') WHERE flow_id=%s", (y.id,))
-    if legacy == "deadline":
-        sql_exec(store, "ALTER TABLE flows ADD COLUMN start_check_at TIMESTAMPTZ")
-        sql_exec(store, "CREATE INDEX ix_start_due ON flows(start_check_at,id)")
-        sql_exec(store, "UPDATE flows SET start_check_at='infinity' WHERE id=%s", (x.id,))
-        sql_exec(store, "UPDATE flows SET start_check_at='-infinity' WHERE id=%s", (y.id,))
-    with store.database.connection() as conn, conn.transaction(force_rollback=True):
-        conn.execute("UPDATE flow_start_dependencies SET position=1 WHERE flow_id=%s", (y.id,))
-        with pytest.raises(ValueError, match="Ambiguous"):
-            migrate(conn)
-    count = store.database.scalar("SELECT count(*) FROM console_activity")
-    with store.database.connection() as conn:
-        migrate(conn)
-        migrate(conn)
-    assert store.database.scalar("SELECT count(*) FROM console_activity") == count
-    assert not store.database.scalar("SELECT to_regclass('flow_start_dependencies')")
-    assert not store.database.scalar("SELECT to_regclass('ix_start_upstream')")
-    assert store.database.scalar("SELECT depends_on FROM flows WHERE id=%s", (y.id,)) == [str(b.id), str(parent.id)]
-    assert store.flows.get_flow(b.id).depends_on == []
-    assert store.flows.get_flow(z.id).depends_on == [b.id]
-    assert runtime.console_store.detail(y.id).depends_on == [b.id, parent.id]
-    sql_exec(store, "SELECT console_refresh(%s)", (y.id,))
-    assert not store.database.exists(
-        "SELECT FROM console_flows WHERE facts ? 'start_wait' OR facts->>'action'='waiting_dependencies'"
-    )
-    store.init_db()
-    assert not store.database.exists(
-        "SELECT FROM pg_attribute WHERE attrelid='flows'::regclass AND attname IN ('start_wait','start_check_at')"
-        " AND NOT attisdropped"
-    )
-    assert sql_one(store, "SELECT to_regclass('ix_start_due') AS idx")["idx"] is None
+    assert initial.kind is JobKind.INITIAL
+    assert [job.attempt_id for job in store.jobs.list_jobs(x.id) if job.kind is JobKind.INITIAL] == [
+        resumed.required_attempt_id,
+    ]
+    ready = await create("ready at restart", b.id)
     before = sql_one(store, "SELECT xmin FROM flows WHERE id=%s", (y.id,))
     service = FlowSchedulingService(runtime.database, github)
     await service.schedule_once()
     await service.schedule_once()
-    assert len(store.jobs.list_jobs(x.id)) == 1
+    assert [job.kind for job in store.jobs.list_jobs(ready.id)] == [JobKind.INITIAL]
     assert not store.jobs.list_jobs(y.id)
-    assert ConsoleStore(store.database).detail(y.id).start_wait.pending == [parent.id]
+    assert console.detail(y.id).depends_on == [b.id, parent.id]
+    assert console.detail(y.id).start_wait.pending == [parent.id]
     assert sql_one(store, "SELECT xmin FROM flows WHERE id=%s", (y.id,)) == before
     assert [job.id for job in store.jobs.list_jobs(z.id)] == [initial.id]
 

@@ -12,7 +12,6 @@ from app.controler.workflow.attempts import AttemptService
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Repository, retry_delay
 from app.github import repositories as repo_api
 from app.persistence.database import Database
-from app.persistence.flows import FlowStore
 from app.persistence.starts import PendingStart, StartStore, start_order
 
 
@@ -100,8 +99,5 @@ class FlowSchedulingService:
 
     def _apply(self, node: PendingStart, base_sha: str | None) -> None:
         with self.database.transaction() as tx:
-            flows = FlowStore(tx)
-            if not self.starts.using(tx).lock_current(node):
-                return
-            if flows.release_start(node.flow):
+            if self.starts.using(tx).lock_current(node):
                 AttemptService(tx).enqueue_initial(node.flow, base_sha=base_sha)
