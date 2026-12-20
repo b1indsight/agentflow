@@ -1,8 +1,8 @@
-# Review 修订循环：一条评论怎样才算处理完
+# 一条评审意见怎样变成修订
 
-审查者先问「这里为什么重试三次？」，又在同一条评论里补写「请改成可配置」。如果 worker 已经开始回答第一个问题，control 可以确认 worker 回答过旧问题，但必须把新要求留给下一轮。整个循环围绕一个约定：每轮任务只认领**特定版本的反馈**。本文用「消费」表示 control 已有依据把一个版本从待处理清单中移走；GitHub 上的评论和回复仍然可见。
+评审者在 PR 下问「为什么按 UTC 导出？」随后又编辑为「请改成按账户时区导出」。两次内容可能共用一个 GitHub 评论 ID。要判断第二个要求有没有被处理，必须同时看内容版本、批次和交付提交。
 
-先认清四个模块，后面遇到「任务成功了，评论怎么还在」就能找到相应的记录：
+这里的「消费」指控制端有依据将某个确切版本移出待处理集合。若代理正在回答最初的 UTC 问题，收到它的答复后仍须保留编辑后的时区要求。
 
 | 模块 | 手里的输入 | 负责交给下一步的东西 |
 |---|---|---|
@@ -28,7 +28,7 @@
 
 ## 在 Flow 网页追加一句话，结果会发到哪里？
 
-网页输入通过 `POST /api/flows/{id}/agent-tasks` 记录。当前轮次忙时，消息保存在输入队列，由下一轮认领。网页任务和 CI 修复直接创建编码作业。摘要和附带的问题在 Flow 中展示。涉及 GitHub 反馈的作业另外关联冻结的批次，用于逐项发布答复。[网页入口](../../app/controler/workflow/service.py) · [活动投影](../../app/persistence/activity.py)
+网页输入通过 `POST /api/flows/{id}/agent-tasks` 记录。当前轮次忙时，输入和带有 `awaiting_turn` 的编码作业一起保存，前项结束后再尝试激活。网页任务和 CI 修复直接创建编码作业。摘要和附带的问题在 Flow 中展示。涉及 GitHub 反馈的作业另外关联冻结的批次，用于逐项发布答复。[网页入口](../../app/controler/workflow/service.py) · [活动投影](../../app/persistence/activity.py)
 
 worker 交回结构化结果后，control 仍会核验交付、保存摘要及未决问题。[`revision_plan`](../../app/controler/workflow/revisions.py)只在冻结批次包含 GitHub 反馈时安排下列 PR 写入。判断依据是本轮批次，不是最初任务来自网页还是 Issue，也不是指令里有没有网页追加的话。
 
@@ -38,9 +38,13 @@ worker 交回结构化结果后，control 仍会核验交付、保存摘要及�
 | `addressed.note`、`deferred.reason` | [逐项回复规则](../../app/controler/review/resolution.py)把普通评论和 review 正文的处理说明汇总到 PR 会话；行内意见能唯一定位到线程和根评论时，才回复原线程。同线程的多项合为一条，无法定位的保留待处理。 |
 | `input_request` | 整批只涉及一个已映射的行内线程时，问题随线程回复；其他情况放在 PR 会话。 |
 
-所以同样是「为什么重试三次」，从 Flow 单独追加时，在 Flow 看结果；从 GitHub 行内提问时，逐项答复可以回到原线程，摘要另发到 PR 会话。两类 GitHub 写入在[发布器](../../app/controler/workflow/effects.py#L364-L390)里分别调用 `thread.reply` 和 `issue.comment`，都不需要提交一份新的 GitHub review。
+所以同样是「为什么重试三次」，从 Flow 单独追加时，在 Flow 看结果；从 GitHub 行内提问时，逐项答复可以回到原线程，摘要另发到 PR 会话。两类 GitHub 写入在[发布器](../../app/controler/workflow/effects.py)里分别调用 `thread.reply` 和 `issue.comment`，都不需要提交一份新的 GitHub review。
 
-## B.1 反馈入口与持久 settle
+## 先确认控制端收到了哪个版本
+
+[Webhook](github-app.md)提供及时通知，[后台对账](../../app/controler/reconciliation/feedback.py)补读遗漏的评论、评审和线程。慢速读取到的旧页面不能覆盖后来收到的编辑或删除。线程下的评论有独立游标，扫描没有完成时要保留进度。
+
+### B.1 反馈版本与合批截止时间
 
 [事件路由](../../app/controler/events/router.py)识别三种来源：Issue/PR 讨论区评论、review 正文、diff 行上的 inline 评论。它按仓库与编号寻找对应 Flow，过滤本 App 和其他 bot 的反馈。[评审存储](../../app/persistence/reviews.py)以 `(kind, github_id)` 标识评论，对每次有效变化保存版本和所属 attempt（本次执行）。这样不同类别里的同号评论不会串在一起；同一 Issue 上旧 Flow 已见过、此后未改动的评论也不会变成新任务。
 
@@ -48,15 +52,15 @@ worker 交回结构化结果后，control 仍会核验交付、保存摘要及�
 
 普通讨论进入 Judge，即使正文写了 `@bot` 或「马上改」。只有 allowlist 中的作者**本人提交** Request Changes，[批次策略](../../app/domain/review_policy.py)才允许跳过 Judge，在较短的提交窗口后直接进入修订。Control 为没有正文的 Request Changes 保留信号，等有可操作的正文或 inline 再派任务。编辑不会产生新的强信号，批准、撤销评审也不授权改码。
 
-以 GitHub 评论 501 为例：作者编辑正文后，事件路由器把投递 ID 和 `FeedbackUpdate` 一起交给 [ReviewStore.ingest](../../app/persistence/reviews.py#L48-L105)。投递 ID 用来识别重送；更新里的评论类别、GitHub ID、作者、正文和时间用来确认哪项反馈变了。存储层锁住 Flow，核对当前执行，再将投递记录、反馈版本和需要更新的截止时间一起提交。返回 `True` 表示记录了变化，删除也可能返回 `True`；此时 control 还没有派任务。到期后运行时调用 [ReviewStore.claim_due](../../app/persistence/reviews.py#L265-L324)，得到本轮新认领的批次列表；普通讨论随后从 `pending_triage()` 取出判定。
+以 GitHub 评论 501 为例：作者编辑正文后，事件路由器把投递 ID 和 `FeedbackUpdate` 一起交给 [ReviewStore.ingest](../../app/persistence/reviews.py)。投递 ID 用来识别重送；更新里的评论类别、GitHub ID、作者、正文和时间用来确认哪项反馈变了。存储层锁住 Flow，核对当前执行，再将投递记录、反馈版本和需要更新的截止时间一起提交。返回 `True` 表示记录了变化，删除也可能返回 `True`；此时 control 还没有派任务。到期后运行时调用 [ReviewStore.claim_due](../../app/persistence/reviews.py)，得到本轮新认领的批次列表；普通讨论随后从 `pending_triage()` 取出判定。
 
-**时间线：重启、重复投递和真正的编辑。** 假设使用默认 75 秒窗口，第一条普通评论在 12:00:00 入库。服务重启后重新连接同一数据库，12:00:30 扫描仍领不到；12:01:16 再扫描，若没有新的有效输入且 Flow 仍符合条件，可以领到一批，再扫一次不会领到第二批。假如第 60 秒只是重送相同正文，原截止时间不变。由此可以区分「不够安静，仍在收意见」与「没有新变化，已到可认领时刻」。[时钟与重放用例](../../tests/test_review_batches.py#L143-L197)直接推进测试时钟，不需要让测试进程真的等 75 秒。
+**时间线：重启、重复投递和真正的编辑。** 假设使用默认 75 秒窗口，第一条普通评论在 12:00:00 入库。服务重启后重新连接同一数据库，12:00:30 扫描仍领不到；12:01:16 再扫描，若没有新的有效输入且 Flow 仍符合条件，可以领到一批，再扫一次不会领到第二批。假如第 60 秒只是重送相同正文，原截止时间不变。由此可以区分「不够安静，仍在收意见」与「没有新变化，已到可认领时刻」。[时钟与重放用例](../../tests/test_review_batches.py)直接推进测试时钟，不需要让测试进程真的等 75 秒。
 
 批次一旦认领，control 不会就地改写清单。同一组测试先认领评论 101 的版本 1（`Add a bound.`），随后收到新正文 `Add an upper and lower bound.`，再收到新评论 102。即使合批窗口已经过去，第一批仍在处理时也领不到第二批。第一批按原清单完成后，下一批恰好含 `(101, 2)`、`(102, 1)`；老批次里仍能读到原句。若排查时只用评论 URL 搜索，两个版本会指向同一个页面，必须连同批次 ID 和本地版本号比对。
 
 空的 Request Changes 是另一条路径。假设有资格的审查者提交 review 却只在行上写了意见，review 正文可以是空串。只收到提交信号时，control 不会派一个没有指令的编码任务；行内意见到达并过了短窗口后，批次策略才生成带实际要求的 CODING。查看 `test_empty_request_changes_waits_for_inline_then_bypasses_judge` 可以核对：收到 inline 后推进 16 秒，只得到一个 Job，指令包含原意见 `Add a bound`。普通用户在讨论里打出同样的词，仍走 Judge；两种路径由事件、动作和作者决定。
 
-## B.2 冻结批次与任务协议
+### B.2 冻结批次与任务协议
 
 对普通讨论，[上下文构建器](../../app/controler/review/context.py)把已选反馈、PR 标题与正文、来源和目标提交放入快照。只有 inline 反馈会补读关联线程，沿用评论自带的文件路径和 diff 片段；不会把整个仓库 diff、原 Issue 或其他线程全部送给 Judge。每组最多 60 项、每项最多 4,000 字符、快照最多 96,000 个 JSON 字节。相关证据不完整时可停在 `wait`；没有代码片段不妨碍 worker 查仓库回答问题。[上下文边界测试](../../tests/test_review_context.py)
 
@@ -66,11 +70,15 @@ Judge 交回的结构化判定 [`TriageVerdict`](../../app/domain/models.py) 包
 
 **快照里看得到什么？** [相关线程用例](../../tests/test_review_context.py)验证当前反馈带路径、片段和原提交 ID，相关讨论只含编号 499。`files` 为空，`issue`、`task_content` 为 `None`，`ci` 为 `not-fetched`；代码没有请求完整文件列表或 Issue 正文。
 
-时间边界也适用于同一线程的旁证。冻结时知道评论 500，随后在 GitHub 读线程时看到 499、500、501。如果 501 在截止时间之后发布，上下文可以把 499 作为背景，保留 500 作为本轮输入，却不能绕过截止时间把 501 塞回背景。否则 Judge 会看见 worker 无权消费的意见。[截止时间用例](../../tests/test_review_context.py#L318-L336)分别断言 `feedback` 和 `discussions` 的 ID，检查的正是这个区别。
+时间边界也适用于同一线程的旁证。冻结时知道评论 500，随后在 GitHub 读线程时看到 499、500、501。如果 501 在截止时间之后发布，上下文可以把 499 作为背景，保留 500 作为本轮输入，却不能绕过截止时间把 501 塞回背景。否则 Judge 会看见 worker 无权消费的意见。[截止时间用例](../../tests/test_review_context.py)分别断言 `feedback` 和 `discussions` 的 ID，检查的正是这个区别。
 
 自动评审派发时，控制端将原任务、上次摘要、评审快照、反馈版本与本轮要求渲染为 `task_content` 文本。用户在控制台继续原会话时，只追加本轮要求和本轮图片。回复评审中的提问会保留反馈版本和快照，失败重试仍可恢复已派发的任务。worker 从任务的 `purpose`、`pr_number`、`resume_session_id` 和目标分支确定执行方式。批次所有权和可消费版本由 control 按 job 保存。[提示词构建](../../app/contracts/turn_content.py) · [派发](../../app/controler/workflow/revisions.py)
 
-## B.3 判定与反馈消费
+## 谁决定是否改代码
+
+[判定流程](../../app/controler/review/triage.py)把推理结果交给工作流。要检查普通讨论为什么没有触发修改，先看判定，再看是否有权消费这一版反馈。
+
+### B.3 判定与反馈消费
 
 | 判断 | 对这一批反馈做什么 |
 |---|---|
@@ -81,7 +89,7 @@ Judge 交回的结构化判定 [`TriageVerdict`](../../app/domain/models.py) 包
 
 先区分「还需要证据」和「推理服务没有返回」。遇到证据不全、非法输出或不可恢复的配置错误，Judge 可以留下等待决定；遇到可恢复的推理错误或后端不可用，Judge 把错误交回 Job 调度，批次保留待判定。推理存储保存每次调用的派发次数与总期限，重启不会刷新预算。Control 不会把这类运行故障当成答案发给审查者。
 
-谁把「请改成可配置」变成编码任务？[JobCoordinator.triage](../../app/controler/workflow/coordinator.py#L79-L135) 先在 Flow 锁内确认批次仍有效并冻结上下文，再在锁外调用 [ReviewJudge.triage(context)](../../app/controler/review/judge.py#L47)。返回的 `JudgeDecision` 带上下文摘要，只能用于这份快照。若判为 `revise` 且达到阈值，协调器先复读 PR，再次加锁确认批次和基线：基线已变就撤销旧上下文；仍匹配才在**同一事务**记录决定、创建含 `batch_id` 和指令的 CODING Job，并把批次关联到它。推理尚未返回时，[运行时](../../app/controler/runtime.py#L270-L289)先处理其他批次，下轮继续查询。
+谁把「请改成可配置」变成编码任务？[JobCoordinator.triage](../../app/controler/workflow/coordinator.py#L89) 委托给[评审流程](../../app/controler/review/triage.py)，后者 先在 Flow 锁内确认批次仍有效并冻结上下文，再在锁外调用 [ReviewJudge.triage(context)](../../app/controler/review/judge.py)。返回的 `JudgeDecision` 带上下文摘要，只能用于这份快照。若判为 `revise` 且达到阈值，协调器先复读 PR，再次加锁确认批次和基线：基线已变就撤销旧上下文；仍匹配才在**同一事务**记录决定、创建含 `batch_id` 和指令的 CODING Job，并把批次关联到它。推理尚未返回时，[运行时](../../app/controler/runtime.py)先处理其他批次，下轮继续查询。
 
 可将下列判定作为控制样本，假设 PR 仍开放、基线匹配、选中证据完整，阈值取默认值。`instruction` 描述 worker 应去做什么；`reason` 描述选择这条路径的依据，两者不要混写：
 
@@ -111,7 +119,7 @@ Judge 交回的结构化判定 [`TriageVerdict`](../../app/domain/models.py) 包
 
 回答问题时，worker 比较会话前后的本地提交，control 确认原 PR 仍开放。改码时，worker 只读取远端基线，保留工作区内尚未完成的修改，由 agent 决定怎样整合远端。上次交付为 A、同事推送 B 时，本轮可以交付 B 或它的后代 C。只有 C 表示分支相对轮首有新提交。每轮都审核结果；有待处理意见时保留反馈，全部处理且产生新提交时按既有策略请求复审。[提交核验](../../app/worker/workspace/vcs.py) · [结果处理](../../app/controler/workflow/revisions.py)
 
-### 回复到哪里，什么时候能解决线程
+## 如何核对回复和线程
 
 Control 把核验事实、待发布的说明和处理依据冻结成 `ResultPlan`。[说明规划器](../../app/controler/review/resolution.py)为讨论区和 review 正文生成带来源链接的 PR 讨论区回复；对于同一 inline 线程，规划器合并说明，指定**根评论的数据库 ID** 作为回复对象。如果无法唯一定位线程，control 保留相关反馈。`addressed` 是 worker 对某版本的声明，消费反馈是 control 的本地决定，`resolved` 则是 GitHub 上整条线程的状态。
 
@@ -119,13 +127,17 @@ Control 把核验事实、待发布的说明和处理依据冻结成 `ResultPlan
 
 在 `CodingOutput` 示例中，control 确认已发布评论 501 的说明后，可以消费对应版本。评论 502 仍待确认兼容期限，因此即使代码已经推送，control 也不请求复审。空 review 正文可以作为元数据随成功结果消费。只有本轮确有新提交、未决项已清且所需线程处理已确认，control 才准备复审通知；发送前还要检查后到反馈及 PR 是否仍匹配。
 
-**单项说明怎样影响整条线程？** 假设一条完整线程只有两条人类评论 1、2，以及一条 bot 回复 3。`covered_thread(thread, addressed)` 要求至少找到一条人类评论，并为每一条找到匹配的已处理 inline 版本。若清单含 1、2 的精确版本，覆盖判定为真；漏掉 2、2 的正文后来改过、误传同号 review 正文，或线程只读到第一页且标为不完整，判定均为假。bot 自己的回复不会制造一条新的人工义务。即使 GitHub 把线程显示为 `outdated` 或已经人工解决，漏掉 2 仍然不能通过检查。[线程覆盖用例](../../tests/test_review_resolution.py#L30-L54)覆盖这些反例。通过覆盖检查只证明版本吻合，真正执行和确认 resolve 还需前述步骤。
+**单项说明怎样影响整条线程？** 假设一条完整线程只有两条人类评论 1、2，以及一条 bot 回复 3。`covered_thread(thread, addressed)` 要求至少找到一条人类评论，并为每一条找到匹配的已处理 inline 版本。若清单含 1、2 的精确版本，覆盖判定为真；漏掉 2、2 的正文后来改过、误传同号 review 正文，或线程只读到第一页且标为不完整，判定均为假。bot 自己的回复不会制造一条新的人工义务。即使 GitHub 把线程显示为 `outdated` 或已经人工解决，漏掉 2 仍然不能通过检查。[线程覆盖用例](../../tests/test_review_resolution.py)覆盖这些反例。通过覆盖检查只证明版本吻合，真正执行和确认 resolve 还需前述步骤。
 
-还可以在 worker 的示例结果上做两个对照。第一，把 `item_id: 17` 留着但改成另一个 `comment_id`，control 无法把说明绑定到原反馈，结果失败；预期不发评论、不请求复审，待处理清单仍含原版本。第二，保留完全有效的 `addressed`，只在 `input_request` 留下问题。此时 control 可以确认代码和所处理的版本，交付 SHA 也可以更新，但批次仍为 `waiting`。待处理版本列表甚至可能已空：等待的是额外澄清，不能只凭「列表长度为零」请求 reviewer。[部分交付与错误引用用例](../../tests/test_revision_delivery.py#L916-L973)分别检查 Job、批次、交付记录和远端写入。
+还可以在 worker 的示例结果上做两个对照。第一，把 `item_id: 17` 留着但改成另一个 `comment_id`，control 无法把说明绑定到原反馈，结果失败；预期不发评论、不请求复审，待处理清单仍含原版本。第二，保留完全有效的 `addressed`，只在 `input_request` 留下问题。此时 control 可以确认代码和所处理的版本，交付 SHA 也可以更新，但批次仍为 `waiting`。待处理版本列表甚至可能已空：等待的是额外澄清，不能只凭「列表长度为零」请求 reviewer。[部分交付与错误引用用例](../../tests/test_revision_delivery.py)分别检查 Job、批次、交付记录和远端写入。
 
-结果处理器将**已收件的 Job** 交给 [verify_revision_result](../../app/controler/workflow/revisions.py#L179-L226)，在数据库事务外读取 GitHub。返回错误文字表示具体哪项核验失败；`None` 表示本步没有报告错误，也可能是计划已冻结或 Job 已过时，不能据此消费评论。GitHub 暂时不可读时，核验器保存下次核验时间并抛出 `ResultPending`；由 [ResultApplication 的恢复循环](../../app/controler/workflow/results.py#L192-L232)续办同一结果。核验返回后，处理器在事务中锁住 Flow 和 Job、按结果摘要保存或复用计划；提交后才按计划向 GitHub 写回复。
+结果处理器将**已收件的 Job** 交给 [verify_revision_result](../../app/controler/workflow/revisions.py)，在数据库事务外读取 GitHub。返回错误文字表示具体哪项核验失败；`None` 表示本步没有报告错误，也可能是计划已冻结或 Job 已过时，不能据此消费评论。GitHub 暂时不可读时，核验器保存下次核验时间并抛出 `ResultPending`；由 [ResultApplication 的恢复循环](../../app/controler/workflow/results.py)续办同一结果。核验返回后，处理器在事务中锁住 Flow 和 Job、按结果摘要保存或复用计划；提交后才按计划向 GitHub 写回复。
 
-## B.5 取消、重试与恢复
+## 迟迟没有更新时
+
+先找最后一个已经提交的事实。判定、执行和发布分别有自己的恢复入口。
+
+### B.5 取消、重试与恢复
 
 **接续未完成的工作。** 重试说明随本轮文本下发。worker 续接原会话，保留本地现场。已绑定会话无法恢复时返回失败原因，换会话需要另开 attempt。[执行与恢复](../../app/worker/execution/executor.py)
 
@@ -133,9 +145,9 @@ Control 把核验事实、待发布的说明和处理依据冻结成 `ResultPlan
 
 **取消，看原 worker 是否确认停止。** Control 停用待处理批次和排队任务，向仍在执行的 worker 发持久停止请求；确认前保留绑定。已取消的任务不能靠重放旧结果补发通知。[停止确认](../operations/cancel-drain.md#停止确认) · [取消与结果恢复测试](../../tests/test_revision_recovery.py)
 
-**为什么「重试」要区分明确拒绝和结果未知？** 设想结果计划的最后一步是请求 reviewer，GitHub 明确返回 422，客户端能确认请求被拒绝。恢复用例要求 Flow 进入阻塞，保留已经核验的修订、写入记录和错误；服务重启也不能凭空把这一步确认成功。修复 reviewer 配置并显式重试时，处理器可以针对明确失败的步骤续办。反之，如果发送说明后连接断开，系统连评论是否已经出现都不知道，记录的写入状态是 `UNCERTAIN`。此时显式重试 Flow 也不会把那次写入变回「从未尝试」；应先找远端回执，以免同一线程收到两条说明。[未知写入用例](../../tests/test_revision_recovery.py#L589-L608)同时检查了写入状态和结果尚未应用的事实。
+**为什么「重试」要区分明确拒绝和结果未知？** 设想结果计划的最后一步是请求 reviewer，GitHub 明确返回 422，客户端能确认请求被拒绝。恢复用例要求 Flow 进入阻塞，保留已经核验的修订、写入记录和错误；服务重启也不能凭空把这一步确认成功。修复 reviewer 配置并显式重试时，处理器可以针对明确失败的步骤续办。反之，如果发送说明后连接断开，系统连评论是否已经出现都不知道，记录的写入状态是 `UNCERTAIN`。此时显式重试 Flow 也不会把那次写入变回「从未尝试」；应先找远端回执，以免同一线程收到两条说明。[未知写入用例](../../tests/test_revision_recovery.py)同时检查了写入状态和结果尚未应用的事实。
 
-## B.6 参数与验证
+### B.6 参数与验证
 
 以下是[服务端配置](../../app/controler/config.py)和[worker 配置](../../app/worker/config.py)的默认值。窗口、预算、空闲超时解决的是不同问题，调大其中一个不会给另外两项续期。
 
@@ -144,13 +156,29 @@ Control 把核验事实、待发布的说明和处理依据冻结成 `ResultPlan
 | `AGENTFLOW_SETTLE_SECONDS` / `AGENTFLOW_SUBMIT_GRACE_SECONDS` | 75 / 15 秒。普通讨论的静默窗口，以及提交 review 后留给同批意见的短窗口。 |
 | `AGENTFLOW_WORKER_SWEEP_INTERVAL` | 5 秒。周期扫描已持久化的截止时间，到点不代表模型已开工。 |
 | `AGENTFLOW_CONFIDENCE_THRESHOLD` | 0.6。用于 Judge 判 `revise`。 |
-| `AGENTFLOW_MAX_CODING_CYCLES` | 500。每个 attempt 单独计数；答疑和改代码共用额度，新建的重试任务也在 `Started` 时计一次。 |
+| `AGENTFLOW_MAX_REVISION_CYCLES` | 500。每个 Attempt 单独计数。只有延续已有 PR 的作业才计入。答疑与改代码共用额度，重试作业首次[确认启动](../../app/persistence/assignments.py#L411)时再计一次。 |
 | `AGENTFLOW_JUDGE_MODEL` / `AGENTFLOW_JUDGE_API_KEY` / `AGENTFLOW_JUDGE_API_BASE` | 默认不配置；模型、凭据和可选的 API 地址供 control 托管的 bub 推理 worker 使用。没有合适的 bub 时，可由具备推理能力的普通 worker 在独立会话处理。[推理调度](../../app/domain/inference_policy.py) |
 | `AGENTFLOW_JUDGE_TIMEOUT_SECONDS` | 60 秒。一次推理调用的总预算，含排队、最多三次授权派发、通信和退避。 |
 | `AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS` / `AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS` | 均为 1,200 秒。编码进程连续无新 stdout/stderr 输出的空闲时限；有进度输出的长任务可超过该时长。 |
 
-**达到上限会怎样？** [最初的设计](../plan/m0.md)用轮数上限防止评审和修订无限循环。默认允许第 500 轮运行；同一 attempt 申请第 501 轮时，[服务端会在 worker 开始前阻塞 Flow](../../app/controler/workflow/revisions.py)。已有部署若显式设置了 `AGENTFLOW_MAX_CODING_CYCLES=20`，仍按 20 轮执行；改为 `500` 或移除该变量并重启服务后，新上限生效。设为 0 会阻止第一轮修订。
+**达到上限会怎样？** [最初的设计](../plan/m0.md)用轮数上限防止评审和修订无限循环。默认允许第 500 轮运行；同一 attempt 申请第 501 轮时，[协调器会在派发给 Worker 前阻塞 Flow](../../app/controler/workflow/coordinator.py#L309)。已有部署若显式设置了 `AGENTFLOW_MAX_REVISION_CYCLES=20`，仍按 20 轮执行；改为 `500` 或移除该变量并重启服务后，新上限生效。设为 0 会阻止第一轮修订。
 
-核对一次「修订次数多了一次」时，先按 attempt 找 `Started`，不要数评论、批次或响应包。[计数原子性用例](../../tests/test_revision_recovery.py#L275-L286)在事务里接受 `Started` 后模拟崩溃，回滚后次数为 0，Job 的 `started_at` 也为空。再接受同一任务的开始消息才记 1；相同消息重复到达时返回未再次启动，次数仍是 1。这能区分三种现场：准备阶段重试消耗的是准备窗口，编码真正开始消耗修订次数，核验或通知恢复则继续处理既有结果。
+核对一次「修订次数多了一次」时，先按 attempt 找 `Started`，不要数评论、批次或响应包。[计数原子性用例](../../tests/test_revision_recovery.py)在事务里接受 `Started` 后模拟崩溃，回滚后次数为 0，Job 的 `started_at` 也为空。再接受同一任务的开始消息才记 1；相同消息重复到达时返回未再次启动，次数仍是 1。这能区分三种现场：准备阶段重试消耗的是准备窗口，编码真正开始消耗修订次数，核验或通知恢复则继续处理既有结果。
 
 观察一次评审可以依次记下：**评论类别、ID 和版本 → 批次与截止时间 → 判定与 Job 的 purpose → 实际基线和结果 → 说明及线程回执**。批次在等安静窗口时先核对截止时间；Judge 判为 `wait` 时看判定的 `reason`；worker 已经完成时查看结果和远端写入回执。
+
+若 PR 已关闭或合并，先核对[当前轮次](../plan/flow-attempt-lifecycle.md)。若外部写入结果不明，先读远端已有回复和本地回执，再判断能否重试。
+
+## 如何验证
+
+在仓库根目录按[本地验证说明](../verification/README.md)配置独立测试库。检查输出中的跳过原因，确认目标场景实际执行。
+
+```sh
+uv run pytest -q -rs tests/test_review_batches.py tests/test_control_triage.py tests/test_review_resolution.py tests/test_reconcile_feedback.py
+```
+
+修改评论、重复投递和事务回滚应当分别可见。重点检查旧版本不会消费新内容，且重复处理不会再创建一项修订。
+
+## 历史依据
+
+[重写前的说明](https://github.com/b1indsight/agentflow/blob/870a9bf35d6f2f4883f3f31d0f88108d96477d3b/docs/architecture/review-loop.md)

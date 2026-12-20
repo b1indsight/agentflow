@@ -1,38 +1,74 @@
-# 整体测试整理
+# 怎样合并测试，又能定位是哪一步出了错？
 
-[原始需求](https://ampcode.com/threads/T-01a1ced6-76ec-73e7-bdd4-bf05dcbb0875) · [测试精简的基准、验收示例与取舍](https://github.com/b1indsight/agentflow/blob/7af2bbe2fc5af827487857f18803dbc8f272c6c1/docs/plan/test-consolidation.md#2026-12-18精简-python-测试并将全量耗时减半提案)
+同一次 `flow.open_pr` 调用，第一次读取远端分支失败，第二次读取成功。随后 Worker 重发原请求。测试里两次出现「远端一共读取了两次」，能删掉一个吗？
 
-## 目标与范围
+要看检查发生在什么时候。第一次检查限制了 SDK 的重试次数，第二次检查证明控制端复用了已有回执。如果只检查最后的总数，就分不清请求是在重试时发出的，还是在重放时多发的。[完整场景](../../tests/test_flow_tools.py#L169-L215)保留了这两个观察点。
 
-将重复准备和独有断言移到能观察同一行为的现有场景。只调整测试和验证记录，保持产品接口、运行依赖、数据库结构、CI 选例和默认运行方式不变。仅当入口、触发条件和预期结果一致时才合并。不同故障窗口可以共享准备流程，仍需能单独定位失败。
+## 按职责合并测试
 
-## Worker 与模型输出
+文件按被验证的操作归组。只有入口、触发条件和预期结果都相同，才把重复用例收成一个。相同准备步骤可以共用，不同的失败时机仍要能单独复现。
 
-| 整理对象 | 承接场景与预期 |
-| --- | --- |
-| Amp 模型选项与工作区准备的组合 | [Amp 驱动](../../tests/test_amp_driver.py)分别为启动、续聊准备一次完整工作区。启动传入指定模型和推理强度，续聊忽略这两项覆盖。无推理强度时，单独检查默认模式与显式模型互斥。缺失线程的诊断、非法 ID、主机信任各自验证，后两项必须在启动进程前拒绝。 |
-| 默认续聊和 JSON 解析 | [原生推理](../../tests/test_native_inference.py)检查默认 Amp 续聊不传模式、模型或强度。文件和内存 schema 共用严格 JSON 解析路径，每种输入都保留成功、失败和文件归属检查。 |
-| 单独构造推送凭证 | [GitHub 签发](../../tests/test_github_client.py)用模拟的 GitHub 响应取得限定仓库的凭证。调用方能读取原令牌，打印对象和序列化 JSON 都不能包含令牌。 |
-| 直接读取模型 schema | [交付结果校验](../../tests/test_revision_delivery.py)核对模型必填字段为 `summary`、`addressed`、`deferred`，拒绝多余字段。另在 [Worker 启动](../../tests/test_worker_executor.py)时读取实际交给代理的文件，其中可空的 `input_request` 也必须出现。 |
-| 模拟 Git 成功和 jj 不可用 | [Worker 凭证过期后续跑](../../tests/test_worker_executor.py)通过本地 Git 推送和 MCP 交付验证发现的后端、分支、提交、远端和回执 SHA。保留新提交与初始基线及未完成提交不同的断言。 |
+例如，读取分支时，HTTP 状态决定是否重试，成功响应中的 SHA 长度影响[分支解析](../../app/github/repositories.py)。两项判断发生在不同阶段，因此用两组输入覆盖它们。
 
-例如，同一个 Amp 线程续聊时，即使请求显式给出模型和强度，命令仍以 `threads continue` 和原线程 ID 开头，且不包含 `--mode`、`--model` 或 `--effort`。若错误地保留任一覆盖，续聊场景应失败。仅测试参数构造函数无法验证实际传给进程的命令。
+| 首次响应 | 重试成功后 | 重放同一调用后 |
+| --- | --- | --- |
+| 503 | 等待一次，保存完整的 40 位 SHA 和工具回执 | 返回同一结果，远端读取总数仍为两次 |
+| 429 | 等待一次，保存完整的 64 位 SHA 和工具回执 | 仍关联原请求，回复有新的消息 ID，远端读取总数仍为两次 |
+
+如果以后重试策略依赖 SHA 格式，应恢复交叉组合。远端持续限流时没有成功回执，另用[限流测试](../../tests/test_flow_tools.py#L217)检查调用方拿到的重试信息。
+
+### 全套测试的归属
+
+| 遇到的问题 | 从哪个测试开始 | 关键判断 |
+| --- | --- | --- |
+| 工具调用成功，终态消息却缺失回执 | [消息协议](../../tests/test_protocol.py#L497) | 准备完成和已开 PR 两种回执都能随消息往返。历史入库格式另查[持久化回执](../../tests/test_receipts.py)。 |
+| 添加标签覆盖了用户标签 | [GitHub 客户端](../../tests/test_github_client.py#L655) | 使用增量请求。删除返回 404 时还要确认目标可见、标签确实不存在。 |
+| 续读评论时漏掉下一条线程 | [GitHub 反馈读取](../../tests/test_github_feedback.py#L172) | 内层评论和外层线程分别使用自己的游标，续读后原页保持不变。 |
+| 迟到的页面覆盖了更新的 Webhook | [反馈对账](../../tests/test_reconcile_feedback.py#L160) | 分别验证普通评论和线程评论。写入失败时数据与进度一起回滚，重启后从[已提交的位置](../../tests/test_reconcile_feedback.py#L538)继续。 |
+| 判断完成后重复派发修订 | [评审决策](../../tests/test_control_triage.py#L225) | 批次更新和任务创建一起提交。中断后重试只能生成一项工作。 |
+| PR 重开后旧评审又触发编码 | [PR 生命周期](../../tests/test_pr_lifecycle.py#L579) | 失效的评审信号跨批次、跨重启仍保持失效。 |
+| 重启后提前核验结果 | [修订恢复](../../tests/test_revision_recovery.py#L783) | 保留远端给出的等待期限。结果核验与派发前准备分别计数。 |
+| 会话翻页漏记录或读错 Worker | [单会话读取](../../tests/test_conversation_history.py#L539)与[跨 Worker 查询](../../tests/test_conversation_proxy.py#L339) | 读取器检查游标和字节预算，控制端根据每轮任务的归属选择 Worker。 |
+| 旧执行器还在写文件，新任务就接管了目录 | [工作区交接](../../tests/test_workspace_inventory.py#L581) | 必须等待旧写入停止。仅缺结果或停止回执时，单独判断是否可以交接。 |
+| 控制端升级后同一任务跑了两次 | [远程执行](../../tests/test_remote_e2e.py#L845) | 原 Worker 重连，原任务只完成一次。 |
+
+### Worker 与模型输出
+
+启动和续聊共用工作区准备，但命令行参数不同。[Amp 驱动测试](../../tests/test_amp_driver.py#L145)检查实际启动命令。续聊沿用原线程，不能把新的模型或推理强度传给已有线程。[非法线程 ID](../../tests/test_amp_driver.py#L362)必须在启动子进程之前被拒绝。
+
+[交付结果](../../tests/test_revision_delivery.py)和 [Worker 启动](../../tests/test_worker_executor.py)分别检查业务模型与交给代理的文件。即使两处都出现 `input_request`，仍要区分字段是否必须出现和字段值是否允许为空。
 
 ## 流程与隔离
 
-- [初始交付](../../tests/conftest.py)、修订和结果恢复共享真实 PostgreSQL 准备流程。工具回执、结果提交、应用和 ACK 分阶段验证。保留事务回滚、并发领取、跨 Flow 隔离、过期授权、迟到结果和[账本核验](../architecture/flow-ledger.md)。
-- [双端执行](../../tests/test_remote_e2e.py)使用实际运行时、仓储、工作区和通信流程。仅在外部 GitHub、编码代理、时钟、并发暂停与故障边界替换依赖。保留断线重连、进程重启、停止回执、归档后迟到合并及重复通知的独立场景。
-- [本地验证](../verification/README.md)使用独立数据库、Git 和 jj。通过临时故障确认关键断言能发现回归。仅增加并行度或跳过测试不能减少重复工作，共享可写数据库或远端还会引入执行顺序依赖。
+共享可写数据库或远端会让结果取决于执行顺序。数据库测试逐例建立独立 schema，连接关闭后再核对[账本](../architecture/flow-ledger.md)。需要写入仓库时使用隔离副本，工作区交接仍实际执行 Git 和 jj。外部代理、远端失败和等待时间可以在对应边界模拟。
 
-按执行成本拆分纯输入校验与需要真实服务的断言。保留原有的生产接口、部署检查和默认选例方式。以下场景由同一组测试承接。
+纯输入校验不应为了复用数据而启动服务。反过来，[创建失败时的事务回滚](../../tests/test_workflow_transactions.py)和[多个 Flow 的并发恢复](../../tests/test_recovery_concurrency.py)必须观察真实提交结果。前端组件、浏览器、部署和在线测试继续使用各自的运行环境。
 
-| 合并的场景 | 保留的验证 |
-| --- | --- |
-| [设置和创建请求](../../tests/test_console_api.py)、[分支命名](../../tests/test_coordinator.py) | 模型、工具模型和分支格式分别校验。HTTP 仍连续验证拒绝后版本不变、合法写入和旧版本冲突，任务执行仍验证命名失败不会派发编码。 |
-| [创建事务](../../tests/test_workflow_transactions.py)、[结果恢复](../../tests/test_recovery_concurrency.py) | Issue 和直接任务首次入队失败都回滚 Flow 和 Attempt。同一结果只应用一次，阻塞时另一条 Flow 能完成。 |
-| [评审路由](../../tests/test_review_batches.py)、[GitHub 分页](../../tests/test_github_client.py)、[工具调用](../../tests/test_flow_tools.py) | 区分提及、授权和评审动作。文件和评论分别核对分页参数及完整内容。错误参数和过期分配返回各自的错误，且都不能预留调用。 |
-| [Worker 根目录和推理](../../tests/test_worker_runtime.py)、[历史读取](../../tests/test_conversation_e2e.py) | 同目录互斥、不同目录独立及重启身份检查在一次交接中验证。连续推理检查覆盖值不会污染默认值。各后端保留真实读取路径，执行阶段分别阻塞，慢导出独立验证。 |
+## 如何验证
 
-修订交付、远端执行和首次编码复用已提交的仓库内容，写入前复制本地仓库与远端并重定向 origin。只读答复从尚未配置机器人身份的副本开始，继续验证答复没有改写 Git 配置。工作区交接仍实际执行 Git 和 jj 操作。数据库仅复用管理连接，逐例建独立模式，应用连接关闭后再核验账本。
+按[本地验证说明](../verification/README.md)配置独立的 `AGENTFLOW_TEST_DATABASE_URL`。不配置时，数据库场景会跳过。以下命令从仓库根目录运行。
 
-安装测试按发行包排除项准备文件。重复的命令行脚本通过当前解释器启动，仍使用真实管道和进程组。涉及真实 MCP 请求的测试保留网络收发，只缩短服务器轮询和退出等待。镜像更新复用进程内的列检查入口，保持真实 PostgreSQL 权限和候选 DDL 检查。
+```sh
+uv run pytest --collect-only -q
+uv run pytest -q -rs \
+  tests/test_flow_tools.py::test_open_pr_ref_recovers_within_the_same_tool_call \
+  tests/test_reconcile_feedback.py::test_page_and_cursor_commit_atomically \
+  tests/test_reconcile_feedback.py::test_slow_same_second_page_cannot_overwrite_webhook
+uv run pytest -q -rs
+```
+
+第二条命令分别检查两种远端响应、两类页面的事务回滚，以及两类页面在评论被修改或删除后的表现。检查收集清单时，把原用例对应到新文件、测试名和参数。仅对比总数无法发现同名函数覆盖或不同场景被误合并。
+
+## 从用户看到的异常追到测试
+
+以「旧 Worker 离线，为什么还能看到新消息」为例。
+
+1. 在[会话走查](../feature-walkthroughs/conversation.md)中区分当前页为空和历史有缺口。
+2. 对照[会话 API](../architecture/conversation-api.md)，检查缺口、游标和末尾 Worker 的可用性。
+3. 在[跨 Worker 测试](../../tests/test_conversation_proxy.py)里分别让旧端和末端离线。如果只有单条请求失败，再看[消息往返示例](session-event-architecture.md)与[历史读取器](../../tests/test_conversation_history.py)。
+
+查其他问题时，可以从[交付图](../architecture/diagram.html)确定负责状态的组件，再用上表定位测试。
+
+## 历史依据
+
+[配套文档的重写范围](https://github.com/b1indsight/agentflow/blob/870a9bf35d6f2f4883f3f31d0f88108d96477d3b/docs/plan/test-consolidation.md#配套文档的重写范围) · [原始需求](https://ampcode.com/threads/T-01a1ced6-76ec-73e7-bdd4-bf05dcbb0875) · [早期测试精简方案](https://github.com/b1indsight/agentflow/blob/7af2bbe2fc5af827487857f18803dbc8f272c6c1/docs/plan/test-consolidation.md) · [重写前的场景与取舍](https://github.com/b1indsight/agentflow/blob/e92739300d2ce60c563393cd024546b79f3d9d9e/docs/plan/test-consolidation.md)

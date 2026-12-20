@@ -1,15 +1,13 @@
-
-from app.github import repositories as repo_api
-from app.persistence.jobs import JobStore
-from tests.test_review_batches import settle
-
 """PostgreSQL crash and replay boundaries for verified revisions."""
 
-from datetime import UTC, datetime
+import asyncio
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import pytest
 from psycopg.types.json import Jsonb
 
@@ -23,12 +21,25 @@ from app.controler.workflow.lifecycle import prove_reopen
 from app.controler.workflow.revisions import verify_revision_result
 from app.domain import models
 from app.domain.review_models import FeedbackUpdate
+from app.github import repositories as repo_api
 from app.persistence.activity import AgentInputStore
+from app.persistence.console import ConsoleStore
+from app.persistence.jobs import JobStore
+from app.persistence.store import Store
 from tests.flow_fixtures import PNG_IMAGE, sql_exec, sql_one
-from tests.github import RecordingGitHub, record_call
+from tests.github import (
+    NATIVE_FETCH_REF,
+    NATIVE_PULL_REQUEST_REFETCH,
+    RecordingGitHub,
+    github_settings,
+    install_client,
+    mock_sdk,
+    record_call,
+)
 from tests.review_memory import judge_decision
 from tests.test_coordinator import apply_result, coordinator
 from tests.test_merge import route_merge
+from tests.test_review_batches import settle
 from tests.test_revision_delivery import revision_output, verified_result
 from tests.workspace_fixtures import register_worker, report_settled
 
@@ -95,6 +106,12 @@ async def pending_revision(store, revision_resources, request, delivered_revisio
     return flow, job, task, github, subject
 
 
+def start_revision(store, pending_revision):
+    _, job, task, _, subject = pending_revision
+    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
+    subject.mark_started(job, "worker-a")
+
+
 def accept(store, job, result):
     terminal = Succeeded(job_id=job.id, assignment_token="token", result=result)
     return store.assignments.record_assignment_result(job.id, "worker-a", "token", "epoch", terminal)
@@ -110,8 +127,7 @@ async def test_external_updates_use_fetched_baseline_without_claiming_external_w
     assert task.previous_head_sha == "baseline"
     assert task.base_branch == "release"
     assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_revision(store, pending_revision)
 
     async def compare(repo, base, head):
         return (base, head) == ("fetched", "revision")
@@ -141,8 +157,7 @@ async def test_answer_uses_fresh_pr_without_adopting_external_delivery(store, pe
     flow, job, task, github, subject = pending_revision
     before = store.attempts.get_delivery(flow.id)
     assert task.purpose == "answer" and task.previous_head_sha == "baseline"
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_revision(store, pending_revision)
     item, = store.reviews.for_job(job).feedback
     result = verified_result(task, commit_sha="local-working-copy", remote_sha=None, branch=None,
         output=revision_output(addressed=[models.AddressedComment(
@@ -222,8 +237,7 @@ async def test_changed_pr_rebuilds_judge_context_before_unstarted_revision(store
 @pytest.mark.parametrize("baseline", [None, "unrelated"])
 async def test_current_revision_requires_actual_baseline_evidence(store, pending_revision, baseline):
     flow, job, task, github, subject = pending_revision
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_revision(store, pending_revision)
     github.sha = "revision"
     result = verified_result(task, baseline_sha=baseline, commit_sha=github.sha, remote_sha=github.sha)
     assert accept(store, job, result) == "pending"
@@ -248,8 +262,7 @@ def test_started_and_revision_budget_commit_atomically(store, pending_revision):
 
 async def test_result_commit_failure_replays_facts_without_new_execution(store, pending_revision, monkeypatch):
     flow, job, task, github, subject = pending_revision
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_revision(store, pending_revision)
     item = store.reviews.for_job(job).feedback[0]
     output = revision_output(addressed=[models.AddressedComment(item_id=item.item_id, version=item.version,
                                                          comment_id=item.github_id, note="Fixed")])
@@ -308,8 +321,7 @@ async def test_cancel_during_remote_verification_prevents_effects_and_commit(
     store, service, pending_revision, monkeypatch,
 ):
     flow, job, task, github, subject = pending_revision
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_revision(store, pending_revision)
     assert accept(store, job, verified_result(task)) == "pending"
     original = repo_api.fetch_ref
 
@@ -346,8 +358,7 @@ async def test_failed_revision_retry_retains_repo_and_consumes_a_new_cycle(store
     batch = store.reviews.for_job(job)
     repo = gh.Repository(github.installation(flow.installation_id), flow.repo)
     store.reviews.freeze_context(batch, await build_review_context(repo, flow, batch, task.pr_number))
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_revision(store, pending_revision)
     failed = verified_result(task, exit_code=65, failure_stage="push", failure_detail="not pushed")
     assert accept(store, job, failed) == "pending"
     assert await subject.results.apply(job.id) is models.JobState.FAILED
@@ -368,8 +379,7 @@ async def test_failed_revision_retry_retains_repo_and_consumes_a_new_cycle(store
 
 async def test_failed_revision_cannot_retry_coding_after_merge(store, service, pending_revision):
     flow, job, task, _, subject = pending_revision
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_revision(store, pending_revision)
     failed = verified_result(task, exit_code=65, failure_stage="push", failure_detail="not pushed")
     assert accept(store, job, failed) == "pending"
     assert await subject.results.apply(job.id) is models.JobState.FAILED
@@ -404,8 +414,7 @@ async def test_rejected_revision_notification_keeps_verified_result_recoverable(
     store, service, pending_revision, monkeypatch, transition,
 ):
     flow, job, task, github, subject = pending_revision
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_revision(store, pending_revision)
     item = store.reviews.for_job(job).feedback[0]
     output = revision_output(addressed=[models.AddressedComment(item_id=item.item_id, version=item.version,
                                                          comment_id=item.github_id, note="Fixed")])
@@ -537,8 +546,7 @@ async def test_uncertain_revision_notification_cannot_be_explicitly_resent(
     store, service, pending_revision, monkeypatch,
 ):
     flow, job, task, _github, subject = pending_revision
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_revision(store, pending_revision)
     assert accept(store, job, verified_result(task)) == "pending"
 
     async def unknown(*args, **kwargs):
@@ -562,8 +570,7 @@ async def test_durable_revision_recovery_and_reopen_keep_original_inbox(
     # Both ordinary recovery and a closed PR's late result must read old stored wire receipts,
     # while retaining the exact payload/digest that existing plans and effects reference.
     flow, job, task, github, subject = pending_revision
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_revision(store, pending_revision)
     github.sha = "revision" if retired else "baseline"
     result = verified_result(task, commit_sha=github.sha, remote_sha=github.sha)
     terminal = Succeeded(job_id=job.id, assignment_token="token", result=result)
@@ -771,3 +778,82 @@ async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(stor
     )) is models.JobState.DONE
     delivery = store.attempts.get_delivery(flow.id)
     assert delivery.pr_number == task.pr_number and delivery.head_sha == "updated"
+
+
+async def test_result_verification_honors_retry_after_across_restart(store, pending_revision, tmp_path, monkeypatch):
+    _, job, task, github, subject = pending_revision
+    accept(store, job, verified_result(task, commit_sha="revision", remote_sha="revision"))
+    calls = []
+
+    def limited(request):
+        calls.append(request)
+        return httpx.Response(429, json={"message": "rate limited"}, headers={"Retry-After": "600"})
+
+    app = gh.GitHubApp(github_settings(tmp_path))
+    install_client(monkeypatch, lambda _, **options: mock_sdk(limited, **options))
+    subject.results.effects.github = app
+    before = store.now()
+    with monkeypatch.context() as native:
+        native.setattr(gh.PullRequest, "refetch", NATIVE_PULL_REQUEST_REFETCH)
+        native.setattr(repo_api, "fetch_ref", NATIVE_FETCH_REF)
+        with pytest.raises(ResultPending):
+            await asyncio.wait_for(subject.results.apply(job.id), 1)
+    pending = store.jobs.get_job(job.id)
+    assert pending.verify_next_at >= before + timedelta(seconds=600)
+    assert pending.verify_failures == 1 and pending.prepare_failures == 0
+    assert len(calls) == 1
+    with closing(Store(store.database_url, clock=lambda: before + timedelta(seconds=599))) as restarted:
+        with pytest.raises(ResultPending):
+            await coordinator(restarted, app).results.apply(job.id)
+        assert len(calls) == 1
+        # At the deadline the original accepted result can finish without running a worker again.
+        monkeypatch.setattr(restarted._db, "_clock", lambda: pending.verify_next_at)
+        github.sha = "revision"
+        assert await coordinator(restarted, github).results.apply(job.id) is models.JobState.DONE
+        assert restarted.jobs.get_job(job.id).verify_next_at is None
+
+
+async def test_verification_recovery_publishes_before_github_write_backoff(store, pending_revision, monkeypatch):
+    # A delayed write leaves the result pending, so no job-finished event can clear the verification warning.
+    flow, job, task, github, subject = pending_revision
+    github.sha = "revision"
+    accept(store, job, verified_result(task, commit_sha="revision", remote_sha="revision"))
+    console = ConsoleStore(store.database)
+    pending = console.detail(flow.id)
+    with monkeypatch.context() as patch:
+        error = gh.GitHubError(gh.GitHubErrorKind.TRANSIENT, "verify")
+        patch.setattr(gh.PullRequest, "refetch", AsyncMock(side_effect=error))
+        with pytest.raises(ResultPending, match="verify"):
+            await subject.results.apply(job.id)
+    backoff = console.detail(flow.id)
+    assert backoff.state_version > pending.state_version and "结果校验暂时失败" in backoff.reason
+    # A new deadline while already backing off doesn't change the projection.
+    store.results.defer_verification(store.jobs.get_job(job.id), error)
+    assert console.detail(flow.id).state_version == backoff.state_version
+    deadline = store.jobs.get_job(job.id).verify_next_at
+    assert deadline is not None
+    monkeypatch.setattr(store.database, "_clock", lambda: deadline)
+
+    async def limited_comment(issue, body):
+        resumed = console.detail(flow.id)
+        assert resumed.state_version > backoff.state_version and "尚未完成校验与应用" in resumed.reason
+        raise gh.GitHubError(gh.GitHubErrorKind.RATE_LIMITED, "comment", request_rejected=True)
+
+    monkeypatch.setattr(gh.Issue, "comment", limited_comment)
+    with pytest.raises(ResultPending, match="comment"):
+        await subject.results.apply(job.id)
+    resumed_version = console.detail(flow.id).state_version
+    # Replaying the frozen plan while the write is deferred must not publish another transition.
+    with pytest.raises(ResultPending):
+        await subject.results.apply(job.id)
+    assert console.detail(flow.id).state_version == resumed_version
+
+
+async def test_permanent_verification_failure_is_applied_without_backoff(store, pending_revision, monkeypatch):
+    _, job, task, _, subject = pending_revision
+    accept(store, job, verified_result(task, commit_sha="revision", remote_sha="revision"))
+    error = gh.GitHubError(gh.GitHubErrorKind.PERMISSION, "verify", status_code=403)
+    monkeypatch.setattr(gh.PullRequest, "refetch", AsyncMock(side_effect=error))
+    assert await subject.results.apply(job.id) is models.JobState.FAILED
+    assert store.results.get_plan(job.id).error == str(error)
+    assert store.jobs.get_job(job.id).verify_next_at is None

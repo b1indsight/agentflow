@@ -1,3 +1,4 @@
+import base64
 import json
 import os
 import sys
@@ -13,6 +14,7 @@ from app.worker.agents.codex import history as codex_history
 from app.worker.agents.codex.rollout import CodexRollouts
 
 SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8c"
+OTHER = "019eac3b-a60c-7a93-a442-3718f660fc8d"
 AMP_SESSION = "T-019eac3b-a60c-7a93-a442-3718f660fc8c"
 
 
@@ -532,3 +534,32 @@ def test_amp_history_redacts_other_clients_access_tokens(monkeypatch, tmp_path) 
         assert page.items[1].content.arguments is not None
         assert json.loads(page.items[1].content.arguments) == redacted
         assert json.loads(page.items[2].content.text) == redacted
+
+
+def test_single_session_query_validates_before_reading(tmp_path, monkeypatch):
+    reader = codex_agent(tmp_path, monkeypatch)
+    path = rollout(tmp_path, [message("user", "first"), message("assistant", "second")])
+    query = HistoryQuery(session_id=SESSION, limit=1)
+    first = reader.read_history(query)
+    assert "attempt_id" not in first.items[0].model_dump()
+    with pytest.raises(ConversationFailure, match="cursor_invalid"):
+        HistoryQuery(session_id=OTHER, cursor=first.next_cursor)
+    for cursor in ("bad", "e30=", base64.urlsafe_b64encode(json.dumps([SESSION, True, "file"]).encode()).decode()):
+        with pytest.raises(ConversationFailure, match="cursor_invalid"):
+            HistoryQuery(session_id=SESSION, cursor=cursor)
+    second_query = HistoryQuery(session_id=SESSION, cursor=first.next_cursor)
+    # Replacing a same-length file must be rejected even after query validation.
+    path.rename(path.with_suffix(".old"))
+    rollout(tmp_path, [message("user", "first"), message("assistant", "second")])
+    with pytest.raises(ConversationFailure, match="cursor_invalid"):
+        reader.read_history(second_query)
+
+
+def test_byte_budget_does_not_skip_record(tmp_path, monkeypatch):
+    rollout(tmp_path, [message("user", "one"), message("assistant", "two")])
+    reader = codex_agent(tmp_path, monkeypatch)
+    all_items = reader.read_history(HistoryQuery(session_id=SESSION)).items
+    monkeypatch.setattr(codex_history, "MAX_PAGE", max(len(i.model_dump_json().encode()) for i in all_items))
+    first = reader.read_history(HistoryQuery(session_id=SESSION))
+    second = reader.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
+    assert first.has_more and first.items + second.items == all_items

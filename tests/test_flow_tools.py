@@ -1,16 +1,21 @@
 """Flow tools use the real assignment fences, delivery intent and PostgreSQL ledger."""
 
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
+from githubkit import GitHub as SDK
 
 from app.contracts.protocol.tools import FlowToolErrorKind
+from app.controler.workers.flow import FlowToolService
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind
-from app.github import GitHubError, GitHubErrorKind, RemoteRef
+from app.github import GitHubApp, GitHubError, GitHubErrorKind, Installation, RemoteRef
 from app.github import repositories as repo_api
 from app.persistence.results import ToolCallStore
 from tests.flow_fixtures import enqueue_job
+from tests.github import NATIVE_FETCH_REF, github_settings
 from tests.test_merge import route_merge
 from tests.workspace_fixtures import register_worker
 
@@ -159,6 +164,54 @@ async def test_invalid_tool_call_fails_before_reservation(store, prepared_initia
     assert response.error_kind is kind and not response.retryable
     assert store.tool_calls.get(args.call_id) is None
     assert github.resource_calls == before
+
+
+# Retry status and successful ref parsing are independent stages.
+@pytest.mark.parametrize(("status", "sha"), [
+    pytest.param(503, "a" * 40, id="unavailable-sha1"),
+    pytest.param(429, "a" * 64, id="rate-limited-sha256"),
+])
+async def test_open_pr_ref_recovers_within_the_same_tool_call(
+    store, prepared_initial, fresh_tool_request, tmp_path, monkeypatch, status, sha,
+):
+    flow = prepared_initial[0]
+    invocation = with_arguments(fresh_tool_request, commit_sha=sha, remote_sha=sha)
+    calls = []
+
+    def transport(incoming):
+        assert incoming.method == "GET"
+        assert incoming.url.path == f"/repos/{flow.repo}/git/ref/heads/{invocation.arguments.branch}"
+        calls.append(incoming)
+        if len(calls) == 1:
+            return httpx.Response(status, json={"message": "temporarily unavailable"},
+                                  headers={"Retry-After": "2"})
+        return httpx.Response(200, json={
+            "ref": f"refs/heads/{invocation.arguments.branch}",
+            "node_id": "REF", "url": "https://api.github.com/ref",
+            "object": {"type": "commit", "sha": sha, "url": "https://api.github.com/commit"},
+        })
+
+    sleep = AsyncMock()
+    app = GitHubApp(github_settings(tmp_path))
+    monkeypatch.setattr(Installation, "_client", lambda self, **options: SDK(
+        "test-token", async_transport=httpx.MockTransport(transport), **options,
+    ))
+    monkeypatch.setattr("githubkit.core.anyio.sleep", sleep)
+    monkeypatch.setattr(repo_api, "fetch_ref", NATIVE_FETCH_REF)
+    service = FlowToolService(app, database=store.database)
+    response = await service.execute(invocation, worker_id="worker-a", connection_epoch="epoch")
+    assert response.error_kind is None and response.result is not None
+    assert len(calls) == 2
+    sleep.assert_awaited_once()
+    # A 40-character limit rejected successful ref reads for SHA-256 repositories.
+    assert store.attempts.get_delivery(flow.id).head_sha == sha
+    assert store.tool_calls.get(invocation.arguments.call_id).response == response.result
+    # Retrying the tool delivery after recovery uses its existing receipt, with no new network read.
+    replay = await service.execute(invocation, worker_id="worker-a", connection_epoch="epoch")
+    assert replay.result == response.result
+    assert replay.reply_to == response.reply_to == invocation.message_id
+    assert replay.message_id != response.message_id
+    assert len(calls) == 2
 
 
 async def test_github_rate_limit_is_returned_as_retryable(
