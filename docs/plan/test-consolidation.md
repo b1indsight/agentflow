@@ -6,6 +6,30 @@
 
 将重复准备和独有断言移到能观察同一行为的现有场景。只调整测试和验证记录，保持产品接口、运行依赖、数据库结构、CI 选例和默认运行方式不变。仅当入口、触发条件和预期结果一致时才合并。不同故障窗口可以共享准备流程，仍需能单独定位失败。
 
+## 按职责合并测试
+
+维护者应能在同一个测试模块里看到一次操作的成功、重试和失败条件。先处理两组有重复准备或跨测试文件依赖的场景。
+
+- 将 [ref 临时故障恢复](../../tests/test_flow_tool_ref_retry.py)并入 [Flow 工具](../../tests/test_flow_tools.py)，复用新调用的构造过程。保留真实 SDK 重试和数据库回执。HTTP 状态影响重试，成功响应的 SHA 长度影响[分支解析](../../app/github/repositories.py)，两者分阶段生效。用两组具名输入代替四组交叉组合，分别覆盖两种状态和两种长度。
+- 将[评审线程分页](../../tests/test_github_thread_pages.py)并入 [GitHub 反馈读取](../../tests/test_github_feedback.py)。同一页的评论 ID 和游标成对核对。翻页前后分别检查原页，防止续读改写旧数据。同步调整[对账测试](../../tests/test_reconcile_threads.py)使用的页面样例，保持对账与 API 读取分开验证。
+
+### 验收示例
+
+在[独立测试数据库](../verification/README.md)上，模拟首次读取分支收到 503 后返回 40 位 SHA，或收到 429 后返回 64 位 SHA。两组输入各自执行以下调用，重放沿用原调用 ID。
+
+```python
+first = await service.execute(request, worker_id="worker-a", connection_epoch="epoch")
+replay = await service.execute(request, worker_id="worker-a", connection_epoch="epoch")
+assert first.result is not None and replay.result == first.result
+assert len(calls) == 2
+```
+
+首次调用应等待一次、读取两次并持久化完整 SHA 和回执，重放不再读取远端。重试耗尽后仍须返回可重试的限流错误。对于含两个线程的反馈页，续读第一条线程的评论必须使用该线程的游标，读取下一批线程必须使用外层游标。重复节点、无效游标、超限和空节点仍需分别报错。
+
+### 接口与取舍
+
+[GitHub 接入](../architecture/github-app.md)和[账本](../architecture/flow-ledger.md)的职责、协议与持久化均保持不变。更新受影响的测试导入和现行入口，移除旧测试文件。按文件大小合并会把远端读取和对账状态混在一起。仅按断言文本去重会漏掉重放多发请求、翻页改写原页这类回归，因此保留跨阶段检查。成对选例放弃了另外两种组合，若重试逻辑开始依赖 SHA 格式，应恢复组合覆盖。
+
 ## Worker 与模型输出
 
 | 整理对象 | 承接场景与预期 |
