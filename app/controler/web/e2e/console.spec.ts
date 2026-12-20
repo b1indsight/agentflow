@@ -91,6 +91,45 @@ test.beforeEach(async ({ page }) => {
   await mockDefaultApi(page);
 });
 
+/** Measure painted paths including strokes, independent of the SVG slot. */
+function iconBounds(locator: Locator) {
+  return locator.evaluateAll((icons) =>
+    icons.map((svg) => {
+      const bounds = [...svg.children].map((shape) => {
+        const rect = shape.getBoundingClientRect();
+        const style = getComputedStyle(shape);
+        const stroke =
+          style.stroke === "none"
+            ? 0
+            : parseFloat(style.strokeWidth) *
+              (style.vectorEffect === "non-scaling-stroke"
+                ? 1
+                : Math.hypot(
+                    (shape as SVGGraphicsElement).getScreenCTM()!.a,
+                    (shape as SVGGraphicsElement).getScreenCTM()!.b,
+                  ));
+        return {
+          left: rect.left - stroke / 2,
+          right: rect.right + stroke / 2,
+          top: rect.top - stroke / 2,
+          bottom: rect.bottom + stroke / 2,
+        };
+      });
+      const left = Math.min(...bounds.map((b) => b.left)),
+        right = Math.max(...bounds.map((b) => b.right)),
+        top = Math.min(...bounds.map((b) => b.top)),
+        bottom = Math.max(...bounds.map((b) => b.bottom));
+      return {
+        left,
+        right,
+        width: right - left,
+        height: bottom - top,
+        centerY: (top + bottom) / 2,
+      };
+    }),
+  );
+}
+
 test("workspace diff shares the PR row and links the repository", async ({
   page,
   ui,
@@ -1624,9 +1663,29 @@ for (const width of [1440, 390]) {
       "搜索任务与筛选条件",
     );
     await expect(search).toBeVisible();
+    const field = page.locator(".workspace-bar .query-field");
+    const lens = field.locator(".query-icon");
+    const placeholder = await search.evaluate(
+      (el) => getComputedStyle(el, "::placeholder").color,
+    );
+    await expect(lens).toHaveCSS("color", placeholder);
     // A broad local match should fit in three slots even with every phase loaded.
     await search.fill("owner/agentflow");
     await expect(page.getByRole("option")).toHaveCount(3);
+    // Different click targets must still leave equal space around the painted icons.
+    const [leading, trailing] = await iconBounds(field.locator("svg"));
+    const box = (await search.boundingBox())!;
+    expect(
+      Math.abs(leading.left - box.x - (box.x + box.width - trailing.right)),
+    ).toBeLessThanOrEqual(1);
+    for (const icon of [leading, trailing]) {
+      expect(
+        Math.abs(icon.centerY - box.y - box.height / 2),
+      ).toBeLessThanOrEqual(1);
+    }
+    const color = await search.evaluate((el) => getComputedStyle(el).color);
+    await expect(lens).toHaveCSS("color", color);
+    await expect(field.locator(".query-clear svg")).toHaveCSS("color", color);
     await shot(page, `loaded-flow-search-${width}`);
     await search.fill("没有这个任务");
     await expect(ui.status).toContainText("没有匹配项");
@@ -2753,41 +2812,11 @@ test("activity content hierarchy keeps provenance secondary and expandable", asy
     expect(icon.x - link.x - link.width).toBeCloseTo(4);
     // Plus and refresh have different path extents even with equal SVG boxes.
     // Only measure toolbar triggers, not buttons inside the closed create dialog.
-    const ink = await page
-      .locator(".workspace-actions > button:visible svg, .message-actions svg")
-      .evaluateAll((icons) =>
-        icons.map((svg) => {
-          const bounds = [...svg.children].map((shape) => {
-            const rect = shape.getBoundingClientRect();
-            const style = getComputedStyle(shape);
-            const stroke =
-              style.stroke === "none"
-                ? 0
-                : parseFloat(style.strokeWidth) *
-                  (style.vectorEffect === "non-scaling-stroke"
-                    ? 1
-                    : Math.hypot(
-                        (shape as SVGGraphicsElement).getScreenCTM()!.a,
-                        (shape as SVGGraphicsElement).getScreenCTM()!.b,
-                      ));
-            return {
-              left: rect.left - stroke / 2,
-              right: rect.right + stroke / 2,
-              top: rect.top - stroke / 2,
-              bottom: rect.bottom + stroke / 2,
-            };
-          });
-          const left = Math.min(...bounds.map((b) => b.left)),
-            right = Math.max(...bounds.map((b) => b.right)),
-            top = Math.min(...bounds.map((b) => b.top)),
-            bottom = Math.max(...bounds.map((b) => b.bottom));
-          return {
-            width: right - left,
-            height: bottom - top,
-            centerY: (top + bottom) / 2,
-          };
-        }),
-      );
+    const ink = await iconBounds(
+      page.locator(
+        ".workspace-actions > button:visible svg, .message-actions svg",
+      ),
+    );
     for (const icon of ink) {
       expect(Math.max(icon.width, icon.height)).toBeCloseTo(14, 1);
     }
@@ -6093,6 +6122,20 @@ for (const width of [1440, 390]) {
     const create = form.exactButton("创建 ⌘↵");
     await expect(create).toHaveCSS("border-top-width", "0px");
     await expect(create.locator("svg")).toHaveCount(1);
+    const insets = await content.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return [style.paddingLeft, style.paddingRight];
+    });
+    expect(insets[0]).toBe(insets[1]);
+    const titleBox = (await dialog.locator("h2").boundingBox())!;
+    const editorBox = (await content.boundingBox())!;
+    expect(titleBox.x).toBeCloseTo(editorBox.x + parseFloat(insets[0]), 0);
+    const projectColor = await project.evaluate(
+      (el) => getComputedStyle(el).color,
+    );
+    await expect(
+      dialog.locator("header .console-select > svg:last-child"),
+    ).toHaveCSS("color", projectColor);
     // Escape from the project picker must return focus inside the creation dialog.
     await project.click();
     const target = within(project).option(created.repo);
@@ -6297,6 +6340,13 @@ for (const width of [1440, 390]) {
     const project = dialog.getByLabel("Project（代码仓库）");
     await project.selectOption({ label: "fresh/repo" });
     await expect(more).toBeEnabled();
+    // Refresh and pagination used to squeeze the selected repository down to zero width.
+    const label = project.locator("selectedcontent");
+    await expect(label).toHaveText("fresh/repo");
+    await expect(label).toBeVisible();
+    expect(await label.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(
+      true,
+    );
     await stillShot(page, `flow-create-partial-${width}`);
     await more.click();
     expect(cursors).toEqual([null, "next", "next", "empty-middle"]);
@@ -6650,6 +6700,13 @@ for (const width of [1440, 390]) {
     await expect(ui.fileSource).toContainText(
       "<script>window.fileExecuted=true</script>",
     );
+    const toolbar = panel.locator(".file-toolbar");
+    const bar = (await toolbar.boundingBox())!;
+    const status = (await toolbar.locator(".file-status").boundingBox())!;
+    const [refresh] = await iconBounds(toolbar.locator(".lucide-refresh-cw"));
+    expect(
+      Math.abs(status.x - bar.x - (bar.x + bar.width - refresh.right)),
+    ).toBeLessThanOrEqual(1);
     // Inspect untrusted source separately from the toolbar icons.
     await expect(ui.fileSource.locator("script, svg, iframe, img")).toHaveCount(
       0,
