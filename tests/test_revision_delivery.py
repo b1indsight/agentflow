@@ -397,7 +397,10 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
 @pytest.mark.parametrize("behavior,success", [
     ("noop", True), ("push", True), ("unpushed", False), ("dirty", False), ("empty", False),
 ])
-async def test_revision_verifies_real_git_delivery(revision_workspace, behavior, success):
+async def test_revision_verifies_real_git_delivery(revision_workspace, behavior, success, monkeypatch):
+    if behavior == "push":
+        # A verified delivery must retain its counts even when its patch cannot be previewed.
+        monkeypatch.setattr("app.worker.workspace.workspace_diff.MAX_WORKSPACE_DIFF_BYTES", 1)
     # A successful process can leave unpushed or dirty work; neither closes review feedback.
     root, repo, task, secret, pool = revision_workspace
     binding = ExecutionState(root, task.flow_id).load().workspace

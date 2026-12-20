@@ -377,7 +377,9 @@ class RepositoryWorkspaces:
                 authorize()
                 workspace = self._owned(target)
                 require_repository(self._directory(workspace))
-                self._save(workspace.model_copy(update={"revision": revision}))
+                self._save(workspace.model_copy(update={
+                    "revision": revision, "target_ref": f"refs/remotes/{remote}/{base_branch}",
+                }))
 
         # First sync can take minutes. Keep sibling checkouts usable while waiting for it.
         async with skills.acquire() as checkout, lock:

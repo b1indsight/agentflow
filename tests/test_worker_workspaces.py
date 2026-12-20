@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from app.contracts.console import CreateFlowRequest
-from app.domain.models import WorkspaceDiff, WorkspaceInventory
+from app.domain.models import MAX_WORKSPACE_DIFF_BYTES, WorkspaceDiff, WorkspaceInventory
 from app.worker.state.database import KeyValue
 from app.worker.workspace.skill import SkillLinks, SkillService, version_key
 from app.worker.workspace.vcs import VcsVerificationError, ensure_seed
@@ -56,6 +56,57 @@ async def init_jj_seed(root: Path, remote: Path, seed: Path, colocated: bool, en
     else:
         shutil.rmtree(seed)
         await _jj("git", "clone", "--no-colocate", "-b", "main", str(remote), str(seed), cwd=root, env=env)
+
+
+@pytest.mark.parametrize("backend", [
+    "git",
+    pytest.param("jj", marks=pytest.mark.skipif(shutil.which("jj") is None, reason="jj is not installed")),
+])
+async def test_branch_diff_excludes_merged_target_but_keeps_live_edits(tmp_path, backend):
+    repo, _ = _git_fixture(tmp_path, "release")
+    allocation = _git("rev-parse", "HEAD", cwd=repo)
+    _git("checkout", "-b", "feature", cwd=repo)
+    (repo / "feature").write_text("owned\n")
+    _git("add", "feature", cwd=repo)
+    _git("commit", "-m", "feature", cwd=repo)
+    _git("checkout", "release", cwd=repo)
+    (repo / "target").write_text("upstream\n")
+    commit_and_push(repo, "advance target", add=("target",), branch="release")
+    _git("checkout", "feature", cwd=repo)
+    _git("merge", "--no-edit", "release", cwd=repo)
+    delivered = _git("rev-parse", "HEAD", cwd=repo)
+    if backend == "jj":
+        await _jj("git", "init", "--colocate", cwd=repo, env={"PATH": os.environ["PATH"]})
+
+    ref = "refs/remotes/origin/release"
+    counts, _ = await workspace_diff(repo, allocation, delivered=delivered, target_ref=ref)
+    assert counts == WorkspaceDiff(added=1, deleted=0, modified=0)
+    _, previous = await workspace_diff(repo, allocation, previous=True, target_ref=ref)
+    assert b"+upstream" in previous and b"+owned" not in previous
+    (repo / "live").write_text("pending\n")
+    live, patch = await workspace_diff(repo, allocation, target_ref=ref)
+    assert live == WorkspaceDiff(added=2, deleted=0, modified=0)
+    assert b"+pending" in patch and b"+owned" in patch and b"+upstream" not in patch
+    _, missing = await workspace_diff(repo, allocation, target_ref="refs/remotes/origin/missing")
+    assert b"+upstream" in missing
+    _, stale = await workspace_diff(repo, delivered, target_ref=ref)
+    assert b"+pending" in stale and b"+owned" not in stale
+
+
+async def test_delivery_counts_survive_oversized_patch_and_ignore_later_edits(tmp_path):
+    repo, _ = _git_fixture(tmp_path)
+    baseline = _git("rev-parse", "HEAD", cwd=repo)
+    _git("checkout", "-b", "feature", cwd=repo)
+    (repo / "README.md").write_bytes(b"x" * MAX_WORKSPACE_DIFF_BYTES + b"\nextra\n")
+    commit_and_push(repo, "large line", branch="feature")
+    delivered = _git("rev-parse", "HEAD", cwd=repo)
+
+    with pytest.raises(VcsVerificationError, match="diff exceeds preview limit"):
+        await workspace_diff(repo, baseline)
+    (repo / "README.md").write_text("base\n")
+    counts, patch = await workspace_diff(repo, baseline, delivered=delivered)
+    assert counts == WorkspaceDiff(added=1, deleted=0, modified=1)
+    assert not patch
 
 
 async def test_workspace_diff_includes_context_without_pairing_separate_edits(tmp_path):
@@ -709,6 +760,7 @@ async def test_bootstrap_clones_atomically_with_current_token_and_task_baseline(
     repo = (await prepare_workspace(pool, binding, base_branch="trunk", remote="upstream", push_token=cap)).path
     assert len(clones) == 1 and (target / ".git").is_dir()
     assert _git("remote", cwd=repo) == "upstream"
+    assert (await pool.get(binding)).target_ref == "refs/remotes/upstream/trunk"
     assert await asyncio.to_thread(subprocess.check_output,
                                    ["git", "show", "HEAD:README.md"], cwd=repo) == b"base\n"
     assert not refreshes  # A new clone already obtained the current remote baseline.

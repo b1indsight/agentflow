@@ -306,7 +306,7 @@ class WorkspaceBinding(WorkspaceInventory):
 
 
 class WorkspaceDiff(BaseModel):
-    """Disjoint text-line counts relative to the workspace's allocation baseline."""
+    """Disjoint text-line counts relative to the selected workspace diff base."""
 
     model_config = ConfigDict(extra="forbid")
     added: int = Field(ge=0, strict=True)
