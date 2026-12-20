@@ -433,3 +433,25 @@ following = await worker.read_history(HistoryQuery(session_id=session_id, cursor
 ### 021 — 在原图片位置返回普通文件链接
 
 Codex 读取器生成带有私有文件位置的工具结果，出站链接层仅在这些位置替换 `[image]`，不解析工具输出中的 Markdown。原工具结果保持类型和调用 ID，其他驱动接口、历史协议和文件读取接口均未改变。见[回归测试](../../tests/test_history_file_links.py)及[会话读取说明](../feature-walkthroughs/conversation.md)。
+
+### 022 — 按有效内容限制 Codex 历史并链接音频
+
+**目标。** 用户翻阅含音频的历史时，能读到同条文字、打开音频并继续翻页。现有大行检查从原始长度扣除部分图片，内嵌音频或已过滤的字段可能让短消息触发 `history_limit`。本次只改 Codex 历史读取和文件预览，沿用现有上传能力与其他驱动行为。
+
+**验收示例（预期）。** 在测试 rollout 写入一条用户消息，依次包含「请听」、一个 `input_audio` 块（`audio_url` 为 300 KiB 有效 WAV 的 `data:audio/wav;base64,…`）和「结尾」，随后写入助手回复「收到」。从该消息前的游标读取：
+
+```python
+page = await worker.read_history(HistoryQuery(session_id=session_id, cursor=cursor, limit=1))
+following = await worker.read_history(HistoryQuery(session_id=session_id, cursor=page.next_cursor))
+assert following.items[0].content.text == "收到"
+```
+
+第一页应按原顺序显示「请听」、可点击的音频链接和「结尾」。在文件页手动播放，下载字节应与原 WAV 一致。重复查询复用文件，原始记录和游标位置不变。用工具结果中的图文和音频混排复验，检查链接位置、工具类型与调用 ID。损坏、超限或登记失败的音频只留下 `[audio]`，同条文字、图片和下一页仍可读。
+
+**跨模块行为。**
+
+- Codex 读取器对普通行和大行采用相同的公开内容规则。按过滤、脱敏并将媒体替换成占位符后保留的内容计 UTF-8 字节，包括公开工具参数和输出。跳过的重复事件、内部信息、媒体载荷不占单条预算。保留未知内容遮罩和压缩检查点语义。用多字节正文验证 256 KiB 临界值，超过仍报 `history_limit`，过滤字段的位置不能导致后续文字丢失。原始读取仍受 8 MiB 扫描预算限制，游标仍按原始字节定位，页预算仍按序列化条目计算。
+- 仅从公开消息及结构化工具结果的 `input_audio.audio_url` 接受内嵌音频，首批支持 WAV 和 MP3。严格校验 base64、媒体类型、文件格式和 [512 KiB 文件上限](../../app/contracts/files.py#L8)。不请求外部 URL，不从文本或文件名解析路径。复用图片的私有目录、按摘要去重和每条 16 个本地文件的共享额度。保留原有图片链接和图片引用去重行为。
+- Worker 沿用 `LocalFileItem` 的位置映射，只在登记成功处生成文件链接。历史中不暴露原始载荷或本机路径。控制台文件预览增加 `{ kind: "audio"; url: string }` 分支，对已鉴权取得、格式可识别的字节显示原生播放控件，禁用自动播放，解码失败时仍可下载。沿用 `GET /api/files/{linkId}`、所有者鉴权和下载操作，无需迁移。实施时同步[会话接口](../architecture/conversation-api.md)与[会话阅读步骤](../feature-walkthroughs/conversation.md)，覆盖未授权访问、播放与下载回退。
+
+**取舍。** 只扣除音频字符串长度仍会受其他被过滤字段和 JSON 转义影响。只显示占位符无法回听，直接回传 base64 会挤占历史页预算。复用文件登记需要占用 Worker 磁盘，超过文件上限的录音只能显示占位符。
