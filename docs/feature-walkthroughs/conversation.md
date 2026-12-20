@@ -40,7 +40,7 @@
 2. **把文件移到想读的位置。** 按住侧栏文件的页签头，拖到「执行记录」右边的插入线处松开。若这是唯一的侧栏文件，正文会占满详情区；点「会话」回到原消息。三个区域并排时，也可以从右栏拖到中栏的某个文件前后，左栏不变。[跨栏拖放浏览器用例](../../app/controler/web/e2e/console.spec.ts#L7060)
 3. **查看流程图。** 打开包含 [Mermaid 示例](../plan/mermaid-flowchart-preview.md)的 Markdown 文件，点「预览」。从 Submit 沿箭头到 Approved?，Yes 应指向 Merge，No 应回到 Submit。把图代码单独保存为 `.mmd` 或 `.mermaid` 也可预览。窄屏可在图内横向滚动。单张图出错时该处显示源码和复制按钮，其他图与正文仍可阅读。点「查看源码」回到带行号的原文。[静态文件预览测试](../../app/controler/web/e2e/console.spec.ts#L7384)
 
-核对 Codex 工具结果中的内嵌截图时，可从实时会话结果取出 `/api/files/…`，用 owner 身份读取原图，再用同一页的 `next_cursor` 继续。单张图超过 512 KiB、损坏或未能登记时保留 `[image]`；不影响同一结果的其余图片和后续消息。
+打开含内嵌录音的 Codex 消息或展开工具结果，点击「音频」进入文件页。手动播放 WAV 或 MP3，点击「下载原文件」核对录音。浏览器无法解码时仍可下载。单个文件最多 2 MiB，超限、损坏或无法登记时保留 `[audio]` 或 `[image]`，同条文字和下一页仍可读。工具截图可用所有者身份访问结果中的 `/api/files/…` 链接。[历史与翻页测试](../../tests/test_history_file_links.py) · [浏览器播放测试](../../app/controler/web/e2e/console.spec.ts#L6579)
 
 ### 文件打不开时怎样保住草稿
 

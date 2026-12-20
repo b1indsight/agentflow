@@ -59,7 +59,7 @@ test("file previews use the authenticated cancellable attachment endpoint", asyn
   });
 });
 
-test("file reads enforce the actual 512 KiB stream budget and cancel oversized bodies", async (t) => {
+test("file reads enforce the actual 2 MiB stream budget and cancel oversized bodies", async (t) => {
   let cancelled = false;
   let chunks = 0;
   t.mock.method(
@@ -69,12 +69,13 @@ test("file reads enforce the actual 512 KiB stream budget and cancel oversized b
       new Response(
         new ReadableStream({
           pull(controller) {
-            controller.enqueue(new Uint8Array(chunks++ ? 1 : 512 * 1024));
+            controller.enqueue(new Uint8Array(chunks++ ? 1 : 2 * 1024 * 1024));
           },
           cancel() {
             cancelled = true;
           },
         }),
+        { headers: { "Content-Length": "1" } },
       ),
   );
   await assert.rejects(readFile(id, new AbortController().signal), {
@@ -89,8 +90,8 @@ test("file reads accept empty and boundary files and retain API error codes", as
   t.mock.method(globalThis, "fetch", async () => response);
   const signal = new AbortController().signal;
   assert.equal((await readFile(id, signal)).size, 0);
-  response = new Response(new Uint8Array(512 * 1024));
-  assert.equal((await readFile(id, signal)).size, 512 * 1024);
+  response = new Response(new Uint8Array(2 * 1024 * 1024));
+  assert.equal((await readFile(id, signal)).size, 2 * 1024 * 1024);
   response = new Response(JSON.stringify({ detail: "file_changed" }), {
     status: 409,
   });

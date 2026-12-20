@@ -192,7 +192,7 @@ async def link_history(
             destinations.append(_destinations(text) if item.kind == "message" and item.role == "assistant" else {})
         if isinstance(item, LocalFileItem):
             destinations[-1].update({span: path for span, path in item.file_spans.items()
-                                     if text[slice(*span)] == "[image]"})
+                                     if text[slice(*span)] in ("[image]", "[audio]")})
     paths = dict.fromkeys(path for spans in destinations for path in spans.values())
     # Relative candidates must not exhaust the existing budget for explicit files.
     selected = sorted(paths, key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
@@ -228,8 +228,8 @@ async def link_history(
                 continue
             previous = item.content.text
             link = links[path]
-            if isinstance(item, LocalFileItem) and item.role == "user" and (start, end) in item.file_spans:
-                link = f"![输入图片]({link})"
+            if isinstance(item, LocalFileItem) and (start, end) in item.file_spans and item.kind == "message":
+                link = f"[音频]({link})" if previous[start:end] == "[audio]" else f"![输入图片]({link})"
             text = previous[:start] + link + previous[end:]
             before = len(item.model_dump_json().encode())
             item.content.text = text

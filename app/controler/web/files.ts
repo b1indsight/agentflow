@@ -1,7 +1,7 @@
 import { ApiError, readApiError } from "./api";
 import { jsonCacheBytes, SessionCache } from "./sessionCache";
 
-const FILE_BYTES = 512 * 1024;
+const FILE_BYTES = 2 * 1024 * 1024;
 const fileId = /^[0-9a-f]{32}$/;
 
 export type WorkerFile = { id: string; name: string | null };
@@ -9,6 +9,7 @@ export type WorkerFile = { id: string; name: string | null };
 type Preview =
   | { kind: "text"; text: string }
   | { kind: "image"; url: string }
+  | { kind: "audio"; url: string }
   | { kind: "binary" };
 
 export type FilePreview = { preview: Preview; size: number };
@@ -23,27 +24,42 @@ async function previewFile(bytes: Uint8Array<ArrayBuffer>): Promise<Preview> {
   const begins = (...signature: number[]) =>
     signature.every((byte, i) => bytes[i] === byte);
   const header = new TextDecoder("ascii").decode(bytes.subarray(0, 12));
-  const mime = begins(137, 80, 78, 71, 13, 10, 26, 10)
-    ? "image/png"
-    : begins(255, 216, 255)
-      ? "image/jpeg"
-      : header.startsWith("GIF87a") || header.startsWith("GIF89a")
-        ? "image/gif"
-        : header.startsWith("RIFF") && header.slice(8) === "WEBP"
-          ? "image/webp"
-          : null;
+  const audio =
+    header.startsWith("RIFF") && header.slice(8) === "WAVE"
+      ? "audio/wav"
+      : (header.startsWith("ID3") &&
+            bytes.length >= 10 &&
+            [2, 3, 4].includes(bytes[3])) ||
+          (bytes[0] === 255 && [0xfa, 0xf2, 0xe2].includes(bytes[1] & 0xfe))
+        ? "audio/mpeg"
+        : null;
+  const mime =
+    audio ??
+    (begins(137, 80, 78, 71, 13, 10, 26, 10)
+      ? "image/png"
+      : begins(255, 216, 255)
+        ? "image/jpeg"
+        : header.startsWith("GIF87a") || header.startsWith("GIF89a")
+          ? "image/gif"
+          : header.startsWith("RIFF") && header.slice(8) === "WEBP"
+            ? "image/webp"
+            : null);
   if (mime) {
-    try {
-      const bitmap = await createImageBitmap(new Blob([bytes], { type: mime }));
-      bitmap.close();
-    } catch {
-      return { kind: "binary" };
+    if (!audio) {
+      try {
+        const bitmap = await createImageBitmap(
+          new Blob([bytes], { type: mime }),
+        );
+        bitmap.close();
+      } catch {
+        return { kind: "binary" };
+      }
     }
     const chunks: string[] = [];
     for (let i = 0; i < bytes.length; i += 8192)
       chunks.push(String.fromCharCode(...bytes.subarray(i, i + 8192)));
     return {
-      kind: "image",
+      kind: audio ? "audio" : "image",
       url: `data:${mime};base64,${btoa(chunks.join(""))}`,
     };
   }

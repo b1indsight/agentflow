@@ -116,7 +116,7 @@ def create_app(runtime: ServerRuntime | None = None) -> FastAPI:
         if request.url.path.startswith("/console"):
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; script-src 'self'; style-src 'self'; "
-                "img-src 'self' blob: data: https: http:; "
+                "img-src 'self' blob: data: https: http:; media-src 'self' data:; "
                 "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
             )
         if request.url.path == "/webhook":

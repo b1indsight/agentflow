@@ -357,6 +357,20 @@ def test_history_malformed_limits_and_secret_filter(tmp_path: Path, monkeypatch)
         reader.read_history(HistoryQuery(session_id=SESSION))
 
 
+def test_codex_limit_counts_public_utf8_after_filtering(tmp_path, monkeypatch):
+    # JSON escapes and private tool metadata can dwarf an otherwise valid public argument.
+    reader = codex_agent(tmp_path, monkeypatch)
+    argument = "界" * (codex_history.MAX_LINE // 3) + "x"
+    row = response_item("function_call", name="x", call_id="c", arguments=argument[:-1])
+    rollout(tmp_path, [{"private": "ignore" * 50000, **row}])
+    item, = reader.read_history(HistoryQuery(session_id=SESSION)).items
+    assert item.truncated and (item.content.arguments or "").startswith("界")
+    row["payload"]["arguments"] = argument
+    rollout(tmp_path, [row])
+    with pytest.raises(ConversationFailure, match="history_limit"):
+        reader.read_history(HistoryQuery(session_id=SESSION))
+
+
 def test_history_scan_budget_returns_continuation(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(codex_history, "MAX_SCAN", 1)
     rollout(tmp_path, [{"type": "turn_context", "payload": {}}, message("user", "later")])

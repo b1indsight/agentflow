@@ -6826,6 +6826,24 @@ for (const width of [1440, 390]) {
       await reread.click();
       await expect(image).toHaveAttribute("src", /^data:image\/gif;base64,/);
       await expect(image).toHaveJSProperty("naturalWidth", 1);
+      // The same authenticated attachment can be a recording regardless of its filename.
+      png = Buffer.concat([
+        Buffer.from(
+          "52494646a43e000057415645666d74201000000001000100401f0000803e00000200100064617461803e0000",
+          "hex",
+        ),
+        Buffer.alloc(16000),
+      ]);
+      await reread.click();
+      const audio = panel.locator("audio");
+      await expect(audio).toHaveJSProperty("duration", 1);
+      await expect(audio).toHaveJSProperty("paused", true);
+      await audio.evaluate((node: HTMLAudioElement) => node.play());
+      await expect(audio).toHaveJSProperty("paused", false);
+      await expect(within(panel).link("下载原文件")).toHaveAttribute(
+        "href",
+        paths[1],
+      );
       png = Buffer.alloc(0);
       await reread.click();
       await expect(panel).toContainText("空文件");
@@ -6849,7 +6867,7 @@ for (const width of [1440, 390]) {
     await within(panel).button("重试读取").click();
     await expect(ui.fileSource).toBeVisible();
     await openFromConversation("超限", 5);
-    await expect(panel.getByRole("alert")).toContainText("512 KiB");
+    await expect(panel.getByRole("alert")).toContainText("2 MiB");
     await expect(download).toHaveCount(0);
     await openFromConversation("登录", 6);
     await expect(panel.getByRole("alert")).toContainText("登录已失效");

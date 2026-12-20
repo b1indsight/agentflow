@@ -23,7 +23,7 @@ function failureMessage(error: Error) {
     if (error.status === 409)
       return "文件已被替换，请返回会话获取重新登记的链接。";
     if (error.status === 413)
-      return "文件超过 512 KiB 上限，无法预览或通过此接口下载。";
+      return "文件超过 2 MiB 上限，无法预览或通过此接口下载。";
     const messages: Record<string, string> = {
       worker_unavailable: "Worker 离线或连接不可用，恢复连接后可重试。",
       query_busy: "文件读取繁忙，请稍后重试。",
@@ -238,7 +238,7 @@ export default function FileViewer({
       <div className="file-toolbar">
         <div
           className="file-status"
-          title="显示上次读取的内容，重新读取需要 Worker 在线。上限 512 KiB。预览不执行脚本。"
+          title="显示上次读取的内容，重新读取需要 Worker 在线。上限 2 MiB。预览不执行脚本。"
         >
           <span>只读</span>
           {state.kind === "ready" && (
@@ -248,7 +248,9 @@ export default function FileViewer({
                   ? "UTF-8"
                   : state.preview.kind === "image"
                     ? "图片"
-                    : "二进制"}
+                    : state.preview.kind === "audio"
+                      ? "音频"
+                      : "二进制"}
               </span>
               <span>{state.size.toLocaleString()} 字节</span>
             </>
@@ -312,6 +314,8 @@ export default function FileViewer({
                 <FileSource text={state.preview.text} filename={filename} />
               </>
             )
+          ) : state.preview.kind === "audio" ? (
+            <audio controls src={state.preview.url} aria-label="音频预览" />
           ) : state.preview.kind === "image" ? (
             <img
               className="file-image"

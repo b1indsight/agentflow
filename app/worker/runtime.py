@@ -579,7 +579,7 @@ class WorkerRuntime:
     async def register_file(
         self, source: Path | str, backend: str | None = None, *, session_id: str | None = None,
     ) -> str:
-        """Return an owner-only URL for local bytes or a private Amp attachment (at most 512 KiB).
+        """Return an owner-only URL for local bytes or a private Amp attachment (at most 2 MiB).
 
         Call on this runtime's loop, outside Session callbacks, after registration.
         A timed-out call may be retried: both local and server mappings are idempotent.

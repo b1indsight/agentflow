@@ -748,6 +748,30 @@ function MessageBody({
   );
 }
 
+/** Keep tool output literal except for standalone Worker recording links. */
+function toolAudioLinks(text: string, open: (file: WorkerFile) => void) {
+  return text
+    .split(/^(\/api\/files\/[^\s]+#name=[a-f0-9]{64}\.(?:wav|mp3))$/gm)
+    .map((part, index) => {
+      if (index % 2 === 0) return part;
+      const file = workerFileLink(part, location.origin);
+      if (!file) return part;
+      return (
+        <a
+          key={index}
+          href={part}
+          onClick={(event) => {
+            event.preventDefault();
+            open(file);
+          }}
+          onAuxClick={(event) => event.preventDefault()}
+        >
+          音频
+        </a>
+      );
+    });
+}
+
 /** Mounted tool pages own their text so virtualization releases old output, not just its DOM. */
 function ToolPage({
   entry,
@@ -802,6 +826,7 @@ function ToolPage({
     more,
     append,
   ]);
+  const openFile = useContext(OpenWorkerFile);
   const chunks = [];
   if (text !== null) {
     let start = 0;
@@ -814,7 +839,13 @@ function ToolPage({
             {showName && start === 0 && (
               <span className="tool-call-name">{entry.title || "调用"} </span>
             )}
-            <span>{part}</span>
+            <span>
+              {entry.source === "worker" &&
+              entry.kind === "tool_result" &&
+              typeof openFile === "function"
+                ? toolAudioLinks(part, openFile)
+                : part}
+            </span>
           </code>
         </pre>,
       );
