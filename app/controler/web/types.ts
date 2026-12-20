@@ -3,9 +3,19 @@ import type { CommandEvent, CommandStatus } from "./commandSessions";
 export type Phase = "queued" | "running" | "review" | "blocked" | "archived";
 export type FlowLifecycle = Phase | "finalizing";
 export type ArchiveReason = "succeeded" | "abandoned";
-export const codingAgents = ["codex", "amp", "agy"] as const;
+export const codingAgents = [
+  "codex",
+  "amp",
+  "agy",
+  "codex-app-server",
+] as const;
 export type CodingAgent = (typeof codingAgents)[number];
-export const agentLabels = { codex: "Codex", amp: "Amp", agy: "Antigravity" };
+export const agentLabels = {
+  codex: "Codex",
+  "codex-app-server": "Codex App Server",
+  amp: "Amp",
+  agy: "Antigravity",
+};
 export interface UsageWindow {
   used_percent: number;
   window_minutes: number;
@@ -51,7 +61,7 @@ export interface CatalogModel {
   efforts: string[];
 }
 export type ModelCatalog = Record<
-  "codex" | "amp" | "agy",
+  CodingAgent,
   { status: "ok" | "partial" | "unavailable"; models: CatalogModel[] }
 >;
 export interface FlowSummary {

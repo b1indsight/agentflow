@@ -121,7 +121,7 @@ PostgreSQL 的 `console_facts` 视图汇总当前动作、退避和恢复等诊�
 在「设置 → Skill 仓库」从当前授权项目中选择一个仓库，点击「保存仓库」即可生效，无需重启。选择「不指定」可取消。此选择独立于模型设置，不会下载或安装 skill。
 已有 v3 数据库首次启动时会自动添加缺少的 `runtime_settings.skill_repository` 列，保留现有设置，Skill 仓库默认为「不指定」。首次补列需要应用数据库账号有权修改 `runtime_settings` 表。
 
-「设置」按 Codex / Amp / Antigravity 后端分别保存本服务器全局默认值，仅用于新建编码会话。
+「设置」按 Codex / Amp / Antigravity 分组保存全局默认值。Codex CLI 和 Codex App Server 共用 Codex 组的编码模型、工具模型和推理强度。
 正在运行或恢复的已有会话不被强制换模型，独立 inference / Judge 不受影响。
 模型与推理强度使用动态目录下拉框，不提供手动输入。
 模型「不指定」保存为 `null`：Codex 和 agy 沿用原生模型，Amp 新会话保持 `--mode low` 默认。
@@ -129,7 +129,7 @@ Amp CLI `0.0.1794672034-g01d6fa` 支持显式 `--model provider/name`；页面�
 已有会话恢复行为不变。
 
 打开设置页或刷新当前视图时，同时请求 `GET /api/settings/model-catalog`。标题旁的「刷新模型目录」只更新选项，
-不读取或写入设置，也不更改草稿或保存使用的 revision。「Code agent 模型」与「工具模型」共用分组布局和目录、分别保存选择。每台就绪执行 worker 并行查询其允许的全部编码后端；单个后端失败不影响其他后端。控制端按后端合并各台 worker 返回的模型。目录按 `codex` / `amp` / `agy` 分别返回 `status` 和 `models`；
+不读取或写入设置，也不更改草稿或保存使用的 revision。「Code agent 模型」与「工具模型」共用分组布局和目录、分别保存选择。每台就绪执行 worker 并行查询已授权后端，两个 Codex 后端只查一次。单个后端失败不影响其他后端。控制端按后端合并各台 worker 返回的模型。目录按 `codex` / `amp` / `agy` 分别返回 `status` 和 `models`；
 模型下拉展示 `displayName`、提交原始 `id`，强度取自模型的 `efforts`。部分可用时仍展示返回的模型；
 目录不可用或请求失败时提示重试，不回退到打包时的预设。草稿或已保存的模型及强度即使不再出现在目录中，
 也会保留并标为「目录外」。目录不代表账号授权或模型执行已验证。

@@ -6119,7 +6119,7 @@ for (const width of [1440, 390]) {
         repo: created.repo,
         installation_id: 71,
         task_content: body,
-        coding_agent: "agy",
+        coding_agent: width === 390 ? "agy" : "codex-app-server",
       });
       await gate;
       return route.fulfill({ status: 201, json: created });
@@ -6179,10 +6179,13 @@ for (const width of [1440, 390]) {
       "Codex",
       "Amp",
       "Antigravity",
+      "Codex App Server",
     ]);
     await expect(form.option("Antigravity")).toBeVisible();
     await shot(page, `create-agent-open-${width}`);
-    await form.option("Antigravity").click();
+    await form
+      .option(width === 390 ? "Antigravity" : "Codex App Server")
+      .click();
     // Browser paste normally normalizes CRLF; the submitted string must retain the clipboard bytes.
     await content.evaluate((input, text) => {
       const clipboardData = new DataTransfer();

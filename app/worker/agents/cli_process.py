@@ -121,6 +121,7 @@ async def run_cli_process(
     timeout_kind: Literal["total", "idle"] = "total",
     grace: float | None = None, start_new_session: bool = True,
     observe_stdout: Callable[[bytes], None] | None = None,
+    open_stdin: Callable[[asyncio.StreamWriter], None] | None = None,
     stream_stdout: Callable[[bytes], None] | None = None,
     on_cancel: Callable[[bytes], Awaitable[None]] | None = None,
 ) -> ProcessResult:
@@ -135,7 +136,7 @@ async def run_cli_process(
         evidence.set("")
     proc = await asyncio.create_subprocess_exec(
         *command, cwd=cwd, env=env,
-        stdin=asyncio.subprocess.PIPE if payload is not None else asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.PIPE if payload is not None or open_stdin else asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         start_new_session=start_new_session,
     )
@@ -184,7 +185,7 @@ async def run_cli_process(
                 task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
         await asyncio.gather(io, return_exceptions=True)
-        if payload is not None and proc.stdin is not None:
+        if (payload is not None or open_stdin) and proc.stdin is not None:
             proc.stdin.close()
 
         async def discard(stream: asyncio.StreamReader | None) -> None:
@@ -209,6 +210,9 @@ async def run_cli_process(
             identity = await asyncio.to_thread(capture_process, proc.pid)
             if identity is not None:
                 evidence.set(identity.model_dump_json())
+        if open_stdin is not None:
+            assert proc.stdin is not None
+            open_stdin(proc.stdin)
         if timeout is None:
             await io
         elif timeout_kind == "idle":

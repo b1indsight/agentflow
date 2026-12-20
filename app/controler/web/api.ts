@@ -168,7 +168,7 @@ export async function getModelCatalog(
     {},
     signal,
   );
-  for (const agent of ["codex", "amp", "agy"] as const) {
+  for (const agent of codingAgents) {
     const section = catalog?.[agent];
     if (
       !section ||

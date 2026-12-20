@@ -81,7 +81,7 @@ class WorkerInferenceSlot:
         selected_agent = job.inference.coding_agent
         model, effort = None, None
         if selected_agent is not None:
-            defaults = self.settings.get().models.get(selected_agent)
+            defaults = self.settings.get().for_backend(selected_agent)
             if defaults is not None:
                 model, effort = defaults.utility_model, defaults.utility_effort
         self.current = job

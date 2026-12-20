@@ -93,7 +93,7 @@ main 发布使用 `sha-<完整提交 SHA>`，不更新 `latest`，也不会自�
 
 使用 job summary 里的真实 digest 设置 `AGENTFLOW_SERVE_IMAGE`、`AGENTFLOW_WORKER_IMAGE`，
 然后 `docker compose ... pull` 和 `up -d --no-build`。当前文档不宣称包已发布。
-Python 基础镜像固定 digest，依赖锁在 uv.lock；Codex CLI 0.153.4、jj 0.45.1 固定版本，jj 校验
+Python 基础镜像固定 digest，依赖锁在 uv.lock；Codex CLI 0.178.0、jj 0.45.1 固定版本，jj 校验
 SHA256。Debian 安全包仍从当前仓库安装，因此源代码相同不等于镜像逐字节相同，部署以 digest 为准。
 worker 提供 Python、Node/npm、Git、gh、jj、Codex 和 Amp；serve 不包含这些编码 CLI。
 Amp 仅在 worker target 安装，固定为 `0.0.1794672034-g01d6fa`，不使用 `latest` 或运行期
@@ -107,7 +107,7 @@ Amp 仅在 worker target 安装，固定为 `0.0.1794672034-g01d6fa`，不使用
 
 ### 可选 Amp worker
 
-`AGENTFLOW_ALLOWED_CODING_AGENTS` 未设置时只允许 Codex。要让一个**空闲且已 drain** 的
+`AGENTFLOW_ALLOWED_CODING_AGENTS` 未设置时默认授权 Codex CLI 和 Codex App Server，两者共用 Codex 模型设置，启动默认值为 CLI。要让一个**空闲且已 drain** 的
 worker 使用 Amp，在其 worker.env 中设置 `AGENTFLOW_ALLOWED_CODING_AGENTS=["amp"]`；
 `AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS=1200` 是 Amp 连续无新 stdout/stderr 输出的空闲上限，
 Codex 对应 `AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS`，同样默认 1200；两者必须为正有限值。

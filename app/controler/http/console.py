@@ -217,7 +217,7 @@ async def settings(runtime: Runtime) -> CodingModelSettings:
 
 @router.get("/settings/model-catalog")
 async def model_catalog(runtime: Runtime) -> dict[CodingBackend, CatalogGroup]:
-    return await read_catalog(runtime.gateway, runtime.worker_sessions)
+    return await read_catalog(runtime.gateway, runtime.worker_sessions, shared_settings=True)
 
 
 async def skill_repository(runtime: Runtime) -> str | None:
