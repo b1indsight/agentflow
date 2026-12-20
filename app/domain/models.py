@@ -201,6 +201,9 @@ class FlowToolCall(BaseModel):
     updated_at: datetime = Field(default_factory=utcnow)
 
 
+WORKSPACE_KINDS = (JobKind.INITIAL, JobKind.ASK, JobKind.CODING)
+
+
 class Job(BaseModel):
     id: int
     flow_id: int | None
@@ -274,7 +277,7 @@ class Job(BaseModel):
 
     @property
     def uses_workspace(self) -> bool:
-        return self.kind in (JobKind.INITIAL, JobKind.ASK, JobKind.CODING)
+        return self.kind in WORKSPACE_KINDS
 
     @property
     def required_flow_id(self) -> int:

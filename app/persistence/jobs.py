@@ -11,6 +11,7 @@ from app.contracts.protocol.execution import CodingTask, Failed, terminal_digest
 from app.contracts.receipts import MergeArchiveNotice, ResultInbox, merge_notice_digest
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
+    WORKSPACE_KINDS,
     Flow,
     FlowDelivery,
     FlowExecution,
@@ -18,12 +19,12 @@ from app.domain.models import (
     JobKind,
     JobState,
 )
-from app.persistence.database import Repository, required, stored_job_kind
+from app.persistence.database import Repository, enum_values_sql, required, stored_job_kind
 from app.persistence.flows import FlowStore
 from app.persistence.results import RESOURCE_JOB_SQL
 
 # Used by dispatch and recovery to match Job.uses_workspace.
-WORKSPACE_KINDS_SQL = "('initial','ask','coding')"
+WORKSPACE_KINDS_SQL = enum_values_sql(WORKSPACE_KINDS)
 
 # Assigned archive jobs are historical. Only local merge notices may still apply effects.
 WRITABLE_JOB_SQL = (
