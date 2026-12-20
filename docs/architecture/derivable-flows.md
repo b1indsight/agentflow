@@ -25,7 +25,7 @@
 
 ### 启动依赖与父子归属
 
-父子列表不约束顺序。`depends_on` 只能在创建新任务时一次指定，目标须已存在、同仓库同安装、非历史只读，允许不同父级。只有新节点能指向已有节点，重开不增加边。A 从 B 分叉出 C 时，C 登记为 A 的子项，沿用 B 的原始检出规则，无需等待 A 或 B 完成。通过 `search_flows` 查询 `child_flow_ids`、`depends_on` 和 `start_wait`，具体操作见[首次启动走查](../feature-walkthroughs/first-delivery.md#提前创建有前置依赖的-flow)。
+父子列表不约束顺序。`depends_on` 只能在创建新任务时一次指定，目标须已存在、同仓库同安装、非历史只读，允许不同父级。调用方传入严格正整数 ID。控制端在插入前检查重复项和目标可见性，只有新节点能指向已有节点。启动依赖保存在新 Flow 自身的字符串数组中，重开时原样保留。A 从 B 分叉出 C 时，C 登记为 A 的子项，沿用 B 的原始检出规则，无需等待 A 或 B 完成。通过 `search_flows` 查询 `child_flow_ids`、`depends_on` 和 `start_wait`，具体操作见[首次启动走查](../feature-walkthroughs/first-delivery.md#提前创建有前置依赖的-flow)。
 
 [调度服务](../../app/controler/workflow/scheduler.py)只展开尚未首次放行的活动依赖。每轮拓扑遍历中，选中某个 Flow 只意味着它可以进入基线检查。它的下游仍须等它实际成功。若历史数据中存在环，环内节点和受影响的后继保持阻塞，独立分支仍能入队。首次放行与 INITIAL 一并提交，等待原因仅用于查询。
 

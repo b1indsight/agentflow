@@ -46,10 +46,9 @@ from app.github import repositories as repo_api
 from app.persistence.assignments import AssignmentStore
 from app.persistence.console import ConsoleStore
 from app.persistence.database import Database
-from app.persistence.flows import AttemptStore, FlowStore
+from app.persistence.flows import AttemptStore, FlowStore, InvalidDependency
 from app.persistence.jobs import JobStore
 from app.persistence.results import ToolCallStore
-from app.persistence.starts import InvalidDependency
 from app.persistence.stops import StopStore
 
 

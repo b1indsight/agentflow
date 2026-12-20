@@ -80,7 +80,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ### 有 ID 的任务为什么还没有初始化作业？
 
-[创建服务](../../app/controler/workflow/creation.py)先保存启动依赖和首个 Attempt。[StartStore](../../app/persistence/starts.py)从当前 Attempt 的交付、归档及更正事实区分等待和阻塞。[数据库监听器](../../app/persistence/database.py#L444-L512)将 Flow 提交和监听重连统一发布为变更信号。创建、重开和归档路径只提交业务状态。
+[创建服务](../../app/controler/workflow/creation.py)在同一事务里创建 Flow 和首个 Attempt。[FlowStore](../../app/persistence/flows.py#L211-L236)按整数 ID 批量核对目标，插入时按声明顺序将 ID 转成字符串写入 `flows.depends_on TEXT[]`。[Flow 模型](../../app/domain/models.py#L117-L164)读取时还原整数，依赖非空且尚未放行时跳过立即初始化。[StartStore](../../app/persistence/starts.py)用这些 ID 批量加载上游当前 Attempt 的交付、归档及更正事实，区分等待和阻塞。[数据库监听器](../../app/persistence/database.py#L444-L512)将 Flow 提交和监听重连统一发布为变更信号。创建、重开和归档路径只提交业务状态。
 
 [Flow 调度](../../app/controler/workflow/scheduler.py#L46-L52)和[结果恢复、租约回收、评审检查](../../app/controler/runtime.py#L241-L300)共用 [`periodic`](../../app/controler/tasks.py#L10-L24)，各自在独立任务中运行。Flow 调度和结果恢复立即开始，租约回收和周期性评审检查先等一个周期。每轮结束后再计时。Flow 调度在读取快照前订阅变更，执行期间收到的通知会合并为下一轮。等待超时后也会重建依赖图，以补偿丢失的通知或远端变化。见[并发恢复测试](../../tests/test_recovery_concurrency.py#L168-L212)。
 

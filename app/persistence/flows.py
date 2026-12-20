@@ -183,6 +183,10 @@ class LockedFlow:
                 and self.flow.current_attempt_id == attempt_id)
 
 
+class InvalidDependency(ValueError):
+    """Do not disclose whether an inaccessible target exists."""
+
+
 class FlowStore(Repository):
     """Flow lifecycle and execution-binding facts using the current database transaction."""
 
@@ -206,19 +210,30 @@ class FlowStore(Repository):
 
     def insert_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None, *, task_content: str | None,
-        base_branch: str | None = None,
+        base_branch: str | None = None, depends_on: list[int] | None = None,
     ) -> Flow:
         """Insert in the caller's Issue reservation; select the first Attempt before commit."""
         if self._db._bound_connection is None:
             raise RuntimeError("flow creation requires a workflow transaction")
         if (issue_number is None) == (task_content is None):
             raise ValueError("provide exactly one of issue_number and task_content")
+        ids = depends_on or []
+        if ids:
+            if any(type(key) is not int or not 0 < key < 2**63 for key in ids):
+                raise InvalidDependency()
+            # Each existing target counts once, so duplicates and future/self IDs also fail.
+            count = self._db.scalar(
+                "SELECT count(*) FROM flows WHERE id=ANY(%s::bigint[]) AND repo=%s AND installation_id=%s"
+                " AND NOT history_only AND current_attempt_id IS NOT NULL", (ids, repo, installation_id),
+            )
+            if count != len(ids):
+                raise InvalidDependency()
         now = self._db.now()
         return required(self._db.one(
             "INSERT INTO flows(repo, issue_number, installation_id, task_content, base_branch, state,"
-            " created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+            " created_at, updated_at, depends_on) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
             (repo, issue_number, installation_id, task_content, flow_base_branch(base_branch),
-             decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now),
+             decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now, [str(key) for key in ids]),
             model=Flow,
         ))
 
@@ -253,12 +268,6 @@ class FlowStore(Repository):
 
     def get_flow(self, flow_id: int) -> Flow | None:
         return self._db.one("SELECT * FROM flows WHERE id=%s", (flow_id,), model=Flow)
-
-    def awaiting_start(self, flow_id: int) -> bool:
-        return self._db.exists(
-            "SELECT FROM flows f JOIN flow_start_dependencies d ON d.flow_id=f.id"
-            " WHERE f.id=%s AND f.start_released_attempt_id IS NULL", (flow_id,),
-        )
 
     def release_start(self, flow: Flow) -> bool:
         return self._db.exec(

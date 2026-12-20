@@ -454,15 +454,8 @@ CREATE TABLE IF NOT EXISTS pr_merge_writes (
 """
 
 START_DEPENDENCIES = """
-CREATE TABLE IF NOT EXISTS flow_start_dependencies (
-  flow_id BIGINT NOT NULL REFERENCES flows(id),
-  upstream_flow_id BIGINT NOT NULL REFERENCES flows(id),
-  position INTEGER NOT NULL,
-  PRIMARY KEY(flow_id, upstream_flow_id),
-  CHECK (flow_id <> upstream_flow_id)
-);
-CREATE INDEX IF NOT EXISTS ix_start_upstream ON flow_start_dependencies(upstream_flow_id);
-ALTER TABLE flows ADD COLUMN IF NOT EXISTS start_released_attempt_id BIGINT REFERENCES attempts(id);
+ALTER TABLE flows ADD COLUMN IF NOT EXISTS depends_on TEXT[] NOT NULL DEFAULT '{}',
+  ADD COLUMN IF NOT EXISTS start_released_attempt_id BIGINT REFERENCES attempts(id);
 """
 
 SCHEMAS = (

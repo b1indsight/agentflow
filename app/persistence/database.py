@@ -169,7 +169,9 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                 "base_ref,base_sha,head_sha,response_sha FROM pr_merges"
                 " WHERE state IN ('sending','unknown','verified')"
             )
-    if "flow_start_dependencies" not in tables:
+    if "flow_start_dependencies" in tables:
+        raise ValueError("Migrate Flow dependencies offline with python -m scripts.remove_flow_start_check")
+    if ("flows", "depends_on") not in columns or ("flows", "start_released_attempt_id") not in columns:
         updates.extend((START_DEPENDENCIES, CONSOLE_REFRESH,
                         ("SELECT console_refresh(id) FROM flows WHERE NOT history_only"
                          " AND child_flow_ids IS NOT NULL ORDER BY id")))

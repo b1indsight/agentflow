@@ -9,11 +9,13 @@ from pydantic import ValidationError
 
 from app.contracts.protocol.tools import CreateFlow, SendCodingCommand
 from app.controler.workflow.attempts import AttemptService
+from app.controler.workflow.creation import FlowService
 from app.controler.workflow.scheduler import FlowSchedulingService, select_starts
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, JobKind
 from app.github import GitHubError, GitHubErrorKind, Repository
 from app.persistence.console import ConsoleStore
+from app.persistence.flows import InvalidDependency
 from scripts.remove_flow_start_check import migrate
 from tests.flow_fixtures import apply_flow_event, sql_exec, sql_one
 from tests.github import RecordingGitHub
@@ -49,6 +51,11 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
     monkeypatch.setattr(runtime.database, "_clock", lambda: now)
     b, c = await asyncio.gather(create("dates"), create("timezone"))
     d = await create("combined", b.id, c.id)
+    assert sql_one(store, "SELECT depends_on,pg_typeof(depends_on)::text AS kind FROM flows WHERE id=%s", (d.id,)) == {
+        "depends_on": [str(b.id), str(c.id)], "kind": "text[]",
+    }
+    assert d.depends_on == [b.id, c.id] and b.depends_on == c.depends_on == []
+    assert not store.database.scalar("SELECT to_regclass('flow_start_dependencies')")
     console = runtime.console_store
     children = console.detail(parent.id).child_flow_ids
     assert sorted(children[:2]) == sorted([b.id, c.id]) and children[2:] == [d.id]
@@ -204,6 +211,15 @@ async def test_upstream_reopen_during_remote_read_invalidates_start(store, deleg
     assert console.detail(d.id).start_wait.baseline.reason == "checking"
     github.refs["main"] = "c" * 40
 
+    async def change_dependencies(repo, base, head):
+        sql_exec(store, "UPDATE flows SET depends_on=ARRAY[%s] WHERE id=%s", (str(b.id), d.id))
+        return True
+
+    monkeypatch.setattr(Repository, "compare_commits", change_dependencies)
+    await runtime.flow_scheduler.schedule_once()
+    assert not store.jobs.list_jobs(d.id)
+    assert console.detail(d.id).depends_on == [b.id]
+
     async def reopen(repo, base, head):
         runtime.service.resume(b, expected_attempt_id=b.required_attempt_id)
         return True
@@ -217,15 +233,18 @@ async def test_upstream_reopen_during_remote_read_invalidates_start(store, deleg
 
 async def test_invalid_edges_leave_no_child_or_attempt(store, delegation):
     parent, create, call, runtime, _ = delegation
-    for ids in ([1, 1], [True], [0], [-1], [2**63], ["1"]):
+    for ids in ([1, 1], [True], [0], [-1], [2**63], [1.0], ["1"], [parent.id, "2"]):
         with pytest.raises(ValidationError):
             CreateFlow(task_content="invalid", depends_on=ids)
+        with pytest.raises(InvalidDependency):
+            FlowService(store.database).create_flow(parent.repo, None, parent.installation_id,
+                                                    task_content="invalid", depends_on=ids)
     foreign = store.flows.create_flow("different/repo", 1, 42)
     other = store.flows.create_flow(parent.repo, 2, 43)
     old = store.flows.create_flow(parent.repo, 3, 42)
     runtime.service.cancel(old)
     sql_exec(store, "UPDATE flows SET history_only=true WHERE id=%s", (old.id,))
-    for target in (foreign.id, other.id, old.id, old.id + 4, old.id + 6):
+    for target in (foreign.id, other.id, old.id, old.id + 1, old.id + 4, old.id + 6):
         result = await call(command=CreateFlow(task_content="invalid", depends_on=[parent.id, target]))
         assert result.error == "invalid_dependency"
     assert not store.database.exists("SELECT FROM flows WHERE task_content='invalid'")
@@ -285,7 +304,14 @@ async def test_cycle_blocks_only_affected_component(store, delegation):
     y = await create("cycle exit", x.id)
     z = await create("affected", y.id)
     other = await create("independent", b.id)
-    sql_exec(store, "INSERT INTO flow_start_dependencies VALUES (%s,%s,2)", (x.id, y.id))
+    missing = await create("lost upstream", b.id)
+    absent = missing.id + 1
+    sql_exec(store, "UPDATE flows SET depends_on=array_append(depends_on,%s) WHERE id=%s", (str(absent), missing.id))
+    detail = runtime.console_store.detail(missing.id)
+    assert detail.depends_on == [b.id, absent]
+    block, = detail.start_wait.blocked
+    assert block.flow_id == absent and block.reason == "unavailable"
+    sql_exec(store, "UPDATE flows SET depends_on=array_append(depends_on,%s) WHERE id=%s", (str(y.id), x.id))
     for flow, upstream in ((x, y), (y, x), (z, y)):
         assert not store.jobs.list_jobs(flow.id)
         wait = ConsoleStore(store.database).detail(flow.id).start_wait
@@ -293,35 +319,58 @@ async def test_cycle_blocks_only_affected_component(store, delegation):
         block, = wait.blocked
         assert block.flow_id == upstream.id and block.reason == "unavailable"
     await runtime.flow_scheduler.schedule_once()
-    assert all(not store.jobs.list_jobs(flow.id) for flow in (x, y, z))
+    assert all(not store.jobs.list_jobs(flow.id) for flow in (x, y, z, missing))
     initial, = store.jobs.list_jobs(other.id)
     assert initial.kind is JobKind.INITIAL
 
 
-@pytest.mark.parametrize("deadline", [True, False])
-async def test_offline_upgrade_ignores_old_deadlines_and_preserves_release(store, delegation, deadline):
+@pytest.mark.parametrize("legacy", ["edges", "wait", "deadline"])
+async def test_offline_upgrade_ignores_old_deadlines_and_preserves_release(store, delegation, legacy):
     parent, create, _, runtime, github = delegation
     b = await create("done")
     runtime.service.finish(b, reason=ArchiveReason.SUCCEEDED, summary="done", expected_attempt_id=b.required_attempt_id)
     z = await create("released", b.id)
     await runtime.flow_scheduler.schedule_once()
     initial, = store.jobs.list_jobs(z.id)
-    x, y = await create("ready", b.id), await create("pending", parent.id)
-    sql_exec(store, "ALTER TABLE flows ADD COLUMN start_wait JSONB")
-    if deadline:
+    x, y = await create("ready", b.id), await create("pending", b.id, parent.id)
+    sql_exec(store, "CREATE TABLE flow_start_dependencies AS"
+                    " SELECT f.id AS flow_id, d.id::bigint AS upstream_flow_id, d.pos AS position"
+                    " FROM flows f, unnest(f.depends_on) WITH ORDINALITY d(id,pos) ORDER BY d.pos DESC")
+    sql_exec(store, "CREATE INDEX ix_start_upstream ON flow_start_dependencies(upstream_flow_id)")
+    with pytest.raises(ValueError, match="offline"):
+        store.init_db()
+    with store.database.connection() as conn, conn.transaction(force_rollback=True):
+        conn.execute("UPDATE flows SET depends_on='{}' WHERE id=%s", (y.id,))
+        with pytest.raises(ValueError, match="disagree"):
+            migrate(conn)
+        assert conn.execute("SELECT FROM flow_start_dependencies").fetchone() is not None
+    sql_exec(store, "CREATE OR REPLACE FUNCTION console_refresh(identity bigint, baseline boolean DEFAULT false)"
+                    " RETURNS void AS $$ BEGIN PERFORM flow_id FROM flow_start_dependencies; END; $$ LANGUAGE plpgsql")
+    sql_exec(store, "ALTER TABLE flows DROP COLUMN depends_on")
+    if legacy != "edges":
+        sql_exec(store, "ALTER TABLE flows ADD COLUMN start_wait JSONB")
+        sql_exec(store, "UPDATE console_flows SET facts=facts || jsonb_build_object("
+                        "'start_wait','{}'::jsonb,'action','waiting_dependencies') WHERE flow_id=%s", (y.id,))
+    if legacy == "deadline":
         sql_exec(store, "ALTER TABLE flows ADD COLUMN start_check_at TIMESTAMPTZ")
         sql_exec(store, "CREATE INDEX ix_start_due ON flows(start_check_at,id)")
         sql_exec(store, "UPDATE flows SET start_check_at='infinity' WHERE id=%s", (x.id,))
         sql_exec(store, "UPDATE flows SET start_check_at='-infinity' WHERE id=%s", (y.id,))
-    sql_exec(store, "UPDATE console_flows SET facts=facts || jsonb_build_object("
-                    "'start_wait','{}'::jsonb,'action','waiting_dependencies') WHERE flow_id=%s", (y.id,))
-    sql_exec(store, "CREATE OR REPLACE FUNCTION console_refresh(identity bigint, baseline boolean DEFAULT false)"
-                    " RETURNS void AS $$ BEGIN PERFORM start_wait FROM flows; END; $$ LANGUAGE plpgsql")
+    with store.database.connection() as conn, conn.transaction(force_rollback=True):
+        conn.execute("UPDATE flow_start_dependencies SET position=1 WHERE flow_id=%s", (y.id,))
+        with pytest.raises(ValueError, match="Ambiguous"):
+            migrate(conn)
     count = store.database.scalar("SELECT count(*) FROM console_activity")
     with store.database.connection() as conn:
         migrate(conn)
         migrate(conn)
     assert store.database.scalar("SELECT count(*) FROM console_activity") == count
+    assert not store.database.scalar("SELECT to_regclass('flow_start_dependencies')")
+    assert not store.database.scalar("SELECT to_regclass('ix_start_upstream')")
+    assert store.database.scalar("SELECT depends_on FROM flows WHERE id=%s", (y.id,)) == [str(b.id), str(parent.id)]
+    assert store.flows.get_flow(b.id).depends_on == []
+    assert store.flows.get_flow(z.id).depends_on == [b.id]
+    assert runtime.console_store.detail(y.id).depends_on == [b.id, parent.id]
     sql_exec(store, "SELECT console_refresh(%s)", (y.id,))
     assert not store.database.exists(
         "SELECT FROM console_flows WHERE facts ? 'start_wait' OR facts->>'action'='waiting_dependencies'"

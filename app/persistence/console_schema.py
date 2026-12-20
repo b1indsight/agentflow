@@ -82,8 +82,7 @@ BEGIN
    'child_flow_ids',ARRAY(SELECT c.id FROM unnest(f.child_flow_ids) WITH ORDINALITY link(id,pos)
                           JOIN flows c ON c.id=link.id WHERE c.id<>f.id AND c.repo=f.repo
                           AND c.installation_id IS NOT DISTINCT FROM f.installation_id ORDER BY link.pos),
-   'depends_on',ARRAY(SELECT upstream_flow_id FROM flow_start_dependencies
-                      WHERE flow_id=identity ORDER BY position))
+   'depends_on',f.depends_on::bigint[])
  INTO next_facts FROM flows f WHERE f.id=identity;
  IF previous_facts-'updated_at'=next_facts-'updated_at' THEN RETURN; END IF;
  -- Diagnostic-only changes (including the v3 backfill) need no source scan or synthetic activity.

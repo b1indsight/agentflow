@@ -61,11 +61,11 @@ Server 更新不设置全局 pause/resume，不等待通信 activity、Worker �
 
 ### 清理早期依赖调度字段
 
-仅运行过 PR #351 早期版本且仍有 `flows.start_wait` 或 `flows.start_check_at` 的库需要此步骤。新库和从 main 升级的库无需操作。保留上面的自动删列检查。若检查报告任一列，安排离线升级，避免旧 Controller 在删列后重新启动。
+运行过 PR #351 早期版本的库如果含有 `flow_start_dependencies`，即使已经清理过 `start_wait` 或 `start_check_at`，也需要先迁移。新库和从 main 升级的库无需此操作。保留自动删列检查，旧表仍存在时新版 Controller 会拒绝启动。
 
-1. 核对目标数据库与 schema，备份后停用所有旧版 Controller。记录依赖边、首次放行记录、Attempt、已有作业和历史活动数。
-2. 在仓库根目录，确认 `AGENTFLOW_DATABASE_URL` 指向目标库和正确的搜索路径，再执行 `uv run python -m scripts.remove_flow_start_check`。[脚本](../../scripts/remove_flow_start_check.py)在同一事务中替换 `console_refresh`、清除控制台投影中的旧等待信息并恢复普通动作，最后删除旧索引和列。可重复执行，遇到其他依赖对象会失败并回滚。不要加 `CASCADE`。
-3. 用 `\d flows` 确认两列和 `ix_start_due` 索引均已移除，核对第 1 步记录未变，再启动新版 Controller。检查等待任务按当前依赖恢复，已放行的任务保留原作业。见[升级测试](../../tests/test_flow_starts.py#L302-L343)。
+1. 备份并停用所有旧版 Controller，确认目标库和 schema。用 `SELECT flow_id, array_agg(upstream_flow_id::text ORDER BY position) FROM flow_start_dependencies GROUP BY flow_id ORDER BY flow_id` 记录原始依赖。记录首次放行标记、Attempt、作业和历史活动数。
+2. 在新版仓库根目录确认 `AGENTFLOW_DATABASE_URL` 指向目标库和正确的搜索路径，执行 `uv run python -m scripts.remove_flow_start_check`。[脚本](../../scripts/remove_flow_start_check.py)在同一事务内独占锁定两张表，按位置回填 `flows.depends_on` 并核对顺序和内容。随后更新控制台函数，清除旧等待信息，移除旧表、检查时间和等待列。位置重复、已有数组冲突或有其他对象依赖旧结构时会回滚。核对冲突后可重跑，勿使用 `CASCADE`。
+3. 用 `SELECT id, depends_on FROM flows WHERE cardinality(depends_on)>0 ORDER BY id` 对照第 1 步的结果。确认旧表、旧列和索引已移除，首次放行记录、作业及活动数未变，再启动新版 Controller。检查等待任务按当前依赖恢复，已放行的任务保留原作业。见[升级测试](../../tests/test_flow_starts.py#L328-L392)。
 
 ### 跨版本快照导入失败
 

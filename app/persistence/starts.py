@@ -1,4 +1,4 @@
-"""Persist immutable start edges and read current, attempt-scoped completion evidence."""
+"""Read start dependencies and current, attempt-scoped completion evidence."""
 
 from __future__ import annotations
 
@@ -10,10 +10,6 @@ from app.contracts.console import BlockReason
 from app.domain.models import Flow
 from app.domain.vcs import is_commit_sha
 from app.persistence.database import Repository, Row
-
-
-class InvalidDependency(ValueError):
-    """Do not disclose whether an inaccessible target exists."""
 
 
 @dataclass
@@ -101,27 +97,13 @@ def start_order(nodes: dict[int, PendingStart]) -> tuple[list[int], set[int]]:
 
 
 class StartStore(Repository):
-    def attach(self, flow: Flow, ids: list[int]) -> None:
-        # Only the not-yet-selected new Flow can acquire edges. Every target
-        # already has a committed Attempt, so a cycle cannot be introduced.
-        count = self._db.exec(
-            "INSERT INTO flow_start_dependencies(flow_id,upstream_flow_id,position)"
-            " SELECT %s,f.id,d.pos FROM unnest(%s::bigint[]) WITH ORDINALITY d(id,pos)"
-            " JOIN flows f ON f.id=d.id WHERE f.repo=%s AND f.installation_id=%s"
-            " AND NOT f.history_only AND f.current_attempt_id IS NOT NULL"
-            " AND EXISTS (SELECT FROM flows WHERE id=%s AND current_attempt_id IS NULL)",
-            (flow.id, ids, flow.repo, flow.installation_id, flow.id),
-        )
-        if count != len(ids):
-            raise InvalidDependency()
-
     def snapshot(self, flow_ids: list[int] | None = None) -> dict[int, PendingStart]:
         """Load the active graph, optionally restricted to a page and its active ancestors."""
         active = (
             "SELECT f.* FROM flows f WHERE state='queued' AND NOT history_only"
             " AND archive_reason IS NULL AND current_attempt_id IS NOT NULL"
             " AND start_released_attempt_id IS NULL"
-            " AND EXISTS (SELECT FROM flow_start_dependencies WHERE flow_id=f.id)"
+            " AND cardinality(f.depends_on)>0"
         )
         with self._db.read_snapshot() as tx:
             if flow_ids is None:
@@ -131,8 +113,7 @@ class StartStore(Repository):
                 rows = tx.all(
                     f"WITH RECURSIVE active AS NOT MATERIALIZED ({active}), reachable(id) AS ("
                     " SELECT id FROM active WHERE id=ANY(%s)"
-                    " UNION SELECT d.upstream_flow_id FROM reachable r JOIN flow_start_dependencies d ON d.flow_id=r.id"
-                    " JOIN active a ON a.id=d.upstream_flow_id)"
+                    " UNION SELECT unnest(a.depends_on::bigint[]) FROM reachable r JOIN active a ON a.id=r.id)"
                     " SELECT a.* FROM active a JOIN reachable r ON r.id=a.id", (flow_ids,),
                 )
             nodes = {row["id"]: PendingStart(Flow.model_validate(row), Prerequisites()) for row in rows}
@@ -146,11 +127,7 @@ class StartStore(Repository):
         return node.facts
 
     def _populate(self, nodes: dict[int, PendingStart]) -> None:
-        edges = self._db.all(
-            "SELECT flow_id,upstream_flow_id FROM flow_start_dependencies"
-            " WHERE flow_id=ANY(%s) ORDER BY flow_id,position", (list(nodes),),
-        )
-        ids = {edge["upstream_flow_id"] for edge in edges}
+        ids = {key for node in nodes.values() for key in node.flow.depends_on}
         evidence = {row["id"]: row for row in self._db.all(
             "SELECT f.id,f.current_attempt_id,f.state,f.history_only,f.archive_reason,f.repo,f.installation_id,"
             " a.delivery_state,a.delivery_pr_number,a.delivery_merged_at,a.delivery_merge_commit_sha,"
@@ -162,10 +139,9 @@ class StartStore(Repository):
             " AND correction.source='flow' AND correction.kind='archive_correction'"
             " WHERE f.id=ANY(%s)", (list(ids),),
         )}
-        for edge in edges:
-            node = nodes[edge["flow_id"]]
-            upstream = edge["upstream_flow_id"]
-            node.facts.observe(node.flow, upstream, evidence.get(upstream))
+        for node in nodes.values():
+            for upstream in node.flow.depends_on:
+                node.facts.observe(node.flow, upstream, evidence.get(upstream))
 
     def lock_current(self, node: PendingStart) -> bool:
         # Lock all related Flows in one order. Never hold these locks over remote I/O.
@@ -175,6 +151,7 @@ class StartStore(Repository):
         return self._db.exists(
             "SELECT FROM flows WHERE id=%s AND current_attempt_id=%s AND state='queued'"
             " AND NOT history_only AND archive_reason IS NULL AND start_released_attempt_id IS NULL"
-            " AND repo=%s AND installation_id IS NOT DISTINCT FROM %s AND base_branch=%s",
-            (flow.id, flow.required_attempt_id, flow.repo, flow.installation_id, flow.base_branch),
+            " AND repo=%s AND installation_id IS NOT DISTINCT FROM %s AND base_branch=%s"
+            " AND depends_on::bigint[]=%s::bigint[]",
+            (flow.id, flow.required_attempt_id, flow.repo, flow.installation_id, flow.base_branch, flow.depends_on),
         ) and self.read(flow) == node.facts

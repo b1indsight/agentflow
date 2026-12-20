@@ -108,7 +108,7 @@ StartWait:
 - **并发与来源校验。** 沿用[先 Worker 后 Flow 的锁顺序](../../app/persistence/database.py#L286-L320)。先锁调用方的相关 Worker，再按 Flow ID 升序锁定调用方及涉及的 fork 来源，相同 ID 只锁一次。锁内重新校验调用方分配，保留 fork 对来源 Attempt、执行绑定和基线的校验。会话选择和摘要仍在写事务外完成。两个 Flow 互相 fork 时，若各自先锁调用方再锁来源，会有相互等待的风险。
 - **历史兼容。** [原模型](../../app/domain/models.py#L116-L143)把 NULL 读为自身，历史单值也可能已[迁入数组](../../app/persistence/schema.py#L411-L414)。底层读取仍兼容 NULL、`[A]`、空数组和已有有序引用。展示有效子项和追加时滤掉 A 自身，第一次追加将占位替换为真实子项，保留其他已有 ID。无需批量改写历史，不根据历史引用生成启动边。见[升级与重启用例](../../tests/test_store.py#L42-L66)。
 - **有效性和防环。** Controller 在进程内按整数校验，要求元素为不重复的严格正整数，最大值为 `2**63 - 1`。拒绝字符串、布尔值和浮点数。插入前在创建事务内按整数 ID 批量核对目标。目标必须在创建 D 前已提交、可见、同仓库同安装、有当前 Attempt 且非 `history_only`，允许跨父级、已归档和已受阻的目标。非法列表整体拒绝，不泄露不可见对象信息。仅在新建时为新 Flow 写入对既有 Flow 的不可变引用，禁止指向 D 自身和未来 ID。并发创建看不到彼此未提交的新节点，重开也不加边，因此沿依赖引用只会回到更早创建的节点，无需按数字大小推断顺序或遍历父子树。
-- **存储。** 在 [Flow 插入](../../app/persistence/flows.py#L207-L223)时才将已校验的 ID 按声明顺序逐项转为十进制字符串，随新行写入 `flows.depends_on TEXT[] NOT NULL DEFAULT '{}'`。省略依赖或显式给空列表均存空数组。移除插入后另写关联表的步骤。首次放行仍记录 `start_released_attempt_id`，放行、取消和重开都保留原数组。Flow 主键、`child_flow_ids` 和[账本重放](../architecture/flow-ledger.md)判据不变。
+- **存储。** 在 [Flow 插入](../../app/persistence/flows.py#L211-L236)时才将已校验的 ID 按声明顺序逐项转为十进制字符串，随新行写入 `flows.depends_on TEXT[] NOT NULL DEFAULT '{}'`。省略依赖或显式给空列表均存空数组。移除插入后另写关联表的步骤。首次放行仍记录 `start_released_attempt_id`，放行、取消和重开都保留原数组。Flow 主键、`child_flow_ids` 和[账本重放](../architecture/flow-ledger.md)判据不变。
 - **读取。** 持久层将数组元素还原为整数，供构图、批量读取上游证据和放行前复核使用。控制台投影保持数字 ID，接口不暴露存储字符串。读取依赖时保留原顺序，不能因目标缺失就丢弃该项或把整个数组当作无依赖。
 - **接口兼容。** 保留 `start_wait` 的响应结构。只有组装查询结果时才创建 `StartWait`。未放行且正在等待的任务保留 `phase=queued`，返回 `action=waiting_dependencies`，详情的 `reason` 和 `next_condition` 由同一结果生成。已放行、已取消、历史只读或无依赖时返回 `start_wait=null`，保留原始关系。沿用本 PR 的协议版本。
 

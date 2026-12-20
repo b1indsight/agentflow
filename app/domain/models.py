@@ -119,6 +119,9 @@ class Flow(BaseModel):
 
     id: int
     child_flow_ids: list[int] = Field(default_factory=lambda data: [data["id"]])
+    # PostgreSQL stores decimal strings. Flow IDs are integers throughout the domain.
+    depends_on: list[int] = Field(default_factory=list)
+    start_released_attempt_id: int | None = None
     repo: str  # "owner/name"
     base_branch: str = "main"
     issue_number: int | None
@@ -148,6 +151,10 @@ class Flow(BaseModel):
         if (self.issue_number is None) == (self.task_content is None):
             raise ValueError("provide exactly one of issue_number and task_content")
         return self
+
+    @property
+    def awaiting_start(self) -> bool:
+        return bool(self.depends_on) and self.start_released_attempt_id is None
 
     @property
     def required_attempt_id(self) -> int:

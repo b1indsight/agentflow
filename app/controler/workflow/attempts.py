@@ -39,7 +39,7 @@ class AttemptService:
             flow.id, coding_agent=coding_agent, coding_model=coding_model, created_at=started_at,
         )
         flow = self._flows.select_attempt(flow, attempt)
-        if not self._flows.awaiting_start(flow.id):
+        if not flow.awaiting_start:
             self.enqueue_initial(flow, base_sha=base_sha)
         return flow
 

@@ -9,7 +9,6 @@ from app.domain.models import CodingBackend, Flow
 from app.persistence.activity import AgentInputStore
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore
-from app.persistence.starts import StartStore
 
 
 class FlowService:
@@ -33,9 +32,10 @@ class FlowService:
             if images:
                 assert task_content is not None
                 task_content = attach_refs(task_content, images)
-            flow = flows.insert_flow(repo, issue_number, installation_id, task_content=task_content, base_branch=base_branch)
-            if depends_on:
-                StartStore(tx).attach(flow, depends_on)
+            flow = flows.insert_flow(
+                repo, issue_number, installation_id, task_content=task_content,
+                base_branch=base_branch, depends_on=depends_on,
+            )
             if images:
                 AgentInputStore(tx).save_images(flow.id, images)
             flow = AttemptService(tx).create_attempt(
