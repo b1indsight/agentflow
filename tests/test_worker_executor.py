@@ -12,6 +12,7 @@ from pydantic import SecretStr
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import execution as execution_rpc
 from app.contracts.protocol.common import StopFence
+from app.contracts.turn import TurnContext
 from app.contracts.turn_content import coding_failure_status
 from app.domain import models
 from app.domain.delivery_models import PreparedDelivery
@@ -159,6 +160,7 @@ async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path
     task = journal.assignment.task
     task.resume_session_id = "session-1"
     task.task_content = "Use five"
+    task.turn = TurnContext(source="flow:123", source_attempt_id=17, request_id="test")
     task.images = [PNG_IMAGE]
     agent = RecordingAgent()
     resume = AsyncMock(wraps=agent.resume)
@@ -168,6 +170,7 @@ async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path
     assert not agent.started and len(agent.resumed) > 1
     session, prompt = agent.resumed[0]
     assert "flow.request_user_input" in prompt
+    assert task.turn.model_dump_json() in prompt
     assert session == task.resume_session_id and prompt.endswith("# Current request\nUse five")
     assert task.branch in prompt and "# VCS guidance" not in prompt and "# Task" not in prompt
     assert resume.await_args_list[0].kwargs["context"].images == (PNG_IMAGE,)

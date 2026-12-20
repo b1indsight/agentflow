@@ -4,6 +4,8 @@
 
 ## 先选动作，再决定往哪里写
 
+按[示例](../plan/unify-user-and-flow-identities.md)让 C 委派 A 的子任务 B，再从控制台追加指令。B 的两条活动应依次显示 C 和已登录用户。核对两次编码输入的 Controller turn metadata，第一条保留 C 当时的 Attempt 和混合 notify，第二条只带用户身份、请求号和自己的接收方列表。重发相同请求只排一次，修改接收方后重用请求号会冲突。这里不会触发通知。见[多来源排队测试](../../tests/test_lossy_flow_fork.py)、[重复请求测试](../../tests/test_console_api.py)和[重试测试](../../tests/test_revision_recovery.py)。
+
 例如，Worker A 和 B 启动时都用 Codex，A 还授权了 Amp。在设置页把 A 的默认编码 Agent 改为 Amp，用 A 开工的未指定 Agent 的新任务会使用 Amp，B 仍用 Codex。清除 A 的设置会恢复启动默认值；已经固定为 Amp 的 Attempt 重试仍用 Amp。归档后重新开工可以显式选择 Codex，旧轮的原生会话不会传给新轮。可在详情和编码作业记录核对本轮选择。
 
 | 接手时知道的事实 | 选择 | 执行后先核对什么 |

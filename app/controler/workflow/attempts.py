@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from app.contracts.protocol.execution import AskTask, CodingTask, WorkspaceInitTask
+from app.contracts.turn import TurnContext
 from app.controler.workflow.preparation import AttemptTaskUnavailable, PreparationReads
 from app.domain.models import (
     Attempt,
@@ -30,7 +31,7 @@ class AttemptService:
 
     def create_attempt(
         self, flow: Flow, *, coding_agent: CodingBackend | None = None, coding_model: str | None = None,
-        base_sha: str | None = None,
+        base_sha: str | None = None, turn: TurnContext | None = None,
     ) -> Flow:
         """Select an Attempt. A deferred first start survives cancellation and resume."""
         first = flow.current_attempt_id is None
@@ -38,13 +39,15 @@ class AttemptService:
         attempt = self._attempts.create(
             flow.id, coding_agent=coding_agent, coding_model=coding_model, created_at=started_at,
         )
-        flow = self._flows.select_attempt(flow, attempt)
+        flow = self._flows.select_attempt(flow, attempt, turn=turn)
         if not self._jobs.awaiting_start(flow):
             self.enqueue_initial(flow, base_sha=base_sha)
         return flow
 
     def enqueue_initial(self, flow: Flow, payload: dict | None = None, *, base_sha: str | None = None) -> Job:
         details = dict(payload or {})
+        if "turn" not in details and (turn := AgentInputStore(self._database).first_turn(flow.id)):
+            details["turn"] = turn.model_dump(mode="json")
         if "workspace_init" in details:
             base_sha = WorkspaceInitTask.model_validate(details["workspace_init"]).base_sha
         task = WorkspaceInitTask(flow_id=flow.id, attempt_id=flow.required_attempt_id,
@@ -90,6 +93,8 @@ class AttemptService:
             need_naming=need_naming,
         )
         details: dict[str, object] = {"ask": task.model_dump(mode="json")}
+        if initial.payload and "turn" in initial.payload:
+            details["turn"] = initial.payload["turn"]
         if issue_content is not None:
             details["issue_content"] = issue_content
         ask = self._jobs.enqueue_job(
@@ -104,6 +109,8 @@ class AttemptService:
         self.check_execution_binding(flow)
         task = self.load_ask_task(failed_ask, flow)
         details: dict[str, object] = {"ask": task.model_dump(mode="json")}
+        if failed_ask.payload and "turn" in failed_ask.payload:
+            details["turn"] = failed_ask.payload["turn"]
         saved_issue = (failed_ask.payload or {}).get("issue_content")
         if isinstance(saved_issue, str):
             details["issue_content"] = saved_issue
@@ -155,6 +162,10 @@ class AttemptService:
             self._attempts.update_attempt(attempt)
         inputs = AgentInputStore(self._database)
         details = dict(payload or {})
+        if initial and initial.payload:
+            for key in ("turn", "coding"):
+                if key in initial.payload:
+                    details[key] = initial.payload[key]
         if "coding" in details:
             original = CodingTask.model_validate(details["coding"])
             text = original.task_content
@@ -172,7 +183,7 @@ class AttemptService:
                 raise AttemptTaskUnavailable("Coding requires the saved Issue content")
             text = content
         task = self.prepare_coding(
-            flow, attempt, task_content=text, images=inputs.images_for(flow.id, text),
+            flow, attempt, turn=details.get("turn"), task_content=text, images=inputs.images_for(flow.id, text),
         )
         if task.pr_number is not None:
             details["pr_number"] = task.pr_number
@@ -182,12 +193,13 @@ class AttemptService:
 
     @staticmethod
     def prepare_coding(
-        flow: Flow, attempt: Attempt, *, task_content: str, images: list[str],
+        flow: Flow, attempt: Attempt, *, task_content: str, images: list[str], turn: TurnContext | None = None,
     ) -> CodingTask:
         """Build the worker input from the prepared Attempt and this dispatch's user content."""
         delivery = attempt.delivery
         assert delivery is not None and delivery.base_branch is not None
         return CodingTask(
+            turn=turn,
             flow_id=flow.id,
             attempt_id=attempt.id,
             repo=flow.repo,
