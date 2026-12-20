@@ -509,6 +509,13 @@ for (const width of [1440, 390]) {
           return file && Math.round(file.y - bar.y - bar.height);
         })
         .toBe(0);
+      const titleColor = await header
+        .locator("h3")
+        .evaluate((el) => getComputedStyle(el).color);
+      await expect(header.locator("button svg")).toHaveCSS(
+        "stroke",
+        titleColor,
+      );
       if (width === 1440) {
         // The reading area starts below the sticky filename, which can wrap as the pane narrows.
         const line = card.locator(".diff-code-insert").nth(20);
@@ -782,11 +789,16 @@ for (const width of [1440, 390]) {
     await input.hover();
     await page.mouse.wheel(0, 900);
     await expect(send).toBeInViewport();
-    const picker = (await within(composer).button("添加图片").boundingBox())!;
+    const addImage = within(composer).button("添加图片");
+    const shortcut = composer.getByText("Ctrl / ⌘ + Enter 发送");
+    const hintColor = await shortcut.evaluate(
+      (el) => getComputedStyle(el).color,
+    );
+    await expect(addImage.locator("svg")).toHaveCSS("stroke", hintColor);
+    await expect(addImage).toHaveCSS("opacity", "1");
+    const picker = (await addImage.boundingBox())!;
     const submit = (await send.boundingBox())!;
-    const hint = (await composer
-      .getByText("Ctrl / ⌘ + Enter 发送")
-      .boundingBox())!;
+    const hint = (await shortcut.boundingBox())!;
     expect(picker.width).toBe(submit.width);
     expect(picker.height).toBe(submit.height);
     expect(picker.y).toBeCloseTo(submit.y, 0);
@@ -832,6 +844,7 @@ for (const width of [1440, 390]) {
     });
     expect(requests).toHaveLength(0);
     await expect(send).toBeEnabled();
+    await expect(send.locator("svg")).toHaveCSS("stroke", hintColor);
     await expect(input).toHaveCSS("border-radius", "0px");
     await shot(composer, `active-flow-input-${width}-default`);
     const before = (await input.boundingBox())!;
@@ -7291,7 +7304,15 @@ for (const width of [1440, 390]) {
       await expect(panel).toContainText(`source ${ids[i]}`);
     }
     await expect(ui.tabs).toHaveCount(6);
-    await expect(ui.exactTab(names[2])).toHaveAttribute("title", names[2]);
+    const activeFile = ui.exactTab(names[2]);
+    await expect(activeFile).toHaveAttribute("title", names[2]);
+    const filenameColor = await activeFile
+      .locator(".file-tab-name")
+      .evaluate((el) => getComputedStyle(el).color);
+    await expect(ui.exactButton(`关闭 ${names[2]}`).locator("svg")).toHaveCSS(
+      "stroke",
+      filenameColor,
+    );
     await expect(ui.exactButton(`关闭 ${names[2]}`)).toBeInViewport({
       ratio: 1,
     });
