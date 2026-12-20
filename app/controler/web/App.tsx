@@ -1,5 +1,6 @@
 import {
   Component,
+  createRef,
   lazy,
   Suspense,
   type CSSProperties,
@@ -156,6 +157,25 @@ function blank(error = ""): Record<Phase, Column> {
     archived: column(),
   };
 }
+const statusDie = (
+  <span className="status-die" aria-hidden="true">
+    {[
+      "rotateY(0deg)",
+      "rotateY(90deg)",
+      "rotateY(180deg)",
+      "rotateY(270deg)",
+      "rotateX(90deg)",
+      "rotateX(-90deg)",
+    ].map((rotation) => (
+      <span
+        key={rotation}
+        style={{ transform: `${rotation} translateZ(var(--die-depth))` }}
+      />
+    ))}
+  </span>
+);
+
+const inboxPhases = phases.filter(([p]) => p === "blocked" || p === "review");
 const sidebarGroups: {
   key: string;
   label: string;
@@ -164,7 +184,7 @@ const sidebarGroups: {
   {
     key: "inbox",
     label: "Inbox",
-    members: phases.filter(([p]) => p === "blocked" || p === "review"),
+    members: inboxPhases,
   },
   ...phases.map((phase) => ({
     key: phase[0],
@@ -535,7 +555,7 @@ function Detail({
             {collapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
           </button>
         </div>
-        <nav className="rail-scroll" data-scroll-root>
+        <SidebarList columns={columns}>
           {sidebarGroups.map(({ key, label, members }) => {
             const group = members.flatMap(([p]) => columns[p].items);
             const inbox = key === "inbox";
@@ -561,6 +581,8 @@ function Detail({
                 >
                   {(i) => (
                     <button
+                      data-slide-id={inbox ? undefined : group[i].id}
+                      data-inbox-id={inbox ? group[i].id : undefined}
                       className={`flow-tab phase-${group[i].phase}${group[i].id === id ? " active" : ""}`}
                       aria-current={group[i].id === id ? "page" : undefined}
                       onClick={() => {
@@ -568,7 +590,7 @@ function Detail({
                         location.hash = `flow/${group[i].id}/${tab}`;
                       }}
                     >
-                      <i className="dot" />
+                      {statusDie}
                       <span className="name">
                         <span className="flow-tab-title" title={name(group[i])}>
                           {name(group[i])}
@@ -628,7 +650,7 @@ function Detail({
               </SavedDetails>
             );
           })}
-        </nav>
+        </SidebarList>
       </ResizableRail>
       <button
         className="mobile-shade"
@@ -650,6 +672,129 @@ function Detail({
       />
     </div>
   );
+}
+
+type SidebarListProps = {
+  columns: Record<Phase, Column>;
+  children: ReactNode;
+};
+
+// Phase rows move between lists. Headings and Inbox copies keep their DOM identity.
+type VisibleRows = Map<
+  string | HTMLElement,
+  { row: HTMLElement; group: Element; center: number }
+>;
+
+/** Read both layouts around the React commit, before the browser paints the new group. */
+class SidebarList extends Component<SidebarListProps, {}, VisibleRows | null> {
+  private root = createRef<HTMLElement>();
+
+  private visibleRows(): VisibleRows {
+    const rows: VisibleRows = new Map();
+    const root = this.root.current!;
+    const viewport = root.getBoundingClientRect();
+    if (!viewport.height) return rows;
+    for (const row of root.querySelectorAll<HTMLElement>(
+      ".rail-group > summary, .rail-group[open] :is(button, .inbox-note)",
+    )) {
+      const rect = row.getBoundingClientRect();
+      if (
+        !rect.height ||
+        rect.top < viewport.top ||
+        rect.bottom > viewport.bottom
+      )
+        continue;
+      // Empty group headings have less padding, so align their text by center.
+      rows.set(row.dataset.slideId ?? row, {
+        row,
+        group: row.closest("details")!,
+        center: rect.top + rect.height / 2,
+      });
+    }
+    return rows;
+  }
+
+  getSnapshotBeforeUpdate(previous: SidebarListProps) {
+    if (
+      previous.columns === this.props.columns ||
+      matchMedia("(prefers-reduced-motion: reduce)").matches
+    )
+      return null;
+    return this.visibleRows();
+  }
+
+  componentDidUpdate(
+    previous: SidebarListProps,
+    _state: {},
+    before?: VisibleRows | null,
+  ) {
+    if (!before?.size) return;
+    // A phase change replaces the source button even when its destination is
+    // collapsed or offscreen. Same-phase refreshes keep the active slide.
+    const removed = [...before].some(
+      ([id, { row }]) => typeof id === "string" && !row.isConnected,
+    );
+    if (!removed) return;
+
+    const timing = {
+      duration: 320,
+      easing: "ease-in-out",
+      id: "sidebar-slide",
+    };
+    // On a rapid reversal, start at the painted positions but target the new layout.
+    for (const animation of this.root.current!.getAnimations({
+      subtree: true,
+    })) {
+      if (animation.id === timing.id) animation.cancel();
+    }
+    const after = this.visibleRows();
+    const moved = [...after].some(([id, { group }]) => {
+      const from = before.get(id);
+      return from && from.group !== group;
+    });
+    if (!moved) return;
+
+    // A clipped or virtualized Inbox entry may already belong to the list.
+    const previousInbox = new Set(
+      inboxPhases.flatMap(([phase]) =>
+        previous.columns[phase].items.map((item) => item.id),
+      ),
+    );
+    for (const [id, { row, group, center }] of after) {
+      const from = before.get(id);
+      if (!from) {
+        // Retargeting movement must not interrupt an ongoing fade.
+        if (
+          group.classList.contains("rail-inbox") &&
+          (row.classList.contains("inbox-note") ||
+            (row.dataset.inboxId &&
+              !previousInbox.has(Number(row.dataset.inboxId))))
+        )
+          row.animate(
+            { opacity: [0, 0, 1] },
+            { ...timing, id: "sidebar-fade" },
+          );
+        continue;
+      }
+      const offset = from.center - center;
+      if (!offset) continue;
+      row.animate(
+        {
+          transform: [`translateY(${offset}px)`, "translateY(0)"],
+          zIndex: from.group === group ? "auto" : [1, 1],
+        },
+        timing,
+      );
+    }
+  }
+
+  render() {
+    return (
+      <nav ref={this.root} className="rail-scroll" data-scroll-root>
+        {this.props.children}
+      </nav>
+    );
+  }
 }
 
 function DetailPanel({

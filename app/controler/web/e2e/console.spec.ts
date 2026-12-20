@@ -544,6 +544,228 @@ for (const width of [1440, 390]) {
   });
 }
 
+async function freezeSidebar(page: Page) {
+  // Freeze the short slide at creation so assertions don't race the compositor.
+  await page.locator(".rail-scroll").evaluate((rail) => {
+    new MutationObserver(() => {
+      for (const animation of rail.getAnimations({ subtree: true }))
+        if (animation.id.startsWith("sidebar-")) animation.pause();
+    }).observe(rail, { childList: true, subtree: true });
+  });
+}
+
+for (const width of [1440, 390]) {
+  test(`sidebar dice follow the current phase at ${width}px`, async ({
+    page,
+    ui,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    let current = flowItem();
+    await mockFlows(page, () => [current]);
+    await page.goto("/#flow/42/overview");
+    await openWorkspaceActions(page);
+    const running = ui.railTabs("running").locator(".status-die");
+    const faces = running.locator(":scope > span:empty");
+    await expect(faces).toHaveCount(6);
+    await expect(faces.first()).toHaveCSS(
+      "background-color",
+      "rgba(0, 0, 0, 0)",
+    );
+    await expect(faces.first()).toHaveCSS("border-style", "solid");
+    const blue = await faces
+      .first()
+      .evaluate((face) => getComputedStyle(face).borderColor);
+    await expect(running).toHaveCSS("animation-duration", "8s");
+    await shot(page.locator(".rail"), `sidebar-dice-${width}`);
+
+    async function update(detail: Partial<FlowDetail>) {
+      current = {
+        ...current,
+        ...detail,
+        state_version: current.state_version + 1,
+        title: `Flow · ${detail.lifecycle}`,
+      };
+      // Reconnect refreshes the live list without closing the mobile drawer.
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await expect(ui.railTabs(current.phase)).toHaveText(current.title!);
+    }
+
+    await freezeSidebar(page);
+    const runningRow = ui.railTabs("running");
+    const reviewRow = ui.railTabs("review");
+    const start = (await runningRow.boundingBox())!.y;
+    await update({ lifecycle: "finalizing" });
+    await expect(running).toHaveCSS("animation-name", "spin-die");
+    await update({ phase: "review", lifecycle: "review" });
+    const inboxRow = page.locator(".rail-inbox .flow-tab");
+    await expect(inboxRow).toHaveCSS("transform", "none");
+    await expect(inboxRow).toHaveCSS("opacity", "0");
+    function slidePath(tab: typeof runningRow) {
+      return tab.evaluate((row) => {
+        const [slide] = row.getAnimations();
+        slide.currentTime = 0;
+        const from = row.getBoundingClientRect().top;
+        const heading = row.closest("details")!.querySelector("summary")!;
+        const headingStart = heading.getBoundingClientRect().top;
+        slide.currentTime = 40;
+        const early = row.getBoundingClientRect().top;
+        for (const animation of row
+          .closest("nav")!
+          .getAnimations({ subtree: true }))
+          if (animation.id.startsWith("sidebar-")) animation.finish();
+        return {
+          from,
+          early,
+          to: row.getBoundingClientRect().top,
+          headingShift: heading.getBoundingClientRect().top - headingStart,
+        };
+      });
+    }
+    const path = await slidePath(reviewRow);
+    expect(path.from).toBeCloseTo(start);
+    expect(path.to).toBeGreaterThan(start);
+    expect(path.early).toBeGreaterThan(start);
+    expect(path.early - start).toBeLessThan((path.to - start) / 8);
+    expect(path.headingShift).not.toBe(0);
+    await expect(inboxRow).toHaveCSS("opacity", "1");
+    for (const die of [
+      ui.railTabs("review").locator(".status-die"),
+      page.locator(".rail-inbox .status-die"),
+    ]) {
+      await expect(die).toHaveCSS("animation-name", "none");
+      await expect(die.locator("span").first()).not.toHaveCSS(
+        "border-color",
+        blue,
+      );
+    }
+    await shot(page.locator(".rail"), `sidebar-dice-review-${width}`);
+    await update({ phase: "running", lifecycle: "running" });
+    await expect(running).toHaveCSS("animation-name", "spin-die");
+    await expect(faces.first()).toHaveCSS("border-color", blue);
+    const back = await slidePath(runningRow);
+    expect(back.from).toBeCloseTo(path.to);
+    expect(back.to).toBeCloseTo(start);
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(running).toHaveCSS("animation-name", "none");
+    await update({ phase: "review", lifecycle: "review" });
+    expect(await reviewRow.evaluate((row) => row.getAnimations().length)).toBe(
+      0,
+    );
+  });
+}
+
+test("sidebar retargets a live slide and preserves the Inbox fade", async ({
+  page,
+  ui,
+}) => {
+  // Fast updates can reverse a slide, keep a pending Inbox entry, or hide its destination.
+  let current = flowItem();
+  await mockFlows(page, () => [current]);
+  await page.goto("/#flow/42/overview");
+  await expect(ui.railTabs("running")).toBeVisible();
+  await freezeSidebar(page);
+  const rail = page.locator(".rail-scroll");
+  const inbox = rail.locator(".rail-inbox .flow-tab");
+  async function update(phase: FlowDetail["phase"]) {
+    current = flowItem({
+      phase,
+      lifecycle: phase,
+      state_version: current.state_version + 1,
+    });
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(ui.railTabs(phase)).toHaveCount(1);
+  }
+  function positions(time: number) {
+    return rail.evaluate((root, t) => {
+      for (const animation of root.getAnimations({ subtree: true }))
+        if (animation.id.startsWith("sidebar-")) animation.currentTime = t;
+      return [".flow-tab[data-slide-id]", ".phase-queued summary"].map(
+        (selector) => root.querySelector(selector)!.getBoundingClientRect().top,
+      );
+    }, time);
+  }
+  const start = await positions(0);
+  await update("review");
+  const midway = await positions(120);
+  expect(midway[0]).toBeGreaterThan(start[0]);
+  expect(midway[1]).toBeGreaterThan(start[1]);
+  await update("running");
+  expect(await positions(0)).toEqual(midway);
+  expect(await positions(320)).toEqual(start);
+
+  await update("review");
+  await positions(200);
+  const opacity = await inbox.evaluate((row) => getComputedStyle(row).opacity);
+  expect(Number(opacity)).toBeGreaterThan(0);
+  expect(Number(opacity)).toBeLessThan(1);
+  await update("blocked");
+  await expect(inbox).toHaveCSS("opacity", opacity);
+  await update("archived");
+  expect(
+    await rail.evaluate(
+      (root) =>
+        root
+          .getAnimations({ subtree: true })
+          .filter((a) => a.id.startsWith("sidebar-")).length,
+    ),
+  ).toBe(0);
+});
+
+test("sidebar keeps clipped Inbox entries visible and slides pagination controls", async ({
+  page,
+  ui,
+}) => {
+  // A new review pushes the partially clipped first Inbox entry fully into view.
+  await page.setViewportSize({ width: 1440, height: 680 });
+  let current = flowItem();
+  const reviews = Array.from({ length: 5 }, (_, i) =>
+    flowItem({
+      phase: "review",
+      lifecycle: "review",
+      id: 41 - i,
+      title: `Review ${i}`,
+    }),
+  );
+  const rows = () => [current, ...reviews];
+  await mockFlows(page, rows);
+  await mockJson(page, "**/api/flows?**", () =>
+    flowsPage(rows(), {
+      counts: { ...flowsPage(rows()).counts, running: 2 },
+      next_cursor: "next",
+      has_more: true,
+    }),
+  );
+  await page.goto("/#flow/42/overview");
+  const rail = page.locator(".rail-scroll");
+  const existing = rail
+    .locator(".rail-inbox .flow-tab")
+    .filter({ hasText: "Review 0" });
+  const more = ui.exactButton("更多进行中任务");
+  await expect(more).toBeVisible();
+  await existing.evaluate((row) => {
+    const root = row.closest("nav")!;
+    root.scrollTop =
+      row.getBoundingClientRect().top - root.getBoundingClientRect().top + 8;
+  });
+  const top = (await more.boundingBox())!.y;
+  const scroll = await rail.evaluate((el) => el.scrollTop);
+  expect(scroll).toBeGreaterThan(0);
+  await freezeSidebar(page);
+  current = flowItem({
+    phase: "review",
+    lifecycle: "review",
+    state_version: current.state_version + 1,
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event("online")));
+  await expect(ui.railTabs("review")).toHaveCount(6);
+  await expect(existing).toHaveCSS("opacity", "1");
+  expect(await rail.evaluate((el) => el.scrollTop)).toBe(scroll);
+  expect((await more.boundingBox())!.y).toBeCloseTo(top);
+  expect(await more.evaluate((button) => button.getAnimations().length)).toBe(
+    1,
+  );
+});
+
 test("resizing the sidebar keeps long Inbox titles within two lines", async ({
   page,
 }) => {
@@ -600,6 +822,11 @@ test("resizing the sidebar keeps long Inbox titles within two lines", async ({
     expect(lines).toBeCloseTo(2, 1);
     await expect(title).toHaveAttribute("title", item.title);
     const bounds = (await row.boundingBox())!;
+    // An inset on the scroll container used to leave a strip beside selected rows.
+    const edge = await rail.evaluate(
+      (el) => el.getBoundingClientRect().left + el.clientWidth,
+    );
+    expect(bounds.x + bounds.width).toBe(edge);
     for (const part of [title, row.locator(".meta")]) {
       const box = (await part.boundingBox())!;
       expect(box.x).toBeGreaterThanOrEqual(bounds.x);

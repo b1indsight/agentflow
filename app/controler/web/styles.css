@@ -1010,15 +1010,12 @@ svg {
   display: none;
 }
 @media (min-width: 761px) {
-  .rail-scroll {
-    /* Keep the scrollbar outside the divider's pointer target. */
-    margin-right: 4px;
-  }
   .rail-divider {
     display: block;
     position: absolute;
     inset-block: 0;
-    right: -4px;
+    /* Start at the rail border so the whole scrollbar remains draggable. */
+    left: 100%;
     width: 8px;
     z-index: 2;
     cursor: col-resize;
@@ -1030,7 +1027,6 @@ svg {
     display: block;
     width: 2px;
     height: 100%;
-    margin: auto;
     background: var(--accent);
   }
   .detail-shell.rail-collapsed .rail {
@@ -1092,12 +1088,13 @@ svg {
   font-size: var(--text-meta);
 }
 .flow-tab {
+  position: relative;
   border: 0;
   display: flex;
   width: 100%;
   gap: 10px;
   align-items: center;
-  background: transparent;
+  background: var(--surface);
   padding: 11px 20px;
   border-radius: 0;
   text-align: left;
@@ -1111,9 +1108,33 @@ svg {
   background: var(--selected);
   color: var(--accent);
 }
-.flow-tab .dot {
-  width: 6px;
-  height: 6px;
+.status-die {
+  --die-depth: 4.5px;
+  position: relative;
+  flex: none;
+  width: calc(2 * var(--die-depth));
+  aspect-ratio: 1;
+  margin-inline: calc(9px - var(--die-depth));
+  transform-style: preserve-3d;
+  transform: rotateX(-45deg) rotateY(45deg);
+}
+.status-die > span {
+  position: absolute;
+  inset: -0.5px;
+  border: 1px solid var(--phase);
+  border-radius: 2.5px;
+  backface-visibility: hidden;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .phase-running .status-die {
+    animation: spin-die 8s linear infinite;
+  }
+}
+/* Keep the viewing angle fixed while the cube spins about its vertical axis. */
+@keyframes spin-die {
+  to {
+    transform: rotateX(-45deg) rotateY(405deg);
+  }
 }
 .flow-tab .name {
   min-width: 0;
