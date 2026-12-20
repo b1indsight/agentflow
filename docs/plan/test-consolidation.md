@@ -10,8 +10,8 @@
 
 维护者应能在同一个测试模块里看到一次操作的成功、重试和失败条件。先处理两组有重复准备或跨测试文件依赖的场景。
 
-- 将 [ref 临时故障恢复](../../tests/test_flow_tool_ref_retry.py)并入 [Flow 工具](../../tests/test_flow_tools.py)，复用新调用的构造过程。保留真实 SDK 重试和数据库回执。HTTP 状态影响重试，成功响应的 SHA 长度影响[分支解析](../../app/github/repositories.py)，两者分阶段生效。用两组具名输入代替四组交叉组合，分别覆盖两种状态和两种长度。
-- 将[评审线程分页](../../tests/test_github_thread_pages.py)并入 [GitHub 反馈读取](../../tests/test_github_feedback.py)。同一页的评论 ID 和游标成对核对。翻页前后分别检查原页，防止续读改写旧数据。同步调整[对账测试](../../tests/test_reconcile_threads.py)使用的页面样例，保持对账与 API 读取分开验证。
+- [Flow 工具](../../tests/test_flow_tools.py)统一验证 ref 临时故障恢复，复用新调用的构造过程。保留真实 SDK 重试和数据库回执。HTTP 状态影响重试，成功响应的 SHA 长度影响[分支解析](../../app/github/repositories.py)，两者分阶段生效。用两组具名输入代替四组交叉组合，分别覆盖两种状态和两种长度。
+- [GitHub 反馈读取](../../tests/test_github_feedback.py)统一验证评审线程分页。同一页的评论 ID 和游标成对核对。翻页前后分别检查原页，防止续读改写旧数据。同步调整[对账测试](../../tests/test_reconcile_threads.py)使用的页面样例，保持对账与 API 读取分开验证。
 
 ### 验收示例
 

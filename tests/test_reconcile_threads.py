@@ -12,8 +12,7 @@ from app.github import Batch, GitHubError, GitHubErrorKind, ReviewComment, Revie
 from app.github import threads as thread_api
 from app.persistence.reconciliation import ReconcileStore
 from app.persistence.store import Store
-from tests.github import RecordingGitHub, install_client, record_call
-from tests.test_github_thread_pages import node, outer
+from tests.github import RecordingGitHub, install_client, record_call, thread_node, thread_page
 from tests.test_review_batches import feedback, ingest
 from tests.test_review_resolution import human, snapshot
 
@@ -181,10 +180,10 @@ async def test_nested_scan_retries_and_resumes_after_restart(
     store, review_flow, clock, recording_resources, monkeypatch,
 ):
     # A failed suffix request must leave the saved position intact across a process restart.
-    first = node(following="comments-20")
-    first["comments"]["nodes"] = [node(number=i)["comments"]["nodes"][0] for i in range(1, 21)]
-    responses = iter([outer(first, following="threads-next"), RuntimeError("interrupted"),
-                      {"node": node(number=21)}, outer(node("T2", number=22))])
+    first = thread_node(following="comments-20")
+    first["comments"]["nodes"] = [thread_node(number=i)["comments"]["nodes"][0] for i in range(1, 21)]
+    responses = iter([thread_page(first, following="threads-next"), RuntimeError("interrupted"),
+                      {"node": thread_node(number=21)}, thread_page(thread_node("T2", number=22))])
     calls = []
 
     async def graphql(query, variables):

@@ -529,7 +529,7 @@ query/Heartbeat 整帧 continue；用帧 ID 关联或整帧重放；去掉 reply
 | --- | --- |
 | 逐项分派、控制 ACK、批量限额与原连接关闭/替换 | test_protocol、test_communication_session、test_communication_gateway |
 | 单业务循环、Started 实际写、工具 Future 与 shutdown/stop 所有权 | test_worker_client、test_worker_session、test_worker_runtime、test_cancel_drain、test_worker_handler |
-| history pending、同帧页大小、超时/迟到；Flow 两次 epoch fence 与 ledger | test_conversation_worker、test_conversation_proxy、test_conversation_e2e、test_flow_tools、test_flow_tool_ref_retry |
+| history pending、同帧页大小、超时/迟到；Flow 两次 epoch fence 与 ledger | test_conversation_worker、test_conversation_proxy、test_conversation_e2e、test_flow_tools |
 | T/A 提交窗口、真实 R/B、stopping、Register 恢复竞态 | test_worker_handler、test_stop_protocol、test_recovery_decisions、test_recovery_concurrency、test_result_recovery |
 | durable 读写/摘要/source SQL、后台应用/reopen、archive/revision | test_receipts、test_coordinator、test_preparation_retry、test_store、test_workflow_transactions、test_pr_lifecycle、test_reopen_triage、test_revision_recovery、test_archive_worker_recovery |
 | 真实 socket/进程恢复、备份恢复演练 | test_remote_asgi、test_remote_e2e、test_live_smoke、test_recovery_bundle，以及现有 recovery/Docker smoke |

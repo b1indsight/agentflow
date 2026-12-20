@@ -265,6 +265,26 @@ class RecordingReviewThread(github.ReviewThread):
         return self.model_copy(update={"resolved": True})
 
 
+def thread_node(thread="T1", number=1, *, following=None):
+    return {
+        "id": thread, "isResolved": True, "isOutdated": False, "path": "app.py",
+        "pullRequest": {"number": 17, "repository": {"nameWithOwner": "owner/repo"}},
+        "comments": {
+            "nodes": [{"fullDatabaseId": str(2**33 + number), "id": f"C{number}", "body": "Fix this",
+                       "updatedAt": "2026-09-09T00:00:00Z", "author": {"login": "alice", "__typename": "User"},
+                       "replyTo": None, "originalCommit": {"oid": "a" * 40}}],
+            "pageInfo": {"hasNextPage": following is not None, "endCursor": following},
+        },
+    }
+
+
+def thread_page(*threads, following=None):
+    return {"repository": {"pullRequest": {"reviewThreads": {
+        "nodes": list(threads),
+        "pageInfo": {"hasNextPage": following is not None, "endCursor": following},
+    }}}}
+
+
 class AsyncEndpoint:
     def __init__(self, result: Any = None, error: Exception | None = None) -> None:
         self.result, self.error = result, error
