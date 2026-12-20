@@ -2,13 +2,54 @@
 
 用一个有 CSV 导出功能的测试仓库走一遍。你需要能登录控制台的所有者账号、已授权该仓库的 GitHub App，以及[配置好编码工具的 Worker](../deployment/README.md)。创建任务可能真的推送分支和打开 PR。请使用测试数据。
 
+先到控制端运行 `agentflow workers`，确认测试机在线、有空闲容量并允许执行所选编码工具。若之前为验证连接设置了 `AGENTFLOW_TRUSTED_HOST_EXECUTION=false`，先按[部署指南](../deployment/README.md#2-启动-serve-和-worker)完成机器隔离和工具认证。仅上线无法验证编码能否成功。
+
+从测试仓库导出一份关闭日期列的 CSV，留作对照。记录原有列名、顺序和一条跨日记录。后面两次导出使用同一批数据。
+
 ## 亲自创建一次
 
-在控制台新建 Flow，选择仓库，直接填写以下正文。如果已经用 Issue 触发了同一项工作，打开已有 Flow 即可。
+如果已经用 Issue 触发了同一项工作，打开已有 Flow 即可。否则在控制台点「新建 Flow」，选择目标仓库，在正文中填写下面的要求，核对基准分支后提交。
 
-> 请增加可选的 `export_date` 列。默认关闭，旧 CSV 的列名、顺序和内容保持不变。开启时在末尾增加一列，先把记录时间换算成 UTC，再按 `YYYY-MM-DD` 导出。请覆盖跨午夜和关闭选项两种情况，在 PR 中说明验证命令。
+> 请增加可选的 `export_date` 列。默认关闭，旧 CSV 的列名、顺序和内容保持不变。开启时在末尾增加一列，先把记录时间换算成 UTC，再按 `YYYY-MM-DD` 导出。请用 `2026-03-01T00:30:00+02:00` 验证结果为 `2026-02-28`。请覆盖跨午夜和关闭选项两种情况，在 PR 中说明验证命令。
 
 记下返回的 Flow ID。在详情确认仓库和任务正文。排队期间可以离开页面。需要调试创建请求时，在浏览器网络面板查看 `POST /api/flows` 的响应。201 和返回的 ID 说明已创建任务。[创建逻辑](../../app/controler/workflow/creation.py)
+
+### 如果没有看到创建结果
+
+- **项目不在列表里。** 检查安装授权和当前筛选条件。列表可继续读取时点「读取更多项目」，读取失败时先重试列表请求，保留已写的正文。
+- **提交后网络中断。** 先回看板按仓库与创建时间找任务。两次直接提交即使正文相同也可能建立两个 Flow。若走 Issue 入口，已有活动任务会使重复创建返回 `flow_conflict`。[浏览器断线用例](../../app/controler/web/e2e/console.spec.ts#L6385)
+- **从 Issue 触发却没有卡片。** 查标签、加标签的人和对应的 GitHub 投递。确认[事件路由](../../app/controler/events/router.py#L77)接受该操作后，再查[收件箱](../operations/webhook-inbox.md)。给 App 写权限不会替用户取得触发资格。
+
+### 联调时直接检查创建请求
+
+下面的请求和页面创建二选一。它会真实创建任务。若已提交，只在浏览器网络面板检查原响应，或直接读取该 ID 的详情。
+
+在已登录、同源的控制台页面打开浏览器开发者工具，替换仓库和安装 ID（可在页面选择目标时，从 `/api/flow-targets` 的响应 `items` 中读取这一对值）。整个代码块只执行一次；不要在已经点过提交后为了取得 ID 再运行。代码保留服务端的错误正文，方便区分输入校验和仓库访问问题。
+
+```javascript
+const target = { repo: "your-org/csv-sandbox", installation_id: 42 };
+const request = {
+  ...target,
+  task_content: "在 CSV 末尾添加可选 export_date 列，默认输出不变。" +
+    "按 UTC 输出 YYYY-MM-DD；用 2026-03-01T00:30:00+02:00 验证得到 2026-02-28。" +
+    "请测试开启和关闭两种情况，并在 PR 里写明测试命令。",
+};
+const created = await fetch("/api/flows", {
+  method: "POST", headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(request),
+});
+if (created.status !== 201) throw new Error(`${created.status}: ${await created.text()}`);
+const { id } = await created.json();
+async function inspectDelivery() {
+  const r = await fetch(`/api/flows/${id}`);
+  if (!r.ok) throw new Error(`${r.status}: ${await r.text()}`);
+  const { current_attempt_id, phase, action, pr_url, next_condition } = await r.json();
+  console.table({ id, current_attempt_id, phase, action, pr_url, next_condition });
+}
+await inspectDelivery();
+```
+
+正常时你会收到 `201` 和新的 Flow ID。创建成功说明控制端接受了正文；重新运行最后一行只会读取详情，可在稍后确认 worker 是否已经开工。刚创建的直接任务没有 Issue 链接；在 worker 领取前看见 `queued`、没有 PR，是预期结果。如果仓库已经归档，重新选一个可写的测试目标。如果收到输入校验错误，检查自己有没有同时传 `issue_number` 和 `task_content`：服务只接受其一，附件也要求直接正文。正文上限为 32 KiB，按 UTF-8 字节算，中文字符不能按一个字节估算。[请求约束](../../app/contracts/console.py#L100)和[直接创建测试](../../tests/test_console_api.py)分别说明了这两道边界。
 
 ## 从任务详情辨认是否开工
 
@@ -18,6 +59,13 @@
 | 已运行，暂时看不到编码消息 | 可能正在准备仓库、命名分支或选择技能。检查最近一次活动。 |
 | 已有提交，尚无 PR | 核对远端分支与控制端结果应用。先排除请求已成功但回复丢失。 |
 | 页面出现待答问题 | 读清楚缺少的决定，在原任务补充要求。 |
+
+在详情里同时记下 Flow ID 和 `current_attempt_id`。同一个任务重新开工后仍用原链接，当前轮的分支和 PR 却可能已改变。按下列顺序查作业，就能看出执行停在哪里。
+
+1. [创建事务](../../app/controler/workflow/creation.py#L18)保存任务、首个 Attempt 与 `INITIAL`。控制台先[复查仓库和 Issue](../../app/controler/http/console.py#L324)，归档仓库无法作为新目标。
+2. [工作区分配](../../app/persistence/assignments.py#L193)要找到符合能力和仓库要求的空闲目录。Worker 在 `INITIAL` 检出基线并链接常驻技能。此时可能还没有编码会话。
+3. 初始化完成后，控制端读取 Issue 的完整内容或创建时保存的正文，排入只读的 [ASK](../../app/controler/workflow/attempts.py#L64)。已有分支可以沿用原名。没有可选技能且无须命名时，Worker 可以跳过模型调用。
+4. `CODING` 才负责修改与测试。控制端[检查派发授权](../../app/controler/workers/callbacks.py#L300)，Worker [核对分配](../../app/worker/transport/state.py#L366)后再启动代理。补充消息有自己的排队记录，见[会话走查](conversation.md#同一句话何时才会交给-agent)。
 
 ## 路径一：有明确改动，需要你审阅
 
@@ -35,13 +83,29 @@ PY
 
 在 PR 对应版本上，用同一条记录跑实际导出。开启时最后一列应是 `2026-02-28`。如果得到三月一日，检查代码是否在转换时区前就截取了日期。关闭时将整份输出与旧版比较，检查是否意外多了空列。
 
+### 分支已经推送，却没有 PR
+
+先核对仓库、来源分支、目标分支与远端 SHA。工具接纳 `flow.open_pr` 时，[控制端](../../app/controler/workers/flow/service.py#L274)保存标题、正文和核对过的提交，返回的准备回执还没有 PR 号。等 Worker 交回匹配的终态，[首轮结果处理](../../app/controler/workflow/initial.py)才安排创建或认领 PR。
+
+若请求在 GitHub 已执行，响应却丢了，[恢复流程](../../app/controler/workflow/effects.py)先按仓库和分支查已有 PR。手动再开一张会干扰核对。[端到端测试](../../tests/test_remote_e2e.py#L353)同时检查工具回执、PR 和远端提交。
+
+如果推送被拒绝，保留本地提交。修改工作流时先核对[安装方是否批准 Workflows 写入](../architecture/github-app.md#a2-注册与最小权限)，再核对推送凭据是否仍有效。续期只适用于有效的原分配，不能借此恢复已停止的任务。不要把凭据粘到会话里。
+
 ## 路径二：还缺一个人的决定
 
 若 Agent 问「没有时间戳的记录怎么办」，先确认产品预期，再在[会话](conversation.md)里回复，例如「保留记录，日期列留空」。回到原任务检查是否出现后续执行、对应的空值测试和更新后的交付。无需为同一个问题反复创建任务。
 
+在还没有 PR 时，`review` 也可能表示等待人答复。对照[等待输入与归档用例](../../tests/test_remote_e2e.py#L447)，补答后应能追踪到同一轮的续聊，选择结束任务则不应凭空出现 PR。
+
+如果详情显示的是同名分支冲突，处理方式不同。保留别人的分支，先查远端来源和本次准备错误。首次准备遇到重名时，不应自动认领、删除或强推这个分支。
+
 ## 怎样交接
 
-交给下一位评审者时，附上 Flow ID、PR 链接、检查过的 SHA 和两种导出结果。若卡在输入，写清待决定的问题。若执行中断，先看[恢复走查](recovery.md)。
+| 接手的人 | 应收到的信息 | 接下来做什么 |
+| --- | --- | --- |
+| 评审者 | Flow、Attempt、PR、实际检查的 SHA、开关两种输出和测试命令 | [在同一张 PR 核对答疑和修订](review.md)。 |
+| 需求方 | 原问题、当前是否已有 PR、不同选择会怎样影响日期或空值 | 在原会话给出可测试的预期。 |
+| 值班人员 | Worker、Job、最后一次成功的操作和未确认的结果 | [核对执行和恢复进度](recovery.md)，先保留原目录。 |
 
 ## 如何验证
 
