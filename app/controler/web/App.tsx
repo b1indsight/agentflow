@@ -156,6 +156,26 @@ function blank(error = ""): Record<Phase, Column> {
     archived: column(),
   };
 }
+const statusDie = (
+  <span className="status-die" aria-hidden="true">
+    {[
+      "rotateY(0deg)",
+      "rotateY(90deg)",
+      "rotateY(180deg)",
+      "rotateY(270deg)",
+      "rotateX(90deg)",
+      "rotateX(-90deg)",
+    ].map((rotation) => (
+      <span
+        key={rotation}
+        style={{ transform: `${rotation} translateZ(var(--die-depth))` }}
+      >
+        <i className="dot" />
+      </span>
+    ))}
+  </span>
+);
+
 const sidebarGroups: {
   key: string;
   label: string;
@@ -568,7 +588,7 @@ function Detail({
                         location.hash = `flow/${group[i].id}/${tab}`;
                       }}
                     >
-                      <i className="dot" />
+                      {statusDie}
                       <span className="name">
                         <span className="flow-tab-title" title={name(group[i])}>
                           {name(group[i])}

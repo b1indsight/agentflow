@@ -1111,6 +1111,40 @@ svg {
   background: var(--selected);
   color: var(--accent);
 }
+.status-die {
+  --die-depth: 7px;
+  position: relative;
+  flex: none;
+  width: calc(2 * var(--die-depth));
+  aspect-ratio: 1;
+  margin-inline: var(--icon-inset);
+  transform-style: preserve-3d;
+}
+.status-die > span {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--accent-soft);
+  background: var(--paper);
+  backface-visibility: hidden;
+}
+.status-die > span:nth-child(even) {
+  background: var(--wash);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .flow-tab.phase-running .status-die {
+    animation: roll-die 8s linear infinite;
+  }
+}
+@keyframes roll-die {
+  from {
+    transform: scale3d(0.8, 0.8, 0.8) rotateX(-24deg) rotateY(35deg);
+  }
+  to {
+    transform: scale3d(0.8, 0.8, 0.8) rotateX(-24deg) rotateY(395deg);
+  }
+}
 .flow-tab .dot {
   width: 6px;
   height: 6px;

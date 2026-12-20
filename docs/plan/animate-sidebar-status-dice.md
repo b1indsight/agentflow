@@ -1,10 +1,10 @@
 # 侧栏任务状态骰子
 
-在 [Flow 详情侧栏](../../app/controler/web/App.tsx#L563)和 Inbox 中，任务名前的骰子六面都显示该任务[现有的状态图标](../../app/controler/web/styles.css#L200)，即按阶段着色的实心圆。进行中时骰子缓慢翻转，约 8 秒一圈。离开进行中时，骰子停在一面朝前的位置，居中显示更新后的状态图标。
+在 [Flow 详情侧栏](../../app/controler/web/App.tsx#L584)和 Inbox 中，任务名前的骰子六面都显示该任务[现有的状态图标](../../app/controler/web/styles.css#L200)，即按阶段着色的实心圆。进行中时骰子缓慢翻转，约 8 秒一圈。离开进行中时，骰子停在一面朝前的位置，居中显示更新后的状态图标。
 
 ## 验收演示
 
-打开[首次交付流程](../feature-walkthroughs/first-delivery.md)中的任务详情，展开侧栏和 Inbox。在[控制台浏览器用例](../../app/controler/web/e2e/console.spec.ts#L290)的模拟数据环境里，依次更新同一个 Flow，每次等侧栏同步后观察。
+打开[首次交付流程](../feature-walkthroughs/first-delivery.md)中的任务详情，展开侧栏和 Inbox。在[控制台浏览器用例](../../app/controler/web/e2e/console.spec.ts#L547)的模拟数据环境里，依次更新同一个 Flow，每次等侧栏同步后观察。
 
 ```ts
 await update({ phase: "running", lifecycle: "running" });
@@ -20,7 +20,7 @@ await update({ phase: "running", lifecycle: "running" });
 
 ## 状态来源和范围
 
-沿用[现有阶段定义](../../app/controler/web/types.ts#L3)和[阶段色与图标尺寸约定](../STYLE_GUIDE.md)。仅在侧栏任务行使用 CSS 立体旋转，由当前阶段决定是否播放。收尾沿用进行中阶段。无需更改接口、事件订阅或任务生命周期。看板、详情状态栏和其他位置保留原有标记。实施时在首次交付流程中补充侧栏观察步骤和对应回归用例链接。
+沿用[现有阶段定义](../../app/controler/web/types.ts#L3)和[阶段色与图标尺寸约定](../STYLE_GUIDE.md)。仅在侧栏任务行使用 CSS 立体旋转，由当前阶段决定是否播放。收尾沿用进行中阶段。无需更改接口、事件订阅或任务生命周期。看板、详情状态栏和其他位置保留原有标记。
 
 ## 取舍
 

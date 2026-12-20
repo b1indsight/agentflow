@@ -544,6 +544,51 @@ for (const width of [1440, 390]) {
   });
 }
 
+for (const width of [1440, 390]) {
+  test(`sidebar dice follow the current phase at ${width}px`, async ({
+    page,
+    ui,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    let current = flowItem();
+    await mockFlows(page, () => [current]);
+    await page.goto("/#flow/42/overview");
+    await openWorkspaceActions(page);
+    const running = ui.railTabs("running").locator(".status-die");
+    await expect(running.locator(".dot")).toHaveCount(6);
+    await expect(running).toHaveCSS("animation-duration", "8s");
+    await shot(page.locator(".rail"), `sidebar-dice-${width}`);
+
+    async function update(detail: Partial<FlowDetail>) {
+      current = {
+        ...current,
+        ...detail,
+        state_version: current.state_version + 1,
+      };
+      await refreshWorkspace(page);
+      // Refresh closes the mobile drawer after the click handler returns.
+      if (width === 390) await expect(page.locator(".rail")).toBeHidden();
+      await openWorkspaceActions(page);
+    }
+
+    await update({ lifecycle: "finalizing" });
+    await expect(running).toHaveCSS("animation-name", "roll-die");
+    await update({ phase: "review", lifecycle: "review" });
+    for (const die of [
+      ui.railTabs("review").locator(".status-die"),
+      page.locator(".rail-inbox .status-die"),
+    ]) {
+      await expect(die).toHaveCSS("animation-name", "none");
+      await expect(die).toHaveCSS("transform", "none");
+    }
+    await shot(page.locator(".rail"), `sidebar-dice-review-${width}`);
+    await update({ phase: "running", lifecycle: "running" });
+    await expect(running).toHaveCSS("animation-name", "roll-die");
+    await page.emulateMedia({ reducedMotion: "reduce" });
+    await expect(running).toHaveCSS("animation-name", "none");
+  });
+}
+
 test("resizing the sidebar keeps long Inbox titles within two lines", async ({
   page,
 }) => {
