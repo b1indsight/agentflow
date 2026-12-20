@@ -91,24 +91,31 @@ export const OpenWorkerFile = createContext<
   ((file: WorkerFile) => void) | "history-only" | null
 >(null);
 
-function WorkerImage({
+export function WorkerImage({
   fileId,
+  svg = false,
   alt,
   title,
   children,
-}: { fileId: string } & ComponentProps<"img">) {
+}: { fileId: string; svg?: boolean } & ComponentProps<"img">) {
   const [src, setSrc] = useState<string | null>(null);
   useAbortableEffect(
     (signal) => {
       return readFile(fileId, signal)
         .then(({ preview }) => {
-          if (!signal.aborted && preview.kind === "image") setSrc(preview.url);
+          if (signal.aborted) return;
+          if (preview.kind === "image") setSrc(preview.url);
+          else if (svg && preview.kind === "text")
+            setSrc(
+              "data:image/svg+xml;charset=utf-8," +
+                encodeURIComponent(preview.text),
+            );
         })
         .catch(() => {
           /* The file link remains available for errors and retries. */
         });
     },
-    [fileId],
+    [fileId, svg],
   );
   return src ? <MarkdownImage src={src} alt={alt} title={title} /> : children;
 }
@@ -260,7 +267,7 @@ export const markdownComponents: Components = {
 };
 
 /** Numeric identifiers keep labels such as `a-2` distinct from repeated citations of `a`. */
-function numberFootnoteIdentifiers() {
+export function numberFootnoteIdentifiers() {
   return (tree: Root) => {
     const identifiers = new Map<string, string>();
     const visit = (node: Nodes) => {

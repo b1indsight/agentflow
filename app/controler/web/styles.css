@@ -2642,6 +2642,71 @@ pre code {
 .file-markdown {
   padding: 20px 24px;
   overflow-x: auto;
+  overflow-wrap: anywhere;
+}
+.file-markdown [id] {
+  scroll-margin-top: 56px;
+}
+.file-markdown summary {
+  cursor: pointer;
+  font-weight: 550;
+}
+.file-markdown .markdown-toc {
+  border-bottom: 1px solid var(--line);
+  color: var(--accent);
+  padding-bottom: 8px;
+}
+.markdown-toc nav {
+  display: grid;
+  gap: 4px;
+  margin-top: 8px;
+}
+.file-markdown .heading-anchor {
+  margin-left: 8px;
+  text-decoration: none;
+  font-weight: 400;
+  color: var(--muted);
+}
+.file-markdown a:hover,
+.file-markdown summary:hover {
+  color: var(--accent-hover);
+}
+.file-markdown .footnotes {
+  margin-top: 24px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+.file-markdown .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding-block: 4px;
+}
+.file-markdown .markdown-alert {
+  --alert-color: var(--accent);
+  margin-block: 16px;
+  padding: 8px 16px;
+  border-left: 3px solid var(--alert-color);
+  background: var(--surface-soft);
+}
+.file-markdown .markdown-alert-tip {
+  --alert-color: var(--diff-added);
+}
+.file-markdown .markdown-alert-warning {
+  --alert-color: var(--diff-modified);
+}
+.file-markdown .markdown-alert-caution {
+  --alert-color: var(--destructive);
+}
+.file-markdown .markdown-alert-important {
+  --alert-color: var(--accent-hover);
+  background: var(--wash);
+}
+.file-markdown .markdown-alert-title {
+  font-weight: 600;
+  color: var(--alert-color);
+}
+.file-markdown .markdown-alert-title + p {
+  margin-top: 4px;
 }
 .file-editor > .mermaid-preview {
   padding: 20px 24px;

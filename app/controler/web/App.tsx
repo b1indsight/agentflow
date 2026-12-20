@@ -1541,6 +1541,7 @@ function DetailPanel({
                     >
                       <FileViewer
                         linkId={file.id}
+                        onOpen={openFile}
                         filename={file.name}
                         target={target}
                       />
