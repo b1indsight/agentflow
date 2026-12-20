@@ -21,6 +21,7 @@ from app.controler.reconciliation.labels import LabelSynchronizer
 from app.controler.reconciliation.projects import ProjectSync
 from app.controler.reconciliation.pull_requests import Reconciler
 from app.controler.review.judge import ReviewJudge
+from app.controler.tasks import periodic
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.catalog import matching_backends
 from app.controler.workers.conversation import ConversationBroker, ConversationService
@@ -32,10 +33,12 @@ from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.inference import InferencePending, JobInference
 from app.controler.workflow.results import ResultApplication
+from app.controler.workflow.scheduler import FlowSchedulingService
 from app.controler.workflow.service import ControlService
 from app.domain.inference_models import InferenceError
 from app.github import GitHubApp
 from app.persistence.assignments import AssignmentStore
+from app.persistence.console import ConsoleStore
 from app.persistence.database import Database, database_ready
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
@@ -72,7 +75,9 @@ class ServerRuntime:
             effects=effects,
             database=database,
         )
-        self.tools = FlowToolService(github, database=database)
+        self.flow_scheduler = FlowSchedulingService(database, github)
+        self.console_store = ConsoleStore(database, baseline_failures=self.flow_scheduler.baseline_failures)
+        self.tools = FlowToolService(github, database=database, console=self.console_store)
         self.gateway = Gateway[WorkerMessageUnion, ServerMessageUnion]()
         self.worker_sessions: dict[ServerCallbacks, WorkerSkillSync] = {}
         conversations = ConversationBroker(self.gateway)
@@ -210,6 +215,7 @@ class ServerRuntime:
             asyncio.create_task(self.reconciler.run()),
             asyncio.create_task(self.feedback_reconciler.run()),
             asyncio.create_task(self.label_sync.run()),
+            asyncio.create_task(self.flow_scheduler.run(self.settings.worker_sweep_interval)),
             asyncio.create_task(self._sweep_assignments()),
             asyncio.create_task(self._sweep_results()),
             asyncio.create_task(self._sweep_reviews()),
@@ -235,8 +241,7 @@ class ServerRuntime:
             return self._ready and healthy
 
     async def _sweep_assignments(self) -> None:
-        while True:
-            await asyncio.sleep(self.settings.worker_sweep_interval)
+        async for _ in periodic(self.settings.worker_sweep_interval, immediate=False):
             try:
                 requeued, failed = self.assignments.sweep_expired_assignments()
                 self.metrics.expired.labels("requeued").inc(requeued)
@@ -252,7 +257,7 @@ class ServerRuntime:
 
     async def _sweep_results(self) -> None:
         """Recover immediately at startup; network waits never hold the local scheduling loops."""
-        while True:
+        async for _ in periodic(self.settings.worker_sweep_interval):
             try:
                 await self.results.recover_pending_results(
                     concurrency=self.settings.result_recovery_concurrency,
@@ -260,7 +265,6 @@ class ServerRuntime:
                 )
             except Exception:  # noqa: BLE001 -- a failed inbox query is retried next sweep
                 logger.exception("result recovery sweep failed; retrying next sweep")
-            await asyncio.sleep(self.settings.worker_sweep_interval)
 
     def _settle_reviews(self) -> None:
         self.service.dispatch_pending_inputs()
@@ -291,8 +295,7 @@ class ServerRuntime:
 
     async def _sweep_reviews(self) -> None:
         """Keep settle independent of both lease errors and slow remote receipt checks."""
-        while True:
-            await asyncio.sleep(self.settings.worker_sweep_interval)
+        async for _ in periodic(self.settings.worker_sweep_interval, immediate=False):
             try:
                 self._settle_reviews()
             except Exception:  # noqa: BLE001 -- a failed claim leaves durable deadlines to retry

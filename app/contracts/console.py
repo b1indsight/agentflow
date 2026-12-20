@@ -27,6 +27,7 @@ from app.domain.models import (
     FlowState,
     WorkspaceDiff,
 )
+from app.domain.prerequisites import BlockReason
 
 Phase = Literal["queued", "running", "review", "blocked", "archived"]
 
@@ -160,7 +161,26 @@ class AppendAgentTaskRequest(ConsoleModel):
         return self
 
 
+class DependencyBlock(ConsoleModel):
+    flow_id: int
+    reason: BlockReason
+
+
+class BaselineWait(ConsoleModel):
+    reason: Literal["checking", "branch_missing", "missing_merge", "verification_unavailable"]
+    missing_flow_ids: list[int] = Field(default_factory=list)
+
+
+class StartWait(ConsoleModel):
+    pending: list[int] = Field(default_factory=list)
+    blocked: list[DependencyBlock] = Field(default_factory=list)
+    baseline: BaselineWait | None = None
+
+
 class FlowSummary(ConsoleModel):
+    child_flow_ids: list[int] = Field(default_factory=list)
+    depends_on: list[int] = Field(default_factory=list)
+    start_wait: StartWait | None = None
     id: int
     repo: str
     issue_number: int | None

@@ -55,6 +55,7 @@ export type ModelCatalog = Record<
   { status: "ok" | "partial" | "unavailable"; models: CatalogModel[] }
 >;
 export interface FlowSummary {
+  depends_on?: number[];
   id: number;
   history_only: boolean;
   repo: string;

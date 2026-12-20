@@ -78,13 +78,27 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [Flow 工具服务](../../app/controler/workers/flow/service.py) 对 `read_flow_history` 复用 fork 的授权条件，在每次读取后复核来源。[会话服务](../../app/controler/workers/conversation.py) 管理跨 Attempt 的 HTTP 翻页和短期 MCP 游标。[HistoryWindows](../../app/controler/workers/history.py) 每次绑定一个 Attempt，负责定位原 Worker、取页和续读。HTTP 和 fork 只读正式会话，MCP 只读查询还可使用当前执行的观测会话。查询不派发编码或推理任务。见[使用示例](../feature-walkthroughs/conversation.md#五在另一个-flow-编码期间查看进度)。
 
+### 有 ID 的任务为什么还没有初始化作业？
+
+[创建服务](../../app/controler/workflow/creation.py)在同一事务里创建 Flow 和首个 Attempt。[FlowStore](../../app/persistence/flows.py#L223-L248)按整数 ID 批量核对目标，插入时按声明顺序将 ID 转成字符串写入 `flows.depends_on TEXT[]`。[Flow 模型](../../app/domain/models.py#L117-L164)读取时还原整数。[JobStore](../../app/persistence/jobs.py#L234-L239)检查该 Flow 历次 Attempt 是否已有 INITIAL。依赖非空且从未有 INITIAL 入队时，创建与重开跳过立即初始化。[FlowStore](../../app/persistence/flows.py#L598-L624)按同一判据筛选等待中的 Flow，批量读取前置的交付、归档和更正事实。[数据库监听器](../../app/persistence/database.py#L444-L512)将 Flow 提交和监听重连统一发布为变更信号。创建、重开和归档路径只提交业务状态。
+
+[Flow 调度](../../app/controler/workflow/scheduler.py#L79-L95)和[结果恢复、租约回收、评审检查](../../app/controler/runtime.py#L241-L300)共用 [`periodic`](../../app/controler/tasks.py#L10-L24)，各自在独立任务中运行。Flow 调度和结果恢复立即开始，租约回收和周期性评审检查先等一个周期。每轮结束后再计时。Flow 调度在读取快照前订阅变更，执行期间收到的通知会合并为下一轮。等待超时后也会重建依赖图，以补偿丢失的通知或远端变化。见[并发恢复测试](../../tests/test_recovery_concurrency.py#L168-L212)。
+
+[FlowSchedulingService](../../app/controler/workflow/scheduler.py#L41-L73)从本轮快照构建依赖图，隔离异常环并按拓扑顺序选出直接前置都已成功的任务。仅对选中任务分批核验共同基线。没有可领取的 INITIAL 就不会触发工作区需求。
+
+[ConsoleStore](../../app/persistence/console.py#L226-L264)直接为列表、详情和 MCP 搜索组装等待原因。它按页读取活跃前置，在同一快照中批量取得当前页需要的交付和归档证据。MCP 搜索沿用调用方授权时的快照。控制台与活动记录共用[分页和来源状态读取](../../app/persistence/console_page.py)。
+
+查询、调度选取和锁后复核都使用[领域层的前置判定](../../app/domain/prerequisites.py#L59-L129)。查询只沿当前页可达的依赖[识别异常环](../../app/domain/prerequisites.py#L15-L39)，无需拓扑排序或调度器实例。Controller 将[基线失败记录的只读视图](../../app/controler/workflow/scheduler.py#L35-L38)传给 ConsoleStore。只有核验输入匹配且未过期时才显示该记录。前置均已成功而没有有效提示时显示 `checking`。读取等待原因不访问 GitHub，也不派发作业。
+
+已交付 PR 的上游须实际合并且成功归档。所有上游成功后，控制端在事务外验证目标分支的同一提交包含全部合并 SHA，再锁定相关 Flow 并复核当前轮次与证据。[取得锁后重新查询](../../app/persistence/flows.py#L625-L635)该 Flow 的 INITIAL 历史，确保能看到等锁期间其他实例提交的作业。确认尚未放行后，持锁将携带已核验 SHA 的 INITIAL 入队并提交。重启时由这条作业证明已放行。无 PR 的显式成功结论不提供 SHA。见[并发与回滚测试](../../tests/test_flow_starts.py)。
+
 ### 有损 fork 怎样复用推理和创建流程？
 
 [Worker MCP](../../app/worker/execution/mcp.py) 将 `fork_flow` 作为普通 [Flow 命令](../../app/controler/workers/flow/routes.py)发送。[控制端](../../app/controler/workers/flow/service.py)校验调用方与来源属于同一仓库和安装，再用[会话服务](../../app/controler/workers/conversation.py)直接读取当前 Attempt 的单个会话，分页沿用 Worker 游标。多条消息命中时只返回裁剪后的 `HistoryItem`，MCP 将它们展示为[候选列表](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。
 
 截点唯一时，[历史整理](../../app/controler/workers/flow/fork_history.py)将脱敏后的 XML 交给推理 Job。[推理存储](../../app/persistence/inference.py)先登记等待者，再读取 Job 状态。[控制端共享监听器](../../app/persistence/database.py)按 Job ID 唤醒等待者，建立或恢复连接时唤醒所有等待者，防止漏掉已提交的结果。正文只从 Job 回执读取。
 
-fork 与普通创建共用[创建事务](../../app/controler/workers/flow/service.py)。复核调用方、源 Attempt 和工作区绑定后，[Attempt 存储](../../app/persistence/flows.py)读取同一工作区代次的成功初始化记录，用[回执解码器](../../app/contracts/receipts.py)核对任务、分配令牌及摘要。[VCS 模块](../../app/domain/vcs.py)统一校验提交标识，Worker 检出和复用工作区时还会核对指定提交。新 Flow 沿用源分支，仅使用已校验回执中的 SHA 固定提交。回执没有 SHA 时直接按分支初始化。创建完成后，原 MCP 调用返回 `flow_id`。
+fork 与普通创建共用[创建事务](../../app/controler/workers/flow/service.py#L174-L217)，都向调用方的 `child_flow_ids` 追加新 ID。[事务加锁](../../app/persistence/database.py#L286-L320)先锁调用方的 Worker，再按 ID 升序锁定调用方和分叉来源，避免相互 fork 时反向加锁。复核调用方、源 Attempt 和工作区绑定后，[Attempt 存储](../../app/persistence/flows.py)读取同一工作区代次的成功初始化记录，用[回执解码器](../../app/contracts/receipts.py)核对任务、分配令牌及摘要。[VCS 模块](../../app/domain/vcs.py)统一校验提交标识，Worker 检出和复用工作区时还会核对指定提交。新 Flow 沿用源分支，仅使用已校验回执中的 SHA 固定提交。回执没有 SHA 时直接按分支初始化。创建完成后，原 MCP 调用返回 `flow_id`。
 
 ### 分到一个位置，不等于已经启动进程
 

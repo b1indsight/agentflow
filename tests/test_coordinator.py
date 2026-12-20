@@ -17,6 +17,7 @@ from app.domain.branches import is_valid_branch_slug
 from app.domain.models import AgentModelSettings, DeliveryState, FlowState, Job, JobKind, JobState
 from app.github import GitHubApp
 from app.persistence.activity import ActivityStore
+from app.persistence.console import ConsoleStore
 from app.persistence.store import Store
 from app.plugins import get_plugin_manager
 from tests.flow_fixtures import enqueue_job
@@ -69,7 +70,9 @@ def coordinator(store: Store, github: GitHubApp) -> CoordinatorFixture:
     effects = ResultEffects(github, database=store.database, plugins=plugins)
     results = ResultApplication(github, settings, plugins, effects=effects, database=store.database)
     subject = CoordinatorFixture(github, settings, plugins, database=store.database, results=results)
-    subject.tools = FlowToolService(github, database=store.database)
+    subject.tools = FlowToolService(
+        github, database=store.database, console=ConsoleStore(store.database),
+    )
     return subject
 
 

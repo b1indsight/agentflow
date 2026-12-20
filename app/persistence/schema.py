@@ -408,6 +408,7 @@ COLUMN_ADDITIONS = {
                  jsonb_build_object('flow_id',flow_id,'attempt_id',attempt_id,'session_id',session_id),now(),now()
           FROM pending ORDER BY id ON CONFLICT DO NOTHING;
     """,
+    ("flows", "depends_on"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS depends_on TEXT[] NOT NULL DEFAULT '{}'",
     ("flows", "child_flow_id"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS child_flow_id BIGINT REFERENCES flows(id)",
     # Keep the scalar column for live upgrades. Only backfill when adding the array.
     ("flows", "child_flow_ids"): """
@@ -453,11 +454,14 @@ CREATE TABLE IF NOT EXISTS pr_merge_writes (
 );
 """
 
+JOB_FLOW_KIND_INDEX = "CREATE INDEX IF NOT EXISTS ix_jobs_flow_kind ON jobs(flow_id, kind);"
+
 SCHEMAS = (
     SCHEMA,
     MERGE_SCHEMA,
     WORKER_IDENTITIES,
     *COLUMN_ADDITIONS.values(),
+    JOB_FLOW_KIND_INDEX,
     STOP_SCHEMA,
     DISPATCH_NOTIFY,
     RESULT_SCHEMA,

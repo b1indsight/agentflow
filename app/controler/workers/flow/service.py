@@ -46,7 +46,7 @@ from app.github import repositories as repo_api
 from app.persistence.assignments import AssignmentStore
 from app.persistence.console import ConsoleStore
 from app.persistence.database import Database
-from app.persistence.flows import AttemptStore, FlowStore
+from app.persistence.flows import AttemptStore, FlowStore, InvalidDependency
 from app.persistence.jobs import JobStore
 from app.persistence.results import ToolCallStore
 from app.persistence.stops import StopStore
@@ -68,8 +68,10 @@ class FlowToolService:
         github: GitHubApp,
         *,
         database: Database,
+        console: ConsoleStore,
     ) -> None:
         self.database = database
+        self.console = console
         self.attempts = AttemptStore(database)
         self.tool_calls = ToolCallStore(database)
         self.flows = FlowStore(database)
@@ -113,10 +115,9 @@ class FlowToolService:
         return flow, job, flow.installation_id
 
     @staticmethod
-    def _fork_source(tx: Database, caller: Flow, flow_id: int, *, lock: bool = False) -> tuple[int, FlowExecution, str]:
+    def _fork_source(tx: Database, caller: Flow, flow_id: int) -> tuple[int, FlowExecution, str]:
         flows = FlowStore(tx)
-        # Claim and release both lock the Flow before changing its execution.
-        flow = flows.get_flow(flow_id, for_share=lock)
+        flow = flows.get_flow(flow_id)
         if (not flow or flow.history_only or flow.archive_reason is not None
                 or flow.repo != caller.repo or flow.installation_id != caller.installation_id):
             raise ForkRejected("fork_source_unavailable")
@@ -178,8 +179,9 @@ class FlowToolService:
         """Create a task in the live assignment's repository and return its Flow ID."""
         command = request.command
         with self.database.transaction() as tx:
-            tx.lock_worker(worker_id)
-            source, _ = self._require_source(tx, request, worker_id, connection_epoch)
+            caller, _ = self._require_source(tx, request, worker_id, connection_epoch)
+            tx.lock_workflow(caller.id, share_flow_id=fork[1].flow_id if fork else None)
+            caller, _ = self._require_source(tx, request, worker_id, connection_epoch)
             backend = None
             if command.model is not None:
                 if len(matching_backends) != 1:
@@ -190,23 +192,29 @@ class FlowToolService:
             base_sha = None
             if fork is not None:
                 attempt_id, execution, base_branch = fork
-                if self._fork_source(tx, source, execution.flow_id, lock=True) != fork:
+                if self._fork_source(tx, caller, execution.flow_id) != fork:
                     raise ForkRejected("fork_source_changed")
                 try:
                     base_sha = AttemptStore(tx).initial_sha(attempt_id, execution)
                 except ValueError as exc:
                     raise ForkRejected("invalid_fork_baseline") from exc
             elif base_branch is None:
-                delivery = AttemptStore(tx).get_current_attempt(source).delivery
+                delivery = AttemptStore(tx).get_current_attempt(caller).delivery
                 if delivery is None:
                     raise FlowToolRejected(FlowToolErrorKind.CONFLICT, "source_branch_unavailable")
                 base_branch = delivery.branch
-            created = FlowService(tx).create_flow(
-                source.repo, None, source.installation_id, base_branch=base_branch, base_sha=base_sha,
-                task_content=command.task_content, coding_agent=backend, coding_model=command.model,
-            )
+            try:
+                created = FlowService(tx).create_flow(
+                    caller.repo, None, caller.installation_id, base_branch=base_branch, base_sha=base_sha,
+                    task_content=command.task_content, coding_agent=backend, coding_model=command.model,
+                    depends_on=command.depends_on,
+                )
+            except InvalidDependency as exc:
+                raise FlowToolRejected(FlowToolErrorKind.INVALID_REQUEST, "invalid_dependency") from exc
             if created is None:
                 raise FlowToolRejected(FlowToolErrorKind.CONFLICT, "flow_conflict")
+            children = dict.fromkeys(child for child in caller.child_flow_ids if child != caller.id)
+            FlowStore(tx).set_child_flow_ids(caller.id, [*children, created.id])
             return created.id
 
     def send_coding_command(
@@ -232,8 +240,9 @@ class FlowToolService:
         with self.database.read_snapshot() as tx:
             try:
                 flow, _ = self._require_source(tx, request, worker_id, connection_epoch)
-                page = ConsoleStore(tx).flows(repo_scope=flow.repo, q=request.query.q,
-                                              limit=request.query.limit, cursor=request.query.cursor)
+                page = self.console.using(tx).flows(
+                    repo_scope=flow.repo, q=request.query.q, limit=request.query.limit, cursor=request.query.cursor,
+                )
             except FlowToolRejected as exc:
                 return FlowSearchResult(**header, method=request.method, error=str(exc))
             except ConsoleFailure as exc:

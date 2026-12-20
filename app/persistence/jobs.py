@@ -20,7 +20,7 @@ from app.domain.models import (
     JobState,
 )
 from app.persistence.database import Repository, enum_values_sql, required, stored_job_kind
-from app.persistence.flows import FlowStore
+from app.persistence.flows import AWAITING_START_SQL, FlowStore
 from app.persistence.results import RESOURCE_JOB_SQL
 
 # Used by dispatch and recovery to match Job.uses_workspace.
@@ -230,6 +230,12 @@ class JobStore(Repository):
         self._db.exec("UPDATE jobs SET payload=%s,updated_at=%s WHERE id=%s",
                       (Jsonb(payload), self._db.now(), job.id))
         FlowStore(self._db).transition(flow, FlowEvent.JOB_ENQUEUED)
+
+    def awaiting_start(self, flow: Flow) -> bool:
+        """Only the first INITIAL in a Flow's history releases its dependencies."""
+        return bool(flow.depends_on) and self._db.exists(
+            f"SELECT FROM flows f WHERE f.id=%s AND {AWAITING_START_SQL}", (flow.id,),
+        )
 
     def latest_initial(self, attempt_id: int) -> Job | None:
         return self._db.one(

@@ -938,6 +938,13 @@ function DetailPanel({
         if (signal.aborted) return;
         if (mounted.current && signal === latestRead.current)
           setProjectionError("");
+        // Upstream changes can update a wait reason without bumping this Flow's version.
+        if (
+          signal !== latestRead.current &&
+          value.action === "waiting_dependencies" &&
+          value.state_version === acceptedDetail.current?.state_version
+        )
+          return;
         acceptDetail(value);
       },
       (e) => {
@@ -2233,6 +2240,12 @@ export default function App() {
     }
   });
   const openFlowId = useEffectEvent(() => current.id);
+  const isWaitingFor = useEffectEvent((id: number) => {
+    const open = current.id === null ? undefined : updates.get(current.id);
+    return (
+      open?.action === "waiting_dependencies" && !!open.depends_on?.includes(id)
+    );
+  });
   useEffect(() => {
     if (!boardStarted) return;
     const invalidated = new Set<number | undefined>();
@@ -2277,6 +2290,7 @@ export default function App() {
     const connect = (recovering = false) =>
       subscribeFlowEvents({
         openFlowId,
+        isWaitingFor,
         refreshList: () => {
           invalidated.clear();
           if (recovering) {

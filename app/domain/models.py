@@ -119,6 +119,8 @@ class Flow(BaseModel):
 
     id: int
     child_flow_ids: list[int] = Field(default_factory=lambda data: [data["id"]])
+    # PostgreSQL stores decimal strings. Flow IDs are integers throughout the domain.
+    depends_on: list[int] = Field(default_factory=list)
     repo: str  # "owner/name"
     base_branch: str = "main"
     issue_number: int | None
