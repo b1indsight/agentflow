@@ -4,6 +4,10 @@
 
 ## 验收演示
 
+![侧栏骰子在进行中缓慢翻转，待审核时停在黄色状态图标上，恢复执行后继续翻转](sidebar-status-dice.gif)
+
+上图使用模拟任务录制。前 4 秒为执行中，接着 2 秒为待审核，最后 2 秒恢复执行。
+
 打开[首次交付流程](../feature-walkthroughs/first-delivery.md)中的任务详情，展开侧栏和 Inbox。在[控制台浏览器用例](../../app/controler/web/e2e/console.spec.ts#L547)的模拟数据环境里，依次更新同一个 Flow，每次等侧栏同步后观察。
 
 ```ts
