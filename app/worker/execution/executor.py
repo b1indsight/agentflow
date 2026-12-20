@@ -215,7 +215,7 @@ class WorkerExecutor:
         finally:
             push_redactions.reset(scope)
         try:
-            result.workspace_diff, _ = await workspace.diff()
+            result.workspace_diff, _ = await workspace.diff(delivered=result.remote_sha)
         except (OSError, VcsVerificationError, subprocess.CalledProcessError) as error:
             # Display metadata must not turn a completed coding task into a failure.
             logger.debug("workspace diff unavailable after execution: {}", type(error).__name__)

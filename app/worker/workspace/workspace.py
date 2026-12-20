@@ -124,10 +124,10 @@ class Workspace(BaseModel):
     def baseline(self) -> str:
         return self._checkout()[1]
 
-    async def diff(self, *, previous: bool = False) -> tuple[WorkspaceDiff, bytearray]:
+    async def diff(self, *, previous: bool = False, delivered: str | None = None) -> tuple[WorkspaceDiff, bytearray]:
         async with self._repository_lock:
             path, baseline = self._checkout()
-            return await workspace_diff(path, baseline, previous=previous)
+            return await workspace_diff(path, baseline, previous=previous, delivered=delivered)
 
     async def configure_git_identity(self, bot_login: str, bot_user_id: int) -> None:
         async with self._repository_lock:

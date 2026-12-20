@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from app.contracts.console import CreateFlowRequest
-from app.domain.models import WorkspaceDiff, WorkspaceInventory
+from app.domain.models import MAX_WORKSPACE_DIFF_BYTES, WorkspaceDiff, WorkspaceInventory
 from app.worker.state.database import KeyValue
 from app.worker.workspace.skill import SkillLinks, SkillService, version_key
 from app.worker.workspace.vcs import VcsVerificationError, ensure_seed
@@ -56,6 +56,21 @@ async def init_jj_seed(root: Path, remote: Path, seed: Path, colocated: bool, en
     else:
         shutil.rmtree(seed)
         await _jj("git", "clone", "--no-colocate", "-b", "main", str(remote), str(seed), cwd=root, env=env)
+
+
+async def test_delivery_counts_survive_oversized_patch_and_ignore_later_edits(tmp_path):
+    repo, _ = _git_fixture(tmp_path)
+    baseline = _git("rev-parse", "HEAD", cwd=repo)
+    (repo / "README.md").write_bytes(b"x" * MAX_WORKSPACE_DIFF_BYTES + b"\nextra\n")
+    commit_and_push(repo, "large line")
+    delivered = _git("rev-parse", "HEAD", cwd=repo)
+
+    with pytest.raises(VcsVerificationError, match="diff exceeds preview limit"):
+        await workspace_diff(repo, baseline)
+    (repo / "README.md").write_text("base\n")
+    counts, patch = await workspace_diff(repo, baseline, delivered=delivered)
+    assert counts == WorkspaceDiff(added=1, deleted=0, modified=1)
+    assert not patch
 
 
 async def test_workspace_diff_includes_context_without_pairing_separate_edits(tmp_path):

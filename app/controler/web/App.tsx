@@ -1075,18 +1075,15 @@ function DetailPanel({
                     PR #{flow.pr_number} ↗
                   </a>
                 )}
-                {!flow.history_only &&
-                  freshFlow &&
-                  (freshFlow.workspace_diff ||
-                    (flow.worker_id && !flow.worker_historical)) && (
-                    <WorkspaceDiff
-                      counts={liveCounts ?? freshFlow.workspace_diff}
-                      onOpen={() => {
-                        setDiffRead((n) => n + 1);
-                        openFile(diffTab);
-                      }}
-                    />
-                  )}
+                {!flow.history_only && freshFlow?.workspace_diff && (
+                  <WorkspaceDiff
+                    counts={liveCounts ?? freshFlow.workspace_diff}
+                    onOpen={() => {
+                      setDiffRead((n) => n + 1);
+                      openFile(diffTab);
+                    }}
+                  />
+                )}
               </span>
             </div>
             {freshFlow &&
