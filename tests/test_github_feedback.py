@@ -4,9 +4,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
 
-import httpx
 import pytest
-from githubkit import GitHub
 
 from app.controler.reconciliation.feedback import FeedbackReconciler
 from app.github import (
@@ -19,7 +17,7 @@ from app.github import (
     ReviewThread,
 )
 from app.github.threads import fetch_threads, list_review_threads
-from tests.github import AsyncEndpoint, install_client, thread_node, thread_page
+from tests.github import AsyncEndpoint, install_client, mock_sdk, thread_node, thread_page
 from tests.github import github_settings as settings
 
 
@@ -147,9 +145,7 @@ class ThreadClient:
 
 
 def thread_error_client(errors):
-    return GitHub("test-token", auto_retry=False, async_transport=httpx.MockTransport(
-        lambda _: httpx.Response(200, json={"data": {"node": None}, "errors": errors}),
-    ))
+    return mock_sdk(lambda _: {"data": {"node": None}, "errors": errors}, auto_retry=False)
 
 
 async def test_real_sdk_missing_thread_is_reported_as_not_found(tmp_path, monkeypatch):

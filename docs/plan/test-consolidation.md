@@ -25,7 +25,7 @@
 | 评审决策 | [控制端分流](../../tests/test_control_triage.py)承接未完成批次的恢复，保留判断失败后忽略、清理归属和事务回滚。 |
 | PR 生命周期 | [关闭与重开](../../tests/test_pr_lifecycle.py)承接重开后的历史评审授权，覆盖空批次、重复信号及新版本。 |
 | 修订恢复 | [修订恢复](../../tests/test_revision_recovery.py)承接结果核验重试。区分重启后遵守限流期限、永久失败和写回退避，保留派发前准备的独立预算。 |
-| 会话历史 | [历史读取](../../tests/test_conversation_history.py)承接单会话查询，保留读取前校验、字节预算、顺序归属和尾部更新。 |
+| 会话历史 | [历史读取](../../tests/test_conversation_history.py)验证单会话查询、读取前校验和字节预算。[会话服务](../../tests/test_conversation_proxy.py#L339)验证跨 Worker 的会话顺序、归属和尾部更新。 |
 | 工作区 | [工作区清单](../../tests/test_workspace_inventory.py)承接代际交接，区分写入结束和收到 ACK。控制端领取、分配和 Worker 本地目录操作分别验证。 |
 | 远程执行 | [端到端执行](../../tests/test_remote_e2e.py)承接 Controller 替换，验证同一个 Worker 重连后只完成一次。保留传输层、进程和真实服务的独立故障注入。 |
 

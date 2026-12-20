@@ -21,38 +21,39 @@ from tests.test_review_resolution import human, snapshot
 
 
 class GitHub(github_fakes.RecordingGitHub):
-    def __init__(self, clock):
+    def __init__(self):
         super().__init__()
-        self.clock, self.calls = clock, []
+        self.calls = []
         self.pages = {}
         self.before_return = None
 
 
+def read_page(resource, source, cursor):
+    state = github_fakes.record_call(resource.repository, f"list_{source}_page", number=resource.number)
+    state.calls.append((resource.number, source, cursor))
+    if state.before_return:
+        state.before_return()
+    value = state.pages.get((source, cursor), gh.Batch(items=[]))
+    if isinstance(value, Exception):
+        raise value
+    return value
+
+
 @pytest.fixture
-def github(clock):
-    return GitHub(clock)
+def github():
+    return GitHub()
 
 
 @pytest.fixture
 def feedback_resources(recording_resources, monkeypatch):
-    def read(resource, source, cursor):
-        state = github_fakes.record_call(resource.repository, "list_" + source + "_page", number=resource.number)
-        state.calls.append((resource.number, source, cursor))
-        if state.before_return:
-            state.before_return()
-        value = state.pages.get((source, cursor), gh.Batch(items=[]))
-        if isinstance(value, Exception):
-            raise value
-        return value
-
     async def issue_comments(issue, *, cursor=None, limit=50):
-        return read(issue, "issue_comments", cursor)
+        return read_page(issue, "issue_comments", cursor)
 
     async def pr_comments(pr, *, cursor=None, limit=50):
-        return read(pr, "pr_comments", cursor)
+        return read_page(pr, "pr_comments", cursor)
 
     async def reviews(pr, *, cursor=None, limit=50):
-        return read(pr, "reviews", cursor)
+        return read_page(pr, "reviews", cursor)
 
     monkeypatch.setattr(gh.Issue, "fetch_comments", issue_comments)
     monkeypatch.setattr(gh.PullRequest, "fetch_comments", pr_comments)
@@ -75,19 +76,23 @@ def poller(store, github, **options):
     )
 
 
-async def test_three_missing_sources_are_ingested_once_without_webhook_or_strong_signal(
-    store, review_flow, clock, feedback_resources):
-    github = GitHub(clock)
+async def test_missing_sources_are_ingested_once_without_webhook_or_strong_signal(
+    store, github, review_flow, clock, feedback_resources, thread_page_resources,
+):
+    github.pages["threads", None] = thread_batch(clock)
     for i, source in enumerate(("issue_comments", "pr_comments", "reviews")):
         github.pages[source, None] = page(clock, 101 + i, state="changes_requested")
     await poller(store, github)._sweep()
     clock.now += timedelta(seconds=301)
     await poller(store, github)._sweep()
     items = store.reviews.pending(review_flow.id)
-    assert len(items) == 3
+    assert len(items) == 4
     assert {item.version for item in items} == {1}
     assert {item.signal for item in items} == {"discussion"}
-    assert {number for number, _, _ in github.calls} == {7, 17}
+    assert set(github.calls) == {
+        (7, "issue_comments", None), (17, "pr_comments", None),
+        (17, "reviews", None), (17, "threads", None),
+    }
     assert sql_one(store, "SELECT count(*) n FROM events")["n"] == 0
 
 
@@ -99,7 +104,7 @@ async def test_direct_feedback_skips_issue_seed_and_stale_issue_check_but_keeps_
     delivery.pr_number, delivery.state = 17, models.DeliveryState.OPEN
     store.attempts.update_delivery(delivery)
     clock = SimpleNamespace(now=store.now())
-    github = GitHub(clock)
+    github = GitHub()
     for i, source in enumerate(("pr_comments", "reviews")):
         github.pages[source, None] = page(clock, 101 + i)
     reconciler = poller(store, github)
@@ -145,6 +150,7 @@ async def test_continuation_survives_failure_and_restart(store, github, review_f
 def feedback_source(request, github, clock):
     if request.param == "threads":
         request.getfixturevalue("thread_page_resources")
+        github.pages["threads", None] = thread_batch(clock)
     else:
         request.getfixturevalue("feedback_resources")
         github.pages["issue_comments", None] = page(clock)
@@ -221,7 +227,7 @@ async def test_old_commands_and_bots_never_wake_or_control(
 
 async def test_page_absence_never_infers_deletion(store, review_flow, clock, feedback_resources):
     ingest(store, review_flow, feedback(clock, kind=models.ReviewItemKind.CONVERSATION))
-    await poller(store, GitHub(clock))._sweep()
+    await poller(store, GitHub())._sweep()
     assert len(store.reviews.pending(review_flow.id)) == 1
 
 
@@ -338,14 +344,14 @@ async def test_rate_limit_preserves_cursor_and_deadline(store, github, review_fl
     assert sum(source == "reviews" for _, source, _ in github.calls) == 1
 
 
-async def test_source_pool_is_bounded_and_cancellation_joins_reads(store, review_flow, clock, feedback_resources, monkeypatch):
+async def test_source_pool_is_bounded_and_cancellation_joins_reads(store, review_flow, feedback_resources, monkeypatch):
     entered, release = asyncio.Event(), asyncio.Event()
 
     class Slow(GitHub):
         active: int = 0
         maximum: int = 0
 
-    github = Slow(clock)
+    github = Slow()
 
     async def slow_page(resource, *, cursor=None, limit=50):
         github_fakes.record_call(resource.repository, "list_feedback_page", number=resource.number)
@@ -398,7 +404,7 @@ async def test_resumed_attempt_rejects_old_issue_comments_even_if_first_seen_or_
         started.replace(microsecond=0) + timedelta(seconds=1),
     ]
     if source == "poll":
-        github = GitHub(clock)
+        github = GitHub()
         github.pages["issue_comments", None] = gh.Batch(items=[
             gh.RemoteFeedback(github_id=101 + i, author="alice", body="newly observed",
                            updated_at=clock.now, created_at=timestamp)
@@ -431,24 +437,14 @@ NATIVE_FETCH_COMMENTS = gh.ReviewThread.fetch_comments
 
 @pytest.fixture
 def thread_page_resources(recording_resources, monkeypatch):
-    def result(pr, cursor):
-        state = github_fakes.record_call(pr.repository, "fetch_threads_or_comments", number=pr.number)
-        state.calls.append(cursor)
-        if state.before_return:
-            state.before_return()
-        value = state.pages.get(cursor, thread_batch(state.clock))
-        if isinstance(value, Exception):
-            raise value
-        return value
-
     async def read(pr, *, cursor=None, limit=100):
-        batch = result(pr, cursor)
+        batch = read_page(pr, "threads", cursor)
         return batch.model_copy(update={"items": tuple(
             gh.ReviewThread(pr, **thread.model_dump(exclude_unset=True)) for thread in batch.items
         )})
 
     async def comments(thread, *, cursor=None, limit=20):
-        return result(thread.pull_request, cursor).items[0].comments
+        return read_page(thread.pull_request, "thread_comments", cursor)
 
     monkeypatch.setattr(thread_api, "fetch_threads", read)
     monkeypatch.setattr(gh.ReviewThread, "fetch_comments", comments)
@@ -463,11 +459,11 @@ def thread_batch(clock, *comments, cursor=None, comments_cursor=None, **changes)
 
 
 async def test_resolved_thread_still_collects_missed_human_input(store, github, review_flow, clock, thread_page_resources):
-    github.pages[None] = thread_batch(clock, human(updated_at=clock.now), human(2, is_bot=True), resolved=True)
+    github.pages["threads", None] = thread_batch(clock, human(updated_at=clock.now), human(2, is_bot=True), resolved=True)
     await poller(store, github)._sweep()
     assert len(store.reviews.pending(review_flow.id)) == 1
     clock.now += timedelta(seconds=301)
-    github.pages[None] = thread_batch(clock, human(updated_at=clock.now), human(3, updated_at=clock.now),
+    github.pages["threads", None] = thread_batch(clock, human(updated_at=clock.now), human(3, updated_at=clock.now),
                               resolved=False, outdated=True)
     await poller(store, github)._sweep()
     assert len(store.reviews.pending(review_flow.id)) == 2
@@ -477,6 +473,7 @@ async def test_resolved_thread_still_collects_missed_human_input(store, github, 
 
 @pytest.mark.parametrize("change", ["merged", "head"])
 async def test_retired_or_changed_delivery_rejects_inflight_page(store, github, review_flow, clock, change, thread_page_resources):
+    github.pages["threads", None] = thread_batch(clock)
 
     def changed():
         delivery = store.attempts.get_delivery(review_flow.id)
@@ -495,9 +492,9 @@ async def test_retired_or_changed_delivery_rejects_inflight_page(store, github, 
 async def test_late_page_neither_advances_nor_delays_new_attempt(store, service, github, review_flow, clock, remote_failure, thread_page_resources):
     # The new attempt can already have its own row under the same (flow, source) key when A returns.
     if remote_failure:
-        github.pages[None] = gh.GitHubError(gh.GitHubErrorKind.TRANSIENT, "fetch_threads")
+        github.pages["threads", None] = gh.GitHubError(gh.GitHubErrorKind.TRANSIENT, "fetch_threads")
     else:
-        github.pages[None] = thread_batch(clock, cursor="obsolete-continuation")
+        github.pages["threads", None] = thread_batch(clock, cursor="obsolete-continuation")
 
     def start_new_attempt():
         service.cancel(review_flow)
@@ -520,9 +517,9 @@ async def test_late_page_neither_advances_nor_delays_new_attempt(store, service,
 
 
 async def test_later_pages_cannot_erase_an_incomplete_scan(store, github, review_flow, clock, thread_page_resources):
-    github.pages[None] = thread_batch(clock, comments_cursor="missing", cursor="later", complete=False)
-    github.pages["missing"] = gh.GitHubError(gh.GitHubErrorKind.NOT_FOUND, "review_thread_comments")
-    github.pages["later"] = thread_batch(clock)
+    github.pages["threads", None] = thread_batch(clock, comments_cursor="missing", cursor="later", complete=False)
+    github.pages["thread_comments", "missing"] = gh.GitHubError(gh.GitHubErrorKind.NOT_FOUND, "review_thread_comments")
+    github.pages["threads", "later"] = thread_batch(clock)
     await poller(store, github)._sweep()
     clock.now += timedelta(seconds=6)
     await poller(store, github)._sweep()
@@ -532,7 +529,7 @@ async def test_later_pages_cannot_erase_an_incomplete_scan(store, github, review
     check = store.reconcile.feedback_get(review_flow.id, "threads")
     assert check.cursor is None and check.last_success_at is None
     assert "incomplete" in check.last_error
-    github.pages[None] = thread_batch(clock)
+    github.pages["threads", None] = thread_batch(clock)
     clock.now += timedelta(seconds=301)
     await poller(store, github)._sweep()
     assert store.reconcile.feedback_get(review_flow.id, "threads").last_success_at is not None

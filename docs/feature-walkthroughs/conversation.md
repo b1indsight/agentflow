@@ -82,7 +82,7 @@ Content-Type: application/json
 
 [HTTP 入口](../../app/controler/http/api.py#L157-L170)调用 `ConversationService.read(flow_id, cursor, limit)`。会话服务解析外层游标，选出本页的 Attempt，再调用绑定这一轮的 [HistoryWindows.read](../../app/controler/workers/history.py#L156-L173)。窗口找到原 Worker，向 [ConversationBroker](../../app/controler/workers/conversation.py#L34-L75) 提交本轮会话和原生游标。[Worker](../../app/worker/runtime.py#L386-L411) 返回一页后，[会话服务](../../app/controler/workers/conversation.py#L150-L190)标注归属。若本轮已读完且还有下一轮，下一次 GET 才切换 Attempt。
 
-遇到 `409 cursor_invalid`（例如已读源被替换），清空这次分页结果，不带游标重新开始。遇到 503 `query_busy`、末尾 Worker 暂时离线或 504 `query_timeout`，等待后重试同一页即可；不必点击任务的「重试」或「重新开工」。如果离线的是历史 Worker 且后面还有会话，旧页会以 `worker_unavailable` 标出缺口，仍可继续读新会话。`flow_read_only` 则表示只能读已保存活动，重连 Worker 无法解除这项限制。[历史 Worker 离线与页尾轮询测试](../../tests/test_conversation_history.py#L589-L631) · [游标失效测试](../../tests/test_conversation_history.py#L104-L117) · [只读 Flow 的边界测试](../../tests/test_console_sync.py#L41-L67)
+遇到 `409 cursor_invalid`（例如已读源被替换），清空这次分页结果，不带游标重新开始。遇到 503 `query_busy`、末尾 Worker 暂时离线或 504 `query_timeout`，等待后重试同一页即可；不必点击任务的「重试」或「重新开工」。如果离线的是历史 Worker 且后面还有会话，旧页会以 `worker_unavailable` 标出缺口，仍可继续读新会话。`flow_read_only` 则表示只能读已保存活动，重连 Worker 无法解除这项限制。[历史 Worker 离线与页尾轮询测试](../../tests/test_conversation_proxy.py#L363-L405) · [游标失效测试](../../tests/test_conversation_history.py#L539-L555) · [只读 Flow 的边界测试](../../tests/test_console_sync.py#L41-L67)
 
 ## 四、从已有会话创建独立 Flow
 
@@ -109,6 +109,6 @@ Content-Type: application/json
 4. `no_session` 表示尚未登记会话，`worker_unavailable` 表示原机器不可用，`history_unavailable` 表示已知会话但本地记录尚不可读或后端不支持。等待后重读即可。目标不存在、已归档或不在权限范围内时统一返回 `source_unavailable`。
 5. 如果 A 的编码任务在历史页等待发送时停止或失去分配，Controller 会扣留历史页，只返回 `inactive coding assignment`。原有查询错误仍按原样返回。见[发送前撤权测试](../../tests/test_flow_history.py#L198)。
 
-在同一个 Flow 上对照三个入口。首轮未退出时，HTTP 和 fork 仍看不到观测会话。重新开工后，HTTP 可回看旧轮次，fork 和 MCP 都只读当前轮。将 HTTP 游标传给 MCP 或反向使用，查询应当被拒绝。见[多轮查询和游标隔离测试](../../tests/test_lossy_flow_fork.py)和[旧 HTTP 游标兼容测试](../../tests/test_conversation_history.py)。
+在同一个 Flow 上对照三个入口。首轮未退出时，HTTP 和 fork 仍看不到观测会话。重新开工后，HTTP 可回看旧轮次，fork 和 MCP 都只读当前轮。将 HTTP 游标传给 MCP 或反向使用，查询应当被拒绝。见[多轮查询和游标隔离测试](../../tests/test_lossy_flow_fork.py)和[旧 HTTP 游标兼容测试](../../tests/test_conversation_proxy.py#L339)。
 
 [首轮跨 Worker 验收](../../tests/test_flow_history.py)让子进程在写出会话 ID 后保持运行，分别检查追加工具结果前后的响应，再让原 Job 正常结束并沿用游标。

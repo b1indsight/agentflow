@@ -61,7 +61,7 @@
 
 创建和重开都在同一事务内选中 Attempt、追加起点并入队。Job 归属由组合外键和不可变约束保护；`jobs.attempt` 仍是派发次数。交付保存在 Attempt 上。当前交付保留 `get_delivery(flow_id)` 便捷读法，历史由 `get_attempt_delivery(attempt_id)` 读取；创建和更新始终指定 Attempt。会话历史按开工时间排序，通过原 Attempt 的编码 Job 查当时的 worker。工作区仍由 Flow 持有。
 
-迟到的 PR 17 合并能改正 A；若 B 已有 PR 29，B 的任务、交付、归档投影都不变。恢复分页成功与失败都必须复核原 Attempt，旧表单返回冲突。见[历史合并测试](../../tests/test_flow_archive_activity.py)、[分页测试](../../tests/test_reconcile_feedback.py)和[跨 worker 历史测试](../../tests/test_conversation_history.py)。
+迟到的 PR 17 合并能改正 A；若 B 已有 PR 29，B 的任务、交付、归档投影都不变。恢复分页成功与失败都必须复核原 Attempt，旧表单返回冲突。见[历史合并测试](../../tests/test_flow_archive_activity.py)、[分页测试](../../tests/test_reconcile_feedback.py)和[跨 worker 历史测试](../../tests/test_conversation_proxy.py#L339)。
 
 ### 2026-11-21：两个身份校验的对照实验
 

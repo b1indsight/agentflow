@@ -54,7 +54,7 @@ delta = (await mcp.call_tool("read_flow_history", poll)).structuredContent
 
 | 入口与操作 | 预期结果 |
 | --- | --- |
-| [HTTP 会话查询](../../tests/test_conversation_history.py) 用重构前签发的第一页游标继续读取，再在末尾追加消息 | 先前的旧会话不会重复，后续页从当前会话所属 Worker 读取。末尾游标只读到新增消息。旧 Worker 离线仍可跨过缺口，新 Worker 离线仍报告不可用。 |
+| [HTTP 会话查询](../../tests/test_conversation_proxy.py#L339) 用重构前签发的第一页游标继续读取，再在末尾追加消息 | 先前的旧会话不会重复，后续页从当前会话所属 Worker 读取。末尾游标只读到新增消息。旧 Worker 离线仍可跨过缺口，新 Worker 离线仍报告不可用。 |
 | [fork 历史选择](../../tests/test_lossy_flow_fork.py) 分别截到调用和末尾助手消息 | 前一个截点中调用仍未完成，后一个截点中已配对。保留原有 XML 掩码、聚合和重复命中候选。验收只检查选取结果，无需创建 Flow。 |
 | [跨 Flow 查询](../../tests/test_flow_history.py) 在结果写入前取最近一条，回看后用原游标续读 | 先看到匿名调用，回看只得到当前会话的用户消息。追加结果后，续读更新同一引用并返回助手消息，无原始工具内容。HTTP 和 MCP 互换游标时，各入口按原有参数或游标校验拒绝读取。 |
 
