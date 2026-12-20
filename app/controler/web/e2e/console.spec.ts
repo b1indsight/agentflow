@@ -782,11 +782,16 @@ for (const width of [1440, 390]) {
     await input.hover();
     await page.mouse.wheel(0, 900);
     await expect(send).toBeInViewport();
-    const picker = (await within(composer).button("添加图片").boundingBox())!;
+    const addImage = within(composer).button("添加图片");
+    const shortcut = composer.getByText("Ctrl / ⌘ + Enter 发送");
+    const hintColor = await shortcut.evaluate(
+      (el) => getComputedStyle(el).color,
+    );
+    await expect(addImage.locator("svg")).toHaveCSS("stroke", hintColor);
+    await expect(addImage).toHaveCSS("opacity", "1");
+    const picker = (await addImage.boundingBox())!;
     const submit = (await send.boundingBox())!;
-    const hint = (await composer
-      .getByText("Ctrl / ⌘ + Enter 发送")
-      .boundingBox())!;
+    const hint = (await shortcut.boundingBox())!;
     expect(picker.width).toBe(submit.width);
     expect(picker.height).toBe(submit.height);
     expect(picker.y).toBeCloseTo(submit.y, 0);

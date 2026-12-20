@@ -401,7 +401,7 @@ svg {
   padding: 8px 12px;
   border-radius: 4px;
 }
-.create-flow-dialog .input-images > button:not(.create-flow-submit) {
+.input-images > .add-image {
   color: var(--muted);
 }
 .create-flow-dialog,

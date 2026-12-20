@@ -212,7 +212,7 @@ export function FlowTaskInput({
           }}
         />
         <button
-          className="btn"
+          className="btn add-image"
           type="button"
           disabled={props.disabled}
           title="选择图片，或在输入框中粘贴、拖入图片"
