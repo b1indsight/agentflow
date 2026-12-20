@@ -8,6 +8,7 @@ from itertools import batched
 from loguru import logger
 
 from app.contracts.console import BaselineWait, DependencyBlock, StartWait
+from app.controler.tasks import periodic
 from app.controler.workflow.attempts import AttemptService
 from app.domain.models import Flow
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Repository, retry_delay
@@ -57,16 +58,11 @@ class FlowSchedulingService:
 
     async def run(self, interval: float) -> None:
         """Rebuild on startup, committed Flow changes, reconnect or periodic recovery."""
-        while True:
-            changed = self.database.listener.next_flow_change()
+        async for _ in periodic(interval, subscribe=self.database.listener.next_flow_change):
             try:
                 await self.schedule_once()
             except Exception:  # noqa: BLE001 -- recover after database outages
                 logger.exception("dependency scan failed")
-            try:
-                await asyncio.wait_for(changed.wait(), timeout=interval)
-            except TimeoutError:
-                pass
 
     async def schedule_once(self) -> None:
         nodes = await asyncio.to_thread(self.starts.snapshot)

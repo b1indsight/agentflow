@@ -199,6 +199,9 @@ async def test_runtime_sweeps_continue_while_result_recovery_waits(store, monkey
     loops = [runtime._sweep_results, runtime._sweep_assignments, runtime._sweep_reviews]
     runtime._tasks = [asyncio.create_task(loop()) for loop in loops]
     try:
+        # Give each loop its first turn. Lease and review sweeps wait for the first interval.
+        await asyncio.sleep(0)
+        assert not lease.is_set() and not settled.is_set()
         await asyncio.wait_for(entered.wait(), 2)
         await asyncio.wait_for(lease.wait(), 2)
         await asyncio.wait_for(settled.wait(), 2)

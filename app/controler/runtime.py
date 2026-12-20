@@ -21,6 +21,7 @@ from app.controler.reconciliation.labels import LabelSynchronizer
 from app.controler.reconciliation.projects import ProjectSync
 from app.controler.reconciliation.pull_requests import Reconciler
 from app.controler.review.judge import ReviewJudge
+from app.controler.tasks import periodic
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.catalog import matching_backends
 from app.controler.workers.conversation import ConversationBroker, ConversationService
@@ -238,8 +239,7 @@ class ServerRuntime:
             return self._ready and healthy
 
     async def _sweep_assignments(self) -> None:
-        while True:
-            await asyncio.sleep(self.settings.worker_sweep_interval)
+        async for _ in periodic(self.settings.worker_sweep_interval, immediate=False):
             try:
                 requeued, failed = self.assignments.sweep_expired_assignments()
                 self.metrics.expired.labels("requeued").inc(requeued)
@@ -255,7 +255,7 @@ class ServerRuntime:
 
     async def _sweep_results(self) -> None:
         """Recover immediately at startup; network waits never hold the local scheduling loops."""
-        while True:
+        async for _ in periodic(self.settings.worker_sweep_interval):
             try:
                 await self.results.recover_pending_results(
                     concurrency=self.settings.result_recovery_concurrency,
@@ -263,7 +263,6 @@ class ServerRuntime:
                 )
             except Exception:  # noqa: BLE001 -- a failed inbox query is retried next sweep
                 logger.exception("result recovery sweep failed; retrying next sweep")
-            await asyncio.sleep(self.settings.worker_sweep_interval)
 
     def _settle_reviews(self) -> None:
         self.service.dispatch_pending_inputs()
@@ -294,8 +293,7 @@ class ServerRuntime:
 
     async def _sweep_reviews(self) -> None:
         """Keep settle independent of both lease errors and slow remote receipt checks."""
-        while True:
-            await asyncio.sleep(self.settings.worker_sweep_interval)
+        async for _ in periodic(self.settings.worker_sweep_interval, immediate=False):
             try:
                 self._settle_reviews()
             except Exception:  # noqa: BLE001 -- a failed claim leaves durable deadlines to retry
