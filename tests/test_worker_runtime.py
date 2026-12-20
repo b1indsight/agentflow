@@ -533,3 +533,16 @@ async def test_empty_root_needs_bootstrap_identity_and_unlocks_on_failure(tmp_pa
     lock = WorkerRootLock(tmp_path, "new-worker")
     lock.acquire()
     lock.release()
+
+
+def test_codex_and_app_server_can_share_worker(tmp_path):
+    settings = worker_settings(
+        tmp_path, worker_id="worker", worker_token="secret",
+        serve_ws_url="wss://control.example/connect",
+        allowed_coding_agents=("codex", "codex-app-server"),
+    )
+    runtime = WorkerRuntime(settings)
+    executor = runtime._create_execution(1).executor
+    assert executor.code_agent.backend == "codex"
+    assert executor.allowed_agents["codex"] is executor.code_agent
+    assert executor.allowed_agents["codex-app-server"].backend == "codex-app-server"

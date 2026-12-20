@@ -194,6 +194,22 @@ class CodexAgent(CliCodingAgent):
             source = resolve_session_file(root, source)
         return super().register_file(source, files)
 
+    async def _resume_settings(
+        self, session_id: str, model: str | None, effort: str | None,
+    ) -> tuple[str | None, str | None]:
+        if model is None:
+            try:
+                saved = await asyncio.to_thread(self._history.initial_model_settings, session_id)
+            except (ConversationFailure, OSError, ValueError, RecursionError):
+                # Let Codex handle unavailable/legacy history and classify missing sessions.
+                logger.warning("Could not read the original Codex model settings for resume")
+            else:
+                if saved is not None:
+                    model = saved.model
+                    if effort is None:
+                        effort = saved.effort
+        return model, effort
+
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
         output_schema: Path | None = None, context: CodingExecutionContext | None = None,
@@ -206,17 +222,7 @@ class CodexAgent(CliCodingAgent):
             args = _start_args(prompt, cwd, trusted_host=self.trusted_host, context=context)
         else:
             # exec resume applies the new CLI process's config to the existing thread.
-            if model is None:
-                try:
-                    saved = await asyncio.to_thread(self._history.initial_model_settings, session_id)
-                except (ConversationFailure, OSError, ValueError, RecursionError):
-                    # Let Codex handle unavailable/legacy history and classify missing sessions.
-                    logger.warning("Could not read the original Codex model settings for resume")
-                else:
-                    if saved is not None:
-                        model = saved.model
-                        if effort is None:
-                            effort = saved.effort
+            model, effort = await self._resume_settings(session_id, model, effort)
             # An explicit exec directory overrides the saved session's working directory.
             # Replace saved capabilities for every process, including recovered sessions.
             args = [

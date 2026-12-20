@@ -85,6 +85,7 @@ from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.amp.archive import AmpThreadArchives
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
+from app.worker.agents.codex.app_server import CodexAppServerAgent
 from app.worker.agents.history_links import link_history
 from app.worker.agents.model_catalog import CatalogUnavailable
 from app.worker.agents.permissions import FULL_ACCESS
@@ -263,6 +264,11 @@ class WorkerRuntime:
                                 permissions=FULL_ACCESS,
                                 history_files=self.settings.worker_root / "history-files",
                                 timeout=self.settings.codex_run_timeout_seconds),
+            "codex-app-server": CodexAppServerAgent(
+                trusted_host=self.settings.trusted_host_execution, permissions=FULL_ACCESS,
+                history_files=self.settings.worker_root / "history-files",
+                timeout=self.settings.codex_run_timeout_seconds,
+            ),
             "amp": AmpCodingAgent(trusted_host=self.settings.trusted_host_execution,
                                   permissions=FULL_ACCESS,
                                   history_root=self.settings.worker_root / "amp-history",

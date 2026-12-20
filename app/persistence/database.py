@@ -72,12 +72,18 @@ _V3_REQUIRED_COLUMNS = frozenset({
 })
 
 _SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (
-        ("SELECT 1 FROM pg_constraint WHERE conrelid='workers'::regclass"
-         " AND conname='workers_coding_agent_check' AND strpos(pg_get_constraintdef(oid), quote_literal('agy'))=0"),
-        (("ALTER TABLE workers DROP CONSTRAINT workers_coding_agent_check,"
-          " ADD CONSTRAINT workers_coding_agent_check CHECK (coding_agent IN ('codex','amp','agy'))"),),
-    ),
+    *((
+        (f"SELECT 1 FROM pg_constraint WHERE conrelid='{table}'::regclass"
+        f" AND conname='{table}_{column}_check'"
+        " AND strpos(pg_get_constraintdef(oid), quote_literal('codex-app-server'))=0"),
+        ((f"ALTER TABLE {table} DROP CONSTRAINT {table}_{column}_check,"
+         f" ADD CONSTRAINT {table}_{column}_check CHECK ({column} {condition})"),),
+    ) for table, column, condition in (
+        ("workers", "coding_agent", "IN ('codex','amp','agy','codex-app-server')"),
+        ("workers", "default_coding_agent", "IN ('codex','amp','agy','codex-app-server')"),
+        ("workers", "allowed_coding_agents", "<@ ARRAY['codex','amp','agy','codex-app-server']"),
+        ("attempts", "coding_agent", "IN ('codex','amp','agy','codex-app-server')"),
+    )),
     (
         "SELECT 1 FROM attempts WHERE delivery_state='waiting' LIMIT 1",
         (

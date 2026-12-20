@@ -77,6 +77,7 @@ function effortsFor(
   agent: Agent,
   model: string,
 ): string[] {
+  if (agent === "codex-app-server" && !model) return [];
   const models = catalog?.[agent].models ?? [];
   const known = models.find((entry) => entry.id === model);
   if (known) return known.efforts;
