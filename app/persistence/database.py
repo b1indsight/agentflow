@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
 from datetime import datetime, timedelta
@@ -16,7 +16,7 @@ from psycopg.abc import QueryNoTemplate as Query
 from psycopg.rows import RowFactory, class_row, dict_row
 from psycopg_pool import ConnectionPool
 
-from app.domain.models import Flow, Job, utcnow
+from app.domain.models import WORKING_STATES, Flow, Job, utcnow
 from app.persistence.console_schema import (
     CONSOLE_ENQUEUE,
     CONSOLE_FACTS_VIEW,
@@ -36,7 +36,14 @@ from app.persistence.schema import (
 
 Row = dict[str, Any]
 _Params = Sequence[Any] | Mapping[str, Any]
-LIVE_FLOW_SQL = "f.state IN ('queued','running','review') AND f.archive_reason IS NULL"
+
+
+def enum_values_sql(values: Iterable[str]) -> str:
+    """Render fixed domain constants for SQL predicates at module load time."""
+    return "(" + ",".join(sql.Literal(str(value)).as_string() for value in sorted(values)) + ")"
+
+
+LIVE_FLOW_SQL = f"NOT f.history_only AND f.state IN {enum_values_sql(WORKING_STATES)} AND f.archive_reason IS NULL"
 
 
 def stored_job_kind(kind: str) -> str:

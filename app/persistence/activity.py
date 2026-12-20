@@ -559,7 +559,7 @@ class InferenceNoticeStore(Repository):
                 " FROM console_activity WHERE flow_id=%s AND version<=%s"
                 " AND source='flow' AND kind='inference_exhausted' ORDER BY key,version DESC)"
                 " SELECT current.*,b.state AS batch_state,b.decision IS NOT NULL AS has_decision,"
-                f" coalesce(NOT f.history_only AND {LIVE_FLOW_SQL}"
+                f" coalesce({LIVE_FLOW_SQL}"
                 " AND a.delivery_state='open' AND a.id=b.attempt_id,FALSE) AS live"
                 " FROM current JOIN flows f ON f.id=current.flow_id"
                 " JOIN attempts a ON a.id=f.current_attempt_id"

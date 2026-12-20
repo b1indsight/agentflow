@@ -315,7 +315,7 @@ class JobCoordinator:
                 job, flow, attempt, database=self.database, github=self.github,
                 reads=self.reads, fail=self.fail,
             )
-        if job.kind in (JobKind.INITIAL, JobKind.ASK, JobKind.CODING):
+        if job.uses_workspace:
             try:
                 self.attempt_service.check_execution_binding(flow, job)
                 if job.kind is JobKind.CODING:

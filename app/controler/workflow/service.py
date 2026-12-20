@@ -16,7 +16,7 @@ from app.contracts.turn_content import coding_failure_status
 from app.controler.workflow.archive import verify_merge_notice
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.creation import FlowService
-from app.controler.workflow.lifecycle import close_delivery, record_merge
+from app.controler.workflow.lifecycle import close_delivery, finalize_flow, record_merge
 from app.domain.branches import reopened_branch
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
@@ -124,7 +124,6 @@ class ControlService:
         """End the selected Attempt; a conclusion without a PR can succeed independently."""
         with self.flows.locked(flow.id) as context:
             tx = context.database
-            flows_tx = FlowStore(tx)
             fresh = context.flow
             if fresh is not None and fresh.history_only:
                 raise FlowReadOnly()
@@ -150,12 +149,7 @@ class ControlService:
                         raise ValueError("a delivered PR must be merged before successful completion")
                 if fresh.archive_reason is not None:
                     return
-                fresh.archive_reason = reason
-                fresh.archive_summary = summary.strip() or None
-                flows_tx.transition(fresh, FlowEvent.FINALIZATION_REQUESTED)
-                StopStore(tx).request(fresh.id)
-                AssignmentStore(tx).retire_queued_work(fresh.id)
-                fresh = flows_tx.try_archive(fresh.id) or fresh
+                fresh = finalize_flow(tx, fresh, reason, summary=summary.strip() or None)
         if merged:
             self.notify_merge(fresh)
         else:

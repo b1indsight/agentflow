@@ -23,6 +23,7 @@ from app.contracts.protocol.execution import (
 )
 from app.contracts.protocol.inference import InferenceResult
 from app.contracts.receipts import ResultInbox
+from app.domain.attempts import SUPERSEDING_DELIVERY_STATES
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import InferenceFailure, InferenceTask
 from app.domain.inference_policy import (
@@ -33,7 +34,6 @@ from app.domain.inference_policy import (
 )
 from app.domain.models import (
     CodingBackend,
-    DeliveryState,
     Flow,
     Job,
     JobKind,
@@ -47,7 +47,7 @@ from app.domain.recovery_policy import (
     decide_job_recovery,
     decide_preparation_retry,
 )
-from app.persistence.database import LIVE_FLOW_SQL, Database, Repository, required
+from app.persistence.database import LIVE_FLOW_SQL, Database, Repository, enum_values_sql, required
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import (
@@ -77,19 +77,17 @@ _ACTIVE_ASSIGNMENT = (
 )
 
 # Shared by demand and claims: demand publishes repositories, never job ownership.
-# The state and delivery terms are the set form of Flow.accepts and
-# FlowDelivery.supersedes (app/domain/models.py); change them together.
+# A missing delivery is valid during workspace initialization.
 _SELECTED_AGENT = "COALESCE(a.coding_agent,owner.default_coding_agent,owner.coding_agent)"
 _ELIGIBLE_JOB = (
-    f" AND NOT f.history_only AND j.kind IN {WORKSPACE_KINDS_SQL} AND j.attempt_id=f.current_attempt_id"
+    f" AND j.kind IN {WORKSPACE_KINDS_SQL} AND j.attempt_id=f.current_attempt_id"
     f" AND {_SELECTED_AGENT}"
     " = ANY(COALESCE(owner.allowed_coding_agents,ARRAY[owner.coding_agent]))"
     f" AND {LIVE_FLOW_SQL}"
     " AND NOT COALESCE(j.payload ? 'awaiting_turn',FALSE)"
     " AND (j.prepare_next_at IS NULL OR j.prepare_next_at<=%s)"
     " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=f.id AND s.state<>'confirmed')"
-    " AND a.delivery_state IS DISTINCT FROM 'closed'"
-    " AND a.delivery_state IS DISTINCT FROM 'merged'"
+    f" AND (a.delivery_state IS NULL OR a.delivery_state NOT IN {enum_values_sql(SUPERSEDING_DELIVERY_STATES)})"
     " AND NOT EXISTS (SELECT 1 FROM jobs prior WHERE prior.flow_id=f.id AND prior.id<>j.id"
     f" AND {RESOURCE_JOB_SQL.replace('j.', 'prior.')}"
     " AND prior.kind<>'inference' AND (prior.state='running' OR (prior.result_received_at IS NOT NULL"
@@ -331,16 +329,12 @@ class AssignmentStore(Repository):
             tx.lock_workflow(candidate.required_flow_id)
             yield tx, candidate
 
-    def _accepts_assignment(self, job: Job, *, allow_closed_delivery: bool = True) -> bool:
+    def _accepts_assignment(self, job: Job) -> bool:
         flow = FlowStore(self._db).get_flow(job.required_flow_id)
         delivery = AttemptStore(self._db).get_delivery(job.required_flow_id)
         if flow is None or not flow.accepts(job.kind) or flow.current_attempt_id != job.attempt_id:
             return False
-        if delivery is None:
-            return True
-        return not delivery.supersedes(job.kind) and (
-            allow_closed_delivery or delivery.state is not DeliveryState.CLOSED
-        )
+        return delivery is None or not delivery.supersedes(job.kind)
 
     def authorize_dispatch(self, job_id: int, worker_id: str, token: str, epoch: str) -> bool:
         """Persist the point after which a lost Started ACK cannot mean 'never sent'."""
@@ -349,7 +343,7 @@ class AssignmentStore(Repository):
                 return False
             tx, job = locked
             assignments = AssignmentStore(tx)
-            if not assignments._accepts_assignment(job, allow_closed_delivery=False):
+            if not assignments._accepts_assignment(job):
                 return False
             if not assignments.assignment_active(job_id, worker_id, token, epoch):
                 return False
@@ -590,7 +584,7 @@ class AssignmentStore(Repository):
                 return False
             binding = FlowStore(tx).get_flow_execution(current.required_flow_id)
             if (
-                not assignments._accepts_assignment(current, allow_closed_delivery=False)
+                not assignments._accepts_assignment(current)
                 or binding is None
                 or binding.worker_id != worker
                 or binding.released_at is not None

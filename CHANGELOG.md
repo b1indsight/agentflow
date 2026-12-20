@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- 修复点击文件链接时查看器加载或渲染失败导致的整页白屏。错误提示只显示在对应文件页签，仍可切回会话继续编辑草稿。
+
 - 控制台统一搜索框、选择器和图文按钮的可见留白。新建 Flow 的标题、提示和编辑区对齐，设置页选项垂直居中，文件工具栏两端按文字和图标轮廓对齐。
 
 - 按职责合并协议、GitHub 反馈、评审与修订恢复、会话和工作区等测试，保留重试与重放各自的断言。重写[架构说明](docs/architecture/overview.md)、[功能走查](docs/feature-walkthroughs/first-delivery.md)和[测试索引](docs/plan/test-consolidation.md)，补充可运行的验证示例。

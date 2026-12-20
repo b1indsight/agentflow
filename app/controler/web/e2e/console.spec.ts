@@ -6532,6 +6532,37 @@ test("direct Flow cards use Flow IDs for null titles and preserve PR and Issue i
 });
 
 for (const width of [1440, 390]) {
+  test(`worker file viewer failure preserves the draft at ${width}px`, async ({
+    page,
+    ui,
+  }) => {
+    // An old console can request a missing viewer chunk after a deployment.
+    await page.setViewportSize({ width, height: 900 });
+    await mockEditorLinks(page, ["d".repeat(32)], ["example.ts"]);
+    await page.route(
+      "**/FileViewer.tsx*",
+      (route) => route.fulfill({ status: 404 }),
+      { times: 1 },
+    );
+    await page.route("**/api/files/*", (route) =>
+      route.fulfill({ body: "const ok = true;" }),
+    );
+    await page.goto("/console/#flow/42/conversation");
+    const draft = page.getByRole("textbox", { name: "补充要求" });
+    await draft.fill("已有草稿");
+    await ui.exactLink("打开0").click();
+    await expect(ui.tabpanel.getByRole("alert")).toContainText(
+      "文件查看器打开失败",
+    );
+    if (width === 390) await ui.exactTab("会话").click();
+    else await expect(ui.railTabs("running")).toBeVisible();
+    await ui.exactButton("关闭 example.ts").click();
+    await expect(draft).toHaveValue("已有草稿");
+    await page.reload();
+    await ui.exactLink("打开0").click();
+    await expect(ui.fileSource).toHaveText("const ok = true;");
+  });
+
   test(`worker files open named editor tabs safely at ${width}px`, async ({
     page,
     ui,
@@ -7436,6 +7467,39 @@ for (const [extension, content] of [
     expect(reads).toBe(initialReads);
   });
 }
+
+test("worker file viewer failure stays in the affected tab", async ({
+  page,
+  ui,
+}) => {
+  // A render exception in one document must leave its sibling mounted.
+  await mockEditorLinks(
+    page,
+    ["a".repeat(32), "b".repeat(32)],
+    ["ok.txt", "broken.txt"],
+  );
+  await page.route("**/FileViewer.tsx*", (route) =>
+    route.fulfill({
+      contentType: "text/javascript",
+      body: `export default function Viewer({filename, target}) {
+      if (!target) return null;
+      if (filename === "broken.txt") throw new Error("render failed");
+      return "readable content";
+    }`,
+    }),
+  );
+  await page.goto("/console/#flow/42/conversation");
+  await ui.exactLink("打开0").click();
+  await expect(ui.exactText("readable content")).toBeVisible();
+  await ui.exactLink("打开1").click();
+  const error = ui.tabpanel.getByRole("alert");
+  await expect(error).toContainText("文件查看器打开失败");
+  await ui.exactTab("ok.txt").click();
+  await expect(error).toBeHidden();
+  await expect(ui.exactText("readable content")).toBeVisible();
+  await ui.exactTab("broken.txt").click();
+  await expect(error).toBeVisible();
+});
 
 test("pending worker file reads survive switching tabs and cancel on close", async ({
   page,

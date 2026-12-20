@@ -376,7 +376,7 @@ class ResultApplication:
                 result_store_tx.skip_remaining(job_id, failure or plan.error or "result failed")
             if not jobs_tx.complete_persisted_result(job_id, state):
                 raise ResultPending("result has not reached its atomic completion boundary")
-            if state is JobState.FAILED and current.kind in {JobKind.INITIAL, JobKind.ASK, JobKind.CODING}:
+            if state is JobState.FAILED and current.uses_workspace:
                 ActivityStore(tx).append(flow.id, _coding_failure(current, tx.now()))
             flows_tx = FlowStore(tx)
             if current.attempt_id == flow.current_attempt_id:

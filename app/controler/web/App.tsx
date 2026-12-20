@@ -1,4 +1,5 @@
 import {
+  Component,
   lazy,
   Suspense,
   type CSSProperties,
@@ -86,6 +87,23 @@ import { focusableControls } from "./focus";
 const diffTab = { id: "workspace-diff", name: "分支差异" };
 const WorkspaceDiffViewer = lazy(() => import("./WorkspaceDiffViewer"));
 const FileViewer = lazy(() => import("./FileViewer"));
+
+/** Keep a rejected lazy import or render error local to the open file tab. */
+class FileViewerBoundary extends Component<
+  { children: ReactNode; fallback: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+
+  render() {
+    return this.state.failed ? this.props.fallback : this.props.children;
+  }
+}
+
 const recordedAgent = (agent: CodingAgent | null) =>
   agent ? agentLabels[agent] : "未记录";
 
@@ -1514,11 +1532,19 @@ function DetailPanel({
                       />,
                     )
                   ) : (
-                    <FileViewer
-                      linkId={file.id}
-                      filename={file.name}
-                      target={target}
-                    />
+                    <FileViewerBoundary
+                      fallback={inPane(
+                        <p role="alert">
+                          文件查看器打开失败，请保存草稿后刷新页面重试。
+                        </p>,
+                      )}
+                    >
+                      <FileViewer
+                        linkId={file.id}
+                        filename={file.name}
+                        target={target}
+                      />
+                    </FileViewerBoundary>
                   )}
                 </Suspense>
               </section>

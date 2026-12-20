@@ -59,6 +59,27 @@ def claim(store, clock):
     return settle(store)
 
 
+def test_waiting_for_input_pauses_claim_and_inflight_triage(store, review_flow, clock):
+    def pause(waiting):
+        sql_exec(store, "UPDATE attempts SET awaiting_input=%s WHERE id=%s",
+                 (waiting, review_flow.current_attempt_id))
+
+    ingest(store, review_flow, feedback(clock))
+    pause(True)
+    assert claim(store, clock) == []
+    pause(False)
+    batch, = store.reviews.claim_due()
+    assert store.reviews.pending_triage() == [batch]
+    assert store.reviews.current(batch)
+
+    # The user may be asked for input while the Judge is reading remote context.
+    pause(True)
+    assert store.reviews.pending_triage() == []
+    assert not store.reviews.current(batch)
+    pause(False)
+    assert store.reviews.current(batch)
+
+
 @pytest.mark.parametrize("legacy_column", [False, True])
 def test_legacy_frozen_context_keeps_digest_and_completed_decision(store, review_flow, clock, legacy_column):
     # Old snapshots lack task_content. Adding a serialized null would invalidate saved decisions.
