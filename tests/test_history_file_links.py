@@ -2,7 +2,9 @@
 
 import asyncio
 import base64
+import io
 import json
+import wave
 from unittest.mock import AsyncMock
 from urllib.parse import quote
 
@@ -20,6 +22,7 @@ from app.worker.agents.codex import CodexAgent
 from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
 from tests.test_conversation_history import AMP_SESSION, SESSION, message, rollout
+from tests.test_file_links import connected_files
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_workspace_dispatch import wait_until
@@ -64,6 +67,62 @@ async def test_user_images_and_duplicate_events_do_not_block_history(worker, tmp
     assert result.content.text.endswith(f".{kind})") and "base64" not in page.model_dump_json()
     tail = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=page.next_cursor))
     assert [item.content.text for item in tail.items] == ["after"] and path.read_bytes() == original
+
+
+async def test_audio_history_survives_large_private_fields(server_runtime, tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    # Inline recordings and ignored metadata used to strand the cursor before the text after them.
+    stream = io.BytesIO()
+    with wave.open(stream, "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", ""))
+        audio.writeframes(bytes(2 * 1024 * 1024 - 44))
+    data = stream.getvalue()
+    block = {"type": "input_audio", "audio_url": "data:audio/wav;base64," + base64.b64encode(data).decode()}
+    row = message("user", "listen")
+    row["payload"]["content"].extend([block, {"type": "input_text", "text": "end"}])
+    path = rollout(tmp_path / "codex", [{"private": "x" * 400000, **row}, message("assistant", "after")])
+    original = path.read_bytes()
+    query = HistoryQuery(session_id=SESSION, limit=1)
+    root = tmp_path / "worker"
+    async with connected_files(server_runtime, root) as (worker, _, http, _frames):
+        page = await worker.read_history(query)
+        first, link, last = page.items[0].content.text.splitlines()
+        assert (first, last) == ("listen", "end")
+        assert link.startswith("[音频](/api/files/") and link.endswith(".wav)")
+        url = link.removeprefix("[音频](").split("#")[0]
+        assert (await http.get(url)).content == data
+        assert (await http.get(url, headers={"cf-access-jwt-assertion": "invalid"})).status_code == 401
+        assert await worker.read_history(query) == page
+        tail = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=page.next_cursor))
+        assert tail.items[0].content.text == "after" and path.read_bytes() == original
+        saved, = root.rglob("*.wav")
+        with saved.open("ab") as file:
+            file.write(b"x")
+        assert (await http.get(url)).status_code == 413
+    assert (await worker.read_history(query)).items[0].content.text == "listen\n[audio]\nend"
+
+
+async def test_tool_audio_mixed_with_images_and_invalid_recordings(worker, tmp_path, monkeypatch):
+    # A tool can return multiple media types. Only validated files should become links.
+    mp3 = bytes.fromhex("fffb9000") + bytes(413)
+    def audio(data):
+        return {"type": "input_audio", "audio_url": "data:audio/mpeg;base64," + base64.b64encode(data).decode()}
+
+    image = b"\x89PNG\r\n\x1a\n" + bytes(1024 * 1024)
+    output = [audio(mp3[:4]), audio(mp3), {"type": "input_text", "text": "next"},
+              {"type": "input_image", "image_url": "data:image/png;base64," + base64.b64encode(image).decode()},
+              audio(mp3.ljust(2 * 1024 * 1024 + 1, b"\0"))]
+    rollout(tmp_path / "codex", [{"type": "response_item", "payload": {
+        "type": "function_call_output", "call_id": "audio", "output": output,
+    }}])
+    register = AsyncMock(return_value=LINK)
+    monkeypatch.setattr(worker, "register_file", register)
+    item, = (await worker.read_history(HistoryQuery(session_id=SESSION))).items
+    assert item.call_id == "audio" and item.kind == "tool_result"
+    bad, sound, text, picture, large = item.content.text.splitlines()
+    assert bad == large == "[audio]" and text == "next"
+    assert sound.startswith(LINK) and sound.endswith(".mp3") and picture.endswith(".png")
+    assert {call.args[0].read_bytes() for call in register.await_args_list} == {image, mp3}
 
 
 async def test_composer_image_and_bad_attachment_preserve_history_limits(worker, tmp_path):

@@ -2745,6 +2745,9 @@ pre code {
   border: 0;
   background: white;
 }
+audio[controls] {
+  max-width: 100%;
+}
 .file-image {
   display: block;
   max-width: 100%;

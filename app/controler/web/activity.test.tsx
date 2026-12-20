@@ -745,6 +745,28 @@ test("Markdown destinations use the message source, never the console origin", (
   }
 });
 
+test("tool results expose standalone recording links without rendering arbitrary Markdown", (t) => {
+  mockActivity(t, () => assert.fail("rendering must not fetch a file"));
+  const path = `/api/files/${"a".repeat(32)}#name=${"b".repeat(64)}.mp3`;
+  const body = `[untrusted](https://example.test)\n${path}\ntext ${path}`;
+  const entry = record("audio", {
+    kind: "tool_result",
+    author: "tool",
+    body,
+    body_length: body.length,
+  });
+  const render = (value: "history-only" | (() => void)) =>
+    renderToStaticMarkup(
+      <OpenWorkerFile value={value}>
+        <ActivityView entry={entry} groupKey="call" pairedCallKey="call" />
+      </OpenWorkerFile>,
+    );
+  const html = render(() => assert.fail("rendering activated a link"));
+  assert.equal((html.match(/<a /g) ?? []).length, 1);
+  assert.ok(html.includes(`href="${path}"`));
+  assert.doesNotMatch(render("history-only"), /<a /);
+});
+
 test("only original worker file destinations become detail actions before relative URL resolution", (t) => {
   mockActivity(t, () => assert.fail("rendering must not fetch a file"));
   const id = "0123456789abcdef0123456789abcdef";

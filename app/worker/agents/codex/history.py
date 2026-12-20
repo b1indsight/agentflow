@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
 import os
 import re
+import wave
 from collections.abc import Callable
+from decimal import Decimal
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import BinaryIO
@@ -67,53 +70,59 @@ def _image_url(block: object) -> str:
     return ""
 
 
-def _large_record(raw: bytes) -> dict:
-    """Project checkpoints and images, masking unfamiliar rows within the scan budget."""
-    try:
-        return _project_large_record(raw, checkpoint=True)
-    except ConversationFailure as exc:
-        if exc.code != "history_limit":
-            raise
-    row = _project_large_record(raw, checkpoint=False)
-    payload = row.get("payload", {})
-    kind = payload.get("type")
-    if row["type"] == "event_msg" and kind == "user_message":
-        # Only response_item is displayed. The event contains another copy of the same images.
-        images = payload.get("images", [])
-        if isinstance(images, list) and len(raw) - sum(map(len, images)) <= MAX_LINE:
-            return {"type": "event_msg"}
-    elif row["type"] == "response_item":
-        if (kind in _IGNORED_RESPONSE_ITEMS or payload.get("phase") == "analysis"
-                or payload.get("channel") == "analysis"):
-            return row
-        if kind == "agent_message" or (kind == "message" and payload.get("role") in _MESSAGE_ROLES):
-            blocks = payload.get("content")
-        elif kind in ("function_call_output", "custom_tool_call_output"):
-            blocks = payload.get("output")
-        elif kind in ("function_call", "custom_tool_call", "local_shell_call", "web_search_call",
-                      "tool_search_call", "tool_search_output", "image_generation_call"):
-            raise ConversationFailure("history_limit")
-        else:
-            # Never expose partial fields of an unprojectable oversized record.
-            return {"type": "masked", "timestamp": row.get("timestamp")}
-        if isinstance(blocks, list):
-            if len(raw) - sum(len(_image_url(b)) for b in blocks) <= MAX_LINE:
-                return row
-            if any(_block_text(b) is None for b in blocks):
-                return {"type": "masked", "timestamp": row.get("timestamp")}
-    elif row["type"] not in _METADATA_ROWS:
-        return {"type": "masked", "timestamp": row.get("timestamp")}
-    raise ConversationFailure("history_limit")
+def _audio_url(block: object) -> str:
+    if isinstance(block, dict) and block.get("type") == "input_audio":
+        url = block.get("audio_url")
+        if isinstance(url, str) and url.startswith(("data:audio/wav;base64,", "data:audio/mpeg;base64,",
+                                                    "data:audio/mp3;base64,")):
+            return url
+    return ""
 
 
-def _save_image(directory: Path, url: str, selected: set[Path]) -> Path | None:
+def _decode_audio(url: str) -> tuple[str, bytes]:
+    """Check the container before exposing an inline recording as a local file."""
+    header, _, encoded = url.partition(",")
+    data = base64.b64decode(encoded, validate=True)
+    if len(data) > MAX_FILE_BYTES:
+        raise ValueError("oversized recording")
+    if header == "data:audio/wav;base64":
+        if len(data) < 12 or int.from_bytes(data[4:8], "little") + 8 != len(data):
+            raise ValueError("invalid WAV length")
+        with wave.open(io.BytesIO(data)) as audio:
+            frames = audio.getnframes()
+            if not frames or len(audio.readframes(frames)) != frames * audio.getnchannels() * audio.getsampwidth():
+                raise ValueError("empty or truncated WAV")
+        return "wav", data
+
+    # An ID3 tag alone does not establish that the file contains Layer III audio.
+    start = 0
+    if data.startswith(b"ID3"):
+        if len(data) < 10 or any(byte >= 128 for byte in data[6:10]):
+            raise ValueError("invalid ID3 size")
+        for byte in data[6:10]:
+            start = start * 128 + byte
+        start += 10
+    frame = data[start:start + 4]
+    if (len(frame) < 4 or frame[0] != 255 or frame[1] & 0xFE not in (0xFA, 0xF2, 0xE2)
+            or frame[2] >> 4 in (0, 15) or frame[2] & 12 == 12):
+        raise ValueError("invalid MP3 frame")
+    # Layer III uses 1152 samples per frame in MPEG-1 and 576 in MPEG-2/2.5.
+    version = (frame[1] >> 3) & 3
+    rates = ((0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320) if version == 3
+             else (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160))
+    sample_rate = (44100, 48000, 32000)[(frame[2] >> 2) & 3] // {3: 1, 2: 2, 0: 4}[version]
+    length = (144000 if version == 3 else 72000) * rates[frame[2] >> 4] // sample_rate
+    if start + length + ((frame[2] >> 1) & 1) > len(data):
+        raise ValueError("truncated MP3 frame")
+    return "mp3", data
+
+
+def _save_media(directory: Path, url: str, selected: set[Path]) -> Path | None:
     """Publish complete files once: repeated and concurrent reads must preserve the registered inode."""
     if len(url) > len("data:image/jpeg;base64,") + MAX_FILE_BASE64:
         return None
     try:
-        kind, data = decode_image(url)
-        if len(data) > MAX_FILE_BYTES:
-            return None
+        kind, data = _decode_audio(url) if url.startswith("data:audio/") else decode_image(url, max_bytes=MAX_FILE_BYTES)
         path = directory / (hashlib.sha256(data).hexdigest() + f".{kind}")
         if path in selected:
             return path
@@ -131,90 +140,38 @@ def _save_image(directory: Path, url: str, selected: set[Path]) -> Path | None:
                 except FileExistsError:
                     pass  # Another reader published the same bytes first.
         return path if path.is_file() else None
-    except (ValueError, OSError):
-        return None  # Preserve the image placeholder and the rest of the conversation.
+    except (ValueError, OSError, wave.Error, EOFError, RuntimeError):
+        return None  # Preserve the media placeholder and the rest of the conversation.
 
 
-def _project_large_record(raw: bytes, *, checkpoint: bool) -> dict:
-    """Project only display fields from an oversized row, regardless of key order."""
-    payload_fields: dict = {
-        "compaction_response_id": None, "latest_token_usage_record": {
-            "response_id": None, "usage": {"input_tokens": None, "output_tokens": None, "total_tokens": None},
-        },
-    } if checkpoint else dict.fromkeys((
-        "type", "role", "phase", "channel", "id", "call_id", "output", "content", "images",
-    ))
-    fields = {"type": None, "timestamp": None, "payload": payload_fields}
-    block_fields = dict.fromkeys(("type", "text", "image_url"))
-    stream = io.BytesIO(raw)
-    chunk = 64 * 1024
-    events = ijson.basic_parse(stream, buf_size=chunk)
-    row: dict = {}
-
-    def skip(kind: str) -> None:
-        depth = int(kind in ("start_map", "start_array"))
-        while depth:
-            token, _ = next(events)
-            depth += (token in ("start_map", "start_array")) - (token in ("end_map", "end_array"))
-
-    def read_blocks(key: str) -> list:
-        blocks: list = []
-        image_chars = 0
-        for kind, value in events:
-            if kind == "end_array":
-                break
-            if key == "images":
-                if kind == "string" and value.startswith(_IMAGE_HEADERS):
-                    image_chars += len(value)
-                    blocks.append(value)
-                else:
-                    skip(kind)
-            elif kind == "start_map":
-                block: dict = {}
-                read_fields(block_fields, block)
-                image_chars += len(_image_url(block))
-                blocks.append(block)
-            else:
-                skip(kind)
-                blocks.append(None)
-            # The parser may have read ahead one chunk. Stop collecting dictionaries
-            # at the ordinary limit, but finish validating the row and its discriminator.
-            if stream.tell() - chunk - image_chars > MAX_LINE:
-                skip("start_array")
-                break
-        return blocks
-
-    def read_fields(allowed: dict, result: dict) -> None:
-        for event, key in events:
-            if event == "end_map":
-                return
-            kind, value = next(events)
-            if result is row and key == "type" and (kind != "string" or (checkpoint and value != "compacted")):
-                raise ConversationFailure("history_limit")
-            if key in allowed:
-                if allowed is payload_fields and key in ("output", "content", "images") and kind == "start_array":
-                    result[key] = read_blocks(key)
-                    continue
-                if kind == "start_map" and isinstance(allowed[key], dict):
-                    child: dict = {}
-                    result[key] = child
-                    read_fields(allowed[key], child)
-                    continue
-                if allowed[key] is None and kind in ("string", "number"):
-                    result[key] = value
-            skip(kind)
-
+def _large_record(raw: bytes) -> dict:
+    """Skip private trees before allocation, including checkpoints with the discriminator last."""
+    payload_fields = {
+        "type", "phase", "channel", "role", "content", "author", "recipient", "id", "call_id",
+        "name", "arguments", "input", "output", "action", "status", "tools", "revised_prompt",
+        "result", "latest_token_usage_record", "compaction_response_id",
+    }
+    fields = {1: {"type", "timestamp", "payload"}, 2: payload_fields}
+    builder = ijson.ObjectBuilder()
+    depth = 0
     try:
-        if next(events)[0] != "start_map":
-            raise ConversationFailure("history_limit")
-        read_fields(fields, row)
-        if next(events, None) is not None:
-            raise ValueError("trailing checkpoint data")
-    except (ijson.JSONError, StopIteration, ValueError):
-        raise ConversationFailure("history_unreadable" if row.get("type") == "compacted" else "history_limit") from None
-    if "type" not in row or (checkpoint and row["type"] != "compacted"):
-        raise ConversationFailure("history_limit")
-    return row
+        events = ijson.basic_parse(io.BytesIO(raw))
+        for event, value in events:
+            if event == "map_key" and depth in fields and value not in fields[depth]:
+                kind, _ = next(events)
+                nested = int(kind in ("start_map", "start_array"))
+                while nested:
+                    kind, _ = next(events)
+                    nested += (kind in ("start_map", "start_array")) - (kind in ("end_map", "end_array"))
+                continue
+            depth += (event in ("start_map", "start_array")) - (event in ("end_map", "end_array"))
+            # Match json.loads for decimals without overflowing on unsigned integers.
+            builder.event(event, float(value) if isinstance(value, Decimal) else value)
+    except (ijson.JSONError, StopIteration, ValueError) as exc:
+        row = getattr(builder, "value", None)
+        checkpoint = isinstance(row, dict) and row.get("type") == "compacted"
+        raise ConversationFailure("history_unreadable" if checkpoint else "history_limit") from exc
+    return builder.value
 
 
 def _adjacent_context_tokens(file: BinaryIO, boundary: int, *, before: bool) -> int | None:
@@ -377,7 +334,7 @@ class CodexHistory:
         offset = file.tell()
         scanned = size = 0
         while True:
-            budget = max(MAX_LINE, MAX_SCAN - scanned)
+            budget = max(MAX_LINE, MAX_SCAN) - scanned
             raw = file.readline(budget + 1)
             if len(raw) > budget:
                 if scanned:
@@ -387,13 +344,18 @@ class CodexHistory:
             if not raw.endswith(b"\n"):
                 # Leave a partially written final record for the next poll.
                 break
+            # Raw bytes bound I/O. Only the public projection below counts toward the line limit.
             row = _large_record(raw) if len(raw) > MAX_LINE else json.loads(raw)
             scanned += len(raw)
             try:
                 item = self._item(row, query.session_id, offset, file)
                 if item is not None:
+                    content = item.content
+                    if sum(len(field.encode()) for field in (content.text, content.name, content.arguments)
+                           if field) > MAX_LINE:
+                        raise ConversationFailure("history_limit")
                     item_size = fit_history_item(item)
-            except (AttributeError, KeyError, TypeError, ValueError):
+            except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
                 # The JSONL boundary and JSON are valid, but this record has an unfamiliar shape.
                 item = masked_message(f"{query.session_id}:{offset}")
                 item_size = fit_history_item(item)
@@ -417,22 +379,24 @@ class CodexHistory:
         preview = file.readline(limit + 1)
         return len(preview) > limit or preview.endswith(b"\n")
 
-    def _image_blocks(self, blocks: list, redact: Callable[[str], str]) -> tuple[str, dict[tuple[int, int], Path]]:
-        """Render text between screenshots normally; record spans only for files we wrote."""
+    def _media_blocks(self, blocks: list, redact: Callable[[str], str], *,
+                      images: bool = True) -> tuple[str, dict[tuple[int, int], Path]]:
+        """Render text between attachments normally; record spans only for files we wrote."""
         parts: list[str] = []
         spans: dict[tuple[int, int], Path] = {}
         selected: set[Path] = set()
         start = position = 0
         for i, block in enumerate(blocks):
-            if (self.history_files is None or not (url := _image_url(block))
-                    or (path := _save_image(self.history_files, url, selected)) is None):
+            url = _audio_url(block) or (_image_url(block) if images else "")
+            if (self.history_files is None or not url
+                    or (path := _save_media(self.history_files, url, selected)) is None):
                 continue
             selected.add(path)
             if start < i:
                 body = _content_blocks(blocks[start:i])
                 parts.append(redact(body))
                 position += len(parts[-1]) + 1
-            placeholder = "[image]"
+            placeholder = "[audio]" if url.startswith("data:audio/") else "[image]"
             parts.append(placeholder)
             spans[position, position + len(placeholder)] = path
             position += len(placeholder) + 1
@@ -489,38 +453,23 @@ class CodexHistory:
             # Known runtime credentials and common token forms must not leak via tool text.
             return redact_agent_text(value, credential_values(os.environ))
 
-        if kind == "message":
-            # Codex records generated AGENTS.md context as user-role messages too.
-            # Preserve the rollout role without inferring who authored the content.
-            role = payload.get("role")
-            if role not in _MESSAGE_ROLES:
-                return masked_message(item_id, row.get("timestamp"))
+        if kind in ("message", "agent_message"):
+            role = payload.get("role") if kind == "message" else "assistant"
             blocks = payload.get("content")
-            if not isinstance(blocks, list) or not any(_block_text(b) is not None for b in blocks):
+            if (role not in _MESSAGE_ROLES or not isinstance(blocks, list)
+                    or not any(_block_text(b) is not None for b in blocks)):
                 return masked_message(item_id, row.get("timestamp"))
-            body = _content_blocks(blocks)
+            if kind == "agent_message":
+                author = payload.get("author")
+                recipient = payload.get("recipient")
+                if isinstance(author, str) and author and isinstance(recipient, str) and recipient:
+                    blocks = [{"type": "output_text", "text": f"[{author} -> {recipient}]"}, *blocks]
             # Composer references resolve to the original uploads on the controller.
-            # Native messages without them can still use the Worker's file channel.
-            if (role == "user" and any(_image_url(b) for b in blocks)
-                    and not re.search(r"^image:[a-f0-9]{64}$", body, re.MULTILINE)):
-                body, files = self._image_blocks(blocks, text)
-                if files:
-                    data.update(role=role, kind="message", content=ConversationContent(text=body))
-                    return LocalFileItem.model_validate({**data, "file_spans": files})
-            else:
-                body = text(body)
+            images = role == "user" and not re.search(r"^image:[a-f0-9]{64}$", _content_blocks(blocks), re.MULTILINE)
+            body, files = self._media_blocks(blocks, text, images=images)
             data.update(role=role, kind="message", content=ConversationContent(text=body))
-        elif kind == "agent_message":
-            blocks = payload.get("content")
-            if not isinstance(blocks, list) or not any(_block_text(b) is not None for b in blocks):
-                return masked_message(item_id, row.get("timestamp"))
-            body = _content_blocks(blocks)
-            author = payload.get("author")
-            recipient = payload.get("recipient")
-            if isinstance(author, str) and author and isinstance(recipient, str) and recipient:
-                header = f"[{author} -> {recipient}]"
-                body = f"{header}\n{body}" if body else header
-            data.update(role="assistant", kind="message", content=ConversationContent(text=text(body)))
+            if files:
+                return LocalFileItem.model_validate({**data, "file_spans": files})
         elif kind in {"function_call", "custom_tool_call"}:
             content = ConversationContent(name=payload["name"], arguments=text(
                 payload["arguments"] if kind == "function_call" else payload["input"],
@@ -530,7 +479,7 @@ class CodexHistory:
             output = payload["output"]
             spans: dict[tuple[int, int], Path] = {}
             if isinstance(output, list):
-                output, spans = self._image_blocks(output, text)
+                output, spans = self._media_blocks(output, text)
             else:
                 output = text(output)
             data.update(role="tool", kind="tool_result", call_id=_call_id(payload),
