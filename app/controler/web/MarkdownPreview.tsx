@@ -1,10 +1,8 @@
 import {
   createContext,
   useContext,
-  useEffect,
   memo,
   useId,
-  useRef,
   useState,
   type ComponentProps,
 } from "react";
@@ -20,8 +18,6 @@ import GithubSlugger from "github-slugger";
 import { visit } from "unist-util-visit";
 import type { Element, Root } from "hast";
 import { toString } from "hast-util-to-string";
-import { sha256 } from "@noble/hashes/sha2.js";
-import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   markdownComponents,
   MarkdownPre,
@@ -29,7 +25,6 @@ import {
   WorkerImage,
 } from "./activity";
 import { workerFileLink, type WorkerFile } from "./files";
-import { useAbortableEffect } from "./hooks";
 import { MermaidPreview } from "./MermaidPreview";
 
 // Only generated navigation and KaTeX output may add markup after sanitization.
@@ -175,7 +170,6 @@ function PreviewImage({ src, alt, title }: ComponentProps<"img">) {
 
 const DocumentLinks = createContext<{
   prefix: string;
-  fileFor: (url: string) => WorkerFile | null;
   onOpen: (file: WorkerFile) => void;
 } | null>(null);
 
@@ -183,7 +177,7 @@ const components: Components = {
   ...markdownComponents,
   pre: (props) => <MarkdownPre {...props} Mermaid={MermaidPreview} />,
   a: function DocumentLink({ node: _, href = "", children, ...props }) {
-    const { prefix, fileFor, onOpen } = useContext(DocumentLinks)!;
+    const { prefix, onOpen } = useContext(DocumentLinks)!;
     if (href.startsWith("#"))
       return (
         <a
@@ -199,20 +193,14 @@ const components: Components = {
           {children}
         </a>
       );
-    const file = fileFor(href);
+    const file = workerFileLink(href, location.origin);
     if (file)
       return (
         <a
           href={"/api/files/" + file.id}
           onClick={(event) => {
             event.preventDefault();
-            if (/\.(md|markdown)$/i.test(file.name ?? "")) {
-              const fragment =
-                href.includes("#") && !href.includes("#name=")
-                  ? decode(href.slice(href.indexOf("#") + 1))
-                  : "";
-              onOpen({ ...file, navigation: { fragment } });
-            } else onOpen(file);
+            onOpen(file);
           }}
         >
           {children}
@@ -227,8 +215,8 @@ const components: Components = {
     return <span>{children}</span>;
   },
   img: function DocumentImage({ src, alt, title }) {
-    const { fileFor } = useContext(DocumentLinks)!;
-    const file = typeof src === "string" && fileFor(src);
+    const file =
+      typeof src === "string" && workerFileLink(src, location.origin);
     if (file)
       return (
         <WorkerImage
@@ -245,7 +233,7 @@ const components: Components = {
   },
 };
 
-// Resolving attachments should not reparse the document or remount diagrams.
+// Switching active panes should not reparse the document or remount diagrams.
 const DocumentBody = memo(function DocumentBody({
   text,
   prefix,
@@ -284,66 +272,15 @@ const DocumentBody = memo(function DocumentBody({
 
 export default function MarkdownPreview({
   text,
-  linkId,
-  navigation: destination,
   onOpen,
 }: {
   text: string;
-  linkId: string;
-  navigation?: WorkerFile["navigation"];
   onOpen: (file: WorkerFile) => void;
 }) {
-  const root = useRef<HTMLDivElement>(null);
   const prefix = "md-" + useId() + "-";
-  useEffect(() => {
-    if (!destination) return;
-    const frame = requestAnimationFrame(() => {
-      if (root.current && destination.fragment)
-        jump(root.current, prefix + destination.fragment);
-      else root.current?.scrollIntoView({ block: "start" });
-    });
-    return () => cancelAnimationFrame(frame);
-  }, [destination, prefix]);
-  const [references, setReferences] = useState<Record<string, string>>({});
-  useAbortableEffect(
-    (signal) => {
-      if (!/\]\(|\]:|<(?:a|img)\s/i.test(text)) return;
-      return fetch("/api/files/" + linkId + "/markdown-links", {
-        signal,
-        redirect: "error",
-        cache: "no-store",
-      })
-        .then(async (response) => {
-          if (response.ok) {
-            const links = await response.json();
-            if (!signal.aborted) setReferences(links);
-          }
-        })
-        .catch(() => {
-          /* Unavailable files keep their text labels. */
-        });
-    },
-    [linkId, text],
-  );
-  function fileFor(url: string) {
-    const direct = workerFileLink(url, location.origin);
-    if (direct) return direct;
-    if (!url || /^[/#?]|^[^/?#]*:/.test(url)) return null;
-    const path = decode(url.split(/[?#]/)[0]);
-    const id = references[bytesToHex(sha256(new TextEncoder().encode(path)))];
-    return id
-      ? workerFileLink(
-          "/api/files/" +
-            id +
-            "#name=" +
-            encodeURIComponent(path.split("/").at(-1)!),
-          location.origin,
-        )
-      : null;
-  }
   return (
-    <div ref={root} className="markdown-body file-markdown">
-      <DocumentLinks value={{ prefix, fileFor, onOpen }}>
+    <div className="markdown-body file-markdown">
+      <DocumentLinks value={{ prefix, onOpen }}>
         <DocumentBody prefix={prefix} text={text} />
       </DocumentLinks>
     </div>

@@ -825,9 +825,7 @@ function DetailPanel({
       next[column] = {
         files:
           existing >= 0
-            ? panes[column].files.map((item) =>
-                item.id === file.id && file.navigation ? file : item,
-              )
+            ? panes[column].files
             : [...(panes[column]?.files ?? []), file],
         active: column ? file.id : null,
       };
@@ -1543,7 +1541,6 @@ function DetailPanel({
                     >
                       <FileViewer
                         linkId={file.id}
-                        navigation={file.navigation}
                         onOpen={openFile}
                         filename={file.name}
                         target={target}

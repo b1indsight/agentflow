@@ -1,4 +1,4 @@
-import { useEffect, lazy, Suspense, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CodeXml, Download, Eye, RefreshCw } from "lucide-react";
 import { MermaidPreview } from "./MermaidPreview";
@@ -161,14 +161,10 @@ const MarkdownPreview = lazy(() => import("./MarkdownPreview"));
 
 function TextPreview({
   format,
-  linkId,
-  navigation,
   onOpen,
   text,
 }: {
   format: PreviewFormat;
-  linkId: string;
-  navigation?: WorkerFile["navigation"];
   onOpen: (file: WorkerFile) => void;
   text: string;
 }) {
@@ -188,12 +184,7 @@ function TextPreview({
     case "markdown":
       return (
         <Suspense fallback={<p role="status">正在加载预览…</p>}>
-          <MarkdownPreview
-            text={text}
-            linkId={linkId}
-            navigation={navigation}
-            onOpen={onOpen}
-          />
+          <MarkdownPreview text={text} onOpen={onOpen} />
         </Suspense>
       );
   }
@@ -203,20 +194,15 @@ function TextPreview({
 export default function FileViewer({
   linkId,
   filename,
-  navigation,
   onOpen,
   target,
 }: {
   linkId: string;
   filename: string | null;
-  navigation?: WorkerFile["navigation"];
   onOpen: (file: WorkerFile) => void;
   target: "inline" | HTMLElement | null;
 }) {
-  const [rendered, setRendered] = useState(Boolean(navigation));
-  useEffect(() => {
-    if (navigation) setRendered(true);
-  }, [navigation]);
+  const [rendered, setRendered] = useState(false);
   const toggleLabel = rendered ? "查看源码" : "预览";
   const ToggleIcon = rendered ? CodeXml : Eye;
   const [attempt, setAttempt] = useState(0);
@@ -316,8 +302,6 @@ export default function FileViewer({
           (state.preview.kind === "text" ? (
             format && rendered ? (
               <TextPreview
-                linkId={linkId}
-                navigation={navigation}
                 onOpen={onOpen}
                 format={format}
                 text={state.preview.text}

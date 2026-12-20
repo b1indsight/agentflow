@@ -7965,15 +7965,19 @@ for (const width of [1440, 390]) {
       "## 示例",
       '<script>alert(1)</script><iframe src="/unsafe"></iframe><a href="javascript:alert(1)">危险</a>',
       '<img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjdAAAAD0lEQVR4nGP4X+Uupe8AAAprAkohTMgDAAAAAElFTkSuQmCC" alt="小图" onload="alert(1)">',
-      "![工作区图片](pic.png) ![矢量图](chart.svg) ![失效图片](https://example.org/missing.png)",
+      `[已登记文件](/api/files/${related}#name=readme.md) ![相对图片](pic.png)`,
+      `![工作区图片](/api/files/${"b".repeat(32)}#name=pic.png) ![矢量图](/api/files/${"c".repeat(32)}#name=chart.svg) ![失效图片](https://example.org/missing.png)`,
       "[^a]: 参考说明",
     ].join("\n\n");
     await page.route(`**/api/files/${id}`, (route) => route.fulfill({ body }));
-    const { createHash } = await import("node:crypto");
-    await mockJson(page, `**/api/files/${id}/markdown-links`, {
-      [createHash("sha256").update("./readme.md").digest("hex")]: related,
-      [createHash("sha256").update("chart.svg").digest("hex")]: "c".repeat(32),
-      [createHash("sha256").update("pic.png").digest("hex")]: "b".repeat(32),
+    const unexpected: string[] = [];
+    page.on("request", (request) => {
+      if (
+        /\/(markdown-links|pic\.png|readme\.md)$/.test(
+          new URL(request.url()).pathname,
+        )
+      )
+        unexpected.push(request.url());
     });
     await page.route(`**/api/files/${related}`, (route) =>
       route.fulfill({ body: "# 另一个文件\n\n## 目的地" }),
@@ -8041,7 +8045,14 @@ for (const width of [1440, 390]) {
     await doc.locator("[data-footnote-backref]").last().click();
     await expect(ref).toBeFocused();
     expect(page.url()).toBe(url);
-    await doc.getByText("相对文档").click();
-    await expect(page.getByRole("heading", { name: /目的地/ })).toBeFocused();
+    await expect(doc.getByText("相对文档")).toBeVisible();
+    await expect(doc.getByRole("link", { name: "相对文档" })).toHaveCount(0);
+    await expect(doc.getByText("相对图片")).toBeVisible();
+    await doc.getByText("已登记文件").click();
+    await expect(page.getByRole("tab", { name: /readme.md/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(unexpected).toEqual([]);
   });
 }

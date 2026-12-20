@@ -413,32 +413,3 @@ async def test_worker_disconnect_cancels_amp_download_and_removes_partial_copy(
     await asyncio.wait_for(stopped.wait(), 2)
     assert not directories[-1].exists()
     assert (await pending).status_code == 503
-
-
-async def test_markdown_links_stay_in_workspace(server_runtime, tmp_path):
-    import hashlib
-
-    async with connected_files(server_runtime, tmp_path) as (worker, _, http, frames):
-        workspace = tmp_path / "workspaces" / "org" / "repo" / ("a" * 32)
-        docs = workspace / "docs"
-        docs.mkdir(parents=True)
-        document = docs / "guide.md"
-        document.write_text(
-            "[guide](../read%20me.md#intro) ![pic][id]\n\n[id]: pic.png\n\n"
-            '<img src="html.png"> [private](../.env) [escape](../../outside) '
-            '[alias](alias) `[skip](skip)`')
-        for path in (workspace / "read me.md", docs / "pic.png", docs / "html.png",
-                     workspace / ".env", workspace.parent / "outside", docs / "skip"):
-            path.write_text(path.name)
-        (docs / "alias").symlink_to(workspace.parent / "outside")
-        link = await worker.register_file(document)
-        response = await http.get(link + "/markdown-links")
-        assert response.status_code == 200
-        ids = response.json()
-        assert len(ids) == 3
-        for path in ("../read me.md", "pic.png", "html.png"):
-            handle = ids[hashlib.sha256(path.encode()).hexdigest()]
-            result = await http.get(f"/api/files/{handle}")
-            assert result.text == path.split("/")[-1]
-        assert (await http.get(link)).text == document.read_text()
-        assert "read me.md" not in "".join(frames) and str(workspace) not in "".join(frames)

@@ -177,19 +177,6 @@ def create_app(runtime: ServerRuntime | None = None) -> FastAPI:
         except (DatabaseError, PoolTimeout) as exc:
             raise HTTPException(503, "database_unavailable", headers=headers) from exc
 
-    @application.get("/api/files/{link_id}/markdown-links", dependencies=[Depends(_require_owner)])
-    async def markdown_links(request: Request, link_id: str) -> Response:
-        runtime: ServerRuntime = request.app.state.runtime
-        try:
-            done, links = await _run_until_disconnect(request, runtime.files.markdown_links(link_id))
-            if not done:
-                return Response(status_code=499)
-            return Response(json.dumps(links), media_type="application/json", headers={"Cache-Control": "no-store"})
-        except FileFailure as exc:
-            raise HTTPException(404 if exc.code == "file_not_found" else 502, exc.code) from None
-        except (DatabaseError, PoolTimeout) as exc:
-            raise HTTPException(503, "database_unavailable") from exc
-
     @application.get("/api/files/{link_id}", dependencies=[Depends(_require_owner)])
     async def file_content(request: Request, link_id: str) -> Response:
         runtime: ServerRuntime = request.app.state.runtime
