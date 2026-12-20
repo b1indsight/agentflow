@@ -33,6 +33,7 @@ from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.inference import InferencePending, JobInference
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.service import ControlService
+from app.controler.workflow.starts import StartScheduler
 from app.domain.inference_models import InferenceError
 from app.github import GitHubApp
 from app.persistence.assignments import AssignmentStore
@@ -72,6 +73,7 @@ class ServerRuntime:
             effects=effects,
             database=database,
         )
+        self.starts = StartScheduler(database, github)
         self.tools = FlowToolService(github, database=database)
         self.gateway = Gateway[WorkerMessageUnion, ServerMessageUnion]()
         self.worker_sessions: dict[ServerCallbacks, WorkerSkillSync] = {}
@@ -210,6 +212,7 @@ class ServerRuntime:
             asyncio.create_task(self.reconciler.run()),
             asyncio.create_task(self.feedback_reconciler.run()),
             asyncio.create_task(self.label_sync.run()),
+            asyncio.create_task(self.starts.run(self.settings.worker_sweep_interval)),
             asyncio.create_task(self._sweep_assignments()),
             asyncio.create_task(self._sweep_results()),
             asyncio.create_task(self._sweep_reviews()),

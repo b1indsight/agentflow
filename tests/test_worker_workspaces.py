@@ -146,6 +146,38 @@ async def test_reused_workspace_must_still_match_the_pinned_commit(tmp_path):
                        skills=SkillService.for_pool(pool))
 
 
+@pytest.mark.parametrize("cold", [True, False])
+async def test_pinned_dependency_baseline_contains_both_changes_after_branch_moves(tmp_path, monkeypatch, cold):
+    from app.worker.workspace import vcs
+
+    _, remote, seed, pool = seeded_pool(tmp_path, limit=1)
+    publisher = tmp_path / "publisher"
+    shutil.copytree(seed, publisher)
+    for name in ("dates", "timezone"):
+        (publisher / name).write_text(name)
+        commit_and_push(publisher, name, add=(name,))
+    head = _git("rev-parse", "HEAD", cwd=publisher)
+    (publisher / "dates").write_text("later edit")
+    commit_and_push(publisher, "after admission")
+    if cold:
+        seed.rename(tmp_path / "unused")
+        run = vcs._run
+
+        async def local_clone(*args, **kwargs):
+            args = tuple(str(remote) if arg == "https://github.com/owner/repo.git" else arg for arg in args)
+            return await run(*args, **kwargs)
+
+        monkeypatch.setattr(vcs, "_run", local_clone)
+    await pool.provision("owner/repo")
+    slot = next(s for s in pool.inventory() if s.repository == "owner/repo")
+    binding = WorkspaceBinding(repository="owner/repo", flow_id=3, workspace=slot.workspace, generation=slot.generation)
+    workspace = await pool.get(binding, initial_target=lambda: binding, base_branch="main", base_sha=head,
+                               skills=SkillService.for_pool(pool))
+    assert workspace.baseline == head
+    assert (workspace.path / "dates").read_text() == "dates"
+    assert (workspace.path / "timezone").read_text() == "timezone"
+
+
 async def test_creation_and_workspace_accept_the_same_base_branch(tmp_path):
     # A valid intake branch must survive the real worker fetch and checkout.
     _, _, seed, pool = seeded_pool(tmp_path, limit=1)

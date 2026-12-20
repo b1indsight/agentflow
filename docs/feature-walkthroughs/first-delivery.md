@@ -6,6 +6,16 @@
 
 从测试仓库导出一份关闭日期列的 CSV，留作对照。记录原有列名、顺序和一条跨日记录。后面两次导出使用同一批数据。
 
+## 提前创建有前置依赖的 Flow
+
+在 A 的首次编码中，让 Agent 分别用 `create_flow` 从 `main` 创建日期列 B 和时区配置 C。拿到两个 ID 后，立即调用 `create_flow(task_content="按配置时区导出日期", base_branch="main", depends_on=[b, c])`。这里的 `b`、`c` 代表上两次返回的整数 ID。省略分支时默认用 A 的工作分支。
+
+1. 用 `search_flows(q=str(d))` 找到 ID 等于 D 的条目。A 的子项包含 B、C、D。B、C 可并行。D 保持排队，详情显示前置 ID，此时不占工作区。
+2. 只合入 C，检查 `start_wait.pending` 仍包含 B。B 执行失败时查看 `blocked`，恢复后控制端自动复查。打开 PR、通过检查或关闭未合并的 PR 都不能替代合并。
+3. 合入 B 后，控制端检查 `main`。若 `baseline.reason` 为 `missing_merge`，核对 `missing_flow_ids` 列出的交付是否已进入该分支。用户自行处理合并，调度器只读取证据。验证通过后 `start_wait` 为空，D 自动排入初始化队列。检查首次检出能读到两项改动。
+
+[远程 MCP 创建和查询](../../tests/test_remote_e2e.py) · [放行与异常恢复](../../tests/test_flow_starts.py) · [冷启动和旧缓存的检出](../../tests/test_worker_workspaces.py)
+
 ## 亲自创建一次
 
 如果已经用 Issue 触发了同一项工作，打开已有 Flow 即可。否则在控制台点「新建 Flow」，选择目标仓库，在正文中填写下面的要求，核对基准分支后提交。

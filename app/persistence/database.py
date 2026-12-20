@@ -31,6 +31,7 @@ from app.persistence.schema import (
     MERGE_SCHEMA,
     REVIEW_BATCH_JOB_INDEX,
     SCHEMAS,
+    START_DEPENDENCIES,
     WORKER_IDENTITIES,
 )
 
@@ -168,6 +169,10 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                 "base_ref,base_sha,head_sha,response_sha FROM pr_merges"
                 " WHERE state IN ('sending','unknown','verified')"
             )
+    if "flow_start_dependencies" not in tables:
+        updates.extend((START_DEPENDENCIES, CONSOLE_REFRESH,
+                        ("SELECT console_refresh(id) FROM flows WHERE NOT history_only"
+                         " AND child_flow_ids IS NOT NULL ORDER BY id")))
     if "worker_identities" not in tables:
         updates.append(WORKER_IDENTITIES)
     if "ux_review_batch_job" not in relations:

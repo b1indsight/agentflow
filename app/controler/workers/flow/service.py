@@ -49,6 +49,7 @@ from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.results import ToolCallStore
+from app.persistence.starts import InvalidDependency
 from app.persistence.stops import StopStore
 
 
@@ -178,7 +179,12 @@ class FlowToolService:
         """Create a task in the live assignment's repository and return its Flow ID."""
         command = request.command
         with self.database.transaction() as tx:
-            tx.lock_worker(worker_id)
+            if fork is None:
+                # Lock all owners in workflow order before reading the sibling list.
+                caller, _ = self._require_source(tx, request, worker_id, connection_epoch)
+                tx.lock_workflow(caller.id)
+            else:
+                tx.lock_worker(worker_id)
             source, _ = self._require_source(tx, request, worker_id, connection_epoch)
             backend = None
             if command.model is not None:
@@ -201,12 +207,19 @@ class FlowToolService:
                 if delivery is None:
                     raise FlowToolRejected(FlowToolErrorKind.CONFLICT, "source_branch_unavailable")
                 base_branch = delivery.branch
-            created = FlowService(tx).create_flow(
-                source.repo, None, source.installation_id, base_branch=base_branch, base_sha=base_sha,
-                task_content=command.task_content, coding_agent=backend, coding_model=command.model,
-            )
+            try:
+                created = FlowService(tx).create_flow(
+                    source.repo, None, source.installation_id, base_branch=base_branch, base_sha=base_sha,
+                    task_content=command.task_content, coding_agent=backend, coding_model=command.model,
+                    depends_on=command.depends_on,
+                )
+            except InvalidDependency as exc:
+                raise FlowToolRejected(FlowToolErrorKind.INVALID_REQUEST, "invalid_dependency") from exc
             if created is None:
                 raise FlowToolRejected(FlowToolErrorKind.CONFLICT, "flow_conflict")
+            if fork is None:
+                children = dict.fromkeys(child for child in source.child_flow_ids if child != source.id)
+                FlowStore(tx).set_child_flow_ids(source.id, [*children, created.id])
             return created.id
 
     def send_coding_command(

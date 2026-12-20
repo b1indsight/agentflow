@@ -137,6 +137,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
 
         created = store.flows.get_flow(completed["flow_id"])
         assert created.id != source.id and created.issue_number is None
+        assert store.flows.get_flow(source.id).child_flow_ids == [source.id]
         assert (created.base_branch, created.task_content) == ("trunk", requirements)
         child_context, checkout = await asyncio.wait_for(coding.get(), 10)
         child_initial = store.jobs.latest_initial(created.required_attempt_id)

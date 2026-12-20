@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, field_validator, model_validator
 
 from app.contracts.catalog import ModelId
-from app.contracts.console import Phase
+from app.contracts.console import Phase, StartWait
 from app.contracts.conversation import HistoryItem
 from app.contracts.protocol.common import (
     ExecutionIdentity,
@@ -36,6 +36,11 @@ class FlowToolArguments(ExecutionIdentity):
 
 
 class CreateFlow(ProtocolModel):
+    depends_on: list[Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]] = Field(
+        default_factory=list, exclude_if=lambda ids: not ids,
+        description="Existing Flow IDs in this repository. Wait for all before first start. "
+        "Choose a base_branch containing all merged changes.",
+    )
     base_branch: str | None = Field(
         default=None, description="Defaults to the source Flow's working branch. Push it first or specify a remote branch.",
     )
@@ -49,6 +54,8 @@ class CreateFlow(ProtocolModel):
 
     @model_validator(mode="after")
     def _validate_task(self) -> CreateFlow:
+        if len(self.depends_on) != len(set(self.depends_on)):
+            raise ValueError("duplicate dependency")
         if not self.task_content.strip() or len(self.task_content.encode()) > 32768:
             raise ValueError("provide a nonblank task of at most 32 KiB")
         return self
@@ -104,7 +111,7 @@ type FlowCommand = CreateFlow | SendCodingCommand | ForkFlow
 
 
 FLOW_COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
-    "create_flow": (CreateFlow, "Create a Flow with an optional base branch and coding model. Returns flow_id."),
+    "create_flow": (CreateFlow, "Create a child Flow. Returns flow_id immediately even when waiting for depends_on."),
     "fork_flow": (
         ForkFlow,
         (
@@ -222,6 +229,9 @@ class FlowSearchCall(_ExecutionCall):
 
 
 class FlowSearchItem(ProtocolModel):
+    child_flow_ids: list[int] = Field(default_factory=list)
+    depends_on: list[int] = Field(default_factory=list)
+    start_wait: StartWait | None = None
     id: int
     title: str | None
     phase: Phase

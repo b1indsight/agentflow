@@ -9,7 +9,9 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from psycopg.rows import kwargs_row
+from psycopg.types.json import Jsonb
 
+from app.contracts.console import StartWait
 from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult
 from app.contracts.receipts import decode_result_inbox
 from app.domain.branches import flow_base_branch
@@ -254,6 +256,19 @@ class FlowStore(Repository):
     def get_flow(self, flow_id: int, *, for_share: bool = False) -> Flow | None:
         lock = " FOR SHARE" if for_share else ""
         return self._db.one("SELECT * FROM flows WHERE id=%s" + lock, (flow_id,), model=Flow)
+
+    def defer_start(self, flow_id: int, wait: StartWait, *, delay: float) -> None:
+        self._db.exec(
+            "UPDATE flows SET start_wait=%s,start_check_at=%s WHERE id=%s AND start_released_attempt_id IS NULL",
+            (Jsonb(wait.model_dump()), self._db.now() + timedelta(seconds=delay), flow_id),
+        )
+
+    def release_start(self, flow: Flow) -> bool:
+        return self._db.exec(
+            "UPDATE flows SET start_released_attempt_id=current_attempt_id,start_wait=NULL,start_check_at=NULL"
+            " WHERE id=%s AND current_attempt_id=%s AND start_released_attempt_id IS NULL",
+            (flow.id, flow.required_attempt_id),
+        ) == 1
 
     def set_child_flow_ids(self, flow_id: int, child_flow_ids: list[int]) -> Flow:
         """Replace child links in order, checking references since arrays cannot have foreign keys."""

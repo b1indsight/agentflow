@@ -118,6 +118,7 @@ class Flow(BaseModel):
     """Stable task lifecycle with either live Issue input or persisted direct content."""
 
     id: int
+    start_check_at: datetime | None = None
     child_flow_ids: list[int] = Field(default_factory=lambda data: [data["id"]])
     repo: str  # "owner/name"
     base_branch: str = "main"

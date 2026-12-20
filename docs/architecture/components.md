@@ -78,6 +78,12 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [Flow 工具服务](../../app/controler/workers/flow/service.py) 对 `read_flow_history` 复用 fork 的授权条件，在每次读取后复核来源。[会话服务](../../app/controler/workers/conversation.py) 管理跨 Attempt 的 HTTP 翻页和短期 MCP 游标。[HistoryWindows](../../app/controler/workers/history.py) 每次绑定一个 Attempt，负责定位原 Worker、取页和续读。HTTP 和 fork 只读正式会话，MCP 只读查询还可使用当前执行的观测会话。查询不派发编码或推理任务。见[使用示例](../feature-walkthroughs/conversation.md#五在另一个-flow-编码期间查看进度)。
 
+### 有 ID 的任务为什么还没有初始化作业？
+
+[创建服务](../../app/controler/workflow/creation.py)先保存启动依赖和首个 Attempt。[StartStore](../../app/persistence/starts.py)从当前 Attempt 的交付、归档及更正事实区分等待和阻塞。[控制端调度器](../../app/controler/workflow/starts.py)在启动时和定期扫描到期记录。没有可领取的 INITIAL 就不会触发工作区需求。等待信息随 Flow 更新到控制台和搜索结果。
+
+已交付 PR 的上游须实际合并且成功归档。所有上游成功后，控制端在事务外验证目标分支的同一提交包含全部合并 SHA，再锁定相关 Flow 并复核当前轮次与证据。[FlowStore](../../app/persistence/flows.py)记录首次放行的 Attempt，与携带已核验 SHA 的 INITIAL 同事务提交。重启可继续扫描，多个实例也只有一个能放行。无 PR 的显式成功结论不提供 SHA。见[并发与回滚测试](../../tests/test_flow_starts.py)。
+
 ### 有损 fork 怎样复用推理和创建流程？
 
 [Worker MCP](../../app/worker/execution/mcp.py) 将 `fork_flow` 作为普通 [Flow 命令](../../app/controler/workers/flow/routes.py)发送。[控制端](../../app/controler/workers/flow/service.py)校验调用方与来源属于同一仓库和安装，再用[会话服务](../../app/controler/workers/conversation.py)直接读取当前 Attempt 的单个会话，分页沿用 Worker 游标。多条消息命中时只返回裁剪后的 `HistoryItem`，MCP 将它们展示为[候选列表](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。

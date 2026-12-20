@@ -59,7 +59,7 @@ CONSOLE_REFRESH = """
 CREATE OR REPLACE FUNCTION console_refresh(identity BIGINT, baseline BOOLEAN DEFAULT FALSE)
 RETURNS VOID AS $$
 DECLARE next_facts JSONB; previous_facts JSONB; next_version BIGINT; state_revision BIGINT;
- diagnostic_fields CONSTANT TEXT[] := ARRAY['updated_at','diagnostic_job_id','diagnostic_kind','diagnostic_state',
+ diagnostic_fields CONSTANT TEXT[] := ARRAY['updated_at','child_flow_ids','depends_on','start_wait','diagnostic_job_id','diagnostic_kind','diagnostic_state',
    'execution_started','recovering','preparation_retry','verification_retry','result_pending','effect_failed'];
 BEGIN
  -- This per-Flow row is also the publication fence: allocation and archive commit together.
@@ -78,6 +78,17 @@ BEGIN
    RETURN;
  END IF;
  IF next_facts->>'current_attempt_id' IS NULL THEN RETURN; END IF;
+ SELECT next_facts || jsonb_build_object(
+   'child_flow_ids',ARRAY(SELECT c.id FROM unnest(f.child_flow_ids) WITH ORDINALITY link(id,pos)
+                          JOIN flows c ON c.id=link.id WHERE c.id<>f.id AND c.repo=f.repo
+                          AND c.installation_id IS NOT DISTINCT FROM f.installation_id ORDER BY link.pos),
+   'depends_on',ARRAY(SELECT upstream_flow_id FROM flow_start_dependencies
+                      WHERE flow_id=identity ORDER BY position),
+   'start_wait',CASE WHEN f.state='queued' THEN f.start_wait END)
+ INTO next_facts FROM flows f WHERE f.id=identity;
+ IF next_facts->>'start_wait' IS NOT NULL THEN
+   next_facts := next_facts || jsonb_build_object('action','waiting_dependencies');
+ END IF;
  IF previous_facts-'updated_at'=next_facts-'updated_at' THEN RETURN; END IF;
  -- Diagnostic-only changes (including the v3 backfill) need no source scan or synthetic activity.
  IF previous_facts-diagnostic_fields = next_facts-diagnostic_fields THEN

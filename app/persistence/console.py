@@ -153,7 +153,7 @@ def _summary(row: Row) -> FlowSummary:
     if not isinstance(repo, str) or not _REPO.fullmatch(repo):
         raise ConsoleFailure("repository_identity_invalid", 503)
     return FlowSummary.model_validate({
-        **{field: facts[field] for field in _SUMMARY_FACT_FIELDS},
+        **{field: facts[field] for field in _SUMMARY_FACT_FIELDS if field in facts},
         "id": row["flow_id"],
         "repo": repo,
         "issue_number": issue,
@@ -178,6 +178,18 @@ def _explanation(facts: Row) -> tuple[str, str]:
         return f"本次执行已归档 · {outcome}", "如需继续，请重新开工；不会重开历史 PR"
     if facts["lifecycle"] == "finalizing":
         return "正在结束本次执行，尚未归档", "等待停止确认、结果对账和工作区处置完成；不会继续编码"
+    if wait := facts.get("start_wait"):
+        labels = {
+            "execution_blocked": "执行受阻", "pr_closed": "PR 未合并已关闭", "abandoned": "已放弃",
+            "unavailable": "不可用", "missing_evidence": "缺少成功证据", "checking": "正在核验",
+            "branch_missing": "找不到目标分支", "missing_merge": "目标分支缺少合并提交",
+            "verification_unavailable": "暂时无法核验目标分支",
+        }
+        reasons = [f"#{item} 未完成" for item in wait["pending"]]
+        reasons.extend(f"#{item['flow_id']} {labels[item['reason']]}" for item in wait["blocked"])
+        if baseline := wait["baseline"]:
+            reasons.append(labels[baseline["reason"]] + "".join(f" #{i}" for i in baseline["missing_flow_ids"]))
+        return "等待启动依赖 · " + "，".join(reasons), "前置任务成功且目标分支包含全部合并提交后自动启动"
     kind = facts["diagnostic_kind"]
     label = _KIND_LABELS.get(kind, "任务")
     job = f"任务 #{facts['diagnostic_job_id']}（{label}）"

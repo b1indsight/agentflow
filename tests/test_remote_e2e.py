@@ -174,6 +174,14 @@ async def test_mcp_create_flow_discovers_model_on_the_calling_connection(store, 
         assert created.id != flow.id
         attempt = store.attempts.get_current_attempt(created)
         assert (attempt.coding_agent, attempt.coding_model) == ("codex", model.id)
+        later = await call_mcp(client, context, "create_flow", task_content="Integrate tests",
+                               base_branch="trunk", depends_on=[created.id])
+        waiting = later["flow_id"]
+        page = await call_mcp(client, context, "search_flows", q=str(waiting))
+        item = next(row for row in page["items"] if row["id"] == waiting)
+        assert item["depends_on"] == item["start_wait"]["pending"] == [created.id]
+        assert not store.jobs.list_jobs(waiting)
+        assert store.flows.get_flow(flow.id).child_flow_ids == [created.id, waiting]
 
 
 async def test_coding_completion_pushes_quota_without_persisting_it(store, remote_flow, monkeypatch):

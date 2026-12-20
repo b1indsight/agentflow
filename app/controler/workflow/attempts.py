@@ -17,6 +17,7 @@ from app.persistence.activity import AgentInputStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
+from app.persistence.starts import StartStore
 
 
 class AttemptService:
@@ -32,13 +33,17 @@ class AttemptService:
         self, flow: Flow, *, coding_agent: CodingBackend | None = None, coding_model: str | None = None,
         base_sha: str | None = None,
     ) -> Flow:
-        """Select a new Attempt, enqueue workspace initialization and return the updated Flow."""
-        started_at = flow.created_at if flow.current_attempt_id is None else self._database.now()
+        """Select an Attempt. A deferred first start survives cancellation and resume."""
+        first = flow.current_attempt_id is None
+        started_at = flow.created_at if first else self._database.now()
         attempt = self._attempts.create(
             flow.id, coding_agent=coding_agent, coding_model=coding_model, created_at=started_at,
         )
         flow = self._flows.select_attempt(flow, attempt)
-        self.enqueue_initial(flow, base_sha=base_sha)
+        if flow.start_check_at is None:
+            self.enqueue_initial(flow, base_sha=base_sha)
+        elif not first:
+            self._flows.defer_start(flow.id, StartStore(self._database).read(flow.id).wait, delay=0)
         return flow
 
     def enqueue_initial(self, flow: Flow, payload: dict | None = None, *, base_sha: str | None = None) -> Job:
