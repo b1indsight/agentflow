@@ -483,6 +483,8 @@ class WorkerExecutor:
             if not run.session_id:
                 raise VcsVerificationError("session", "missing coding session")
             output = CodingOutput.model_validate_json(run.last_message)
+            if task.pr_number is None and mcp.input_request is None and mcp.last_result is None:
+                raise VcsVerificationError("delivery", "completion tool required")
             if answer_sha is not None:
                 if await local_commit(vcs_context.repo_path) != answer_sha:
                     raise VcsVerificationError("commit", "answer changed the local commit")
@@ -503,8 +505,6 @@ class WorkerExecutor:
                     raise VcsVerificationError("delivery", "delivery head changed after flow.open_pr")
                 self.state.bind_coding_vcs(task.attempt_id, backend)
                 result.branch, result.commit_sha, result.remote_sha = outcome.branch, outcome.commit_sha, outcome.remote_sha
-            if task.pr_number is None and mcp.input_request is None and mcp.last_result is None:
-                raise VcsVerificationError("delivery", "completion tool required")
             result.output = output
             result.delivery_receipt = mcp.last_result
             result.input_request = mcp.input_request

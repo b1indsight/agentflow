@@ -12,6 +12,7 @@ from pydantic import SecretStr
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import execution as execution_rpc
 from app.contracts.protocol.common import StopFence
+from app.contracts.turn_content import coding_failure_status
 from app.domain import models
 from app.domain.delivery_models import PreparedDelivery
 from app.worker.agents.base import AgentPrompt, CodingAgent, cli_prompt
@@ -166,10 +167,43 @@ async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path
     await executor.execute(task, assignment_secret(), tool_caller=RecordingToolCaller())
     assert not agent.started and len(agent.resumed) > 1
     session, prompt = agent.resumed[0]
+    assert "flow.request_user_input" in prompt
     assert session == task.resume_session_id and prompt.endswith("# Current request\nUse five")
     assert task.branch in prompt and "# VCS guidance" not in prompt and "# Task" not in prompt
     assert resume.await_args_list[0].kwargs["context"].images == (PNG_IMAGE,)
     assert all(not call.kwargs["context"].images for call in resume.await_args_list[1:])
+
+
+@pytest.mark.parametrize("pause_on_retry", [True, False])
+async def test_missing_completion_precedes_vcs_checks(tmp_path, initial_workspace, monkeypatch, pause_on_retry):
+    journal, pool = initial_workspace
+    verify = AsyncMock(side_effect=AssertionError("no delivery to verify"))
+    monkeypatch.setattr("app.worker.execution.executor.verify_vcs_outcome", verify)
+    output = models.CodingOutput(
+        summary="investigated", addressed=[], deferred=[], input_request="JSON only",
+    ).model_dump_json()
+
+    class Agent(RecordingAgent):
+        async def start(self, task, cwd, **kwargs):
+            assert "flow.request_user_input" in task
+            return models.CodingExecutionResult("session-1", output, 0)
+
+        async def resume(self, session_id, prompt, *, context, **kwargs):
+            assert "[delivery]: completion tool required" in prompt
+            assert "flow.request_user_input" in prompt
+            if pause_on_retry:
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    await call_mcp(client, context, "request_user_input", message="Paused")
+            return models.CodingExecutionResult(session_id, output, 0)
+
+    executor = WorkerExecutor(tmp_path, Agent(), worker_id="worker-1", state=journal, workspaces=pool)
+    result = await executor.execute(journal.assignment.task, assignment_secret(), tool_caller=UnexpectedFlowTools())
+    verify.assert_not_awaited()
+    if pause_on_retry:
+        assert result.exit_code == 0 and result.input_request == "Paused"
+    else:
+        assert result.exit_code == 65 and result.failure_stage == "delivery"
+        assert "delivery: completion tool required" in coding_failure_status(result)
 
 
 async def test_selected_agent_usage_failure_preserves_coding_result(tmp_path, initial_workspace, monkeypatch):
@@ -255,6 +289,8 @@ async def test_initial_corrects_completion_in_original_session(
             if problem in {"schema-after-delivery", "changed-after-delivery"}:
                 await self.finish(context)
                 return models.CodingExecutionResult("session-1", "invalid output push-token", 0)
+            if problem in {"verification-timeout", "verification-command"}:
+                return await self.finish(context)
             if problem == "dirty":
                 (cwd / "leftover").write_text("unfinished")
             if problem == "execution-timeout":
@@ -277,7 +313,15 @@ async def test_initial_corrects_completion_in_original_session(
                 # Report the new pushed head alongside the original receipt for control to validate.
                 _git("commit", "--allow-empty", "-m", "changed after receipt", cwd=cwd)
             _git("push", "origin", "flow/issue-8", cwd=cwd)
-            if problem in {"schema-after-delivery", "changed-after-delivery"} or repair_base != "captured":
+            if repair_base != "captured":
+                async with httpx.AsyncClient(trust_env=False) as client:
+                    await call_mcp(
+                        client, context, "open_pr", title="Implement", body="Done",
+                        error="no pushed VCS outcome could be verified (git: target commit does not descend "
+                              "from the captured base; jj: Agent declared jj but jj metadata is unavailable)",
+                    )
+            if problem in {"schema-after-delivery", "changed-after-delivery",
+                           "verification-timeout", "verification-command"} or repair_base != "captured":
                 return models.CodingExecutionResult(session_id, output, 0)
             return await self.finish(context)
 
@@ -329,7 +373,7 @@ async def test_initial_corrects_completion_in_original_session(
         _git("merge-base", "--is-ancestor", agent.base, result.commit_sha, cwd=repo)
     else:
         assert result.exit_code == 65
-        assert result.failure_stage == "commit"
+        assert result.failure_stage == "delivery"
         assert len(agent.resumed) == 1
         assert not deliveries
         assert "1/1" in result.last_message
@@ -346,6 +390,9 @@ async def test_initial_correction_does_not_cross_execution_authority(
     clock = Mock(return_value=datetime.now(UTC))
     monkeypatch.setattr("app.worker.execution.executor.utcnow", clock)
     if boundary == "lost-during-verification":
+        outcome = VcsOutcome(models.VcsKind.GIT, "flow/issue-8", "abc", "abc")
+        monkeypatch.setattr("app.worker.execution.mcp.verify_pushed_outcome", AsyncMock(return_value=outcome))
+
         async def lost_assignment(context, backend):
             journal.assignment = None
             raise VcsVerificationError("push", "verification failed after assignment loss")
@@ -359,9 +406,7 @@ async def test_initial_correction_does_not_cross_execution_authority(
             if boundary == "no-session":
                 result.session_id = None
             elif boundary == "lost-during-verification":
-                result.last_message = models.CodingOutput(
-                    summary="implemented", addressed=[], deferred=[],
-                ).model_dump_json()
+                return await self.finish(kwargs["context"])
             elif boundary == "assignment-lost":
                 journal.assignment = None
             elif boundary == "capability-expired":
