@@ -51,7 +51,7 @@ class FlowDelivery(BaseModel):
         return self.state in SUPERSEDING_DELIVERY_STATES and kind is not JobKind.ARCHIVE
 
 
-type CodingBackend = Literal["codex", "amp", "agy"]
+type CodingBackend = Literal["codex", "amp", "agy", "codex-app-server"]
 
 
 class Attempt(BaseModel):

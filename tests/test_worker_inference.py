@@ -583,11 +583,15 @@ async def test_utility_model_settings_apply_to_worker_inference_independently_of
         return runtime
 
     # Multi-agent execute worker (rank-1: agy) follows Flow's codex and falls back to agy when absent.
-    multi = make_worker("worker-1", ("agy", "codex"))
+    app_flow = store.flows.create_flow("owner/repo", 3, 42, coding_agent="codex-app-server")
+    multi = make_worker("worker-1", ("agy", "codex", "codex-app-server"))
     async with connected(server, multi):
         codex_job = store.inference.enqueue_inference(request(), flow_id=codex_flow.id)
         server.gateway.wake_all()
         await settled(store, codex_job, JobState.DONE)
+        app_job = store.inference.enqueue_inference(request(), flow_id=app_flow.id)
+        server.gateway.wake_all()
+        await settled(store, app_job, JobState.DONE)
         unpinned_job = store.inference.enqueue_inference(request(), flow_id=unpinned_flow.id)
         server.gateway.wake_all()
         await settled(store, unpinned_job, JobState.DONE)
@@ -597,6 +601,7 @@ async def test_utility_model_settings_apply_to_worker_inference_independently_of
 
     assert seen == [
         ("worker-1", "codex", "gpt-6-luna", "low"),
+        ("worker-1", "codex-app-server", "gpt-6-luna", "low"),
         ("worker-1", "agy", "gemini-flash", None),
         ("worker-1", "agy", "gemini-flash", None),
     ]

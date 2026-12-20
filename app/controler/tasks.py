@@ -1,9 +1,27 @@
-"""Bounded concurrent batch draining for background control-plane sweeps."""
+"""Timing and bounded concurrency for background control-plane sweeps."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from contextlib import suppress
+
+
+async def periodic(
+    interval: float, *, immediate: bool = True, subscribe: Callable[[], asyncio.Event] | None = None,
+) -> AsyncIterator[None]:
+    """Wait between completed rounds, optionally waking early on a change during or after a round."""
+    if not immediate:
+        await asyncio.sleep(interval)
+    while True:
+        # Subscribe before the caller reads its snapshot so a racing commit wakes the next round.
+        changed = subscribe() if subscribe is not None else None
+        yield
+        if changed is None:
+            await asyncio.sleep(interval)
+        else:
+            with suppress(TimeoutError):
+                await asyncio.wait_for(changed.wait(), timeout=interval)
 
 
 async def drain_bounded[T](

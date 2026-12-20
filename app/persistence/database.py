@@ -28,6 +28,7 @@ from app.persistence.schema import (
     BASE_BRANCH_UPGRADE,
     COLUMN_ADDITIONS,
     DISPATCH_NOTIFY,
+    JOB_FLOW_KIND_INDEX,
     MERGE_SCHEMA,
     REVIEW_BATCH_JOB_INDEX,
     SCHEMAS,
@@ -71,12 +72,18 @@ _V3_REQUIRED_COLUMNS = frozenset({
 })
 
 _SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
-    (
-        ("SELECT 1 FROM pg_constraint WHERE conrelid='workers'::regclass"
-         " AND conname='workers_coding_agent_check' AND strpos(pg_get_constraintdef(oid), quote_literal('agy'))=0"),
-        (("ALTER TABLE workers DROP CONSTRAINT workers_coding_agent_check,"
-          " ADD CONSTRAINT workers_coding_agent_check CHECK (coding_agent IN ('codex','amp','agy'))"),),
-    ),
+    *((
+        (f"SELECT 1 FROM pg_constraint WHERE conrelid='{table}'::regclass"
+        f" AND conname='{table}_{column}_check'"
+        " AND strpos(pg_get_constraintdef(oid), quote_literal('codex-app-server'))=0"),
+        ((f"ALTER TABLE {table} DROP CONSTRAINT {table}_{column}_check,"
+         f" ADD CONSTRAINT {table}_{column}_check CHECK ({column} {condition})"),),
+    ) for table, column, condition in (
+        ("workers", "coding_agent", "IN ('codex','amp','agy','codex-app-server')"),
+        ("workers", "default_coding_agent", "IN ('codex','amp','agy','codex-app-server')"),
+        ("workers", "allowed_coding_agents", "<@ ARRAY['codex','amp','agy','codex-app-server']"),
+        ("attempts", "coding_agent", "IN ('codex','amp','agy','codex-app-server')"),
+    )),
     (
         "SELECT 1 FROM attempts WHERE delivery_state='waiting' LIMIT 1",
         (
@@ -168,6 +175,12 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                 "base_ref,base_sha,head_sha,response_sha FROM pr_merges"
                 " WHERE state IN ('sending','unknown','verified')"
             )
+    if "ix_jobs_flow_kind" not in relations:
+        updates.append(JOB_FLOW_KIND_INDEX)
+    if ("flows", "depends_on") not in columns:
+        updates.extend((CONSOLE_REFRESH,
+                        ("SELECT console_refresh(id) FROM flows WHERE NOT history_only"
+                         " AND child_flow_ids IS NOT NULL ORDER BY id")))
     if "worker_identities" not in tables:
         updates.append(WORKER_IDENTITIES)
     if "ux_review_batch_job" not in relations:
@@ -278,9 +291,11 @@ class Database:
                 (f"flowtool:{repo}#{issue_number}",),
             )
 
-    def lock_workflow(self, flow_id: int) -> Flow | None:
-        """Lock both slots' owners before the Flow, rediscovering ownership after waits."""
+    def lock_workflow(self, flow_id: int, *, share_flow_id: int | None = None) -> Flow | None:
+        """Lock slot owners, then the writable Flow and optional read source in ID order."""
         connection = self._tx_connection("workflow lock requires a transaction")
+        # A and B can fork each other. A self-fork only needs the caller's write lock.
+        targets = (flow_id,) if share_flow_id is None else sorted({flow_id, share_flow_id})
         owners = (
             "SELECT worker_id,workspace FROM workers WHERE worker_id IN"
             " (SELECT worker_id FROM flow_executions WHERE flow_id=%s)"
@@ -292,9 +307,14 @@ class Database:
                 with connection.transaction():
                     locked = connection.execute(owners + " ORDER BY worker_id,workspace FOR UPDATE",
                                                 (flow_id, flow_id, flow_id)).fetchall()
-                    with connection.cursor(row_factory=class_row(Flow)) as cursor:
-                        flow = cursor.execute("SELECT * FROM flows WHERE id=%s FOR NO KEY UPDATE",
-                                              (flow_id,)).fetchone()
+                    flow = None
+                    for target in targets:
+                        if target == flow_id:
+                            with connection.cursor(row_factory=class_row(Flow)) as cursor:
+                                flow = cursor.execute("SELECT * FROM flows WHERE id=%s FOR NO KEY UPDATE",
+                                                      (flow_id,)).fetchone()
+                        else:
+                            connection.execute("SELECT id FROM flows WHERE id=%s FOR SHARE", (target,))
                     current = connection.execute(owners, (flow_id, flow_id, flow_id)).fetchall()
                     if not {(row["worker_id"], row["workspace"]) for row in current} <= {
                         (row["worker_id"], row["workspace"]) for row in locked
@@ -435,7 +455,15 @@ class ControllerListener:
     def __init__(self, database_url: str) -> None:
         self.database_url = database_url
         self.first_listen = asyncio.Event()
+        self._flow_change = asyncio.Event()
         self._inference: dict[asyncio.Event, int] = {}
+
+    def next_flow_change(self) -> asyncio.Event:
+        """Capture before reading a snapshot. Commits and reconnects invalidate it for all readers."""
+        if self._flow_change.is_set():
+            # Never clear an event held by a reader still processing the previous snapshot.
+            self._flow_change = asyncio.Event()
+        return self._flow_change
 
     @contextmanager
     def inference_finished(self, job_id: int) -> Iterator[asyncio.Event]:
@@ -449,6 +477,15 @@ class ControllerListener:
     async def run(self, notify_detail: Callable[[int], None], notify_resync: Callable[[], None],
                   wake_workers: Callable[[], None]) -> None:
         """Establish LISTEN before the first snapshot, and invalidate snapshots after a lost session."""
+        def notify_flow(flow_id: int | None = None) -> None:
+            self._flow_change.set()
+            if flow_id is not None:
+                notify_detail(flow_id)
+            elif self.first_listen.is_set():
+                notify_resync()
+            else:
+                self.first_listen.set()
+
         delay = 1
         while True:
             try:
@@ -465,9 +502,7 @@ class ControllerListener:
                     # First connect and reconnect can both race a completion.
                     for event in self._inference:
                         event.set()
-                    if self.first_listen.is_set():
-                        notify_resync()
-                    self.first_listen.set()
+                    notify_flow()
                     delay = 1
                     async for notice in connection.notifies():
                         if notice.channel == dispatch:
@@ -482,7 +517,7 @@ class ControllerListener:
                                 if job_id == identifier:
                                     event.set()
                         elif identifier > 0:
-                            notify_detail(identifier)
+                            notify_flow(identifier)
             except (psycopg.Error, OSError) as error:
                 logger.warning("Controller LISTEN failed ({}); retrying in {} seconds", type(error).__name__, delay)
             else:

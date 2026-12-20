@@ -5,13 +5,15 @@ import hashlib
 import json
 import re
 import shlex
-from typing import Self
+from collections.abc import Mapping, Sequence
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel
 
 from app.contracts.console import (
+    BaselineWait,
     ConsoleFailure,
+    DependencyBlock,
     FlowDetail,
     FlowPage,
     FlowSummary,
@@ -20,50 +22,15 @@ from app.contracts.console import (
     Phase,
     RepositoryPage,
     SourceStatus,
+    StartWait,
 )
-from app.persistence.database import Repository, Row, required, stored_job_kind
+from app.domain.prerequisites import BaselineRequest, Prerequisites, cycle_dependents
+from app.persistence.console_page import Cursor, slice_page, source_statuses
+from app.persistence.database import Database, Repository, Row, required, stored_job_kind
+from app.persistence.flows import FlowStore
 
 PHASES: tuple[Phase, ...] = ("queued", "running", "review", "blocked", "archived")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-
-
-class Cursor(BaseModel):
-    """Encode strict JSON models as URL-safe Base64 tokens."""
-
-    model_config = ConfigDict(extra="forbid", strict=True)
-
-    def encode(self) -> str:
-        return base64.urlsafe_b64encode(self.model_dump_json().encode()).decode()
-
-    @classmethod
-    def decode(cls, token: str) -> Self:
-        try:
-            return cls.model_validate_json(base64.b64decode(token, altchars=b"-_", validate=True))
-        except ValueError:
-            raise ConsoleFailure("cursor_invalid") from None
-
-
-def resolve_snapshot(
-    head_version: int,
-    snapshot: int | None,
-    cursor_snapshot: int | None,
-    *,
-    pin_snapshot: bool = True,
-    since: int | None = None,
-) -> int:
-    if cursor_snapshot is not None and pin_snapshot:
-        if snapshot is not None and snapshot != cursor_snapshot:
-            raise ConsoleFailure("cursor_invalid")
-        snapshot = cursor_snapshot
-    resolved = head_version if snapshot is None else snapshot
-    if not 0 <= resolved <= head_version or (since is not None and not 0 <= since <= resolved):
-        raise ConsoleFailure("snapshot_invalid")
-    return resolved
-
-
-def slice_page[T](rows: list[T], limit: int) -> tuple[list[T], bool]:
-    """Split a ``limit + 1`` lookahead query into the visible page and ``has_more`` flag."""
-    return rows[:limit], len(rows) > limit
 
 
 class PageCursor(Cursor):
@@ -153,7 +120,7 @@ def _summary(row: Row) -> FlowSummary:
     if not isinstance(repo, str) or not _REPO.fullmatch(repo):
         raise ConsoleFailure("repository_identity_invalid", 503)
     return FlowSummary.model_validate({
-        **{field: facts[field] for field in _SUMMARY_FACT_FIELDS},
+        **{field: facts[field] for field in _SUMMARY_FACT_FIELDS if field in facts},
         "id": row["flow_id"],
         "repo": repo,
         "issue_number": issue,
@@ -169,8 +136,22 @@ def _summary(row: Row) -> FlowSummary:
 _KIND_LABELS = {"initial": "初始化", "ask": "准备", "coding": "编码", "archive": "归档"}
 
 
+def _wait_reason(wait: StartWait) -> str:
+    labels = {
+        "execution_blocked": "执行受阻", "pr_closed": "PR 未合并已关闭", "abandoned": "已放弃",
+        "unavailable": "不可用", "missing_evidence": "缺少成功证据", "checking": "正在核验",
+        "branch_missing": "找不到目标分支", "missing_merge": "目标分支缺少合并提交",
+        "verification_unavailable": "暂时无法核验目标分支",
+    }
+    reasons = [f"#{key} 未完成" for key in wait.pending]
+    reasons.extend(f"#{item.flow_id} {labels[item.reason]}" for item in wait.blocked)
+    if baseline := wait.baseline:
+        reasons.append(labels[baseline.reason] + "".join(f" #{i}" for i in baseline.missing_flow_ids))
+    return "等待启动依赖 · " + "，".join(reasons)
+
+
 def _explanation(facts: Row) -> tuple[str, str]:
-    """Explain persisted blockers, without exposing errors or promising retry eligibility."""
+    """Explain current blockers, without exposing errors or promising retry eligibility."""
     if facts["history_only"]:
         return "历史记录 · 只读", "仅展示升级前已保存的记录。"
     if facts["lifecycle"] == "archived":
@@ -245,6 +226,43 @@ def _page_position(
 class ConsoleStore(Repository):
     """Own console display state without changing execution or making network calls."""
 
+    def __init__(
+        self, db: Database, *, baseline_failures: Mapping[BaselineRequest, tuple[float, BaselineWait]] | None = None,
+    ) -> None:
+        super().__init__(db)
+        self._baseline_failures = baseline_failures if baseline_failures is not None else {}
+
+    def _add_waits(self, items: Sequence[FlowSummary]) -> None:
+        """Enrich only the requested page, inside its authorization and pagination snapshot."""
+        ids = [item.id for item in items if item.depends_on and item.phase == "queued"]
+        if not ids:
+            return
+        flows = FlowStore(self._db)
+        active = {flow.id: flow for flow in flows.start_candidates(ids)}
+        if not active:
+            return
+        affected = cycle_dependents(active)
+        evidence = flows.upstream_evidence({key for i in ids if i in active for key in active[i].depends_on})
+        now = self._db.now().timestamp()
+        for item in items:
+            flow = active.get(item.id)
+            if flow is None:
+                continue
+            facts = Prerequisites.evaluate(flow, evidence)
+            wait = StartWait(
+                pending=[i for i in facts.pending if i not in affected],
+                blocked=[DependencyBlock(flow_id=i, reason=facts.blocked.get(i, "unavailable"))
+                         for i in flow.depends_on if i in facts.blocked or i in affected],
+            )
+            if facts.ready:
+                cached = self._baseline_failures.get(facts.baseline_request(flow))
+                if cached and cached[0] > now:
+                    wait.baseline = cached[1].model_copy(deep=True)
+                else:
+                    wait.baseline = BaselineWait(reason="checking")
+            item.action = "waiting_dependencies"
+            item.start_wait = wait
+
     def flows(
         self, *, q: str = "", phase: Phase | None = None, cursor: str | None = None, limit: int = 50,
         repo_scope: str | None = None,
@@ -278,9 +296,11 @@ class ConsoleStore(Repository):
                 " ORDER BY flow_id DESC LIMIT %s",
                 (*values, *((phase,) if phase else ()), position.ceiling, upper, limit + 1),
             )
-        page, more = slice_page(rows, limit)
+            page, more = slice_page(rows, limit)
+            items = [_summary(row) for row in page]
+            self.using(tx)._add_waits(items)
         return FlowPage(
-            items=[_summary(row) for row in page],
+            items=items,
             counts=counts,
             has_more=more,
             next_cursor=PageCursor(scope=scope, after=page[-1]["flow_id"], ceiling=position.ceiling).encode()
@@ -288,6 +308,10 @@ class ConsoleStore(Repository):
         )
 
     def detail(self, flow_id: int) -> FlowDetail:
+        with self._db.read_snapshot() as tx:
+            return self.using(tx)._detail(flow_id)
+
+    def _detail(self, flow_id: int) -> FlowDetail:
         row = self._db.one(
             "SELECT c.flow_id,c.facts-'delivery_body'-'delivery_title' AS facts,"
             "coalesce(c.facts->>'task_title',c.title,c.facts->>'delivery_title') AS title,"
@@ -306,12 +330,18 @@ class ConsoleStore(Repository):
         if row is None:
             raise ConsoleFailure("flow_not_found", 404)
         facts = row["facts"]
-        reason, condition = _explanation(facts)
-        if facts["action"] in ("initial:queued", "coding:queued", "revision:queued") and not facts["history_only"]:
+        summary = _summary(row)
+        self._add_waits([summary])
+        if summary.start_wait:
+            reason = _wait_reason(summary.start_wait)
+            condition = "前置任务成功且目标分支包含全部合并提交后自动启动"
+        else:
+            reason, condition = _explanation(facts)
+        if summary.action in ("initial:queued", "coding:queued", "revision:queued") and not summary.history_only:
             agent = row["coding_agent"] or "该 Worker 的默认 Agent"
             condition += f"；Worker 必须已授权使用 {agent}。"
         return FlowDetail(
-            **_summary(row).model_dump(),
+            **summary.model_dump(),
             current_attempt_coding_agent=row["coding_agent"],
             task_content=row["task_content"],
             workspace_diff=row["workspace_diff"],
@@ -321,28 +351,7 @@ class ConsoleStore(Repository):
         )
 
     def sources(self, flow_id: int) -> list[SourceStatus]:
-        """Summarize all child connections without hiding coverage behind a row limit."""
-        # Worker children describe historical coverage, not current connection health.
-        # Keep their gaps in the status, but let the root own freshness/current errors.
-        return self._db.all(
-            "WITH grouped AS (SELECT split_part(source,':',1) AS source,"
-            " CASE WHEN bool_or(status='unavailable') THEN 'unavailable'"
-            " WHEN bool_or(status='syncing') THEN 'syncing'"
-            " WHEN bool_or(pending) THEN 'pending'"
-            " WHEN bool_or(status='partial') THEN 'partial' ELSE 'available' END AS status,"
-            " coalesce(min(reason) FILTER (WHERE source='worker' AND status='unavailable'),"
-            " min(reason)) AS reason,"
-            " CASE WHEN split_part(source,':',1)='worker'"
-            " THEN min(last_success_at) FILTER (WHERE source='worker')"
-            " ELSE min(last_success_at) END AS last_success_at"
-            " FROM console_sync WHERE flow_id=%s GROUP BY split_part(source,':',1))"
-            " SELECT source,status,reason,last_success_at,"
-            " coalesce((SELECT jsonb_agg(DISTINCT limitation) FROM console_sync child,"
-            " jsonb_array_elements_text(child.limitations) limitation WHERE child.flow_id=%s"
-            " AND split_part(child.source,':',1)=grouped.source),'[]') AS limitations"
-            " FROM grouped ORDER BY source",
-            (flow_id, flow_id), model=SourceStatus,
-        )
+        return source_statuses(self._db, flow_id)
 
     def repos(self, *, cursor: str | None = None, limit: int = 100) -> RepositoryPage:
         # A name cursor is independently scoped and cannot be used as a Flow cursor.

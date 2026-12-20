@@ -18,6 +18,7 @@ class FlowService:
     def create_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None,
         *, base_branch: str | None = None, base_sha: str | None = None,
+        depends_on: list[int] | None = None,
         task_content: str | None = None, images: list[str] | None = None,
         coding_agent: CodingBackend | None = None, coding_model: str | None = None,
     ) -> Flow | None:
@@ -31,7 +32,10 @@ class FlowService:
             if images:
                 assert task_content is not None
                 task_content = attach_refs(task_content, images)
-            flow = flows.insert_flow(repo, issue_number, installation_id, task_content=task_content, base_branch=base_branch)
+            flow = flows.insert_flow(
+                repo, issue_number, installation_id, task_content=task_content,
+                base_branch=base_branch, depends_on=depends_on,
+            )
             if images:
                 AgentInputStore(tx).save_images(flow.id, images)
             flow = AttemptService(tx).create_attempt(

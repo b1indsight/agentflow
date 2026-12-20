@@ -459,3 +459,24 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
     # Every storable stage was really built, including the archived and concluded ones.
     assert {flow.state for flow in store.flows.list_flows()} == set(models.FlowState)
     assert expected and claimed == expected
+
+
+def test_app_server_upgrade_and_default_claim(store: Store) -> None:
+    connect(store, "a")
+    for table, column, check in (
+        ("workers", "coding_agent", "IN ('codex','amp','agy')"),
+        ("workers", "allowed_coding_agents", "<@ ARRAY['codex','amp','agy']"),
+        ("workers", "default_coding_agent", "IN ('codex','amp','agy')"),
+        ("attempts", "coding_agent", "IN ('codex','amp','agy')"),
+    ):
+        sql_exec(store, f"ALTER TABLE {table} DROP CONSTRAINT {table}_{column}_check,"
+                        f" ADD CHECK ({column} {check})")
+    store.init_db()
+    store.init_db()
+    connect(store, "a", epoch="new", allowed=["codex", "codex-app-server"])
+    store.workers.set_default_coding_agent("a", "codex-app-server", expected=None)
+    provision(store, "a", epoch="new")
+    job = queued(store)
+    assigned = claim(store, epoch="new")
+    assert assigned.id == job.id
+    assert required(store.attempts.get_attempt(required(assigned.attempt_id))).coding_agent == "codex-app-server"

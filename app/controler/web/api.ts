@@ -168,7 +168,7 @@ export async function getModelCatalog(
     {},
     signal,
   );
-  for (const agent of ["codex", "amp", "agy"] as const) {
+  for (const agent of codingAgents) {
     const section = catalog?.[agent];
     if (
       !section ||
@@ -396,6 +396,7 @@ export function createFailure(error: unknown): {
 /** Share one replay cursor between list updates and the currently open detail. */
 export function subscribeFlowEvents({
   openFlowId,
+  isWaitingFor,
   refreshList,
   invalidateList,
   refreshDetail,
@@ -403,6 +404,7 @@ export function subscribeFlowEvents({
   applyStatus,
 }: {
   openFlowId: () => number | null;
+  isWaitingFor: (id: number) => boolean;
   refreshList: () => void;
   invalidateList: (unknownId?: number) => void;
   refreshDetail: () => void;
@@ -471,7 +473,7 @@ export function subscribeFlowEvents({
   events.addEventListener("flow.detail.v1", (event: MessageEvent<string>) => {
     const { flow_id }: { flow_id: number } = JSON.parse(event.data);
     invalidateList();
-    if (flow_id === openFlowId()) refreshDetail();
+    if (flow_id === openFlowId() || isWaitingFor(flow_id)) refreshDetail();
   });
   return events;
 }

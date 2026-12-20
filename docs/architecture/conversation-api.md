@@ -68,13 +68,15 @@ Amp 的例子展示了另一个区别。一条原生消息可以含多个块：�
 
 | Worker 上的读取器 | 读什么、何时返回不完整结果 |
 |---|---|
-| [Codex](../../app/worker/agents/codex/history.py) | 在执行所用的 `CODEX_HOME`（默认 `~/.codex`）先查 `sessions` 再查 `archived_sessions`，验证 rollout 文件身份和 `session_meta.id`。按 JSONL 行提取公开 `response_item` 消息和工具操作，跳过重复事件及内部推理；末尾尚未写完的一行留待下次查询。目录最多检查 50,000 项，单页扫描预算 8 MiB。普通记录上限 256 KiB；顶层 `compacted` 检查点可达 8 MiB，只传一条系统消息，不传历史副本或密文。消息用相邻 `token_count` 估算压缩前后上下文，另列输入、输出、总用量；仅当响应 ID 匹配时标为本次压缩调用。缺少一侧计数不计算降幅。 |
+| [Codex](../../app/worker/agents/codex/history.py) | 在执行所用的 `CODEX_HOME`（默认 `~/.codex`）先查 `sessions` 再查 `archived_sessions`，验证 rollout 文件身份和 `session_meta.id`。按 JSONL 行提取公开 `response_item` 消息和工具操作，跳过重复事件及内部推理；末尾尚未写完的一行留待下次查询。目录最多检查 50,000 项，单页扫描预算 8 MiB。普通记录过滤后的有效内容上限 256 KiB；顶层 `compacted` 检查点可达 8 MiB，只传一条系统消息，不传历史副本或密文。消息用相邻 `token_count` 估算压缩前后上下文，另列输入、输出、总用量；仅当响应 ID 匹配时标为本次压缩调用。缺少一侧计数不计算降幅。 |
 | [Amp](../../app/worker/agents/amp/history.py) | 编码首轮与续聊把输入、助手消息和工具活动脱敏后追加到 `worker_root/amp-history/`，按字节游标分页。旧会话没有文件、文件损坏或写入中断时，空闲 worker 用 `threads export` 流式回填；原始导出和候选文件各限 64 MiB，导出限时 20 秒。只有覆盖已知条目且没有并发续写才替换。回填后的旧游标返回 `cursor_invalid`；失败保留旧数据，可再次查询。正常分页不调用 Amp，不跟踪其他客户端的新增或编辑。 |
 | [Antigravity CLI](../../app/worker/agents/agy/history.py) | 按 `agy-<UUID>` 读取 `<app_data_dir>/brain/<UUID>/.system_generated/logs/transcript_full.jsonl`，仅当完整日志不存在时读取同目录的 `transcript.jsonl`。目录取 `ANTIGRAVITY_APP_DATA_DIR`，默认是 `~/.gemini/antigravity-cli`，其中 `~/.gemini` 可通过 `ANTIGRAVITY_GEMINI_DIR` 指定。用户请求、助手回复、工具调用和结果可分页查询。忽略内部推理和上下文摘要。CLI 已截短的记录会标记 `truncated`，文件未生成或已清理时返回 `not_found`。[Google 日志路径说明](https://antigravity.google/docs/hooks?tab=cli) · [CLI 日志格式样本](https://github.com/rimio-ai/rimz/blob/main/docs/externals/agent-adapter/antigravity-reference.md#transcripts) |
 
 Codex 登记会话内的相对 Markdown 文件链接时，从原始会话的 `session_meta.cwd` 把路径转为绝对路径。只有在该目录内实际存在的目标才会登记。链接处理不接收该目录，Worker 也不改写原始日志或游标。已经同步过的消息可通过控制台的会话刷新重新读取。agy 按会话 ID 只读查询本机 `conversation_summaries.db`，从 `workspace_uris` 的首项取得原始工作目录；后续附加目录用于本轮 MCP 和图片。两种后端都只登记解析后仍在原工作目录内的相对链接。Amp 和缺少可用工作目录的会话保留相对链接原文。
 
-Codex 工具结果中结构化内嵌 PNG 的数据不计入普通行的 256 KiB 上限，但计入每页 8 MiB 的扫描预算。读取器按内容摘要将 PNG 保存到 `worker_root/history-files/`，出站历史按普通文件登记，只有登记成功的位置才返回文件链接。清理该目录会影响已有链接。
+Codex 在过滤和脱敏后按公开文本、工具名和参数的 UTF-8 字节数计算单条大小。图片和音频按占位符计入，原始载荷和忽略字段只占扫描预算。游标仍按原始字节定位。单条超过 256 KiB 返回 `history_limit`，序列化后的页预算另算。
+
+Worker 按内容摘要将历史中的内嵌图片和 `input_audio.audio_url` 中的 WAV、MP3 保存到私有 `worker_root/history-files/`。仅登记成功的位置返回文件链接，损坏、超限或登记失败时保留占位符。清理目录会影响已有链接。普通文件、历史媒体和 Amp 附件共用 [2 MiB 文件限制](../../app/contracts/files.py#L8)，图片上传仍限 1 MiB。先升级控制端再升级 Worker，避免旧控制端拒收超过旧上限的文件回复。
 
 Amp 新采集的条目用工具调用 ID 区分调用与结果，普通文本的 ID 取最近工具锚点及段内序号。回填在两个已知锚点间按顺序匹配，保留已发布的 ID；补入中段的记录不会改变后续文本的序号。若有多种匹配，返回 `history_unreadable`，不替换本地文件。仅从 export 读取的旧会话继续使用原生条目 ID。见[回填验收测试](../../tests/test_amp_driver.py)。
 

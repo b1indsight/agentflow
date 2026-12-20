@@ -279,6 +279,10 @@ def test_item_metadata_is_required_on_the_wire(key: str) -> None:
     "fields",
     [
         *({"protocol_version": version} for version in [15, 16, 17.0, *range(18, 25), 52]),
+        {"protocol_version": PROTOCOL_VERSION - 1},
+        {"protocol_version": PROTOCOL_VERSION + 1},
+        {"protocol_version": float(PROTOCOL_VERSION)},
+        {"protocol_version": str(PROTOCOL_VERSION)},
         {"message_id": "A" * 32},
         {"ack": 1},
         {"ack": "true"},
@@ -320,7 +324,7 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
         [terminal_item, accept, history], control="heartbeat", **IDENTITY, ack=True, ack_id="c" * 32
     )
     parsed = messages.parse_worker_message(json.dumps(data))
-    assert PROTOCOL_VERSION == 58
+    assert parsed.protocol_version == PROTOCOL_VERSION
     assert isinstance(parsed.payload[0], execution.ExecuteResult)
     assert parsed.payload[0].terminal() == terminal
     assert isinstance(parsed.payload[1], execution.AcceptResultRequest)

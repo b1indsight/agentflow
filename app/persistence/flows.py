@@ -32,6 +32,7 @@ from app.domain.models import (
     FlowState,
     Job,
 )
+from app.domain.prerequisites import UpstreamEvidence
 from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database, Repository, required
@@ -183,6 +184,21 @@ class LockedFlow:
                 and self.flow.current_attempt_id == attempt_id)
 
 
+class InvalidDependency(ValueError):
+    """Do not disclose whether an inaccessible target exists."""
+
+
+# Admission is permanent across Attempts, even if the first INITIAL was cancelled.
+AWAITING_START_SQL = (
+    "cardinality(f.depends_on)>0 AND NOT EXISTS"
+    " (SELECT FROM jobs j WHERE j.flow_id=f.id AND j.kind='initial')"
+)
+_ACTIVE_START = (
+    "f.state='queued' AND NOT f.history_only"
+    f" AND f.archive_reason IS NULL AND f.current_attempt_id IS NOT NULL AND {AWAITING_START_SQL}"
+)
+
+
 class FlowStore(Repository):
     """Flow lifecycle and execution-binding facts using the current database transaction."""
 
@@ -206,19 +222,30 @@ class FlowStore(Repository):
 
     def insert_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None, *, task_content: str | None,
-        base_branch: str | None = None,
+        base_branch: str | None = None, depends_on: list[int] | None = None,
     ) -> Flow:
         """Insert in the caller's Issue reservation; select the first Attempt before commit."""
         if self._db._bound_connection is None:
             raise RuntimeError("flow creation requires a workflow transaction")
         if (issue_number is None) == (task_content is None):
             raise ValueError("provide exactly one of issue_number and task_content")
+        ids = depends_on or []
+        if ids:
+            if any(type(key) is not int or not 0 < key < 2**63 for key in ids):
+                raise InvalidDependency()
+            # Each existing target counts once, so duplicates and future/self IDs also fail.
+            count = self._db.scalar(
+                "SELECT count(*) FROM flows WHERE id=ANY(%s::bigint[]) AND repo=%s AND installation_id=%s"
+                " AND NOT history_only AND current_attempt_id IS NOT NULL", (ids, repo, installation_id),
+            )
+            if count != len(ids):
+                raise InvalidDependency()
         now = self._db.now()
         return required(self._db.one(
             "INSERT INTO flows(repo, issue_number, installation_id, task_content, base_branch, state,"
-            " created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+            " created_at, updated_at, depends_on) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
             (repo, issue_number, installation_id, task_content, flow_base_branch(base_branch),
-             decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now),
+             decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now, [str(key) for key in ids]),
             model=Flow,
         ))
 
@@ -251,9 +278,8 @@ class FlowStore(Repository):
         self.select_owner(selected)
         return selected
 
-    def get_flow(self, flow_id: int, *, for_share: bool = False) -> Flow | None:
-        lock = " FOR SHARE" if for_share else ""
-        return self._db.one("SELECT * FROM flows WHERE id=%s" + lock, (flow_id,), model=Flow)
+    def get_flow(self, flow_id: int) -> Flow | None:
+        return self._db.one("SELECT * FROM flows WHERE id=%s", (flow_id,), model=Flow)
 
     def set_child_flow_ids(self, flow_id: int, child_flow_ids: list[int]) -> Flow:
         """Replace child links in order, checking references since arrays cannot have foreign keys."""
@@ -568,3 +594,42 @@ class FlowStore(Repository):
                     tx.exec("UPDATE flows SET archive_reason='succeeded' WHERE id=%s", (flow_id,))
                 added = True
             return added
+
+    def start_candidates(self, flow_ids: list[int] | None = None) -> list[Flow]:
+        """Read all queued first starts or just the requested page and its active ancestors."""
+        active = f"SELECT f.* FROM flows f WHERE {_ACTIVE_START}"
+        if flow_ids is None:
+            return self._db.all(active + " ORDER BY f.id", model=Flow)
+        # UNION visits shared ancestors once and terminates even on corrupt cycles.
+        return self._db.all(
+            f"WITH RECURSIVE active AS NOT MATERIALIZED ({active}), reachable(id) AS ("
+            " SELECT id FROM active WHERE id=ANY(%s)"
+            " UNION SELECT unnest(a.depends_on::bigint[]) FROM reachable r JOIN active a ON a.id=r.id)"
+            " SELECT a.* FROM active a JOIN reachable r ON r.id=a.id", (flow_ids,), model=Flow,
+        )
+
+    def upstream_evidence(self, ids: set[int]) -> dict[int, UpstreamEvidence]:
+        """Read current attempt, delivery and archive facts once per upstream."""
+        return {row.id: row for row in self._db.all(
+            "SELECT f.id,f.current_attempt_id,f.state,f.history_only,f.archive_reason,f.repo,f.installation_id,"
+            " a.delivery_state,a.delivery_pr_number,a.delivery_merged_at,a.delivery_merge_commit_sha,"
+            " archive.metadata AS archive,correction.metadata AS correction"
+            " FROM flows f JOIN attempts a ON a.id=f.current_attempt_id AND a.flow_id=f.id"
+            " LEFT JOIN console_activity archive ON archive.flow_id=f.id AND archive.attempt_id=a.id"
+            " AND archive.source='flow' AND archive.kind='archive'"
+            " LEFT JOIN console_activity correction ON correction.flow_id=f.id AND correction.attempt_id=a.id"
+            " AND correction.source='flow' AND correction.kind='archive_correction'"
+            " WHERE f.id=ANY(%s)", (list(ids),), row_factory=kwargs_row(UpstreamEvidence),
+        )}
+
+    def lock_start(self, flow: Flow) -> bool:
+        """Lock in ID order, then recheck the candidate against a fresh statement snapshot."""
+        self._db.all("SELECT id FROM flows WHERE id=ANY(%s) ORDER BY id FOR NO KEY UPDATE",
+                     ([flow.id, *flow.depends_on],))
+        # Use a new statement after waiting for locks to see another scheduler's committed INITIAL.
+        return self._db.exists(
+            f"SELECT FROM flows f WHERE {_ACTIVE_START} AND f.id=%s AND f.current_attempt_id=%s"
+            " AND repo=%s AND installation_id IS NOT DISTINCT FROM %s AND base_branch=%s"
+            " AND depends_on::bigint[]=%s::bigint[]",
+            (flow.id, flow.required_attempt_id, flow.repo, flow.installation_id, flow.base_branch, flow.depends_on),
+        )

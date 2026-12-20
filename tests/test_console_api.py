@@ -79,6 +79,7 @@ def console_runtime(store):
         service=ControlService(database=store._db),
         startup=lambda: None,
         shutdown=issuer.auth.close,
+        console_store=ConsoleStore(store._db),
         console=ConsoleSynchronizer(SimpleNamespace(), SimpleNamespace(), database=store._db),
         conversations=SimpleNamespace(read=AsyncMock()),
         worker_sessions=set(),
@@ -1642,3 +1643,18 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
         and item["body"] == "Final appended assistant reply"
         for item in items
     )
+
+
+def test_codex_transports_share_persisted_model_settings(client, headers, store):
+    from app.domain.models import AgentModelSettings
+    from app.persistence.workers import SettingsStore
+
+    path = "/api/settings/values/coding-models"
+    old = AgentModelSettings(model="prior", effort="high", utility_model="fast", utility_effort="low")
+    SettingsStore(store.database).update({"codex-app-server": old}, expected_revision=0)
+    assert client.get(path, headers=headers).json()["models"] == {"codex": old.model_dump()}
+    models = {"codex": {**old.model_dump(), "model": "new"}, "codex-app-server": old.model_dump()}
+    saved = client.put(path, json={"models": models, "expected_revision": 1}, headers=headers)
+    assert saved.json()["models"] == {"codex": models["codex"]}
+    settings = SettingsStore(store.database).get()
+    assert settings.for_backend("codex-app-server") == settings.for_backend("codex")

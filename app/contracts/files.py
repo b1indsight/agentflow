@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from pydantic import Field
 
 # Base64 plus the envelope stays below the worker WebSocket's 1 MiB frame limit.
-MAX_FILE_BYTES = 512 * 1024
+MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_FILE_BASE64 = 4 * ((MAX_FILE_BYTES + 2) // 3)
 FileId = Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]
 FileError = Literal[

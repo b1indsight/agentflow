@@ -157,7 +157,7 @@ CREATE TABLE IF NOT EXISTS workers (
   last_assigned_at TIMESTAMPTZ,
   last_error TEXT,
   last_disconnect_reason TEXT,
-  coding_agent TEXT CHECK (coding_agent IN ('codex','amp','agy')),
+  coding_agent TEXT CHECK (coding_agent IN ('codex','amp','agy','codex-app-server')),
   execute BOOLEAN NOT NULL DEFAULT TRUE,
   inference JSONB,
   current_inference_job_id BIGINT REFERENCES jobs(id),
@@ -365,13 +365,13 @@ COLUMN_ADDITIONS = {
     ("flows", "base_branch"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT 'main'",
     ("flow_executions", "repo_identity"): "ALTER TABLE flow_executions ADD COLUMN IF NOT EXISTS repo_identity TEXT",
     ("attempts", "coding_agent"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_agent TEXT"
-        " CHECK (coding_agent IN ('codex','amp','agy'))",
+        " CHECK (coding_agent IN ('codex','amp','agy','codex-app-server'))",
     ("attempts", "coding_model"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_model TEXT"
         " CHECK (coding_model IS NULL OR coding_agent IS NOT NULL)",
     ("workers", "allowed_coding_agents"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS allowed_coding_agents TEXT[]"
-        " CHECK (allowed_coding_agents <@ ARRAY['codex','amp','agy'])",
+        " CHECK (allowed_coding_agents <@ ARRAY['codex','amp','agy','codex-app-server'])",
     ("workers", "default_coding_agent"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS default_coding_agent TEXT"
-        " CHECK (default_coding_agent IN ('codex','amp','agy'))",
+        " CHECK (default_coding_agent IN ('codex','amp','agy','codex-app-server'))",
     ("runtime_settings", "models"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS models JSONB NOT NULL DEFAULT '{}'::jsonb",
     ("runtime_settings", "agy_model"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_model TEXT",
     ("runtime_settings", "agy_effort"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_effort TEXT",
@@ -408,6 +408,7 @@ COLUMN_ADDITIONS = {
                  jsonb_build_object('flow_id',flow_id,'attempt_id',attempt_id,'session_id',session_id),now(),now()
           FROM pending ORDER BY id ON CONFLICT DO NOTHING;
     """,
+    ("flows", "depends_on"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS depends_on TEXT[] NOT NULL DEFAULT '{}'",
     ("flows", "child_flow_id"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS child_flow_id BIGINT REFERENCES flows(id)",
     # Keep the scalar column for live upgrades. Only backfill when adding the array.
     ("flows", "child_flow_ids"): """
@@ -453,11 +454,14 @@ CREATE TABLE IF NOT EXISTS pr_merge_writes (
 );
 """
 
+JOB_FLOW_KIND_INDEX = "CREATE INDEX IF NOT EXISTS ix_jobs_flow_kind ON jobs(flow_id, kind);"
+
 SCHEMAS = (
     SCHEMA,
     MERGE_SCHEMA,
     WORKER_IDENTITIES,
     *COLUMN_ADDITIONS.values(),
+    JOB_FLOW_KIND_INDEX,
     STOP_SCHEMA,
     DISPATCH_NOTIFY,
     RESULT_SCHEMA,

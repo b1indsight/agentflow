@@ -62,7 +62,7 @@ Worker 在每次首轮编码或修订执行结束时统计一次差异，随执�
 
 普通 Flow 会话页签底部的 `AgentTaskInput` 与「新建 Flow」共用 `FlowTaskInput` 文本组件，保留粘贴换行及输入光标。
 会话输入区默认两行，内容换行后向上扩张。拖动顶部的分隔线或聚焦后按上下方向键可调整高度。可选择、拖入或粘贴 PNG、JPEG、WebP 图片，预览后逐张移除。粘贴图片会保留选中的任务文字。每次最多 4 张，每张最多 1 MiB；每个 Flow 内去重后图片编码总量上限 8 MiB。
-概览和会话按独占一行的 `image:<摘要>` 引用展示已上传的图片。浏览器通过需要 owner 身份的 `GET /api/flows/{id}/input-images/{digest}` 读取当前 Flow 保存的原图，历史分页只传引用。没有上传引用的 Codex 内嵌图片沿用 Worker 文件通道，超过 512 KiB 或无法登记时保留 `[image]`，后续消息仍可读取。
+概览和会话按独占一行的 `image:<摘要>` 引用展示已上传的图片。浏览器通过需要 owner 身份的 `GET /api/flows/{id}/input-images/{digest}` 读取当前 Flow 保存的原图，历史分页只传引用。没有上传引用的 Codex 内嵌图片沿用 Worker 文件通道，超过 2 MiB 或无法登记时保留 `[image]`，后续消息仍可读取。
 继续工作支持 Enter 换行、Ctrl / ⌘ + Enter 发送，中文输入法确认不发送；可单独发送图片，无附件时空白不可提交，最多 16000 字。
 切换页签保留草稿，切换 Flow 清空。提交中禁止重复发送；响应不确定时重试沿用 UUID。
 `POST /api/flows/{id}/agent-tasks` 接收 `instruction`、`request_id`，要求 owner 同源 JSON，向未归档的 Flow 追加消息，无需等待 PR。
@@ -110,7 +110,7 @@ data: {"flow_id":43,"payload":{"job_id":71,"kind":"initial","state":"failed","st
 
 PostgreSQL 的 `console_facts` 视图汇总当前动作、退避和恢复等诊断事实。`console_refresh` 在这些事实变化时更新 `console_flows`。详情版本 `state_version` 递增（含标题更新）会触发同一 schema 的 `NOTIFY`。PostgreSQL 在提交后投递，回滚丢弃，同一事务对同一 Flow 的通知合并。每个 `serve` 进程用独立连接 `LISTEN`，收到 Flow ID 就广播 `flow.detail.v1`（`payload` 为空对象）。监听连接恢复后，`ready` 让浏览器重新校准列表和打开的详情。
 
-详情页收到当前 Flow 的 `flow.detail.v1` 或 `ready` 时，读取本地投影（`GET /api/flows/<id>?sync=false`）。打开详情和手动刷新仍请求来源同步。手动刷新复用 SSE 连接，来源同步失败的提示保留到下次手动刷新。自动读取保留当前页签、阅读位置和草稿。
+详情页收到当前 Flow 的 `flow.detail.v1` 或 `ready` 时，读取本地投影和当前启动依赖（`GET /api/flows/<id>?sync=false`）。等待首次启动时，直接前置的详情通知也会触发重读。等待原因在查询时计算，可能在下游 `state_version` 不变时更新。打开详情和手动刷新仍请求来源同步。手动刷新复用 SSE 连接，来源同步失败的提示保留到下次手动刷新。自动读取保留当前页签、阅读位置和草稿。
 
 浏览器收到状态快照时立即更新已加载的卡片和可确定的计数。收到 `flow.detail.v1` 或未加载任务的状态、Job 完成事件时，从第一条通知起合并 400 毫秒内的变化，再按当前筛选重新读取列表和已展开的分页。若期间创建或分页请求已返回对应任务，单独的状态或 Job 完成通知不再触发重读。点击加载更多时，优先执行分页请求，取消进行中的后台列表刷新。
 
@@ -121,7 +121,7 @@ PostgreSQL 的 `console_facts` 视图汇总当前动作、退避和恢复等诊�
 在「设置 → Skill 仓库」从当前授权项目中选择一个仓库，点击「保存仓库」即可生效，无需重启。选择「不指定」可取消。此选择独立于模型设置，不会下载或安装 skill。
 已有 v3 数据库首次启动时会自动添加缺少的 `runtime_settings.skill_repository` 列，保留现有设置，Skill 仓库默认为「不指定」。首次补列需要应用数据库账号有权修改 `runtime_settings` 表。
 
-「设置」按 Codex / Amp / Antigravity 后端分别保存本服务器全局默认值，仅用于新建编码会话。
+「设置」按 Codex / Amp / Antigravity 分组保存全局默认值。Codex CLI 和 Codex App Server 共用 Codex 组的编码模型、工具模型和推理强度。
 正在运行或恢复的已有会话不被强制换模型，独立 inference / Judge 不受影响。
 模型与推理强度使用动态目录下拉框，不提供手动输入。
 模型「不指定」保存为 `null`：Codex 和 agy 沿用原生模型，Amp 新会话保持 `--mode low` 默认。
@@ -129,7 +129,7 @@ Amp CLI `0.0.1794672034-g01d6fa` 支持显式 `--model provider/name`；页面�
 已有会话恢复行为不变。
 
 打开设置页或刷新当前视图时，同时请求 `GET /api/settings/model-catalog`。标题旁的「刷新模型目录」只更新选项，
-不读取或写入设置，也不更改草稿或保存使用的 revision。「Code agent 模型」与「工具模型」共用分组布局和目录、分别保存选择。每台就绪执行 worker 并行查询其允许的全部编码后端；单个后端失败不影响其他后端。控制端按后端合并各台 worker 返回的模型。目录按 `codex` / `amp` / `agy` 分别返回 `status` 和 `models`；
+不读取或写入设置，也不更改草稿或保存使用的 revision。「Code agent 模型」与「工具模型」共用分组布局和目录、分别保存选择。每台就绪执行 worker 并行查询已授权后端，两个 Codex 后端只查一次。单个后端失败不影响其他后端。控制端按后端合并各台 worker 返回的模型。目录按 `codex` / `amp` / `agy` 分别返回 `status` 和 `models`；
 模型下拉展示 `displayName`、提交原始 `id`，强度取自模型的 `efforts`。部分可用时仍展示返回的模型；
 目录不可用或请求失败时提示重试，不回退到打包时的预设。草稿或已保存的模型及强度即使不再出现在目录中，
 也会保留并标为「目录外」。目录不代表账号授权或模型执行已验证。
@@ -266,7 +266,7 @@ HTTP/RPC 仍只接收随机 ID。文件名片段须通过长度、解码与路�
 已解码的预览按文件链接 ID 保存在当前页面内存中（最多 32 个、估算 4 MiB），不随 Flow 状态版本失效。
 重新打开文件或点「重新读取」时，控制端读取 Worker 当前字节，用 SHA-256 内容标签（ETag）校验：未变时只返回 304，
 沿用上次预览；有变化则返回新内容。无权访问、文件已替换或 Worker 离线时显示错误，不用缓存代替成功响应。
-整页刷新会清空缓存，容量不足时先淘汰最久未用的预览。每次按实际响应流限制最多 512 KiB，空文件也可查看。
+整页刷新会清空缓存，容量不足时先淘汰最久未用的预览。每次按实际响应流限制最多 2 MiB，空文件也可查看。WAV 和 MP3 可手动播放，浏览器无法解码时仍可下载。
 超限时预览与同一 API 下载均不可用，不提示绕过限额。UTF-8 文本、Markdown、HTML 和 SVG
 默认按带行号的等宽转义源码分段显示（每段最多 8192 字符、200 行）。
 非空的 HTML（`.html`、`.htm`）、SVG（`.svg`）、Markdown（`.md`、`.markdown`）和 Mermaid（`.mmd`、`.mermaid`）可在工具栏切换「预览」和「查看源码」，切换时复用文件正文。

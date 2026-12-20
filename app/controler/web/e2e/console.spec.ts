@@ -2021,14 +2021,15 @@ test("open Flow overview follows its SSE events and resynchronizes on ready", as
   page,
   ui,
 }) => {
-  // Claims and start confirmations can change only the detail. A missed completion
-  // on reconnect must also replace the actions without unmounting the owner's draft.
+  // Upstream events can change only the explanation, even during the opening read.
+  const sibling = { ...flowItem({ id: 43 }), title: "另一个 Flow" };
   let selected: FlowDetail = flowItem({
-    action: "initial:running",
-    reason: "等待 Worker 确认开始",
-    next_condition: "等待执行确认",
+    state_version: 3,
+    action: "waiting_dependencies",
+    depends_on: [sibling.id],
+    reason: "等待核验共同基线",
+    next_condition: "等待核验通过",
   });
-  const sibling = { ...selected, id: 43, title: "另一个 Flow" };
   await mockFlows(page, () => [selected, sibling]);
   const { promise: opening, resolve: holdOpening } = deferred<Route>();
   await page.route("**/api/flows/42", holdOpening, { times: 1 });
@@ -2060,7 +2061,7 @@ test("open Flow overview follows its SSE events and resynchronizes on ready", as
   // Ready must leave the opening source sync alive while the projection advances.
   const delayed = await opening;
   const original = selected;
-  selected = { ...selected, state_version: 3, reason: "等待领取确认" };
+  selected = { ...selected, reason: "等待前置 #43 完成" };
   await send("ready", {});
   await expect(card).toContainText(selected.reason);
   expect(detailReads).toEqual([null, "false"]);
@@ -2094,9 +2095,15 @@ test("open Flow overview follows its SSE events and resynchronizes on ready", as
   await expect(card).toContainText(selected.reason);
   await expect(card).not.toContainText(original.reason);
 
+  selected = { ...selected, reason: "前置 #43 执行受阻" };
+  await send("flow.detail.v1", { flow_id: sibling.id, payload: {} });
+  await expect(card).toContainText(selected.reason);
+  expect(detailReads).toEqual([null, "false", "false"]);
+
   selected = {
     ...selected,
     state_version: 4,
+    action: "initial:running",
     reason: "初始编码正在执行",
     next_condition: "等待 Worker 返回执行结果",
   };
@@ -6339,7 +6346,7 @@ for (const width of [1440, 390]) {
         repo: created.repo,
         installation_id: 71,
         task_content: body,
-        coding_agent: "agy",
+        coding_agent: width === 390 ? "agy" : "codex-app-server",
       });
       await gate;
       return route.fulfill({ status: 201, json: created });
@@ -6399,10 +6406,13 @@ for (const width of [1440, 390]) {
       "Codex",
       "Amp",
       "Antigravity",
+      "Codex App Server",
     ]);
     await expect(form.option("Antigravity")).toBeVisible();
     await shot(page, `create-agent-open-${width}`);
-    await form.option("Antigravity").click();
+    await form
+      .option(width === 390 ? "Antigravity" : "Codex App Server")
+      .click();
     // Browser paste normally normalizes CRLF; the submitted string must retain the clipboard bytes.
     await content.evaluate((input, text) => {
       const clipboardData = new DataTransfer();
@@ -7053,6 +7063,24 @@ for (const width of [1440, 390]) {
       await reread.click();
       await expect(image).toHaveAttribute("src", /^data:image\/gif;base64,/);
       await expect(image).toHaveJSProperty("naturalWidth", 1);
+      // The same authenticated attachment can be a recording regardless of its filename.
+      png = Buffer.concat([
+        Buffer.from(
+          "52494646a43e000057415645666d74201000000001000100401f0000803e00000200100064617461803e0000",
+          "hex",
+        ),
+        Buffer.alloc(16000),
+      ]);
+      await reread.click();
+      const audio = panel.locator("audio");
+      await expect(audio).toHaveJSProperty("duration", 1);
+      await expect(audio).toHaveJSProperty("paused", true);
+      await audio.evaluate((node: HTMLAudioElement) => node.play());
+      await expect(audio).toHaveJSProperty("paused", false);
+      await expect(within(panel).link("下载原文件")).toHaveAttribute(
+        "href",
+        paths[1],
+      );
       png = Buffer.alloc(0);
       await reread.click();
       await expect(panel).toContainText("空文件");
@@ -7076,7 +7104,7 @@ for (const width of [1440, 390]) {
     await within(panel).button("重试读取").click();
     await expect(ui.fileSource).toBeVisible();
     await openFromConversation("超限", 5);
-    await expect(panel.getByRole("alert")).toContainText("512 KiB");
+    await expect(panel.getByRole("alert")).toContainText("2 MiB");
     await expect(download).toHaveCount(0);
     await openFromConversation("登录", 6);
     await expect(panel.getByRole("alert")).toContainText("登录已失效");

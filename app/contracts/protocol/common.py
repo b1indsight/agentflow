@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
-from typing import Annotated, ClassVar, Literal, Self, TypedDict
+from typing import Annotated, ClassVar, Literal, Self, TypedDict, get_args
 from uuid import UUID, uuid4, uuid5
 
 from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, model_validator
 
 from app.domain.models import PushCapability
 
-PROTOCOL_VERSION: Literal[58] = 58
+ProtocolVersion = Literal[59]
+PROTOCOL_VERSION: ProtocolVersion = get_args(ProtocolVersion)[0]
 
 
 MAX_PAYLOAD_ITEMS = 32
@@ -125,7 +126,7 @@ def _stable_id(parts: list[str | int]) -> MessageId:
 
 
 class MessageHeader(TypedDict):
-    protocol_version: Literal[58]
+    protocol_version: ProtocolVersion
     message_id: MessageId
     connection_epoch: str | None
     ack: bool

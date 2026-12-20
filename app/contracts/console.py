@@ -26,7 +26,9 @@ from app.domain.models import (
     CodingBackend,
     FlowState,
     WorkspaceDiff,
+    shared_model_settings,
 )
+from app.domain.prerequisites import BlockReason
 
 Phase = Literal["queued", "running", "review", "blocked", "archived"]
 
@@ -43,6 +45,7 @@ class UpdateSettingsRequest(ConsoleModel):
 
     @model_validator(mode="after")
     def _validate_model_settings(self) -> UpdateSettingsRequest:
+        self.models = shared_model_settings(self.models)
         amp = self.models.get("amp")
         if amp is not None:
             identifier = r"[A-Za-z0-9][A-Za-z0-9._-]*"
@@ -160,7 +163,26 @@ class AppendAgentTaskRequest(ConsoleModel):
         return self
 
 
+class DependencyBlock(ConsoleModel):
+    flow_id: int
+    reason: BlockReason
+
+
+class BaselineWait(ConsoleModel):
+    reason: Literal["checking", "branch_missing", "missing_merge", "verification_unavailable"]
+    missing_flow_ids: list[int] = Field(default_factory=list)
+
+
+class StartWait(ConsoleModel):
+    pending: list[int] = Field(default_factory=list)
+    blocked: list[DependencyBlock] = Field(default_factory=list)
+    baseline: BaselineWait | None = None
+
+
 class FlowSummary(ConsoleModel):
+    child_flow_ids: list[int] = Field(default_factory=list)
+    depends_on: list[int] = Field(default_factory=list)
+    start_wait: StartWait | None = None
     id: int
     repo: str
     issue_number: int | None

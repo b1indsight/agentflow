@@ -13,8 +13,10 @@ import { useAbortController } from "./hooks";
 import { SettingActions, SettingSelect } from "./SettingControls";
 import { SkillRepositorySetting } from "./SkillRepositorySetting";
 import { WorkerAgentSettings } from "./WorkerAgentSettings";
-import { codingAgents as agents, agentLabels as labels } from "./types";
+import { codingAgents, agentLabels as labels } from "./types";
 import type { CodingModelSettings, ModelCatalog } from "./types";
+
+const agents = codingAgents.filter((agent) => agent !== "codex-app-server");
 
 type Models = CodingModelSettings["models"];
 type Slot = "coding" | "utility";

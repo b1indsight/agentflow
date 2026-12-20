@@ -10,6 +10,8 @@
 
 - 控制台侧栏和 Inbox 用透明的圆角线框立方体显示任务状态。进行中时立方体水平自转，切换阶段时任务行在可见分组之间滑动。开启减少动态效果后直接更新状态。
 
+- Codex 历史按过滤后的有效内容计量，支持播放和下载内嵌 WAV、MP3。Worker 文件读取、预览和下载上限提高到 2 MiB。
+
 - 会话输入区的添加图片和发送图标与快捷键提示同色。文件页签的关闭图标和差异标题的折叠箭头跟随各自文件名的颜色。
 
 - 修复点击文件链接时查看器加载或渲染失败导致的整页白屏。错误提示只显示在对应文件页签，仍可切回会话继续编辑草稿。
@@ -17,6 +19,8 @@
 - 控制台统一搜索框、选择器和图文按钮的可见留白。新建 Flow 的标题、提示和编辑区对齐，设置页选项垂直居中，文件工具栏两端按文字和图标轮廓对齐。
 
 - 按职责合并协议、GitHub 反馈、评审与修订恢复、会话和工作区等测试，保留重试与重放各自的断言。重写[架构说明](docs/architecture/overview.md)、[功能走查](docs/feature-walkthroughs/first-delivery.md)和[测试索引](docs/plan/test-consolidation.md)，补充可运行的验证示例。
+
+- [Flow 首次启动依赖](docs/feature-walkthroughs/first-delivery.md#提前创建有前置依赖的-flow)支持通过 `create_flow(depends_on=[...])` 提前拿到任务 ID。`create_flow` 和 `fork_flow` 都将新任务登记到调用方的子项列表。调度服务与控制端的恢复任务共用定时循环，收到变更通知可提前复查。调度服务每轮按依赖图拓扑排序，等待全部前置成功、确认共同基线后自动排队。控制台和 MCP 搜索独立计算等待原因，与调度共用前置判定规则，查询不会触发派发。启动依赖随 Flow 存入 `depends_on TEXT[]`，接口仍使用整数 ID。首次放行依据该 Flow 的历史 INITIAL 作业判断，已放行的任务重开时无需再等前置。控制端和 Worker 需一同升级到协议 v59。
 
 - 编码 Agent 可用 `get_flow_info` 查询同仓 Flow 的工作分支与合并权限，用 [`merge_pr` 合并审阅过的版本](docs/feature-walkthroughs/continuation.md#合并指向工作分支的-pr)。本地同步由 Agent 负责。查询和合并分别使用独立的请求与响应，Controller 与 Worker 需配套升级至协议 v58。
 

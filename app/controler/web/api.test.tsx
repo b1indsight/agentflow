@@ -41,6 +41,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   });
   const events = subscribeFlowEvents({
     openFlowId: () => open,
+    isWaitingFor: (id) => open === 7 && id === 8,
     refreshList: () => snapshots++,
     invalidateList: (id) => invalidations.push(id),
     onUsage: (snapshot) => {
@@ -65,7 +66,8 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   open = 7;
   send("flow.detail.v1", 42, {});
   send("flow.detail.v1", 7, {});
-  assert.deepEqual(invalidations, [7, 42, undefined, undefined]);
+  send("flow.detail.v1", 8, {});
+  assert.deepEqual(invalidations, [7, 42, undefined, undefined, undefined]);
   const window = {
     used_percent: 5,
     window_minutes: 300,
@@ -107,6 +109,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   assert.deepEqual(usage, [5, 5, 5, 5, undefined]);
   assert.deepEqual(totals, [10, 10, 10, 20, undefined]);
   assert.deepEqual(reads, [
+    "/api/flows/7?sync=false",
     "/api/flows/7?sync=false",
     "/api/flows/7?sync=false",
   ]);
