@@ -86,6 +86,16 @@ class NotificationStore(LeaseStore):
             (state, reason, timedelta(seconds=delay), item.request_id, item.claim_token), model=Notification,
         )
 
+    def queued_reviews(self, requests: list[str]) -> list[Notification]:
+        return self._db.all(
+            "SELECT * FROM notify WHERE event_type='pr_review' AND state='queued'"
+            " AND request_id=ANY(%s::uuid[]) FOR UPDATE", (requests,), model=Notification,
+        )
+
+    def expire(self, item: Notification) -> None:
+        self._db.exec("UPDATE notify SET state='failed',reason='review_expired'"
+                      " WHERE request_id=%s AND state='queued'", (item.request_id,))
+
     def activated(self, requests: list[str]) -> None:
         self._db.exec(
             "UPDATE notify SET state='active' WHERE request_id=ANY(%s::uuid[]) AND state='queued'", (requests,),

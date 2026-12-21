@@ -1,0 +1,171 @@
+"""Review requests across two real assignments and a simulated GitHub PR."""
+
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.contracts.protocol.common import ExecutionIdentity, call_header
+from app.contracts.protocol.tools import CreateFlow, FlowToolArguments, FlowToolRequest, OpenPR
+from app.contracts.result_models import ResultPending
+from app.controler.events.notifications import NotificationConsumer
+from app.domain.models import FlowState, JobState, VcsKind
+from app.github import GitHubError, GitHubErrorKind, merges
+from tests.github import RecordingGitHub
+from tests.test_coordinator import (
+    apply_result,
+    claim_coding,
+    coordinator,
+    finish_initial,
+    finish_naming_and_claim,
+)
+from tests.test_revision_delivery import revision_output, verified_result
+from tests.workspace_fixtures import register_worker, report_settled
+
+
+@pytest.mark.parametrize("ref", ["alice", "flow:0", "user:"])
+def test_review_identity(ref):
+    with pytest.raises(ValueError):
+        OpenPR(title="PR", body="", review_recipients=[ref])
+
+
+@pytest.fixture
+async def delegated(store, service, recording_resources, request):
+    github = RecordingGitHub()
+    github.refs = {"main": "a" * 40}
+    subject = coordinator(store, github)
+    subject.results.settings.reviewer_logins = {"user:alice": "alice-gh"}
+    parent = service.create_flow("owner/repo", None, 42, task_content="Export")
+    for worker in ("worker-a", "worker-b"):
+        register_worker(store, worker, repo=parent.repo, epoch="epoch")
+    a = await claim_coding(store, subject)
+    assert store.assignments.start_assignment(a.id, a.attempt_id, "worker-a", "token", "epoch")
+    subject.mark_started(a, "worker-a")
+    task = subject.load_coding_task(a)
+    base = "unowned" if getattr(request, "param", None) == "unowned" else task.branch
+    github.refs[base] = "b" * 40
+    create = CreateFlow(task_content="CSV", base_branch=base, notify=[])
+    child_id = subject.tools.create_flow(
+        create.to_call(ExecutionIdentity(job_id=a.id, assignment_token="token")),
+        worker_id="worker-a", connection_epoch="epoch",
+    )
+    initial = await finish_initial(store, subject, worker="worker-b")
+    b = await finish_naming_and_claim(store, subject, initial, "worker-b", "token", "epoch", branch="fix/csv")
+    assert store.assignments.start_assignment(b.id, b.attempt_id, "worker-b", "token", "epoch")
+    subject.mark_started(b, "worker-b")
+    child = subject.load_coding_task(b)
+    github.refs[child.branch] = "abc123"
+    other = store.flows.create_flow(parent.repo, 42, 42)
+    assert b.flow_id == child_id
+    return subject, github, a, b, other
+
+
+async def deliver(store, delegated, monkeypatch, *, selection=None, default="main", retry=False):
+    subject, github, _, b, _ = delegated
+    child = subject.load_coding_task(b)
+    child_id, base = child.flow_id, child.base_branch
+    db = store.database
+    args = {"title": "CSV", "body": "Quotes"}
+    if selection is not None:
+        args["review_recipients"] = selection
+    request = FlowToolRequest(**call_header(), method="flow.open_pr", arguments=FlowToolArguments(
+        job_id=b.id, flow_id=child_id, attempt_id=b.attempt_id, assignment_token="token",
+        call_id="csv", arguments=args, vcs_backend=VcsKind.GIT, branch=child.branch,
+        commit_sha="abc123", remote_sha="abc123",
+    ))
+    receipt = await subject.tools.execute(request, worker_id="worker-b", connection_epoch="epoch")
+    assert receipt.result and not db.scalar("SELECT count(*) FROM notify")
+    remote = merges.Destination(
+        repo_id="R", default=default, method="merge", target_sha="b" * 40,
+        pr=merges.IncomingPR(node_id="PR", number=17, base_ref=base, base_sha="b" * 40, head_ref=child.branch,
+                             head_sha="abc123", state="OPEN", draft=False, checks="PENDING", mergeability="UNKNOWN",
+                             merged_at=None, merge_sha=None),
+    )
+    monkeypatch.setattr(merges, "incoming", AsyncMock(return_value=remote))
+    result = verified_result(child, delivery_receipt=receipt.result, session_id="b", commit_sha="abc123", remote_sha="abc123")
+    if retry:
+        merges.incoming.side_effect = [GitHubError(GitHubErrorKind.TRANSIENT, "read"), remote, remote]
+        with pytest.raises(ResultPending):
+            await apply_result(subject, b, result)
+        assert not db.scalar("SELECT count(*) FROM notify")
+        db.exec("UPDATE jobs SET verify_next_at=now() WHERE id=%s", (b.id,))
+    else:
+        assert await apply_result(subject, b, result) == JobState.DONE
+    assert await subject.results.apply(b.id) == JobState.DONE
+    assert store.flows.get_flow(child_id).state == FlowState.REVIEW
+    assert github.labels[-1] == ["flow:in-review"]
+    return remote
+
+
+@pytest.mark.parametrize("selection,logins", [
+    ([], []), (["user:alice"], [["alice-gh"]]), (["third"], []),
+    (["third", "user:alice", "third"], [["alice-gh"]]), (["user:unknown"], []),
+])
+async def test_explicit_reviewers_replace_defaults(store, delegated, monkeypatch, selection, logins):
+    _, github, _, _, other = delegated
+    refs = [f"flow:{other.id}" if r == "third" else r for r in selection]
+    await deliver(store, delegated, monkeypatch, selection=refs)
+    assert github.review_requests == logins
+    await NotificationConsumer(store.database, lambda: "user:alice", github).sweep_reviews()
+    expected = {"user:alice": "published", "user:unknown": "failed", f"flow:{other.id}": "queued"}
+    rows = store.database.all("SELECT recipient,state FROM notify")
+    assert {r["recipient"]: r["state"] for r in rows} == {r: expected[r] for r in refs}
+
+
+async def test_explicit_review_never_moves_to_replacement_attempt(store, service, delegated, monkeypatch):
+    _, github, _, _, other = delegated
+    await deliver(store, delegated, monkeypatch, selection=[f"flow:{other.id}"])
+    service.cancel(other)
+    service.resume(other, expected_attempt_id=other.required_attempt_id)
+    await NotificationConsumer(store.database, lambda: None, github).sweep_reviews()
+    assert store.database.scalar("SELECT state FROM notify") == "failed"
+    assert not store.jobs.list_jobs(other.id)[-1].payload.get("notification")
+
+
+@pytest.mark.parametrize("delegated", ["unowned", "ambiguous", "default"], indirect=True)
+async def test_no_unique_work_branch(store, delegated, monkeypatch, request):
+    subject, github, a, _, other = delegated
+    branch = subject.load_coding_task(a).branch
+    mode = request.node.callspec.params["delegated"]
+    if mode == "ambiguous":
+        store.attempts.bind_delivery(other.required_attempt_id, branch)
+    await deliver(store, delegated, monkeypatch, default=branch if mode == "default" else "main")
+    assert github.review_requests == [["carol"]]
+    assert not store.database.scalar("SELECT count(*) FROM notify")
+
+
+@pytest.mark.parametrize("mode", ["auto", "retarget", "expired", "retry"])
+async def test_pr_review(store, service, delegated, monkeypatch, mode):
+    subject, github, a, b, _ = delegated
+    task = subject.load_coding_task(a)
+    child_id, base = b.flow_id, task.branch
+    db = store.database
+    remote = await deliver(store, delegated, monkeypatch, retry=mode == "retry")
+    assert github.review_requests == [["carol"]]
+    if mode == "retarget":
+        remote.pr.base_ref = "main"
+    consumer = NotificationConsumer(db, lambda: None, github)
+    await consumer.sweep_reviews()
+    await consumer.sweep_reviews()
+    rows = db.all("SELECT recipient,state FROM notify")
+    if mode == "retarget":
+        assert rows == [{"recipient": f"flow:{a.flow_id}", "state": "failed"}]
+        return
+    assert rows == [{"recipient": f"flow:{a.flow_id}", "state": "queued"}]
+    if mode == "expired":
+        delivery = store.attempts.get_delivery(child_id)
+        delivery.head_sha = "new"
+        store.attempts.update_delivery(delivery)
+    waiting = verified_result(task, session_id="a", input_request="Waiting",
+                              output=revision_output(finish={"message": "Waiting", "notify": []}))
+    assert await apply_result(subject, a, waiting) == JobState.DONE
+    report_settled(store, a.id, epoch="epoch")
+    db.exec("UPDATE jobs SET payload=payload-'activate_after' WHERE payload ? 'activate_after'")
+    service.dispatch_pending_inputs()
+    review = store.assignments.assign_job("worker-a", "review", "epoch")
+    if mode == "expired":
+        assert review is None and db.scalar("SELECT state FROM notify") == "failed"
+        return
+    activated = subject.load_coding_task(review)
+    assert activated.turn.source == f"flow:{child_id}" and activated.turn.notify == []
+    assert "abc123" in activated.task_content and base in activated.task_content and "pull/17" in activated.task_content
+    assert db.scalar("SELECT state FROM notify") == "active"

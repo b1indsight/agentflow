@@ -28,6 +28,7 @@ from app.contracts.protocol.tools import (
     GetFlowInfo,
     MergeOutcome,
     MergePR,
+    OpenPR,
     ReadFile,
     RegisterFile,
     ShareFile,
@@ -163,11 +164,7 @@ class WorkerMCP:
             tools = [{
                 "name": "open_pr",
                 "description": "Verify the pushed Flow branch and open or reuse its pull request.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {"title": {"type": "string"}, "body": {"type": "string"}},
-                    "required": ["title", "body"], "additionalProperties": False,
-                },
+                "inputSchema": OpenPR.model_json_schema(),
             }, {
                 "name": "register_file",
                 "description": "Register a non-code workspace file (relative path, up to 2 MiB). Pass file_ref "
@@ -274,9 +271,7 @@ class WorkerMCP:
                 "structuredContent": data}
 
     async def _complete(self, arguments: object) -> dict:
-        if (not isinstance(arguments, dict) or set(arguments) != {"title", "body"}
-                or any(not isinstance(value, str) for value in arguments.values())):
-            raise ValueError("invalid completion tool arguments")
+        arguments = OpenPR.model_validate(arguments).model_dump(exclude_unset=True)
         try:
             async with self._delivery_lock:
                 outcome = await verify_pushed_outcome(self.vcs_context)

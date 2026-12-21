@@ -263,6 +263,12 @@ class JobStore(Repository):
             return None
         return job
 
+    def retire_input(self, job: Job) -> None:
+        self._db.exec(
+            "UPDATE jobs SET state='done',result_applied_at=now(),updated_at=now()"
+            " WHERE id=%s AND state='queued' AND payload ? 'awaiting_turn'", (job.id,),
+        )
+
     def activate_turn(self, flow: Flow, job: Job, payload: dict) -> None:
         """Bind the queued browser request once its predecessor has settled, under the Flow lock."""
         self._db.exec("UPDATE jobs SET payload=%s,updated_at=%s WHERE id=%s",

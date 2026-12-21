@@ -415,7 +415,9 @@ class ResultEffects:
                 # Include completed reviews since dispatch so recovery does not request them again.
                 pull_request = PullRequest(repository, number)
                 satisfied = await pull_request.fetch_reviewers(since=(record.dispatched_at or self.database.now()).replace(microsecond=0))
-                missing = sorted(set(effect.reviewers) - satisfied)
+                seen = {login.casefold() for login in satisfied}
+                missing = sorted({login.casefold(): login for login in effect.reviewers
+                                  if login.casefold() not in seen}.values())
                 if missing:
                     if record.dispatched_at is not None:
                         raise ResultPending(

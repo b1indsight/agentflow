@@ -147,6 +147,15 @@ class AttemptStore(Repository):
             row_factory=_DELIVERY_ROW,
         )
 
+    def branch_owners(self, repo: str, branch: str) -> list[Flow]:
+        """Two matches suffice to rule out unique ownership."""
+        return self._db.all(
+            "SELECT f.* FROM flows f JOIN attempts a ON a.id=f.current_attempt_id AND a.flow_id=f.id"
+            " WHERE lower(f.repo)=lower(%s) AND a.delivery_branch=%s AND NOT f.history_only"
+            " AND f.archive_reason IS NULL AND f.state NOT IN ('archived','finalizing') LIMIT 2",
+            (repo, branch), model=Flow,
+        )
+
     def get_delivery_by_pr(self, repo: str, pr_number: int) -> FlowDelivery | None:
         """Find the original delivery even if the flow has since selected a new attempt."""
         rows = self._db.all(
@@ -163,10 +172,10 @@ class AttemptStore(Repository):
         updated = self._db.exec(
             "UPDATE attempts SET delivery_base_branch=%s,delivery_state=%s,"
             " delivery_pr_number=%s,delivery_url=%s,delivery_head_sha=%s,delivery_title=%s,delivery_body=%s,"
-            " delivery_merged_at=%s,delivery_merge_commit_sha=%s,delivery_version=%s,delivery_updated_at=%s"
+            " delivery_review_recipients=%s,delivery_merged_at=%s,delivery_merge_commit_sha=%s,delivery_version=%s,delivery_updated_at=%s"
             " WHERE id=%s AND flow_id=%s AND delivery_branch=%s",
             (delivery.base_branch, delivery.state, delivery.pr_number, delivery.url, delivery.head_sha,
-             delivery.title, delivery.body, delivery.merged_at, delivery.merge_commit_sha, delivery.version,
+             delivery.title, delivery.body, delivery.review_recipients, delivery.merged_at, delivery.merge_commit_sha, delivery.version,
              delivery.updated_at, delivery.attempt_id, delivery.flow_id, delivery.branch),
         )
         if updated != 1:

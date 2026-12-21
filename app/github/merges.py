@@ -52,6 +52,10 @@ class Destination(BaseModel):
     target_sha: str | None
     pr: IncomingPR | None
 
+    def targets(self, branch: str) -> bool:
+        return bool(self.pr and self.pr.head_ref and self.pr.head_ref != branch
+                    and self.pr.base_ref == branch and self.pr.base_sha == self.target_sha)
+
 
 def _read_pr(node: dict[str, Any], repo: dict[str, Any]) -> IncomingPR | None:
     source = node["headRepository"]

@@ -26,6 +26,15 @@ from app.domain.models import VcsKind
 from app.domain.vcs import CommitSha
 
 
+class OpenPR(ProtocolModel):
+    title: str
+    body: str
+    review_recipients: list[IdentityRef] | None = Field(
+        default=None, description="Omit for configured reviewers and the target branch Flow. "
+        "A list replaces both defaults. [] disables requests. Review grants no merge rights.",
+    )
+
+
 class FlowToolArguments(ExecutionIdentity):
     flow_id: int
     attempt_id: int

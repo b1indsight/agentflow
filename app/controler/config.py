@@ -51,6 +51,8 @@ class ServerSettings(BaseSettings):
     trigger_label: str = "flow"
     allowlist: Annotated[list[str], NoDecode] = Field(default_factory=list)
     reviewers: Annotated[list[str], NoDecode] = Field(default_factory=list)
+    reviewer_logins: dict[Annotated[str, Field(pattern=r"^user:\S+$")],
+                          Annotated[str, Field(pattern="^[A-Za-z0-9][A-Za-z0-9-]*$")]] = Field(default_factory=dict)
     in_review_label: str = "flow:in-review"
     done_label: str = "flow:done"
     projects: dict[str, ProjectConfig] = Field(default_factory=dict)

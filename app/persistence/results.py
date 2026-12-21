@@ -56,7 +56,9 @@ class ResultStore(Repository):
             raise ValueError("result plan belongs to another Attempt")
         return plan
 
-    def defer_verification(self, job: Job, error: GitHubError, *, deadline: datetime | None = None) -> bool:
+    def defer_verification(
+        self, job: Job, error: GitHubError, *, deadline: datetime | None = None, prepared: bool = False,
+    ) -> bool:
         """Persist the next allowed read. Return False if it would exceed the retry window."""
         assert job.flow_id is not None
         with self._db.transaction() as tx:
@@ -64,7 +66,7 @@ class ResultStore(Repository):
             current = tx.lock_job(job.id)
             if (current is None or current.result_digest != job.result_digest
                     or current.result_applied_at is not None
-                    or (job.continues_pr and ResultStore(tx).get_plan(job.id) is not None)):
+                    or (job.continues_pr and not prepared and ResultStore(tx).get_plan(job.id) is not None)):
                 return True
             failures = current.verify_failures + 1
             now = tx.now()

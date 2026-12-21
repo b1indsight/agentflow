@@ -360,6 +360,8 @@ BASE_BRANCH_UPGRADE = (
 
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
+    ("attempts", "delivery_review_recipients"):
+        "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS delivery_review_recipients TEXT[]",
     ("worker_file_links", "owner"): "ALTER TABLE worker_file_links ADD COLUMN IF NOT EXISTS owner JSONB",
     ("runtime_settings", "max_unarchived_flows"): (
         "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS max_unarchived_flows"
