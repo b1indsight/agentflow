@@ -239,7 +239,7 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
         assert not path.is_absolute()
         assert backend == "codex" and session_id == SESSION
         file_id = await worker._agents[backend].register_file(path, worker.files, session_id=session_id)
-        registered.append(worker.files.store.lookup(file_id)[1]["path"])
+        registered.append(worker.files._lookup(file_id)[1]["path"])
         return LINK
 
     monkeypatch.setattr(worker, "register_file", register)

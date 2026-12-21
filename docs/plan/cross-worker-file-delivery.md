@@ -68,7 +68,7 @@ flow.share_file(file_ref=ref, target_flow_id=42, revoke=True)
 
 1. 三个工具都沿用任务专属 Bearer 和当前 Session。Controller 扩展[现有编码工作区校验](../../app/controler/workers/flow/service.py)到所有文件工具请求，核对已启动的当前 Attempt、Job、assignment token、连接 epoch、租约、停止状态及未释放的 Worker、工作区和代次。拒绝恢复中或已失效的调用。Agent 无权指定源 Worker、所属 Flow 或代次。
 2. A 从当前绑定取得工作区根目录。登记和读取都在防止工作区释放或复用的锁内重新验证目录身份、Flow、仓库、槽位和 generation，拒绝准备中的槽位。拒绝绝对路径、上跳、VCS 元数据、外部 URL 和附件后端。以根目录描述符逐级打开，禁止跟随任何一级符号链接，拒绝多硬链接文件。复用[本地文件检查](../../app/worker/transfer.py)，对实际打开的描述符检查普通文件、设备、inode 和大小，避免校验后重新按路径打开。
-3. 复用 SQLite `FileLinks`，把 Agent 用途、绑定和文件身份一起纳入来源及去重键。相同绑定和身份重试可复用句柄，换代必须产生新句柄。Controller 复用 `FileLinkStore` 的随机 link_id 作为 file_ref，在 `worker_file_links` 上增加可空的 Agent 归属信息（安装、仓库、Flow、Attempt、工作区、代次），与已认证的 worker_id 和 file_id 一起原子登记。归属从服务端当前分配推导，重复登记不得改绑旧记录。
+3. 复用 SQLite 的 `file_links` 表，把 Agent 用途、绑定和文件身份一起纳入来源及去重键。相同绑定和身份重试可复用句柄，换代必须产生新句柄。Controller 复用 `FileLinkStore` 的随机 link_id 作为 file_ref，在 `worker_file_links` 上增加可空的 Agent 归属信息（安装、仓库、Flow、Attempt、工作区、代次），与已认证的 worker_id 和 file_id 一起原子登记。归属从服务端当前分配推导，重复登记不得改绑旧记录。
 
 ### 跨仓授权与撤销
 

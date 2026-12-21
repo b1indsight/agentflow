@@ -22,7 +22,6 @@ from app.worker.agents.codex import CodexAgent
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
-from app.worker.state.database import FileLinks
 from app.worker.transfer import WorkerFileService
 from app.worker.transport.state import WorkerStateCallbacks
 from tests.access import AccessIssuer
@@ -181,8 +180,8 @@ async def test_slow_file_io_and_late_replies_do_not_interrupt_execution(
     async with remote_connection(runtime, worker):
         await asyncio.wait_for(executing.wait(), 10)
         link = await worker.register_file(path)
-        target = runtime.files.store if operation == "register" else worker.files.store
-        method = "register" if operation == "register" else "lookup"
+        target = runtime.files.store if operation == "register" else worker.files
+        method = "register" if operation == "register" else "_lookup"
         original = getattr(target, method)
 
         def slow(*args):
@@ -258,7 +257,7 @@ async def test_links_reject_file_substitution_and_growth(tmp_path, agent_type):
     handle = await agent.register_file(path, files)
     other = AmpCodingAgent() if agent_type is CodexAgent else CodexAgent()
     assert await other.register_file(path, files) == handle
-    owner, _ = FileLinks(root).lookup(handle)
+    owner, _ = files._lookup(handle)
     assert owner == agent.backend
     restarted = WorkerRuntime(WorkerSettings(
         worker_id="worker", worker_token=SecretStr("secret"), worker_root=root,
@@ -344,7 +343,7 @@ async def test_amp_download_is_lazy_private_ephemeral_and_restartable(server_run
         link = await worker.register_file(source.url, backend="amp")
         assert await worker.register_file(AMP_ATTACHMENT, backend="amp") == link
         handle = await AmpCodingAgent().register_file(source.url, worker.files)
-        assert worker.files.store.lookup(handle)[0] == "amp"
+        assert worker.files._lookup(handle)[0] == "amp"
         assert downloads == []
         assert (await http.get(link, headers={"cf-access-jwt-assertion": "invalid"})).status_code == 401
         assert downloads == []

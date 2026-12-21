@@ -163,7 +163,7 @@ uv run pytest -q -rs tests/test_boundaries.py tests/test_workflow_transactions.p
 
 ## Agent 文件读取
 
-[WorkerFileService](../../app/worker/transfer.py) 通过构造参数取得 Worker 根目录、工作区管理器的获取函数。服务独占本地文件注册表的访问，无需启动 Runtime 或建立连接即可执行本地文件操作。
+[WorkerFileService](../../app/worker/transfer.py) 在 SQLite 的 `file_links` 表中登记文件来源、生成句柄、去重和查询。建表、迁移和事务由[数据库模块](../../app/worker/state/database.py)负责。文件服务可在没有 Runtime 和网络连接的情况下执行本地文件操作。
 
 | 服务方法 | 输入和职责 |
 | --- | --- |

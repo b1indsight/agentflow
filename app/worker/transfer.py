@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import sqlite3
 import stat
 from collections.abc import Awaitable, Callable
 from contextlib import ExitStack
@@ -11,14 +13,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.contracts.protocol.tools import ShareFile, ShareOutcome
 from app.domain.models import WorkspaceBinding
 from app.worker.errors import VcsVerificationError
-from app.worker.state.database import FileLinks
+from app.worker.state.database import transaction
 from app.worker.workspace.workspaces import RepositoryWorkspaces
+
+_FILE_SOURCE = TypeAdapter(dict[str, JsonValue])
 
 
 def resolve_session_file(directory: Path, relative: Path) -> Path:
@@ -120,14 +124,6 @@ async def _operate[T](pool: RepositoryWorkspaces, binding: WorkspaceBinding, ope
         raise FileFailure("file_unreadable") from None
 
 
-def _register_workspace(root: int, files: FileLinks, binding: WorkspaceBinding, attempt_id: int, path: str) -> str:
-    if "://" in path:
-        raise FileFailure("file_unreadable")
-    identity, _ = _read_workspace(root, Path(path))
-    record = RegisteredFile(binding=binding, attempt_id=attempt_id, file=identity)
-    return files.register("workspace", record.model_dump(mode="json"))
-
-
 @dataclass(frozen=True)
 class WorkspaceAccess:
     binding: WorkspaceBinding
@@ -151,7 +147,34 @@ class WorkerFileService:
 
     def __init__(self, root: Path, workspaces: Callable[[], RepositoryWorkspaces]) -> None:
         self._workspaces = workspaces
-        self.store = FileLinks(root)
+        self._root = root
+
+    def _register_source(self, backend: str, source: dict[str, JsonValue]) -> str:
+        """Reuse the original handle across backends, including imported registrations."""
+        key = json.dumps(source, sort_keys=True)
+        try:
+            with transaction(self._root, write=True) as db:
+                row = db.execute("SELECT handle FROM file_links WHERE source=? LIMIT 1", (key,)).fetchone()
+                if row:
+                    return row[0]
+                handle = uuid4().hex
+                db.execute("INSERT INTO file_links VALUES (?, ?, ?)", (handle, backend, key))
+                return handle
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            raise FileFailure("file_unreadable") from None
+
+    def _lookup(self, handle: str) -> tuple[str, dict[str, JsonValue]]:
+        try:
+            with transaction(self._root) as db:
+                row = db.execute("SELECT backend, source FROM file_links WHERE handle=?", (handle,)).fetchone()
+                if row is None:
+                    raise FileFailure("file_not_found")
+                backend, source = row
+                if not isinstance(backend, str):
+                    raise FileFailure("file_unreadable")
+                return backend, _FILE_SOURCE.validate_json(source)
+        except (OSError, ValueError, RuntimeError, sqlite3.Error):
+            raise FileFailure("file_unreadable") from None
 
     async def register(
         self, source: Path | dict[str, JsonValue] | str, owner: str | WorkspaceAccess,
@@ -162,12 +185,19 @@ class WorkerFileService:
                 raise FileFailure("file_unreadable")
             return await _operate(
                 self._workspaces(), owner.binding,
-                lambda root: _register_workspace(root, self.store, owner.binding, owner.attempt_id, source),
+                lambda root: self._register_workspace(root, owner, source),
                 active=owner.active,
             )
         if isinstance(source, str):
             raise FileFailure("file_unreadable")
         return await asyncio.to_thread(self._register_console, source, owner)
+
+    def _register_workspace(self, root: int, access: WorkspaceAccess, path: str) -> str:
+        if "://" in path:
+            raise FileFailure("file_unreadable")
+        identity, _ = _read_workspace(root, Path(path))
+        record = RegisteredFile(binding=access.binding, attempt_id=access.attempt_id, file=identity)
+        return self._register_source("workspace", record.model_dump(mode="json"))
 
     def _register_console(self, source: Path | dict[str, JsonValue], backend: str) -> str:
         try:
@@ -176,7 +206,7 @@ class WorkerFileService:
                 record = identity.model_dump(mode="json")
             else:
                 record = source
-            return self.store.register(backend, record)
+            return self._register_source(backend, record)
         except FileNotFoundError:
             raise FileFailure("file_not_found") from None
         except (OSError, ValueError, RuntimeError):
@@ -187,7 +217,7 @@ class WorkerFileService:
         read_console: Callable[[str, dict[str, JsonValue]], Awaitable[bytes]] | None = None,
     ) -> bytes:
         """Serve the Controller using the recorded backend, never a caller-supplied path."""
-        backend, source = await asyncio.to_thread(self.store.lookup, handle)
+        backend, source = await asyncio.to_thread(self._lookup, handle)
         try:
             if binding is not None:
                 if backend != "workspace":
