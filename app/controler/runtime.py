@@ -94,7 +94,7 @@ class ServerRuntime:
             database=database,
         )
         self.conversations = ConversationService(conversations, database=database)
-        self.files = FileService(self.gateway, database=database)
+        self.files = FileService(self.gateway, database=database, rules=settings.file_share_rules)
         self.console = ConsoleSynchronizer(github, self.conversations, database=database)
         self.webhooks = WebhookConsumer(
             self.settings,

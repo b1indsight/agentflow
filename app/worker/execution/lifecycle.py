@@ -38,6 +38,7 @@ from app.contracts.protocol.tools import (
     MergePR,
     ReadFile,
     RegisterFile,
+    ShareFile,
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import JobState
@@ -85,7 +86,7 @@ class WorkerExecution:
         info: Callable[[ExecutionIdentity, GetFlowInfo], Awaitable[FlowInfo]] | None = None,
         merge: Callable[[ExecutionIdentity, MergePR], Awaitable[MergeOutcome]] | None = None,
         command: Callable[[ExecutionIdentity, FlowCommand], Awaitable[FlowCommandOutcome]] | None = None,
-        transfer: Callable[[ExecutionIdentity, ReadFile | RegisterFile], Awaitable[dict[str, object]]] | None = None,
+        transfer: Callable[[ExecutionIdentity, ReadFile | RegisterFile | ShareFile], Awaitable[dict[str, object]]] | None = None,
         history: Callable[[ExecutionIdentity, FlowHistoryQuery], Awaitable[FlowHistoryPage]] | None = None,
         search: Callable[[ExecutionIdentity, FlowSearchQuery], Awaitable[FlowSearchPage]] | None = None,
     ) -> None:
@@ -296,7 +297,7 @@ class WorkerExecution:
             raise WorkerProtocolError("result acknowledgement does not match terminal journal")
         self.state.acknowledge(accepted.job_id, JobState(accepted.state))
 
-    async def transfer_file(self, query: ReadFile | RegisterFile) -> dict[str, object]:
+    async def transfer_file(self, query: ReadFile | RegisterFile | ShareFile) -> dict[str, object]:
         return await self._live_call(self._transfer, query)
 
     async def read_flow_history(self, query: FlowHistoryQuery) -> FlowHistoryPage:

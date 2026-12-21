@@ -76,6 +76,9 @@ from app.contracts.protocol.tools import (
     RegisterFile,
     RegisterFileCall,
     RegisterFileResult,
+    ShareFile,
+    ShareFileCall,
+    ShareFileResult,
 )
 from app.contracts.protocol.workspace import RenewPushCredential, RenewPushCredentialResult
 from app.contracts.validation import parse_server_input
@@ -537,11 +540,16 @@ class WorkerRuntime:
             raise VcsVerificationError("capability", "push credential renewal denied")
         return response.secret
 
-    async def _transfer_file(self, identity: ExecutionIdentity, query: ReadFile | RegisterFile) -> dict[str, object]:
+    async def _transfer_file(self, identity: ExecutionIdentity, query: ReadFile | RegisterFile | ShareFile) -> dict[str, object]:
         execution = self.lookup_execution(identity.job_id, identity.assignment_token)
         assignment = execution.lease() if execution else None
         if not execution or not assignment or not isinstance(assignment.task, CodingTask):
             raise WorkerProtocolError("inactive coding assignment")
+        if isinstance(query, ShareFile):
+            share = ShareFileCall(**call_header(), arguments=identity, method="flow.share_file", query=query)
+            shared = await self._flow_request(share, ShareFileResult)
+            assert shared.outcome is not None
+            return shared.outcome.model_dump(exclude_none=True)
         binding = assignment.binding
         attempt = assignment.task.attempt_id
         try:
@@ -604,7 +612,7 @@ class WorkerRuntime:
         return response.result
 
     async def _flow_request[R: (
-        ReadFileResult, RegisterFileResult, FlowSearchResult, FlowHistoryResult, FlowInfoResult, FlowCommandResult, MergeResult,
+        ShareFileResult, ReadFileResult, RegisterFileResult, FlowSearchResult, FlowHistoryResult, FlowInfoResult, FlowCommandResult, MergeResult,
     )](
         self, call: FlowCall, reply_type: type[R],
     ) -> R:

@@ -7,10 +7,20 @@ import re
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app.github import ProjectConfig
+
+RepositoryName = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
+
+
+class FileShareRule(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    installation_id: int = Field(strict=True, gt=0)
+    source: RepositoryName
+    target: RepositoryName
 
 
 class ServerSettings(BaseSettings):
@@ -37,6 +47,7 @@ class ServerSettings(BaseSettings):
     github_webhook_secret: str = ""
     github_request_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
 
+    file_share_rules: tuple[FileShareRule, ...] = ()
     trigger_label: str = "flow"
     allowlist: Annotated[list[str], NoDecode] = Field(default_factory=list)
     reviewers: Annotated[list[str], NoDecode] = Field(default_factory=list)

@@ -446,6 +446,16 @@ CREATE TABLE IF NOT EXISTS worker_identities (
 );
 """
 
+FILE_GRANTS = """
+CREATE TABLE IF NOT EXISTS worker_file_grants (
+  link_id TEXT NOT NULL REFERENCES worker_file_links(link_id) ON DELETE CASCADE,
+  target_flow_id BIGINT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+  target_repo TEXT NOT NULL,
+  target_attempt_id BIGINT NOT NULL,
+  PRIMARY KEY (link_id, target_flow_id)
+);
+"""
+
 MERGE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS pr_merge_writes (
  repo_id TEXT NOT NULL, number INTEGER NOT NULL, request_id TEXT NOT NULL UNIQUE,
@@ -459,6 +469,7 @@ JOB_FLOW_KIND_INDEX = "CREATE INDEX IF NOT EXISTS ix_jobs_flow_kind ON jobs(flow
 
 SCHEMAS = (
     SCHEMA,
+    FILE_GRANTS,
     MERGE_SCHEMA,
     WORKER_IDENTITIES,
     *COLUMN_ADDITIONS.values(),

@@ -29,6 +29,7 @@ from app.contracts.protocol.tools import (
     MergePR,
     ReadFile,
     RegisterFile,
+    ShareFile,
     flow_tool_names,
 )
 from app.domain.delivery_models import DeliveryReceipt
@@ -43,7 +44,7 @@ class FlowToolCaller(Protocol):
 
     async def flow_command(self, command: FlowCommand) -> FlowCommandOutcome: ...
 
-    async def transfer_file(self, query: ReadFile | RegisterFile) -> dict[str, object]: ...
+    async def transfer_file(self, query: ReadFile | RegisterFile | ShareFile) -> dict[str, object]: ...
 
     async def read_flow_history(self, query: FlowHistoryQuery) -> FlowHistoryPage: ...
 
@@ -174,9 +175,14 @@ class WorkerMCP:
                                 "required": ["message"], "additionalProperties": False},
             }, {
                 "name": "register_file",
-                "description": "Share a non-code workspace file (relative path, up to 2 MiB). Pass file_ref "
-                               "to another same-repository Flow while this workspace remains available. Use PRs for code.",
+                "description": "Register a non-code workspace file (relative path, up to 2 MiB). Pass file_ref "
+                               "to same-repo Flows or use share_file for cross-repo access. Use PRs for code.",
                 "inputSchema": RegisterFile.model_json_schema(),
+            }, {
+                "name": "share_file",
+                "description": "Authorize one other repository's current target Flow attempt to read your file_ref "
+                               "if allowed by policy. Set revoke=true to withdraw access. Send the reference separately.",
+                "inputSchema": ShareFile.model_json_schema(),
             }, {
                 "name": "read_file",
                 "description": "Fetch a non-code file_ref into a new received/ file. Returns path and size_bytes. "
@@ -240,6 +246,9 @@ class WorkerMCP:
                     self._require_unfinished()
                     merged = await self.caller.merge(MergePR.model_validate(arguments))
                     data = merged.model_dump(mode="json")
+            elif name == "share_file":
+                self._require_unfinished()
+                data = await self.caller.transfer_file(ShareFile.model_validate(arguments))
             elif name in ("read_file", "register_file"):
                 self._require_unfinished()
                 query = ReadFile.model_validate(arguments) if name == "read_file" else RegisterFile.model_validate(arguments)

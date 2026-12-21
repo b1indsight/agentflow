@@ -165,4 +165,6 @@ uv run pytest -q -rs tests/test_boundaries.py tests/test_workflow_transactions.p
 
 [Worker 的文件操作](../../app/worker/transfer.py)在工作区锁内按目录描述符访问文件，复用本地文件检查和 SQLite 句柄。注册时[控制端文件服务](../../app/controler/workers/files.py)从当前编码分配推导归属，写入 `worker_file_links.owner`。旧记录此列为空，继续仅供控制台下载。
 
-协议 v60 的 `flow.read_file` 使用同一安装和仓库下的引用。控制端在请求前和发送回复前检查调用分配、源 Attempt 和工作区代次。它通过原连接的 `worker.file_read` 取回当前字节，不写入持久层。同机请求也在 Session 串行回调之外等待源 Worker。源端比对本地登记和工作区库存，接收端在自己的工作区创建新文件。见[操作演练](../feature-walkthroughs/README.md#把一份报告交给另一台-worker)。
+协议 v61 下，同一 GitHub App 安装内的同仓读取沿用原规则。跨仓读取还需同时满足 [Controller 的单向配置](../../app/controler/config.py)和目标当前轮次的授权。仅原 Flow 的当前编码任务能调用 `flow.share_file`。控制端在事务内锁定源和目标 Flow，核实文件归属，以引用和目标 Flow 为键在 `worker_file_grants` 中记录目标仓库和 Attempt。撤销只删除该目标的授权。升级时创建空表，原有文件不会自动开放跨仓权限。
+
+`flow.read_file` 不要求源任务正在执行。控制端在请求前和发送回复前检查调用分配、源 Attempt 和工作区代次。它通过原连接的 `worker.file_read` 取回当前字节，不写入持久层。同机请求也在 Session 串行回调之外等待源 Worker。源端比对本地登记和工作区库存，接收端在自己的工作区创建新文件。见[操作演练](../feature-walkthroughs/README.md#把一份报告交给另一台-worker)。

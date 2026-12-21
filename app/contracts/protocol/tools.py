@@ -137,7 +137,7 @@ def flow_tool_names(*, allow_open_pr: bool = True, allow_commands: bool = True) 
     if allow_open_pr:
         names.extend(("open_pr", "search_flows"))
     if allow_commands:
-        names.extend(("register_file", "read_file", "read_flow_history", "get_flow_info", "merge_pr", *FLOW_COMMANDS))
+        names.extend(("register_file", "read_file", "share_file", "read_flow_history", "get_flow_info", "merge_pr", *FLOW_COMMANDS))
     return names
 
 
@@ -162,6 +162,31 @@ class RegisterFile(ProtocolModel):
 
 class ReadFile(ProtocolModel):
     file_ref: FileId
+
+
+class ShareFile(ProtocolModel):
+    file_ref: FileId
+    target_flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+    revoke: bool = Field(default=False, strict=True)
+
+
+class ShareFileCall(ToolCall):
+    method: Literal["flow.share_file"]
+    arguments: ExecutionIdentity
+    query: ShareFile
+
+
+class ShareOutcome(ProtocolModel):
+    target_flow_id: int
+    target_attempt_id: int | None = None
+    granted: bool
+
+
+class ShareFileResult(ToolResult):
+    _outcome_spec = ("outcome", "error", "expected grant outcome or error")
+    method: Literal["flow.share_file"]
+    outcome: ShareOutcome | None = None
+    error: FileError | None = None
 
 
 class RegisterFileCall(ToolCall):
@@ -190,7 +215,7 @@ class ReadFileResult(ToolResult):
     error: FileError | None = None
 
 
-type FlowCall = RegisterFileCall | ReadFileCall | FlowCommandCall | FlowSearchCall | FlowHistoryCall | FlowInfoCall | MergeCall
+type FlowCall = ShareFileCall | RegisterFileCall | ReadFileCall | FlowCommandCall | FlowSearchCall | FlowHistoryCall | FlowInfoCall | MergeCall
 
 
 class FlowCommandResult(ToolResult):

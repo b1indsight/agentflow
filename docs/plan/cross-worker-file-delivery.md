@@ -20,7 +20,7 @@ assert Path(result["path"]).read_bytes() == b"n\n7\n"
 
 指令只是传递引用的一种方式。即使 41 已在等用户回复，只要绑定有效、文件还在且 A 在线，42 就能读取。读取不投递指令、不启动 41 的 Agent、不增加其 Job 或 Attempt。A 离线时返回 `worker_unavailable`，恢复原绑定后可主动重试。若槽位已分给 43，即使路径和内容完全相同，旧引用也只能得到 `file_not_found`。
 
-### 跨仓库示例（拟新增）
+### 跨仓库示例
 
 假设同一安装 1001 下，Flow 41 属于 `acme/backend`，Flow 42 和 43 属于 `acme/frontend`。管理员在 [Controller 配置](../../app/controler/config.py)中设置以下有向规则。未配置时列表为空，禁止跨仓。规则只匹配指定安装和完整仓库名，不支持通配、反向或传递授权。配置格式错误应在启动时报告。
 
@@ -52,7 +52,7 @@ flow.share_file(file_ref=ref, target_flow_id=42, revoke=True)
 
 ## 接口与数据流
 
-| 边界 | 拟议契约 |
+| 边界 | 契约 |
 | --- | --- |
 | [WorkerMCP](../../app/worker/execution/mcp.py) 与 Agent | 在 [allow_commands](../../app/contracts/protocol/tools.py) 下提供三个非完成工具。上例展示全部参数，拒绝额外字段。注册只接受本工作区相对路径，读取只接受符合 `FileId` 的 32 位小写十六进制引用。 |
 | Worker → Controller | `flow.register_file(ExecutionIdentity, file_id) → file_ref` 和 `flow.read_file(ExecutionIdentity, file_ref) → content_base64`。身份由执行上下文注入。路径留在各自 Worker，正文仅在成功的读取回复中传输，失败仅返回安全错误码。 |
@@ -83,13 +83,13 @@ flow.share_file(file_ref=ref, target_flow_id=42, revoke=True)
 
 保留历史链接、Amp 附件和所有者鉴权的 `GET /api/files/{link_id}`，包括附件头、ETag、304 和空文件。旧记录归属为空，继续仅供控制台使用。新 Agent 记录仅走带绑定的查询，禁止用 HTTP 或缺少绑定的旧查询绕过校验。两类句柄不互认，无需回填历史归属。协议升级期间缺少支持时拒绝 Agent 请求，禁止回退到无绑定读取。
 
-新增消息需在实现时对照主线选择未占用的协议版本，Controller 与 Worker 同步升级。主线和本分支已分别使用 v60，不能假定两者兼容。现有同仓调用参数和控制台 API 保持不变。
+Controller 与 Worker 须同步升级至协议 v61。现有同仓调用参数和控制台 API 保持不变。
 
 仅移除同仓校验会让同一安装下所有拿到引用的任务都能取件。只配置仓库方向也无法区分目标仓库的 42 和 43。逐文件、逐目标授权多一次调用和一条记录，换来单独撤销和按轮次隔离。该机制限制原引用的读取，不防止获授权者再次复制已经收到的内容。
 
 直接传本机路径无法跨机，开放控制台链接给 Agent 又会暴露未授权的历史附件。集中上传副本可在 A 离线时取件，但需要额外的保存和清理机制。方案 A 接受源 Worker 和工作区的可用性限制。工具说明明确限定非代码用途，普通文件检查不判定内容是否为代码。
 
-实现时同步更新[组件职责](../architecture/components.md)、[Worker 存储](../architecture/worker-storage.md)，在[操作演练](../feature-walkthroughs/README.md)补充双机示例并链接对应行为测试。
+参见[组件职责](../architecture/components.md)、[Worker 存储](../architecture/worker-storage.md)、[操作演练](../feature-walkthroughs/README.md)和[行为测试](../../tests/test_file_delivery.py)。
 
 ## 测试计划
 

@@ -69,6 +69,8 @@ from app.contracts.protocol.tools import (
     RegisterFileCall,
     RegisterFileResult,
     SendCodingCommandCall,
+    ShareFileCall,
+    ShareFileResult,
 )
 from app.contracts.protocol.workspace import (
     FlowArchived,
@@ -100,14 +102,14 @@ type WorkerResults = (
 
 type ServerCalls = (
     SessionStarted | Started | AcceptResultRequest | AcceptStop | FileRegister
-    | RegisterFileCall | ReadFileCall
+    | ShareFileCall | RegisterFileCall | ReadFileCall
     | ForkFlowCall | CreateFlowCall | SendCodingCommandCall | FlowHistoryCall | FlowInfoCall | MergeCall | FlowSearchCall | RenewPushCredential
 )
 
 
 type ServerResults = (
     AcceptResultResponse | StopAccepted | FileRegistered
-    | RegisterFileResult | ReadFileResult
+    | ShareFileResult | RegisterFileResult | ReadFileResult
     | FlowCommandResult | FlowHistoryResult | FlowInfoResult | MergeResult | FlowSearchResult | RenewPushCredentialResult
 )
 

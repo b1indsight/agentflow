@@ -27,6 +27,7 @@ from app.contracts.protocol.tools import (
     ReadFileCall,
     RegisterFileCall,
     SendCodingCommandCall,
+    ShareFileCall,
 )
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history, summarize
@@ -94,7 +95,7 @@ class FlowToolService:
         if (
             job is None or job.started_at is None or job.result_received_at is not None
             or (isinstance(request, FlowSearchCall) and job.continues_pr)
-            or (isinstance(request, (FlowHistoryCall, RegisterFileCall, ReadFileCall)) and (job.recovery_deadline is not None
+            or (isinstance(request, (FlowHistoryCall, RegisterFileCall, ReadFileCall, ShareFileCall)) and (job.recovery_deadline is not None
                 or job.lease_expires_at is None or job.lease_expires_at <= tx.now()))
             or flow is None or not flow.accepts(JobKind.CODING) or flow.current_attempt_id != job.attempt_id
             or not AssignmentStore(tx).assignment_active(job.id, worker_id, args.assignment_token, connection_epoch)
@@ -104,7 +105,7 @@ class FlowToolService:
         return flow, job
 
     def require_coding_workspace(
-        self, tx: Database, request: FlowInfoCall | MergeCall | RegisterFileCall | ReadFileCall, worker_id: str, connection_epoch: str,
+        self, tx: Database, request: FlowInfoCall | MergeCall | RegisterFileCall | ReadFileCall | ShareFileCall, worker_id: str, connection_epoch: str,
     ) -> tuple[Flow, Job, int]:
         """Validate the live workspace and return its Flow, Job and GitHub installation ID."""
         flow, job = self._require_source(tx, request, worker_id, connection_epoch)

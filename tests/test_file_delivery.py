@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
+from app.controler.config import FileShareRule, ServerSettings
 from app.controler.workflow.service import ControlService
 from app.worker.runtime import WorkerRuntime
 from tests.test_remote_e2e import remote_connection
@@ -14,8 +15,9 @@ from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.worker_fixtures import call_mcp, worker_settings
 
 
-@pytest.mark.parametrize("separate", [True, False], ids=["two-workers", "same-worker"])
-async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypatch, separate):
+@pytest.mark.parametrize(("separate", "cross_repo"), [(True, True), (True, False), (False, False)],
+                         ids=["cross-repo", "two-workers", "same-worker"])
+async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypatch, separate, cross_repo):
     source, server, _, worker, agent = remote_flow
     start = agent.start
     endpoints = asyncio.Queue()
@@ -35,13 +37,17 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
             store.workers.drain(worker.worker_id, True)
             root = tmp_path / "caller"
             coding_seed(tmp_path / "second", root, "remote")
+            if cross_repo:
+                (root / "repos/owner/repo").rename(root / "repos/owner/frontend")
             caller = WorkerRuntime(worker_settings(root, worker_id="worker-2"))
             caller.root_lock.acquire()
             stack.callback(caller.root_lock.release)
             caller.initialize()
             monkeypatch.setattr(caller._agents["codex"], "start", run)
             await stack.enter_async_context(remote_connection(server, caller))
-        other = ControlService(database=store.database).create_flow("owner/repo", 9, 42, base_branch="trunk")
+        target_repo = "owner/frontend" if cross_repo else "owner/repo"
+        control = ControlService(database=store.database)
+        other = control.create_flow(target_repo, 9, 42, base_branch="trunk")
         receiver, destination = await asyncio.wait_for(endpoints.get(), 15)
         assert (store.flows.get_flow_execution(other.id).worker_id != worker.worker_id) == separate
         client = await stack.enter_async_context(httpx.AsyncClient(trust_env=False, timeout=15))
@@ -58,6 +64,57 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
 
         async def read(error=None, file_ref=ref):
             return await call_mcp(client, receiver, "read_file", file_ref=file_ref, error=error)
+
+        if cross_repo:
+            async def share(error=None, *, revoke=False, target=other.id, actor=sender):
+                return await call_mcp(client, actor, "share_file", file_ref=ref, target_flow_id=target,
+                                      revoke=revoke, error=error)
+
+            denied = "file_not_found"
+            await read(denied)
+            await share(denied)
+            rule = FileShareRule(installation_id=42, source=source.repo, target=other.repo)
+            server.files.rules = (FileShareRule(installation_id=42, source=other.repo, target=source.repo),)
+            await share(denied)
+            server.files.rules = (rule,)
+            await read(denied)
+            await share(denied, actor=receiver, target=source.id)
+            await share(denied, target=source.id)
+            outsider = store.flows.create_flow(target_repo, 10, 77)
+            await share(denied, target=outsider.id)
+            second = store.flows.create_flow(target_repo, 11, 42)
+            await share(target=second.id)
+            await read(denied)
+            expected = {"target_flow_id": other.id, "target_attempt_id": other.current_attempt_id, "granted": True}
+            assert await share() == await share() == expected
+            assert (destination / (await read())["path"]).read_bytes() == report.read_bytes()
+            server.files.rules = ()
+            await read(denied)
+            assert await share(revoke=True) == await share(revoke=True) == {
+                "target_flow_id": other.id, "granted": False,
+            }
+            server.files.rules = (rule,)
+            await read(denied)
+            await share()
+            assert server.files.store.granted(ref, second)
+            store.database.exec("UPDATE worker_file_grants SET target_attempt_id=%s WHERE target_flow_id=%s",
+                                (second.required_attempt_id, other.id))
+            await read(denied)
+            await share()
+
+            fetch = server.files.fetch
+
+            async def revoke_before_send(link):
+                content = await fetch(link)
+                await share(revoke=True)
+                return content
+
+            with monkeypatch.context() as patch:
+                patch.setattr(server.files, "fetch", revoke_before_send)
+                await read(denied)
+            assert len(list((destination / "received").iterdir())) == 1
+            assert server.files.store.granted(ref, second)
+            await share()
 
         jobs = store.database.all("SELECT id FROM jobs ORDER BY id")
         with pytest.raises(FileFailure, match="file_not_found"):
@@ -125,3 +182,23 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
             await read("file_not_found")
             assert not (destination / "received").exists()
             await read("file_not_found")
+
+
+def test_file_share_rules(monkeypatch):
+    monkeypatch.setenv("AGENTFLOW_FILE_SHARE_RULES", '[{"installation_id":42,"source":"org/a","target":"org/b"}]')
+    assert ServerSettings(database_url="test").file_share_rules == (
+        FileShareRule(installation_id=42, source="org/a", target="org/b"),
+    )
+    monkeypatch.setenv("AGENTFLOW_FILE_SHARE_RULES", '[{"installation_id":42,"source":"org/*","target":"org/b"}]')
+    with pytest.raises(ValueError):
+        ServerSettings(database_url="test")
+
+
+async def test_upgrade_keeps_existing_links_private(store, server_runtime):
+    files = server_runtime().files.store
+    existing = files.register("worker-a", "a" * 32)
+    store.database.exec("DROP TABLE worker_file_grants")
+    store.database.init_db()
+    store.database.init_db()
+    assert files.get(existing.link_id) == existing
+    assert not store.database.exists("SELECT 1 FROM worker_file_grants")

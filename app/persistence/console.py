@@ -24,7 +24,7 @@ from app.contracts.console import (
     SourceStatus,
     StartWait,
 )
-from app.domain.models import WorkspaceBinding
+from app.domain.models import Flow, WorkspaceBinding
 from app.domain.prerequisites import BaselineRequest, Prerequisites, cycle_dependents
 from app.persistence.console_page import Cursor, slice_page, source_statuses
 from app.persistence.database import Database, Repository, Row, required, stored_job_kind
@@ -451,4 +451,23 @@ class FileLinkStore(Repository):
         return self._db.one(
             "SELECT link_id,worker_id,file_id,owner FROM worker_file_links WHERE link_id=%s",
             (link_id,), model=FileLink,
+        )
+
+    def grant(self, link_id: str, target: Flow) -> None:
+        self._db.exec(
+            "INSERT INTO worker_file_grants(link_id,target_flow_id,target_repo,target_attempt_id)"
+            " VALUES (%s,%s,%s,%s) ON CONFLICT(link_id,target_flow_id) DO UPDATE"
+            " SET target_repo=EXCLUDED.target_repo,target_attempt_id=EXCLUDED.target_attempt_id",
+            (link_id, target.id, target.repo, target.required_attempt_id),
+        )
+
+    def revoke(self, link_id: str, target_id: int) -> None:
+        self._db.exec("DELETE FROM worker_file_grants WHERE link_id=%s AND target_flow_id=%s",
+                      (link_id, target_id))
+
+    def granted(self, link_id: str, caller: Flow) -> bool:
+        return self._db.exists(
+            "SELECT 1 FROM worker_file_grants WHERE link_id=%s AND target_flow_id=%s"
+            " AND target_repo=%s AND target_attempt_id=%s",
+            (link_id, caller.id, caller.repo, caller.required_attempt_id),
         )

@@ -8,7 +8,7 @@
 
 ## Unreleased
 
-- 同仓编码 Agent 可以[跨 Worker 交接非代码文件](docs/feature-walkthroughs/README.md#把一份报告交给另一台-worker)。原件保留在源工作区，读取时由控制端转发。Controller 和 Worker 需同步升级至协议 v60。
+- 编码 Agent 可以[跨 Worker 交接非代码文件](docs/feature-walkthroughs/README.md#把一份报告交给另一台-worker)。原件保留在源工作区，读取时由控制端转发。跨仓共享默认关闭，管理员放行方向后，源 Flow 可用 `share_file` 单独授权或撤销目标 Flow 当前轮次的读取权限。Controller 和 Worker 需同步升级至协议 v61。
 
 - 控制台侧栏和 Inbox 用透明的圆角线框立方体显示任务状态。进行中时立方体水平自转，切换阶段时任务行在可见分组之间滑动。开启减少动态效果后直接更新状态。
 
