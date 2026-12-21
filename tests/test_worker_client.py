@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -18,7 +18,7 @@ from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
 from app.worker.state.execution import ExecutionState, ExecutionStateError
-from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome
+from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, VcsVerificationError
 from tests import wire
 from tests.fakes import QueueConnection, ScriptedConnection, StubExecutor
 from tests.test_conversation_history import SESSION
@@ -361,6 +361,55 @@ async def test_replacing_connection_preserves_running_executor_and_renews_lease(
     finally:
         await owner.shutdown()
     assert executor.cancelled.is_set() is True
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_renewal_during_sibling_heartbeat_stays_on_same_connection(tmp_path, monkeypatch, disconnect):
+    owners = [
+        WorkerExecution(worker_id="worker-1", executor=StubExecutor(block_forever=True),
+                        state=ExecutionState(tmp_path, flow))
+        for flow in (3, 4)
+    ]
+    client = await worker_runtime(execution=owners[0])
+    client.executions[4] = owners[1]
+    blocked, release = asyncio.Event(), asyncio.Event()
+
+    async def on_send(_conn, _raw, message):
+        if isinstance(message, Heartbeat) and message.job_id == 6:
+            blocked.set()
+            await release.wait()
+
+    conn = ScriptedConnection(incoming=[wire.registered()], hold=True, on_send=on_send)
+    try:
+        for index, owner in enumerate(owners):
+            owner.receive(wire.assignment_args(
+                flow_id=3 + index, job_id=5 + index, assignment_token=f"token-{index}",
+                workspace=client.workspaces.inventory()[index].workspace,
+            ))
+            owner.start()
+        assignment = owners[0].lease()
+        assert assignment is not None
+        request = AsyncMock(return_value=Mock(secret=assignment.secret))
+        monkeypatch.setattr(client, "_request_server", request)
+        async with asyncio.timeout(2), managed_tasks(run_worker(client, conn)) as tasks:
+            await blocked.wait()
+            registration = client.gateway.get("server")
+            async with managed_tasks(client._renew_push_credential(assignment)) as renewals:
+                await asyncio.sleep(0)
+                assert not renewals[0].done()
+                request.assert_not_awaited()
+                if disconnect:
+                    tasks[0].cancel()
+                    with pytest.raises(VcsVerificationError, match="unavailable"):
+                        await renewals[0]
+                    request.assert_not_awaited()
+                else:
+                    release.set()
+                    assert await renewals[0] is assignment.secret
+                    request.assert_awaited_once()
+                    assert request.await_args.kwargs["registration"] is registration
+    finally:
+        await asyncio.gather(*(owner.shutdown() for owner in owners))
 
 
 async def test_heartbeat_failure_interrupts_waiting_for_tool_reply(journal) -> None:
