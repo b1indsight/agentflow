@@ -4,6 +4,7 @@ import base64
 from collections.abc import Callable
 from functools import partial
 from typing import Annotated
+from uuid import uuid4
 
 from fastapi import APIRouter, Depends, Path, Query, Request
 from fastapi.responses import Response, StreamingResponse
@@ -38,6 +39,7 @@ from app.contracts.console import (
 from app.contracts.input_images import decode_image
 from app.contracts.protocol.common import call_header
 from app.contracts.protocol.workspace import WorkspaceDiffQuery, WorkspaceDiffResult
+from app.contracts.turn import TurnContext
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.catalog import read_catalog
 from app.controler.workflow.creation import FlowService
@@ -337,6 +339,7 @@ async def create_flow(request: Request, runtime: Runtime, body: CreateFlowReques
         flow = FlowService(runtime.database).create_flow(
             repository.full_name, body.issue_number, body.installation_id,
             base_branch=body.base_branch,
+            turn=TurnContext(source=f"user:{request.state.owner_sub}", request_id=str(uuid4()), notify=body.notify),
             task_content=body.task_content, images=body.images, coding_agent=body.coding_agent,
         )
         if flow is None:
@@ -403,7 +406,9 @@ async def append_agent_task(
 
     def command() -> FlowDetail:
         try:
-            runtime.service.append_agent_task(flow_id, body.instruction, str(body.request_id), body.images)
+            turn = TurnContext(source=f"user:{request.state.owner_sub}", request_id=str(body.request_id),
+                               notify=body.notify)
+            runtime.service.append_agent_task(flow_id, body.instruction, turn.request_id, body.images, turn=turn)
         except AgentTaskRejected as error:
             code = str(error)
             raise ConsoleFailure(code, 404 if code == "flow_not_found" else 409) from error

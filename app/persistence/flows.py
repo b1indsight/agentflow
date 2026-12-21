@@ -12,6 +12,7 @@ from psycopg.rows import kwargs_row
 
 from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult
 from app.contracts.receipts import decode_result_inbox
+from app.contracts.turn import TurnContext
 from app.domain.branches import flow_base_branch
 from app.domain.flow_policy import (
     LEDGER_COLUMNS,
@@ -184,8 +185,26 @@ class LockedFlow:
                 and self.flow.current_attempt_id == attempt_id)
 
 
+class FlowQuotaError(Exception):
+    """An admission refusal safe to report to the caller without automatic retry."""
+
+
+class FlowQuotaIsolationError(FlowQuotaError):
+    def __init__(self) -> None:
+        super().__init__("flow_quota_requires_read_committed")
+
+
+class FlowQuotaExceeded(FlowQuotaError):
+    def __init__(self) -> None:
+        super().__init__("flow_quota_exceeded")
+
+
 class InvalidDependency(ValueError):
     """Do not disclose whether an inaccessible target exists."""
+
+
+_UNARCHIVED_FLOWS = "FROM flows WHERE state <> 'archived'"
+_QUOTA_ISOLATION = "current_setting('transaction_isolation') = 'read committed'"
 
 
 # Admission is permanent across Attempts, even if the first INITIAL was cancelled.
@@ -207,6 +226,49 @@ class FlowStore(Repository):
         """Read after acquiring worker then Flow locks; callers may subsequently lock jobs."""
         with self._db.transaction() as tx:
             yield LockedFlow(tx, tx.lock_workflow(flow_id))
+
+    def quota(self) -> tuple[int, int]:
+        """Report exact usage even if the current limit is below existing usage."""
+        row = required(self._db.one(
+            f"SELECT max_unarchived_flows, (SELECT count(*) {_UNARCHIVED_FLOWS}) AS used"
+            " FROM runtime_settings WHERE id=1",
+        ))
+        return row["used"], row["max_unarchived_flows"]
+
+    def set_quota(self, limit: int) -> None:
+        """Change future admissions without modifying existing Flows."""
+        required(self._db.one(
+            "UPDATE runtime_settings SET max_unarchived_flows=%s WHERE id=1 RETURNING id", (limit,),
+        ))
+
+    def require_flow_capacity(self) -> None:
+        """Serialize all admissions until the outer create or resume transaction commits."""
+        if self._db._bound_connection is None:
+            raise RuntimeError("flow admission requires a workflow transaction")
+        # Never lock a changed settings row with a stale snapshot: PostgreSQL would
+        # raise a serialization failure before we could report the configuration error.
+        row = self._db.one(
+            "SELECT (SELECT max_unarchived_flows FROM runtime_settings WHERE id=1 FOR UPDATE) AS capacity"
+            f" WHERE {_QUOTA_ISOLATION}",
+        )
+        if row is None:
+            raise FlowQuotaIsolationError()
+        limit = required(row["capacity"])
+        # A new statement sees admissions committed while waiting. Only the Nth match matters.
+        if self._db.exists(f"SELECT 1 {_UNARCHIVED_FLOWS} LIMIT 1 OFFSET %s", (limit - 1,)):
+            raise FlowQuotaExceeded()
+
+    def check_flow_capacity(self) -> None:
+        """Read-only preflight for expensive work. Never reserves a slot."""
+        row = required(self._db.one(
+            f"SELECT {_QUOTA_ISOLATION} AS compatible,"
+            f" EXISTS (SELECT 1 {_UNARCHIVED_FLOWS} OFFSET (max_unarchived_flows - 1)) AS full"
+            " FROM runtime_settings WHERE id=1",
+        ))
+        if not row["compatible"]:
+            raise FlowQuotaIsolationError()
+        if row["full"]:
+            raise FlowQuotaExceeded()
 
     def create_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None,
@@ -240,6 +302,7 @@ class FlowStore(Repository):
             )
             if count != len(ids):
                 raise InvalidDependency()
+        self.require_flow_capacity()
         now = self._db.now()
         return required(self._db.one(
             "INSERT INTO flows(repo, issue_number, installation_id, task_content, base_branch, state,"
@@ -249,7 +312,7 @@ class FlowStore(Repository):
             model=Flow,
         ))
 
-    def select_attempt(self, flow: Flow, attempt: Attempt) -> Flow:
+    def select_attempt(self, flow: Flow, attempt: Attempt, *, turn: TurnContext | None = None) -> Flow:
         """Select the new Attempt and append its creation or reopen fact under the same lock."""
         if self._db._bound_connection is None:
             raise RuntimeError("Attempt selection requires a workflow transaction")
@@ -270,6 +333,7 @@ class FlowStore(Repository):
         if first:
             ActivityStore(self._db).append_flow(
                 flow.id, attempt.id, fact_kind(event), occurred_at=flow.created_at,
+                turn=turn,
                 metadata={"repo": flow.repo, "issue_number": flow.issue_number,
                           "installation_id": flow.installation_id, "task_digest": task_digest(flow.task_content)},
             )

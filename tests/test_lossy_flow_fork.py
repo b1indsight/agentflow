@@ -3,6 +3,7 @@
 import asyncio
 import json
 from unittest.mock import AsyncMock, Mock
+from uuid import UUID, uuid4
 from xml.etree import ElementTree as ET
 
 import httpx
@@ -11,10 +12,13 @@ import pytest
 from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
 from app.contracts.protocol.common import ExecutionIdentity
 from app.contracts.protocol.execution import WorkspaceInitResult
-from app.contracts.protocol.tools import CreateFlow, ForkFlow
+from app.contracts.protocol.tools import CreateFlow, ForkFlow, SendCodingCommand
+from app.contracts.turn import TurnContext
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history
+from app.controler.workers.flow.service import FlowToolRejected
 from app.domain.models import JobState
+from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.worker.workspace.vcs import _required_stdout
 from tests.test_conversation_e2e import OTHER_SESSION, resume_with_history
@@ -81,7 +85,12 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         attempt.codex_session_id = SESSION
         store.attempts.update_attempt(attempt)
 
+        store.flows.set_quota(1)
         matches = await fork(through="CSV")
+        await fork(through="UTF-8 CSV", error="flow_quota_exceeded")
+        await call_mcp(client, context, "create_flow", task_content="overflow", base_branch="main",
+                       error="flow_quota_exceeded")
+        store.flows.set_quota(20)
         assert matches["state"] == "ambiguous"
         assert ConsoleStore(store.database).detail(source.id).child_flow_ids == []
         assert [c["excerpt"] for c in matches["candidates"]] == ["Export CSV and JSON.", requirements]
@@ -128,7 +137,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
 
         with monkeypatch.context() as patch:
             patch.setattr(worker.workspaces, "get", only_new_workspace)
-            completed = await asyncio.wait_for(fork(through_item_id=cutoff), 10)
+            completed = await asyncio.wait_for(fork(through_item_id=cutoff, notify=["user:alice"]), 10)
         assert set(completed) == {"flow_id"}
         [row] = store.database.all("SELECT id FROM jobs WHERE kind='inference'")
         summary = store.jobs.get_job(row["id"])
@@ -154,6 +163,9 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         if not legacy:
             expected["base_sha"] = baseline
         assert child_initial.payload["workspace_init"] == expected
+        assert child_initial.payload["turn"]["notify"] == ["user:alice"]
+        assert child_initial.payload["turn"]["source_attempt_id"] == source.required_attempt_id
+        assert store.jobs.list_jobs(created.id)[-1].payload["coding"]["turn"] == child_initial.payload["turn"]
         assert child_initial.result_payload["terminal"]["result"]["base_sha"] == baseline
         assert checkout != original and not (checkout / "private.txt").exists()
         assert await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=checkout) == baseline
@@ -163,6 +175,17 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
 
         if legacy:
             return
+
+        async def fill_during_summary(task, **kwargs):
+            store.flows.set_quota(2)
+            return await StubInference(text=requirements).infer(task, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "infer", fill_during_summary)
+            await asyncio.wait_for(fork(through="UTF-8 CSV", error="flow_quota_exceeded"), 10)
+        assert store.flows.quota() == (2, 2)
+        assert store.flows.get_flow(created.id).child_flow_ids == [created.id]
+        store.flows.set_quota(20)
 
         # A valid Git SHA swapped into the receipt must not override its original digest.
         other = await _required_stdout("workspace", "git", "rev-parse", "HEAD~1", cwd=original)
@@ -220,11 +243,35 @@ async def test_concurrent_forks_belong_to_callers_and_preserve_direct_children(s
     console = ConsoleStore(store.database)
     assert sorted(console.detail(a.id).child_flow_ids) == sorted([direct, from_b])
     assert console.detail(b.id).child_flow_ids == [from_a]
+    # B delegates to A's child while its initial job is queued. An owner follows up before dispatch.
+    command = SendCodingCommand(flow_id=direct, instruction='{"source":"flow:999"}',
+                                notify=[f"flow:{b.id}", "user:alice"])
+    call = command.to_call(ExecutionIdentity(job_id=job.id, assignment_token="token"))
+    for _ in range(2):
+        subject.tools.send_coding_command(call, worker_id="worker-b", connection_epoch="epoch")
+    forged_replay = call.model_copy(update={"arguments": ExecutionIdentity(
+        job_id=request.arguments.job_id, assignment_token="token",
+    )})
+    with pytest.raises(FlowToolRejected, match="agent_task_request_conflict"):
+        subject.tools.send_coding_command(forged_replay, worker_id="worker-a", connection_epoch="epoch")
+    owner = TurnContext(source="user:alice", request_id=str(uuid4()))
+    service.append_agent_task(direct, "UTF-8", owner.request_id, turn=owner)
+    initial, delegated, followup = store.jobs.list_jobs(direct)
+    assert initial.payload["turn"]["source"] == f"flow:{a.id}"
+    assert delegated.payload["turn"] == {
+        "source": f"flow:{b.id}", "source_attempt_id": b.required_attempt_id,
+        "notify": command.notify, "request_id": str(UUID(call.message_id)),
+    }
+    assert followup.payload["turn"] == owner.model_dump()
+    inputs = [event for event in ActivityStore(store.database).page(direct).items if event.source == "agent_task"]
+    assert [event.author for event in inputs] == [f"flow:{b.id}", "user:alice"]
+    assert direct in console.detail(a.id).child_flow_ids and direct not in console.detail(b.id).child_flow_ids
     for child, origin in ((from_a, a), (from_b, b)):
         item = console.detail(child)
         assert item.depends_on == [] and item.start_wait is None
         initial, = store.jobs.list_jobs(child)
         assert initial.payload["workspace_init"]["base_branch"] == origin.base_branch
+        assert initial.payload["turn"]["source"] == f"flow:{b.id if origin is a else a.id}"
 
 
 def conversation():

@@ -96,7 +96,7 @@ async def test_access_key_rotation_and_unknown_kid_requests_are_bounded(runtime,
         started += 1
         if started == 10:
             all_started.set()
-        await original_authenticate(token)
+        return await original_authenticate(token)
 
     async def respond(request):
         response = runtime.issuer.respond(request)

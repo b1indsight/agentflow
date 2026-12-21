@@ -113,6 +113,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
     root, _ = managed_seed(tmp_path)
     shutil.copytree(root / "repos/owner/repo", root / "repos/owner/other")
     control = service
+    store.flows.set_quota(2 * (limit + 1))
     flows = [required(control.create_flow(repo, issue, 42)) for repo in ("owner/repo", "owner/other")
              for issue in range(1, limit + 2)]
     jobs = [job for flow in flows for job in store.jobs.list_jobs(flow.id) if job.kind is JobKind.INITIAL]

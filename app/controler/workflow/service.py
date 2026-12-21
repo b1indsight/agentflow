@@ -12,6 +12,7 @@ from pluggy import PluginManager
 from app.contracts.input_images import attach_refs
 from app.contracts.protocol.execution import CodingResult, CodingTask, Succeeded
 from app.contracts.receipts import decode_result_inbox
+from app.contracts.turn import TurnContext
 from app.contracts.turn_content import coding_failure_status
 from app.controler.workflow.archive import verify_merge_notice
 from app.controler.workflow.attempts import AttemptService
@@ -179,6 +180,7 @@ class ControlService:
             binding = flows.get_flow_execution(fresh.id)
             if binding is not None and binding.released_at is None:
                 raise ValueError("archived execution is not released")
+            flows.require_flow_capacity()
             ConsoleSyncStore(tx).reset_attempt(fresh.id)
             ReconcileStore(tx).reset_attempt(fresh.id)
             resumed = AttemptService(tx).create_attempt(fresh, coding_agent=coding_agent)
@@ -249,8 +251,13 @@ class ControlService:
         if flow.state is FlowState.ARCHIVED:
             self._fire("on_archived", flow=flow)
 
-    def append_agent_task(self, flow_id: int, instruction: str, request_id: str, images: list[str] | None = None) -> None:
+    def append_agent_task(
+        self, flow_id: int, instruction: str, request_id: str, images: list[str] | None = None,
+        *, turn: TurnContext | None = None,
+    ) -> None:
         """Accept messages independently of whether this Attempt can dispatch work now."""
+        if turn and turn.request_id != request_id:
+            raise AgentTaskRejected("agent_task_request_conflict")
         with self.flows.locked(flow_id) as context:
             tx, fresh = context.database, context.flow
             if fresh is None:
@@ -262,7 +269,8 @@ class ControlService:
                 instruction = attach_refs(instruction, images)
             previous = inputs.previous(flow_id, request_id)
             if previous is not None:
-                if previous != instruction:
+                body, original_turn = previous
+                if body != instruction or (original_turn is not None and original_turn != turn):
                     raise AgentTaskRejected("agent_task_request_conflict")
                 return
             if fresh.archive_reason or fresh.state is FlowState.ARCHIVED:
@@ -271,8 +279,9 @@ class ControlService:
                 inputs.save_images(flow_id, images)
                 if inputs.image_budget_exceeded(flow_id):
                     raise AgentTaskRejected("image_budget_exceeded")
-            inputs.record(fresh, request_id, instruction)
+            inputs.record(fresh, request_id, instruction, turn)
             JobStore(tx).enqueue_job(fresh, JobKind.CODING, {
+                **({"turn": turn.model_dump(mode="json")} if turn else {}),
                 "awaiting_turn": True, "agent_task_request_id": request_id, "instruction": instruction,
             })
             self._activate_web_turn(tx, fresh)
@@ -322,7 +331,7 @@ class ControlService:
             reviews.advance(batch.id, job)
         elif delivery.pr_number is None:
             text = payload["instruction"]
-            task = AttemptService.prepare_coding(flow, attempt, task_content=text,
+            task = AttemptService.prepare_coding(flow, attempt, task_content=text, turn=payload.get("turn"),
                                                  images=AgentInputStore(tx).images_for(flow.id, text))
             payload["coding"] = task.model_dump(mode="json")
         else:
@@ -457,7 +466,10 @@ class ControlService:
                         payload = failed_job.payload if failed_job else None
                         if kind is JobKind.INITIAL:
                             initial = jobs_tx.latest_initial(fresh.required_attempt_id)
-                            AttemptService(tx).enqueue_initial(fresh, initial.payload if initial else None)
+                            restart = dict(initial.payload or {}) if initial else {}
+                            if failed_job and failed_job.kind is JobKind.CODING and payload and "turn" in payload:
+                                restart.update(turn=payload["turn"], coding=payload["coding"])
+                            AttemptService(tx).enqueue_initial(fresh, restart)
                         elif kind is JobKind.ASK and failed_job is not None:
                             AttemptService(tx).retry_ask(fresh, failed_job)
                         elif kind is JobKind.CODING and delivery is not None:

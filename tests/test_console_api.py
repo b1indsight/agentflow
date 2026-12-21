@@ -21,6 +21,7 @@ from starlette.testclient import TestClient
 from app.contracts import console as console_api
 from app.contracts.input_images import MAX_IMAGE_BYTES, image_ref
 from app.contracts.protocol.execution import AgentUsage, ExecutionStopped, TokenUsage, UsageWindow
+from app.contracts.turn import TurnContext
 from app.controler.console.events import REPLAY_LIMIT, FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.http.api import create_app
@@ -311,7 +312,118 @@ def test_manual_creation_without_issue_is_atomic_visible_and_owner_only(console_
     flow = store.flows.get_flow(detail["id"])
     assert flow.base_branch == "main"
     assert flow.repo == payload["repo"] and flow.installation_id == 42
+    assert store.jobs.latest_initial(flow.required_attempt_id).payload["turn"]["source"] == "user:owner-id"
     assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
+
+
+def test_creation_reports_incompatible_isolation_even_with_free_slots(
+    console_runtime, client, headers, store, recording_resources,
+):
+    console_runtime.github = RecordingGitHub()
+    with store.database.transaction() as tx:
+        tx.exec("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        # A quota change after the snapshot would make FOR UPDATE fail before the refusal.
+        assert tx.scalar("SELECT max_unarchived_flows FROM runtime_settings") == 20
+        store.flows.set_quota(2)
+        console_runtime.database = tx
+        response = client.post("/api/flows", headers=headers, json={
+            "repo": "owner/repo", "installation_id": 42, "task_content": "new task",
+        })
+    assert response.status_code == 409
+    assert response.json() == {"detail": "flow_quota_requires_read_committed"}
+    assert store.flows.quota() == (0, 2)
+
+
+def test_last_global_slot_across_creation_paths(
+    console_runtime, client, headers, prepared_initial, store, service, monkeypatch,
+):
+    from typer.testing import CliRunner
+
+    from app import cli
+    from app.contracts.protocol.common import ExecutionIdentity
+    from app.contracts.protocol.tools import CreateFlow
+    from app.controler.workers.flow.service import FlowToolRejected
+    from app.persistence.flows import FlowQuotaExceeded
+    from tests.test_webhook_inbox import consumer, receive
+
+    parent, subject, _, request, _ = prepared_initial
+    console_runtime.github = RecordingGitHub()
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database_url)
+    monkeypatch.setattr(cli.github, "GitHubApp", lambda settings: RecordingGitHub())
+    archived = store.flows.create_flow("another/repo", 1, 99)
+    service.cancel(archived)
+    for number in range(2, 19):
+        store.flows.create_flow("another/repo", number, 99)
+    waiting = service.flow_service.create_flow(parent.repo, None, 42, task_content="waiting", depends_on=[parent.id])
+    assert not store.jobs.list_jobs(waiting.id)
+    assert store.flows.quota() == (19, 20)
+    receive(store.webhooks)
+    identity = ExecutionIdentity(job_id=request.arguments.job_id, assignment_token="token")
+    checkout = (parent.required_attempt_id, store.flows.get_flow_execution(parent.id), parent.base_branch)
+    payload = {"repo": "owner/new-repo", "installation_id": 42, "task_content": "console"}
+
+    def console():
+        response = client.post("/api/flows", json=payload, headers=headers)
+        if response.status_code == 201:
+            return True
+        assert response.status_code == 409 and response.json() == {"detail": "flow_quota_exceeded"}
+        return False
+
+    def admin():
+        result = CliRunner().invoke(cli.app, [
+            "flow", "create", "owner/cli", "--installation-id", "42", "--content", "cli",
+        ])
+        if result.exit_code == 0:
+            return True
+        assert result.exit_code == 1 and "flow_quota_exceeded" in result.output
+        return False
+
+    def issue():
+        if consumer(store).sweep():
+            return True
+        receipt, = store.webhooks.list()
+        assert receipt.error_code == "FlowQuotaExceeded"
+        return False
+
+    def agent(fork=None):
+        call = CreateFlow(task_content="child", base_branch="main").to_call(identity)
+        try:
+            subject.tools.create_flow(call, worker_id="worker-a", connection_epoch="epoch", fork=fork)
+        except FlowToolRejected as exc:
+            assert str(exc) == "flow_quota_exceeded"
+            return False
+        return True
+
+    def resume():
+        try:
+            service.resume(archived, expected_attempt_id=archived.required_attempt_id)
+        except FlowQuotaExceeded:
+            return False
+        return True
+
+    commands = {
+        "console": console, "cli": admin, "issue": issue, "resume": resume,
+        "create_flow": agent, "fork_flow": lambda: agent(checkout),
+    }
+    start = Barrier(len(commands), timeout=5)
+
+    def compete(name):
+        start.wait()
+        return name if commands[name]() else None
+
+    def counts():
+        return tuple(store.database.scalar(query) for query in (
+            "SELECT count(*) FROM flows", "SELECT count(*) FROM attempts", "SELECT count(*) FROM jobs",
+        ))
+
+    before = counts()
+    with ThreadPoolExecutor(max_workers=len(commands)) as pool:
+        winner, = [name for name in pool.map(compete, commands) if name is not None]
+    assert store.flows.quota() == (20, 20)
+    assert counts() == (before[0] + int(winner != "resume"), before[1] + 1, before[2] + 1)
+    children = ConsoleStore(store.database).detail(parent.id).child_flow_ids
+    assert len(children) == int(winner in {"create_flow", "fork_flow"})
+    assert not console()
 
 
 def test_history_link_stays_readable_and_rejects_writes(client, headers, store, service):
@@ -753,11 +865,14 @@ async def test_append_agent_task_delivers_to_existing_pr_and_records_input_once(
     path = f"/api/flows/{flow.id}/agent-tasks"
     body = {"instruction": "  添加键盘导航\n保留现有行为  ", "request_id": str(uuid4())}
     body["images"] = images
+    body["notify"] = ["flow:123", "user:owner-id"]
     with TestClient(create_app(console_runtime)) as client:
         response = client.post(path, json=body, headers=headers)
         assert response.status_code == 200
         assert response.json()["phase"] == "queued"
         assert response.json()["branch"] == "flow/7"
+        assert client.post(path, json=body | {"source": "flow:123"}, headers=headers).status_code == 422
+        assert client.post(path, json=body | {"notify": []}, headers=headers).status_code == 409
         assert client.post(path, json=body, headers=headers).status_code == 200
         conflict = client.post(path, json=body | {"instruction": "不同要求"}, headers=headers)
         assert conflict.status_code == 409
@@ -769,7 +884,9 @@ async def test_append_agent_task_delivers_to_existing_pr_and_records_input_once(
     assert messages[0]["body"].startswith("添加键盘导航\n保留现有行为")
     assert PNG_IMAGE not in messages[0]["body"]
     assert messages[0]["attempt_id"] == flow.current_attempt_id
-    assert messages[0]["author"] == "user"
+    assert messages[0]["author"] == "user:owner-id"
+    turn = json.loads(messages[0]["metadata"]["turn"])
+    assert turn == {"source": "user:owner-id", "request_id": body["request_id"], "notify": body["notify"]}
     job = store.jobs.list_jobs(flow.id)[-1]
     assert job.kind is JobKind.CODING
     assert job.payload["agent_task_request_id"] == body["request_id"]
@@ -783,6 +900,7 @@ async def test_append_agent_task_delivers_to_existing_pr_and_records_input_once(
     )
     subject = coordinator(store, github)
     task = await subject.prepare(assigned)
+    assert task.turn.model_dump() == turn
     assert task.flow_id == flow.id and task.attempt_id == flow.current_attempt_id
     assert task.resume_session_id == "original-session" and task.branch == "flow/7"
     assert task.pr_number == 17 and messages[0]["body"] in task.task_content
@@ -869,7 +987,11 @@ def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime,
 async def test_early_messages_own_distinct_jobs_before_first_session(store, service, recording_resources):
     # No PR or worker exists when either message is received.
     flow = service.create_flow("owner/repo", None, 42, task_content="Original task", images=[PNG_IMAGE])
-    service.append_agent_task(flow.id, "First note", str(uuid4()))
+    legacy_id = str(uuid4())
+    service.append_agent_task(flow.id, "First note", legacy_id)
+    # A replay after upgrade cannot prove who originally wrote a legacy request.
+    service.append_agent_task(flow.id, "First note", legacy_id,
+                              turn=TurnContext(source="user:alice", request_id=legacy_id))
     service.append_agent_task(flow.id, "Second note", str(uuid4()))
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
     from tests.test_coordinator import claim_coding
@@ -880,10 +1002,13 @@ async def test_early_messages_own_distinct_jobs_before_first_session(store, serv
     job = await claim_coding(store, subject, worker="worker-1")
     first = subject.load_coding_task(job)
     replay = subject.load_coding_task(job)
+    assert first.turn is replay.turn is None
+    assert "turn" not in replay.model_dump()
     assert first.images == replay.images == [PNG_IMAGE]
     assert first.task_content == replay.task_content == flow.task_content
     queued = [j for j in store.jobs.list_jobs(flow.id) if (j.payload or {}).get("awaiting_turn")]
     assert [j.payload["instruction"] for j in queued] == ["First note", "Second note"]
+    assert "turn" not in queued[0].payload
 
 
 @pytest.mark.parametrize("when", ["during_execution", "after_failure"])
@@ -1077,6 +1202,16 @@ def test_archive_is_idempotent_and_resume_starts_a_new_attempt(headers, activity
     )
     assert archived["archived_at"] is not None
     assert client.post(path, json=payload, headers=headers).json() == archived
+    store.flows.set_quota(1)
+    other = store.flows.create_flow("another/repo", 7, 43)
+    refused = client.post(f"/api/flows/{flow.id}/resume", headers=headers,
+                          json={"expected_attempt_id": flow.current_attempt_id})
+    assert refused.status_code == 409 and refused.json() == {"detail": "flow_quota_exceeded"}
+    assert client.get(f"/api/flows/{flow.id}", headers=headers).json() == archived
+    assert store.database.scalar("SELECT count(*) FROM attempts WHERE flow_id=%s", (flow.id,)) == 1
+    assert client.post(f"/api/flows/{other.id}/archive", headers=headers,
+                       json=payload | {"expected_attempt_id": other.current_attempt_id}).status_code == 200
+    assert store.flows.quota() == (0, 1)
     first_archive = activity.archived(flow.id, flow.required_attempt_id)
     assert first_archive is not None and first_archive.metadata["archive_reason"] == reason
     assert first_archive.metadata["archive_summary"] == payload["summary"]
@@ -1183,6 +1318,7 @@ def test_archive_request_reports_server_outcome_while_stop_is_pending(headers, c
 
 
 def test_retry_commits_one_replacement_job(headers, issue_flow, client, store):
+    store.flows.set_quota(1)
     # A blocked retry requeues work within this round and notifies only after commit.
     original = enqueue_job(store, issue_flow.id, JobKind.INITIAL, payload={"issue_number": 7})
     sql_exec(store, "UPDATE jobs SET state='failed' WHERE id=%s", (original.id,))
@@ -1353,6 +1489,7 @@ def test_detail_explains_execution_facts_without_exposing_internal_errors(
     assert condition in body["next_condition"]
     assert "private-" not in response.text and "/private/repo" not in response.text
     assert body["lifecycle"] == state
+    assert store.flows.quota() == (1, 20)
     assert body["phase"] == ("running" if state is FlowState.FINALIZING else state.value)
     assert body["current_attempt_id"] == issue_flow.current_attempt_id and body["archived_at"] is None
     if scenario.startswith("archive_"):

@@ -29,6 +29,7 @@ from app.contracts.protocol.tools import (
     SendCodingCommandCall,
     ShareFileCall,
 )
+from app.contracts.turn import TurnContext
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history, summarize
 from app.controler.workers.history import HistorySource
@@ -49,10 +50,22 @@ from app.github import repositories as repo_api
 from app.persistence.assignments import AssignmentStore
 from app.persistence.console import ConsoleStore
 from app.persistence.database import Database
-from app.persistence.flows import AttemptStore, FlowStore, InvalidDependency
+from app.persistence.flows import (
+    AttemptStore,
+    FlowQuotaError,
+    FlowStore,
+    InvalidDependency,
+)
 from app.persistence.jobs import JobStore
 from app.persistence.results import ToolCallStore
 from app.persistence.stops import StopStore
+
+
+def _sender(caller: Flow, job: Job, request: CreateFlowCall | SendCodingCommandCall) -> TurnContext:
+    return TurnContext(
+        source=f"flow:{caller.id}", source_attempt_id=job.attempt_id,
+        request_id=str(UUID(request.message_id)), notify=request.command.notify,
+    )
 
 
 class FlowToolRejected(RuntimeError):
@@ -171,9 +184,16 @@ class FlowToolService:
             raise ForkRejected("fork_source_changed")
         if isinstance(history, list):
             return history
+        # Avoid starting a durable inference job when full. Creation rechecks under lock.
+        try:
+            await asyncio.to_thread(self.flows.check_flow_capacity)
+        except FlowQuotaError as exc:
+            raise FlowToolRejected(FlowToolErrorKind.CONFLICT, str(exc)) from exc
         command = await summarize(self.database, history)
+        command.notify = request.command.notify
         return await asyncio.to_thread(
-            self.create_flow, command.to_call(request.arguments), worker_id=worker_id, connection_epoch=epoch, fork=checkout,
+            self.create_flow, command.to_call(request.arguments, message_id=request.message_id),
+            worker_id=worker_id, connection_epoch=epoch, fork=checkout,
         )
 
     def create_flow(
@@ -185,7 +205,7 @@ class FlowToolService:
         with self.database.transaction() as tx:
             caller, _ = self._require_source(tx, request, worker_id, connection_epoch)
             tx.lock_workflow(caller.id, share_flow_id=fork[1].flow_id if fork else None)
-            caller, _ = self._require_source(tx, request, worker_id, connection_epoch)
+            caller, job = self._require_source(tx, request, worker_id, connection_epoch)
             backend = None
             if command.model is not None:
                 if len(matching_backends) != 1:
@@ -212,7 +232,10 @@ class FlowToolService:
                     caller.repo, None, caller.installation_id, base_branch=base_branch, base_sha=base_sha,
                     task_content=command.task_content, coding_agent=backend, coding_model=command.model,
                     depends_on=command.depends_on,
+                    turn=_sender(caller, job, request),
                 )
+            except FlowQuotaError as exc:
+                raise FlowToolRejected(FlowToolErrorKind.CONFLICT, str(exc)) from exc
             except InvalidDependency as exc:
                 raise FlowToolRejected(FlowToolErrorKind.INVALID_REQUEST, "invalid_dependency") from exc
             if created is None:
@@ -229,10 +252,11 @@ class FlowToolService:
         with self.database.transaction() as tx:
             # Cross-Flow commands can acquire two different workers in opposite order.
             tx.lock_workers()
-            self._require_source(tx, request, worker_id, connection_epoch)
+            caller, job = self._require_source(tx, request, worker_id, connection_epoch)
+            turn = _sender(caller, job, request)
             try:
                 ControlService(database=tx).append_agent_task(
-                    command.flow_id, command.instruction, str(UUID(request.message_id)),
+                    command.flow_id, command.instruction, turn.request_id, turn=turn,
                 )
             except (AgentTaskRejected, FlowReadOnly) as exc:
                 raise FlowToolRejected(FlowToolErrorKind.CONFLICT, str(exc)) from exc

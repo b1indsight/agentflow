@@ -10,6 +10,14 @@
 
 - 编码 Agent 可以[跨 Worker 交接非代码文件](docs/feature-walkthroughs/README.md#把一份报告交给另一台-worker)。原件保留在源工作区，读取时由控制端转发。跨仓共享默认关闭，管理员放行方向后，源 Flow 可用 `share_file` 单独授权或撤销目标 Flow 当前轮次的读取权限。Controller 和 Worker 需同步升级至协议 v61。
 
+- F04：控制台和 Flow 委派的每轮任务携带已验证来源、请求号及混合接收方。此能力从协议 v60 开始支持。
+
+- 调整配额时，旧事务快照仍能得到明确的隔离级别错误。用 `agentflow inbox status --blocked` 可按收件顺序查看待重放的阻塞投递。
+
+- 修复旧事务快照可能导致未归档 Flow 超额的问题。新建和重开要求数据库写入事务使用 READ COMMITTED，配置不符时明确拒绝。
+
+- Controller 全局默认允许 20 个未归档 Flow。新建和重开在锁定配置时读取上限，检查到足额即停止。用 `agentflow flow quota` 查看用量，`--limit` 调整上限。满额拒绝新建和重新开工，归档后释放名额。Issue 触发被拒绝时请按[收件箱说明](docs/operations/webhook-inbox.md)处理。
+
 - 控制台侧栏和 Inbox 用透明的圆角线框立方体显示任务状态。进行中时立方体水平自转，切换阶段时任务行在可见分组之间滑动。开启减少动态效果后直接更新状态。
 
 - Codex 历史按过滤后的有效内容计量，支持播放和下载内嵌 WAV、MP3。Worker 文件读取、预览和下载上限提高到 2 MiB。

@@ -39,6 +39,7 @@ from app.controler.http.console import router as console_router
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.service import FlowReadOnly
+from app.persistence.flows import FlowQuotaError
 from app.persistence.webhooks import DeliveryConflict
 
 
@@ -63,7 +64,9 @@ async def _wait_for_disconnect(request: Request, cancel_scope: anyio.CancelScope
 async def _require_owner(request: Request) -> None:
     runtime: ServerRuntime = request.app.state.runtime
     assertions = request.headers.getlist("cf-access-jwt-assertion")
-    request.state.owner_expires_at = await runtime.access.authenticate(assertions[0] if len(assertions) == 1 else None)
+    request.state.owner_expires_at, request.state.owner_sub = await runtime.access.authenticate(
+        assertions[0] if len(assertions) == 1 else None,
+    )
 
 
 def create_app(runtime: ServerRuntime | None = None) -> FastAPI:
@@ -89,8 +92,9 @@ def create_app(runtime: ServerRuntime | None = None) -> FastAPI:
         return JSONResponse({"detail": error.code}, status_code=error.status,
                             headers={"Cache-Control": "no-store"})
 
+    @application.exception_handler(FlowQuotaError)
     @application.exception_handler(FlowReadOnly)
-    async def history_conflict(request: Request, error: Exception) -> Response:
+    async def flow_conflict(request: Request, error: Exception) -> Response:
         return JSONResponse({"detail": str(error)}, status_code=409, headers={"Cache-Control": "no-store"})
 
     @application.exception_handler(DatabaseError)
