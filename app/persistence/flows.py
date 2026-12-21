@@ -12,6 +12,7 @@ from psycopg.rows import kwargs_row
 
 from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult
 from app.contracts.receipts import decode_result_inbox
+from app.contracts.turn import TurnContext
 from app.domain.branches import flow_base_branch
 from app.domain.flow_policy import (
     LEDGER_COLUMNS,
@@ -308,7 +309,7 @@ class FlowStore(Repository):
             model=Flow,
         ))
 
-    def select_attempt(self, flow: Flow, attempt: Attempt) -> Flow:
+    def select_attempt(self, flow: Flow, attempt: Attempt, *, turn: TurnContext | None = None) -> Flow:
         """Select the new Attempt and append its creation or reopen fact under the same lock."""
         if self._db._bound_connection is None:
             raise RuntimeError("Attempt selection requires a workflow transaction")
@@ -329,6 +330,7 @@ class FlowStore(Repository):
         if first:
             ActivityStore(self._db).append_flow(
                 flow.id, attempt.id, fact_kind(event), occurred_at=flow.created_at,
+                turn=turn,
                 metadata={"repo": flow.repo, "issue_number": flow.issue_number,
                           "installation_id": flow.installation_id, "task_digest": task_digest(flow.task_content)},
             )

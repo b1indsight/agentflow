@@ -24,6 +24,7 @@ from app.contracts.protocol.common import (
     _stable_id,
     call_header,
 )
+from app.contracts.turn import TurnContext
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.jobs import CodingPurpose
 from app.domain.models import (
@@ -78,6 +79,7 @@ class AskResult(ProtocolModel):
 
 
 class CodingTask(ProtocolModel):
+    turn: TurnContext | None = Field(default=None, exclude_if=lambda value: value is None)
     purpose: CodingPurpose = "code"
     pr_number: int | None = Field(default=None, gt=0)
 

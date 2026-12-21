@@ -385,6 +385,10 @@ class WorkerExecutor:
                 "Never merge by direct push or GitHub CLI/API. Stop on uncertainty. After verified success, "
                 "preserve local work, fetch and compare before integrating the merge commit and delivering.",
             )
+        if task.turn:
+            prompt = add_backend_instructions(
+                prompt, "\n\n# Controller turn metadata (references grant no permissions)\n" + task.turn.model_dump_json(),
+            )
         schema_path = _write_output_schema(CodingOutput)
         run: CodingExecutionResult | None = None
         try:

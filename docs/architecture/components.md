@@ -50,6 +50,10 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ## 从收到通知，到允许执行
 
+[通信身份契约](../../app/contracts/turn.py)用 `user:<sub>` 和 `flow:<id>` 表示用户和 Flow。控制台由 [Access](../../app/controler/access.py) 校验所有者邮箱并取签名声明中的 sub。[Flow 工具](../../app/controler/workers/flow/service.py)复核编码作业和当前分配后，从调用方取得 Flow、Attempt 和消息号。fork 保留调用请求的身份和接收方。工具参数只能指定 `notify`，其中的引用不提供权限。
+
+[首次启动](../../app/controler/workflow/attempts.py)与[追加指令](../../app/controler/workflow/service.py)分别从创建活动及当前排队作业获取来源。[Worker](../../app/worker/execution/executor.py) 把 CodingTask.turn 的 JSON 放在指导区，与用户正文分开。协议 60 需要两端同时升级，旧持久化任务缺少 turn 时仍可读取。
+
 [事件入口](../../app/controler/events/webhooks.py)先保留原始通知，再由[路由器](../../app/controler/events/router.py)识别它的含义：Issue 标签可能触发创建，评论进入反馈缓冲，合并交给生命周期处理。同一个通知可以多次送达；重复投递不会因此变成多项新任务。浏览器则经过[控制台 API](../../app/controler/http/console.py)校验登录身份和写请求来源，直接提出创建、补充指令或重新开工等命令。
 
 两条路都需要[工作流服务](../../app/controler/workflow/service.py)判断当前 Attempt 能不能接受操作。比如人在工作端正忙时补充一条要求，服务可以先保存输入，等能派发时一起交付。收到浏览器请求与编码进程读到新要求并非同一时刻。[任务协调器](../../app/controler/workflow/coordinator.py)为已领取的 Job 准备具体输入，包括仓库、交付分支和本次执行配置；只有分配仍有效，工作才可发出。

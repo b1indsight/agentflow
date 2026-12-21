@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- F04：控制台和 Flow 委派的每轮任务携带已验证来源、请求号及混合接收方。Worker 协议更新到 60，请与 Controller 同步升级。
+
 - 调整配额时，旧事务快照仍能得到明确的隔离级别错误。用 `agentflow inbox status --blocked` 可按收件顺序查看待重放的阻塞投递。
 
 - 修复旧事务快照可能导致未归档 Flow 超额的问题。新建和重开要求数据库写入事务使用 READ COMMITTED，配置不符时明确拒绝。

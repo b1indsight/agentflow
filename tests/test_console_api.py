@@ -21,6 +21,7 @@ from starlette.testclient import TestClient
 from app.contracts import console as console_api
 from app.contracts.input_images import MAX_IMAGE_BYTES, image_ref
 from app.contracts.protocol.execution import AgentUsage, ExecutionStopped, TokenUsage, UsageWindow
+from app.contracts.turn import TurnContext
 from app.controler.console.events import REPLAY_LIMIT, FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.http.api import create_app
@@ -311,6 +312,7 @@ def test_manual_creation_without_issue_is_atomic_visible_and_owner_only(console_
     flow = store.flows.get_flow(detail["id"])
     assert flow.base_branch == "main"
     assert flow.repo == payload["repo"] and flow.installation_id == 42
+    assert store.jobs.latest_initial(flow.required_attempt_id).payload["turn"]["source"] == "user:owner-id"
     assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [JobKind.INITIAL]
 
 
@@ -863,11 +865,14 @@ async def test_append_agent_task_delivers_to_existing_pr_and_records_input_once(
     path = f"/api/flows/{flow.id}/agent-tasks"
     body = {"instruction": "  添加键盘导航\n保留现有行为  ", "request_id": str(uuid4())}
     body["images"] = images
+    body["notify"] = ["flow:123", "user:owner-id"]
     with TestClient(create_app(console_runtime)) as client:
         response = client.post(path, json=body, headers=headers)
         assert response.status_code == 200
         assert response.json()["phase"] == "queued"
         assert response.json()["branch"] == "flow/7"
+        assert client.post(path, json=body | {"source": "flow:123"}, headers=headers).status_code == 422
+        assert client.post(path, json=body | {"notify": []}, headers=headers).status_code == 409
         assert client.post(path, json=body, headers=headers).status_code == 200
         conflict = client.post(path, json=body | {"instruction": "不同要求"}, headers=headers)
         assert conflict.status_code == 409
@@ -879,7 +884,9 @@ async def test_append_agent_task_delivers_to_existing_pr_and_records_input_once(
     assert messages[0]["body"].startswith("添加键盘导航\n保留现有行为")
     assert PNG_IMAGE not in messages[0]["body"]
     assert messages[0]["attempt_id"] == flow.current_attempt_id
-    assert messages[0]["author"] == "user"
+    assert messages[0]["author"] == "user:owner-id"
+    turn = json.loads(messages[0]["metadata"]["turn"])
+    assert turn == {"source": "user:owner-id", "request_id": body["request_id"], "notify": body["notify"]}
     job = store.jobs.list_jobs(flow.id)[-1]
     assert job.kind is JobKind.CODING
     assert job.payload["agent_task_request_id"] == body["request_id"]
@@ -893,6 +900,7 @@ async def test_append_agent_task_delivers_to_existing_pr_and_records_input_once(
     )
     subject = coordinator(store, github)
     task = await subject.prepare(assigned)
+    assert task.turn.model_dump() == turn
     assert task.flow_id == flow.id and task.attempt_id == flow.current_attempt_id
     assert task.resume_session_id == "original-session" and task.branch == "flow/7"
     assert task.pr_number == 17 and messages[0]["body"] in task.task_content
@@ -979,7 +987,11 @@ def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime,
 async def test_early_messages_own_distinct_jobs_before_first_session(store, service, recording_resources):
     # No PR or worker exists when either message is received.
     flow = service.create_flow("owner/repo", None, 42, task_content="Original task", images=[PNG_IMAGE])
-    service.append_agent_task(flow.id, "First note", str(uuid4()))
+    legacy_id = str(uuid4())
+    service.append_agent_task(flow.id, "First note", legacy_id)
+    # A replay after upgrade cannot prove who originally wrote a legacy request.
+    service.append_agent_task(flow.id, "First note", legacy_id,
+                              turn=TurnContext(source="user:alice", request_id=legacy_id))
     service.append_agent_task(flow.id, "Second note", str(uuid4()))
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
     from tests.test_coordinator import claim_coding
@@ -990,10 +1002,13 @@ async def test_early_messages_own_distinct_jobs_before_first_session(store, serv
     job = await claim_coding(store, subject, worker="worker-1")
     first = subject.load_coding_task(job)
     replay = subject.load_coding_task(job)
+    assert first.turn is replay.turn is None
+    assert "turn" not in replay.model_dump()
     assert first.images == replay.images == [PNG_IMAGE]
     assert first.task_content == replay.task_content == flow.task_content
     queued = [j for j in store.jobs.list_jobs(flow.id) if (j.payload or {}).get("awaiting_turn")]
     assert [j.payload["instruction"] for j in queued] == ["First note", "Second note"]
+    assert "turn" not in queued[0].payload
 
 
 @pytest.mark.parametrize("when", ["during_execution", "after_failure"])

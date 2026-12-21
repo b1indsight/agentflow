@@ -39,8 +39,8 @@ class OwnerAccess:
     async def close(self) -> None:
         await self.client.aclose()
 
-    async def authenticate(self, token: str | None) -> int:
-        """Reject before business I/O and return the verified assertion's expiration."""
+    async def authenticate(self, token: str | None) -> tuple[int, str]:
+        """Reject before business I/O and return the verified assertion's expiration and subject."""
         headers = {"Cache-Control": "no-store"}
         settings = self.settings
         if not (settings.access_issuer and settings.access_audience and settings.access_owner_email):
@@ -62,12 +62,13 @@ class OwnerAccess:
         except (jwt.InvalidTokenError, TypeError, ValueError, OverflowError) as exc:
             raise HTTPException(401, "unauthorized", headers=headers) from exc
         email = claims.get("email")
-        if (claims.get("type") != "app" or not claims.get("sub")
+        if (claims.get("type") != "app" or not isinstance(claims.get("sub"), str)
+                or not claims["sub"] or not claims["sub"].isprintable() or any(c.isspace() for c in claims["sub"])
                 or not isinstance(email, str)
                 or email.casefold() != settings.access_owner_email.casefold()
                 or "common_name" in claims):
             raise HTTPException(403, "forbidden", headers=headers)
-        return int(claims["exp"])
+        return int(claims["exp"]), claims["sub"]
 
     async def _key(self, kid: str) -> jwt.PyJWK:
         async with self._lock:

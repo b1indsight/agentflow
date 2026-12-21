@@ -18,6 +18,7 @@ from app.contracts.protocol.common import (
     _ExecutionCall,
     call_header,
 )
+from app.contracts.turn import IdentityRef
 from app.domain.branches import validate_base_branch
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import VcsKind
@@ -36,6 +37,7 @@ class FlowToolArguments(ExecutionIdentity):
 
 
 class CreateFlow(ProtocolModel):
+    notify: list[IdentityRef] = Field(default_factory=list, exclude_if=lambda refs: not refs)
     depends_on: list[Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]] = Field(
         default_factory=list, exclude_if=lambda ids: not ids,
         description="Existing Flow IDs in this repository. Wait for all before first start. "
@@ -60,12 +62,13 @@ class CreateFlow(ProtocolModel):
             raise ValueError("provide a nonblank task of at most 32 KiB")
         return self
 
-    def to_call(self, identity: ExecutionIdentity) -> CreateFlowCall:
-        return CreateFlowCall(**call_header(), method="flow.create_flow", arguments=identity, command=self)
+    def to_call(self, identity: ExecutionIdentity, *, message_id: str | None = None) -> CreateFlowCall:
+        return CreateFlowCall(**call_header(message_id), method="flow.create_flow", arguments=identity, command=self)
 
 
 class SendCodingCommand(ProtocolModel):
     flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+    notify: list[IdentityRef] = Field(default_factory=list, exclude_if=lambda refs: not refs)
     instruction: str = Field(min_length=1, max_length=16000, pattern=r"^[^\x00]*$")
 
     @field_validator("instruction")
@@ -83,6 +86,7 @@ class ForkFlow(ProtocolModel):
     """Select an inclusive cutoff, defaulting to the latest visible message."""
 
     flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+    notify: list[IdentityRef] = Field(default_factory=list, exclude_if=lambda refs: not refs)
     through: str | None = Field(default=None, min_length=1, max_length=2000, pattern=r"[^\s]")
     through_item_id: str | None = Field(default=None, min_length=1, max_length=100, pattern=r"[^\s]")
 

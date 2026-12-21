@@ -135,6 +135,7 @@ def replay_flow(flow_id: int, facts: Sequence[FlowFact], *, task_content: str | 
         if origin.kind == "created" else dict(origin.metadata)
     )
     columns.pop("task_digest")
+    columns.pop("turn", None)
     flow = Flow.model_validate({**columns, "id": flow_id, "task_content": task_content})
     if flow.current_attempt_id != origin.attempt_id:
         raise ValueError("snapshot ownership differs from its Attempt")

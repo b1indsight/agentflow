@@ -143,6 +143,8 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
     assert console.detail(d.id).start_wait is None
     initial, = [job for job in store.jobs.list_jobs(d.id) if job.kind is JobKind.INITIAL]
     assert initial.payload["workspace_init"]["base_sha"] == pr_b.merge_commit_sha
+    assert initial.payload["turn"]["source"] == f"flow:{parent.id}"
+    assert initial.payload["turn"]["source_attempt_id"] == parent.required_attempt_id
     store.flows.set_quota(4)
     runtime.service.resume(b, expected_attempt_id=b.required_attempt_id)
     await runtime.flow_scheduler.schedule_once()
@@ -152,6 +154,7 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
     detail = console.detail(d.id)
     assert detail.depends_on == [b.id, c.id] and detail.start_wait is None
     await restarted.schedule_once()
+    assert "turn" not in store.jobs.latest_initial(resumed.required_attempt_id).payload
     assert sorted(job.attempt_id for job in store.jobs.list_jobs(d.id) if job.kind is JobKind.INITIAL) == [
         d.required_attempt_id, resumed.required_attempt_id,
     ]
@@ -182,6 +185,7 @@ async def test_cancel_resume_and_late_merge_during_verification(store, delegatio
     await runtime.flow_scheduler.schedule_once()
     initial, = store.jobs.list_jobs(d.id)
     assert initial.attempt_id != d.required_attempt_id
+    assert "turn" in initial.payload
 
 
 async def test_old_attempt_cannot_release_and_enqueue_rollback_is_recoverable(store, delegation, monkeypatch):
