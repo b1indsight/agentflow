@@ -1,105 +1,103 @@
-"""Durable per-recipient delivery records for committed coding results."""
+"""Event-neutral, per-recipient notification receipts."""
 
-from dataclasses import dataclass
 from datetime import timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
 
-from app.contracts.result_models import ResultPlan
-from app.contracts.turn import TurnContext
-from app.github import retry_delay
-from app.github.console import Observation
-from app.persistence.activity import ActivityStore
-from app.persistence.database import Repository
+from psycopg import sql
+from psycopg.types.json import Jsonb
+from pydantic import BaseModel, ConfigDict, JsonValue
+
+from app.contracts.turn import NotificationBatch, TurnContext
+from app.persistence.leases import LeaseStore
 
 
-@dataclass(frozen=True)
-class DeliveryCandidate:
-    """A sweep snapshot. State and tries must still match when taking the lock."""
-
-    job_id: int
-    request_id: UUID
-    state: str
-    tries: int
-
-
-@dataclass(frozen=True)
-class ClaimedDelivery:
-    """Recipient and Attempt read under the delivery row lock."""
-
-    request_id: UUID
-    state: str
-    tries: int
+class Notification(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    event_type: str
+    event_id: str
     recipient: str
+    request_id: UUID
     target_attempt: int | None
+    payload: JsonValue
 
 
-class NotificationStore(Repository):
-    def targets(self, recipients: list[str], turn: TurnContext | None) -> dict[str, int | None]:
-        """Pin replies to the original sender, even if a replacement already exists."""
+class NotificationClaim(BaseModel):
+    """Lease identity only. Read the payload under lock in the delivery transaction."""
+
+    model_config = ConfigDict(frozen=True)
+    request_id: UUID
+    tries: int
+    claim_token: str
+
+    @property
+    def attempts(self) -> int:
+        return self.tries
+
+
+class NotificationStore(LeaseStore):
+    table = "notify"
+    key = "request_id"
+    attempts_column = "tries"
+    deadline = "due_at"
+    database_clock = True
+    claim_fields = sql.SQL("w.request_id,w.tries,w.claim_token")
+    lock_fields = sql.SQL("*")
+
+    def targets(self, recipients: list[str], turn: TurnContext | None,
+                batch: NotificationBatch | None = None) -> dict[str, int | None]:
+        """Pin replies to original senders even after Attempt replacement."""
         targets: dict[str, int | None] = dict.fromkeys(recipients)
-        if turn and turn.source in targets:
-            targets[turn.source] = turn.source_attempt_id
+        sources = [member.turn for member in batch.members] if batch else []
+        if turn:
+            sources.append(turn)
+        for source in sources:
+            if source.source in targets:
+                targets[source.source] = source.source_attempt_id
         ids = [int(ref[5:]) for ref in targets if ref.startswith("flow:") and targets[ref] is None]
         if ids:
             for row in self._db.all("SELECT id,current_attempt_id FROM flows WHERE id=ANY(%s)", (ids,)):
                 targets[f"flow:{row['id']}"] = row["current_attempt_id"]
         return targets
 
-    def record(self, plan: ResultPlan) -> None:
-        for recipient, attempt in plan.recipients.items():
+    def record(self, *, event_type: str, event_id: str, payload: dict, recipients: dict[str, int | None]) -> None:
+        """Register in the producer transaction. Replays preserve the original snapshot."""
+        for recipient, attempt in recipients.items():
             self._db.exec(
-                "INSERT INTO result_notifications(job_id,recipient,recipient_digest,target_attempt,request_id)"
-                " VALUES (%s,%s,%s,%s,%s) ON CONFLICT(job_id,recipient_digest) DO NOTHING",
-                (plan.job_id, recipient, sha256(recipient.encode()).digest(), attempt, uuid4()),
+                "INSERT INTO notify(event_type,event_id,recipient,recipient_digest,target_attempt,request_id,payload)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s) ON CONFLICT(event_type,event_id,recipient_digest) DO NOTHING",
+                (event_type, event_id, recipient, sha256(recipient.encode()).digest(), attempt, uuid4(), Jsonb(payload)),
             )
 
-    def due(self, *, owner_known: bool) -> list[DeliveryCandidate]:
-        # Activated jobs no longer need monitoring. Queued jobs are pinned by attempt_id.
-        return self._db.all(
-            "SELECT n.job_id,n.request_id,n.state,n.tries FROM result_notifications n"
-            " LEFT JOIN attempts a ON a.id=n.target_attempt LEFT JOIN flows f ON f.id=a.flow_id"
-            " WHERE (n.state='pending' AND n.due_at<=now() AND (%s OR starts_with(n.recipient,'flow:')))"
-            " OR (n.state='queued' AND n.due_at<=now() AND"
-            " (f.current_attempt_id IS DISTINCT FROM n.target_attempt OR f.archive_reason IS NOT NULL"
-            " OR f.history_only OR f.state='archived')) ORDER BY n.due_at,n.job_id LIMIT 64", (owner_known,),
-            model=DeliveryCandidate,
-        )
+    def claim(self, event_type: str, *, owner_known: bool) -> NotificationClaim | None:
+        return self._claim(NotificationClaim, sql.SQL(
+            "AND event_type={} AND ({} OR starts_with(recipient,'flow:')) ORDER BY due_at,request_id"
+        ).format(sql.Literal(event_type), sql.Literal(owner_known)))
 
-    def claim(self, candidate: DeliveryCandidate) -> ClaimedDelivery | None:
+    def lock(self, item: NotificationClaim) -> Notification | None:
+        row = self._lock(item.request_id, item.claim_token)
+        return Notification.model_validate(row) if row else None
+
+    def settle(self, item: NotificationClaim, state: str, reason: str = "", delay: float = 0) -> Notification | None:
+        """Never undo a completed or reclaimed delivery on ambiguous commit."""
         return self._db.one(
-            "SELECT request_id,state,tries,recipient,target_attempt FROM result_notifications"
-            " WHERE request_id=%s AND state=%s"
-            " AND tries=%s AND due_at<=now() FOR UPDATE SKIP LOCKED",
-            (candidate.request_id, candidate.state, candidate.tries), model=ClaimedDelivery,
+            "UPDATE notify SET state=%s,reason=%s,due_at=now()+%s,claim_token=NULL,claim_expires_at=NULL"
+            " WHERE request_id=%s AND state='processing' AND claim_token=%s AND claim_expires_at>now() RETURNING *",
+            (state, reason, timedelta(seconds=delay), item.request_id, item.claim_token), model=Notification,
         )
 
-    def activated(self, request_id: str) -> None:
+    def activated(self, requests: list[str]) -> None:
         self._db.exec(
-            "UPDATE result_notifications SET state='active' WHERE request_id=%s AND state='queued'",
-            (request_id,),
+            "UPDATE notify SET state='active' WHERE request_id=ANY(%s::uuid[]) AND state='queued'", (requests,),
         )
 
-    def status(self, plan: ResultPlan, row: ClaimedDelivery, state: str, reason: str = "") -> None:
-        """Publish a stable activity version and the delivery checkpoint together."""
-        recipient = row.recipient
-        now = self._db.now()
-        attempts = row.tries + 1
-        delay = 0.0
-        if state == "retry":
-            # A stale queued task must never become eligible for a second enqueue.
-            state = row.state if attempts < 5 else "failed"
-            delay = retry_delay(attempts, now)
-        self._db.exec(
-            "UPDATE result_notifications SET state=%s,reason=%s,tries=%s,due_at=now()+%s WHERE request_id=%s",
-            (state, reason, attempts, timedelta(seconds=delay), row.request_id),
+    def retire_stale(self, event_type: str) -> list[Notification]:
+        """Report unactivated inputs abandoned with their pinned Attempt exactly once."""
+        return self._db.all(
+            "WITH stale AS (SELECT n.request_id FROM notify n LEFT JOIN attempts a ON a.id=n.target_attempt"
+            " LEFT JOIN flows f ON f.id=a.flow_id WHERE n.event_type=%s AND n.state='queued'"
+            " AND (f.current_attempt_id IS DISTINCT FROM n.target_attempt OR f.archive_reason IS NOT NULL"
+            " OR f.history_only OR f.state='archived') LIMIT 64 FOR UPDATE OF n SKIP LOCKED)"
+            " UPDATE notify SET state='failed',reason='target_retired' FROM stale"
+            " WHERE notify.request_id=stale.request_id RETURNING notify.*", (event_type,), model=Notification,
         )
-        labels = {"pending": "稍后重试", "failed": "未送达", "queued": "已入队", "published": "已发布"}
-        published = state == "published"
-        ActivityStore(self._db).append(plan.flow_id, Observation(
-            key=f"notification:{row.request_id}", source="workflow_result", kind="message",
-            attempt_id=plan.attempt_id, author="Agent", title=f"{recipient} · {labels[state]}",
-            body=f"{plan.input_request}\n\n{plan.finish_summary}" if published else reason or labels[state],
-            occurred_at=now, updated_at=now, metadata={"job_id": plan.job_id,
-                                                      "recipient": recipient if published else None},
-        ))

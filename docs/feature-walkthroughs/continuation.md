@@ -104,3 +104,7 @@ if (await appendOnce(message) === 200) {
 ## 回复当前发起方
 
 让 C 委派 B。B 将本轮 source 的值填入 finish.notify 数组，可同时加入已验证用户。省略或 null 继承本轮默认列表，空列表取消通知。检查 B 的活动与 C 的指令队列。即使 A 创建了 B，也只有明确列出的接收方收到结果。C 正忙时保留当前任务，空闲后按序执行，收到的任务默认不再通知。见[同机与跨 Worker 测试](../../tests/test_flow_history.py)和[混合投递测试](../../tests/test_revision_recovery.py)。
+
+让 B 和 C 同时通知等待中的 A。首条通知入队后有一秒合并窗口，后续通知不会延长窗口。A 忙碌时，队尾仍在等待的通知可以继续合并，最多 32 条、合并指令最多 16,000 字符。超长单条独立执行，普通指令隔开前后两批。A 启动后，新通知进入下一轮。
+
+检查 A 的编码输入。单条使用 `turn`，多条使用 `notification_batch`，其中每条成员都有独立的来源、原请求关联和正文。省略接收方不会自动回复。A 要回复 C 时，把 C 的 `turn.source` 放入 `finish.notify`。C 已换 Attempt 时只记录未送达。同一来源的不同 Attempt 分批执行。[并发与重放测试](../../tests/test_revision_recovery.py)

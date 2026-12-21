@@ -24,7 +24,7 @@ from app.contracts.protocol.common import (
     _stable_id,
     call_header,
 )
-from app.contracts.turn import TurnContext
+from app.contracts.turn import NotificationBatch, TurnContext
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.jobs import CodingPurpose
 from app.domain.models import (
@@ -79,6 +79,7 @@ class AskResult(ProtocolModel):
 
 
 class CodingTask(ProtocolModel):
+    notification_batch: NotificationBatch | None = Field(default=None, exclude_if=lambda value: value is None)
     turn: TurnContext | None = Field(default=None, exclude_if=lambda value: value is None)
     purpose: CodingPurpose = "code"
     pr_number: int | None = Field(default=None, gt=0)
@@ -99,6 +100,8 @@ class CodingTask(ProtocolModel):
 
     @model_validator(mode="after")
     def _answer_requires_pr(self) -> Self:
+        if self.turn and self.notification_batch:
+            raise ValueError("a batch has no single source")
         if self.purpose == "answer" and self.pr_number is None:
             raise ValueError("answer turns require an existing PR")
         return self

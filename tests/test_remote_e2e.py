@@ -507,7 +507,9 @@ async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeyp
         assert ConsoleStore(store.database).detail(flow.id).action == "awaiting_input"
         assert any(item.body == "Waiting for verification\n\ninitial done" for item in ActivityStore(store.database).page(flow.id).items)
         if next_action != "early_input":
-            server.service.dispatch_pending_inputs(owner="user:owner-id")
+            from app.controler.events.notifications import NotificationConsumer
+
+            NotificationConsumer(server.service.database, lambda: "user:owner-id").sweep()
             for sub in ("owner-id", "other"):
                 page = await console.get(f"/api/flows/{flow.id}/activity", headers=issuer.headers(sub=sub))
                 page.raise_for_status()

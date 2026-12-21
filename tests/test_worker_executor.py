@@ -12,7 +12,7 @@ from pydantic import SecretStr
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import execution as execution_rpc
 from app.contracts.protocol.common import StopFence
-from app.contracts.turn import TurnContext
+from app.contracts.turn import NotificationBatch, NotificationMember, TurnContext
 from app.contracts.turn_content import coding_failure_status
 from app.domain import models
 from app.domain.delivery_models import PreparedDelivery
@@ -155,12 +155,23 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
     assert "invalid coding output" in result.last_message
 
 
-async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path, initial_workspace, monkeypatch):
+@pytest.mark.parametrize("batched", [False, True])
+async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path, initial_workspace, monkeypatch, batched):
     journal, pool = initial_workspace
     task = journal.assignment.task
     task.resume_session_id = "session-1"
-    task.task_content = "Use five"
-    task.turn = TurnContext(source="flow:123", source_attempt_id=17, request_id="test")
+    if batched:
+        members = [
+            NotificationMember(
+                turn=TurnContext(source=f"flow:{i}", source_attempt_id=i, request_id=f"delivery-{i}"),
+                reference=f"request-{i}", message=f"Message {i}", summary=f"Summary {i}",
+            ) for i in (1, 2)
+        ]
+        task.notification_batch = NotificationBatch(request_id="batch", members=members)
+        task.task_content = "\n\n".join(m.instruction() for m in members)
+    else:
+        task.task_content = "Use five"
+        task.turn = TurnContext(source="flow:123", source_attempt_id=17, request_id="test")
     task.images = [PNG_IMAGE]
     agent = RecordingAgent()
     resume = AsyncMock(wraps=agent.resume)
@@ -170,8 +181,14 @@ async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path
     assert not agent.started and len(agent.resumed) > 1
     session, prompt = agent.resumed[0]
     assert "finish" in prompt
-    assert task.turn.model_dump_json() in prompt
-    assert session == task.resume_session_id and prompt.endswith("# Current request\nUse five")
+    if batched:
+        assert "Default notify is empty" in prompt
+        for member in task.notification_batch.members:
+            assert member.turn.model_dump_json() in prompt
+            assert prompt.count(member.message) == 1
+    else:
+        assert task.turn.model_dump_json() in prompt
+    assert session == task.resume_session_id and prompt.endswith("# Current request\n" + task.task_content)
     assert task.branch in prompt and "# VCS guidance" not in prompt and "# Task" not in prompt
     assert resume.await_args_list[0].kwargs["context"].images == (PNG_IMAGE,)
     assert all(not call.kwargs["context"].images for call in resume.await_args_list[1:])

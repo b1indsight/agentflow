@@ -15,6 +15,7 @@ from app.controler.access import OwnerAccess
 from app.controler.config import ServerSettings
 from app.controler.console.events import FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
+from app.controler.events.notifications import NotificationConsumer
 from app.controler.events.webhooks import WebhookConsumer
 from app.controler.reconciliation.feedback import FeedbackReconciler
 from app.controler.reconciliation.labels import LabelSynchronizer
@@ -68,10 +69,12 @@ class ServerRuntime:
         plugins = get_plugin_manager()
         self.github = github = GitHubApp(self.settings)
         effects = ResultEffects(github, database=database, plugins=plugins)
+        self.notifications = NotificationConsumer(database, lambda: self.access.owner_ref)
         self.results = ResultApplication(
             github,
             self.settings,
             plugins,
+            wakeup=self.notifications.wakeup,
             effects=effects,
             database=database,
         )
@@ -213,6 +216,7 @@ class ServerRuntime:
                 self.flow_events.notify_detail, self.flow_events.notify_resync, self.gateway.wake_all,
             )),
             asyncio.create_task(self.webhooks.run()),
+            asyncio.create_task(self.notifications.run()),
             asyncio.create_task(self.console.run()),
             asyncio.create_task(self.project_sync.run()),
             asyncio.create_task(self.reconciler.run()),
@@ -270,7 +274,7 @@ class ServerRuntime:
                 logger.exception("result recovery sweep failed; retrying next sweep")
 
     def _settle_reviews(self) -> None:
-        self.service.dispatch_pending_inputs(owner=self.access.owner_ref)
+        self.service.dispatch_pending_inputs()
         self.reviews.claim_due()
 
         if self._triage_task is None or self._triage_task.done():

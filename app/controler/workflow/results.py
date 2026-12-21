@@ -26,6 +26,7 @@ from app.contracts.result_models import (
     ThreadReplyEffect,
     unique_pull_request_receipt,
 )
+from app.contracts.turn import CodingNotice
 from app.contracts.turn_content import coding_failure_status
 from app.controler.config import ServerSettings
 from app.controler.tasks import drain_bounded
@@ -118,6 +119,7 @@ class ResultApplication:
         *,
         database: Database,
         effects: ResultEffects,
+        wakeup: asyncio.Event | None = None,
     ) -> None:
         self.database = database
         self.flows = FlowStore(database)
@@ -125,6 +127,7 @@ class ResultApplication:
         self.result_store = ResultStore(database)
         self.github = github
         self.effects = effects
+        self.wakeup = wakeup
         self.settings = settings
         self.plugins = plugins
         self._result_locks: dict[int, asyncio.Lock] = {}
@@ -538,7 +541,20 @@ class ResultApplication:
             if current is None or current.version != plan.delivery.version:
                 raise ResultPending("delivery version changed before result commit")
             if plan.input_request is not None:
-                NotificationStore(tx).record(plan)
+                if plan.recipients:
+                    if plan.attempt_id is None:
+                        raise ValueError("notification missing source Attempt")
+                    task = JobStore.frozen_coding(job)
+                    origin = task.turn or task.notification_batch
+                    notice = CodingNotice(
+                        flow_id=plan.flow_id, attempt_id=plan.attempt_id,
+                        reference=origin.request_id if origin else str(job.id),
+                        message=plan.input_request, summary=plan.finish_summary or "",
+                    )
+                    NotificationStore(tx).record(
+                        event_type="coding_result", event_id=str(job.id),
+                        payload=notice.model_dump(mode="json"), recipients=plan.recipients,
+                    )
                 current.state = plan.delivery.state
                 current.head_sha = plan.delivery.head_sha
                 current.version += 1
@@ -589,6 +605,8 @@ class ResultApplication:
         AttemptStore(tx).update_delivery(current)
 
     def _after_commit(self, flow: Flow, job: Job, plan: ResultPlan, state: JobState) -> None:
+        if self.wakeup and plan.recipients and state is JobState.DONE:
+            self.wakeup.set()
         if state is not JobState.DONE or flow.state is FlowState.BLOCKED:
             return
         if flow.state is FlowState.ARCHIVED and job.kind is not JobKind.ARCHIVE:

@@ -150,10 +150,10 @@ Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(dict(summary='don
             pytest.fail("The original rollout was modified")
         assert contexts.empty()
         # Explicit delivery to the live reader must queue without interrupting its MCP session.
-        server.service.dispatch_pending_inputs()
-        server.service.dispatch_pending_inputs()
+        server.notifications.sweep()
+        server.notifications.sweep()
         reply, = [j for j in store.jobs.list_jobs(other.id) if (j.payload or {}).get("awaiting_turn")]
-        assert reply.payload["turn"]["source"] == f"flow:{target.id}"
+        assert reply.payload["notification_members"][0]["turn"]["source"] == f"flow:{target.id}"
         assert "Ready" in reply.payload["instruction"]
         if separate:
             assert (await read(cursor=delta["next_cursor"]))["items"][0]["text"] == "Checked"

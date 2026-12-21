@@ -544,7 +544,7 @@ class AssignmentStore(Repository):
                 if notify is None:
                     notify = task.turn.notify if task.turn else []
                 # Pin non-source recipients at receipt, before delayed result processing.
-                targets = NotificationStore(tx).targets(notify, task.turn)
+                targets = NotificationStore(tx).targets(notify, task.turn, task.notification_batch)
                 tx.exec("UPDATE jobs SET payload=payload || %s WHERE id=%s",
                         (Jsonb({"notification_targets": targets}), job_id))
             stored = tx.exec(

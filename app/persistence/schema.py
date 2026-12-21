@@ -471,33 +471,54 @@ CREATE TABLE IF NOT EXISTS pr_merge_writes (
 
 JOB_FLOW_KIND_INDEX = "CREATE INDEX IF NOT EXISTS ix_jobs_flow_kind ON jobs(flow_id, kind);"
 
-NOTIFICATION_KEY_UPGRADE = """
-ALTER TABLE result_notifications ADD COLUMN recipient_digest BYTEA;
-UPDATE result_notifications SET recipient_digest=sha256(convert_to(recipient,'UTF8'));
-ALTER TABLE result_notifications DROP CONSTRAINT result_notifications_pkey,
-  ADD PRIMARY KEY(job_id,recipient_digest);
-"""
-
-RESULT_NOTIFICATIONS = """
-CREATE TABLE IF NOT EXISTS result_notifications (
-  job_id BIGINT NOT NULL REFERENCES jobs(id),
+NOTIFY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS notify (
+  event_type TEXT NOT NULL,
+  event_id TEXT NOT NULL,
   recipient TEXT NOT NULL,
   recipient_digest BYTEA NOT NULL,
   target_attempt BIGINT,
   request_id UUID NOT NULL UNIQUE,
+  payload JSONB NOT NULL,
   state TEXT NOT NULL DEFAULT 'pending',
   tries INTEGER NOT NULL DEFAULT 0,
   reason TEXT,
   due_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY(job_id,recipient_digest)
+  claim_token TEXT,
+  claim_expires_at TIMESTAMPTZ,
+  PRIMARY KEY(event_type,event_id,recipient_digest)
 );
-CREATE INDEX IF NOT EXISTS ix_result_notifications_due ON result_notifications(due_at)
-  WHERE state IN ('pending','queued');
+CREATE INDEX IF NOT EXISTS ix_notify_due ON notify(event_type,due_at)
+  WHERE state IN ('pending','processing','queued');
+"""
+
+NOTIFY_UPGRADE = """
+LOCK TABLE result_notifications IN ACCESS EXCLUSIVE MODE;
+DO $$
+DECLARE expected bigint; migrated bigint;
+BEGIN
+  SELECT count(*) INTO expected FROM result_notifications;
+  INSERT INTO notify(event_type,event_id,recipient,recipient_digest,target_attempt,
+                     request_id,state,tries,reason,due_at,payload)
+  SELECT 'coding_result', n.job_id::text,n.recipient,sha256(convert_to(n.recipient,'UTF8')),
+         n.target_attempt,n.request_id,n.state,n.tries,n.reason,n.due_at,
+         jsonb_build_object('flow_id',j.flow_id,'attempt_id',j.attempt_id,
+           'reference',coalesce(j.payload#>>'{coding,turn,request_id}',n.job_id::text),
+           'message',r.plan->>'input_request','summary',r.plan->>'finish_summary')
+    FROM result_notifications n JOIN jobs j ON j.id=n.job_id
+    JOIN result_applications r ON r.job_id=j.id AND r.digest=j.result_digest
+   WHERE j.flow_id IS NOT NULL AND j.attempt_id IS NOT NULL
+     AND (r.plan->>'flow_id')::bigint=j.flow_id AND (r.plan->>'attempt_id')::bigint=j.attempt_id
+     AND length(r.plan->>'input_request')>0 AND length(r.plan->>'finish_summary')>0;
+  GET DIAGNOSTICS migrated = ROW_COUNT;
+  IF migrated <> expected THEN RAISE EXCEPTION 'missing coding result for legacy notification'; END IF;
+END $$;
+DROP TABLE result_notifications;
 """
 
 SCHEMAS = (
     SCHEMA,
-    RESULT_NOTIFICATIONS,
+    NOTIFY_SCHEMA,
     FILE_GRANTS,
     MERGE_SCHEMA,
     WORKER_IDENTITIES,
