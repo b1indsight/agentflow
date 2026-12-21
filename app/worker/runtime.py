@@ -15,7 +15,6 @@ from tempfile import TemporaryDirectory
 from typing import IO, Protocol, cast, get_args
 
 from loguru import logger
-from pydantic import JsonValue
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -30,7 +29,6 @@ from app.contracts.conversation import (
     HistoryPage,
     HistoryQuery,
 )
-from app.contracts.files import FileFailure, decode_file
 from app.contracts.protocol.common import (
     ExecutionIdentity,
     StopFence,
@@ -40,12 +38,11 @@ from app.contracts.protocol.common import (
 )
 from app.contracts.protocol.execution import (
     AssignmentArguments,
-    CodingTask,
     MissingExecution,
     WorkspaceInitTask,
 )
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessage, WorkerMessageUnion
-from app.contracts.protocol.queries import FileRegister, FileRegistered
+from app.contracts.protocol.queries import FileRegister
 from app.contracts.protocol.tools import (
     FORK_TIMEOUT_SECONDS,
     CreateFlowCall,
@@ -70,14 +67,8 @@ from app.contracts.protocol.tools import (
     MergeOutcome,
     MergePR,
     MergeResult,
-    ReadFile,
     ReadFileCall,
     ReadFileResult,
-    RegisterFile,
-    RegisterFileCall,
-    RegisterFileResult,
-    ShareFile,
-    ShareFileCall,
     ShareFileResult,
 )
 from app.contracts.protocol.workspace import RenewPushCredential, RenewPushCredentialResult
@@ -90,22 +81,21 @@ from app.domain.inference_models import (
     InferenceTask,
 )
 from app.domain.models import CodingBackend, PushCapability
-from app.worker import transfer
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.amp.archive import AmpThreadArchives
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.codex.app_server import CodexAppServerAgent
-from app.worker.agents.history_links import link_history
 from app.worker.agents.model_catalog import CatalogUnavailable
 from app.worker.agents.permissions import FULL_ACCESS
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.health import HealthFile
-from app.worker.state.database import WORKER_ID, FileLinks, KeyValue
+from app.worker.state.database import WORKER_ID, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.transfer import WorkerFileService
 from app.worker.transport.business import WorkerBusinessCallbacks
 from app.worker.transport.inference import InferenceProtocolError, WorkerInferenceCallbacks
 from app.worker.transport.state import WorkerStateCallbacks, control_ack
@@ -237,7 +227,7 @@ class WorkerRuntime:
         self._initialized = False
         self.gateway = Gateway[ServerMessageUnion, WorkerMessageUnion]()
         self._connected = False
-        self._file_registrations = 0
+        self.files = WorkerFileService(self)
 
     @cached_property
     def root_lock(self) -> WorkerRootLock:
@@ -260,10 +250,6 @@ class WorkerRuntime:
     @cached_property
     def skills(self) -> SkillService:
         return SkillService.for_pool(self.workspaces)
-
-    @cached_property
-    def files(self) -> FileLinks:
-        return FileLinks(self.settings.worker_root)
 
     @cached_property
     def _agents(self) -> dict[str, CodingAgent]:
@@ -355,7 +341,7 @@ class WorkerRuntime:
         return WorkerExecution(
             worker_id=self.worker_id, executor=executor, state=state,
             on_change=self.notify, history=self._read_flow_history, search=self._search_flows, command=self._flow_command,
-            info=self._get_flow_info, merge=self._merge, transfer=self._transfer_file,
+            info=self._get_flow_info, merge=self._merge, transfer=self.files.transfer_file,
         )
 
     def lookup_execution(self, job_id: int, token: str | None = None) -> WorkerExecution | None:
@@ -445,12 +431,7 @@ class WorkerRuntime:
                     item.call_id = hashlib.sha256(item.call_id.encode()).hexdigest()
             return page
 
-        async def register(path: Path | str, owner: str) -> str:
-            if isinstance(path, Path) and not path.is_absolute():
-                return await self.register_file(path, owner, session_id=query.session_id)
-            return await self.register_file(path, owner)
-
-        return await link_history(page, register, backend=backend, deadline=deadline)
+        return await self.files.publish_history(page, backend, query.session_id, deadline)
 
     def inference_capability(self) -> InferenceCapability | None:
         """Describe the authorized backend; actual execution checks native prerequisites."""
@@ -493,16 +474,6 @@ class WorkerRuntime:
             adapter_version=adapter_version, model=result.model,
         )
 
-    async def resolve_file(self, file_id: str) -> tuple[CodingAgent, dict[str, JsonValue]]:
-        """Recover the registering backend independently of active Flows and coding settings."""
-        if not self.settings.execute:
-            raise FileFailure("worker_unavailable")
-        backend, source = await asyncio.to_thread(self.files.lookup, file_id)
-        agent = self._agents.get(backend)
-        if agent is None:
-            raise FileFailure("file_unreadable")
-        return agent, source
-
     async def _request_server[R: ToolResult](
         self,
         call: RenewPushCredential | FlowCall | FileRegister,
@@ -539,30 +510,6 @@ class WorkerRuntime:
                 or self.gateway.get("server") is not registration):
             raise VcsVerificationError("capability", "push credential renewal denied")
         return response.secret
-
-    async def _transfer_file(self, identity: ExecutionIdentity, query: ReadFile | RegisterFile | ShareFile) -> dict[str, object]:
-        execution = self.lookup_execution(identity.job_id, identity.assignment_token)
-        assignment = execution.lease() if execution else None
-        if not execution or not assignment or not isinstance(assignment.task, CodingTask):
-            raise WorkerProtocolError("inactive coding assignment")
-        if isinstance(query, ShareFile):
-            share = ShareFileCall(**call_header(), arguments=identity, method="flow.share_file", query=query)
-            shared = await self._flow_request(share, ShareFileResult)
-            assert shared.outcome is not None
-            return shared.outcome.model_dump(exclude_none=True)
-        try:
-            if isinstance(query, RegisterFile):
-                return {"file_ref": await self.register_file(query, execution=execution)}
-            call = ReadFileCall(**call_header(), arguments=identity, method="flow.read_file", file_ref=query.file_ref)
-            response = await self._flow_request(call, ReadFileResult)
-            assert response.content_base64 is not None
-            content = decode_file(response.content_base64)
-            return await transfer.operate(
-                self.workspaces, assignment.binding, lambda root: transfer.receive(root, content),
-                active=lambda: execution.lease() is assignment,
-            )
-        except FileFailure as exc:
-            raise WorkerProtocolError(exc.code) from None
 
     async def _read_flow_history(
         self, identity: ExecutionIdentity, query: FlowHistoryQuery,
@@ -626,62 +573,10 @@ class WorkerRuntime:
         return response
 
     async def register_file(
-        self, source: Path | str | RegisterFile, backend: str | None = None, *, session_id: str | None = None,
-        execution: WorkerExecution | None = None,
+        self, source: Path | str, backend: str | None = None, *, session_id: str | None = None,
     ) -> str:
-        """Return a console URL or, for a live coding assignment, a scoped workspace reference.
-
-        Call on this runtime's loop, outside Session callbacks, after registration.
-        A timed-out call may be retried: both local and server mappings are idempotent.
-        """
-        registration = self.gateway.get("server")
-        if not self.settings.execute or not self._connected or registration is None:
-            raise FileFailure("worker_unavailable")
-        if self._file_registrations >= 4:
-            raise FileFailure("query_busy")
-        self._file_registrations += 1
-        try:
-            registration.session.check_request()
-            async with asyncio.timeout(10):
-                call: RegisterFileCall | FileRegister
-                reply: type[RegisterFileResult | FileRegistered]
-                if isinstance(source, RegisterFile):
-                    if execution is None or backend is not None or session_id is not None:
-                        raise FileFailure("file_unreadable")
-                    assignment = execution.lease()
-                    if not assignment or not isinstance(assignment.task, CodingTask):
-                        raise FileFailure("file_unreadable")
-                    identity = ExecutionIdentity(job_id=assignment.job_id, assignment_token=assignment.assignment_token)
-                    binding = assignment.binding
-                    attempt = assignment.task.attempt_id
-                    file_id = await transfer.operate(
-                        self.workspaces, binding,
-                        lambda root: transfer.register(root, self.files, binding, attempt, source.path),
-                        active=lambda: execution.lease() is assignment,
-                    )
-                    call = RegisterFileCall(**call_header(), arguments=identity, method="flow.register_file", file_id=file_id)
-                    reply = RegisterFileResult
-                else:
-                    if execution is not None:
-                        raise FileFailure("file_unreadable")
-                    agent = self._agents[backend or self.settings.coding_agent]
-                    file_id = await asyncio.to_thread(agent.register_file, source, self.files, session_id=session_id)
-                    call = FileRegister(**call_header(), method="server.file_register", file_id=file_id)
-                    reply = FileRegistered
-                response = await self._request_server(call, reply, timeout=10.0, registration=registration)
-            if response.error is not None:
-                raise FileFailure(response.error)
-            result = response.file_ref if isinstance(response, RegisterFileResult) else response.link
-            assert result is not None
-            return result
-        except TimeoutError:
-            raise FileFailure("query_timeout") from None
-        except SessionClosed:
-            raise FileFailure("worker_unavailable") from None
-        except ReplyRejected:
-            raise FileFailure("invalid_response") from None
-        finally:
-            self._file_registrations -= 1
+        """Publish a console URL for existing runtime callers."""
+        return await self.files.register_file(source, backend, session_id=session_id)
 
     def notify(self) -> None:
         self._changed.set()

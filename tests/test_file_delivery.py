@@ -146,7 +146,17 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
         with pytest.raises(FileFailure, match="file_not_found"):
             await server.files.read(ref)
         console = await worker.register_file(report)
-        await read("file_not_found", console.split("/")[-1])
+        console_id = console.split("/")[-1]
+        await read("file_not_found", console_id)
+        # Reject crossed scopes even if a worker receives an incorrectly routed query.
+        workspace_link = server.files.store.get(ref)
+        binding = workspace_link.owner.binding
+        with pytest.raises(FileFailure, match="file_not_found"):
+            await worker.files.read_file(workspace_link.file_id)
+        with pytest.raises(FileFailure, match="file_not_found"):
+            await worker.files.read_file(server.files.store.get(console_id).file_id, binding)
+        with pytest.raises(FileFailure, match="file_not_found"):
+            await worker.files.read_file(workspace_link.file_id, binding.model_copy(update={"generation": binding.generation + 1}))
         await read("file_not_found", "0" * 32)
         result = await read()
         received = destination / result["path"]

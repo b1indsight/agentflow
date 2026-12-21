@@ -163,7 +163,15 @@ uv run pytest -q -rs tests/test_boundaries.py tests/test_workflow_transactions.p
 
 ## Agent 文件读取
 
-[Worker 的文件操作](../../app/worker/transfer.py)在工作区锁内按目录描述符访问文件，复用本地文件检查和 SQLite 句柄。控制台附件和 Agent 工作区文件都通过 [WorkerRuntime.register_file](../../app/worker/runtime.py) 登记，共用连接、超时和每台 Worker 最多四个并发登记的限制。控制台后端解析会话文件或附件，Agent 只能在当前任务绑定的工作区内登记文件。
+[WorkerFileService](../../app/worker/transfer.py) 是 Worker 的文件交付入口。每个 Runtime 持有一个 `files` 服务，独占本地文件注册表的访问。控制台登记和 Agent 登记共用连接、超时和最多四个并发登记的限制。
+
+| 调用方 | 服务方法 | 职责 |
+| --- | --- | --- |
+| Runtime 和会话历史 | `register_file`、`publish_history` | 登记控制台链接，保留原生历史。后端提供会话目录和私有附件适配。 |
+| 编码任务的 MCP 工具 | `transfer_file` | 核对当前任务，登记工作区文件、共享引用或读取远端内容并落盘。 |
+| Worker 传输层 | `read_file` | 根据句柄查找原始记录。工作区文件须匹配绑定，控制台文件不接受工作区绑定。 |
+
+本地文件的身份、类型、大小由服务统一校验。工作区内的操作在仓库锁内按目录描述符执行。现有 `WorkerRuntime.register_file` 仅转发控制台登记请求。
 
 注册时[控制端文件服务](../../app/controler/workers/files.py)统一写入文件路由。Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.owner` 归属信息。控制台链接和旧记录此列为空，仅供控制台下载。
 

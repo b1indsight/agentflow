@@ -25,7 +25,6 @@ from app.contracts.protocol.queries import (
 )
 from app.contracts.protocol.tools import FlowToolResponse
 from app.contracts.protocol.workspace import WorkspaceDiffQuery, WorkspaceDiffResult
-from app.worker import transfer
 from app.worker.errors import VcsVerificationError, WorkerProtocolError
 from app.worker.execution.lifecycle import PendingToolCall, WorkerExecution
 
@@ -159,11 +158,7 @@ class WorkerBusinessCallbacks:
 
     async def _read_file(self, call: FileQuery) -> FileResult:
         try:
-            if call.binding is not None:
-                content = await transfer.fetch(self.runtime.workspaces, self.runtime.files, call.binding, call.file_id)
-            else:
-                agent, source = await self.runtime.resolve_file(call.file_id)
-                content = await agent.read_file(source, root=self.runtime.settings.worker_root)
+            content = await self.runtime.files.read_file(call.file_id, call.binding)
             return FileResult(**result_header(call.message_id), method=call.method,
                               content_base64=base64.b64encode(content).decode())
         except FileFailure as error:

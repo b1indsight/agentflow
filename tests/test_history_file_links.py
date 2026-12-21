@@ -58,7 +58,7 @@ async def test_user_images_and_duplicate_events_do_not_block_history(worker, tmp
             assert path.read_bytes() == data
         return LINK
 
-    monkeypatch.setattr(worker, "register_file", register)
+    monkeypatch.setattr(worker.files, "register_file", register)
     page = await worker.read_history(HistoryQuery(session_id=SESSION, limit=1))
     result, = page.items
     assert result.role == "user" and page.has_more
@@ -116,7 +116,7 @@ async def test_tool_audio_mixed_with_images_and_invalid_recordings(worker, tmp_p
         "type": "function_call_output", "call_id": "audio", "output": output,
     }}])
     register = AsyncMock(return_value=LINK)
-    monkeypatch.setattr(worker, "register_file", register)
+    monkeypatch.setattr(worker.files, "register_file", register)
     item, = (await worker.read_history(HistoryQuery(session_id=SESSION))).items
     assert item.call_id == "audio" and item.kind == "tool_result"
     bad, sound, text, picture, large = item.content.text.splitlines()
@@ -156,11 +156,11 @@ async def test_oversized_tool_screenshots_use_local_file_registration(worker, tm
     registered = {}
 
     async def register(path, owner):
-        handle = worker._agents[owner].register_file(path, worker.files)
+        handle = worker.files.register_source(path, owner)
         registered[handle] = path.read_bytes()
         return "/api/files/" + handle
 
-    monkeypatch.setattr(worker, "register_file", register)
+    monkeypatch.setattr(worker.files, "register_file", register)
     query = HistoryQuery(session_id=SESSION, limit=1)
     masked = await worker.read_history(query.model_copy(update={"read_only": True}))
     assert not registered and "capture" not in masked.model_dump_json() and "private" not in masked.model_dump_json()
@@ -203,12 +203,12 @@ async def test_only_message_markdown_destinations_are_registered(worker, tmp_pat
 
     async def register(path, backend, *, session_id=None):
         if session_id is not None:
-            return worker._agents[backend].register_file(path, worker.files, session_id=session_id)
+            return worker.files.register_source(path, backend, session_id=session_id)
         assert path == target
         assert backend == "codex"
         return LINK
 
-    monkeypatch.setattr(worker, "register_file", register)
+    monkeypatch.setattr(worker.files, "register_file", register)
     page = await worker.read_history(HistoryQuery(session_id=SESSION))
     named = LINK + "#name=%E6%8A%A5%E5%91%8A%20%28100%25%29.md"
     expected = text.replace(f"]({escaped} ", f"]({named} ").replace(f"<{uri}>", f"<{named}>")
@@ -238,11 +238,11 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
     async def register(path, backend, *, session_id):
         assert not path.is_absolute()
         assert backend == "codex" and session_id == SESSION
-        file_id = worker._agents[backend].register_file(path, worker.files, session_id=session_id)
-        registered.append(worker.files.lookup(file_id)[1]["path"])
+        file_id = worker.files.register_source(path, backend, session_id=session_id)
+        registered.append(worker.files.store.lookup(file_id)[1]["path"])
         return LINK
 
-    monkeypatch.setattr(worker, "register_file", register)
+    monkeypatch.setattr(worker.files, "register_file", register)
 
     query = HistoryQuery(session_id=SESSION, limit=1)
     first = await worker.read_history(query)
@@ -271,7 +271,7 @@ async def test_amp_repeat_and_next_page_keep_native_cursor_and_cache(worker, mon
         return AmpProcessResult(stdout=b"", stderr=b"", exit_code=0)
 
     monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
-    monkeypatch.setattr(worker, "register_file", AsyncMock(return_value=LINK))
+    monkeypatch.setattr(worker.files, "register_file", AsyncMock(return_value=LINK))
     query = HistoryQuery(session_id=AMP_SESSION, limit=1)
     readonly = query.model_copy(update={"read_only": True})
     assert (await worker.read_history(readonly)).status == "not_found"
@@ -311,7 +311,7 @@ async def test_private_amp_images_register_without_downloading_or_trusting_sourc
         return LINK
 
     monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
-    monkeypatch.setattr(worker, "register_file", register)
+    monkeypatch.setattr(worker.files, "register_file", register)
     if history_backend == "codex":
         rollout(tmp_path / "codex", [message("assistant", text)])
     session_id = AMP_SESSION if history_backend == "amp" else SESSION
@@ -333,7 +333,7 @@ async def test_revision_context_and_request_register_only_rendered_images(worker
     prompt = render_turn_message(background, f"![current]({url})")
     rollout(tmp_path / "codex", [message("user", prompt)])
     register = AsyncMock(return_value=LINK)
-    monkeypatch.setattr(worker, "register_file", register)
+    monkeypatch.setattr(worker.files, "register_file", register)
     page = await worker.read_history(HistoryQuery(session_id=SESSION))
     assert page.items[0].content.text == prompt.replace(url, f"{LINK}#name=preview.png")
     register.assert_awaited_once_with(url, "amp")
@@ -355,7 +355,7 @@ async def test_registration_deadline_and_failure_keep_partial_text(worker, tmp_p
                 cancelled.set()
         return LINK
 
-    monkeypatch.setattr(worker, "register_file", register)
+    monkeypatch.setattr(worker.files, "register_file", register)
     page = await asyncio.wait_for(worker.read_history(HistoryQuery(session_id=SESSION)), 1)
     assert page.items[0].content.text == f"[好]({LINK}#name=good) [失败](/tmp/missing) [慢](/tmp/slow)"
     assert cancelled.is_set()
@@ -364,7 +364,7 @@ async def test_registration_deadline_and_failure_keep_partial_text(worker, tmp_p
 async def test_expanding_short_links_never_overflows_item_or_page(worker, tmp_path, monkeypatch):
     text = "中" * (8192 - len("[x](/x)")) + "[x](/x)"
     rollout(tmp_path / "codex", [message("assistant", text), message("user", "[ok](/x)")])
-    monkeypatch.setattr(worker, "register_file", AsyncMock(return_value=LINK))
+    monkeypatch.setattr(worker.files, "register_file", AsyncMock(return_value=LINK))
     page = await worker.read_history(HistoryQuery(session_id=SESSION))
     assert page.items[0].content.text == text.replace("(/x)", f"({LINK}#name=x)")
     assert page.items[1].content.text == f"[ok]({LINK}#name=x)"
@@ -387,7 +387,7 @@ async def test_file_count_and_duplicate_targets_are_bounded(worker, tmp_path, mo
     text = "[relative](./missing) " + " ".join(f"[{i}](/tmp/file-{i})" for i in range(17))
     text += " [重复](file:///tmp/file-0)"
     rollout(tmp_path / "codex", [message("assistant", text)])
-    monkeypatch.setattr(worker, "register_file", AsyncMock(return_value=LINK))
+    monkeypatch.setattr(worker.files, "register_file", AsyncMock(return_value=LINK))
     page = await worker.read_history(HistoryQuery(session_id=SESSION))
     assert page.items[0].content.text.count(LINK) == 17
     assert "[relative](./missing)" in page.items[0].content.text
@@ -406,7 +406,7 @@ async def test_uploaded_history_and_refresh_use_real_registered_files(
     text = f"[报告](<{destination}>)"
     rollout(tmp_path / "codex", [message("assistant", text)] * 53, cwd=tmp_path)
     if relative:
-        monkeypatch.setattr(agent, "register_file", CodexAgent().register_file)
+        monkeypatch.setattr(agent, "session_directory", CodexAgent().session_directory)
     finish = agent.finish
 
     async def finish_session(context):
