@@ -8403,6 +8403,7 @@ test("archive descendants previews external waiters and requires fresh confirmat
   };
   await open();
   const dialog = ui.namedDialog("归档当前和活跃子孙");
+  await expect(ui.exactButton("关闭归档清单")).toHaveText("Esc");
   await expect(dialog).toContainText("树外等待者也将取消");
   await expect(dialog).toContainText("跳过 #45");
   await expect(dialog).toContainText("PR #88");
@@ -8411,13 +8412,20 @@ test("archive descendants previews external waiters and requires fresh confirmat
   expect(single).toBe(0);
   await ui.exactButton("归档").click();
   await expect.poll(() => single).toBe(1);
+  // Keep both actions reachable when a long title fills the mobile viewport.
+  await page.setViewportSize({ width: 390, height: 640 });
+  targets[1].title = "LongFlowTitle".repeat(150);
   await open();
+  await expect(dialog).toContainText(targets[1].title);
+  await expect(ui.exactButton("确认归档")).toBeInViewport({ ratio: 1 });
+  await expect(ui.exactButton("关闭归档清单")).toBeInViewport({ ratio: 1 });
   await ui.exactButton("确认归档").click();
   await expect(dialog).toContainText("影响范围已变化");
   expect(confirmations).toBe(1);
   await ui.exactButton("确认归档").click();
-  await expect(dialog).toContainText("收尾中");
-  await expect(dialog).toContainText("已归档");
+  const results = ui.namedDialog("归档结果");
+  await expect(results).toContainText("收尾中");
+  await expect(results).toContainText("已归档");
   expect(confirmations).toBe(2);
 });
 
@@ -8557,7 +8565,7 @@ test("a concurrent archive keeps the original results when the root reopens", as
   await ui.exactButton("归档范围").click();
   await page.getByRole("menuitem", { name: "同时归档活跃子孙…" }).click();
   await ui.exactButton("确认归档").click();
-  const dialog = ui.namedDialog("归档当前和活跃子孙");
+  const dialog = ui.namedDialog("归档结果");
   await expect(dialog).toContainText("轮次已变");
   await expect(dialog).toContainText("#43 子任务");
   await expect(ui.exactButton("刷新归档结果")).toBeEnabled();

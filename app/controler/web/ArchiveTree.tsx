@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { DropdownMenu } from "radix-ui";
-import { Archive, ChevronDown, RefreshCw, X } from "lucide-react";
+import { Archive, ChevronDown, RefreshCw } from "lucide-react";
 import { ApiError, getFlow, sendJson } from "./api";
 import { Button } from "./components/ui/button";
+import { WorkspaceDialogHeader } from "./WorkspaceDialogHeader";
 import { phases } from "./phases";
 import type {
   ArchiveBatch,
@@ -153,6 +155,7 @@ function ArchiveDialog({
     const request = new AbortController();
     reads.current = request;
     dialog.current?.showModal();
+    dialog.current?.focus();
     readPreview(flow.id, attempt, request.signal)
       .then((plan) => {
         if (!request.signal.aborted) setPreview(plan);
@@ -238,30 +241,30 @@ function ArchiveDialog({
     }
   }
 
-  return (
+  const submitting = busy && !!preview && !results;
+  const close = () => dialog.current?.close();
+  const outside = preview ? preview.targets.length - descendants - 1 : 0;
+
+  return createPortal(
     <dialog
       ref={dialog}
       onClose={onDismiss}
       className="workspace-dialog archive-tree"
-      aria-label="归档当前和活跃子孙"
+      aria-labelledby="archive-heading"
       onCancel={(e) => {
-        if (busy && preview && !results) e.preventDefault();
+        if (submitting) e.preventDefault();
       }}
     >
-      <header className="workspace-dialog-header">
-        <h2>{results ? "归档结果" : "归档当前和活跃子孙"}</h2>
-        <Button
-          className="btn"
-          disabled={busy && !!preview && !results}
-          aria-label="关闭归档清单"
-          title="关闭归档清单"
-          onClick={() => dialog.current?.close()}
-        >
-          <X />
-        </Button>
-      </header>
+      <WorkspaceDialogHeader
+        title={results ? "归档结果" : "归档当前和活跃子孙"}
+        headingId="archive-heading"
+        closeLabel="关闭归档清单"
+        disabled={submitting}
+        onClose={close}
+      >
+        Flow #{flow.id}
+      </WorkspaceDialogHeader>
       <div className="archive-impact">
-        {results && <p>业务归档后，原 Worker 可能仍在确认停止和回收工作区。</p>}
         {!active && !busy && !results && (
           <p role="alert">当前轮次或状态已变化，请关闭后重新核对。</p>
         )}
@@ -279,105 +282,111 @@ function ArchiveDialog({
           <>
             {!results && (
               <>
+                <strong>
+                  共 {preview.targets.length} 个 Flow · 当前 1 · 子孙{" "}
+                  {descendants} · 树外等待者 {outside}
+                </strong>
                 {!descendants && (
                   <p>没有活跃子孙。请核对下列影响后使用「归档」。</p>
                 )}
-                <strong>
-                  共处理 {preview.targets.length} 个 Flow，含当前、
-                  {descendants} 个活跃子孙和{" "}
-                  {preview.targets.length - descendants - 1} 个树外等待者。已有
-                  PR 将保留。
-                </strong>
-                {preview.external_dependencies.length > 0 && (
-                  <div role="alert">
-                    存在树外依赖
-                    {preview.external_dependencies.map((e) => (
-                      <div key={e.upstream_id + "-" + e.downstream_id}>
-                        #{e.downstream_id} 依赖 #{e.upstream_id} ·{" "}
-                        {e.effect === "cancelled"
-                          ? "树外等待者也将取消"
-                          : "树外任务不受影响"}
-                      </div>
-                    ))}
+                {preview.external_dependencies.map((e) => (
+                  <div
+                    key={e.upstream_id + "-" + e.downstream_id}
+                    data-effect={e.effect}
+                  >
+                    #{e.downstream_id} 依赖 #{e.upstream_id} ·{" "}
+                    {e.effect === "cancelled"
+                      ? "树外等待者也将取消"
+                      : "树外任务不受影响"}
                   </div>
-                )}
+                ))}
               </>
             )}
             <ul>
               {preview.targets.map((t) => (
                 <li key={t.flow_id}>
-                  <a
-                    href={`#flow/${t.flow_id}/overview`}
-                    onClick={() => dialog.current?.close()}
-                  >
-                    #{t.flow_id} {t.title}
-                  </a>
-                  {t.pr_number && (
-                    <>
-                      {" "}
-                      ·{" "}
-                      <a
-                        href={`https://github.com/${flow.repo}/pull/${t.pr_number}`}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        PR #{t.pr_number}
-                      </a>
-                    </>
-                  )}
                   <div>
-                    {results ? (
-                      results.get(t.flow_id)
-                    ) : (
+                    <a href={`#flow/${t.flow_id}/overview`} onClick={close}>
+                      #{t.flow_id} {t.title}
+                    </a>
+                    {t.pr_number && (
                       <>
-                        {phases.find(([key]) => key === t.state)?.[1]} ·{" "}
-                        {t.reasons.includes("root")
-                          ? "当前"
-                          : t.reasons.includes("descendant")
-                            ? "子孙"
-                            : "树外等待者"}
-                        {t.sources.length > 0 &&
-                          " · 依赖 " +
-                            t.sources.map((id) => "#" + id).join("、") +
-                            "，将连带取消"}
-                        {t.reasons.includes("merged") &&
-                          " · PR 已合并，按成功归档"}
+                        {" "}
+                        ·{" "}
+                        <a
+                          href={`https://github.com/${flow.repo}/pull/${t.pr_number}`}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          PR #{t.pr_number}
+                        </a>
                       </>
                     )}
                   </div>
+                  <span>
+                    {results ? results.get(t.flow_id) : targetLabel(t)}
+                  </span>
                 </li>
               ))}
             </ul>
             {preview.skipped.map((t) => (
-              <p key={t.flow_id}>
+              <div key={t.flow_id}>
                 跳过 #{t.flow_id}（
                 {t.reason === "archived" ? "已归档" : "收尾中"}）
-              </p>
+              </div>
             ))}
-            {results ? (
-              <Button
-                className="btn"
-                disabled={busy}
-                onClick={() => void refresh(preview.targets)}
-              >
-                <RefreshCw />
-                刷新归档结果
-              </Button>
-            ) : (
-              descendants > 0 && (
-                <Button
-                  variant="destructive"
-                  disabled={busy || disabled || !active}
-                  onClick={() => void confirm(preview)}
-                >
-                  <Archive />
-                  确认归档
-                </Button>
-              )
-            )}
           </>
         )}
       </div>
-    </dialog>
+      {preview && (
+        <footer>
+          <span>
+            {results
+              ? "归档后，原 Worker 可能仍在回收工作区。"
+              : "已有 PR 将保留"}
+          </span>
+          {results ? (
+            <Button
+              className="btn"
+              disabled={busy}
+              aria-label="刷新归档结果"
+              title="刷新归档结果"
+              onClick={() => void refresh(preview.targets)}
+            >
+              <RefreshCw />
+            </Button>
+          ) : (
+            descendants > 0 && (
+              <Button
+                variant="destructive"
+                disabled={busy || disabled || !active}
+                onClick={() => void confirm(preview)}
+              >
+                <Archive />
+                确认归档
+              </Button>
+            )
+          )}
+        </footer>
+      )}
+    </dialog>,
+    document.body,
   );
+}
+
+function targetLabel(t: Target) {
+  const role = t.reasons.includes("root")
+    ? "当前"
+    : t.reasons.includes("descendant")
+      ? "子孙"
+      : "树外等待者";
+  const source = t.sources.map((id) => "#" + id).join("、");
+  return [
+    phases.find(([key]) => key === t.state)?.[1],
+    role,
+    source && `依赖 ${source}，将连带取消`,
+    t.reasons.includes("merged") && "PR 已合并，按成功归档",
+  ]
+    .filter(Boolean)
+    .join(" · ");
 }

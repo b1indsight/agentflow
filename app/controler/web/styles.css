@@ -3200,26 +3200,64 @@ audio[controls] {
 .diff-quote:is(:hover, :focus-visible) {
   color: var(--ink);
 }
-.archive-tree.workspace-dialog {
+.archive-tree[open] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
   border-radius: 0;
 }
+.archive-tree:focus-visible {
+  outline: 1px solid var(--accent-soft);
+  outline-offset: -1px;
+}
+.archive-tree .workspace-dialog-header,
+.archive-tree footer {
+  flex: none;
+  padding-inline: 16px 4px;
+}
 .archive-impact {
-  padding: 16px;
+  overflow: auto;
   overflow-wrap: anywhere;
+  padding: 12px 16px;
   line-height: 1.7;
 }
+.archive-impact strong {
+  display: block;
+  font-weight: 550;
+  margin-bottom: 8px;
+}
 .archive-impact ul {
-  margin: 16px 0;
+  margin-block: 8px;
+}
+.archive-impact li,
+.archive-tree footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+  padding-block: 10px;
 }
 .archive-impact li {
-  border-top: 1px solid var(--line);
-  padding: 8px 0;
+  flex-wrap: wrap;
+  row-gap: 2px;
 }
-.archive-impact li div {
+.archive-impact span,
+.archive-impact > div,
+.archive-tree footer {
   color: var(--muted);
 }
-.archive-impact a {
-  color: var(--accent);
+.archive-impact [data-effect="cancelled"],
+.archive-impact [role="alert"] {
+  color: var(--destructive);
+}
+.archive-tree footer {
+  padding-block: 8px;
+  background: var(--surface-soft);
+}
+.archive-tree [data-variant="destructive"] {
+  margin-right: 12px;
+  color: var(--paper);
 }
 .archive-actions {
   display: inline-flex;
