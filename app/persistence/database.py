@@ -299,12 +299,7 @@ class Database:
         connection = self._tx_connection("start graph lock requires a transaction")
         key = (f"start-graph:{installation_id}:{repo}",)
         if exclusive:
-            # A fixed snapshot can miss waiters committed while the lock was pending.
-            if not connection.execute(
-                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))"
-                " WHERE current_setting('transaction_isolation')='read committed'", key,
-            ).fetchone():
-                raise RuntimeError("Flow cancellation requires READ COMMITTED")
+            connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", key)
         else:
             connection.execute("SELECT pg_advisory_xact_lock_shared(hashtextextended(%s, 0))", key)
 
@@ -316,9 +311,11 @@ class Database:
         """Lock all slot owners before any Flow, including when cancellation spans several owners."""
         connection = self._tx_connection("workflow lock requires a transaction")
         # A and B can fork each other. A self-fork only needs the caller's write lock.
-        targets = set(flow_ids)
-        if share_flow_id is not None:
-            targets.add(share_flow_id)
+        # A distinct read source splits the ordered writes into at most two batches.
+        shared = share_flow_id if share_flow_id not in flow_ids else None
+        batches = [flow_ids] if shared is None else [
+            [key for key in flow_ids if key < shared], [key for key in flow_ids if key > shared],
+        ]
         owners = (
             "SELECT worker_id,workspace FROM workers WHERE worker_id IN"
             " (SELECT worker_id FROM flow_executions WHERE flow_id=ANY(%s))"
@@ -330,16 +327,15 @@ class Database:
                 with connection.transaction():
                     locked = connection.execute(owners + " ORDER BY worker_id,workspace FOR UPDATE",
                                                 (flow_ids, flow_ids, flow_ids)).fetchall()
-                    flows = {}
-                    for target in sorted(targets):
-                        if target != share_flow_id or target in flow_ids:
+                    flows: dict[int, Flow] = {}
+                    for index, batch in enumerate(batches):
+                        if index == 1:
+                            connection.execute("SELECT id FROM flows WHERE id=%s FOR SHARE", (shared,))
+                        if batch:
                             with connection.cursor(row_factory=class_row(Flow)) as cursor:
-                                flow = cursor.execute("SELECT * FROM flows WHERE id=%s FOR NO KEY UPDATE",
-                                                      (target,)).fetchone()
-                            if flow is not None:
-                                flows[target] = flow
-                        else:
-                            connection.execute("SELECT id FROM flows WHERE id=%s FOR SHARE", (target,))
+                                cursor.execute("SELECT * FROM flows WHERE id=ANY(%s) ORDER BY id FOR NO KEY UPDATE",
+                                               (batch,))
+                                flows.update((flow.id, flow) for flow in cursor)
                     current = connection.execute(owners, (flow_ids, flow_ids, flow_ids)).fetchall()
                     if not {(row["worker_id"], row["workspace"]) for row in current} <= {
                         (row["worker_id"], row["workspace"]) for row in locked

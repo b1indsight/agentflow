@@ -12,7 +12,7 @@
 
 - F04：控制台和 Flow 委派的每轮任务携带已验证来源、请求号及混合接收方。此能力从协议 v60 开始支持。
 
-- F03：主动取消 Flow 时，[递归取消依赖它且尚未首次启动的下游](docs/feature-walkthroughs/continuation.md#任务还在等待首次启动)。单独重开上游不会恢复下游。请同步升级各 Controller，确保并发创建和取消使用一致的事务锁。
+- F03：主动取消 Flow 时，[递归取消依赖它且尚未首次启动的下游](docs/feature-walkthroughs/continuation.md#任务还在等待首次启动)。单独重开上游不会恢复下游。`/flow stop` 仅接受白名单内发送者本人创建的评论。请同步升级各 Controller，确保并发创建和取消使用一致的事务锁。
 
 - 调整配额时，旧事务快照仍能得到明确的隔离级别错误。用 `agentflow inbox status --blocked` 可按收件顺序查看待重放的阻塞投递。
 

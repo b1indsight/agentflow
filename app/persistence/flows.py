@@ -205,7 +205,7 @@ class InvalidDependency(ValueError):
 
 
 _UNARCHIVED_FLOWS = "FROM flows WHERE state <> 'archived'"
-_QUOTA_ISOLATION = "current_setting('transaction_isolation') = 'read committed'"
+_READ_COMMITTED = "current_setting('transaction_isolation') = 'read committed'"
 
 
 # Admission is permanent across Attempts, even if the first INITIAL was cancelled.
@@ -250,7 +250,7 @@ class FlowStore(Repository):
         # raise a serialization failure before we could report the configuration error.
         row = self._db.one(
             "SELECT (SELECT max_unarchived_flows FROM runtime_settings WHERE id=1 FOR UPDATE) AS capacity"
-            f" WHERE {_QUOTA_ISOLATION}",
+            f" WHERE {_READ_COMMITTED}",
         )
         if row is None:
             raise FlowQuotaIsolationError()
@@ -262,7 +262,7 @@ class FlowStore(Repository):
     def check_flow_capacity(self) -> None:
         """Read-only preflight for expensive work. Never reserves a slot."""
         row = required(self._db.one(
-            f"SELECT {_QUOTA_ISOLATION} AS compatible,"
+            f"SELECT {_READ_COMMITTED} AS compatible,"
             f" EXISTS (SELECT 1 {_UNARCHIVED_FLOWS} OFFSET (max_unarchived_flows - 1)) AS full"
             " FROM runtime_settings WHERE id=1",
         ))
@@ -659,6 +659,12 @@ class FlowStore(Repository):
                     tx.exec("UPDATE flows SET archive_reason='succeeded' WHERE id=%s", (flow_id,))
                 added = True
             return added
+
+    def get_cancellation_root(self, flow_id: int) -> Flow | None:
+        """Require fresh snapshots for both replay detection and discovery after waiting for locks."""
+        if not self._db.scalar(f"SELECT {_READ_COMMITTED}"):
+            raise RuntimeError("Flow cancellation requires READ COMMITTED")
+        return self.get_flow(flow_id)
 
     def lock_cancellation_scope(self, root: Flow) -> dict[int, Flow]:
         """Fence new waiters, lock the reachable set, then prune paths released while locking."""

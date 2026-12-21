@@ -108,6 +108,21 @@ async def test_unlabel_and_stop_comment_cancel_active_flow(
     assert stopped.archive_reason is ArchiveReason.ABANDONED
 
 
+@pytest.mark.parametrize(("sender", "author"), [("mallory", "mallory"), ("alice", "mallory"), ("mallory", "alice")])
+def test_unauthorized_stop_cannot_cancel_dependency_chain(router, store, sender, author):
+    # A public Issue comment can otherwise retire even tasks without an Issue.
+    root = store.flows.create_flow("owner/repo", 7, 42)
+    child = FlowService(store.database).create_flow(
+        root.repo, None, 42, task_content="wait", depends_on=[root.id],
+    )
+    payload = issue_event(action="created", sender=sender)
+    payload["comment"] = {"id": 77, "body": "/flow stop", "user": {"login": author}}
+    router.dispatch("issue_comment", "unauthorized-stop", payload)
+    assert store.webhooks.event_seen("unauthorized-stop")
+    assert store.flows.get_flow(root.id) == root
+    assert store.flows.get_flow(child.id) == child
+
+
 def test_late_pr_events_cannot_reach_history_or_replacement(router, store, service):
     # PR conversation commands arrive as issue_comment. A missed PR lookup must
     # not be retried against an active Issue, even if its number would match.

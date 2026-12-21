@@ -4,7 +4,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from time import monotonic
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from pydantic import ValidationError
@@ -504,11 +504,14 @@ async def test_cancel_existing_dependency_chain(store, delegation):
         assert item.phase == "archived" and item.start_wait is None and item.depends_on == [upstream.id]
     assert store.flows.quota()[0] == used - 3
     d = await create("Check timezone", a.id)
-    runtime.service.cancel(a)
-    assert detail(d.id).start_wait.blocked[0].reason == "abandoned"
-    resumed = runtime.service.resume(a, expected_attempt_id=a.required_attempt_id)
-    with pytest.raises(ValueError, match="no longer current"):
+    # Neither an archived root nor a command for its old Attempt should lock new waiters.
+    with patch.object(FlowStore, "lock_cancellation_scope") as lock_scope:
         runtime.service.cancel(a)
+        assert detail(d.id).start_wait.blocked[0].reason == "abandoned"
+        resumed = runtime.service.resume(a, expected_attempt_id=a.required_attempt_id)
+        with pytest.raises(ValueError, match="no longer current"):
+            runtime.service.cancel(a)
+        lock_scope.assert_not_called()
     await runtime.flow_scheduler.schedule_once()
     assert detail(d.id).start_wait.pending == [a.id]
     runtime.service.finish(resumed, reason=ArchiveReason.SUCCEEDED, summary="done",
@@ -580,13 +583,28 @@ async def test_unmerged_close_does_not_cancel_existing_waiter(store, delegation)
     assert detail(b.id).start_wait.pending == [a.id]
 
 
-@pytest.mark.parametrize("create_first", [True, False])
-async def test_dependency_creation_and_cancel_commit_order(store, delegation, create_first):
+async def wait_for_blocked_transaction(store, pid, pending):
+    deadline = monotonic() + 5
+    while not store.database.exists(
+        "SELECT FROM pg_stat_activity WHERE %s=ANY(pg_blocking_pids(pid))", (pid,),
+    ):
+        assert not pending.done() and monotonic() < deadline
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("waiter_first", [True, False])
+async def test_dependency_waiter_and_cancel_commit_order(store, delegation, waiter_first, resume):
     _, create, _, runtime, _ = delegation
     a = await create("source")
     b = await create("intermediate", a.id)
+    if resume:
+        archived = await create("last", b.id)
+        runtime.service.cancel(archived)
 
     def add_waiter(db):
+        if resume:
+            return ControlService(database=db).resume(archived, expected_attempt_id=archived.required_attempt_id)
         return FlowService(db).create_flow(a.repo, None, a.installation_id, task_content="last", depends_on=[b.id])
 
     # Keep the first transaction uncommitted so the other connection cannot
@@ -594,24 +612,35 @@ async def test_dependency_creation_and_cancel_commit_order(store, delegation, cr
     with ThreadPoolExecutor(max_workers=1) as pool:
         with runtime.database.transaction() as tx:
             pid = tx.scalar("SELECT pg_backend_pid()")
-            if create_first:
+            if waiter_first:
                 c = add_waiter(tx)
                 pending = pool.submit(runtime.service.cancel, a)
             else:
                 ControlService(database=tx, after_commit=[]).cancel(a)
                 pending = pool.submit(add_waiter, runtime.database)
-            deadline = monotonic() + 5
-            while not store.database.exists(
-                "SELECT FROM pg_stat_activity WHERE %s=ANY(pg_blocking_pids(pid))", (pid,),
-            ):
-                assert not pending.done() and monotonic() < deadline
-                await asyncio.sleep(0.01)
+            await wait_for_blocked_transaction(store, pid, pending)
         result = pending.result(timeout=5)
-    row = runtime.console_store.detail(c.id if create_first else result.id)
-    if create_first:
+    waiter = c if waiter_first else result
+    row = runtime.console_store.detail(waiter.id)
+    assert row.current_attempt_id == waiter.required_attempt_id
+    if waiter_first:
         assert row.archive_reason == "abandoned" and row.start_wait is None
     else:
         assert row.start_wait.blocked[0].flow_id == b.id
+
+
+async def test_delegation_waits_for_graph_before_locking_caller(store, delegation):
+    parent, create, _, runtime, _ = delegation
+    a = await create("source")
+    # Cancellation must be able to lock the caller while delegated creation
+    # waits for the graph. Taking these locks in reverse order can deadlock.
+    with runtime.database.transaction() as tx:
+        tx.lock_start_graph(a.repo, a.installation_id, exclusive=True)
+        pending = asyncio.create_task(create("waiter", a.id))
+        await wait_for_blocked_transaction(store, tx.scalar("SELECT pg_backend_pid()"), pending)
+        assert tx.scalar("SELECT id FROM flows WHERE id=%s FOR NO KEY UPDATE NOWAIT", (parent.id,)) == parent.id
+    waiter = await pending
+    assert runtime.console_store.detail(waiter.id).start_wait.pending == [a.id]
 
 
 @pytest.mark.parametrize("release_first", [True, False])
@@ -656,6 +685,22 @@ async def test_cancellation_cannot_miss_edges_in_stale_snapshot(store, delegatio
             ControlService(database=tx).cancel(a)
     assert store.flows.get_flow(a.id).archive_reason is None
     assert store.flows.get_flow(b.id).archive_reason is None
+
+
+@pytest.mark.parametrize("use_current_attempt", [False, True])
+async def test_cancel_rejects_stale_archived_snapshot_before_replay_check(store, delegation, use_current_attempt):
+    # An archived snapshot can hide a concurrent reopen, making the old command
+    # look like a replay and the new command look stale.
+    _, create, _, runtime, _ = delegation
+    original = await create("source")
+    runtime.service.cancel(original)
+    with store.database.transaction() as tx:
+        tx.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        assert FlowStore(tx).get_flow(original.id).archive_reason == "abandoned"
+        current = runtime.service.resume(original, expected_attempt_id=original.required_attempt_id)
+        with pytest.raises(RuntimeError, match="READ COMMITTED"):
+            ControlService(database=tx).cancel(current if use_current_attempt else original)
+    assert store.flows.get_flow(original.id) == current
 
 
 async def test_cancel_stops_at_archived_flow_and_follows_other_paths(store, delegation):
