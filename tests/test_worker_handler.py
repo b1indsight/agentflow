@@ -338,7 +338,7 @@ async def test_gateway_resumes_started_assignment_under_a_new_epoch(store, serve
     socket = ScriptedSocket(worker_id="worker-a", registration=registration, script=script)
     await worker_fixtures.serve_socket(server_runtime(), socket, worker_id="worker-a")
     resumed = socket.registered_message()
-    assert len(resumed.recoveries) == 1 and resumed.recoveries[0].action == "resume"
+    assert not resumed.recoveries
     worker, = store.workers.list_workers()
     assert worker.connection_epoch == resumed.connection_epoch != "epoch-a"
     persisted = required(store.jobs.get_job(job.id))
@@ -687,8 +687,7 @@ async def test_registration_only_answers_actual_committed_acceptance(
         assert responses[0].reply_to == accept.message_id
     assert (required(store.jobs.get_job(job.id)).result_applied_at is not None) == committed
     reg = socket.registered_message()
-    assert len(reg.recoveries) == 1
-    assert reg.recoveries[0].action == "replay"
+    assert not reg.recoveries
     assert reg.ready is last_page
     assert socket.closed == (1013 if with_accept and not committed else 1000)
 

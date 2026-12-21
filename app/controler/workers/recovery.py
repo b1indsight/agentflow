@@ -8,7 +8,8 @@ from typing import Literal
 
 from loguru import logger
 
-from app.contracts.protocol.execution import RecoveryDecision, RecoveryDescriptor, TerminalPayload
+from app.communication.server_protocol import ProtocolViolation
+from app.contracts.protocol.execution import RecoveryDescriptor, TerminalPayload
 from app.contracts.receipts import decode_result_inbox
 from app.controler.workers.dispatch_queue import DispatchQueue
 from app.domain.models import Job, JobState, WorkerStatus
@@ -97,10 +98,9 @@ class RecoveryLedger:
 
 @dataclass(frozen=True)
 class RecoveryBatch:
-    """Changed entries and the subset of decisions that belong in a registration reply."""
+    """Changed entries for this reconciliation step."""
 
     entries: tuple[RecoveryEntry, ...] = ()
-    decisions: tuple[RecoveryDecision, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -223,7 +223,6 @@ class WorkerRecovery:
     async def reconcile(self, reports: list[RecoveryDescriptor], *, final: bool) -> RecoveryBatch:
         """Resolve reports in wire order. Only the final inventory can prove omission."""
         entries: list[RecoveryEntry] = []
-        decisions: list[RecoveryDecision] = []
         stops = {s.job_id: s for s in self.stops.pending_for_worker(self.worker_id)} if reports or final else {}
         for report in reports:
             self._reported.add(report.job_id)
@@ -234,7 +233,7 @@ class WorkerRecovery:
                 await self.transport.begin_stop(stop)
                 entry = _awaiting_stop(stop, report)
             else:
-                entry = await self._recover(report)
+                entry = await self._inventory_entry(report)
             if entry.result is RecoveryResult.REJECTED:
                 # A rejected journal does not discharge the server's own assignment.
                 entries.append(entry)
@@ -242,15 +241,14 @@ class WorkerRecovery:
             existing = self._entries.get((entry.job_id, entry.assignment_token))
             if existing is None or not existing.result.settled:
                 entries.append(self._record(entry))
-            if entry.result in (RecoveryResult.RESUMED, RecoveryResult.AWAITING_REPLAY):
-                decisions.append(RecoveryDecision(
-                    job_id=entry.job_id, assignment_token=entry.assignment_token,
-                    action="resume" if entry.result is RecoveryResult.RESUMED else "replay",
-                ))
         if final:
             entries.extend(self._finish_inventory(stops))
             self._reported.clear()
-        return RecoveryBatch(tuple(entries), tuple(decisions))
+            # A long inventory must not consume the first synchronization interval.
+            ready_at = self.now()
+            for pending in self.pending():
+                self._record(pending, ready_at)
+        return RecoveryBatch(tuple(entries))
 
     def _finish_inventory(self, stops: dict[int, StopIntent]) -> list[RecoveryEntry]:
         """Re-read slots after all pages, preserving rejected reports as seen."""
@@ -268,28 +266,21 @@ class WorkerRecovery:
                 continue
             entry = RecoveryEntry(job_id, job.assignment_token, RecoveryResult.RETAINED, reason="missing journal")
             entry = _refresh(entry, job, stops.get(job_id), self.worker_id)
-            if entry.result is RecoveryResult.RETAINED:
-                if job.started_at is None and self.assignments.requeue_assignment(
-                    job_id, self.worker_id, job.assignment_token, self.epoch
-                ):
-                    entry = replace(entry, result=RecoveryResult.REQUEUED, state=JobState.QUEUED, reason=None)
-                else:
-                    logger.warning("retaining workspace for job {}: original journal is missing", job_id)
             if previous is not None or entry.result is not RecoveryResult.RETIRED:
                 changed.append(self._record(entry))
 
         # A released slot vanishes from the final inventory. Recheck its original
         # assignment too, without requeueing a replacement or a rejected report.
         for entry in self.pending():
-            if entry.result is RecoveryResult.AWAITING_REPORT:
+            if entry.result is RecoveryResult.AWAITING_REPORT and entry.report is None:
                 missing = replace(entry, result=RecoveryResult.RETAINED, reason="no matching journal")
                 job = self.jobs.get_job(entry.job_id)
                 current = _refresh(missing, job, stops.get(entry.job_id), self.worker_id)
                 changed.append(self._record(current))
         return changed
 
-    async def _recover(self, report: RecoveryDescriptor) -> RecoveryEntry:
-        """Expose successful outcomes only after the original fenced operations succeed."""
+    async def _inventory_entry(self, report: RecoveryDescriptor) -> RecoveryEntry:
+        """Validate evidence without renewing, routing or releasing a job."""
         job_id, token = report.job_id, report.assignment_token
         job = self.jobs.get_job(job_id)
         action = decide(self.worker_id, report, job)
@@ -306,7 +297,39 @@ class WorkerRecovery:
         if action is RecoveryAction.REJECT_DIGEST:
             return await reject("recovery result conflicts with persisted digest")
 
-        assert job is not None
+        if action in (RecoveryAction.REPLAY_APPLIED, RecoveryAction.REPLAY):
+            # The database may already allow a successor while the worker journal
+            # still holds the previous result. Keep its place until acknowledgement.
+            assert job is not None
+            self.dispatch.reserve_replay(job)
+            return outcome(RecoveryResult.AWAITING_REPLAY, "waiting for terminal payload")
+        if action is RecoveryAction.RESUME:
+            return outcome(RecoveryResult.AWAITING_REPORT, "waiting for live execution")
+        return outcome(RecoveryResult.RETAINED, "waiting for execution evidence")
+
+    def synchronize(self, job_id: int, token: str, *, digest: str | None = None) -> None:
+        """Bind a reported execution on its first live message, never on inventory alone."""
+        entry = self._entries.get((job_id, token))
+        if entry is None or entry.result.settled or entry.request_id or entry.report is None:
+            return
+        report = entry.report
+        if digest is not None:
+            if report.result_digest is not None and report.result_digest != digest:
+                raise ProtocolViolation("result conflicts with registration digest")
+        elif report.state != "started" or not report.executor_active:
+            return
+        route = self.dispatch.executions.get((job_id, token))
+        if route is not None and (route.job is not None or route.stop is not None):
+            return
+        job = self.jobs.get_job(job_id)
+        # Execution can finish between inventory and the first live message.
+        if digest is not None and report.result_digest is None:
+            report = report.model_copy(update={"result_digest": digest})
+        action = decide(self.worker_id, report, job)
+        if action is RecoveryAction.REJECT_DIGEST:
+            raise ProtocolViolation("result conflicts with persisted digest")
+        if job is None or action not in (RecoveryAction.RESUME, RecoveryAction.REPLAY, RecoveryAction.REPLAY_APPLIED):
+            raise ProtocolViolation("assignment cannot be synchronized")
         if action is RecoveryAction.REPLAY_APPLIED:
             self.verify_stored_result(job.id, token)
             if self.metrics is not None:
@@ -314,29 +337,13 @@ class WorkerRecovery:
             logger.bind(event="job_result", reason_code="ok", job_id=job.id, flow_id=job.flow_id,
                         worker_id=self.worker_id, epoch=self.epoch).info("")
             self.dispatch.add(job)
-            return outcome(RecoveryResult.AWAITING_REPLAY, "awaiting applied result replay")
-        if action is RecoveryAction.REQUEUE:
-            requeued = self.assignments.requeue_assignment(job_id, self.worker_id, token, self.epoch)
-            retired_unstarted = (job.state in _TERMINAL and job.started_at is None
-                                 and job.dispatch_authorized_at is None)
-            if not requeued and not retired_unstarted:
-                logger.warning("retaining dispatched job {} with incomplete start evidence", job_id)
-                return outcome(RecoveryResult.RETAINED, "incomplete start evidence")
-            await self.transport.reject(job_id, "unstarted assignment abandoned")
-            if requeued:
-                return replace(outcome(RecoveryResult.REQUEUED), state=JobState.QUEUED)
-            return outcome(RecoveryResult.REJECTED, "unstarted assignment abandoned")
-        if action is RecoveryAction.RETAIN:
-            logger.warning("retaining job {}: original executor exit cannot be confirmed", job_id)
-            return outcome(RecoveryResult.RETAINED, "executor exit unconfirmed")
+            return
         if not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch):
-            return await reject("assignment can no longer be resumed")
-
+            raise ProtocolViolation("assignment can no longer be resumed")
         self.dispatch.add(job)
-        self.transport.expect_result(job_id, token)
-        if action is RecoveryAction.REPLAY:
-            return outcome(RecoveryResult.AWAITING_REPLAY, "awaiting result replay")
-        return outcome(RecoveryResult.RESUMED)
+        if digest is None:
+            self.transport.expect_result(job_id, token)
+            self._record(replace(entry, result=RecoveryResult.RESUMED, reason=None))
 
     def update(self, report: RecoveryUpdate) -> RecoveryBatch:
         """Consume only validated events for a pending assignment of this connection."""
@@ -372,10 +379,21 @@ class WorkerRecovery:
             self.clear()
             return RecoveryBatch()
         stops = {(s.job_id, s.assignment_token): s for s in self.stops.pending_for_worker(self.worker_id)}
+        owned = {slot.current_job_id for slot in slots}
         entries = []
         for entry in due:
             stop = stops.get((entry.job_id, entry.assignment_token))
             job = self.jobs.get_job(entry.job_id)
             updated = _refresh(entry, job, stop, self.worker_id)
+            if updated.result is RecoveryResult.AWAITING_REPORT:
+                updated = replace(updated, result=RecoveryResult.RETAINED, reason="live execution not yet confirmed")
+            if (updated.result is RecoveryResult.RETAINED and job is not None and job.started_at is None
+                    and job.id in owned and (entry.report is None or entry.report.state == "received")
+                    and self.assignments.requeue_assignment(job.id, self.worker_id, entry.assignment_token, self.epoch)):
+                updated = replace(updated, result=RecoveryResult.REQUEUED, state=JobState.QUEUED, reason=None)
+            if updated.result.settled and entry.result is RecoveryResult.AWAITING_REPLAY:
+                reservation = self.dispatch.executions.get((entry.job_id, entry.assignment_token))
+                if reservation is not None and reservation.job is None and reservation.stop is None:
+                    self.dispatch.remove(reservation)
             entries.append(self._record(updated, now))
         return RecoveryBatch(tuple(entries))

@@ -126,6 +126,7 @@ class WorkerStateCallbacks:
         self._stopped: dict[int, StopResult] = {}
         self._stops: dict[int, tuple[StopExecution, asyncio.Task[ExecutionStopped]]] = {}
         self._pages: deque[InventoryPage] = deque()
+        self._reported_tokens: dict[int, str] = {}
         self._authorized: set[int] = set()
         self._observing = False
         self._heartbeat_started = False
@@ -197,6 +198,7 @@ class WorkerStateCallbacks:
             record = execution.state.load()
             if recovery is not None and record is not None and not record.acknowledged:
                 recoveries.append(recovery)
+                self._reported_tokens[recovery.job_id] = recovery.assignment_token
         # All concrete targets must be registered before any recovery can authorize work.
         # Inventory and journal ordering are independent and may span several pages.
         for start in range(0, len(inventory), MAX_PAYLOAD_ITEMS):
@@ -270,22 +272,39 @@ class WorkerStateCallbacks:
                 self._heartbeat_started = True
                 if self.runtime.settings.execute:
                     self._observe_execution()
-            await self.flush_execution()
             if message.ready:
                 if self._pages:
                     raise WorkerProtocolError("registration completed before all inventory pages")
+                self._authorize_reported_executions()
                 self.ready = True
                 self.on_ready(True)
+                if self._authorized:
+                    # Yield between heartbeats so the peer can drain its bounded ACK queue.
+                    for beat in self.heartbeat():
+                        await self.session.send(beat)
+                await self.flush_execution()
                 if self._inventory_dirty:
                     await self.report_inventory()
                 logger.bind(event="worker_connected", reason_code="ok", worker_id=self.worker_id).info("")
             else:
+                await self.flush_execution()
                 if not self._pages:
                     raise WorkerProtocolError("unexpected inventory page request")
                 await self.session.send(Inventory(
                     **message_header(epoch), control="inventory", payload=[],
                     **self._pages.popleft().model_dump(),
                 ))
+
+    def _authorize_reported_executions(self) -> None:
+        # A running execution may have completed while inventory pages were in flight.
+        for execution in self.runtime.executions.values():
+            record = execution.state.load()
+            if (record is None or record.acknowledged or record.job_id in self._stops
+                    or self._reported_tokens.get(record.job_id) != record.assignment_token):
+                continue
+            if execution.lease() is not None:
+                execution.state.resume(executor_active=True)
+            self._authorized.add(record.job_id)
 
     def on_closed(self) -> None:
         self.ready = False
@@ -402,10 +421,14 @@ class WorkerStateCallbacks:
 
     async def on_reject(self, call: RecoveryRejected, message: ServerMessageUnion) -> None:
         assert self.register is not None
-        if self.ready or call.arguments.register_message_id != self.register.message_id:
+        if call.arguments.register_message_id != self.register.message_id:
             raise WorkerProtocolError("recovery rejection belongs to another registration")
-        execution = self.runtime.execution_for(call.arguments.job_id)
+        token = self._reported_tokens.get(call.arguments.job_id)
+        if token is None:
+            raise WorkerProtocolError("rejection has no matching registration report")
+        execution = self.runtime.execution_for(call.arguments.job_id, token)
         await execution.reject_recovery(call.arguments.job_id)
+        self._authorized.discard(call.arguments.job_id)
         expected = self.expected_result.pop(call.arguments.job_id, None)
         if expected is not None:
             self.routes.forget_reply(expected.message_id)
@@ -495,6 +518,7 @@ class WorkerStateCallbacks:
         self._terminal.pop(job_id, None)
         self._reported_sessions.discard(job_id)
         self._authorized.discard(job_id)
+        self._reported_tokens.pop(job_id, None)
         self._remember_acceptance(reply)
 
     def _remember_acceptance(self, reply: AcceptResultResponse | StopAccepted) -> None:

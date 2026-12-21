@@ -157,10 +157,10 @@ async def test_assignment_never_launches_before_started_is_sent_and_persisted(
 
 
 @pytest.mark.parametrize("journal_unavailable", [False, True])
-async def test_completion_between_register_and_resume_is_persisted_without_reexecution(
+async def test_completion_between_register_and_ready_is_persisted_without_reexecution(
     journal, monkeypatch, journal_unavailable
 ):
-    # A live task can finish between Register and resume, even failing its first journal write.
+    # A live task can finish between Register and readiness, even failing its first journal write.
     finish, collected = asyncio.Event(), asyncio.Event()
     blocked = journal_unavailable
     orig_record_terminal = journal.record_terminal
@@ -208,10 +208,7 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
         with pytest.raises(ExecutionStateError, match="does not match"):
             owner.resume(execution.RecoveryDecision(action="resume", job_id=5, assignment_token="other"))
         assert journal_json(journal) == before
-        yield wire.registered(
-            "epoch-2",
-            recovery=execution.RecoveryDecision(action="resume", job_id=5, assignment_token="assignment-1"),
-        )
+        yield wire.registered("epoch-2")
         await conn.result_ready.wait()
         yield conn.accept_result()
 
@@ -313,15 +310,7 @@ async def test_replacing_connection_preserves_running_executor_and_renews_lease(
                 heartbeat.set()
 
         resumed_conn = ScriptedConnection(
-            incoming=[
-                wire.registered(
-                    "epoch-2",
-                    interval=0.01,
-                    recovery=execution.RecoveryDecision(
-                        action="resume", job_id=5, assignment_token="assignment-1"
-                    ),
-                )
-            ],
+            incoming=[wire.registered("epoch-2", interval=60)],
             hold=True,
             on_send=on_send,
         )
@@ -657,6 +646,7 @@ async def test_tool_cancelled_while_history_holds_driver_is_not_sent(journal):
             caller.cancel()
             await asyncio.gather(caller, return_exceptions=True)
             release.set()
+            assert isinstance(await connection.receive_message(), Heartbeat)
             messages = [await connection.receive_message(), await connection.receive_message()]
             history = messages[0].payload
             assert len(history) == 1 and isinstance(history[0], ConversationResult)

@@ -147,7 +147,7 @@ async def test_merged_coding_process_without_exit_proof_cannot_unlock_archive(st
             job_id=old.id, assignment_token=old.assignment_token,
             state="started", executor_active=False,
         )], final=False)
-        assert not batch.decisions
+        assert batch.entries[0].request_id is not None
         assert handler.is_stopping(old.id)
         handler._send.assert_awaited_once()
     assert store.jobs.get_job(old.id).state is JobState.RUNNING

@@ -86,6 +86,11 @@ class DispatchQueue:
         entry.job, entry.inputs = job, inputs
         return entry
 
+    def reserve_replay(self, job: Job) -> None:
+        """Hold this Flow's FIFO position without authorizing execution or a result route."""
+        assert job.assignment_token is not None
+        self._entry(job.required_flow_id, job.id, job.assignment_token)
+
     def stopping(self, stop: StopIntent) -> Execution:
         entry = self._entry(stop.flow_id, stop.job_id, stop.assignment_token)
         entry.stop = stop

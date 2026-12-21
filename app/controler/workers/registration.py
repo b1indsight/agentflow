@@ -61,13 +61,13 @@ class WorkerRegistration:
                 raise ProtocolViolation("duplicate execution in registration")
             self._seen_recoveries.add(recovery.job_id)
 
-        batch = await self._reconcile(page.recoveries, final=False)
+        await self._reconcile(page.recoveries, final=False)
         if page.inventory_complete:
             await self._finish()
 
         return Registered(
             **message_header(self.epoch), control="registered", payload=[],
-            recoveries=list(batch.decisions), ready=self.ready, heartbeat_interval=self.heartbeat_interval,
+            recoveries=[], ready=self.ready, heartbeat_interval=self.heartbeat_interval,
         )
 
     async def _finish(self) -> None:

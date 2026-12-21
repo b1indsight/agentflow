@@ -47,19 +47,27 @@ def server(monkeypatch):
     return callbacks
 
 
-async def test_registration_restores_routes_in_report_order(server):
+async def test_routes_follow_first_message_order_not_registration_order(server):
     second = JOB.model_copy(update={"id": 8, "flow_id": 2, "assignment_token": "t8"})
-    server.jobs.get_job.side_effect = [JOB, second]
+    server.jobs.get_job.side_effect = {7: JOB, 8: second}.get
     resume = server.assignments.resume_assignment = Mock(return_value=True)
     batch = await server.recovery.reconcile([
         STARTED, RecoveryDescriptor(job_id=8, assignment_token="t8", state="failed", result_digest="d8"),
     ], final=False)
-    assert [(d.job_id, d.action) for d in batch.decisions] == [(7, "resume"), (8, "replay")]
-    assert resume.call_args_list == [call(7, "worker", "t7", "epoch"), call(8, "worker", "t8", "epoch")]
-    assert list(server.dispatch.executions) == [(7, "t7"), (8, "t8")]
-    assert [args[0].message_id for args, _ in server.routes.expect_reply.call_args_list] == [
-        execution_call_id(7, "t7"), execution_call_id(8, "t8"),
-    ]
+    assert [e.result for e in batch.entries] == [RecoveryResult.AWAITING_REPORT, RecoveryResult.AWAITING_REPLAY]
+    resume.assert_not_called()
+    assert not server.matches_current(8, "t8")
+    assert set(server.dispatch.flows) == {2}
+    with pytest.raises(ProtocolViolation, match="registration digest"):
+        server.recovery.synchronize(8, "t8", digest="wrong")
+    resume.assert_not_called()
+    server.recovery.synchronize(8, "t8", digest="d8")
+    server.recovery.synchronize(7, "t7")
+    server.recovery.synchronize(7, "t7")
+    assert resume.call_args_list == [call(8, "worker", "t8", "epoch"), call(7, "worker", "t7", "epoch")]
+    assert list(server.dispatch.executions) == [(8, "t8"), (7, "t7")]
+    assert server.routes.expect_reply.call_count == 1
+    assert server.routes.expect_reply.call_args.args[0].message_id == execution_call_id(7, "t7")
 
 
 @pytest.mark.parametrize("pending", [True, False])
@@ -68,7 +76,7 @@ async def test_stop_precedes_assignment_lookup_even_for_stale_token(server, pend
     server.stops.pending_for_worker.return_value = [intent] if pending else []
     receipt = server.stops.receipt_request = Mock(return_value=intent)
     report = STARTED.model_copy(update={"assignment_token": "old", "stop_request_id": "stop"})
-    assert not (await server.recovery.reconcile([report], final=False)).decisions
+    await server.recovery.reconcile([report], final=False)
     assert receipt.call_args_list == ([] if pending else [call("worker", "stop")])
     server._begin_stop.assert_awaited_once_with(intent)
     server.jobs.get_job.assert_not_called()
@@ -85,8 +93,19 @@ async def test_received_obeys_atomic_requeue_result(server, requeued, state, aut
         "state": state, "started_at": None, "dispatch_authorized_at": authorized,
     })
     requeue = server.assignments.requeue_assignment = Mock(return_value=requeued)
-    assert not (await server.recovery.reconcile([RECEIVED], final=False)).decisions
-    requeue.assert_called_once_with(7, "worker", "t7", "epoch")
+    server.registration.workers.list_workspaces.return_value = [workspace(7)]
+    await server.recovery.reconcile([RECEIVED], final=True)
+    requeue.assert_not_called()
+    server.bind(server.routes)
+    server.registration.ready = True
+    server.database.now.return_value = NOW + timedelta(minutes=1)
+    server._dispatch_one = AsyncMock(return_value=False)
+    server.register.execute = False
+    await server.poll()
+    if state is JobState.DONE:
+        requeue.assert_not_called()
+    else:
+        requeue.assert_called_once_with(7, "worker", "t7", "epoch")
     if reject:
         server._send_recovery_rejection.assert_awaited_once_with(7, "unstarted assignment abandoned")
     else:
@@ -95,8 +114,10 @@ async def test_received_obeys_atomic_requeue_result(server, requeued, state, aut
 
 async def test_failed_resume_does_not_restore_route(server):
     server.assignments.resume_assignment = Mock(return_value=False)
-    assert not (await server.recovery.reconcile([STARTED], final=False)).decisions
-    server._send_recovery_rejection.assert_awaited_once_with(7, "assignment can no longer be resumed")
+    await server.recovery.reconcile([STARTED], final=False)
+    with pytest.raises(ProtocolViolation, match="assignment can no longer be resumed"):
+        server.recovery.synchronize(7, "t7")
+    assert server.recovery.pending()
     assert not server.dispatch.executions
     server.routes.expect_reply.assert_not_called()
 
@@ -107,17 +128,18 @@ async def test_applied_replay_requires_durable_verification_before_dispatch(serv
     record = server.assignments.record_assignment_result = Mock(return_value=outcome)
     server.assignments.resume_assignment = Mock()
     report = RecoveryDescriptor(job_id=7, assignment_token="t7", state="failed", result_digest=APPLIED.result_digest)
+    await server.recovery.reconcile([report], final=False)
+    record.assert_not_called()
     if outcome == "applied":
-        decision, = (await server.recovery.reconcile([report], final=False)).decisions
-        assert decision.action == "replay"
+        server.recovery.synchronize(7, "t7", digest=APPLIED.result_digest)
         assert (7, "t7") in server.dispatch.executions
         server.metrics.replays.inc.assert_called_once_with()
     else:
         with pytest.raises(ProtocolViolation, match="invalid assignment/result identity"):
-            await server.recovery.reconcile([report], final=False)
-        assert not server.dispatch.executions
+            server.recovery.synchronize(7, "t7", digest=APPLIED.result_digest)
+        assert not server.matches_current(7, "t7")
         server.metrics.replays.inc.assert_not_called()
-    assert server.jobs.get_job.call_args_list == [call(7), call(7)]
+    assert server.jobs.get_job.call_args_list == [call(7), call(7), call(7)]
     record.assert_called_once_with(7, "worker", "t7", "epoch", FAILED)
     server.assignments.resume_assignment.assert_not_called()
     server.routes.expect_reply.assert_not_called()
@@ -144,20 +166,20 @@ def test_recovery_decision(job, report, expected):
 async def test_inactive_executor_without_stop_retains_assignment(server):
     server.assignments.resume_assignment = Mock()
     report = STARTED.model_copy(update={"executor_active": False})
-    assert not (await server.recovery.reconcile([report], final=False)).decisions
+    await server.recovery.reconcile([report], final=False)
     server.assignments.resume_assignment.assert_not_called()
     server._send_recovery_rejection.assert_not_awaited()
     assert not server.dispatch.executions
 
 
 @pytest.mark.parametrize("requeued", [True, False])
-async def test_only_final_page_requeues_missing_unstarted_job_before_ready(server, requeued):
+async def test_missing_unstarted_job_waits_full_interval_after_last_page(server, requeued):
     registration = server.registration
     server.register.workspace = "a" * 32
     server.register.inference = None
     registration.workers.report_workspace = Mock(return_value=True)
-    registration.workers.list_workspaces.return_value = [Mock(current_job_id=7), Mock(current_job_id=8)]
-    server.jobs.get_job.side_effect = [JOB, JOB.model_copy(update={"id": 8, "assignment_token": "t8", "started_at": None})]
+    registration.workers.list_workspaces.return_value = [workspace(7), workspace(8)]
+    server.jobs.get_job.side_effect = {7: JOB, 8: JOB.model_copy(update={"id": 8, "assignment_token": "t8", "started_at": None})}.get
     events = Mock()
     server.assignments.requeue_assignment = events.requeue
     events.requeue.return_value = requeued
@@ -169,9 +191,13 @@ async def test_only_final_page_requeues_missing_unstarted_job_before_ready(serve
     assert not (await registration.handle_page(first)).ready
     registration.workers.list_workspaces.assert_not_called()
     last = InventoryPage(inventory=[], recoveries=[], inventory_complete=True)
+    server.database.now.return_value = NOW + timedelta(minutes=1)
     assert (await registration.handle_page(last)).ready
     assert server.jobs.get_job.call_args_list == [call(7), call(8)]
-    assert events.mock_calls == [call.requeue(8, "worker", "t8", "epoch"), call.ready("worker", "epoch", None)]
+    assert not server.recovery.reconcile_due(server.database.now()).entries
+    assert events.mock_calls == [call.ready("worker", "epoch", None)]
+    server.recovery.reconcile_due(NOW + timedelta(minutes=2))
+    assert events.mock_calls[-1] == call.requeue(8, "worker", "t8", "epoch")
     server._send_recovery_rejection.assert_not_awaited()
 
 
@@ -195,22 +221,40 @@ async def test_recovery_ledger_settles_each_assignment_independently(server):
     assert {e.job_id for e in ledger.entries} == {7, 8, 9}
     assert all(e.result is RecoveryResult.AWAITING_REPORT for e in recovery.pending())
 
+    failed = Failed(job_id=8, assignment_token="t8", error="failed")
     batch = await recovery.reconcile([
-        STARTED, RecoveryDescriptor(job_id=8, assignment_token="t8", state="failed", result_digest="d8"),
+        STARTED, RecoveryDescriptor(job_id=8, assignment_token="t8", state="failed",
+                                    result_digest=terminal_digest(failed)),
     ], final=False)
-    assert [e.result for e in batch.entries] == [RecoveryResult.RESUMED, RecoveryResult.AWAITING_REPLAY]
+    assert [e.result for e in batch.entries] == [RecoveryResult.AWAITING_REPORT, RecoveryResult.AWAITING_REPLAY]
     final = await recovery.reconcile([], final=True)
     assert [(e.job_id, e.result) for e in final.entries] == [(9, RecoveryResult.RETAINED)]
+    assert {e.job_id for e in recovery.pending()} == {7, 8, 9}
+    server.bind(server.routes)
+    server.registration.ready = True
+    server.assignments.heartbeat_assignment = Mock(return_value=True)
+    async with server.message_scope(wire.heartbeat_message("epoch", 7, "t7")):
+        pass
     assert {e.job_id for e in recovery.pending()} == {8, 9}
 
-    received = RecoveryUpdate("epoch", 8, "t8", "result_received")
-    assert recovery.update(received).entries[0].result is RecoveryResult.AWAITING_RESULT_ACK
+    server.assignments.record_assignment_result = Mock(side_effect=["pending", "applied"])
+    server.results.apply = AsyncMock()
+    server._send = AsyncMock(return_value=True)
+    result, accept = wire.terminal_items(failed)
+    message = wire.worker_message(result, accept, epoch="epoch")
+    await server.on_unmatched_reply(result, message)
+    server.results.apply.assert_awaited_once_with(8)
+    assert recovery.pending()[0].result is RecoveryResult.AWAITING_RESULT_ACK
     assert not recovery.update(RecoveryUpdate("old", 8, "t8", "result_confirmed")).entries
     assert not recovery.update(RecoveryUpdate("epoch", 8, "old", "result_confirmed")).entries
-    accepted = RecoveryUpdate("epoch", 8, "t8", "result_confirmed")
-    assert recovery.update(accepted).entries[0].result is RecoveryResult.RESULT_CONFIRMED
-    assert not recovery.update(accepted).entries
-    assert not recovery.update(received).entries
+    jobs[8] = jobs[8].model_copy(update={
+        "state": JobState.FAILED, "result_applied_at": NOW, "result_digest": terminal_digest(failed),
+        "result_payload": ResultInbox(source="worker", terminal=failed).model_dump(mode="json"),
+    })
+    await server.on_accept_result(accept, message)
+    assert [e.job_id for e in recovery.pending()] == [9]
+    assert not recovery.update(RecoveryUpdate("epoch", 8, "t8", "result_confirmed")).entries
+    assert not recovery.update(RecoveryUpdate("epoch", 8, "t8", "result_received")).entries
 
     server.jobs.get_job.reset_mock()
     due = NOW + timedelta(seconds=server.poll_interval)
@@ -225,7 +269,35 @@ async def test_recovery_ledger_settles_each_assignment_independently(server):
     assert not recovery.pending()
     assert server.jobs.get_job.call_args_list == [call(9), call(9)]
     server.assignments.requeue_assignment.assert_called_once_with(9, "worker", "t9", "epoch")
-    assert server.routes.expect_reply.call_count == 2
+    assert server.routes.expect_reply.call_count == 1
+
+
+@pytest.mark.parametrize("stopping", [False, True])
+async def test_late_heartbeat_rechecks_stops_before_binding(server, stopping):
+    server.bind(server.routes)
+    server.registration.ready = True
+    server.registration.workers.list_workspaces.return_value = [workspace(7)]
+    server.assignments.resume_assignment = Mock(return_value=True)
+    server.assignments.heartbeat_assignment = Mock(return_value=True)
+    await server.recovery.reconcile([STARTED], final=True)
+    checked = server.recovery.reconcile_due(NOW + timedelta(minutes=1))
+    assert checked.entries[0].result is RecoveryResult.RETAINED
+    server.assignments.resume_assignment.assert_not_called()
+    if stopping:
+        intent = Mock(job_id=7, assignment_token="t7", request_id="stop", flow_id=1)
+        server.stops.pending_for_worker.return_value = [intent]
+        server._begin_stop.side_effect = server.dispatch.stopping
+    async with server.message_scope(wire.heartbeat_message("epoch", 7, "t7")):
+        pass
+    if stopping:
+        server._begin_stop.assert_awaited_once_with(intent)
+        server.assignments.resume_assignment.assert_not_called()
+        server.assignments.heartbeat_assignment.assert_not_called()
+        assert server.recovery.pending()
+    else:
+        server.assignments.resume_assignment.assert_called_once_with(7, "worker", "t7", "epoch")
+        server.assignments.heartbeat_assignment.assert_called_once_with(7, "worker", "t7", "epoch")
+        assert not server.recovery.pending()
 
 
 async def test_rejection_does_not_settle_live_assignment_or_requeue_it_as_missing(server):
@@ -274,6 +346,7 @@ async def test_replayed_result_requires_successful_acceptance_write(server):
     server.jobs.get_job.return_value = APPLIED
     server.assignments.record_assignment_result = Mock(return_value="applied")
     server._send = AsyncMock(side_effect=[False, True])
+    server.registration.ready = True
     report = RecoveryDescriptor(job_id=7, assignment_token="t7", state="failed", result_digest=APPLIED.result_digest)
     await recovery.reconcile([report], final=False)
     result, accept = wire.terminal_items(FAILED)

@@ -264,7 +264,7 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
 
 
 @pytest.mark.parametrize("conflict", [False, True])
-async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(tmp_path, conflict):
+async def test_ready_triggers_terminal_replay_without_decision_and_fences_ack_epoch(tmp_path, conflict):
     # Registration carries only evidence. Neither receipt ACK nor history permits replay.
     work = assignment_args()
     state = ExecutionState(tmp_path, 3)
@@ -294,9 +294,7 @@ async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(t
         assert response.payload[0].reply_to == barrier.message_id
         journal = state.load()
         assert journal is not None and not journal.acknowledged and not client._connected
-        await connection.incoming.put(registered("new", recovery=execution.RecoveryDecision(
-            job_id=work.job_id, assignment_token=work.assignment_token, action="replay",
-        )).model_dump_json())
+        await connection.incoming.put(registered("new").model_dump_json())
         replay = await connection.receive_message()
         result, acceptance = replay.payload
         assert isinstance(result, execution.ExecuteResult) and result.terminal() == terminal
@@ -323,3 +321,38 @@ async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(t
         journal = state.load()
         assert journal is not None and journal.acknowledged is not conflict
         assert (state.assignment is None) is not conflict
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_delayed_rejection_only_clears_the_reported_assignment(tmp_path, replaced):
+    work = assignment_args()
+    state = ExecutionState(tmp_path, work.flow_id)
+    state.record_received(work)
+    owner = WorkerExecution(worker_id="worker", executor=StubExecutor(), state=state)
+    client = await worker_runtime(worker_token="test", execution=owner)
+    connection = QueueConnection()
+    async with managed_tasks(run_worker(client, connection)) as (running,):
+        register = await connection.receive_message()
+        assert isinstance(register, Register)
+        await connection.incoming.put(registered("new").model_dump_json())
+        async with asyncio.timeout(1):
+            while not client._connected:
+                await asyncio.sleep(0)
+        if replaced:
+            state.clear_rejected(work.job_id)
+            state.record_received(work.model_copy(update={"assignment_token": "replacement"}))
+        reject = execution.RecoveryRejected(
+            **call_header(), method="worker.reject_recovery",
+            arguments=execution.RecoveryRejectedArguments(
+                job_id=work.job_id, reason="requeued", register_message_id=register.message_id,
+            ),
+        )
+        await connection.incoming.put(server_message(reject, epoch="new").model_dump_json())
+        if replaced:
+            with pytest.raises(WorkerProtocolError, match="token does not match"):
+                await asyncio.wait_for(running, 1)
+            assert state.load().assignment_token == "replacement" and not state.load().acknowledged
+        else:
+            async with asyncio.timeout(1):
+                while not state.load().acknowledged:
+                    await asyncio.sleep(0)
+            assert state.assignment is None
