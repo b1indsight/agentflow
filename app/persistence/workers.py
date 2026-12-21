@@ -189,23 +189,24 @@ class WorkerStore(Repository):
     def report_inventory(self, worker_id: str, epoch: str, items: list[WorkspaceInventory]) -> None:
         """Publish all pages together, accounting for retained identities before additions."""
         with self._db.transaction() as tx:
-            tx.lock_workers()
+            tx.lock_worker(worker_id)
             owner = self._inventory_owner(tx, worker_id, epoch)
             if owner is None:
                 raise InventoryConflict("registration no longer owns the worker connection")
-            known = {r["workspace"] for r in tx.all(
-                "SELECT workspace FROM workers WHERE worker_id=%s", (worker_id,),
+            known = {r["workspace"]: r for r in tx.all(
+                "SELECT workspace,repository,generation,inventory_epoch FROM workers WHERE worker_id=%s", (worker_id,),
             )}
             for item in sorted(items, key=lambda item: item.workspace not in known):
-                if not self._report(tx, owner, item, snapshot=True):
+                if not self._report(tx, owner, item, known.get(item.workspace), snapshot=True):
                     raise InventoryConflict("inventory conflicts with workspace ownership")
 
     def report_workspace(self, worker_id: str, epoch: str, item: WorkspaceInventory) -> bool:
         """Register a live update without changing controller generation or binding."""
         with self._db.transaction() as tx:
-            tx.lock_workers()
+            tx.lock_worker(worker_id)
             owner = self._inventory_owner(tx, worker_id, epoch)
-            return owner is not None and self._report(tx, owner, item, snapshot=False)
+            row = tx.one("SELECT * FROM workers WHERE worker_id=%s AND workspace=%s", (worker_id, item.workspace))
+            return owner is not None and self._report(tx, owner, item, row, snapshot=False)
 
     @staticmethod
     def _inventory_owner(tx: Database, worker_id: str, epoch: str) -> Row | None:
@@ -215,10 +216,9 @@ class WorkerStore(Repository):
         )
 
     @staticmethod
-    def _report(tx: Database, owner: Row, item: WorkspaceInventory, *, snapshot: bool) -> bool:
+    def _report(tx: Database, owner: Row, item: WorkspaceInventory, row: Row | None, *, snapshot: bool) -> bool:
         # A worker may still report the previous generation after controller release.
         worker_id, epoch = owner["worker_id"], owner["connection_epoch"]
-        row = tx.one("SELECT * FROM workers WHERE worker_id=%s AND workspace=%s", (worker_id, item.workspace))
         if row is not None and (row["repository"] != item.repository or item.generation > row["generation"]):
             return False
         if item.repository is None and (row is None or item.workspace != owner["workspace"] or item.flow_id is not None):
@@ -237,11 +237,12 @@ class WorkerStore(Repository):
             return False
         now = tx.now()
         tx.exec(
-            "INSERT INTO workers(worker_id,workspace,repository,generation,inventory_epoch,"
+            "INSERT INTO workers(worker_id,workspace,repository,generation,reported_generation,inventory_epoch,"
             " protocol_version,status,first_connected_at,last_connected_at,last_seen_at,execute)"
-            " VALUES (%s,%s,%s,%s,%s,%s,'online',%s,%s,%s,FALSE)"
-            " ON CONFLICT(worker_id,workspace) DO UPDATE SET inventory_epoch=EXCLUDED.inventory_epoch",
-            (worker_id, item.workspace, item.repository, item.generation, epoch,
+            " VALUES (%s,%s,%s,%s,%s,%s,%s,'online',%s,%s,%s,FALSE)"
+            " ON CONFLICT(worker_id,workspace) DO UPDATE SET inventory_epoch=EXCLUDED.inventory_epoch,"
+            " reported_generation=EXCLUDED.reported_generation",
+            (worker_id, item.workspace, item.repository, item.generation, item.generation, epoch,
              owner["protocol_version"], now, now, now),
         )
         return True

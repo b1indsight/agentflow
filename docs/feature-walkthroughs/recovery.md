@@ -4,7 +4,7 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 
 ## 核对重连后的工作区清单
 
-重连时先等 `inventory_pending` 结束。若原空目录未再登记且已无占用，排队任务可以进入 `provisioning`。若缺失的是仍有绑定的目录，续办会报告 `binding_mismatch`。核对原 Worker 的清单与代次，保留原会话，勿手动清除绑定。见[重连替换测试](../../tests/test_workspace_claims.py)。
+重连时先等 `inventory_pending` 结束。若原空目录未再登记且已无占用，排队任务可以进入 `provisioning`。若缺失的是仍有绑定的目录，续办会报告 `binding_mismatch`。核对原 Worker 的清单与代次，保留原会话，勿手动清除绑定。例如配额为 2，重连后同时缺少一个绑定目录和一个空闲目录，Worker 只补建一个目录。重复请求后再次重连，仍可领取新任务。见[扩容重试测试](../../tests/test_workspace_provision.py)和[重连替换测试](../../tests/test_workspace_claims.py)。
 
 ## 满额时继续、重试与重新开工
 

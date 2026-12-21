@@ -13,15 +13,16 @@ from app.communication.server_protocol import ProtocolViolation
 from app.contracts.protocol import common
 from app.contracts.protocol.messages import WorkerMessageUnion, parse_worker_message
 from app.contracts.protocol.workspace import ProvisionError, ProvisionResult, RepositoryDemand
-from app.controler.workers.provisioning import PROVISION_RETRY_SECONDS
+from app.controler.workers.provisioning import PROVISION_RETRY_SECONDS, WorkspaceProvisioning
 from app.domain.models import WorkspaceBinding
 from app.telemetry.logging import configure_logging
 from app.worker.state.database import KeyValue
+from app.worker.transport.state import WorkerStateCallbacks
 from app.worker.workspace.vcs import VcsVerificationError
 from app.worker.workspace.workspace import WorkspaceOwnershipError
 from app.worker.workspace.workspaces import RepositoryProvisionError, RepositoryWorkspaces
-from tests.test_workspace_claims import provision
-from tests.wire import worker_message
+from tests.test_workspace_claims import claim, finish, provision, queued
+from tests.wire import server_message, worker_message
 from tests.worker_fixtures import server_callbacks
 from tests.worker_storage import manifest_json
 
@@ -230,3 +231,42 @@ def test_provision_logs_expose_repository_and_fixed_code_without_exception_paths
         assert "private" not in output.getvalue()
     finally:
         configure_logging("worker", "text")
+
+
+async def test_reconnect_provisions_only_room_left_by_missing_binding(store, tmp_path):
+    # The restored worker has lost both identities, but one still owns a Flow.
+    pool = RepositoryWorkspaces(tmp_path, "a", limit=2)
+    pool.initialize()
+
+    def reconnect(epoch):
+        items = list(pool.inventory())
+        store.workers.worker_connected(
+            "a", common.PROTOCOL_VERSION, epoch, workspace=items[0].workspace,
+            repo_workspace_limit=2, coding_agent="codex",
+        )
+        store.workers.report_inventory("a", epoch, items)
+
+    reconnect("epoch")
+    provision(store, "a")
+    provision(store, "a", 1)
+    queued(store)
+    finish(store, claim(store))
+    pending = queued(store, 2)
+    reconnect("next")
+    send = AsyncMock(return_value=True)
+    routes = Mock()
+    provisioning = WorkspaceProvisioning("a", "next", store.assignments, routes, send, Mock(), 10)
+    await provisioning.poll()
+    demand = send.await_args.args[0]
+    session = Mock(epoch="next", send=AsyncMock())
+    worker = WorkerStateCallbacks(worker_id="a", session=session, runtime=Mock(workspaces=pool),
+                                  on_ready=Mock(), inference=None, inference_callbacks=Mock())
+    worker.ready = True
+    for _ in range(2):
+        await worker.on_provision(demand, server_message(demand, epoch="next"))
+        page, _ = session.send.await_args.args
+        for item in page.inventory:
+            assert store.workers.report_workspace("a", "next", item)
+    assert len(pool.inventory()) == 2
+    reconnect("last")
+    assert claim(store, epoch="last").id == pending.id

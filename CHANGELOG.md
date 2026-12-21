@@ -8,7 +8,7 @@
 
 ## Unreleased
 
-- F10（协议 v64）：Flow 详情和搜索新增[工作区调度状态](docs/plan/worker-concurrency-and-workspace-quotas.md)。Controller 和 Worker 需同步升级。重连清单缺失的空闲目录不再阻止同仓库补充工作区，每仓库配额保持不变。
+- F10（协议 v64）：Flow 详情和搜索新增[工作区调度状态](docs/plan/worker-concurrency-and-workspace-quotas.md)。Controller 和 Worker 需同步升级。重连后按剩余配额补齐工作区，保留缺失绑定的配额并阻止旧代次续办。
 
 - F05（协议 v63）：先升级 Controller 再升级 Worker。移除 request_user_input MCP，改用[最终 JSON 的 finish](docs/plan/result-notifications-and-flow-wakeup.md) 指定用户和 Flow。升级会迁移旧投递记录到 `notify`。同一目标的相邻通知可以合并执行，逐接收方去重，迟到回复不会唤醒新 Attempt。
 

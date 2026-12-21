@@ -37,9 +37,11 @@ const [, c] = await submit("team/web", "核对导出按钮");
 
 ### 清单变化与配额
 
-[WorkerStore](../../app/persistence/workers.py) 在重连时清空 inventory_epoch，领取只认当前连接的目录。但 workspace_demand 和 report_workspace 统计该仓库全部历史目录行。两处应共享同一供给计数，避免一处允许扩容、另一处拒绝登记。
+[WorkerStore](../../app/persistence/workers.py) 在重连时清空 inventory_epoch，领取只认当前连接的目录。workspace_demand 和 report_workspace 共享同一供给计数，避免一处允许扩容、另一处拒绝登记。
 
-[注册处理](../../app/controler/workers/callbacks.py) 在当前连接的注册清单收齐后通知 WorkerStore 完成核对。分页期间暂存新目录并保留旧占用，整批按 Worker 锁和连接代次核验，避免新目录先于旧目录上报时误拒。完整清单中出现的目录与缺失但仍受绑定、执行或未确认停止保护的目录按身份去重计费。缺失且无保护的历史行退出配额统计，保留代次防护。缩容保留原绑定，禁止超额新增。断线、旧连接页面或单次增量上报不能证明目录消失。沿用现有协议和配置。
+[注册处理](../../app/controler/workers/callbacks.py) 在当前连接的注册清单收齐后通知 WorkerStore 完成核对。分页期间暂存新目录并保留旧占用，整批按 Worker 锁和连接代次核验，避免新目录先于旧目录上报时误拒。完整清单中出现的目录与缺失但仍受绑定、执行或未确认停止保护的目录按身份去重计费。缺失且无保护的历史行退出配额统计，保留代次防护。缩容保留原绑定，禁止超额新增。断线、旧连接页面或单次增量上报不能证明目录消失。沿用原有每仓库配置。
+
+协议 v64 的 `worker.provision` 携带 `target_count`，等于仓库上限减去清单缺失但仍占用配额的目录数。Worker 按本地上限和该目标中的较小值补齐，重复请求不额外增加目录。Controller 单独记录 Worker 上报的代次。初始化可以升级代次，成功时 Worker 刷新清单。续办必须匹配上报代次和绑定代次，否则返回 `binding_mismatch`。
 
 ### F11 只读查询
 

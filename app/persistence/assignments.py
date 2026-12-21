@@ -102,7 +102,10 @@ CASE WHEN EXISTS (SELECT FROM execution_stops s WHERE s.flow_id=f.id AND s.state
 _ELIGIBLE_JOB = f" AND {_PENDING_JOB} AND {_AGENT_ALLOWED} AND ({_JOB_WAIT}) IS NULL"
 
 
-_BOUND_SLOT = "bound.worker_id=owner.worker_id AND bound.workspace=slot.workspace AND bound.generation=slot.generation"
+_BOUND_SLOT = (
+    "bound.worker_id=owner.worker_id AND bound.workspace=slot.workspace AND bound.generation=slot.generation"
+    " AND (kind='initial' OR slot.reported_generation=slot.generation)"
+)
 _FREE_SLOT = "slot.inventory_epoch=owner.connection_epoch AND slot.current_job_id IS NULL"
 
 # Keep one row per queued Flow and candidate Worker, including the no-worker case.
@@ -234,18 +237,22 @@ class AssignmentStore(Repository):
                 status.candidates.append(WorkerCapacity(**row))
         return statuses
 
-    def workspace_demand(self, worker_id: str, epoch: str) -> list[str]:
-        """Return unbound queued repositories with room to provision, without claiming jobs."""
-        return [row["repo"] for row in self._db.all(
-            "SELECT DISTINCT f.repo FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id"
+    def workspace_demand(self, worker_id: str, epoch: str) -> dict[str, int]:
+        """Return absolute local targets, reserving capacity for missing protected slots."""
+        return {row["repo"]: row["target"] for row in self._db.all(
+            "SELECT DISTINCT f.repo,owner.repo_workspace_limit-capacity.missing AS target"
+            " FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id"
             " JOIN workers owner ON owner.worker_id=%s AND owner.repository IS NULL"
+            " CROSS JOIN LATERAL (SELECT count(*) AS charged,"
+            " count(*) FILTER (WHERE slot.inventory_epoch IS DISTINCT FROM owner.connection_epoch) AS missing"
+            " FROM workers slot WHERE slot.worker_id=owner.worker_id AND slot.repository=f.repo"
+            f" AND {CHARGED_SLOT_SQL}) capacity"
             " WHERE owner.connection_epoch=%s AND owner.status IN ('online','busy') AND owner.execute AND NOT owner.draining"
             " AND owner.inventory_epoch=owner.connection_epoch AND j.state='queued' AND j.kind='initial'"
             " AND NOT EXISTS (SELECT 1 FROM flow_executions e WHERE e.flow_id=f.id AND e.released_at IS NULL)"
-            " AND (SELECT count(*) FROM workers slot WHERE slot.worker_id=owner.worker_id"
-            f" AND slot.repository=f.repo AND {CHARGED_SLOT_SQL}) < owner.repo_workspace_limit"
+            " AND capacity.charged < owner.repo_workspace_limit"
             + _ELIGIBLE_JOB + " ORDER BY f.repo", (worker_id, epoch, self._db.now()),
-        )]
+        )}
 
     def assign_job(self, worker_id: str, token: str, connection_epoch: str = "", *,
                    slot: Literal["execute", "infer"] = "execute", blocked_flows: AbstractSet[tuple[str, str, int]] = frozenset()) -> Job | None:
