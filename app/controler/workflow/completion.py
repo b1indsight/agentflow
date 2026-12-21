@@ -48,31 +48,28 @@ def confirm_locked(
     if not finishes:
         raise CompletionConflict("no_finish")
     latest = finishes[-1]
-    facts = latest["metadata"]
-    summary = facts.get("summary", "")
     try:
-        validate_conclusion(tx, child, delivery, summary)
+        validate_conclusion(tx, child, delivery, latest.summary)
     except ValueError as exc:
         raise CompletionConflict(str(exc)) from exc
 
     remaining = 0
     for result in finishes:
-        if result["settled"]:
+        if result.settled:
             continue
-        evidence = result["metadata"]
-        if not result["delivered"]:
+        if not result.delivered:
             remaining += 1
             continue
-        store.record(child, caller, f"settled:{evidence['job_id']}", "结果已验收",
-                     job_id=evidence["job_id"], delivery_version=evidence.get("delivery_version"),
+        store.record(child, caller, f"settled:{result.job_id}", "结果已验收",
+                     job_id=result.job_id, delivery_version=result.delivery_version,
                      request_id=request_id)
 
     archived = None
     if (not remaining and child.state is FlowState.REVIEW and attempt.awaiting_input
-            and facts.get("delivery_version") == delivery.version
-            and not facts.get("queued_input") and not store.has_work(child, latest["version"])
+            and latest.delivery_version == delivery.version
+            and not latest.queued_input and not store.has_work(child, latest.activity_version)
             and not jobs.has_pending_result(child.id)):
-        archived = finalize_flow(tx, child, ArchiveReason.SUCCEEDED, summary=summary.strip())
+        archived = finalize_flow(tx, child, ArchiveReason.SUCCEEDED, summary=latest.summary.strip())
         if archived.state is not FlowState.ARCHIVED:
             raise CompletionConflict("archive_pending")
         store.record(child, caller, archive_key, "发起方已确认完成", request_id=request_id,

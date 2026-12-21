@@ -1,11 +1,24 @@
 """Join permanent finish evidence to the creator's individual notification receipts."""
 
+from dataclasses import dataclass
+
 from app.contracts.turn import TurnContext
 from app.domain.models import Flow
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Repository, Row
 from app.persistence.results import UNCONFIRMED_EFFECT_SQL, ResultStore
+
+
+@dataclass(frozen=True)
+class FinishEvidence:
+    job_id: int
+    activity_version: int
+    delivery_version: int | None
+    summary: str
+    queued_input: bool
+    delivered: bool
+    settled: bool
 
 
 class CompletionStore(Repository):
@@ -16,7 +29,7 @@ class CompletionStore(Repository):
         )
         return bool(saved and TurnContext.model_validate_json(saved).source == f"flow:{caller.id}")
 
-    def finishes(self, child: Flow, caller: Flow) -> list[Row]:
+    def finishes(self, child: Flow, caller: Flow) -> list[FinishEvidence]:
         # Keep missing recipients in the result. Batch activation still updates each original notification.
         rows = self._db.all(
             "SELECT r.metadata, r.version, s.key IS NOT NULL AS settled, n.state='active' AS delivered"
@@ -25,7 +38,7 @@ class CompletionStore(Repository):
             " AND n.payload->>'flow_id'=r.flow_id::text AND n.payload->>'attempt_id'=r.attempt_id::text"
             " LEFT JOIN console_activity s ON s.flow_id=r.flow_id AND s.attempt_id=r.attempt_id"
             " AND s.source='workflow_result' AND s.key='settled:'||(r.metadata->>'job_id')"
-            " WHERE r.flow_id=%s AND r.attempt_id=%s AND r.source='workflow_result'"
+            " WHERE r.flow_id=%s AND r.attempt_id=%s AND r.source='workflow_result' AND r.kind='message'"
             " AND r.key='workflow_result:'||(r.metadata->>'job_id') ORDER BY r.version",
             (f"flow:{caller.id}", caller.required_attempt_id, child.id, child.required_attempt_id),
         )
@@ -35,16 +48,27 @@ class CompletionStore(Repository):
         finishes = []
         for row in rows:
             facts = row["metadata"]
+            job_id = facts["job_id"]
+            version = facts.get("delivery_version")
+            summary = facts.get("summary", "")
+            # Incomplete current metadata cannot prove the queue was empty.
+            queued_input = facts.get("queued_input") is not False
             if "delivery_version" not in facts:
-                plan = ResultStore(self._db).get_plan(facts["job_id"])
+                plan = ResultStore(self._db).get_plan(job_id)
                 if plan and not plan.finish_summary:
                     continue
                 if (plan and plan.delivery and plan.attempt_id == child.required_attempt_id
-                        and plan.flow_id == child.id):
-                    facts.update(delivery_version=plan.delivery.version + 1, summary=plan.finish_summary)
-                else:
-                    row["delivered"] = False
-            finishes.append(row)
+                        and plan.flow_id == child.id and plan.finish_summary):
+                    version = plan.delivery.version + 1
+                    summary = plan.finish_summary
+                    # Legacy plans predate the queue snapshot. Live jobs and later inputs
+                    # are still checked under the workflow lock before archival.
+                    queued_input = False
+            finishes.append(FinishEvidence(
+                job_id=job_id, activity_version=row["version"], delivery_version=version,
+                summary=summary, queued_input=queued_input, settled=row["settled"],
+                delivered=version is not None and row["delivered"] is True,
+            ))
         return finishes
 
     def pending_pr(self, child: Flow) -> bool:
