@@ -138,4 +138,8 @@ uv run pytest -q -rs tests/test_cancel_drain.py tests/test_stop_protocol.py test
 
 ## 结果已保存但未送达
 
-按接收方检查发送 Flow 的活动。Controller 重启后继续消费待投递记录。用户通知等到 Access 验证所有者后再处理，等待期间不消耗重试次数，也不阻塞 Flow 指令。验证后身份不匹配或原 Attempt 已结束时保留结果并显示未送达。暂时投递失败会退避重试，含首次在内最多五次。即使提交后丢失确认，也不必重新执行发送任务。系统异常仍需用户显式恢复，Agent 的排队指令无法解除阻塞。[恢复测试](../../tests/test_revision_recovery.py)
+按接收方检查发送 Flow 的活动。Controller 重启后继续消费待投递记录。用户通知等到 Access 验证所有者后再处理，等待期间不消耗重试次数，也不阻塞 Flow 指令。验证后身份不匹配或原 Attempt 已结束时保留结果并显示未送达。
+
+如果日志显示 `Deferring notifications for job`，说明 Controller 读取该作业或结果计划时遇到临时数据库错误。它会继续处理本批其他作业，在下次扫描时重新读取。此时还未尝试投递，不计入接收方的重试次数。
+
+投递时遇到临时错误会退避重试，含首次在内最多五次。排查延迟时，在 PostgreSQL 内比较 `result_notifications.due_at` 与 `now()`，两者使用同一时钟。即使提交后丢失确认，也不必重新执行发送任务。系统异常仍需用户显式恢复，Agent 的排队指令无法解除阻塞。[恢复测试](../../tests/test_revision_recovery.py)

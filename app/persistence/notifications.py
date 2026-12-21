@@ -1,15 +1,37 @@
 """Durable per-recipient delivery records for committed coding results."""
 
+from dataclasses import dataclass
 from datetime import timedelta
 from hashlib import sha256
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from app.contracts.result_models import ResultPlan
 from app.contracts.turn import TurnContext
 from app.github import retry_delay
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
-from app.persistence.database import Repository, Row
+from app.persistence.database import Repository
+
+
+@dataclass(frozen=True)
+class DeliveryCandidate:
+    """A sweep snapshot. State and tries must still match when taking the lock."""
+
+    job_id: int
+    request_id: UUID
+    state: str
+    tries: int
+
+
+@dataclass(frozen=True)
+class ClaimedDelivery:
+    """Recipient and Attempt read under the delivery row lock."""
+
+    request_id: UUID
+    state: str
+    tries: int
+    recipient: str
+    target_attempt: int | None
 
 
 class NotificationStore(Repository):
@@ -32,7 +54,7 @@ class NotificationStore(Repository):
                 (plan.job_id, recipient, sha256(recipient.encode()).digest(), attempt, uuid4()),
             )
 
-    def due(self, *, owner_known: bool) -> list[Row]:
+    def due(self, *, owner_known: bool) -> list[DeliveryCandidate]:
         # Activated jobs no longer need monitoring. Queued jobs are pinned by attempt_id.
         return self._db.all(
             "SELECT n.job_id,n.request_id,n.state,n.tries FROM result_notifications n"
@@ -41,13 +63,15 @@ class NotificationStore(Repository):
             " OR (n.state='queued' AND n.due_at<=now() AND"
             " (f.current_attempt_id IS DISTINCT FROM n.target_attempt OR f.archive_reason IS NOT NULL"
             " OR f.history_only OR f.state='archived')) ORDER BY n.due_at,n.job_id LIMIT 64", (owner_known,),
+            model=DeliveryCandidate,
         )
 
-    def claim(self, candidate: Row) -> Row | None:
+    def claim(self, candidate: DeliveryCandidate) -> ClaimedDelivery | None:
         return self._db.one(
-            "SELECT * FROM result_notifications WHERE request_id=%s AND state=%s"
+            "SELECT request_id,state,tries,recipient,target_attempt FROM result_notifications"
+            " WHERE request_id=%s AND state=%s"
             " AND tries=%s AND due_at<=now() FOR UPDATE SKIP LOCKED",
-            (candidate["request_id"], candidate["state"], candidate["tries"]),
+            (candidate.request_id, candidate.state, candidate.tries), model=ClaimedDelivery,
         )
 
     def activated(self, request_id: str) -> None:
@@ -56,24 +80,24 @@ class NotificationStore(Repository):
             (request_id,),
         )
 
-    def status(self, plan: ResultPlan, row: Row, state: str, reason: str = "") -> None:
+    def status(self, plan: ResultPlan, row: ClaimedDelivery, state: str, reason: str = "") -> None:
         """Publish a stable activity version and the delivery checkpoint together."""
-        recipient = row["recipient"]
+        recipient = row.recipient
         now = self._db.now()
-        attempts = row["tries"] + 1
+        attempts = row.tries + 1
         delay = 0.0
         if state == "retry":
             # A stale queued task must never become eligible for a second enqueue.
-            state = row["state"] if attempts < 5 else "failed"
+            state = row.state if attempts < 5 else "failed"
             delay = retry_delay(attempts, now)
         self._db.exec(
-            "UPDATE result_notifications SET state=%s,reason=%s,tries=%s,due_at=%s WHERE request_id=%s",
-            (state, reason, attempts, now + timedelta(seconds=delay), row["request_id"]),
+            "UPDATE result_notifications SET state=%s,reason=%s,tries=%s,due_at=now()+%s WHERE request_id=%s",
+            (state, reason, attempts, timedelta(seconds=delay), row.request_id),
         )
         labels = {"pending": "稍后重试", "failed": "未送达", "queued": "已入队", "published": "已发布"}
         published = state == "published"
         ActivityStore(self._db).append(plan.flow_id, Observation(
-            key=f"notification:{row['request_id']}", source="workflow_result", kind="message",
+            key=f"notification:{row.request_id}", source="workflow_result", kind="message",
             attempt_id=plan.attempt_id, author="Agent", title=f"{recipient} · {labels[state]}",
             body=f"{plan.input_request}\n\n{plan.finish_summary}" if published else reason or labels[state],
             occurred_at=now, updated_at=now, metadata={"job_id": plan.job_id,

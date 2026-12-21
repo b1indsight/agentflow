@@ -38,10 +38,10 @@ from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore, AgentInputStore
 from app.persistence.assignments import AssignmentStore
 from app.persistence.console_sync import ConsoleSyncStore
-from app.persistence.database import Database, Row
+from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
-from app.persistence.notifications import NotificationStore
+from app.persistence.notifications import DeliveryCandidate, NotificationStore
 from app.persistence.reconciliation import ReconcileStore
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
@@ -299,7 +299,7 @@ class ControlService:
         self._activate_web_turn(tx, fresh)
 
     def _notify(
-        self, candidate: Row, plan: ResultPlan, reference: str, owner: str | None,
+        self, candidate: DeliveryCandidate, plan: ResultPlan, reference: str, owner: str | None,
     ) -> None:
         """Claim one delivery and commit its checkpoint with the target input."""
         with self.database.transaction() as tx:
@@ -307,22 +307,22 @@ class ControlService:
             row = notifications.claim(candidate)
             if row is None:
                 return
-            request_id = str(row["request_id"])
-            recipient = row["recipient"]
+            request_id = str(row.request_id)
+            recipient = row.recipient
             if recipient.startswith("user:"):
                 if recipient == owner:
                     notifications.status(plan, row, "published")
                 else:
                     notifications.status(plan, row, "failed", "无法确认接收用户")
                 return
-            if row["state"] == "queued":
+            if row.state == "queued":
                 notifications.status(plan, row, "failed", "目标已归档或更换 Attempt")
                 return
             target_id = int(recipient[5:])
             tx.lock_workers()
             target = tx.lock_workflow(target_id)
-            if (not target or target.history_only or target.archive_reason or not row["target_attempt"]
-                    or target.current_attempt_id != row["target_attempt"]
+            if (not target or target.history_only or target.archive_reason or not row.target_attempt
+                    or target.current_attempt_id != row.target_attempt
                     or target.state in {FlowState.ARCHIVED, FlowState.FINALIZING}):
                 notifications.status(plan, row, "failed", "目标不可用或已更换 Attempt")
                 return
@@ -342,17 +342,25 @@ class ControlService:
     def dispatch_pending_inputs(self, *, owner: str | None = None) -> None:
         """Drain durable deliveries and activate the oldest eligible input per Flow."""
         # Frozen results are immutable. Decode each sender once per bounded sweep.
-        senders: dict[int, tuple[ResultPlan, str]] = {}
+        senders: dict[int, tuple[ResultPlan, str] | None] = {}
         for candidate in NotificationStore(self.database).due(owner_known=owner is not None):
-            job_id = candidate["job_id"]
+            job_id = candidate.job_id
             if job_id not in senders:
-                plan = ResultStore(self.database).get_plan(job_id)
-                job = self.jobs.get_job(job_id)
+                try:
+                    plan = ResultStore(self.database).get_plan(job_id)
+                    job = self.jobs.get_job(job_id)
+                except OperationalError:
+                    logger.warning("Deferring notifications for job {} after sender lookup failed", job_id)
+                    senders[job_id] = None
+                    continue
                 if not plan or not plan.input_request or not plan.finish_summary or not job:
                     raise ValueError("missing notification result")
                 original = JobStore.frozen_coding(job).turn
                 senders[job_id] = plan, original.request_id if original else str(job_id)
-            plan, reference = senders[job_id]
+            sender = senders[job_id]
+            if sender is None:
+                continue
+            plan, reference = sender
             try:
                 self._notify(candidate, plan, reference, owner)
             except OperationalError:

@@ -27,6 +27,7 @@ from app.github import repositories as repo_api
 from app.persistence.activity import AgentInputStore
 from app.persistence.console import ConsoleStore
 from app.persistence.jobs import JobStore
+from app.persistence.results import ResultStore
 from app.persistence.store import Store
 from tests.flow_fixtures import PNG_IMAGE, sql_exec, sql_one
 from tests.github import (
@@ -863,9 +864,9 @@ async def test_permanent_verification_failure_is_applied_without_backoff(store, 
     assert store.jobs.get_job(job.id).verify_next_at is None
 
 
-async def _commit_finish(store, service, browser_recovery, mode="mixed"):
+async def _commit_finish(store, service, browser_recovery, mode="mixed", *, issue=842):
     flow, subject, _ = browser_recovery
-    target = store.flows.create_flow(flow.repo, 842, flow.installation_id)
+    target = store.flows.create_flow(flow.repo, issue, flow.installation_id)
     source = f"flow:{target.id}"
     turn = TurnContext(source=source, source_attempt_id=target.required_attempt_id + int(mode == "late"),
                        request_id=str(uuid4()), notify=[source, "user:alice"])
@@ -887,6 +888,43 @@ async def _commit_finish(store, service, browser_recovery, mode="mixed"):
     assert await subject.results.apply(job.id) is models.JobState.DONE
     assert not store.jobs.list_jobs(target.id)
     return flow, target, turn, job
+
+
+@pytest.mark.parametrize("repository,method", [(ResultStore, "get_plan"), (JobStore, "get_job")])
+async def test_sender_lookup_failure_only_defers_that_job(store, service, browser_recovery, monkeypatch, repository, method):
+    _, first, _, job = await _commit_finish(store, service, browser_recovery)
+    _, second, _, _ = await _commit_finish(store, service, browser_recovery, issue=843)
+    read = getattr(repository, method)
+    failures = 0
+
+    def unavailable(self, job_id):
+        nonlocal failures
+        if job_id == job.id:
+            failures += 1
+            raise OperationalError()
+        return read(self, job_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repository, method, unavailable)
+        service.dispatch_pending_inputs(owner="user:alice")
+    assert failures == 1
+    assert not store.jobs.list_jobs(first.id)
+    assert len(store.jobs.list_jobs(second.id)) == 1
+    service.dispatch_pending_inputs(owner="user:alice")
+    assert len(store.jobs.list_jobs(first.id)) == len(store.jobs.list_jobs(second.id)) == 1
+
+
+@pytest.mark.parametrize("offset", [-30, 30])
+async def test_notification_retry_clock_uses_database_time(store, service, browser_recovery, monkeypatch, offset):
+    _, _, turn, _ = await _commit_finish(store, service, browser_recovery)
+    before = store.database.scalar("SELECT now()")
+    monkeypatch.setattr(type(store.database), "now", lambda self: before + timedelta(seconds=offset))
+    monkeypatch.setattr(type(store.database), "lock_workers", Mock(side_effect=OperationalError))
+    service.dispatch_pending_inputs(owner="user:alice")
+    assert store.database.scalar(
+        "SELECT due_at - interval '2 seconds' BETWEEN %s AND now() FROM result_notifications WHERE recipient=%s",
+        (before, turn.source),
+    )
 
 
 async def test_notification_lost_ack_does_not_requeue(store, service, browser_recovery, monkeypatch):
