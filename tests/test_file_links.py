@@ -23,6 +23,7 @@ from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import FileLinks
+from app.worker.transfer import WorkerFileService
 from app.worker.transport.state import WorkerStateCallbacks
 from tests.access import AccessIssuer
 from tests.fakes import QueueConnection, QueueSocket
@@ -231,7 +232,7 @@ async def test_stale_registration_cannot_allocate_a_link(server_runtime, tmp_pat
 
 
 @pytest.mark.parametrize("kind", ["missing", "directory", "fifo", "large", "unreadable"])
-def test_registration_rejects_unreadable_or_unbounded_files(tmp_path, kind):
+async def test_registration_rejects_unreadable_or_unbounded_files(tmp_path, kind):
     path = tmp_path / "private-file"
     if kind == "directory":
         path.mkdir()
@@ -242,7 +243,7 @@ def test_registration_rejects_unreadable_or_unbounded_files(tmp_path, kind):
     elif kind == "unreadable":
         path.touch(mode=0)
     with pytest.raises(FileFailure) as error:
-        WorkerRuntime(worker_settings(tmp_path / "worker")).files.register_source(path, "codex")
+        await WorkerRuntime(worker_settings(tmp_path / "worker")).files.register(path, "codex")
     assert str(path) not in str(error.value)
 
 
@@ -252,34 +253,34 @@ async def test_links_reject_file_substitution_and_growth(tmp_path, agent_type):
     path = tmp_path / "file"
     path.write_bytes(b"original")
     root = tmp_path / "worker"
-    files = WorkerRuntime(worker_settings(root)).files
+    files = WorkerFileService(root, {"codex": CodexAgent(), "amp": AmpCodingAgent()}, lambda: pytest.fail("workspace accessed"))
     agent = agent_type(trusted_host=False)
-    handle = files.register_source(path, agent.backend)
+    handle = await files.register(path, agent.backend)
     other = AmpCodingAgent() if agent_type is CodexAgent else CodexAgent()
-    assert files.register_source(path, other.backend) == handle
+    assert await files.register(path, other.backend) == handle
     owner, _ = FileLinks(root).lookup(handle)
     assert owner == agent.backend
     restarted = WorkerRuntime(WorkerSettings(
         worker_id="worker", worker_token=SecretStr("secret"), worker_root=root,
         serve_ws_url="wss://unused", allowed_coding_agents=(other.backend,),
     ))
-    assert await restarted.files.read_file(handle) == b"original"
+    assert await restarted.files.read(handle) == b"original"
     path.rename(tmp_path / "original")
     path.write_bytes(b"another Flow")
     with pytest.raises(FileFailure, match="file_changed"):
-        await files.read_file(handle)
+        await files.read(handle)
     path.unlink()
     path.symlink_to(tmp_path / "original")
     with pytest.raises(FileFailure):
-        await files.read_file(handle)
+        await files.read(handle)
     path.unlink()
     (tmp_path / "original").rename(path)
     path.write_bytes(b"x" * MAX_FILE_BYTES)
-    assert await files.read_file(handle) == b"x" * MAX_FILE_BYTES
+    assert await files.read(handle) == b"x" * MAX_FILE_BYTES
     with path.open("ab") as stream:
         stream.write(b"x")
     with pytest.raises(FileFailure, match="file_too_large"):
-        await files.read_file(handle)
+        await files.read(handle)
 
 
 AMP_ATTACHMENT = "https://ampcode.com/user-content/attachments/" + "b" * 64 + "-screen.png"
@@ -298,11 +299,11 @@ AMP_ATTACHMENT = "https://ampcode.com/user-content/attachments/" + "b" * 64 + "-
     AMP_ATTACHMENT.replace("screen.png", "%00.png"),
     AMP_ATTACHMENT.replace("screen.png", "%FF.png"),
 ])
-def test_amp_attachment_rejects_other_authorities_and_paths(url, tmp_path):
+async def test_amp_attachment_rejects_other_authorities_and_paths(url, tmp_path):
     with pytest.raises(ValidationError):
         AmpAttachment(url=url)
     with pytest.raises(FileFailure, match="file_unreadable"):
-        WorkerRuntime(worker_settings(tmp_path)).files.register_source(url, "amp")
+        await WorkerRuntime(worker_settings(tmp_path)).files.register(url, "amp")
 
 
 async def test_amp_download_is_lazy_private_ephemeral_and_restartable(server_runtime, tmp_path, monkeypatch):
@@ -329,7 +330,7 @@ async def test_amp_download_is_lazy_private_ephemeral_and_restartable(server_run
         local_link = await worker.register_file(local)
         link = await worker.register_file(source.url, backend="amp")
         assert await worker.register_file(AMP_ATTACHMENT, backend="amp") == link
-        handle = worker.files.register_source(source.url, "amp")
+        handle = await worker.files.register(source.url, "amp")
         assert worker.files.store.lookup(handle)[0] == "amp"
         assert downloads == []
         assert (await http.get(link, headers={"cf-access-jwt-assertion": "invalid"})).status_code == 401

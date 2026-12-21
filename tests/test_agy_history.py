@@ -183,11 +183,11 @@ async def test_register_and_read_links_from_primary_workspace(tmp_path, monkeypa
         conn.execute("INSERT INTO conversation_summaries VALUES (?,?)",
                      (UUID, json.dumps([checkout.as_uri(), tmp_path.as_uri()])))
     files = WorkerRuntime(worker_settings(tmp_path)).files
-    relative = files.register_source(Path("report"), "agy", session_id=SESSION)
-    assert files.register_source(checkout / "report", "agy") == relative
+    relative = await files.register(Path("report"), "agy", session_id=SESSION)
+    assert await files.register(checkout / "report", "agy") == relative
     owner, _ = files.store.lookup(relative)
-    assert owner == "agy" and await WorkerRuntime(worker_settings(tmp_path)).files.read_file(relative) == b"report"
+    assert owner == "agy" and await WorkerRuntime(worker_settings(tmp_path)).files.read(relative) == b"report"
     with pytest.raises(FileFailure):
-        files.register_source(Path("escape"), "agy", session_id=SESSION)
+        await files.register(Path("escape"), "agy", session_id=SESSION)
     with pytest.raises(FileFailure):
-        files.register_source(Path("report"), "agy", session_id=SESSION.replace("055a", "155a"))
+        await files.register(Path("report"), "agy", session_id=SESSION.replace("055a", "155a"))

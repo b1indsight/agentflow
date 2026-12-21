@@ -7,11 +7,14 @@ import httpx
 import pytest
 
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
+from app.contracts.protocol.tools import ShareFile, ShareOutcome
 from app.controler.config import FileShareRule, ServerSettings
 from app.controler.workflow.service import ControlService
 from app.worker.runtime import WorkerRuntime
+from app.worker.transfer import WorkerFileService, WorkspaceAccess
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
+from tests.test_worker_workspaces import acquire, seeded_pool
 from tests.worker_fixtures import call_mcp, worker_settings
 
 
@@ -152,11 +155,11 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
         workspace_link = server.files.store.get(ref)
         binding = workspace_link.owner.binding
         with pytest.raises(FileFailure, match="file_not_found"):
-            await worker.files.read_file(workspace_link.file_id)
+            await worker.files.read(workspace_link.file_id)
         with pytest.raises(FileFailure, match="file_not_found"):
-            await worker.files.read_file(server.files.store.get(console_id).file_id, binding)
+            await worker.files.read(server.files.store.get(console_id).file_id, binding)
         with pytest.raises(FileFailure, match="file_not_found"):
-            await worker.files.read_file(workspace_link.file_id, binding.model_copy(update={"generation": binding.generation + 1}))
+            await worker.files.read(workspace_link.file_id, binding.model_copy(update={"generation": binding.generation + 1}))
         await read("file_not_found", "0" * 32)
         result = await read()
         received = destination / result["path"]
@@ -238,3 +241,33 @@ async def test_upgrade_keeps_existing_links_private(store, server_runtime):
     store.database.init_db()
     assert files.get(existing.link_id) == existing
     assert not store.database.exists("SELECT 1 FROM worker_file_grants")
+
+
+async def test_file_service_without_runtime(tmp_path):
+    root, _, _, pool = seeded_pool(tmp_path)
+    binding = await acquire(pool, 1)
+    active = True
+    access = WorkspaceAccess(binding, 1, lambda: active)
+    files = WorkerFileService(root, {}, lambda: pool)
+    received = await files.receive(access, b"report")
+    handle = await files.register(str(received["path"]), access)
+    assert await files.read(handle, binding) == b"report"
+
+    requests = []
+
+    async def authorize(query: ShareFile) -> ShareOutcome:
+        requests.append(query)
+        return ShareOutcome(target_flow_id=query.target_flow_id, granted=not query.revoke)
+
+    grant = ShareFile(file_ref="a" * 32, target_flow_id=2)
+    assert (await files.share(access, grant, authorize)).granted
+    with pytest.raises(FileFailure, match="file_too_large"):
+        await files.receive(access, b"x" * (MAX_FILE_BYTES + 1))
+    active = False
+    with pytest.raises(FileFailure, match="file_not_found"):
+        await files.share(access, grant, authorize)
+    assert requests == [grant]
+    with pytest.raises(FileFailure, match="file_not_found"):
+        await files.receive(access, b"late")
+    with pytest.raises(FileFailure, match="file_not_found"):
+        await files.register(str(received["path"]), access)

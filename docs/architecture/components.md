@@ -163,15 +163,16 @@ uv run pytest -q -rs tests/test_boundaries.py tests/test_workflow_transactions.p
 
 ## Agent 文件读取
 
-[WorkerFileService](../../app/worker/transfer.py) 是 Worker 的文件交付入口。每个 Runtime 持有一个 `files` 服务，独占本地文件注册表的访问。控制台登记和 Agent 登记共用连接、超时和最多四个并发登记的限制。
+[WorkerFileService](../../app/worker/transfer.py) 通过构造参数取得 Worker 根目录、Agent 后端映射和工作区管理器的获取函数。服务独占本地文件注册表的访问，无需启动 Runtime 或建立连接即可执行本地文件操作。
 
-| 调用方 | 服务方法 | 职责 |
-| --- | --- | --- |
-| Runtime 和会话历史 | `register_file`、`publish_history` | 登记控制台链接，保留原生历史。后端提供会话目录和私有附件适配。 |
-| 编码任务的 MCP 工具 | `transfer_file` | 核对当前任务，登记工作区文件、共享引用或读取远端内容并落盘。 |
-| Worker 传输层 | `read_file` | 根据句柄查找原始记录。工作区文件须匹配绑定，控制台文件不接受工作区绑定。 |
+| 服务方法 | 输入和职责 |
+| --- | --- |
+| `register` | 按后端和会话登记控制台文件，或按当前任务的工作区绑定登记相对路径。返回本地句柄。 |
+| `read` | 按句柄查找原始记录并读取内容。工作区文件须匹配绑定，控制台文件不接受工作区绑定。 |
+| `receive` | 校验内容大小，在工作区锁内复核任务和绑定，写入接收件并返回路径和大小。 |
+| `share` | 确认任务仍有效，通过调用方提供的授权函数让 Controller 裁定授予或撤销。 |
 
-本地文件的身份、类型、大小由服务统一校验。工作区内的操作在仓库锁内按目录描述符执行。现有 `WorkerRuntime.register_file` 仅转发控制台登记请求。
+[Runtime](../../app/worker/runtime.py) 解析任务身份，分发 MCP 请求，组装协议消息，并将本地句柄发布为控制台链接或 Agent 引用。控制台登记和 Agent 登记共用连接、超时和最多四个并发登记的限制。历史链接复用控制台登记流程。后端提供会话目录和私有附件适配。
 
 注册时[控制端文件服务](../../app/controler/workers/files.py)统一写入文件路由。Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.owner` 归属信息。控制台链接和旧记录此列为空，仅供控制台下载。
 

@@ -158,7 +158,9 @@ class WorkerBusinessCallbacks:
 
     async def _read_file(self, call: FileQuery) -> FileResult:
         try:
-            content = await self.runtime.files.read_file(call.file_id, call.binding)
+            if not self.runtime.settings.execute:
+                raise FileFailure("worker_unavailable")
+            content = await self.runtime.files.read(call.file_id, call.binding)
             return FileResult(**result_header(call.message_id), method=call.method,
                               content_base64=base64.b64encode(content).decode())
         except FileFailure as error:
