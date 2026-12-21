@@ -733,16 +733,6 @@ class FlowStore(Repository):
                     pending.append(child)
         return {key: sorted(set(values)) for key, values in waiters.items()}
 
-    def lock_cancellation_scope(self, root: Flow) -> dict[int, Flow]:
-        """Fence new waiters, lock the reachable set, then prune paths released while locking."""
-        self._db.lock_start_graph(root.repo, root.installation_id, exclusive=True)
-        sources = {root.id}
-        locked = self._db.lock_workflows(list(sources | self.cancellation_waiters(root, sources).keys()))
-        if len(locked) <= 1:
-            return locked
-        active = self.cancellation_waiters(root, sources, list(locked))
-        return {key: flow for key, flow in locked.items() if key == root.id or key in active}
-
     def start_candidates(self, flow_ids: list[int] | None = None) -> list[Flow]:
         """Read all queued first starts or just the requested page and its active ancestors."""
         active = f"SELECT f.* FROM flows f WHERE {_ACTIVE_START}"

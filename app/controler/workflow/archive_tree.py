@@ -13,7 +13,6 @@ from app.persistence.flows import AttemptStore, FlowStore
 @dataclass
 class ArchivePlan:
     preview: ArchivePreview
-    rows: dict[int, Flow]
     deliveries: dict[int, FlowDelivery]
     lock_ids: set[int]
 
@@ -68,4 +67,45 @@ def plan_archive_tree(tx: Database, root: Flow) -> ArchivePlan:
     links = [(key, sorted(set(f.child_flow_ids) - {key})) for key, f in tree.items()]
     prs = sorted((key, d.state, d.version, d.head_sha) for key, d in deliveries.items())
     preview.scope = sha256(dumps([root.id, links, prs, preview.model_dump(mode="json")]).encode()).hexdigest()
-    return ArchivePlan(preview, rows, deliveries, lock_ids)
+    return ArchivePlan(preview, deliveries, lock_ids)
+
+
+@dataclass
+class FinishTarget:
+    flow: Flow
+    delivery: FlowDelivery | None
+    sources: list[int]
+
+
+def lock_cancellation_scope(tx: Database, root: Flow, descendant_scope: str | None) -> list[FinishTarget]:
+    """Lock all owners in one order, then resolve the affected attempts from fresh facts."""
+    tx.lock_start_graph(root.repo, root.installation_id, exclusive=True)
+    flows = FlowStore(tx)
+    sources = {root.id}
+    if descendant_scope is None:
+        ids = sources | flows.cancellation_waiters(root, sources).keys()
+    else:
+        candidate = plan_archive_tree(tx, root)
+        if descendant_scope != candidate.preview.scope:
+            raise ValueError("Archive scope changed")
+        ids = candidate.lock_ids
+    locked = tx.lock_workflows(list(ids))
+    if descendant_scope is not None:
+        # A creator without dependencies can append a child while we wait for its row lock.
+        plan = plan_archive_tree(tx, root)
+        if descendant_scope != plan.preview.scope or not plan.lock_ids <= locked.keys():
+            raise ValueError("Archive scope changed")
+        if not any("descendant" in item.reasons for item in plan.preview.targets):
+            raise ValueError("No active descendants")
+        return [FinishTarget(locked[item.flow_id], plan.deliveries.get(item.flow_id), item.sources)
+                for item in plan.preview.targets]
+
+    current = locked.get(root.id)
+    if current is None:
+        raise ValueError("Flow execution is no longer current")
+    delivery = AttemptStore(tx).get_delivery(root.id)
+    targets = [FinishTarget(current, delivery, [])]
+    if len(locked) > 1 and not (delivery and delivery.state is DeliveryState.MERGED):
+        waiters = flows.cancellation_waiters(root, sources, list(locked))
+        targets.extend(FinishTarget(locked[key], None, waiters[key]) for key in sorted(waiters) if key != root.id)
+    return targets

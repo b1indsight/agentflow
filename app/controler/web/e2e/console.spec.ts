@@ -8346,7 +8346,7 @@ test("archive descendants previews external waiters and requires fresh confirmat
       sources: [43],
     },
   ];
-  await page.route("**/api/flows/42/archive-tree/preview", (route) =>
+  await page.route("**/api/flows/42/archive/preview", (route) =>
     route.fulfill({
       json: {
         scope: String(version),
@@ -8358,9 +8358,12 @@ test("archive descendants previews external waiters and requires fresh confirmat
       },
     }),
   );
-  await page.route("**/api/flows/42/archive-tree", (route) => {
+  await page.route("**/api/flows/42/archive", (route) => {
     expect(route.request().postDataJSON()).toEqual({
       expected_attempt_id: 73,
+      reason: "abandoned",
+      summary: "",
+      include_descendants: true,
       scope: String(version),
     });
     if (++confirmations === 1) {
@@ -8381,15 +8384,18 @@ test("archive descendants previews external waiters and requires fresh confirmat
     });
   });
   await page.goto("/#flow/42/overview");
-  const open = ui.exactButton("归档当前和活跃子孙…");
-  await open.click();
+  const open = async () => {
+    await ui.exactButton("归档范围").click();
+    await page.getByRole("menuitem", { name: "同时归档活跃子孙…" }).click();
+  };
+  await open();
   const dialog = ui.namedDialog("归档当前和活跃子孙");
   await expect(dialog).toContainText("树外等待者也将取消");
   await expect(dialog).toContainText("跳过 #45");
   await expect(dialog).toContainText("PR #88");
   await ui.exactButton("关闭归档清单").click();
   expect(confirmations).toBe(0);
-  await open.click();
+  await open();
   await ui.exactButton("确认归档").click();
   await expect(dialog).toContainText("影响范围已变化");
   expect(confirmations).toBe(1);
@@ -8397,4 +8403,57 @@ test("archive descendants previews external waiters and requires fresh confirmat
   await expect(dialog).toContainText("收尾中");
   await expect(dialog).toContainText("已归档");
   expect(confirmations).toBe(2);
+});
+
+test("archive scope shows ordinary cancellation effects without descendants", async ({
+  page,
+  ui,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await mockFlows(page, () => [blockedFlow]);
+  let writes = 0;
+  await page.route("**/api/flows/42/archive", (route) => {
+    writes++;
+    return route.fulfill({ json: archivedFlow });
+  });
+  await page.route("**/api/flows/42/archive/preview", (route) =>
+    route.fulfill({
+      json: {
+        scope: "unused",
+        targets: [
+          {
+            flow_id: 42,
+            attempt_id: 73,
+            title: "当前",
+            state: "blocked",
+            reasons: ["root"],
+            sources: [],
+          },
+          {
+            flow_id: 44,
+            attempt_id: 75,
+            title: "树外任务",
+            state: "queued",
+            reasons: ["dependency"],
+            sources: [42],
+          },
+        ],
+        external_dependencies: [
+          { upstream_id: 42, downstream_id: 44, effect: "cancelled" },
+        ],
+        skipped: [],
+      },
+    }),
+  );
+  await page.goto("/#flow/42/overview");
+  await ui.exactButton("归档范围").click();
+  await page.getByRole("menuitem", { name: "同时归档活跃子孙…" }).click();
+  const dialog = ui.namedDialog("归档当前和活跃子孙");
+  await expect(dialog).toContainText("没有活跃子孙");
+  await expect(dialog).toContainText("#44 依赖 #42");
+  await expect(ui.exactButton("确认归档")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  expect(writes).toBe(0);
+  await ui.exactButton("归档").click();
+  await expect.poll(() => writes).toBe(1);
 });

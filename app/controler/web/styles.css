@@ -3221,3 +3221,29 @@ audio[controls] {
 .archive-impact a {
   color: var(--accent);
 }
+.archive-actions {
+  display: inline-flex;
+  align-items: center;
+}
+.archive-actions .btn[aria-haspopup] {
+  padding-inline: 6px;
+  border-left: 1px solid var(--line);
+}
+.archive-menu {
+  z-index: 50;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  font-size: var(--text-control);
+}
+.archive-menu [role="menuitem"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  cursor: pointer;
+}
+.archive-menu [data-highlighted] {
+  background: var(--wash);
+  color: var(--accent);
+  outline: 1px solid var(--accent-soft);
+}

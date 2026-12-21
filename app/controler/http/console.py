@@ -18,9 +18,8 @@ from app.contracts.console import (
     AppendAgentTaskRequest,
     ArchiveBatch,
     ArchivePreview,
+    ArchivePreviewRequest,
     ArchiveRequest,
-    ArchiveTreeRequest,
-    ConfirmArchiveTree,
     ConsoleFailure,
     ContentPage,
     CreateFlowRequest,
@@ -314,11 +313,16 @@ for key, read, write in (
 router.include_router(setting_values)
 
 
+def _require_flow(runtime: ServerRuntime, flow_id: int) -> Flow:
+    flow = FlowStore(runtime.database).get_flow(flow_id)
+    if flow is None:
+        raise ConsoleFailure("flow_not_found", 404)
+    return flow
+
+
 async def _run_flow_command(runtime: ServerRuntime, flow_id: int, action: Callable[[Flow], None]) -> FlowDetail:
     def command() -> FlowDetail:
-        flow = FlowStore(runtime.database).get_flow(flow_id)
-        if flow is None:
-            raise ConsoleFailure("flow_not_found", 404)
+        flow = _require_flow(runtime, flow_id)
         action(flow)
         return runtime.console_store.detail(flow_id)
 
@@ -353,39 +357,33 @@ async def create_flow(request: Request, runtime: Runtime, body: CreateFlowReques
     return await runtime.console.db(command)
 
 
-@router.post("/flows/{flow_id}/archive", response_model=FlowDetail)
-async def archive(request: Request, runtime: Runtime, flow_id: FlowId, body: ArchiveRequest) -> FlowDetail:
-    """Request business finalization; a card cannot bypass stop or cleanup guards."""
+@router.post("/flows/{flow_id}/archive")
+async def archive(request: Request, runtime: Runtime, flow_id: FlowId, body: ArchiveRequest) -> FlowDetail | ArchiveBatch:
+    """Keep the single-Flow response for callers that did not confirm a descendant scope."""
     _require_same_origin_json(request)
 
-    def action(flow: Flow) -> None:
+    def command() -> FlowDetail | ArchiveBatch:
+        flow = _require_flow(runtime, flow_id)
         try:
-            runtime.service.finish(
+            batch = runtime.service.finish(
                 flow, reason=body.reason, summary=body.summary, expected_attempt_id=body.expected_attempt_id,
+                descendant_scope=body.scope,
             )
         except ValueError as error:
-            raise ConsoleFailure("archive_rejected") from error
+            raise ConsoleFailure("archive_scope_changed" if body.include_descendants else "archive_rejected") from error
+        return batch if batch is not None else runtime.console_store.detail(flow_id)
 
-    return await _run_flow_command(runtime, flow_id, action)
+    return await runtime.console.db(command)
 
 
-@router.post("/flows/{flow_id}/archive-tree/preview")
-async def preview_archive_tree(request: Request, runtime: Runtime, flow_id: FlowId,
-                               body: ArchiveTreeRequest) -> ArchivePreview:
+@router.post("/flows/{flow_id}/archive/preview")
+async def preview_archive(request: Request, runtime: Runtime, flow_id: FlowId,
+                          body: ArchivePreviewRequest) -> ArchivePreview:
     _require_same_origin_json(request)
     try:
         return await runtime.console.db(lambda: runtime.service.preview_archive_tree(flow_id, body.expected_attempt_id))
     except ValueError as error:
         raise ConsoleFailure("archive_scope_unavailable") from error
-
-
-@router.post("/flows/{flow_id}/archive-tree")
-async def archive_tree(request: Request, runtime: Runtime, flow_id: FlowId, body: ConfirmArchiveTree) -> ArchiveBatch:
-    _require_same_origin_json(request)
-    try:
-        return await runtime.console.db(lambda: runtime.service.archive_tree(flow_id, body.expected_attempt_id, body.scope))
-    except ValueError as error:
-        raise ConsoleFailure("archive_scope_changed") from error
 
 
 @router.post("/flows/{flow_id}/resume", response_model=FlowDetail)

@@ -17,7 +17,11 @@ from app.contracts.receipts import decode_result_inbox
 from app.contracts.turn import NotificationBatch, NotificationMember, TurnContext
 from app.contracts.turn_content import coding_failure_status
 from app.controler.workflow.archive import verify_merge_notice
-from app.controler.workflow.archive_tree import plan_archive_tree
+from app.controler.workflow.archive_tree import (
+    FinishTarget,
+    lock_cancellation_scope,
+    plan_archive_tree,
+)
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.lifecycle import close_delivery, finalize_flow, record_merge
@@ -133,43 +137,49 @@ class ControlService:
         return None if flow.state is FlowState.ARCHIVED else flow
 
     def finish(
-        self, flow: Flow, *, reason: ArchiveReason, summary: str, expected_attempt_id: int
-    ) -> None:
-        """End the selected Attempt; a conclusion without a PR can succeed independently."""
-        cancelled: list[Flow] = []
+        self, flow: Flow, *, reason: ArchiveReason, summary: str, expected_attempt_id: int,
+        descendant_scope: str | None = None,
+    ) -> ArchiveBatch | None:
+        """Commit all selected conclusions together. Only confirmed tree requests need a batch response."""
         with self.database.transaction() as tx:
             if reason is ArchiveReason.ABANDONED:
-                # Replayed commands need no graph lock. Revalidate live targets under row locks below.
-                flows = FlowStore(tx)
-                root = self._finish_target(flows.get_cancellation_root(flow.id), expected_attempt_id)
+                root = self._finish_target(FlowStore(tx).get_cancellation_root(flow.id), expected_attempt_id)
                 if root is None:
-                    return
-                scope = flows.lock_cancellation_scope(root)
-                fresh = scope.pop(flow.id, None)
+                    if descendant_scope is not None:
+                        raise ValueError("Already archived")
+                    return None
+                targets = lock_cancellation_scope(tx, root, descendant_scope)
+                if descendant_scope is None and self._finish_target(targets[0].flow, expected_attempt_id) is None:
+                    return None
             else:
-                scope = {}
-                fresh = tx.lock_workflow(flow.id)
-            fresh = self._finish_target(fresh, expected_attempt_id)
-            if fresh is None:
-                return
-            delivery = AttemptStore(tx).get_delivery(fresh.id)
-            merged = delivery is not None and delivery.state is DeliveryState.MERGED
-            finished = self._finish_locked(tx, fresh, delivery, reason, summary)
-            if finished is None:
-                return
-            fresh = finished
-            if not merged:
-                affected = {fresh.id, *scope}
-                for child in scope.values():
-                    sources = sorted(affected.intersection(child.depends_on))
-                    cancelled.append(finalize_flow(tx, child, reason, summary=self._cause(fresh, sources)))
-        if merged:
-            self.notify_merge(fresh)
-        else:
-            self.notify_flow_state(fresh)
-            for child in cancelled:
-                self.notify_flow_state(child)
+                if descendant_scope is not None:
+                    raise ValueError("Only abandonment can include descendants")
+                root = self._finish_target(tx.lock_workflow(flow.id), expected_attempt_id)
+                if root is None:
+                    return None
+                targets = [FinishTarget(root, AttemptStore(tx).get_delivery(root.id), [])]
+
+            for target in targets:
+                is_root = target.flow.id == root.id
+                cause = summary if is_root else self._cause(root, target.sources)
+                result = self._finish_locked(tx, target.flow, target.delivery, reason, cause)
+                if result is None:
+                    if descendant_scope is None and is_root:
+                        return None
+                    raise ValueError("Target already settling")
+                target.flow = result
+        for target in targets:
+            if target.delivery and target.delivery.state is DeliveryState.MERGED:
+                self.notify_merge(target.flow)
+            else:
+                self.notify_flow_state(target.flow)
         logger.info("flow {} finalization requested", flow.id)
+        if descendant_scope is None:
+            return None
+        return ArchiveBatch(results=[
+            ArchiveResult(flow_id=t.flow.id, attempt_id=t.flow.required_attempt_id, lifecycle=t.flow.state,
+                          archive_reason=t.flow.archive_reason) for t in targets
+        ])
 
     @staticmethod
     def _finish_locked(tx: Database, flow: Flow, delivery: FlowDelivery | None,
@@ -201,46 +211,11 @@ class ControlService:
         return f"{cause} (root #{root.id}, attempt {root.required_attempt_id})."
 
     def preview_archive_tree(self, flow_id: int, expected_attempt_id: int) -> ArchivePreview:
-        with self.database.transaction() as tx:
+        with self.database.read_snapshot() as tx:
             root = self._finish_target(FlowStore(tx).get_flow(flow_id), expected_attempt_id)
             if root is None:
                 raise ValueError("Already archived")
             return plan_archive_tree(tx, root).preview
-
-    def archive_tree(self, flow_id: int, expected_attempt_id: int, scope: str) -> ArchiveBatch:
-        changed: list[Flow] = []
-        with self.database.transaction() as tx:
-            root = self._finish_target(FlowStore(tx).get_cancellation_root(flow_id), expected_attempt_id)
-            if root is None:
-                raise ValueError("Already archived")
-            tx.lock_start_graph(root.repo, root.installation_id, exclusive=True)
-            candidate = plan_archive_tree(tx, root)
-            if scope != candidate.preview.scope:
-                raise ValueError("Archive scope changed")
-            locked = tx.lock_workflows(list(candidate.lock_ids))
-            # A creator without dependencies can append a child before its row lock is acquired.
-            plan = plan_archive_tree(tx, root)
-            if scope != plan.preview.scope or not plan.lock_ids <= locked.keys():
-                raise ValueError("Archive scope changed")
-            if not any("descendant" in item.reasons for item in plan.preview.targets):
-                raise ValueError("No active descendants")
-            for item in plan.preview.targets:
-                result = self._finish_locked(
-                    tx, plan.rows[item.flow_id], plan.deliveries.get(item.flow_id),
-                    ArchiveReason.ABANDONED, self._cause(root, item.sources),
-                )
-                if result is None:
-                    raise ValueError("Target already settling")
-                changed.append(result)
-        for flow in changed:
-            if flow.archive_reason is ArchiveReason.SUCCEEDED:
-                self.notify_merge(flow)
-            else:
-                self.notify_flow_state(flow)
-        return ArchiveBatch(results=[
-            ArchiveResult(flow_id=f.id, attempt_id=f.required_attempt_id, lifecycle=f.state,
-                          archive_reason=f.archive_reason) for f in changed
-        ])
 
     def resume(self, flow: Flow, *, expected_attempt_id: int, coding_agent: CodingBackend | None = None) -> Flow:
         """Explicitly start a new Attempt; stale/repeated requests cannot revive old work."""

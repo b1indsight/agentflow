@@ -129,12 +129,26 @@ class CreateFlowRequest(FlowTarget):
         return self
 
 
-class ArchiveRequest(ConsoleModel):
+class ArchivePreviewRequest(ConsoleModel):
+    expected_attempt_id: int = Field(strict=True, gt=0)
+
+
+class ArchiveRequest(ArchivePreviewRequest):
     """Request Attempt completion, never a direct state override."""
 
     reason: ArchiveReason
     summary: str = Field(max_length=10000)
-    expected_attempt_id: int = Field(strict=True, gt=0)
+    include_descendants: bool = Field(default=False, strict=True)
+    scope: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> ArchiveRequest:
+        if self.include_descendants:
+            if self.scope is None or self.reason is not ArchiveReason.ABANDONED:
+                raise ValueError("Descendants require abandonment and a preview scope")
+        elif "scope" in self.model_fields_set:
+            raise ValueError("Unexpected scope for a single Flow")
+        return self
 
 
 class ResumeRequest(ConsoleModel):
@@ -323,14 +337,6 @@ class ConsoleFailure(Exception):
         super().__init__(code)
         self.code = code
         self.status = status
-
-
-class ArchiveTreeRequest(ConsoleModel):
-    expected_attempt_id: int = Field(strict=True, gt=0)
-
-
-class ConfirmArchiveTree(ArchiveTreeRequest):
-    scope: str = Field(pattern="^[0-9a-f]{64}$")
 
 
 class ArchiveTarget(ConsoleModel):

@@ -1814,14 +1814,13 @@ def test_archive_creation_tree(headers, client, store, service, console_runtime,
     delivery = store.attempts.bind_delivery(leaf.required_attempt_id, "flow/leaf")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 88
     store.attempts.update_delivery(delivery)
-    base = f"/api/flows/{root.id}/archive"
+    path = f"/api/flows/{root.id}/archive"
     body = {"expected_attempt_id": root.required_attempt_id}
     notified = []
     monkeypatch.setattr(console_runtime.service, "notify_flow_state", lambda flow: notified.append(flow.id))
     expected = {root.id}
     if tree:
         expected.update([leaf.id, both.id, outside.id, last.id])
-        path = base + "-tree"
         preview = client.post(path + "/preview", headers=headers, json=body).json()
         targets = {item["flow_id"]: item for item in preview["targets"]}
         assert targets.keys() == expected and targets[leaf.id]["pr_number"] == 88
@@ -1832,12 +1831,14 @@ def test_archive_creation_tree(headers, client, store, service, console_runtime,
             (upstream.id, both.id, "unchanged"), (both.id, outside.id, "cancelled"),
         }
         assert not notified and all(store.flows.get_flow(i).archive_reason is None for i in expected)
-        request = body | {"scope": preview["scope"]}
+        request = body | {"scope": preview["scope"], "include_descendants": True,
+                          "reason": "abandoned", "summary": "Close project"}
         result = client.post(path, headers=headers, json=request)
         assert result.status_code == 200 and len(result.json()["results"]) == len(expected)
+        assert store.flows.get_flow(root.id).archive_summary == "Close project"
         assert client.post(path, headers=headers, json=request).status_code == 409
     else:
-        result = client.post(base, headers=headers, json=body | {"reason": "abandoned", "summary": ""})
+        result = client.post(path, headers=headers, json=body | {"reason": "abandoned", "summary": ""})
         assert result.status_code == 200 and result.json()["id"] == root.id
     assert sorted(notified) == sorted(expected)
     for item in (root, leaf, both, upstream, outside, last, unrelated):
@@ -1848,14 +1849,33 @@ def test_archive_creation_tree(headers, client, store, service, console_runtime,
 def test_archive_tree_rechecks_scope(headers, client, store, service):
     root, child, new = [store.flows.create_flow("owner/repo", i, 42) for i in range(1, 4)]
     store.flows.set_child_flow_ids(root.id, [child.id])
-    path = f"/api/flows/{root.id}/archive-tree"
+    path = f"/api/flows/{root.id}/archive"
     body = {"expected_attempt_id": root.required_attempt_id}
     assert client.post(path + "/preview", headers=headers | {"sec-fetch-site": "cross-site"},
                        json=body).status_code == 403
     preview = client.post(path + "/preview", headers=headers, json=body).json()
+    single = body | {"reason": "abandoned", "summary": ""}
+    batch = single | {"include_descendants": True, "scope": preview["scope"]}
+    for invalid in (single | {"scope": preview["scope"]}, single | {"include_descendants": True},
+                    batch | {"include_descendants": 1}, batch | {"reason": "succeeded", "summary": "Done"}):
+        assert client.post(path, headers=headers, json=invalid).status_code == 422
     store.flows.set_child_flow_ids(child.id, [new.id])
-    assert client.post(path, headers=headers, json=body | {"scope": preview["scope"]}).status_code == 409
+    assert client.post(path, headers=headers, json=batch).status_code == 409
     foreign = store.flows.create_flow("owner/repo", 4, 99)
     store.flows.set_child_flow_ids(child.id, [foreign.id])
     assert client.post(path + "/preview", headers=headers, json=body).status_code == 409
     assert all(store.flows.get_flow(f.id).archive_reason is None for f in (root, child, new, foreign))
+
+
+def test_single_archive_does_not_require_a_valid_creation_tree(headers, client, store):
+    root = store.flows.create_flow("owner/repo", 1, 42)
+    foreign = store.flows.create_flow("other/repo", 2, 42)
+    store.flows.set_child_flow_ids(root.id, [foreign.id])
+    path = f"/api/flows/{root.id}/archive"
+    body = {"expected_attempt_id": root.required_attempt_id}
+    assert client.post(path + "/preview", headers=headers, json=body).status_code == 409
+    result = client.post(path, headers=headers, json={
+        **body, "include_descendants": False, "reason": "abandoned", "summary": "",
+    })
+    assert result.status_code == 200 and result.json()["id"] == root.id
+    assert store.flows.get_flow(foreign.id).archive_reason is None

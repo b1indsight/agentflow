@@ -505,7 +505,7 @@ async def test_cancel_existing_dependency_chain(store, delegation):
     assert store.flows.quota()[0] == used - 3
     d = await create("Check timezone", a.id)
     # Neither an archived root nor a command for its old Attempt should lock new waiters.
-    with patch.object(FlowStore, "lock_cancellation_scope") as lock_scope:
+    with patch.object(FlowStore, "cancellation_waiters") as lock_scope:
         runtime.service.cancel(a)
         assert detail(d.id).start_wait.blocked[0].reason == "abandoned"
         resumed = runtime.service.resume(a, expected_attempt_id=a.required_attempt_id)
@@ -741,7 +741,10 @@ async def test_archive_tree_rechecks_creator_after_lock_wait(store, delegation):
             tx.lock_workflow(child.id)
             new = FlowService(tx).create_flow(parent.repo, None, parent.installation_id, task_content="new")
             FlowStore(tx).set_child_flow_ids(child.id, [new.id])
-            pending = pool.submit(runtime.service.archive_tree, parent.id, parent.required_attempt_id, preview.scope)
+            pending = pool.submit(
+                runtime.service.finish, parent, reason=ArchiveReason.ABANDONED, summary="",
+                expected_attempt_id=parent.required_attempt_id, descendant_scope=preview.scope,
+            )
             await wait_for_blocked_transaction(store, pid, pending)
         with pytest.raises(ValueError, match="scope changed"):
             pending.result(timeout=5)
@@ -764,11 +767,13 @@ async def test_tree_archive_preserves_merged_child_and_external_waiter(store, de
     delivery.merged_at = merge.merged_at
     store.attempts.update_delivery(delivery)
     with pytest.raises(ValueError, match="scope changed"):
-        service.archive_tree(parent.id, parent.required_attempt_id, old.scope)
+        service.finish(parent, reason=ArchiveReason.ABANDONED, summary="",
+                       expected_attempt_id=parent.required_attempt_id, descendant_scope=old.scope)
     preview = service.preview_archive_tree(parent.id, parent.required_attempt_id)
     assert {item.flow_id: item.reasons for item in preview.targets} == {
         parent.id: ["root"], child.id: ["descendant", "merged"],
     }
-    service.archive_tree(parent.id, parent.required_attempt_id, preview.scope)
+    service.finish(parent, reason=ArchiveReason.ABANDONED, summary="",
+                   expected_attempt_id=parent.required_attempt_id, descendant_scope=preview.scope)
     assert store.flows.get_flow(child.id).archive_reason is ArchiveReason.SUCCEEDED
     assert store.flows.get_flow(external.id).archive_reason is None
