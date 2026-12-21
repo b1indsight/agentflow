@@ -36,6 +36,7 @@ class ControlledWorker(WorkerRuntime):
     def __init__(self, root: Path, limit: int) -> None:
         super().__init__(worker_settings(
             root, worker_id="worker-a", worker_token="test", worker_repo_workspace_limit=limit,
+            worker_execution_limit=2 * limit,
         ))
         self.running: dict[int, Path] = {}
         self.finish: dict[int, asyncio.Event] = {}

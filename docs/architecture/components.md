@@ -13,6 +13,8 @@
 
 [AssignmentStore.scheduling_status](../../app/persistence/assignments.py) 按一批 Flow ID 查询当前排队 Job、观测时间和各候选 Worker 的工作区容量。Controller 内部可用它区分目录不足、已有绑定、执行占用与后端不匹配。ConsoleStore 只向详情和搜索返回 `scheduling.state` 和 `scheduling.reason`。该查询不预留目录，领取时仍在锁内检查。
 
+[WorkerRegistration](../../app/controler/workers/registration.py) 将注册消息中的 `execution_limit` 交给 WorkerStore 按连接更新。AssignmentStore 在同一领取事务内锁定 Worker，检查所有仓库的执行占用，再为新任务或续办占用目录。诊断用相同口径提供整机 `execution_used` 和 `execution_limit`，保留目标仓库的 `executing`。只有其他领取条件都满足时才报告 `worker_full`。有其他合格 Worker 可领时仍为 ready。
+
 ## 包依赖边界
 
 [领域层 `domain`](../../app/domain)定义 Flow、Attempt、Job 的含义，以及给定一组事实后可以做什么决定。它不用连数据库，也不需要知道 GitHub 的网址。[契约层 `contracts`](../../app/contracts)约定两端能交换哪些任务、结果和会话数据；[通信层 `communication`](../../app/communication)负责把这些消息送到正确的连接，把回复配回原来的请求。传输成功只能说明消息送达，不能替代业务层的交付确认。

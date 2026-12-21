@@ -256,6 +256,7 @@ class Register(Message[WorkerPayload], InventoryPage):
     worker_id: str
     workspace: str = Field(pattern=r"^[0-9a-f]{32}$")
     repo_workspace_limit: int = Field(strict=True, gt=0)
+    execution_limit: int = Field(strict=True, gt=0)
     execute: StrictBool = True
     coding_agent: CodingBackend | None
     # Absence identifies a legacy worker: dispatch only its default, without a task field.

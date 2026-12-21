@@ -6,6 +6,8 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 
 重连时先等 `inventory_pending` 结束。若原空目录未再登记且已无占用，排队任务可以进入 `provisioning`。若缺失的是仍有绑定的目录，续办会报告 `binding_mismatch`。核对原 Worker 的清单与代次，保留原会话，勿手动清除绑定。例如配额为 2，重连后同时缺少一个绑定目录和一个空闲目录，Worker 只补建一个目录。重复请求后再次重连，仍可领取新任务。见[扩容重试测试](../../tests/test_workspace_provision.py)和[重连替换测试](../../tests/test_workspace_claims.py)。
 
+让 Worker 带着 3 份执行占用重连，将执行上限调至 2。即使清单暂缺，原分配仍占名额，恢复同一执行不重复扣减。确认一项结束后仍满额，再结束一项才可领取。若旧执行是否退出尚不明确，等待有效停止回执，不能靠断线释放名额。见[缩容与停止测试](../../tests/test_workspace_claims.py)。
+
 ## 满额时继续、重试与重新开工
 
 用 `agentflow flow quota` 核对全局用量。已在进行中的 Flow 继续输入、安全重试和解除依赖都沿用已有名额。已归档任务重新开工需要一个空位。若控制台或 `agentflow flow resume ID` 返回 `flow_quota_exceeded`，原归档和 Attempt 保持不变。等用量低于上限后刷新详情再提交。成功时沿用 Flow ID 并产生新 Attempt，旧轮次的请求不能再次重开。见[归档、重开与重试测试](../../tests/test_console_api.py)。

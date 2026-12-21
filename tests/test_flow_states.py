@@ -194,7 +194,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     pool.initialize()
     default = pool.inventory()[0]
     store.workers.worker_connected("worker-a", PROTOCOL_VERSION, "epoch",
-                                   workspace=default.workspace, repo_workspace_limit=1, coding_agent="codex")
+                                   workspace=default.workspace, repo_workspace_limit=1, execution_limit=10, coding_agent="codex")
     await pool.provision(flow.repo)
     for item in pool.inventory():
         assert store.workers.report_workspace("worker-a", "epoch", item)
@@ -243,7 +243,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     store.assignments.sweep_expired_assignments()
     assert store.flows.get_flow_execution(flow.id).released_at is None
     store.workers.worker_connected("worker-a", PROTOCOL_VERSION, "epoch",
-                                   workspace=default.workspace, repo_workspace_limit=1, coding_agent="codex")
+                                   workspace=default.workspace, repo_workspace_limit=1, execution_limit=10, coding_agent="codex")
     for item in pool.inventory():
         assert store.workers.report_workspace("worker-a", "epoch", item)
     service.cancel(store.flows.get_flow(flow.id))

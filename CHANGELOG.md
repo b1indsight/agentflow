@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- F10（协议 v66）：每台 Worker 的工作区 Job 跨仓库共享执行上限，默认 10，可用 `AGENTFLOW_WORKER_EXECUTION_LIMIT` 调整。整机满额时显示 [worker_full](docs/feature-walkthroughs/first-delivery.md#判断首次启动卡在哪里)。Controller 和 Worker 需同步升级。
+
 - F06：PR 进入待审后自动唤醒目标分支唯一所属的活跃 Flow。可在 [open_pr 指定评审对象](docs/feature-walkthroughs/first-delivery.md#唤醒目标分支的评审-flow)，评审请求不改变合并权限。
 
 - F08（协议 v65）：创建者可用 `confirm_completion(flow_id)` [验收无 PR 结果](docs/feature-walkthroughs/first-delivery.md#跨-worker-验收无-pr-报告)。只结清已进入创建者执行轮次的结果，仍有工作时保留会话。Controller 和 Worker 需同步升级。

@@ -108,6 +108,14 @@ _BOUND_SLOT = (
 )
 _FREE_SLOT = "slot.inventory_epoch=owner.connection_epoch AND slot.current_job_id IS NULL"
 
+# Reservations survive disconnects and incomplete inventories until the writer
+# is known to have exited. The default row belongs to the independent inference lane.
+_EXECUTION_USED = """(
+    SELECT count(*) FROM workers active
+    WHERE active.worker_id=owner.worker_id AND active.repository IS NOT NULL
+      AND active.current_job_id IS NOT NULL
+)"""
+
 # Keep one row per queued Flow and candidate Worker, including the no-worker case.
 _SCHEDULING_SQL = f"""
 WITH pending AS (
@@ -123,7 +131,7 @@ SELECT a.flow_id,a.job_id,a.job_wait,owner.worker_id,owner.status AS connection,
        owner.repo_workspace_limit AS repo_limit, bound.flow_id IS NOT NULL AS bound,
        owner.execute AND ({_AGENT_ALLOWED}) AND
           (bound.flow_id IS NOT NULL OR (a.kind='initial' AND NOT owner.draining)) AS eligible,
-       counts.*
+       owner.execution_limit, {_EXECUTION_USED} AS execution_used, counts.*
 FROM next_job a
 LEFT JOIN flow_executions bound ON bound.flow_id=a.flow_id AND bound.released_at IS NULL
 LEFT JOIN workers owner ON owner.repository IS NULL
@@ -149,6 +157,8 @@ class WorkerCapacity:
     connection: str
     inventory_ready: bool
     repo_limit: int
+    execution_limit: int
+    execution_used: int
     bound: bool
     eligible: bool
     inventory: int
@@ -169,12 +179,13 @@ class WorkerCapacity:
         if self.bound:
             if not self.binding_matches:
                 return "binding_mismatch"
-            return None if self.available else "workspace_busy"
-        if self.bindings >= self.repo_limit:
+            if not self.available:
+                return "workspace_busy"
+        elif self.bindings >= self.repo_limit:
             return "repo_full"
-        if self.available:
-            return None
-        return "provisioning" if self.charged < self.repo_limit else "repo_full"
+        elif not self.available:
+            return "provisioning" if self.charged < self.repo_limit else "repo_full"
+        return "worker_full" if self.execution_used >= self.execution_limit else None
 
 
 @dataclass(frozen=True)
@@ -193,7 +204,7 @@ class SchedulingStatus:
         reasons = {worker.reason for worker in self.candidates}
         if None in reasons:
             return Scheduling(state="ready")
-        for reason in ("workspace_busy", "provisioning", "repo_full", "inventory_pending", "worker_offline"):
+        for reason in ("worker_full", "workspace_busy", "provisioning", "repo_full", "inventory_pending", "worker_offline"):
             if reason in reasons:
                 return Scheduling(state="waiting", reason=reason)
         reason = "binding_mismatch" if "binding_mismatch" in reasons else "no_eligible_worker"
@@ -324,6 +335,7 @@ class AssignmentStore(Repository):
             " LEFT JOIN flow_executions occupied ON occupied.worker_id=slot.worker_id"
             " AND occupied.workspace=slot.workspace AND occupied.released_at IS NULL"
             " WHERE owner.connection_epoch=%s AND owner.execute AND owner.status IN ('online','busy')"
+            f" AND {_EXECUTION_USED} < owner.execution_limit"
             f" AND {_FREE_SLOT} AND j.state='queued' AND (({_BOUND_SLOT})"
             " OR (bound.flow_id IS NULL AND occupied.flow_id IS NULL AND j.kind='initial'"
             " AND NOT owner.draining"

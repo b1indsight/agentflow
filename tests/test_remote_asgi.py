@@ -108,7 +108,7 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
                 worker_id="worker-1",
                 coding_agent="codex",
                 workspace="b" * 32,
-                repo_workspace_limit=2,
+                repo_workspace_limit=2, execution_limit=10,
                 inventory=inventory(),
                 recoveries=[],
                 inventory_complete=True,

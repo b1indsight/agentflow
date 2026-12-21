@@ -347,6 +347,7 @@ class WorkerRecord(BaseModel):
     generation: int = 1
     inventory_epoch: str | None = None
     repo_workspace_limit: int = 2
+    execution_limit: int = 10
     protocol_version: int
     status: WorkerStatus
     execute: bool = True

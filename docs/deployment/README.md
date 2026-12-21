@@ -146,6 +146,7 @@ AGENTFLOW_SERVE_WS_URL=ws://127.0.0.1:8000/internal/workers/connect
 AGENTFLOW_ALLOW_INSECURE_WORKER_WS=true
 AGENTFLOW_WORKER_ROOT=~/.agentflow/workers/worker-1
 AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT=2
+AGENTFLOW_WORKER_EXECUTION_LIMIT=10
 # Worker 按后端 ID 的字符串升序取首项作为启动默认值；下面的配置默认用 amp。未配置时允许 codex 和 codex-app-server，默认用 codex。
 AGENTFLOW_ALLOWED_CODING_AGENTS='["codex","amp"]'
 AGENTFLOW_AGY_RUN_TIMEOUT_SECONDS=1200
@@ -299,6 +300,9 @@ Codex 全局审批策略。配置损坏、缺凭据或必要工具被禁止时�
   worktree、准备/清理中和隔离位置共同计数，seed 不计入，各仓库独立计数。降低上限不会删除
   既有位置；原 Flow 可继续，数量回落前不扩容。完整副本归档返回 `released` 并保留目录和
   ignored 依赖/构建缓存；worktree 返回 `removed`，经 Git 注销后删除。`flow show` 会注明目录保留。
+- `AGENTFLOW_WORKER_EXECUTION_LIMIT` 为正整数，默认 10。每个 Worker ID 下所有仓库共享执行名额。
+  Worker 启动时读取，注册时上报。调低后保留已有执行，等占用低于新值再领取。等待输入或评审
+  的 Flow 只保留工作区。独立推理不占执行名额。升级至协议 v66 时请同步升级控制端与 Worker。
 - controller 按等待任务发送仓库库存需求，worker 先创建并登记受管目录；没有库存时 job 排队。
   派发直接选择 `(worker_id, workspace)`，同一 worker 可在不同位置同时执行多个 job。
   配置为 3 时，同仓库最多三个 Flow 绑定；review 保留位置，同 Flow 的后续 job 串行。

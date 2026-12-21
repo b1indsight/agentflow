@@ -49,7 +49,7 @@ def register_message(
     items = default_inventory() if inventory_items is None else inventory_items
     return messages.Register(
         **common.message_header(None), control="register", worker_id=worker_id, coding_agent="codex",
-        workspace=next(i.workspace for i in items if i.repository is None), repo_workspace_limit=2,
+        workspace=next(i.workspace for i in items if i.repository is None), repo_workspace_limit=2, execution_limit=10,
         inventory=items, recoveries=[recovery] if recovery is not None else [],
         inventory_complete=True, inference=inference, payload=[],
     )

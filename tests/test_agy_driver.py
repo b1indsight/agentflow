@@ -144,11 +144,11 @@ def test_existing_workers_can_register_agy_after_upgrade(store, postgresql_url):
                      " ADD CHECK (coding_agent IN ('codex','amp'))")
     slot = uuid4().hex
     store.workers.worker_connected("test", PROTOCOL_VERSION, "before", workspace=slot,
-                                   repo_workspace_limit=1, coding_agent="codex")
+                                   repo_workspace_limit=1, execution_limit=10, coding_agent="codex")
     store.init_db()
     store.init_db()
     worker = store.workers.worker_connected("test", PROTOCOL_VERSION, "after", workspace=slot,
-                                            repo_workspace_limit=1, coding_agent="agy")
+                                            repo_workspace_limit=1, execution_limit=10, coding_agent="agy")
     assert worker.coding_agent == "agy"
 
 
