@@ -125,7 +125,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 ### Worker 重连后，谁决定如何接回执行？
 
-[ServerCallbacks](../../app/controler/workers/callbacks.py#L115) 为同一连接分别装配 [WorkerRegistration](../../app/controler/workers/registration.py) 和 [WorkerRecovery](../../app/controler/workers/recovery.py)，两者共享同一个 `WorkerStore`。注册层负责库存分页、跨页查重和就绪检查，只通过 `reconcile` 回调提交每页执行记录，末页验证默认工作区后再核对缺失日志。注册回复的 `recoveries` 为空，逐项的 `RecoveryResult` 留在控制端。
+[ServerCallbacks](../../app/controler/workers/callbacks.py#L115) 为同一连接分别装配 [WorkerRegistration](../../app/controler/workers/registration.py) 和 [WorkerRecovery](../../app/controler/workers/recovery.py)，两者共享同一个 `WorkerStore`。注册层负责库存分页、跨页查重、默认工作区校验和就绪发布。`ServerCallbacks` 在注册层记录每页库存后，将执行记录交给恢复组件。末页先验证默认工作区，再核对缺失日志，最后发布就绪并发送注册回复。注册回复的 `recoveries` 为空，逐项的 `RecoveryResult` 留在控制端。
 
 [WorkerStateCallbacks](../../app/worker/transport/state.py) 在连接就绪时核对原分配令牌和当前日志，立即为活跃执行器发送心跳，同时补发未确认结果与确认请求。控制端在首条有效消息到达时调用 `WorkerRecovery.synchronize`，优先处理停止，按持久化证据接回原执行或核验已应用结果。[派发队列](../../app/controler/workers/dispatch_queue.py)为待补传结果保留该 Flow 的队首位置，直到结果确认或旧分配失效。保留位置不授予执行权限。两端需协调升级，旧 Worker 会等待逐项许可。
 

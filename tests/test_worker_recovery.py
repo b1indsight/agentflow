@@ -172,6 +172,19 @@ async def test_inactive_executor_without_stop_retains_assignment(server):
     assert not server.dispatch.executions
 
 
+async def test_final_page_checks_default_workspace_between_report_and_missing_checks(server):
+    server.register.workspace = "a" * 32
+    server.session.send = AsyncMock()
+    server.registration.workers.worker_ready = Mock()
+    last = InventoryPage(inventory=[], recoveries=[STARTED], inventory_complete=True)
+    with pytest.raises(ProtocolViolation, match="default inference workspace"):
+        await server._handle_inventory_page(last)
+    assert server.recovery.pending()[0].report == STARTED
+    server.registration.workers.list_workspaces.assert_not_called()
+    server.registration.workers.worker_ready.assert_not_called()
+    server.session.send.assert_not_awaited()
+
+
 @pytest.mark.parametrize("requeued", [True, False])
 async def test_missing_unstarted_job_waits_full_interval_after_last_page(server, requeued):
     registration = server.registration
@@ -188,11 +201,14 @@ async def test_missing_unstarted_job_waits_full_interval_after_last_page(server,
 
     item = WorkspaceInventory(workspace=server.register.workspace, generation=1, repository="owner/repo", flow_id=1)
     first = InventoryPage(inventory=[item], recoveries=[STARTED], inventory_complete=False)
-    assert not (await registration.handle_page(first)).ready
+    server.session.send = AsyncMock()
+    await server._handle_inventory_page(first)
+    assert not server.session.send.await_args.args[0].ready
     registration.workers.list_workspaces.assert_not_called()
     last = InventoryPage(inventory=[], recoveries=[], inventory_complete=True)
     server.database.now.return_value = NOW + timedelta(minutes=1)
-    assert (await registration.handle_page(last)).ready
+    await server._handle_inventory_page(last)
+    assert server.session.send.await_args.args[0].ready
     assert server.jobs.get_job.call_args_list == [call(7), call(8)]
     assert not server.recovery.reconcile_due(server.database.now()).entries
     assert events.mock_calls == [call.ready("worker", "epoch", None)]

@@ -17,6 +17,7 @@ from app.contracts.protocol.common import (
     ToolResult,
     ValidationErrorResult,
     call_header,
+    message_header,
     result_header,
 )
 from app.contracts.protocol.execution import (
@@ -51,6 +52,7 @@ from app.contracts.protocol.messages import (
     Inventory,
     InventoryPage,
     Register,
+    Registered,
     ServerMessage,
     ServerMessageUnion,
     ServerPayload,
@@ -129,9 +131,7 @@ class ServerCallbacks:
                 expect_result=self._expect_recovered_result,
             ),
         )
-        self.registration = WorkerRegistration(
-            worker_id, register, self.epoch, heartbeat_interval, workers, self.recovery.reconcile,
-        )
+        self.registration = WorkerRegistration(worker_id, register, self.epoch, workers)
         self.protocol = ServerProtocol(session, worker_id, retryable=ResultPending)
         self.replies = CriticalReplies(session.send_payload)
         self._unmatched_error_logged = False
@@ -214,11 +214,21 @@ class ServerCallbacks:
         await self._handle_inventory_page(self.register)
 
     async def _handle_inventory_page(self, page: InventoryPage) -> None:
-        reply = await self.registration.handle_page(page)
-        if reply is not None:
-            if reply.ready:
-                self.session.set_receive_timeout(None)
-            await self.session.send(reply)
+        self.registration.record_page(page)
+        if self.registered:
+            return  # Live workspace updates do not reopen registration.
+
+        await self.recovery.reconcile(page.recoveries, final=False)
+        if page.inventory_complete:
+            self.registration.validate_inventory()
+            await self.recovery.reconcile([], final=True)
+            self.registration.mark_ready()
+            self.session.set_receive_timeout(None)
+
+        await self.session.send(Registered(
+            **message_header(self.epoch), control="registered", payload=[],
+            recoveries=[], ready=self.registered, heartbeat_interval=self.heartbeat_interval,
+        ))
 
     async def _claim_executions(self) -> None:
         if self.registered and self.register.execute:

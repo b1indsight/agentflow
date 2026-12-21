@@ -61,22 +61,22 @@ async def test_registration_rejects_duplicate_job_before_reconciling_page(
     reconcile = AsyncMock(return_value=RecoveryBatch())
     monkeypatch.setattr(WorkerRecovery, "reconcile", reconcile)
     callbacks = worker_fixtures.server_callbacks(server_runtime(), "worker", "epoch")
-    registration = callbacks.registration
+    callbacks.session.send = AsyncMock(return_value=True)
     callbacks.on_published()
     recovery = execution.RecoveryDescriptor(job_id=1, assignment_token="token", state="received")
     first = callbacks.register.model_copy(
         update={"inventory_complete": False, "recoveries": [recovery]}
     )
     if across_pages:
-        await registration.handle_page(first)
+        await callbacks._handle_inventory_page(first)
         reconcile.reset_mock()
         repeated = first.model_copy(update={"inventory": []})
     else:
         repeated = first.model_copy(update={"recoveries": [recovery, recovery]})
     with pytest.raises(ProtocolViolation, match="duplicate execution"):
-        await registration.handle_page(repeated)
+        await callbacks._handle_inventory_page(repeated)
     reconcile.assert_not_awaited()
-    assert not registration.ready
+    assert not callbacks.registered
 
 
 @pytest.mark.parametrize("superseded", [False, True])

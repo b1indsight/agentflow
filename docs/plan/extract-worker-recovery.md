@@ -71,7 +71,7 @@ assert [(e.job_id, e.result) for e in due.entries] == [(9, RecoveryResult.RETAIN
 
 ## 模块边界与验证
 
-[注册层](../../app/controler/workers/registration.py) 保留分页、跨页查重、默认工作区校验和连接就绪职责。`ServerCallbacks` 直接持有注册和恢复组件，二者共享 `WorkerStore`。安装关闭回调后、首批报告前建账。建账失败按 epoch 清理在线状态，断线丢弃本轮对账单。每页仍经 `reconcile` 回调核对，末页确认当前工作区归属，连接就绪后开始计时，不因缺失日志立即重排，也不等所有任务结清才就绪。
+[注册层](../../app/controler/workers/registration.py) 保留分页、跨页查重、默认工作区校验和连接就绪职责。`ServerCallbacks` 直接持有注册和恢复组件，二者共享 `WorkerStore`。安装关闭回调后、首批报告前建账。建账失败按 epoch 清理在线状态，断线丢弃本轮对账单。`ServerCallbacks` 在注册层记录每页库存后直接调用 `WorkerRecovery.reconcile`，末页验证默认工作区并核对当前工作区归属，连接就绪后开始计时，不因缺失日志立即重排，也不等所有任务结清才就绪。
 
 ```python
 def build_ledger(self) -> RecoveryLedger: ...
