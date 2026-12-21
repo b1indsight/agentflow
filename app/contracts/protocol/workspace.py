@@ -106,6 +106,7 @@ class RepositoryDemand(ToolCall):
     """Level-triggered capacity request; it grants no job or Flow ownership."""
 
     method: Literal["worker.provision"]
+    target_count: int = Field(strict=True, gt=0)
     repository: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*/[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 

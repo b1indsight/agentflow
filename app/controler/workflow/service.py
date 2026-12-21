@@ -23,7 +23,12 @@ from app.controler.workflow.archive_tree import (
 )
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.creation import FlowService
-from app.controler.workflow.lifecycle import close_delivery, finalize_flow, record_merge
+from app.controler.workflow.lifecycle import (
+    close_delivery,
+    finalize_flow,
+    record_merge,
+    validate_conclusion,
+)
 from app.domain.branches import reopened_branch
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
@@ -193,12 +198,7 @@ class ControlService:
             )
             return flow
         if reason is ArchiveReason.SUCCEEDED:
-            if JobStore(tx).awaiting_start(flow):
-                raise ValueError("cannot finish before start dependencies are satisfied")
-            if not summary.strip():
-                raise ValueError("successful completion requires a conclusion")
-            if delivery is not None and delivery.pr_number is not None:
-                raise ValueError("a delivered PR must be merged before successful completion")
+            validate_conclusion(tx, flow, delivery, summary)
         if flow.archive_reason is not None:
             return None
         return finalize_flow(tx, flow, reason, summary=summary.strip() or None)

@@ -565,7 +565,12 @@ class ResultApplication:
                     attempt_id=job.attempt_id, author="Agent", title="待处理",
                     body=(f"{plan.input_request}\n\n{plan.finish_summary}"
                           if plan.finish_summary else plan.input_request),
-                    occurred_at=now, updated_at=now, metadata={"job_id": job.id},
+                    occurred_at=now, updated_at=now, metadata={
+                        "job_id": job.id,
+                        **({"delivery_version": current.version, "summary": plan.finish_summary,
+                            "queued_input": JobStore(tx).has_queued_input(flow.required_attempt_id)}
+                           if plan.finish_summary and current.state is DeliveryState.NONE else {}),
+                    },
                 ))
             elif plan.pr_turn is not None:
                 if job.coding_purpose == "code":

@@ -44,6 +44,7 @@ from app.contracts.protocol.execution import (
     StopResult,
     Succeeded,
     TerminalPayload,
+    WorkspaceInitResult,
     accept_result_id,
     accept_stop_id,
     execution_call_id,
@@ -546,7 +547,7 @@ class WorkerStateCallbacks:
             raise WorkerProtocolError("inventory demand requires completed registration")
         error = None
         try:
-            await self.runtime.workspaces.provision(call.repository)
+            await self.runtime.workspaces.provision(call.repository, target_count=call.target_count)
         except RepositoryProvisionError as failure:
             error = failure.code
         # Publish partial progress before completing the request. The result grants no
@@ -585,6 +586,9 @@ class WorkerStateCallbacks:
         result_payload = terminal.result if isinstance(terminal, Succeeded) else None
         if isinstance(result_payload, (InitialTaskResult, ArchiveResult)):
             raise WorkerProtocolError("Historical execution receipts cannot be dispatched")
+        if isinstance(result_payload, WorkspaceInitResult):
+            # Publish any generation advance before a continuation can be dispatched.
+            await self.report_inventory()
         previous = self.expected_result.get(terminal.job_id)
         if previous is not None:
             self.routes.forget_reply(previous.message_id)

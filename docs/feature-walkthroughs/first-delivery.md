@@ -6,6 +6,10 @@
 
 从测试仓库导出一份关闭日期列的 CSV，留作对照。记录原有列名、顺序和一条跨日记录。后面两次导出使用同一批数据。
 
+## 判断首次启动卡在哪里
+
+创建后查看 Flow 详情或 `search_flows`。有 `start_wait` 时先核对上游和基线。放行后，`scheduling.state` 为 `ready` 表示有可领取的工作区，`waiting` 表示暂时等待，`unschedulable` 表示需要恢复或修改配置。没有待调度作业时该字段为空。按[双仓库示例](../plan/worker-concurrency-and-workspace-quotas.md)验证一个仓库满额时另一个仍可执行。见[领取测试](../../tests/test_workspace_claims.py)。
+
 ## 确认全局剩余名额
 
 在控制端运行 `agentflow flow quota`。若显示 `unarchived=19 limit=20`，所有用户、Agent、仓库和 Worker 合计还能创建或重开一个任务。等待依赖、排队、运行、等待输入、评审、阻塞和收尾都占名额。管理员可用 `agentflow flow quota --limit 30` 设置正整数上限。降低上限不会中断已有任务。
@@ -147,3 +151,9 @@ uv run pytest -q -rs tests/test_workflow_transactions.py tests/test_flow_tools.p
 ## 无 PR 时交付结果
 
 参照[示例](../plan/result-notifications-and-flow-wakeup.md)，在最终 JSON 中返回 `"finish":{"message":"等待核对结果","notify":[]}` 和 `"input_request":null`。控制台显示消息与摘要，运行槽位释放，原会话和工作区保留。无待办则等待，有排队任务则继续。已有 open_pr 回执时必须返回 `"finish":null`。旧客户端须移除 request_user_input 调用。[初轮和续轮测试](../../tests/test_remote_e2e.py)
+
+## 跨 Worker 验收无 PR 报告
+
+A 用 `create_flow` 创建 B，设置 `notify=["flow:42"]`（假设 A 的 ID 是 42）。B 注册报告文件，把引用放入最终 JSON 的 `finish.message`，用 `notify: null` 继承接收人。A 收到报告后用 `read_file` 读取。若统计包含了表头，A 用 `send_coding_command` 要求重新统计，并再次指定 A 为接收人。
+
+B 沿用会话交付第二份报告。A 核对并留存所需文件后调用 `confirm_completion(flow_id=88)`（假设 B 的 ID 是 88）。两次结果均已进入 A 的执行轮次且 B 空闲时，回执为 `{"flow_id":88,"status":"archived","remaining":0}`。核对 B 的归档摘要为第二次结果。归档后工作区可能被清理。见[双 Worker 文件交付和验收测试](../../tests/test_file_delivery.py)。

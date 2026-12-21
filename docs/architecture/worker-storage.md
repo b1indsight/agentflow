@@ -10,6 +10,8 @@
 
 数据库的事务范围是单次本地状态更新，进程锁仍覆盖整个 worker root。[数据库实现](../../app/worker/state/database.py)
 
+Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清单收齐后一次登记整个快照，先核对已有目录再接纳新增目录。重连后缺报的目录保留历史代次，有未释放绑定、执行占用或未确认停止时仍计入仓库配额。登记事务只锁当前 Worker。在线增量上报只更新提交的目录。Controller 分别保存分配代次和 Worker 实报的 `reported_generation`，初始化允许升级代次，续办要求两者一致。这里判断的是清单身份，磁盘路径缺失但 Worker 仍上报该身份时，原有目录校验依然生效。
+
 ## 表结构和样本行
 
 以下 DDL 取自 `worker.sqlite3` 的 `sqlite_schema`。样本来自测试分配，路径和设备身份使用示例值。

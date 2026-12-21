@@ -2,6 +2,10 @@
 
 生命周期模块管理一项需求（Flow）下的每一轮执行（Attempt）：它把补充要求记在当前轮，把符合条件的失败作业交给 worker 重试，并在结论明确时归档。只有重新开工才创建下一轮 Attempt。值班交接时请分别记下 Flow ID、当前 Attempt ID、关联 PR 和最后一条活动。Flow ID 能找回需求；判断操作还能不能作用于你刚看过的那轮工作，要用 Attempt ID。
 
+## 等待输入时的配额
+
+让同一仓库的工作区都绑定 Flow，再让其中一个等待输入。新任务仍会显示 `repo_full`，原任务收到新指令时仍可复用绑定。另一台合格 Worker 可领取新任务。见[绑定与执行计数测试](../../tests/test_workspace_claims.py)。
+
 ## 先选动作，再决定往哪里写
 
 按[示例](../plan/unify-user-and-flow-identities.md)让 C 委派 A 的子任务 B，再从控制台追加指令。B 的两条活动应依次显示 C 和已登录用户。核对两次编码输入的 Controller turn metadata，第一条保留 C 当时的 Attempt 和混合 notify，第二条只带用户身份、请求号和自己的接收方列表。重发相同请求只排一次，修改接收方后重用请求号会冲突。这里不会触发通知。见[多来源排队测试](../../tests/test_lossy_flow_fork.py)、[重复请求测试](../../tests/test_console_api.py)和[重试测试](../../tests/test_revision_recovery.py)。
@@ -118,3 +122,9 @@ if (await appendOnce(message) === 200) {
 让 B 和 C 同时通知等待中的 A。首条通知入队后有一秒合并窗口，后续通知不会延长窗口。A 忙碌时，队尾仍在等待的通知可以继续合并，最多 32 条、合并指令最多 16,000 字符。超长单条独立执行，普通指令隔开前后两批。A 启动后，新通知进入下一轮。
 
 检查 A 的编码输入。单条使用 `turn`，多条使用 `notification_batch`，其中每条成员都有独立的来源、原请求关联和正文。省略接收方不会自动回复。A 要回复 C 时，把 C 的 `turn.source` 放入 `finish.notify`。C 已换 Attempt 时只记录未送达。同一来源的不同 Attempt 分批执行。[并发与重放测试](../../tests/test_revision_recovery.py)
+
+## 验收返回 waiting 时
+
+创建者调用 `confirm_completion(flow_id=88)` 后查看 status。waiting 表示 B 仍保留会话。remaining 只计算尚未结清的 finish。第二份结果仍在 A 排队时，确认只结清已送达的第一份。等第二份进入执行轮次后再主动确认。即使 remaining 为零，B 有修改任务时也会继续工作。
+
+每次 finish 都需要送达创建者。只通知其他人、清空接收人、投递失败或仅送达创建者旧 Attempt 的结果不能靠下一条通知补齐。此时用户可按原流程手工结束。存在 PR 时仍须满足原合并规则。见[部分结清和手工结束测试](../../tests/test_completion.py)。

@@ -109,6 +109,11 @@ class JobStore(Repository):
             (flow_id,),
         )
 
+    def has_queued_input(self, attempt_id: int) -> bool:
+        return self._db.exists(
+            "SELECT FROM jobs WHERE attempt_id=%s AND state='queued' AND payload ? 'awaiting_turn'", (attempt_id,),
+        )
+
     def has_active_job(self, flow_id: int) -> bool:
         return self._db.exists(
             "SELECT 1 FROM jobs j JOIN flows f ON f.current_attempt_id=j.attempt_id"

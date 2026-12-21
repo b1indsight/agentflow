@@ -564,6 +564,8 @@ class WorkerRuntime:
 
     async def _flow_command(self, identity: ExecutionIdentity, command: FlowCommand) -> FlowCommandOutcome:
         response = await self._flow_request(command.to_call(identity), FlowCommandResult)
+        if response.completion is not None:
+            return response.completion
         if response.flow_id is not None:
             return response.flow_id
         assert response.candidates is not None

@@ -26,6 +26,7 @@ from app.contracts.console import (
 )
 from app.domain.models import Flow, WorkspaceBinding
 from app.domain.prerequisites import BaselineRequest, Prerequisites, cycle_dependents
+from app.persistence.assignments import AssignmentStore
 from app.persistence.console_page import Cursor, slice_page, source_statuses
 from app.persistence.database import Database, Repository, Row, required, stored_job_kind
 from app.persistence.flows import FlowStore
@@ -235,6 +236,12 @@ class ConsoleStore(Repository):
 
     def _add_waits(self, items: Sequence[FlowSummary]) -> None:
         """Enrich only the requested page, inside its authorization and pagination snapshot."""
+        statuses = AssignmentStore(self._db).scheduling_status([
+            item.id for item in items if not item.history_only and item.phase != "archived"
+        ])
+        for item in items:
+            if item.id in statuses:
+                item.scheduling = statuses[item.id].summary
         ids = [item.id for item in items if item.depends_on and item.phase == "queued"]
         if not ids:
             return
@@ -263,6 +270,7 @@ class ConsoleStore(Repository):
                     wait.baseline = BaselineWait(reason="checking")
             item.action = "waiting_dependencies"
             item.start_wait = wait
+            item.scheduling = None
 
     def flows(
         self, *, q: str = "", phase: Phase | None = None, cursor: str | None = None, limit: int = 50,

@@ -133,6 +133,16 @@ def _mark_closed(delivery: FlowDelivery, attempts: AttemptStore) -> bool:
     return True
 
 
+def validate_conclusion(tx: Database, flow: Flow, delivery: FlowDelivery | None, summary: str) -> None:
+    """Shared prerequisites for success without a merge, under the workflow lock."""
+    if JobStore(tx).awaiting_start(flow):
+        raise ValueError("cannot finish before start dependencies are satisfied")
+    if not summary.strip():
+        raise ValueError("successful completion requires a conclusion")
+    if delivery is not None and delivery.pr_number is not None:
+        raise ValueError("a delivered PR must be merged before successful completion")
+
+
 def finalize_flow(
     tx: Database, flow: Flow, reason: ArchiveReason, *, summary: str | None = None,
     merged: FlowDelivery | None = None, retirement_reason: str = "Flow cancelled",
