@@ -136,10 +136,10 @@ async def test_merged_coding_process_without_exit_proof_cannot_unlock_archive(st
     if journal == "missing":
         await handler._reject_missing_journal(old.id)
     else:
-        assert await handler._recover(RecoveryDescriptor(
+        assert await handler.recovery.recover(RecoveryDescriptor(
             job_id=old.id, assignment_token=old.assignment_token,
             state="started", executor_active=False,
-        )) is None
+        ), stop=None) is None
     assert store.jobs.get_job(old.id).state is JobState.RUNNING
     assert store.jobs.get_job(old.id).result_received_at is None
     assert store.flows.get_flow_execution(flow.id).released_at is None

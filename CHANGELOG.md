@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Controller 将 Worker 重连时的恢复判断和协调逻辑移入独立模块，保留原有停止握手、任务重排和结果重放行为。
+
 - F04：控制台和 Flow 委派的每轮任务携带已验证来源、请求号及混合接收方。Worker 协议更新到 60，请与 Controller 同步升级。
 
 - 调整配额时，旧事务快照仍能得到明确的隔离级别错误。用 `agentflow inbox status --blocked` 可按收件顺序查看待重放的阻塞投递。
