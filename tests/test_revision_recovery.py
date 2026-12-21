@@ -9,6 +9,7 @@ from uuid import uuid4
 
 import httpx
 import pytest
+from psycopg import OperationalError
 from psycopg.types.json import Jsonb
 
 from app import github as gh
@@ -862,15 +863,7 @@ async def test_permanent_verification_failure_is_applied_without_backoff(store, 
     assert store.jobs.get_job(job.id).verify_next_at is None
 
 
-@pytest.mark.parametrize("mode", ["inherit", "mixed", "empty", "late", "busy", "retry"])
-async def test_finish_delivers_only_committed_results_once(store, service, browser_recovery, mode, monkeypatch):
-    from psycopg import OperationalError
-
-    from app.controler.workflow.service import ControlService
-    from app.domain.flow_policy import FlowEvent
-    from app.persistence.activity import ActivityStore
-    from tests.flow_fixtures import apply_flow_event, enqueue_job
-
+async def _commit_finish(store, service, browser_recovery, mode="mixed"):
     flow, subject, _ = browser_recovery
     target = store.flows.create_flow(flow.repo, 842, flow.installation_id)
     source = f"flow:{target.id}"
@@ -883,6 +876,9 @@ async def test_finish_delivers_only_committed_results_once(store, service, brows
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "check", "epoch")
     subject.mark_started(job, "worker-a")
     notify = {"inherit": None, "empty": []}.get(mode, [source, "user:alice", source, "flow:999999"])
+    if mode == "long":
+        # A high-entropy subject cannot fit in a PostgreSQL B-tree key.
+        notify.append("user:" + "".join(uuid4().hex for _ in range(256)))
     output = revision_output(summary="7 rows", finish={"message": "Check report", "notify": notify})
     result = verified_result(task, output=output, input_request="Check report",
                              commit_sha=None, remote_sha=None, baseline_sha=None)
@@ -890,12 +886,80 @@ async def test_finish_delivers_only_committed_results_once(store, service, brows
     report_settled(store, job.id, epoch="epoch")
     assert await subject.results.apply(job.id) is models.JobState.DONE
     assert not store.jobs.list_jobs(target.id)
+    return flow, target, turn, job
+
+
+async def test_notification_lost_ack_does_not_requeue(store, service, browser_recovery, monkeypatch):
+    _, target, turn, _ = await _commit_finish(store, service, browser_recovery)
+    source = turn.source
+    deliver = service._notify
+
+    def lose_ack(*args):
+        deliver(*args)
+        raise OperationalError()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(service, "_notify", lose_ack)
+        service.dispatch_pending_inputs(owner="user:alice")
+    assert sql_one(store, "SELECT state,tries FROM result_notifications WHERE recipient=%s", (source,)) == {
+        "state": "queued", "tries": 1,
+    }
+    service.dispatch_pending_inputs(owner="user:alice")
+    reply, = store.jobs.list_jobs(target.id)
+    assert reply.payload["awaiting_turn"]
+
+
+async def test_notification_lock_failure_exhausts_retries(store, service, browser_recovery, monkeypatch):
+    _, target, turn, _ = await _commit_finish(store, service, browser_recovery)
+    source = turn.source
+    with monkeypatch.context() as patch:
+        patch.setattr(type(store.database), "lock_workers", Mock(side_effect=OperationalError))
+        for attempt in range(1, 6):
+            sql_exec(store, "UPDATE result_notifications SET due_at=now()")
+            service.dispatch_pending_inputs(owner="user:alice")
+            service.dispatch_pending_inputs(owner="user:alice")
+            assert sql_one(store, "SELECT state,tries FROM result_notifications WHERE recipient=%s", (source,)) == {
+                "state": "failed" if attempt == 5 else "pending", "tries": attempt,
+            }
+    assert not store.jobs.list_jobs(target.id)
+
+
+async def test_notification_turnover_before_activation(store, service, browser_recovery):
+    from app.persistence.activity import ActivityStore
+
+    flow, target, turn, _ = await _commit_finish(store, service, browser_recovery)
+    service.dispatch_pending_inputs(owner="user:alice")
+    reply, = store.jobs.list_jobs(target.id)
+    assert reply.payload["awaiting_turn"]
+    service.cancel(target)
+    replacement = service.resume(target, expected_attempt_id=target.required_attempt_id)
+    for _ in range(2):
+        service.dispatch_pending_inputs(owner="user:alice")
+    assert not any(j.kind == models.JobKind.CODING and j.attempt_id == replacement.required_attempt_id
+                   for j in store.jobs.list_jobs(target.id))
+    assert [i.title for i in ActivityStore(store.database).page(flow.id).items].count(f"{turn.source} · 未送达") == 1
+
+
+@pytest.mark.parametrize("mode", ["inherit", "mixed", "empty", "late", "busy", "retry", "restart", "long"])
+async def test_finish_delivers_only_committed_results_once(store, service, browser_recovery, mode, monkeypatch):
+    from app.controler.workflow.service import ControlService
+    from app.domain.flow_policy import FlowEvent
+    from app.persistence.activity import ActivityStore
+    from tests.flow_fixtures import apply_flow_event, enqueue_job
+
+    flow, target, turn, job = await _commit_finish(store, service, browser_recovery, mode)
+    source = turn.source
+    if mode == "restart":
+        ControlService(database=store.database).dispatch_pending_inputs()
+        assert sql_one(store, "SELECT state,tries FROM result_notifications WHERE recipient='user:alice'") == {
+            "state": "pending", "tries": 0,
+        }
     register_worker(store, "worker-c", repo=flow.repo, epoch="epoch")
     initial = enqueue_job(store, target.id, models.JobKind.INITIAL)
     assert store.assignments.assign_job("worker-c", "start", "epoch").id == initial.id
     if mode == "retry":
         with monkeypatch.context() as patch:
-            patch.setattr(ControlService, "append_agent_task", Mock(side_effect=OperationalError))
+            patch.setattr(ControlService, "_enqueue_input", Mock(side_effect=OperationalError))
             service.dispatch_pending_inputs(owner="user:alice")
         assert len(store.jobs.list_jobs(target.id)) == 1
         sql_exec(store, "UPDATE result_notifications SET due_at=now()")
@@ -944,3 +1008,20 @@ async def test_queued_delegate_cannot_restart_a_failed_turn(store, service, brow
     service.append_agent_task(flow.id, "Recover", owner.request_id, turn=owner)
     resumed = store.assignments.assign_job("worker-a", "recover", "epoch")
     assert resumed.payload["instruction"] == "Recover"
+
+
+def test_notification_key_upgrade_preserves_pending_delivery(store, browser_recovery):
+    from hashlib import sha256
+
+    flow, _, _ = browser_recovery
+    job = store.jobs.list_jobs(flow.id)[0]
+    request_id = uuid4()
+    sql_exec(store, "ALTER TABLE result_notifications DROP COLUMN recipient_digest")
+    sql_exec(store, "ALTER TABLE result_notifications ADD PRIMARY KEY(job_id,recipient)")
+    sql_exec(store, "INSERT INTO result_notifications(job_id,recipient,request_id) VALUES (%s,%s,%s)",
+             (job.id, "user:张", request_id))
+    store.init_db()
+    store.init_db()
+    assert sql_one(store, "SELECT request_id,state,recipient_digest FROM result_notifications") == {
+        "request_id": request_id, "state": "pending", "recipient_digest": sha256("user:张".encode()).digest(),
+    }

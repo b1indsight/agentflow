@@ -138,4 +138,4 @@ uv run pytest -q -rs tests/test_cancel_drain.py tests/test_stop_protocol.py test
 
 ## 结果已保存但未送达
 
-按接收方检查发送 Flow 的活动。暂时入队失败会退避重试，最多五次。原 Attempt 已结束或无法确认用户身份时保留结果并显示未送达。Controller 重启后继续消费待投递记录，不必重新执行发送任务。系统异常仍需用户显式恢复，Agent 的排队指令无法解除阻塞。[恢复测试](../../tests/test_revision_recovery.py)
+按接收方检查发送 Flow 的活动。Controller 重启后继续消费待投递记录。用户通知等到 Access 验证所有者后再处理，等待期间不消耗重试次数，也不阻塞 Flow 指令。验证后身份不匹配或原 Attempt 已结束时保留结果并显示未送达。暂时投递失败会退避重试，含首次在内最多五次。即使提交后丢失确认，也不必重新执行发送任务。系统异常仍需用户显式恢复，Agent 的排队指令无法解除阻塞。[恢复测试](../../tests/test_revision_recovery.py)

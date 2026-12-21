@@ -1,9 +1,12 @@
 """Durable per-recipient delivery records for committed coding results."""
 
+from datetime import timedelta
+from hashlib import sha256
 from uuid import uuid4
 
 from app.contracts.result_models import ResultPlan
 from app.contracts.turn import TurnContext
+from app.github import retry_delay
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Repository, Row
@@ -24,25 +27,27 @@ class NotificationStore(Repository):
     def record(self, plan: ResultPlan) -> None:
         for recipient, attempt in plan.recipients.items():
             self._db.exec(
-                "INSERT INTO result_notifications(job_id,recipient,target_attempt,request_id)"
-                " VALUES (%s,%s,%s,%s) ON CONFLICT(job_id,recipient) DO NOTHING",
-                (plan.job_id, recipient, attempt, uuid4()),
+                "INSERT INTO result_notifications(job_id,recipient,recipient_digest,target_attempt,request_id)"
+                " VALUES (%s,%s,%s,%s,%s) ON CONFLICT(job_id,recipient_digest) DO NOTHING",
+                (plan.job_id, recipient, sha256(recipient.encode()).digest(), attempt, uuid4()),
             )
 
-    def due(self) -> list[Row]:
+    def due(self, *, owner_known: bool) -> list[Row]:
         # Activated jobs no longer need monitoring. Queued jobs are pinned by attempt_id.
         return self._db.all(
-            "SELECT n.request_id,n.state FROM result_notifications n"
+            "SELECT n.job_id,n.request_id,n.state,n.tries FROM result_notifications n"
             " LEFT JOIN attempts a ON a.id=n.target_attempt LEFT JOIN flows f ON f.id=a.flow_id"
-            " WHERE (n.state='pending' AND n.due_at<=now()) OR (n.state='queued' AND"
+            " WHERE (n.state='pending' AND n.due_at<=now() AND (%s OR starts_with(n.recipient,'flow:')))"
+            " OR (n.state='queued' AND n.due_at<=now() AND"
             " (f.current_attempt_id IS DISTINCT FROM n.target_attempt OR f.archive_reason IS NOT NULL"
-            " OR f.history_only OR f.state='archived')) ORDER BY n.due_at LIMIT 64"
+            " OR f.history_only OR f.state='archived')) ORDER BY n.due_at,n.job_id LIMIT 64", (owner_known,),
         )
 
-    def claim(self, request_id: str, expected: str) -> Row | None:
+    def claim(self, candidate: Row) -> Row | None:
         return self._db.one(
             "SELECT * FROM result_notifications WHERE request_id=%s AND state=%s"
-            " AND due_at<=now() FOR UPDATE SKIP LOCKED", (request_id, expected),
+            " AND tries=%s AND due_at<=now() FOR UPDATE SKIP LOCKED",
+            (candidate["request_id"], candidate["state"], candidate["tries"]),
         )
 
     def activated(self, request_id: str) -> None:
@@ -54,15 +59,18 @@ class NotificationStore(Repository):
     def status(self, plan: ResultPlan, row: Row, state: str, reason: str = "") -> None:
         """Publish a stable activity version and the delivery checkpoint together."""
         recipient = row["recipient"]
-        if state == "pending" and row["tries"] >= 4:
-            state = "failed"
+        now = self._db.now()
+        attempts = row["tries"] + 1
+        delay = 0.0
+        if state == "retry":
+            # A stale queued task must never become eligible for a second enqueue.
+            state = row["state"] if attempts < 5 else "failed"
+            delay = retry_delay(attempts, now)
         self._db.exec(
-            "UPDATE result_notifications SET state=%s,reason=%s,tries=tries+1,"
-            " due_at=now()+CASE WHEN %s THEN interval '1 second' * power(2,tries) ELSE interval '0' END"
-            " WHERE request_id=%s", (state, reason, state == "pending", row["request_id"]),
+            "UPDATE result_notifications SET state=%s,reason=%s,tries=%s,due_at=%s WHERE request_id=%s",
+            (state, reason, attempts, now + timedelta(seconds=delay), row["request_id"]),
         )
         labels = {"pending": "稍后重试", "failed": "未送达", "queued": "已入队", "published": "已发布"}
-        now = self._db.now()
         published = state == "published"
         ActivityStore(self._db).append(plan.flow_id, Observation(
             key=f"notification:{row['request_id']}", source="workflow_result", kind="message",

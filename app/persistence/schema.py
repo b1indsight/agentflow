@@ -471,17 +471,25 @@ CREATE TABLE IF NOT EXISTS pr_merge_writes (
 
 JOB_FLOW_KIND_INDEX = "CREATE INDEX IF NOT EXISTS ix_jobs_flow_kind ON jobs(flow_id, kind);"
 
+NOTIFICATION_KEY_UPGRADE = """
+ALTER TABLE result_notifications ADD COLUMN recipient_digest BYTEA;
+UPDATE result_notifications SET recipient_digest=sha256(convert_to(recipient,'UTF8'));
+ALTER TABLE result_notifications DROP CONSTRAINT result_notifications_pkey,
+  ADD PRIMARY KEY(job_id,recipient_digest);
+"""
+
 RESULT_NOTIFICATIONS = """
 CREATE TABLE IF NOT EXISTS result_notifications (
   job_id BIGINT NOT NULL REFERENCES jobs(id),
   recipient TEXT NOT NULL,
+  recipient_digest BYTEA NOT NULL,
   target_attempt BIGINT,
   request_id UUID NOT NULL UNIQUE,
   state TEXT NOT NULL DEFAULT 'pending',
   tries INTEGER NOT NULL DEFAULT 0,
   reason TEXT,
   due_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY(job_id,recipient)
+  PRIMARY KEY(job_id,recipient_digest)
 );
 CREATE INDEX IF NOT EXISTS ix_result_notifications_due ON result_notifications(due_at)
   WHERE state IN ('pending','queued');

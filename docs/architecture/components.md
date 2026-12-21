@@ -200,4 +200,4 @@ Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.
 
 ## 编码结果如何唤醒 Flow
 
-协议 v62 的 [Worker](../../app/worker/execution/executor.py) 从最终 JSON 读取 finish，和 open_pr 互斥。[分配存储](../../app/persistence/assignments.py) 在接收有效回执时按冻结的任务来源解析接收方，固定目标 Attempt。[结果处理](../../app/controler/workflow/results.py) 在提交成功结果的事务里写入[逐目标投递记录](../../app/persistence/notifications.py)。[调度服务](../../app/controler/workflow/service.py) 在后续扫描中发布控制台活动或追加编码指令，复用现有分配、会话和工作区。接收方看见的来源始终由 Controller 从发送作业构造。身份本身不授权文件访问。
+协议 v62 的 [Worker](../../app/worker/execution/executor.py) 从最终 JSON 读取 finish，和 open_pr 互斥。[分配存储](../../app/persistence/assignments.py) 在接收有效回执时按冻结的任务来源解析接收方，固定目标 Attempt。[结果处理](../../app/controler/workflow/results.py) 在提交成功结果的事务里写入[逐目标投递记录](../../app/persistence/notifications.py)。[调度服务](../../app/controler/workflow/service.py) 在后续扫描中发布控制台活动或追加编码指令。通知和普通指令持有相同的目标锁，写入同一个 JobStore 队列，按相同的规则激活并分配给 Worker。投递记录仅追踪各接收方的状态。接收方看见的来源始终由 Controller 从发送作业构造。身份本身不授权文件访问。

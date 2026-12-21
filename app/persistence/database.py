@@ -31,6 +31,7 @@ from app.persistence.schema import (
     FILE_GRANTS,
     JOB_FLOW_KIND_INDEX,
     MERGE_SCHEMA,
+    NOTIFICATION_KEY_UPGRADE,
     RESULT_NOTIFICATIONS,
     REVIEW_BATCH_JOB_INDEX,
     SCHEMAS,
@@ -170,6 +171,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
     updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
     if "result_notifications" not in tables:
         updates.append(RESULT_NOTIFICATIONS)
+    elif ("result_notifications", "recipient_digest") not in columns:
+        updates.append(NOTIFICATION_KEY_UPGRADE)
     if "worker_file_grants" not in tables:
         updates.append(FILE_GRANTS)
     if "pr_merge_writes" not in tables:
