@@ -1,6 +1,6 @@
 # F05 结果通知与 Flow 唤醒
 
-Agent 用现有 `request_user_input` 交付本轮结果，指定谁能收到后续任务或用户提示。Controller 保存结果后负责投递。发送方结束本轮，保留会话和工作区。范围限于主动交付，不新增 `complete` 或独立收件箱。PR 自动通知归 F06，文件传输沿用 [F07](cross-worker-file-delivery.md)，非代码验收和归档归 F08。
+Agent 用 `finish_turn` 交付本轮结果，指定谁能收到后续任务或用户提示。Controller 保存结果后负责投递。发送方结束本轮，保留会话和工作区。范围限于主动交付，不新增 `complete` 或独立收件箱。PR 自动通知归 F06，文件传输沿用 [F07](cross-worker-file-delivery.md)，非代码验收和归档归 F08。
 
 ## 验收示例与预期结果（拟议）
 
@@ -10,19 +10,19 @@ Agent 用现有 `request_user_input` 交付本轮结果，指定谁能收到后�
 # C
 flow.send_coding_command(flow_id=88, instruction="核对导出行数",
                          notify=["user:alice"])
-flow.request_user_input(message="等待核对结果", notify=[])
+flow.finish_turn(message="等待核对结果", notify=[])
 
 # B, with the Controller metadata for this instruction
 # turn.source == "flow:123", turn.source_attempt_id == 17
 # turn.notify == ["user:alice"]
 report = flow.register_file(path="out/count.csv")
-flow.request_user_input(message=f"请核对报告 {report['file_ref']} 后决定是否发布",
-                        notify=[turn.source, "user:alice"])
+flow.finish_turn(message=f"请核对报告 {report['file_ref']} 后决定是否发布",
+                 notify=[turn.source, "user:alice"])
 # Final coding output
 {"summary": "导出 7 行，与源表一致", "addressed": [], "deferred": [], "input_request": None}
 ```
 
-这里的 `turn` 代表本轮元数据，实际工具传入字符串列表。现在工具只接受 message。扩展后，成功返回仍表示已记录暂停意图，Agent 仍须返回最终结果。此前 C 不会收到任务。结果提交后：
+这里的 `turn` 代表本轮元数据，实际工具传入字符串列表。现有 `request_user_input` 只接受 message。更名后，成功返回仍表示已记录结束本轮的意图，Agent 仍须返回最终结果。此前 C 不会收到任务。结果提交后：
 
 - alice 在 B 的现有活动中看到消息、摘要、文件引用和投递状态。C 的 Attempt 17 收到一条要求核对并决定是否发布的指令，附同一摘要和引用，可按原权限调用 `read_file`。新任务来源为 B 和 B 的本轮 Attempt，关联原请求，有独立 request_id，notify 为空。A 没有新任务。
 - C 正在执行时排到队尾，进入等待后按序执行一次。若 C 先已归档或换到 Attempt 18，B 显示 C 未送达及原因，alice 的结果仍可见。C 不重开，18 不收到旧指令。
@@ -32,10 +32,10 @@ flow.request_user_input(message=f"请核对报告 {report['file_ref']} 后决定
 
 | 调用 | 预期主动投递 |
 | --- | --- |
-| `flow.request_user_input(message="已核对")` | 继承该任务的 alice，旧任务无元数据时无人 |
-| `flow.request_user_input(message="已核对", notify=[])` | 清空本轮投递，仍保存结果并展示原有活动 |
-| `flow.request_user_input(message="请复核", notify=["flow:123"])` | 仅 C，仍绑定 17 |
-| `flow.request_user_input(message="已核对", notify=["user:alice", "user:alice"])` | alice 一次 |
+| `flow.finish_turn(message="已核对")` | 继承该任务的 alice，旧任务无元数据时无人 |
+| `flow.finish_turn(message="已核对", notify=[])` | 清空本轮投递，仍保存结果并展示原有活动 |
+| `flow.finish_turn(message="请复核", notify=["flow:123"])` | 仅 C，仍绑定 17 |
+| `flow.finish_turn(message="已核对", notify=["user:alice", "user:alice"])` | alice 一次 |
 
 ## 跨模块契约
 
@@ -45,12 +45,13 @@ flow.request_user_input(message=f"请核对报告 {report['file_ref']} 后决定
 
 ```python
 # MCP caller
-request_user_input(*, message: str, notify: list[IdentityRef] = ...)  # omitted != []
+def finish_turn(*, message: str, notify: list[IdentityRef] = ...): ...  # omitted != []
 # CodingTaskResult wire extension, only for a recorded pause
 notify: list[IdentityRef] | None = None  # omit absent field on serialization
 ```
 
-- [MCP](../../app/worker/execution/mcp.py) 保留去空白后 1–4000 字符、与 open_pr 互斥、单次成功约束。拒绝 null、错误身份、伪造来源及未知字段，允许改正后重试。更新工具说明和任务提示。引用随消息传递，不增加上传或授权参数。
+- `finish_turn` 表示结束当前轮，后续可以等待用户、等待 Flow 或直接消费队列。工具列表将 `request_user_input` 标为兼容别名，旧调用 `flow.request_user_input(message="已核对")` 与表中第一行等效。两个名称共用参数校验、结束状态和投递路径。新任务与恢复提示统一使用 `finish_turn`，结果字段仍为 `input_request`。
+- [MCP](../../app/worker/execution/mcp.py) 保留去空白后 1–4000 字符、与 open_pr 互斥、单次成功约束。拒绝 null、错误身份、伪造来源及未知字段，允许改正后重试。引用随消息传递，不增加上传或授权参数。
 - [Executor](../../app/worker/execution/executor.py) 只从成功的工具调用取 input_request 和覆盖列表。摘要取既有 CodingOutput.summary，历史结果缺摘要时只用消息。最终 JSON、进展、普通 PR 结果不能单独触发通知。
 - [协议](../../app/contracts/protocol/execution.py) 保留旧调用和旧回执摘要，缺字段按省略处理，显式空列表须跨重连保真。严格协议先升级 Controller 读端，再启用 Worker 写端，遵守现有版本握手，禁止向旧读端发送未知字段。历史已完成结果不回填投递。
 
@@ -70,7 +71,7 @@ notify: list[IdentityRef] | None = None  # omit absent field on serialization
 
 ## 测试计划
 
-- 工具和协议测试覆盖表格四种调用、用户来源、任务默认含 Flow、无上下文旧调用、旧回执摘要、非法参数、互斥和重连。伪造来源、失效分配、仅返回 JSON 或发送进展均产生零投递。
+- 工具和协议测试覆盖表格四种调用、用户来源、任务默认含 Flow、无上下文旧调用、旧回执摘要、非法参数、互斥和重连。检查工具发现与恢复提示，验证新旧名称调用结果一致，交替调用只能成功一次。伪造来源、失效分配、仅返回 JSON 或发送进展均产生零投递。
 - PostgreSQL 集成测试在结果提交前回滚、提交后重启、入队后重复消费、并发重放。断言每个目标只有一条记录和至多一条队列指令。混合成功、永久失败和暂时失败时只重试失败项，核对活动原因。
 - 调度测试交换入队与等待提交顺序，覆盖忙碌、已有队列、离线恢复、初轮与 PR 续轮。分别在结果前、入队前和激活前归档或切换 Attempt。断言旧结果保留、新 Attempt 无任务、资源释放且会话可续。注入系统异常，验证 Agent 无法解阻，用户可恢复。
 - 同机与跨 Worker 端到端重复 A/B/C 示例，检查实际执行次数、来源、控制台用户提示和访问隔离。文件读取失败不扩大权限或引发重复通知。
