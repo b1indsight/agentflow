@@ -5,18 +5,16 @@ from app.contracts.protocol.common import message_header
 from app.contracts.protocol.messages import InventoryPage, Register, Registered
 from app.controler.workers.recovery import WorkerRecovery
 from app.domain.models import WorkspaceInventory
-from app.persistence.database import Database
-from app.persistence.workers import WorkerStore
 
 
 class WorkerRegistration:
     """Track inventory across handshake pages and publish readiness after recovery checks."""
 
     def __init__(
-        self, database: Database, worker_id: str, register: Register, epoch: str, heartbeat_interval: float,
+        self, worker_id: str, register: Register, epoch: str, heartbeat_interval: float,
         recovery: WorkerRecovery,
     ) -> None:
-        self.workers = WorkerStore(database)
+        self.workers = recovery.workers
         self.worker_id, self.register, self.epoch = worker_id, register, epoch
         self.heartbeat_interval = heartbeat_interval
         self.recovery = recovery
@@ -31,6 +29,7 @@ class WorkerRegistration:
             coding_agent=self.register.coding_agent,
             allowed_coding_agents=self.register.allowed_coding_agents,
         )
+        self.recovery.build_ledger()
 
     async def handle_page(self, page: InventoryPage) -> Registered | None:
         """Apply a live workspace update or acknowledge a page of the registration handshake."""
@@ -52,13 +51,13 @@ class WorkerRegistration:
                 raise ProtocolViolation("duplicate execution in registration")
             self._seen_recoveries.add(recovery.job_id)
 
-        decisions = await self.recovery.reconcile(page.recoveries)
+        batch = await self.recovery.reconcile(page.recoveries, final=False)
         if page.inventory_complete:
             await self._finish()
 
         return Registered(
             **message_header(self.epoch), control="registered", payload=[],
-            recoveries=decisions, ready=self.ready, heartbeat_interval=self.heartbeat_interval,
+            recoveries=list(batch.decisions), ready=self.ready, heartbeat_interval=self.heartbeat_interval,
         )
 
     async def _finish(self) -> None:
@@ -66,11 +65,7 @@ class WorkerRegistration:
         if self.register.workspace not in self._seen_workspaces:
             raise ProtocolViolation("default inference workspace was not reported")
 
-        for workspace in self.workers.list_workspaces(self.worker_id):
-            job_id = workspace.current_job_id
-            if job_id is not None and job_id not in self._seen_recoveries:
-                await self.recovery.missing_journal(job_id)
-
+        await self.recovery.reconcile([], final=True)
         if not self.workers.worker_ready(self.worker_id, self.epoch, self.register.inference):
             raise ProtocolViolation("registration no longer owns the worker connection")
         self.ready = True
@@ -84,4 +79,5 @@ class WorkerRegistration:
 
     def close(self, reason: str | None) -> None:
         self.ready = False
+        self.recovery.clear()
         self.workers.worker_disconnected(self.worker_id, reason, connection_epoch=self.epoch)

@@ -12,6 +12,7 @@ from app.contracts.protocol.queries import ConversationResult
 from app.contracts.result_models import ResultPending
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker
+from app.controler.workers.recovery import RecoveryBatch
 from app.controler.workers.transport import serve_worker
 from app.domain.models import JobKind, JobState, WorkerStatus
 from app.persistence.console import ConsoleStore
@@ -59,7 +60,7 @@ async def test_registration_rejects_duplicate_job_before_reconciling_page(
 ):
     callbacks = worker_fixtures.server_callbacks(server_runtime(), "worker", "epoch")
     registration = callbacks.registration
-    registration.recovery.reconcile = AsyncMock(return_value=[])
+    registration.recovery.reconcile = AsyncMock(return_value=RecoveryBatch())
     callbacks.on_published()
     recovery = execution.RecoveryDescriptor(job_id=1, assignment_token="token", state="received")
     first = callbacks.register.model_copy(

@@ -4,6 +4,7 @@ import asyncio
 import hmac
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import timedelta
 
 from loguru import logger
 
@@ -61,7 +62,7 @@ from app.contracts.validation import HeartbeatHeaders, RejectedMessage
 from app.controler.workers.dispatch_queue import DispatchQueue, Execution, SessionArchiveCall
 from app.controler.workers.inference import WorkerInferenceSlot
 from app.controler.workers.provisioning import WorkspaceProvisioning
-from app.controler.workers.recovery import RecoveryTransport, WorkerRecovery
+from app.controler.workers.recovery import RecoveryTransport, RecoveryUpdate, WorkerRecovery
 from app.controler.workers.registration import WorkerRegistration
 from app.controler.workers.replies import CriticalReplies
 from app.controler.workers.session_archives import SessionArchives
@@ -74,6 +75,7 @@ from app.persistence.database import Database
 from app.persistence.jobs import JobStore
 from app.persistence.session_archives import SessionArchiveStore
 from app.persistence.stops import StopIntent, StopStore
+from app.persistence.workers import WorkerStore
 from app.plugins import emit_hook
 from app.telemetry.metrics import Metrics
 
@@ -112,6 +114,7 @@ class ServerCallbacks:
         self.heartbeat_interval = heartbeat_interval
         recovery = WorkerRecovery(
             worker_id, self.epoch, self.jobs, self.stops, self.assignments, self.dispatch, metrics,
+            workers=WorkerStore(database), now=database.now, interval=timedelta(seconds=poll_interval),
             verify_stored_result=self._verify_stored_result,
             transport=RecoveryTransport(
                 begin_stop=self._begin_stop,
@@ -120,7 +123,7 @@ class ServerCallbacks:
             ),
         )
         self.registration = WorkerRegistration(
-            database, worker_id, register, self.epoch, heartbeat_interval, recovery,
+            worker_id, register, self.epoch, heartbeat_interval, recovery,
         )
         self.protocol = ServerProtocol(session, worker_id, retryable=ResultPending)
         self.replies = CriticalReplies(session.send_payload)
@@ -249,6 +252,9 @@ class ServerCallbacks:
                 self.dispatch.remove(entry)
                 self.assignments.requeue_assignment(entry.job_id, self.worker_id, entry.token, self.epoch)
         self.dispatch.stopping(intent)
+        self.registration.recovery.update(RecoveryUpdate(
+            self.epoch, intent.job_id, intent.assignment_token, "stopping", intent.request_id,
+        ))
         await self.coordinator.close_claims(self.worker_id, self.epoch, flow_id=intent.flow_id)
         fence = intent.fence()
         stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
@@ -265,6 +271,7 @@ class ServerCallbacks:
         if not self.registered:
             self.session.set_receive_timeout(self.heartbeat_timeout)
             return None
+        self.registration.recovery.reconcile_due(self.database.now())
         for message in self.dispatch.pending_skills():
             await self._send(message)
 
@@ -419,6 +426,7 @@ class ServerCallbacks:
             raise ProtocolViolation("assignment is no longer active")
         self.coordinator.mark_started(job, self.worker_id)
         entry.awaiting_start = False
+        self.registration.recovery.update(RecoveryUpdate(self.epoch, job_id, item.arguments.assignment_token, "started"))
 
     async def on_result(self, item: ExecuteResult, message: WorkerMessageUnion) -> None:
         if self.is_stopping(item.job_id):
@@ -445,6 +453,7 @@ class ServerCallbacks:
         )
         if receipt in {"conflict", "rejected"}:
             raise ProtocolViolation("result conflicts with persisted assignment facts")
+        self.registration.recovery.update(RecoveryUpdate(self.epoch, job.id, item.assignment_token, "result_received"))
         if receipt != "applied":
             if job.kind is JobKind.CODING and item.agent_usage and job.result_digest is None:
                 assert job.attempt_id is not None
@@ -466,7 +475,12 @@ class ServerCallbacks:
             await self.results.apply(job.id)
             if self.is_stopping(job.id):
                 return
-        if await self._accept_result(item) and self.matches_current(job.id, item.arguments.assignment_token):
+        if not await self._accept_result(item):
+            return
+        self.registration.recovery.update(RecoveryUpdate(
+            self.epoch, job.id, item.arguments.assignment_token, "result_confirmed",
+        ))
+        if self.matches_current(job.id, item.arguments.assignment_token):
             self.routes.forget_reply(execution_call_id(job.id, item.arguments.assignment_token))
             entry = self.dispatch.executions[job.id, item.arguments.assignment_token]
             if entry.stop is None:
@@ -493,6 +507,9 @@ class ServerCallbacks:
         ):
             raise ProtocolViolation("stop blocked: receipt or external effects not converged")
         if isinstance(receipt, MissingExecution):
+            self.registration.recovery.update(RecoveryUpdate(
+                self.epoch, receipt.job_id, receipt.assignment_token, "stop_confirmed", receipt.request_id,
+            ))
             # No writer journal exists to acknowledge in a second exchange.
             self.routes.forget_reply(item.reply_to)
             if self.matches_current(receipt.job_id, receipt.assignment_token):
@@ -525,6 +542,9 @@ class ServerCallbacks:
                 **result_header(item.message_id), method="server.accept_stop", result=fence
             )
         ):
+            self.registration.recovery.update(RecoveryUpdate(
+                self.epoch, fence.job_id, fence.assignment_token, "stop_confirmed", fence.request_id,
+            ))
             if self.matches_current(fence.job_id, fence.assignment_token):
                 self.routes.forget_reply(execution_call_id(fence.job_id, fence.assignment_token))
             self.routes.forget_reply(stop_call_id(fence))
