@@ -1,6 +1,6 @@
 import asyncio
 from contextlib import asynccontextmanager
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
@@ -15,10 +15,10 @@ from app.contracts.protocol.tools import FlowToolRequest
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import JobState, VcsKind
 from app.worker.execution.executor import WorkerExecutor
-from app.worker.execution.lifecycle import WorkerExecution
+from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
 from app.worker.state.execution import ExecutionState, ExecutionStateError
-from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome
+from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, VcsVerificationError
 from tests import wire
 from tests.fakes import QueueConnection, ScriptedConnection, StubExecutor
 from tests.test_conversation_history import SESSION
@@ -156,11 +156,45 @@ async def test_assignment_never_launches_before_started_is_sent_and_persisted(
     assert executor.invocations == 0
 
 
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_delayed_rejection_only_clears_the_reported_assignment(journal, replaced):
+    work = wire.assignment_args()
+    journal.record_received(work)
+    owner = WorkerExecution(worker_id="worker", executor=StubExecutor(), state=journal)
+    client = await worker_runtime(execution=owner)
+    connection = QueueConnection()
+    async with managed_tasks(run_worker(client, connection)) as (running,):
+        register = await connection.receive_message()
+        assert isinstance(register, Register)
+        await connection.incoming.put(wire.registered("new").model_dump_json())
+        async with asyncio.timeout(1):
+            while not client._connected:
+                await asyncio.sleep(0)
+            if replaced:
+                journal.clear_rejected(work.job_id)
+                journal.record_received(work.model_copy(update={"assignment_token": "replacement"}))
+            reject = execution.RecoveryRejected(
+                **call_header(), method="worker.reject_recovery",
+                arguments=execution.RecoveryRejectedArguments(
+                    job_id=work.job_id, reason="requeued", register_message_id=register.message_id,
+                ),
+            )
+            await connection.incoming.put(wire.server_message(reject, epoch="new").model_dump_json())
+            if replaced:
+                with pytest.raises(WorkerProtocolError, match="token does not match"):
+                    await running
+                assert journal.load().assignment_token == "replacement" and not journal.load().acknowledged
+            else:
+                while not journal.load().acknowledged:
+                    await asyncio.sleep(0)
+                assert journal.assignment is None
+
+
 @pytest.mark.parametrize("journal_unavailable", [False, True])
-async def test_completion_between_register_and_resume_is_persisted_without_reexecution(
+async def test_completion_between_register_and_ready_is_persisted_without_reexecution(
     journal, monkeypatch, journal_unavailable
 ):
-    # A live task can finish between Register and resume, even failing its first journal write.
+    # A live task can finish between Register and readiness, even failing its first journal write.
     finish, collected = asyncio.Event(), asyncio.Event()
     blocked = journal_unavailable
     orig_record_terminal = journal.record_terminal
@@ -208,10 +242,7 @@ async def test_completion_between_register_and_resume_is_persisted_without_reexe
         with pytest.raises(ExecutionStateError, match="does not match"):
             owner.resume(execution.RecoveryDecision(action="resume", job_id=5, assignment_token="other"))
         assert journal_json(journal) == before
-        yield wire.registered(
-            "epoch-2",
-            recovery=execution.RecoveryDecision(action="resume", job_id=5, assignment_token="assignment-1"),
-        )
+        yield wire.registered("epoch-2")
         await conn.result_ready.wait()
         yield conn.accept_result()
 
@@ -303,36 +334,82 @@ async def test_replacing_connection_preserves_running_executor_and_renews_lease(
             await executor.started.wait()
             await asyncio.wait_for(disconnected.wait(), 1)
         assert executor.cancelled.is_set() is False
-        heartbeat = asyncio.Event()
+        heartbeat, release = asyncio.Event(), asyncio.Event()
 
-        def on_send(_conn: ScriptedConnection, _raw: str, message) -> None:
+        async def on_send(_conn: ScriptedConnection, _raw: str, message) -> None:
             if isinstance(message, Heartbeat):
                 assert message.job_id == assignment.job_id
                 assert message.assignment_token == assignment.assignment_token
                 assert message.connection_epoch == "epoch-2"
                 heartbeat.set()
+                await release.wait()
 
         resumed_conn = ScriptedConnection(
-            incoming=[
-                wire.registered(
-                    "epoch-2",
-                    interval=0.01,
-                    recovery=execution.RecoveryDecision(
-                        action="resume", job_id=5, assignment_token="assignment-1"
-                    ),
-                )
-            ],
+            incoming=[wire.registered("epoch-2", interval=60)],
             hold=True,
             on_send=on_send,
         )
         async with managed_tasks(run_worker(client, resumed_conn)):
             await asyncio.wait_for(heartbeat.wait(), 1)
-            assert client._connected  # Recovery succeeded even though the executor is still busy.
+            assert not client._connected  # Credential requests must not overtake the first heartbeat.
+            release.set()
+            async with asyncio.timeout(1):
+                while not client._connected:
+                    await asyncio.sleep(0)
             assert executor.invocations == 1
             assert not executor.cancelled.is_set()
     finally:
         await owner.shutdown()
     assert executor.cancelled.is_set() is True
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_renewal_during_sibling_heartbeat_stays_on_same_connection(tmp_path, monkeypatch, disconnect):
+    owners = [
+        WorkerExecution(worker_id="worker-1", executor=StubExecutor(block_forever=True),
+                        state=ExecutionState(tmp_path, flow))
+        for flow in (3, 4)
+    ]
+    client = await worker_runtime(execution=owners[0])
+    client.executions[4] = owners[1]
+    blocked, release = asyncio.Event(), asyncio.Event()
+
+    async def on_send(_conn, _raw, message):
+        if isinstance(message, Heartbeat) and message.job_id == 6:
+            blocked.set()
+            await release.wait()
+
+    conn = ScriptedConnection(incoming=[wire.registered()], hold=True, on_send=on_send)
+    try:
+        for index, owner in enumerate(owners):
+            owner.receive(wire.assignment_args(
+                flow_id=3 + index, job_id=5 + index, assignment_token=f"token-{index}",
+                workspace=client.workspaces.inventory()[index].workspace,
+            ))
+            owner.start()
+        assignment = owners[0].lease()
+        assert assignment is not None
+        request = AsyncMock(return_value=Mock(secret=assignment.secret))
+        monkeypatch.setattr(client, "_request_server", request)
+        async with asyncio.timeout(2), managed_tasks(run_worker(client, conn)) as tasks:
+            await blocked.wait()
+            registration = client.gateway.get("server")
+            async with managed_tasks(client._renew_push_credential(assignment)) as renewals:
+                await asyncio.sleep(0)
+                assert not renewals[0].done()
+                request.assert_not_awaited()
+                if disconnect:
+                    tasks[0].cancel()
+                    with pytest.raises(VcsVerificationError, match="unavailable"):
+                        await renewals[0]
+                    request.assert_not_awaited()
+                else:
+                    release.set()
+                    assert await renewals[0] is assignment.secret
+                    request.assert_awaited_once()
+                    assert request.await_args.kwargs["registration"] is registration
+    finally:
+        await asyncio.gather(*(owner.shutdown() for owner in owners))
 
 
 async def test_heartbeat_failure_interrupts_waiting_for_tool_reply(journal) -> None:
@@ -657,6 +734,7 @@ async def test_tool_cancelled_while_history_holds_driver_is_not_sent(journal):
             caller.cancel()
             await asyncio.gather(caller, return_exceptions=True)
             release.set()
+            assert isinstance(await connection.receive_message(), Heartbeat)
             messages = [await connection.receive_message(), await connection.receive_message()]
             history = messages[0].payload
             assert len(history) == 1 and isinstance(history[0], ConversationResult)

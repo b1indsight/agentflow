@@ -12,6 +12,7 @@ from app.contracts.protocol.queries import ConversationResult
 from app.contracts.result_models import ResultPending
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker
+from app.controler.workers.recovery import RecoveryResult, WorkerRecovery
 from app.controler.workers.transport import serve_worker
 from app.domain.models import JobKind, JobState, WorkerStatus
 from app.persistence.console import ConsoleStore
@@ -22,7 +23,7 @@ from tests.fakes import ScriptedSocket, Socket
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.test_conversation_history import SESSION
 from tests.test_workflow_transactions import accepted_coding
-from tests.workspace_fixtures import report_settled
+from tests.workspace_fixtures import register_worker, report_settled
 
 pytestmark = pytest.mark.usefixtures("recording_resources")
 
@@ -54,27 +55,25 @@ def queued_coding(store):
 
 
 @pytest.mark.parametrize("across_pages", [False, True])
-async def test_registration_rejects_duplicate_job_before_reconciling_page(
-    server_runtime, across_pages
-):
+async def test_registration_rejects_duplicate_job_before_reconciling_page(server_runtime, across_pages):
     callbacks = worker_fixtures.server_callbacks(server_runtime(), "worker", "epoch")
-    registration = callbacks.registration
-    registration.reconcile = AsyncMock(return_value=[])
+    reconcile = callbacks.recovery.reconcile = AsyncMock()
+    callbacks.session.send = AsyncMock(return_value=True)
     callbacks.on_published()
     recovery = execution.RecoveryDescriptor(job_id=1, assignment_token="token", state="received")
     first = callbacks.register.model_copy(
         update={"inventory_complete": False, "recoveries": [recovery]}
     )
     if across_pages:
-        await registration.handle_page(first)
-        registration.reconcile.reset_mock()
+        await callbacks._handle_inventory_page(first)
+        reconcile.reset_mock()
         repeated = first.model_copy(update={"inventory": []})
     else:
         repeated = first.model_copy(update={"recoveries": [recovery, recovery]})
     with pytest.raises(ProtocolViolation, match="duplicate execution"):
-        await registration.handle_page(repeated)
-    registration.reconcile.assert_not_awaited()
-    assert not registration.ready
+        await callbacks._handle_inventory_page(repeated)
+    reconcile.assert_not_awaited()
+    assert not callbacks.registered
 
 
 @pytest.mark.parametrize("superseded", [False, True])
@@ -318,6 +317,44 @@ async def test_gateway_disconnect_policy(
     )
 
 
+@pytest.mark.parametrize("cause", ["control", "archive"])
+async def test_reconnect_retires_unstarted_job_without_worker_ack(store, server_runtime, cause):
+    flow = store.flows.create_flow("owner/repo", 1, None)
+    enqueue_job(store, flow.id, JobKind.INITIAL)
+    register_worker(store, "worker", repo=flow.repo, epoch="epoch")
+    job = required(store.assignments.assign_job("worker", "token", "epoch"))
+    runtime = server_runtime()
+    recovery = worker_fixtures.server_callbacks(runtime, "worker", "epoch").recovery
+    if cause == "control":
+        terminal = execution.Failed(job_id=job.id, assignment_token="token", error="preparation failed")
+        with store.transaction() as tx:
+            tx.lock_workflow(flow.id)
+            tx.lock_job(job.id)
+            tx.jobs.record_control_result(job.id, terminal, terminal.error)
+
+    assert [e.job_id for e in recovery.build_ledger().entries] == [job.id]
+    if cause == "archive":
+        runtime.service.cancel(required(store.flows.get_flow(flow.id)))
+        batch = await recovery.reconcile([], final=True)
+    else:
+        # A restart can separate writing the failure receipt from applying it.
+        await recovery.reconcile([], final=True)
+        due = store.now() + recovery.interval
+        assert recovery.reconcile_due(due).entries[0].result is RecoveryResult.RETAINED
+        pending = required(store.jobs.get_job(job.id))
+        assert pending.result_received_at is not None and pending.result_applied_at is None
+        assert pending.started_at is None and pending.state is JobState.RUNNING
+        await runtime.results.recover_pending_results()
+        assert required(store.jobs.get_job(job.id)).result_applied_at is not None
+        batch = recovery.reconcile_due(due + recovery.interval)
+
+    assert required(store.jobs.get_job(job.id)).state is JobState.FAILED
+    assert all(w.current_job_id != job.id for w in store.workers.list_workspaces("worker"))
+    assert [e.result for e in batch.entries] == [RecoveryResult.RETIRED]
+    assert not recovery.pending()
+    assert not recovery.build_ledger().entries
+
+
 async def test_gateway_resumes_started_assignment_under_a_new_epoch(store, server_runtime):
     job, _ = accepted_coding(store, receive=False)
     registration = worker_fixtures.recovery_registration(
@@ -336,7 +373,7 @@ async def test_gateway_resumes_started_assignment_under_a_new_epoch(store, serve
     socket = ScriptedSocket(worker_id="worker-a", registration=registration, script=script)
     await worker_fixtures.serve_socket(server_runtime(), socket, worker_id="worker-a")
     resumed = socket.registered_message()
-    assert len(resumed.recoveries) == 1 and resumed.recoveries[0].action == "resume"
+    assert not resumed.recoveries
     worker, = store.workers.list_workers()
     assert worker.connection_epoch == resumed.connection_epoch != "epoch-a"
     persisted = required(store.jobs.get_job(job.id))
@@ -366,6 +403,26 @@ async def test_transport_checks_actual_first_message_before_session_dispatch(fir
     assert socket.accepted and socket.closed == 1008 and len(socket.sent) == 1
     error = messages.parse_server_message(socket.sent[0])
     assert isinstance(error, messages.ProtocolError) and error.code == code
+
+
+async def test_failed_ledger_build_disconnects_published_worker(store, server_runtime, monkeypatch):
+    # Snapshot reads can fail after worker_connected commits but before the first Registered reply.
+    runtime = server_runtime()
+    socket = ScriptedSocket()
+
+    def fail_snapshot(recovery):
+        worker, = store.workers.list_workers()
+        assert worker.status is WorkerStatus.ONLINE
+        raise RuntimeError("ledger snapshot failed")
+
+    monkeypatch.setattr(WorkerRecovery, "build_ledger", fail_snapshot)
+    with pytest.raises(RuntimeError, match="ledger snapshot failed"):
+        await worker_fixtures.serve_socket(runtime, socket, worker_id="worker-1")
+
+    worker, = store.workers.list_workers()
+    assert worker.status is WorkerStatus.OFFLINE
+    assert runtime.gateway.get("worker-1") is None
+    assert not socket.registered.is_set()
 
 
 @pytest.mark.parametrize("failure", ["disconnected", "runtime", "database", "cancel", "sealed"])
@@ -665,8 +722,7 @@ async def test_registration_only_answers_actual_committed_acceptance(
         assert responses[0].reply_to == accept.message_id
     assert (required(store.jobs.get_job(job.id)).result_applied_at is not None) == committed
     reg = socket.registered_message()
-    assert len(reg.recoveries) == 1
-    assert reg.recoveries[0].action == "replay"
+    assert not reg.recoveries
     assert reg.ready is last_page
     assert socket.closed == (1013 if with_accept and not committed else 1000)
 

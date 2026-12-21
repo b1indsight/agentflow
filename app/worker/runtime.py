@@ -237,6 +237,7 @@ class WorkerRuntime:
         self._changed = asyncio.Event()
         self._initialized = False
         self.gateway = Gateway[ServerMessageUnion, WorkerMessageUnion]()
+        self._ready_or_closed = asyncio.Event()
         self._connected = False
         self._registrations = 0
 
@@ -514,16 +515,26 @@ class WorkerRuntime:
         """Use only the live execution and connection; a failed renewal is never replayed."""
         registration = self.gateway.get("server")
         execution = self.executions.get(assignment.flow_id)
-        if (not self._connected or registration is None or execution is None
-                or execution.lease() is not assignment):
+        if registration is None or execution is None or execution.lease() is not assignment:
             raise VcsVerificationError("capability", "push credential renewal unavailable")
         call = RenewPushCredential(
             **call_header(), method="worker.renew_push_credential",
             arguments=ExecutionIdentity(job_id=assignment.job_id, assignment_token=assignment.assignment_token),
         )
         try:
+            # Share the renewal deadline with any remaining reconnect writes.
+            timeout = 25.0
+            if not self._connected:
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + timeout
+                async with asyncio.timeout_at(deadline):
+                    await self._ready_or_closed.wait()
+                timeout = deadline - loop.time()
+                if (timeout <= 0 or not self._connected or self.gateway.get("server") is not registration
+                        or execution.lease() is not assignment):
+                    raise SessionClosed("renewal connection or execution expired")
             response = await self._request_server(
-                call, RenewPushCredentialResult, timeout=25.0, registration=registration,
+                call, RenewPushCredentialResult, timeout=timeout, registration=registration,
             )
         except (TimeoutError, SessionClosed, ReplyRejected):
             raise VcsVerificationError("capability", "push credential renewal unavailable") from None
@@ -782,6 +793,9 @@ class WorkerRuntime:
 
     def _set_connected(self, connected: bool) -> None:
         self._connected = connected
+        self._ready_or_closed.set()
+        if not connected:
+            self._ready_or_closed = asyncio.Event()
 
     async def run(self, transport: Transport | None = None) -> None:
         """Serve one supplied connection, or reconnect over the configured WebSocket until stopped."""
@@ -857,7 +871,7 @@ class WorkerRuntime:
     def stop(self) -> None:
         """Request shutdown from the worker's event loop; await run() to finish cleanup."""
         self._shutdown_requested.set()
-        self._connected = False
+        self._set_connected(False)
         self.gateway.seal()
         if self._connection_task is not None and not self._connection_task.cancelling():
             self._connection_task.cancel()

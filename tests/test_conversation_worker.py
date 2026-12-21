@@ -264,7 +264,7 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
 
 
 @pytest.mark.parametrize("conflict", [False, True])
-async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(tmp_path, conflict):
+async def test_ready_triggers_terminal_replay_without_decision_and_fences_ack_epoch(tmp_path, conflict):
     # Registration carries only evidence. Neither receipt ACK nor history permits replay.
     work = assignment_args()
     state = ExecutionState(tmp_path, 3)
@@ -294,9 +294,7 @@ async def test_recovery_decision_precedes_terminal_replay_and_fences_ack_epoch(t
         assert response.payload[0].reply_to == barrier.message_id
         journal = state.load()
         assert journal is not None and not journal.acknowledged and not client._connected
-        await connection.incoming.put(registered("new", recovery=execution.RecoveryDecision(
-            job_id=work.job_id, assignment_token=work.assignment_token, action="replay",
-        )).model_dump_json())
+        await connection.incoming.put(registered("new").model_dump_json())
         replay = await connection.receive_message()
         result, acceptance = replay.payload
         assert isinstance(result, execution.ExecuteResult) and result.terminal() == terminal

@@ -4,6 +4,7 @@ import asyncio
 import hmac
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from datetime import timedelta
 
 from loguru import logger
 
@@ -16,6 +17,7 @@ from app.contracts.protocol.common import (
     ToolResult,
     ValidationErrorResult,
     call_header,
+    message_header,
     result_header,
 )
 from app.contracts.protocol.execution import (
@@ -26,8 +28,6 @@ from app.contracts.protocol.execution import (
     ExecuteResult,
     Failed,
     MissingExecution,
-    RecoveryDecision,
-    RecoveryDescriptor,
     RecoveryRejected,
     RecoveryRejectedArguments,
     ResultAcceptance,
@@ -43,6 +43,7 @@ from app.contracts.protocol.execution import (
     execution_call_id,
     stop_call_id,
     stop_receipt_id,
+    terminal_digest,
     terminal_id,
 )
 from app.contracts.protocol.inference import InferenceRequest, InferenceResult
@@ -51,6 +52,7 @@ from app.contracts.protocol.messages import (
     Inventory,
     InventoryPage,
     Register,
+    Registered,
     ServerMessage,
     ServerMessageUnion,
     ServerPayload,
@@ -63,6 +65,12 @@ from app.contracts.validation import HeartbeatHeaders, RejectedMessage
 from app.controler.workers.dispatch_queue import DispatchQueue, Execution, SessionArchiveCall
 from app.controler.workers.inference import WorkerInferenceSlot
 from app.controler.workers.provisioning import WorkspaceProvisioning
+from app.controler.workers.recovery import (
+    RecoveryResult,
+    RecoveryTransport,
+    RecoveryUpdate,
+    WorkerRecovery,
+)
 from app.controler.workers.registration import WorkerRegistration
 from app.controler.workers.replies import CriticalReplies
 from app.controler.workers.session_archives import SessionArchives
@@ -75,6 +83,7 @@ from app.persistence.database import Database
 from app.persistence.jobs import JobStore
 from app.persistence.session_archives import SessionArchiveStore
 from app.persistence.stops import StopIntent, StopStore
+from app.persistence.workers import WorkerStore
 from app.plugins import emit_hook
 from app.telemetry.metrics import Metrics
 
@@ -111,10 +120,18 @@ class ServerCallbacks:
         self.session.drain_timeout = heartbeat_timeout
         self.poll_interval = poll_interval
         self.heartbeat_interval = heartbeat_interval
-        self.registration = WorkerRegistration(
-            database, worker_id, register, self.epoch, heartbeat_interval,
-            self._reconcile_reported_executions, self._reject_missing_journal,
+        workers = WorkerStore(database)
+        self.recovery = WorkerRecovery(
+            worker_id, self.epoch, self.jobs, self.stops, self.assignments, self.dispatch, metrics,
+            workers=workers, now=database.now, interval=timedelta(seconds=poll_interval),
+            verify_stored_result=self._verify_stored_result,
+            transport=RecoveryTransport(
+                begin_stop=self._begin_stop,
+                reject=self._send_recovery_rejection,
+                expect_result=self._expect_recovered_result,
+            ),
         )
+        self.registration = WorkerRegistration(worker_id, register, self.epoch, workers)
         self.protocol = ServerProtocol(session, worker_id, retryable=ResultPending)
         self.replies = CriticalReplies(session.send_payload)
         self._unmatched_error_logged = False
@@ -192,34 +209,26 @@ class ServerCallbacks:
         self.registration.publish()
 
     async def on_opened(self) -> None:
+        # Gateway installs the disconnect hook after publication, before this first snapshot.
+        self.recovery.build_ledger()
         await self._handle_inventory_page(self.register)
 
     async def _handle_inventory_page(self, page: InventoryPage) -> None:
-        reply = await self.registration.handle_page(page)
-        if reply is not None:
-            if reply.ready:
-                self.session.set_receive_timeout(None)
-            await self.session.send(reply)
+        self.registration.record_page(page)
+        if self.registered:
+            return  # Live workspace updates do not reopen registration.
 
-    async def _reconcile_reported_executions(self, recoveries: list[RecoveryDescriptor]) -> list[RecoveryDecision]:
-        """Resume stop handshakes before considering a reported execution for recovery."""
-        if not recoveries:
-            return []
+        await self.recovery.reconcile(page.recoveries, final=False)
+        if page.inventory_complete:
+            self.registration.validate_inventory()
+            await self.recovery.reconcile([], final=True)
+            self.registration.mark_ready()
+            self.session.set_receive_timeout(None)
 
-        decisions: list[RecoveryDecision] = []
-        pending = {intent.job_id: intent for intent in self.stops.pending_for_worker(self.worker_id)}
-        for recovery in recoveries:
-            stop = pending.get(recovery.job_id)
-            if stop is None and recovery.stop_request_id is not None:
-                stop = self.stops.receipt_request(self.worker_id, recovery.stop_request_id)
-            if stop is not None:
-                await self._begin_stop(stop)
-                continue
-
-            decision = await self._recover(recovery)
-            if decision is not None:
-                decisions.append(decision)
-        return decisions
+        await self.session.send(Registered(
+            **message_header(self.epoch), control="registered", payload=[],
+            recoveries=[], ready=self.registered, heartbeat_interval=self.heartbeat_interval,
+        ))
 
     async def _claim_executions(self) -> None:
         if self.registered and self.register.execute:
@@ -262,6 +271,9 @@ class ServerCallbacks:
                 self.dispatch.remove(entry)
                 self.assignments.requeue_assignment(entry.job_id, self.worker_id, entry.token, self.epoch)
         self.dispatch.stopping(intent)
+        self.recovery.update(RecoveryUpdate(
+            self.epoch, intent.job_id, intent.assignment_token, "stopping", intent.request_id,
+        ))
         await self.coordinator.close_claims(self.worker_id, self.epoch, flow_id=intent.flow_id)
         fence = intent.fence()
         stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
@@ -278,12 +290,14 @@ class ServerCallbacks:
         if not self.registered:
             self.session.set_receive_timeout(self.heartbeat_timeout)
             return None
+        for entry in self.recovery.reconcile_due(self.database.now()).entries:
+            if (entry.result in (RecoveryResult.REQUEUED, RecoveryResult.RETIRED)
+                    and entry.report is not None and entry.report.state == "received"):
+                await self._send_recovery_rejection(entry.job_id, "unstarted assignment abandoned")
         for message in self.dispatch.pending_skills():
             await self._send(message)
 
-        for stop in self.stops.pending_for_worker(self.worker_id):
-            if not self._awaiting_start(stop.job_id, stop.assignment_token):
-                await self._begin_stop(stop)
+        await self._check_stops()
         if await self._dispatch_one():
             self.session.wake()
 
@@ -374,6 +388,11 @@ class ServerCallbacks:
             and all(isinstance(item, ValidationErrorResult) for item in message.payload)
         )
         refresh = False
+        if (isinstance(message, Heartbeat) and message.connection_epoch == self.epoch and self.registered
+                and not self.matches_current(message.job_id, message.assignment_token)
+                and not self.inference_slot.matches_heartbeat(message)):
+            await self._check_stops()
+            self.recovery.synchronize(message.job_id, message.assignment_token)
         if not stale_errors and not self._validate_control(message):
             refresh = self.should_refresh_deadline(message)
             await self.on_message(message)
@@ -407,12 +426,17 @@ class ServerCallbacks:
             return  # Independent queries need no Started and cannot initiate execution effects.
         if self._awaiting_start(*execution) and not isinstance(item, Started):
             raise ProtocolViolation("assignment must be acknowledged with Started")
+        await self._check_stops()
+
+    async def _check_stops(self) -> None:
         for stop in self.stops.pending_for_worker(self.worker_id):
             if not self._awaiting_start(stop.job_id, stop.assignment_token):
                 await self._begin_stop(stop)
 
     async def on_session_started(self, item: SessionStarted, message: WorkerMessageUnion) -> None:
         args = item.arguments
+        if self.registered:
+            self.recovery.synchronize(args.job_id, args.assignment_token)
         if self.matches_current(args.job_id, args.assignment_token) and not self.is_stopping(args.job_id):
             self.assignments.observe_session(
                 args.job_id, self.worker_id, args.assignment_token, self.epoch, args.session_id,
@@ -432,6 +456,7 @@ class ServerCallbacks:
             raise ProtocolViolation("assignment is no longer active")
         self.coordinator.mark_started(job, self.worker_id)
         entry.awaiting_start = False
+        self.recovery.update(RecoveryUpdate(self.epoch, job_id, item.arguments.assignment_token, "started"))
 
     async def on_result(self, item: ExecuteResult, message: WorkerMessageUnion) -> None:
         if self.is_stopping(item.job_id):
@@ -441,6 +466,8 @@ class ServerCallbacks:
             item.job_id, item.assignment_token
         ) or item.message_id != terminal_id(terminal):
             raise ProtocolViolation("terminal has invalid execution/result identity")
+        if self.registered and not self.is_stopping(item.job_id):
+            self.recovery.synchronize(item.job_id, item.assignment_token, digest=terminal_digest(terminal))
         job = self.jobs.get_job(item.job_id)
         if (
             job is None
@@ -458,6 +485,7 @@ class ServerCallbacks:
         )
         if receipt in {"conflict", "rejected"}:
             raise ProtocolViolation("result conflicts with persisted assignment facts")
+        self.recovery.update(RecoveryUpdate(self.epoch, job.id, item.assignment_token, "result_received"))
         if receipt != "applied":
             if job.kind is JobKind.CODING and item.agent_usage and job.result_digest is None:
                 assert job.attempt_id is not None
@@ -474,14 +502,21 @@ class ServerCallbacks:
             self.validate_active(job.id, item.arguments.assignment_token)
             return
         if job.result_applied_at is None:
+            if job.result_digest is not None and self.registered:
+                self.recovery.synchronize(job.id, item.arguments.assignment_token, digest=job.result_digest)
             if not self.matches_current(job.id, item.arguments.assignment_token):
                 raise ProtocolViolation("unapplied result is not the current assignment")
             await self.results.apply(job.id)
             if self.is_stopping(job.id):
                 return
-        if await self._accept_result(item) and self.matches_current(job.id, item.arguments.assignment_token):
+        if not await self._accept_result(item):
+            return
+        self.recovery.update(RecoveryUpdate(
+            self.epoch, job.id, item.arguments.assignment_token, "result_confirmed",
+        ))
+        entry = self.dispatch.executions.get((job.id, item.arguments.assignment_token))
+        if entry is not None and entry.inputs is None:
             self.routes.forget_reply(execution_call_id(job.id, item.arguments.assignment_token))
-            entry = self.dispatch.executions[job.id, item.arguments.assignment_token]
             if entry.stop is None:
                 self.dispatch.remove(entry)
             else:
@@ -506,6 +541,9 @@ class ServerCallbacks:
         ):
             raise ProtocolViolation("stop blocked: receipt or external effects not converged")
         if isinstance(receipt, MissingExecution):
+            self.recovery.update(RecoveryUpdate(
+                self.epoch, receipt.job_id, receipt.assignment_token, "stop_confirmed", receipt.request_id,
+            ))
             # No writer journal exists to acknowledge in a second exchange.
             self.routes.forget_reply(item.reply_to)
             if self.matches_current(receipt.job_id, receipt.assignment_token):
@@ -538,6 +576,9 @@ class ServerCallbacks:
                 **result_header(item.message_id), method="server.accept_stop", result=fence
             )
         ):
+            self.recovery.update(RecoveryUpdate(
+                self.epoch, fence.job_id, fence.assignment_token, "stop_confirmed", fence.request_id,
+            ))
             if self.matches_current(fence.job_id, fence.assignment_token):
                 self.routes.forget_reply(execution_call_id(fence.job_id, fence.assignment_token))
             self.routes.forget_reply(stop_call_id(fence))
@@ -611,6 +652,7 @@ class ServerCallbacks:
         return respond
 
     def on_closed(self) -> None:
+        self.recovery.clear()
         self.registration.close(self.protocol.disconnect_reason)
 
     async def _send(self, item: ServerPayload) -> bool:
@@ -688,86 +730,8 @@ class ServerCallbacks:
             ),
         ))
 
-    def _replay_applied_result(self, job: Job, token: str) -> RecoveryDecision:
-        self._verify_stored_result(job.id, token)
-        if self.metrics is not None:
-            self.metrics.replays.inc()
-        logger.bind(
-            event="job_result",
-            reason_code="ok",
-            job_id=job.id,
-            flow_id=job.flow_id,
-            worker_id=self.worker_id,
-            epoch=self.epoch,
-        ).info("")
-        self.dispatch.add(job)
-        return RecoveryDecision(job_id=job.id, assignment_token=token, action="replay")
-
-    async def _recover(self, recovery: RecoveryDescriptor) -> RecoveryDecision | None:
-        """Reconcile one journal entry. Only resume and replay go in the registration reply."""
-        job = self.jobs.get_job(recovery.job_id)
-        if (
-            job is None
-            or not job.uses_workspace
-            or job.assigned_worker_id != self.worker_id
-            or job.assignment_token != recovery.assignment_token
-        ):
-            await self._send_recovery_rejection(recovery.job_id, "assignment fence expired")
-            return None
-        if (
-            job.result_digest is not None
-            and recovery.result_digest is not None
-            and job.result_digest != recovery.result_digest
-        ):
-            await self._send_recovery_rejection(job.id, "recovery result conflicts with persisted digest")
-            return None
-
-        if (
-            job.result_applied_at is not None
-            and job.result_digest is not None
-            and recovery.result_digest == job.result_digest
-            and job.state in (JobState.DONE, JobState.FAILED)
-        ):
-            return self._replay_applied_result(job, recovery.assignment_token)
-
-        if recovery.state == "received":
-            requeued = self.assignments.requeue_assignment(
-                job.id, self.worker_id, recovery.assignment_token, self.epoch
-            )
-            retired_unstarted = (job.state in {JobState.DONE, JobState.FAILED}
-                                 and job.started_at is None and job.dispatch_authorized_at is None)
-            if not requeued and not retired_unstarted:
-                logger.warning("retaining dispatched job {} with incomplete start evidence", job.id)
-                return None
-
-            await self._send_recovery_rejection(job.id, "unstarted assignment abandoned")
-            return None
-
-        if recovery.state == "started" and not recovery.executor_active:
-            logger.warning("retaining job {}: original executor exit cannot be confirmed", job.id)
-            return None
-        if not self.assignments.resume_assignment(
-            job.id, self.worker_id, recovery.assignment_token, self.epoch
-        ):
-            await self._send_recovery_rejection(job.id, "assignment can no longer be resumed")
-            return None
-
-        self.dispatch.add(job)
+    def _expect_recovered_result(self, job_id: int, token: str) -> None:
         self.routes.expect_reply(
-            ToolCall(**call_header(execution_call_id(job.id, recovery.assignment_token)), method="worker.execute"),
+            ToolCall(**call_header(execution_call_id(job_id, token)), method="worker.execute"),
             ExecuteResult, self.on_result,
         )
-        return RecoveryDecision(
-            job_id=job.id, assignment_token=recovery.assignment_token,
-            action="replay" if recovery.state in {"succeeded", "failed"} else "resume",
-        )
-
-    async def _reject_missing_journal(self, job_id: int) -> None:
-        job = self.jobs.get_job(job_id)
-        if job is None or job.assignment_token is None:
-            return
-        if job.started_at is None and self.assignments.requeue_assignment(
-            job.id, self.worker_id, job.assignment_token, self.epoch
-        ):
-            return
-        logger.warning("retaining workspace for job {}: original journal is missing", job.id)

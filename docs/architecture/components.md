@@ -118,10 +118,18 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 1. **领取。** 控制端轮询时调用 [`AssignmentStore.assign_job(worker_id, token, connection_epoch, slot=…)`](../../app/persistence/assignments.py)。三个身份参数分别表示哪台机器、哪次分配、哪条连接。`execute` 选一份可写工作区并沿用原 Flow 的绑定（依次承接 `INITIAL`、`ASK` 和 `CODING`）；`infer` 选推理位置，不占仓库。返回 `None` 表示本次没有领到匹配的工作；返回 `Job` 只意味着分配已记录。
 2. **准备与授权。** [`JobCoordinator.initialize_execution`](../../app/controler/workflow/coordinator.py)用该 Job 和同一组身份准备任务、模型设置和临时授权：`ASK` 读取工具模型设置且不签发 GitHub 推送令牌，`CODING` 读取编码模型设置并签发推送令牌。成功返回 `ExecutionInputs`，与 Job 一起入队；也可能返回 `JobState`，此时连接处理器应重新排队或结束这次准备，不能把状态值发给编码器。即便准备成功，发送前仍须经过 [`StopStore.authorize_dispatch` 的调用点](../../app/controler/workers/callbacks.py)：准备期间收到的取消，不能因为参数已经组装好就被忽略。
-3. **执行。** [`WorkerStateCallbacks.on_execute`](../../app/worker/transport/state.py#L366)核对连接已就绪、调用编号与分配凭据匹配，再交给本机执行对象。重复送达且已越过接收阶段的分配不会再启动编码器。执行器按日志里的完整绑定调用 [`RepositoryWorkspaces.get`](../../app/worker/workspace/workspaces.py)。只有 INITIAL 可以准备目录，仓库对齐并完成常驻 Skill 安装后才会返回 [`Workspace`](../../app/worker/workspace/workspace.py)。ASK 和 CODING 直接使用已准备好的目录。旧对象在位置换代后无法再读取或修改该目录。
+3. **执行。** [`WorkerStateCallbacks.on_execute`](../../app/worker/transport/state.py)核对连接已就绪、调用编号与分配凭据匹配，再交给本机执行对象。重复送达且已越过接收阶段的分配不会再启动编码器。执行器按日志里的完整绑定调用 [`RepositoryWorkspaces.get`](../../app/worker/workspace/workspaces.py)。只有 INITIAL 可以准备目录，仓库对齐并完成常驻 Skill 安装后才会返回 [`Workspace`](../../app/worker/workspace/workspace.py)。ASK 和 CODING 直接使用已准备好的目录。旧对象在位置换代后无法再读取或修改该目录。
 4. **调用编码后端。** [`WorkerExecutor.execute`](../../app/worker/execution/executor.py)接收有类型的任务、可选临时授权和工具调用接口，返回对应的 `ExecutionResult`。`ASK` 在工作区只读运行并核验仓库洁净与 HEAD 未移动；首轮编码与修订分别走自己的核验路径。合并后由[停止回执](../../app/persistence/stops.py)和结果记录决定何时释放工作区。[会话归档](../../app/worker/agents/amp/archive.py)单独处理 Amp 对话。[`CodingAgent.start` 和 `resume`](../../app/worker/agents/base.py)只在调用方指定的目录运行后端；后者还需要明确的会话 ID。它们返回编码进程的结果，解释最终 JSON 是否满足业务契约仍是执行器的责任。
 
 推理调用者看到的是另一种返回语义。[`JobInference.infer(task)`](../../app/controler/workflow/inference.py)先查找或登记对应的持久推理 Job。若仍在排队或执行，它唤醒调度并抛出带 Job ID 的 `InferencePending`，让扫描器先处理其他批次；下次以同一请求回来，可读到保存的 `InferenceOutput`。失败则携带已有失败分类，不把重扫一轮当作重新获得一份推理预算。
+
+### Worker 重连后，谁决定如何接回执行？
+
+[ServerCallbacks](../../app/controler/workers/callbacks.py#L115) 为同一连接分别装配 [WorkerRegistration](../../app/controler/workers/registration.py) 和 [WorkerRecovery](../../app/controler/workers/recovery.py)，两者共享同一个 `WorkerStore`。注册层负责库存分页、跨页查重、默认工作区校验和就绪发布。`ServerCallbacks` 在注册层记录每页库存后，将执行记录交给恢复组件。末页先验证默认工作区，再核对缺失日志，最后发布就绪并发送注册回复。注册回复的 `recoveries` 为空，逐项的 `RecoveryResult` 留在控制端。
+
+[WorkerStateCallbacks](../../app/worker/transport/state.py) 收到注册成功回复后核对原分配令牌和当前日志，先发送各执行器的心跳和待确认结果，再开放凭据续期等业务请求。控制端在首条有效消息到达时调用 `WorkerRecovery.synchronize`，优先处理停止，按持久化证据接回原执行或核验已应用结果。[派发队列](../../app/controler/workers/dispatch_queue.py)为等待首条心跳或结果补传的 Flow 保留队列位置，阻止当前连接抢先接收同一 Flow 的推理，其他符合条件的 Worker 仍可接收该推理。保留位置不授予执行权限。两端需协调升级，旧 Worker 会等待逐项许可。
+
+[Gateway 安装断线清理回调](../../app/communication/gateway.py#L60-L67)后，`ServerCallbacks.on_opened` 在首批上报前建账。每份账单对应一个 Worker 和连接 epoch，以 Job ID 和分配 token 区分每次分配。`ServerCallbacks` 通过 `RecoveryTransport` 提供停止握手、拒绝消息和结果路由。消息校验通过后直接调用 `update`，轮询时调用 `reconcile_due`。即使建账失败，`on_closed` 也会清空对账单并通知注册层按 epoch 处理断线。[AssignmentStore](../../app/persistence/assignments.py) 继续在事务中裁决重排和恢复，后台扫描负责超时处理。见[重连流程](../feature-walkthroughs/recovery.md)。
 
 ### 一个 Flow 为什么在首轮编码前先跑 `INITIAL` 和 `ASK`？
 
@@ -135,7 +143,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 只读的 [`search`](../../app/controler/workers/flow/service.py) 则从活跃首轮分配推导允许搜索的仓库，返回一页结果或错误；它不会完成交付。**执行终态**由 [`ExecutionState.complete`](../../app/worker/state/execution.py#L123) 把编码结果或异常连同 Job ID 和分配凭据写入本地日志。**业务结果**由控制端依据已接收终态处理；若没有这最后一步，不能据工具回复或本机日志宣布 PR 已经出现。
 
-细看最后一步：[`ServerCallbacks.on_result`](../../app/controler/workers/callbacks.py#L436)核对回复属于哪次执行，调用 [`AssignmentStore.record_assignment_result`](../../app/persistence/assignments.py#L490)。相同摘要重传得到 `pending` 或 `applied`，取决于是否已经处理；同一分配交回不同摘要得到 `conflict`，不覆盖旧结果。接下来 [`ResultApplication.apply(job_id)`](../../app/controler/workflow/results.py#L133)提交本地变化，或让未完成的远端操作留待恢复。已处理的 Job 返回保存的 `JobState`；仍须等待时抛出 `ResultPending`。恢复循环继续处理**这个 Job ID**，不会创建第二个编码任务。
+细看最后一步：[`ServerCallbacks.on_result`](../../app/controler/workers/callbacks.py#L434)核对回复属于哪次执行，调用 [`AssignmentStore.record_assignment_result`](../../app/persistence/assignments.py#L490)。相同摘要重传得到 `pending` 或 `applied`，取决于是否已经处理；同一分配交回不同摘要得到 `conflict`，不覆盖旧结果。接下来 [`ResultApplication.apply(job_id)`](../../app/controler/workflow/results.py#L133)提交本地变化，或让未完成的远端操作留待恢复。已处理的 Job 返回保存的 `JobState`；仍须等待时抛出 `ResultPending`。恢复循环继续处理**这个 Job ID**，不会创建第二个编码任务。
 
 **准备开 PR 以后，有三种不同的现场。** 可先看编码结果，再看控制端还缺哪种 GitHub 回执：
 

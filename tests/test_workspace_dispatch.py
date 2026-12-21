@@ -147,7 +147,11 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
             worker_task = asyncio.create_task(worker._serve_connection(worker_transport))
             await wait_until(lambda: worker._connected)
             callbacks = state["callbacks"]
-            assert callbacks is not None and {job_id for job_id, _ in callbacks.dispatch.executions} == initial
+            assert callbacks is not None
+            # Ready permits the first heartbeats. Each installs its own route on arrival.
+            await wait_until(lambda: not callbacks.recovery.pending())
+            assert {job_id for (job_id, token) in callbacks.dispatch.executions
+                    if callbacks.matches_current(job_id, token)} == initial
             assert all(journal_json(worker.executions[flow].state) == raw for flow, raw in before.items())
             for execution in worker.executions.values():
                 assert worker.receive(execution.state.assignment) is execution

@@ -1,9 +1,11 @@
 """PostgreSQL merge archival, original stop fences, and atomic resource release."""
 
 from datetime import timedelta
+from unittest.mock import AsyncMock
 
 import pytest
 
+from app.communication.dispatch import Dispatcher
 from app.contracts.protocol.execution import (
     ExecutionStopped,
     RecoveryDescriptor,
@@ -133,13 +135,18 @@ async def test_merged_coding_process_without_exit_proof_cannot_unlock_archive(st
     runtime = server_runtime()
     handler = server_callbacks(runtime, "worker-a", "restart")
     register_worker(store, "worker-a", repo=flow.repo, epoch="restart")
-    if journal == "missing":
-        await handler._reject_missing_journal(old.id)
-    else:
-        assert await handler._recover(RecoveryDescriptor(
-            job_id=old.id, assignment_token=old.assignment_token,
-            state="started", executor_active=False,
-        )) is None
+    handler.bind(Dispatcher())
+    handler._send = AsyncMock(return_value=True)
+    reports = [] if journal == "missing" else [RecoveryDescriptor(
+        job_id=old.id, assignment_token=old.assignment_token, state="started", executor_active=False,
+    )]
+    handler.recovery.build_ledger()
+    await handler.recovery.reconcile(reports, final=True)
+    pending, = handler.recovery.pending()
+    assert pending.job_id == old.id and pending.request_id is not None
+    if reports:
+        assert handler.is_stopping(old.id)
+        handler._send.assert_awaited_once()
     assert store.jobs.get_job(old.id).state is JobState.RUNNING
     assert store.jobs.get_job(old.id).result_received_at is None
     assert store.flows.get_flow_execution(flow.id).released_at is None
