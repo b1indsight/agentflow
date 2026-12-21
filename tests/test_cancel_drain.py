@@ -4,6 +4,7 @@ import pytest
 
 from app.contracts.protocol.execution import ExecutionStopped, Failed
 from app.contracts.result_models import EffectState, PullRequestEffect, ResultPlan
+from app.controler.workflow.creation import FlowService
 from app.controler.workflow.effects import ResultEffects
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.github import PullRequest
@@ -291,7 +292,12 @@ async def test_cancelled_creation_persists_pr_identity_and_merge_before_stop(
     record = store.results.claim(job.id, "sender")
     store.results.mark_dispatched(record)
     store.results.finish(record, EffectState.UNCERTAIN, error="lost response", delay=0)
+    dependent = FlowService(store.database).create_flow(
+        flow.repo, None, flow.installation_id, task_content="wait for PR", depends_on=[flow.id],
+    )
     service.cancel(flow)
+    assert store.flows.get_flow(flow.id).state is FlowState.FINALIZING
+    assert store.flows.get_flow(dependent.id).state is FlowState.ARCHIVED
     remote = PullRequest(
         title="PR",
         body="",
@@ -327,6 +333,7 @@ async def test_cancelled_creation_persists_pr_identity_and_merge_before_stop(
         is None
     )
     assert observed == ([FlowState.ARCHIVED] if remote_state == "merged" else [])
+    assert store.flows.get_flow(dependent.id).archive_reason is ArchiveReason.ABANDONED
     recovered = store.attempts.get_delivery(flow.id)
     assert recovered.pr_number == 17 and recovered.state is DeliveryState(remote_state)
     assert recovered.merge_commit_sha == remote.merge_commit_sha

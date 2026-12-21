@@ -115,9 +115,13 @@ class EventRouter:
         ):
             self.webhook_store.record_event(delivery_id, event_type, flow.id if flow else None, payload)
             return
+        sender = (payload.get("sender") or {}).get("login", "")
+        authorized = sender in self.settings.allowlist and sender == author.get("login")
         body = item.get("body") or ""
         if conversation and action == "created" and body.strip() == "/flow stop":
             if not self.webhook_store.record_event(delivery_id, event_type, flow.id, payload):
+                return
+            if not authorized:
                 return
             # A shared Issue command needs the same creation boundary as ordinary feedback.
             cutoff = self.reviews.issue_comment_cutoff(flow) if number == flow.issue_number else None
@@ -130,8 +134,6 @@ class EventRouter:
                     return
             self.service.cancel(flow)
             return
-        sender = (payload.get("sender") or {}).get("login", "")
-        authorized = sender in self.settings.allowlist and sender == author.get("login")
         signal: Literal["discussion", "request_changes"] = "discussion"
         deleted = action in {"deleted", "dismissed"} or (review and item.get("state") == "approved")
         if authorized and review and action == "submitted" and item.get("state") == "changes_requested":

@@ -204,6 +204,8 @@ class FlowToolService:
         command = request.command
         with self.database.transaction() as tx:
             caller, _ = self._require_source(tx, request, worker_id, connection_epoch)
+            if command.depends_on:
+                tx.lock_start_graph(caller.repo, caller.installation_id, exclusive=False)
             tx.lock_workflow(caller.id, share_flow_id=fork[1].flow_id if fork else None)
             caller, job = self._require_source(tx, request, worker_id, connection_epoch)
             backend = None
