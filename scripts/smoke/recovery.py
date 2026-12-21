@@ -151,7 +151,7 @@ def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
         default = next(item for item in inventory if item.repository is None)
         store.workers.worker_connected(
             'fixture-worker', PROTOCOL_VERSION, 'fixture-epoch',
-            workspace=default.workspace, repo_workspace_limit=pool.limit, coding_agent='codex',
+            workspace=default.workspace, repo_workspace_limit=pool.limit, execution_limit=10, coding_agent='codex',
         )
         for item in inventory:
             if not store.workers.report_workspace('fixture-worker', 'fixture-epoch', item):

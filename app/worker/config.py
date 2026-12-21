@@ -31,6 +31,7 @@ class WorkerSettings(BaseSettings):
     worker_status_path: Path | None = None
     worker_root: Path = Field(default_factory=lambda: Path("~/.agentflow/workers") / str(uuid4()))
     worker_repo_workspace_limit: int = Field(default=2, ge=1)
+    worker_execution_limit: int = Field(default=10, ge=1)
     allowed_coding_agents: tuple[CodingBackend, ...] = Field(default=("codex", "codex-app-server"), min_length=1)
     codex_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
     agy_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)

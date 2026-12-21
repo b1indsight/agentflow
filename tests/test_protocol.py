@@ -361,7 +361,7 @@ def test_register_recovery_and_registered_decisions_are_control_fields() -> None
         worker_id="w",
         coding_agent="codex",
         workspace="b" * 32,
-        repo_workspace_limit=2,
+        repo_workspace_limit=2, execution_limit=10,
         inventory=INVENTORY,
         inventory_complete=True,
         recoveries=[{**IDENTITY, "state": "failed", "result_digest": execution.terminal_digest(terminal)}],
@@ -369,6 +369,12 @@ def test_register_recovery_and_registered_decisions_are_control_fields() -> None
     )
     parsed = messages.parse_worker_message(json.dumps(data))
     assert isinstance(parsed, messages.Register) and len(parsed.recoveries) == 1
+    assert parsed.execution_limit == 10
+    for value in (0, -1, 1.5, "3", True):
+        with pytest.raises(ValidationError, match="execution_limit"):
+            messages.Register.model_validate({**data, "execution_limit": value})
+    with pytest.raises(ValidationError, match="execution_limit"):
+        messages.Register.model_validate({k: v for k, v in data.items() if k != "execution_limit"})
     assert "archive_resume" not in parsed.model_dump_json()
     with pytest.raises(ValidationError, match="archive_resume"):
         messages.Register.model_validate({**data, "recoveries": [{**IDENTITY, "state": "started", "archive_resume": True}]})
@@ -455,7 +461,7 @@ def test_infer_only_registration_cannot_claim_coding_recovery() -> None:
     data = message([], control="register", connection_epoch=None, worker_id="mini",
                    recoveries=[], inference={"adapter_version": "bub/0.4.1"},
                    coding_agent="amp",
-                   workspace="b" * 32, repo_workspace_limit=2,
+                   workspace="b" * 32, repo_workspace_limit=2, execution_limit=10,
                    inventory=INVENTORY, inventory_complete=True)
     ordinary = messages.parse_worker_message(json.dumps(data))
     assert isinstance(ordinary, messages.Register) and ordinary.execute and ordinary.coding_agent == "amp"

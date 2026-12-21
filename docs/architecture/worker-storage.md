@@ -12,6 +12,8 @@
 
 Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清单收齐后一次登记整个快照，先核对已有目录再接纳新增目录。重连后缺报的目录保留历史代次，有未释放绑定、执行占用或未确认停止时仍计入仓库配额。登记事务只锁当前 Worker。在线增量上报只更新提交的目录。Controller 分别保存分配代次和 Worker 实报的 `reported_generation`，初始化允许升级代次，续办要求两者一致。这里判断的是清单身份，磁盘路径缺失但 Worker 仍上报该身份时，原有目录校验依然生效。
 
+协议 v66 在 Worker 主行记录跨仓库执行上限，旧库补列默认 10。控制端统计同一 Worker 所有仓库目录行非空的 `current_job_id`，包含已领取待准备、清单缺失但尚未安全释放的分配。默认推理目录和仅保留绑定的工作区不占名额。结果应用和停止回执沿用[原分配身份校验](../../app/persistence/stops.py)，无需维护额外计数器。
+
 ## 表结构和样本行
 
 以下 DDL 取自 `worker.sqlite3` 的 `sqlite_schema`。样本来自测试分配，路径和设备身份使用示例值。

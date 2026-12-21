@@ -223,6 +223,7 @@ class WorkerStateCallbacks:
             worker_id=self.worker_id,
             workspace=default.workspace,
             repo_workspace_limit=repo_limit,
+            execution_limit=self.runtime.settings.worker_execution_limit,
             execute=self.runtime.settings.execute,
             coding_agent=coding_agent,
             allowed_coding_agents=list(allowed_agents) if allowed_agents is not None else None,

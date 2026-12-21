@@ -242,7 +242,7 @@ async def test_reconnect_provisions_only_room_left_by_missing_binding(store, tmp
         items = list(pool.inventory())
         store.workers.worker_connected(
             "a", common.PROTOCOL_VERSION, epoch, workspace=items[0].workspace,
-            repo_workspace_limit=2, coding_agent="codex",
+            repo_workspace_limit=2, execution_limit=10, coding_agent="codex",
         )
         store.workers.report_inventory("a", epoch, items)
 

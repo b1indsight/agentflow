@@ -145,13 +145,15 @@ class WorkerStore(Repository):
         worker_id: str,
         protocol_version: int,
         connection_epoch: str = "",
-        *, workspace: str, repo_workspace_limit: int, execute: bool = True,
+        *, workspace: str, repo_workspace_limit: int, execution_limit: int, execute: bool = True,
         coding_agent: CodingBackend | None,
         allowed_coding_agents: list[CodingBackend] | None = None,
     ) -> WorkerRecord:
         WorkspaceInventory(workspace=workspace, repository=None, generation=1, flow_id=None)
         if repo_workspace_limit <= 0:
             raise ValueError("repo workspace limit must be positive")
+        if execution_limit <= 0:
+            raise ValueError("execution limit must be positive")
         now = self._db.now()
         with self._db.transaction() as tx:
             tx.lock_workers()
@@ -169,17 +171,17 @@ class WorkerStore(Repository):
                 SessionArchiveStore(tx).requeue_disconnected(worker_id)
                 InferenceStore(tx).recover_inference(worker_id)
             row = tx.one(
-                "INSERT INTO workers(worker_id,workspace,repo_workspace_limit, protocol_version, status, connection_epoch,"
+                "INSERT INTO workers(worker_id,workspace,repo_workspace_limit, execution_limit, protocol_version, status, connection_epoch,"
                 " current_job_id, first_connected_at, last_connected_at, last_seen_at,"
                 " last_error, last_disconnect_reason,execute,coding_agent,allowed_coding_agents)"
-                " VALUES (%s,%s,%s,%s,%s,%s,NULL,%s,%s,%s,NULL,NULL,%s,%s,%s)"
+                " VALUES (%s,%s,%s,%s,%s,%s,%s,NULL,%s,%s,%s,NULL,NULL,%s,%s,%s)"
                 " ON CONFLICT(worker_id,workspace) DO UPDATE SET protocol_version=excluded.protocol_version,"
-                " status='online',repo_workspace_limit=excluded.repo_workspace_limit,"
+                " status='online',repo_workspace_limit=excluded.repo_workspace_limit,execution_limit=excluded.execution_limit,"
                 " connection_epoch=excluded.connection_epoch,execute=excluded.execute,inference=NULL,"
                 " coding_agent=excluded.coding_agent,allowed_coding_agents=excluded.allowed_coding_agents,"
                 " last_connected_at=excluded.last_connected_at,"
                 " last_seen_at=excluded.last_seen_at, last_error=NULL RETURNING *",
-                (worker_id, workspace, repo_workspace_limit, protocol_version, WorkerStatus.ONLINE,
+                (worker_id, workspace, repo_workspace_limit, execution_limit, protocol_version, WorkerStatus.ONLINE,
                  connection_epoch, now, now, now, execute, coding_agent, allowed_coding_agents),
                 model=WorkerRecord,
             )
@@ -299,7 +301,7 @@ class WorkerStore(Repository):
         """Project shared authority from the default row onto each concrete inventory row."""
         return self._db.all(
             "SELECT slot.*,owner.protocol_version,owner.status,owner.connection_epoch,owner.draining,"
-            " owner.execute,owner.coding_agent,owner.inference,owner.repo_workspace_limit,owner.last_seen_at,"
+            " owner.execute,owner.coding_agent,owner.inference,owner.repo_workspace_limit,owner.execution_limit,owner.last_seen_at,"
             " owner.allowed_coding_agents,owner.default_coding_agent,"
             " owner.first_connected_at,owner.last_connected_at,owner.last_disconnect_reason"
             " FROM workers slot JOIN workers owner ON owner.worker_id=slot.worker_id AND owner.repository IS NULL"

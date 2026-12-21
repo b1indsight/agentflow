@@ -451,7 +451,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
     unrelated = None
     if overflow:
         store.workers.worker_connected("worker-1", PROTOCOL_VERSION, "setup",
-                                       workspace=default.workspace, repo_workspace_limit=2, coding_agent="codex")
+                                       workspace=default.workspace, repo_workspace_limit=2, execution_limit=10, coding_agent="codex")
         for item in pool.inventory():
             assert store.workers.report_workspace("worker-1", "setup", item)
         other = store.flows.create_flow("owner/repo", 999, 1)
