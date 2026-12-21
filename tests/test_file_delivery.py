@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import AsyncExitStack
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -19,9 +20,10 @@ from tests.test_worker_workspaces import acquire, seeded_pool
 from tests.worker_fixtures import call_mcp, worker_settings
 
 
-@pytest.mark.parametrize(("separate", "cross_repo"), [(True, True), (True, False), (False, False)],
-                         ids=["cross-repo", "two-workers", "same-worker"])
-async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypatch, separate, cross_repo):
+@pytest.mark.parametrize("mode", ["cross-repo", "two-workers", "same-worker"])
+async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypatch, mode):
+    separate = mode != "same-worker"
+    cross_repo = mode == "cross-repo"
     source, server, _, worker, agent = remote_flow
     start = agent.start
     endpoints = asyncio.Queue()
@@ -56,38 +58,21 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
         assert (store.flows.get_flow_execution(other.id).worker_id != worker.worker_id) == separate
         client = await stack.enter_async_context(httpx.AsyncClient(trust_env=False, timeout=15))
 
-        async def register(path="out/count.csv", error=None):
-            return await call_mcp(client, sender, "register_file", path=path, error=error)
+        async def register(error=None):
+            return await call_mcp(client, sender, "register_file", path="count.csv", error=error)
 
-        report = origin / "out/count.csv"
-        report.parent.mkdir()
+        report = origin / "count.csv"
         report.write_bytes(b"n\n7\n")
         if not separate:
-            # Console and Agent requests share the same Worker registration budget.
-            request = worker._request_server
-            full, release = asyncio.Event(), asyncio.Event()
-            waiting = 0
+            # Both entry points must reject requests when the shared slots are full.
+            async with AsyncExitStack() as busy:
+                for _ in range(4):
+                    await busy.enter_async_context(worker._registration())
+                with pytest.raises(FileFailure, match="query_busy"):
+                    await worker.register_file(report)
+                await register(error="query_busy")
 
-            async def hold_registration(*args, **kwargs):
-                nonlocal waiting
-                waiting += 1
-                if waiting == 4:
-                    full.set()
-                if waiting <= 4:
-                    await release.wait()
-                return await request(*args, **kwargs)
-
-            with monkeypatch.context() as patch:
-                patch.setattr(worker, "_request_server", hold_registration)
-                async with asyncio.TaskGroup() as group:
-                    for _ in range(4):
-                        group.create_task(worker.register_file(report))
-                    await asyncio.wait_for(full.wait(), 5)
-                    try:
-                        await register(error="query_busy")
-                    finally:
-                        release.set()
-
+        jobs = store.database.all("SELECT id FROM jobs ORDER BY id")
         item = await register()
         assert item == await register()
         ref = item["file_ref"]
@@ -143,29 +128,35 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
                 patch.setattr(server.files, "_fetch", revoke_before_send)
                 await read(denied)
             assert len(list((destination / "received").iterdir())) == 1
+            assert store.database.all("SELECT id FROM jobs ORDER BY id") == jobs
             assert FileLinkStore(store.database).granted(ref, second)
-            await share()
+            return
 
-        jobs = store.database.all("SELECT id FROM jobs ORDER BY id")
         with pytest.raises(FileFailure, match="file_not_found"):
             await server.files.read(ref)
         console = await worker.register_file(report)
         console_id = console.split("/")[-1]
         await read("file_not_found", console_id)
-        # Reject crossed scopes even if a worker receives an incorrectly routed query.
-        workspace_link = FileLinkStore(store.database).get(ref)
-        binding = workspace_link.owner.binding
-        with pytest.raises(FileFailure, match="file_not_found"):
-            await worker.files.read(workspace_link.file_id)
-        with pytest.raises(FileFailure, match="file_not_found"):
-            await worker.files.read(FileLinkStore(store.database).get(console_id).file_id, binding)
-        with pytest.raises(FileFailure, match="file_not_found"):
-            await worker.files.read(workspace_link.file_id, binding.model_copy(update={"generation": binding.generation + 1}))
         await read("file_not_found", "0" * 32)
         result = await read()
         received = destination / result["path"]
+        assert store.database.all("SELECT id FROM jobs ORDER BY id") == jobs
         assert received.parent == destination / "received"
         assert received.read_bytes() == b"n\n7\n" and result["size_bytes"] == 4
+        if not separate:
+            fetch = server.files._fetch
+
+            async def reuse(link):
+                content = await fetch(link)
+                store.database.exec("UPDATE flow_executions SET generation=generation+1 WHERE flow_id=%s", (source.id,))
+                return content
+
+            monkeypatch.setattr(server.files, "_fetch", reuse)
+            await read("file_not_found")
+            assert list(received.parent.iterdir()) == [received]
+            await read("file_not_found")
+            return
+
         for content in (b"", b"\xff" * MAX_FILE_BYTES):
             report.write_bytes(content)
             copy = await read()
@@ -178,50 +169,15 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
         await read("file_not_found")
         report.write_bytes(b"replacement")
         await read("file_changed")
-        report.unlink()
-        (origin / "original").rename(report)
-        report.write_bytes(b"ok")
-        (origin / "link").symlink_to(report.parent)
-        (origin / "alias").hardlink_to(report)
-        for path in ("alias", "link/count.csv", "../outside", str(report), ".git/config", "https://example.org/a"):
-            await register(path, "file_unreadable")
-        (origin / "alias").unlink()
-        await register("link/count.csv", "file_unreadable")
-        (origin / "out").rename(origin / "real")
-        (origin / "out").symlink_to(origin / "real")
-        await read("file_unreadable")
-        (origin / "out").unlink()
-        (origin / "real").rename(origin / "out")
-        received.parent.rename(destination / "saved")
-        (destination / "received").symlink_to(tmp_path)
-        await read("file_unreadable")
-        (destination / "received").unlink()
-        store.database.exec("UPDATE worker_file_links SET owner=jsonb_set(owner,'{installation_id}','111') "
-                            "WHERE link_id=%s", (ref,))
-        await read("file_not_found")
-        store.database.exec("UPDATE worker_file_links SET owner=jsonb_set(owner,'{installation_id}','42') "
-                            "WHERE link_id=%s", (ref,))
-        store.database.exec("UPDATE worker_file_links SET owner=jsonb_set(owner,'{binding,repository}',to_jsonb(%s::text)) "
-                            "WHERE link_id=%s", ("other/repo", ref))
-        await read("file_not_found")
-        store.database.exec("UPDATE worker_file_links SET owner=jsonb_set(owner,'{binding,repository}',to_jsonb(%s::text)) "
-                            "WHERE link_id=%s", ("owner/repo", ref))
-        assert store.database.all("SELECT id FROM jobs ORDER BY id") == jobs
-        if separate:
-            await link.aclose()
-            await read("worker_unavailable")
-        else:
-            fetch = server.files._fetch
-
-            async def reuse(link):
-                content = await fetch(link)
-                store.database.exec("UPDATE flow_executions SET generation=generation+1 WHERE flow_id=%s", (source.id,))
-                return content
-
-            monkeypatch.setattr(server.files, "_fetch", reuse)
+        owner = FileLinkStore(store.database).get(ref).owner
+        wrong_repo = owner.binding.model_copy(update={"repository": "other/repo"})
+        update = "UPDATE worker_file_links SET owner=%s::jsonb WHERE link_id=%s"
+        for change in ({"installation_id": 111}, {"binding": wrong_repo}):
+            store.database.exec(update, (owner.model_copy(update=change).model_dump_json(), ref))
             await read("file_not_found")
-            assert not (destination / "received").exists()
-            await read("file_not_found")
+        store.database.exec(update, (owner.model_dump_json(), ref))
+        await link.aclose()
+        await read("worker_unavailable")
 
 
 def test_file_share_rules(monkeypatch):
@@ -244,31 +200,55 @@ async def test_upgrade_keeps_existing_links_private(store):
     assert not store.database.exists("SELECT 1 FROM worker_file_grants")
 
 
-async def test_file_service_without_runtime(tmp_path):
+@pytest.fixture
+async def workspace_report(tmp_path):
     root, _, _, pool = seeded_pool(tmp_path)
     binding = await acquire(pool, 1)
-    active = True
-    access = WorkspaceAccess(binding, 1, lambda: active)
+    access = WorkspaceAccess(binding, 1, lambda: True)
     files = WorkerFileService(root, lambda: pool)
     received = await files.receive(access, b"report")
-    handle = await files.register(str(received["path"]), access)
+    handle = await files.register(received["path"], access)
+    return files, access, (await pool.get(binding)).path, received["path"], handle
+
+
+async def test_file_service_without_runtime(workspace_report):
+    files, access, workspace, path, handle = workspace_report
+    binding = access.binding
     assert await files.read(handle, binding) == b"report"
-
-    requests = []
-
-    async def authorize(query: ShareFile) -> ShareOutcome:
-        requests.append(query)
-        return ShareOutcome(target_flow_id=query.target_flow_id, granted=not query.revoke)
+    console = await files.register(workspace / path, "codex")
+    stale = binding.model_copy(update={"generation": binding.generation + 1})
+    for key, scope in ((handle, None), (console, binding), (handle, stale)):
+        with pytest.raises(FileFailure, match="file_not_found"):
+            await files.read(key, scope)
 
     grant = ShareFile(file_ref="a" * 32, target_flow_id=2)
+    authorize = AsyncMock(return_value=ShareOutcome(target_flow_id=2, granted=True))
     assert (await files.share(access, grant, authorize)).granted
     with pytest.raises(FileFailure, match="file_too_large"):
         await files.receive(access, b"x" * (MAX_FILE_BYTES + 1))
-    active = False
+    access = WorkspaceAccess(binding, 1, lambda: False)
     with pytest.raises(FileFailure, match="file_not_found"):
         await files.share(access, grant, authorize)
-    assert requests == [grant]
+    authorize.assert_awaited_once_with(grant)
     with pytest.raises(FileFailure, match="file_not_found"):
         await files.receive(access, b"late")
     with pytest.raises(FileFailure, match="file_not_found"):
-        await files.register(str(received["path"]), access)
+        await files.register(path, access)
+
+
+async def test_workspace_rejects_unsafe_paths(workspace_report):
+    files, access, workspace, relative, handle = workspace_report
+    report = workspace / relative
+    (workspace / "alias").hardlink_to(report)
+    with pytest.raises(FileFailure, match="file_unreadable"):
+        await files.register("alias", access)
+    (workspace / "alias").unlink()
+    report.parent.rename(workspace / "saved")
+    report.parent.symlink_to(workspace / "saved")
+    for path in (relative, "../outside", str(report), ".git/config", "https://example.org/a"):
+        with pytest.raises(FileFailure, match="file_unreadable"):
+            await files.register(path, access)
+    with pytest.raises(FileFailure, match="file_unreadable"):
+        await files.read(handle, access.binding)
+    with pytest.raises(FileFailure, match="file_unreadable"):
+        await files.receive(access, b"unsafe")

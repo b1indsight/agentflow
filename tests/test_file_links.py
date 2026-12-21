@@ -285,12 +285,8 @@ async def test_links_reject_file_substitution_and_growth(tmp_path, agent_type):
 AMP_ATTACHMENT = "https://ampcode.com/user-content/attachments/" + "b" * 64 + "-screen.png"
 
 
-async def test_local_file_needs_no_attachment_adapter(tmp_path):
+async def test_attachment_requires_native_backend(tmp_path):
     files = WorkerFileService(tmp_path, lambda: pytest.fail("workspace accessed"))
-    path = tmp_path / "report"
-    path.write_bytes(b"local")
-    handle = await files.register(path, "codex")
-    assert await files.read(handle) == b"local"
     with pytest.raises(FileFailure, match="file_unreadable"):
         await CodexAgent().register_file(AMP_ATTACHMENT, files)
     attachment = await AmpCodingAgent().register_file(AMP_ATTACHMENT, files)

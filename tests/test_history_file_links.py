@@ -5,7 +5,7 @@ import base64
 import io
 import json
 import wave
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import quote
 
 import pytest
@@ -256,26 +256,12 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
     assert str(cwd) not in first.model_dump_json()
     assert source.read_bytes() == original
 
-
-@pytest.mark.parametrize("failure", [FileNotFoundError, PermissionError, ValueError, RuntimeError])
-async def test_codex_history_keeps_link_when_session_lookup_fails(worker, tmp_path, monkeypatch, failure):
-    text = "Report [file](./report.md)"
-    rollout(tmp_path / "codex", [message("assistant", text)], cwd=tmp_path)
-    agent = worker._agents["codex"]
-    looked_up = []
-
-    def unavailable(session_id):
-        looked_up.append(session_id)
-        raise failure()
-
-    async def register(path, backend, *, session_id):
-        return await agent.register_file(path, worker.files, session_id=session_id)
-
-    monkeypatch.setattr(agent._history, "working_directory", unavailable)
-    monkeypatch.setattr(worker, "register_file", register)
-    page = await worker.read_history(HistoryQuery(session_id=SESSION, limit=1))
-    assert looked_up == [SESSION]
-    assert page.items[0].content.text == text
+    # Errors resolving a relative link must leave the original page readable.
+    for failure in (FileNotFoundError, PermissionError, ValueError, RuntimeError):
+        lookup = Mock(side_effect=failure)
+        monkeypatch.setattr(worker._agents["codex"]._history, "working_directory", lookup)
+        assert (await worker.read_history(query)).items[0].content.text == text
+        lookup.assert_called_with(SESSION)
 
 
 async def test_amp_repeat_and_next_page_keep_native_cursor_and_cache(worker, monkeypatch):
