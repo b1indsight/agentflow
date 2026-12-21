@@ -163,3 +163,9 @@ B 沿用会话交付第二份报告。A 核对并留存所需文件后调用 `co
 A 推送工作分支 `feat/export` 后调用 `flow.create_flow(task_content="修复 CSV 转义", base_branch="feat/export", notify=[])`。B 推送修订，调用 `flow.open_pr(title="fix: escape CSV", body="Handle embedded quotes.")`，以 `finish=null` 交付。B 进入待审时，检查 GitHub 上的默认评审请求和 B 活动中的入队状态。即使 CI 尚未结束，A 也应收到含 PR 链接、分支和完整提交 ID 的一次审阅任务。A 忙时先排队，B 无需再发送指令。
 
 首次调用时传入 `review_recipients=["flow:123","user:alice"]`，改为只请求同仓第三方和用户。可单选。传入 `[]` 关闭新增请求，省略或 null 保留默认行为。用户活动只对已验证的控制台所有者发布。配置 `AGENTFLOW_REVIEWER_LOGINS='{"user:alice":"alice-gh"}'` 后，GitHub 还会请求对应账号。未映射时不推断登录名。评审通知不赋予合并权限。参见[跨 Worker 验收](../../tests/test_pr_notifications.py)。
+
+### 调度循环等待
+
+将唯一合格 Worker 的仓库配额设为一。让 Flow 41 创建同仓库子任务 42，确认 42 已入队，41 用 `{"message":"等待核对","notify":[],"wait_for":[42]}` 作为 finish 结束本轮。仅在确实必须等到所有列出任务的结果时声明。声明不更改通知接收人。
+
+41 保留目录且已无其他工作时，打开 42，检查循环等待标记、等待时长、Worker、目录、配额和指向 41 的链接。活动应仅增加一条报警。省略声明或另有可扩容 Worker 时，排队再久也不报警。见[行为测试](../../tests/test_scheduling_blocks.py)和[恢复步骤](recovery.md#解除调度循环等待)。

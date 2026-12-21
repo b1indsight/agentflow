@@ -201,7 +201,24 @@ class Scheduling(ConsoleModel):
     reason: str | None = None
 
 
+class BlockingSlot(ConsoleModel):
+    holder: int
+    target: int
+    worker_id: str
+    workspace: str
+    generation: int
+    repository: str
+    limit: int
+
+
+class SchedulingAlert(ConsoleModel):
+    since: datetime
+    waiting_seconds: int
+    slots: list[BlockingSlot]
+
+
 class FlowSummary(ConsoleModel):
+    scheduling_blocked: bool = False
     child_flow_ids: list[int] = Field(default_factory=list)
     depends_on: list[int] = Field(default_factory=list)
     start_wait: StartWait | None = None
@@ -240,6 +257,7 @@ class SourceStatus(ConsoleModel):
 
 
 class FlowDetail(FlowSummary):
+    scheduling_alert: SchedulingAlert | None = None
     current_attempt_coding_agent: CodingBackend | None = None
     reason: str
     next_condition: str

@@ -163,3 +163,7 @@ uv run pytest -q -rs tests/test_cancel_drain.py tests/test_stop_protocol.py test
 按 `notify.event_type='coding_result'` 和 `event_id`（发送作业编号的十进制文本）查各接收方。消息和摘要已随结果冻结，重启后无需回查发送作业。处于 `processing` 的记录可在 `claim_expires_at` 后重新领取。升级时两种旧版 `result_notifications` 都会迁移，缺少原始结果则整笔回滚，需先核对旧记录和结果计划。
 
 投递时遇到临时错误会退避重试，含首次在内最多五次。排查延迟时，在 PostgreSQL 内比较 `notify.due_at` 与 `now()`，两者使用同一时钟。即使提交后丢失确认，也不必重新执行发送任务。系统异常仍需用户显式恢复，Agent 的排队指令无法解除阻塞。[恢复测试](../../tests/test_revision_recovery.py)
+
+### 解除调度循环等待
+
+复现[循环等待](first-delivery.md#调度循环等待)后重启 Controller。同一闭环仍成立时保留原报警，扫描不重复发布。提供另一台可用 Worker，或给占用者发送能继续执行的指令。确认报警消失、历史保留一次解除，原绑定未被强制释放。解除只表示闭环证据已消失，任务仍可能排队。见[数据库测试](../../tests/test_scheduling_blocks.py)和[控制台测试](../../app/controler/web/e2e/console.spec.ts)。

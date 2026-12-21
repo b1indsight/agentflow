@@ -370,6 +370,7 @@ class WorkerExecutor:
                      "Ordinary push to the existing PR branch if needed; no change is acceptable.")
             prompt = add_backend_instructions(
                 task.task_content, f"\n\n{rules} Target PR #{task.pr_number}, branch {task.branch}. "
+                "Set finish.wait_for only to direct child Flow IDs whose results you must await, otherwise null. "
                 "To pause return finish with message and notify (null inherits, [] suppresses) and input_request=null. "
                 "Otherwise return finish=null. Return the requested JSON schema.",
             )

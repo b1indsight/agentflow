@@ -21,6 +21,7 @@ from app.contracts.console import (
     JobSummary,
     Phase,
     RepositoryPage,
+    SchedulingAlert,
     SourceStatus,
     StartWait,
 )
@@ -308,6 +309,15 @@ class ConsoleStore(Repository):
             page, more = slice_page(rows, limit)
             items = [_summary(row) for row in page]
             self.using(tx)._add_waits(items)
+            if repo_scope is None and items:
+                alerts = {row["flow_id"] for row in tx.all(
+                    "SELECT w.flow_id FROM scheduling_waits w JOIN jobs j ON j.id=w.job_id"
+                    " WHERE w.alert_id IS NOT NULL AND w.flow_id=ANY(%s) AND j.state='queued'"
+                    " AND j.attempt=w.dispatch_attempt",
+                    ([item.id for item in items],),
+                )}
+                for item in items:
+                    item.scheduling_blocked = item.id in alerts
         return FlowPage(
             items=items,
             counts=counts,
@@ -357,8 +367,18 @@ class ConsoleStore(Repository):
         if summary.action in ("initial:queued", "coding:queued", "revision:queued") and not summary.history_only:
             agent = row["coding_agent"] or "该 Worker 的默认 Agent"
             condition += f"；Worker 必须已授权使用 {agent}。"
+        alert = self._db.one(
+            "SELECT w.since,w.evidence FROM scheduling_waits w JOIN jobs j ON j.id=w.job_id"
+            " WHERE w.flow_id=%s AND w.alert_id IS NOT NULL AND j.state='queued'"
+            " AND j.attempt=w.dispatch_attempt AND j.attempt_id=%s", (flow_id, summary.current_attempt_id),
+        )
+        summary.scheduling_blocked = bool(alert)
         return FlowDetail(
             **summary.model_dump(),
+            scheduling_alert=SchedulingAlert(
+                since=alert["since"], slots=alert["evidence"],
+                waiting_seconds=max(0, int((self._db.now() - alert["since"]).total_seconds())),
+            ) if alert else None,
             current_attempt_coding_agent=row["coding_agent"],
             task_content=row["task_content"],
             workspace_diff=row["workspace_diff"],

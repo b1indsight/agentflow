@@ -22,6 +22,7 @@ from app.worker.workspace.vcs import VcsExecutionContext
 _INITIAL_START = "# VCS guidance\n"
 _TASK_SEPARATOR = "\n\n# Task\n"
 _COMPLETION_GUIDANCE = (
+    "Set finish.wait_for only to direct child Flow IDs whose results you must await, otherwise null. "
     "To wait or answer without delivery, return finish with message and notify in final JSON, "
     "and input_request=null. notify=null inherits task defaults, [] sends nothing, "
     "and [source] with the actual identity replies to the sender. Otherwise set finish=null. "

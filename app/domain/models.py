@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import (
     BaseModel,
@@ -466,6 +466,11 @@ class DeferredComment(FeedbackRef):
 
 class TurnFinish(BaseModel):
     """End this turn without a PR. Null recipients inherit the task defaults."""
+
+    wait_for: list[Annotated[int, Field(strict=True, gt=0, le=2**63-1)]] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="Direct child Flow IDs whose results are all required to continue. Diagnostic only.",
+    )
 
     model_config = ConfigDict(extra="forbid")
     message: str = Field(min_length=1, max_length=4000)

@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- F11（协议 v66）：控制台在[确认调度循环等待](docs/feature-walkthroughs/first-delivery.md#调度循环等待)时立即报警，恢复后自动解除。Controller 和 Worker 需同步升级。
+
 - F06：PR 进入待审后自动唤醒目标分支唯一所属的活跃 Flow。可在 [open_pr 指定评审对象](docs/feature-walkthroughs/first-delivery.md#唤醒目标分支的评审-flow)，评审请求不改变合并权限。
 
 - F08（协议 v65）：创建者可用 `confirm_completion(flow_id)` [验收无 PR 结果](docs/feature-walkthroughs/first-delivery.md#跨-worker-验收无-pr-报告)。只结清已进入创建者执行轮次的结果，仍有工作时保留会话。Controller 和 Worker 需同步升级。

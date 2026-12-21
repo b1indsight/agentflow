@@ -30,6 +30,7 @@ from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workers.files import FileService, ServerFileCallbacks
 from app.controler.workers.flow import FlowToolService, ServerFlowCallbacks
 from app.controler.workers.skills import WorkerSkillSync
+from app.controler.workflow.blocks import monitor_blocks
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.inference import InferencePending, JobInference
@@ -222,6 +223,7 @@ class ServerRuntime:
             asyncio.create_task(self.reconciler.run()),
             asyncio.create_task(self.feedback_reconciler.run()),
             asyncio.create_task(self.label_sync.run()),
+            asyncio.create_task(monitor_blocks(self.database, self.settings.worker_sweep_interval)),
             asyncio.create_task(self.flow_scheduler.run(self.settings.worker_sweep_interval)),
             asyncio.create_task(self._sweep_assignments()),
             asyncio.create_task(self._sweep_results()),

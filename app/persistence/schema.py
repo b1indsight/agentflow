@@ -519,6 +519,32 @@ END $$;
 DROP TABLE result_notifications;
 """
 
+SCHEDULING_SCHEMA = """
+CREATE TABLE IF NOT EXISTS scheduling_edges (
+  source_attempt BIGINT REFERENCES attempts(id), source_job BIGINT REFERENCES jobs(id),
+  target_attempt BIGINT REFERENCES attempts(id), PRIMARY KEY(source_attempt,target_attempt)
+);
+CREATE TABLE IF NOT EXISTS scheduling_waits (
+  flow_id BIGINT PRIMARY KEY REFERENCES flows(id), job_id BIGINT NOT NULL REFERENCES jobs(id),
+  dispatch_attempt INTEGER NOT NULL, since TIMESTAMPTZ NOT NULL, alert_id UUID, evidence JSONB
+);
+CREATE OR REPLACE FUNCTION scheduling_changed() RETURNS TRIGGER AS $$
+BEGIN
+ -- Ignore heartbeat-only changes without making column drops depend on this trigger.
+ IF TG_OP='UPDATE' AND (to_jsonb(NEW)-'last_seen_at') = (to_jsonb(OLD)-'last_seen_at') THEN
+   RETURN NULL;
+ END IF;
+ PERFORM pg_notify('scheduling_' || md5(TG_TABLE_SCHEMA), '');
+ RETURN NULL;
+END;
+$$ LANGUAGE plpgsql;
+CREATE OR REPLACE TRIGGER scheduling_capacity AFTER INSERT OR DELETE OR UPDATE
+ ON workers FOR EACH ROW EXECUTE FUNCTION scheduling_changed();
+CREATE OR REPLACE TRIGGER scheduling_declaration AFTER INSERT ON scheduling_edges
+ FOR EACH STATEMENT EXECUTE FUNCTION scheduling_changed();
+
+"""
+
 SCHEMAS = (
     SCHEMA,
     NOTIFY_SCHEMA,
@@ -526,6 +552,7 @@ SCHEMAS = (
     MERGE_SCHEMA,
     WORKER_IDENTITIES,
     *COLUMN_ADDITIONS.values(),
+    SCHEDULING_SCHEMA,
     JOB_FLOW_KIND_INDEX,
     STOP_SCHEMA,
     DISPATCH_NOTIFY,

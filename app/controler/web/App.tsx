@@ -333,7 +333,14 @@ function Board({
                             aria-label={flowLabel(f)}
                             title={flowLabel(f)}
                           />
-                          <h2>{name(f)}</h2>
+                          <h2>
+                            {f.scheduling_blocked && (
+                              <span className="text-destructive">
+                                循环等待 ·{" "}
+                              </span>
+                            )}
+                            {name(f)}
+                          </h2>
                         </div>
                         <div className="card-meta">
                           <span className="repo-label" title={f.repo}>
@@ -593,6 +600,7 @@ function Detail({
                       {statusDie}
                       <span className="name">
                         <span className="flow-tab-title" title={name(group[i])}>
+                          {group[i].scheduling_blocked && "循环等待 · "}
                           {name(group[i])}
                         </span>
                         {inbox && (
@@ -1256,6 +1264,23 @@ function DetailPanel({
             <p role="alert" className="my-2 wrap-anywhere text-destructive">
               刷新 Flow 失败：{error}
             </p>
+          )}
+          {freshFlow?.scheduling_alert && (
+            <div role="alert" className="my-2 wrap-anywhere text-destructive">
+              Flow {freshFlow.id} 已等待{" "}
+              {freshFlow.scheduling_alert.waiting_seconds}{" "}
+              秒，全部工作区因循环等待被占用。
+              {freshFlow.scheduling_alert.slots.map((slot) => (
+                <div key={slot.holder}>
+                  {slot.worker_id} / {slot.workspace}（配额 {slot.limit}/
+                  {slot.limit}）由{" "}
+                  <a href={`#flow/${slot.holder}/overview`}>
+                    Flow {slot.holder}
+                  </a>{" "}
+                  绑定，正等待 Flow {slot.target}
+                </div>
+              ))}
+            </div>
           )}
           <FileTabRow split={visiblePanes.length > 1} move={placeFile}>
             {visiblePanes.map((pane, column) => {
