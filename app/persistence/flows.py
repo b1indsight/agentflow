@@ -36,7 +36,7 @@ from app.domain.models import (
 from app.domain.prerequisites import UpstreamEvidence
 from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
-from app.persistence.database import Database, Repository, Row, required
+from app.persistence.database import Database, Repository, required
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
 from app.persistence.session_archives import SessionArchiveStore
 
@@ -203,6 +203,7 @@ class InvalidDependency(ValueError):
     """Do not disclose whether an inaccessible target exists."""
 
 
+_UNARCHIVED_FLOWS = "FROM flows WHERE state <> 'archived'"
 _QUOTA_ISOLATION = "current_setting('transaction_isolation') = 'read committed'"
 
 
@@ -226,16 +227,12 @@ class FlowStore(Repository):
         with self._db.transaction() as tx:
             yield LockedFlow(tx, tx.lock_workflow(flow_id))
 
-    def _quota_snapshot(self) -> Row:
-        return required(self._db.one(
-            f"SELECT {_QUOTA_ISOLATION} AS compatible, max_unarchived_flows,"
-            " (SELECT count(*) FROM flows WHERE state <> 'archived') AS used"
+    def quota(self) -> tuple[int, int]:
+        """Report exact usage even if the current limit is below existing usage."""
+        row = required(self._db.one(
+            f"SELECT max_unarchived_flows, (SELECT count(*) {_UNARCHIVED_FLOWS}) AS used"
             " FROM runtime_settings WHERE id=1",
         ))
-
-    def quota(self) -> tuple[int, int]:
-        """Report usage and limit even when admission is disabled by the isolation level."""
-        row = self._quota_snapshot()
         return row["used"], row["max_unarchived_flows"]
 
     def set_quota(self, limit: int) -> None:
@@ -250,21 +247,27 @@ class FlowStore(Repository):
             raise RuntimeError("flow admission requires a workflow transaction")
         # Never lock a changed settings row with a stale snapshot: PostgreSQL would
         # raise a serialization failure before we could report the configuration error.
-        locked = required(self._db.scalar(
-            f"SELECT CASE WHEN {_QUOTA_ISOLATION} THEN"
-            " (SELECT TRUE FROM runtime_settings WHERE id=1 FOR UPDATE) ELSE FALSE END",
-        ))
-        if not locked:
+        row = self._db.one(
+            "SELECT (SELECT max_unarchived_flows FROM runtime_settings WHERE id=1 FOR UPDATE) AS capacity"
+            f" WHERE {_QUOTA_ISOLATION}",
+        )
+        if row is None:
             raise FlowQuotaIsolationError()
-        # A separate READ COMMITTED statement sees admissions that committed while we waited.
-        self.check_flow_capacity()
+        limit = required(row["capacity"])
+        # A new statement sees admissions committed while waiting. Only the Nth match matters.
+        if self._db.exists(f"SELECT 1 {_UNARCHIVED_FLOWS} LIMIT 1 OFFSET %s", (limit - 1,)):
+            raise FlowQuotaExceeded()
 
     def check_flow_capacity(self) -> None:
         """Read-only preflight for expensive work. Never reserves a slot."""
-        row = self._quota_snapshot()
+        row = required(self._db.one(
+            f"SELECT {_QUOTA_ISOLATION} AS compatible,"
+            f" EXISTS (SELECT 1 {_UNARCHIVED_FLOWS} OFFSET (max_unarchived_flows - 1)) AS full"
+            " FROM runtime_settings WHERE id=1",
+        ))
         if not row["compatible"]:
             raise FlowQuotaIsolationError()
-        if row["used"] >= row["max_unarchived_flows"]:
+        if row["full"]:
             raise FlowQuotaExceeded()
 
     def create_flow(

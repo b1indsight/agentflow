@@ -292,9 +292,12 @@ def test_upgrade_with_excess_flows_keeps_existing_work(store, service):
         assert store.flows.quota() == (23 - offset, 20)
         assert service.create_flow(flow.repo, flow.issue_number, 42) is None
         with pytest.raises(FlowQuotaExceeded):
+            store.flows.check_flow_capacity()
+        with pytest.raises(FlowQuotaExceeded):
             store.flows.create_flow("other/repo", 1, 99)
         service.cancel(flow)
     assert store.flows.quota() == (19, 20)
+    store.flows.check_flow_capacity()
     assert service.create_flow("other/repo", 1, 99)
     assert store.flows.quota() == (20, 20)
 
