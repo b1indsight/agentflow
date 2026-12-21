@@ -10,6 +10,8 @@
 
 - F05（协议 v63）：先升级 Controller 再升级 Worker。移除 request_user_input MCP，改用[最终 JSON 的 finish](docs/plan/result-notifications-and-flow-wakeup.md) 指定用户和 Flow。升级会迁移旧投递记录到 `notify`。同一目标的相邻通知可以合并执行，逐接收方去重，迟到回复不会唤醒新 Attempt。
 
+- F12：控制台保留一键归档，新增[同时归档活跃子孙](docs/feature-walkthroughs/continuation.md#同时归档活跃子孙)。确认前列出树外依赖和会连带取消的等待者，已有 PR 保持原状。
+
 - 编码 Agent 可以[跨 Worker 交接非代码文件](docs/feature-walkthroughs/README.md#把一份报告交给另一台-worker)。原件保留在源工作区，读取时由控制端转发。跨仓共享默认关闭，管理员放行方向后，源 Flow 可用 `share_file` 单独授权或撤销目标 Flow 当前轮次的读取权限。Controller 和 Worker 需同步升级至协议 v61。
 
 - F04：控制台和 Flow 委派的每轮任务携带已验证来源、请求号及混合接收方。此能力从协议 v60 开始支持。

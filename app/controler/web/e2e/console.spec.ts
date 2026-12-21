@@ -8311,3 +8311,90 @@ for (const width of [1440, 390]) {
     expect(unexpected).toEqual([]);
   });
 }
+
+test("archive descendants previews external waiters and requires fresh confirmation", async ({
+  page,
+  ui,
+}) => {
+  await mockFlows(page, () => [blockedFlow]);
+  let confirmations = 0;
+  let version = 1;
+  const targets = [
+    {
+      flow_id: 42,
+      attempt_id: 73,
+      title: "当前任务",
+      state: "blocked",
+      reasons: ["root"],
+      sources: [],
+    },
+    {
+      flow_id: 43,
+      attempt_id: 74,
+      title: "活跃子孙",
+      state: "running",
+      reasons: ["descendant"],
+      sources: [],
+      pr_number: 88,
+    },
+    {
+      flow_id: 44,
+      attempt_id: 75,
+      title: "外部等待",
+      state: "queued",
+      reasons: ["dependency"],
+      sources: [43],
+    },
+  ];
+  await page.route("**/api/flows/42/archive-tree/preview", (route) =>
+    route.fulfill({
+      json: {
+        scope: String(version),
+        targets,
+        skipped: [{ flow_id: 45, reason: "archived" }],
+        external_dependencies: [
+          { upstream_id: 43, downstream_id: 44, effect: "cancelled" },
+        ],
+      },
+    }),
+  );
+  await page.route("**/api/flows/42/archive-tree", (route) => {
+    expect(route.request().postDataJSON()).toEqual({
+      expected_attempt_id: 73,
+      scope: String(version),
+    });
+    if (++confirmations === 1) {
+      version++;
+      return route.fulfill({
+        status: 409,
+        json: { detail: "archive_scope_changed" },
+      });
+    }
+    return route.fulfill({
+      json: {
+        results: targets.map((t) => ({
+          ...t,
+          lifecycle: t.flow_id === 43 ? "finalizing" : "archived",
+          archive_reason: "abandoned",
+        })),
+      },
+    });
+  });
+  await page.goto("/#flow/42/overview");
+  const open = ui.exactButton("归档当前和活跃子孙…");
+  await open.click();
+  const dialog = ui.namedDialog("归档当前和活跃子孙");
+  await expect(dialog).toContainText("树外等待者也将取消");
+  await expect(dialog).toContainText("跳过 #45");
+  await expect(dialog).toContainText("PR #88");
+  await ui.exactButton("关闭归档清单").click();
+  expect(confirmations).toBe(0);
+  await open.click();
+  await ui.exactButton("确认归档").click();
+  await expect(dialog).toContainText("影响范围已变化");
+  expect(confirmations).toBe(1);
+  await ui.exactButton("确认归档").click();
+  await expect(dialog).toContainText("收尾中");
+  await expect(dialog).toContainText("已归档");
+  expect(confirmations).toBe(2);
+});

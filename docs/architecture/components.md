@@ -98,6 +98,8 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [主动放弃命令](../../app/controler/workflow/service.py)通过 [FlowStore](../../app/persistence/flows.py) 查找仍等待首次启动的下游。[数据库](../../app/persistence/database.py)按仓库与安装协调事务。带依赖创建和重开先取共享锁，主动取消先取排他锁，再统一按 Worker、Flow 顺序加锁。FlowStore 锁后复查等待路径，命令在根首次接受放弃时对每个受影响的 Flow 调用[统一收尾流程](../../app/controler/workflow/lifecycle.py)。所有结束意图共同提交，随后通知状态变化。调度和查询无需重放取消。
 
+[控制台归档清单](../../app/controler/web/ArchiveTree.tsx)通过[同源接口](../../app/controler/http/console.py)提交根和当前 Attempt。[工作流层](../../app/controler/workflow/archive_tree.py)用 FlowStore 的创建树选择主动目标，排除已有结束意图的项和已合并的放弃源，再用同一套首次启动等待条件计算连带影响。确认请求只额外携带预览摘要。ControlService 统一锁定创建树、等待链及跨界关联，复核生成的清单和摘要，再沿用单项结束判定。摘要不能授予操作权限。
+
 [Flow 调度](../../app/controler/workflow/scheduler.py#L79-L95)和[结果恢复、租约回收、评审检查](../../app/controler/runtime.py#L241-L300)共用 [`periodic`](../../app/controler/tasks.py#L10-L24)，各自在独立任务中运行。Flow 调度和结果恢复立即开始，租约回收和周期性评审检查先等一个周期。每轮结束后再计时。Flow 调度在读取快照前订阅变更，执行期间收到的通知会合并为下一轮。等待超时后也会重建依赖图，以补偿丢失的通知或远端变化。见[并发恢复测试](../../tests/test_recovery_concurrency.py#L168-L212)。
 
 [FlowSchedulingService](../../app/controler/workflow/scheduler.py#L41-L73)从本轮快照构建依赖图，隔离异常环并按拓扑顺序选出直接前置都已成功的任务。仅对选中任务分批核验共同基线。没有可领取的 INITIAL 就不会触发工作区需求。

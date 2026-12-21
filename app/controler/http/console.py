@@ -16,7 +16,11 @@ from app.contracts.catalog import MODEL_EFFORTS, CatalogGroup
 from app.contracts.console import (
     ActivityPage,
     AppendAgentTaskRequest,
+    ArchiveBatch,
+    ArchivePreview,
     ArchiveRequest,
+    ArchiveTreeRequest,
+    ConfirmArchiveTree,
     ConsoleFailure,
     ContentPage,
     CreateFlowRequest,
@@ -363,6 +367,25 @@ async def archive(request: Request, runtime: Runtime, flow_id: FlowId, body: Arc
             raise ConsoleFailure("archive_rejected") from error
 
     return await _run_flow_command(runtime, flow_id, action)
+
+
+@router.post("/flows/{flow_id}/archive-tree/preview")
+async def preview_archive_tree(request: Request, runtime: Runtime, flow_id: FlowId,
+                               body: ArchiveTreeRequest) -> ArchivePreview:
+    _require_same_origin_json(request)
+    try:
+        return await runtime.console.db(lambda: runtime.service.preview_archive_tree(flow_id, body.expected_attempt_id))
+    except ValueError as error:
+        raise ConsoleFailure("archive_scope_unavailable") from error
+
+
+@router.post("/flows/{flow_id}/archive-tree")
+async def archive_tree(request: Request, runtime: Runtime, flow_id: FlowId, body: ConfirmArchiveTree) -> ArchiveBatch:
+    _require_same_origin_json(request)
+    try:
+        return await runtime.console.db(lambda: runtime.service.archive_tree(flow_id, body.expected_attempt_id, body.scope))
+    except ValueError as error:
+        raise ConsoleFailure("archive_scope_changed") from error
 
 
 @router.post("/flows/{flow_id}/resume", response_model=FlowDetail)

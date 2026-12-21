@@ -323,3 +323,51 @@ class ConsoleFailure(Exception):
         super().__init__(code)
         self.code = code
         self.status = status
+
+
+class ArchiveTreeRequest(ConsoleModel):
+    expected_attempt_id: int = Field(strict=True, gt=0)
+
+
+class ConfirmArchiveTree(ArchiveTreeRequest):
+    scope: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+class ArchiveTarget(ConsoleModel):
+    flow_id: int
+    attempt_id: int
+    title: str
+    state: FlowState
+    reasons: list[Literal["root", "descendant", "dependency", "merged"]]
+    sources: list[int]
+    pr_number: int | None
+
+
+class ArchiveSkip(ConsoleModel):
+    flow_id: int
+    attempt_id: int
+    reason: Literal["archived", "finalizing"]
+
+
+class ExternalDependency(ConsoleModel):
+    upstream_id: int
+    downstream_id: int
+    effect: Literal["cancelled", "unchanged"]
+
+
+class ArchivePreview(ConsoleModel):
+    scope: str
+    targets: list[ArchiveTarget]
+    skipped: list[ArchiveSkip]
+    external_dependencies: list[ExternalDependency]
+
+
+class ArchiveResult(ConsoleModel):
+    flow_id: int
+    attempt_id: int
+    lifecycle: FlowState
+    archive_reason: ArchiveReason | None
+
+
+class ArchiveBatch(ConsoleModel):
+    results: list[ArchiveResult]

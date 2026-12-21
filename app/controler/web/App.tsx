@@ -1,3 +1,4 @@
+import { ArchiveTree } from "./ArchiveTree";
 import {
   Component,
   createRef,
@@ -1384,6 +1385,14 @@ function DetailPanel({
                                         : "归档"}
                                     </Button>
                                   )}
+                                  <ArchiveTree
+                                    key={
+                                      flow.id + "-" + flow.current_attempt_id
+                                    }
+                                    flow={flow}
+                                    disabled={pending !== null}
+                                    onChanged={acceptDetail}
+                                  />
                                 </div>
                                 {writeError && <p role="alert">{writeError}</p>}
                                 {writeNotice && (

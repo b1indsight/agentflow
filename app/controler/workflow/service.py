@@ -10,12 +10,14 @@ from uuid import uuid4
 from loguru import logger
 from pluggy import PluginManager
 
+from app.contracts.console import ArchiveBatch, ArchivePreview, ArchiveResult
 from app.contracts.input_images import attach_refs
 from app.contracts.protocol.execution import CodingResult, CodingTask, Succeeded
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.turn import NotificationBatch, NotificationMember, TurnContext
 from app.contracts.turn_content import coding_failure_status
 from app.controler.workflow.archive import verify_merge_notice
+from app.controler.workflow.archive_tree import plan_archive_tree
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.lifecycle import close_delivery, finalize_flow, record_merge
@@ -27,6 +29,7 @@ from app.domain.models import (
     CodingBackend,
     DeliveryState,
     Flow,
+    FlowDelivery,
     FlowState,
     Job,
     JobKind,
@@ -151,32 +154,15 @@ class ControlService:
                 return
             delivery = AttemptStore(tx).get_delivery(fresh.id)
             merged = delivery is not None and delivery.state is DeliveryState.MERGED
-            if merged:
-                assert delivery is not None
-                record_merge(
-                    tx, fresh, delivery, PullRequestMerge.model_validate({
-                        "number": delivery.pr_number, "merged": True,
-                        "merged_at": delivery.merged_at, "merge_commit_sha": delivery.merge_commit_sha,
-                    }), origin="finish",
-                )
-            else:
-                if reason is ArchiveReason.SUCCEEDED:
-                    if JobStore(tx).awaiting_start(fresh):
-                        raise ValueError("cannot finish before start dependencies are satisfied")
-                    if not summary.strip():
-                        raise ValueError("successful completion requires a conclusion")
-                    if delivery is not None and delivery.pr_number is not None:
-                        raise ValueError("a delivered PR must be merged before successful completion")
-                if fresh.archive_reason is not None:
-                    return
-                fresh = finalize_flow(tx, fresh, reason, summary=summary.strip() or None)
+            finished = self._finish_locked(tx, fresh, delivery, reason, summary)
+            if finished is None:
+                return
+            fresh = finished
+            if not merged:
                 affected = {fresh.id, *scope}
                 for child in scope.values():
                     sources = sorted(affected.intersection(child.depends_on))
-                    dependencies = ", ".join(f"#{key}" for key in sources)
-                    cause = (f"Cancelled due to dependencies {dependencies} "
-                             f"(root #{fresh.id}, attempt {expected_attempt_id}).")
-                    cancelled.append(finalize_flow(tx, child, reason, summary=cause))
+                    cancelled.append(finalize_flow(tx, child, reason, summary=self._cause(fresh, sources)))
         if merged:
             self.notify_merge(fresh)
         else:
@@ -184,6 +170,77 @@ class ControlService:
             for child in cancelled:
                 self.notify_flow_state(child)
         logger.info("flow {} finalization requested", flow.id)
+
+    @staticmethod
+    def _finish_locked(tx: Database, flow: Flow, delivery: FlowDelivery | None,
+                       reason: ArchiveReason, summary: str) -> Flow | None:
+        """Apply one conclusion under the workflow lock, giving verified merges priority."""
+        if delivery is not None and delivery.state is DeliveryState.MERGED:
+            record_merge(
+                tx, flow, delivery, PullRequestMerge.model_validate({
+                    "number": delivery.pr_number, "merged": True,
+                    "merged_at": delivery.merged_at, "merge_commit_sha": delivery.merge_commit_sha,
+                }), origin="finish",
+            )
+            return flow
+        if reason is ArchiveReason.SUCCEEDED:
+            if JobStore(tx).awaiting_start(flow):
+                raise ValueError("cannot finish before start dependencies are satisfied")
+            if not summary.strip():
+                raise ValueError("successful completion requires a conclusion")
+            if delivery is not None and delivery.pr_number is not None:
+                raise ValueError("a delivered PR must be merged before successful completion")
+        if flow.archive_reason is not None:
+            return None
+        return finalize_flow(tx, flow, reason, summary=summary.strip() or None)
+
+    @staticmethod
+    def _cause(root: Flow, sources: list[int]) -> str:
+        dependencies = ", ".join(f"#{key}" for key in sources)
+        cause = f"Cancelled due to dependencies {dependencies}" if sources else "Archived with descendants"
+        return f"{cause} (root #{root.id}, attempt {root.required_attempt_id})."
+
+    def preview_archive_tree(self, flow_id: int, expected_attempt_id: int) -> ArchivePreview:
+        with self.database.transaction() as tx:
+            root = self._finish_target(FlowStore(tx).get_flow(flow_id), expected_attempt_id)
+            if root is None:
+                raise ValueError("Already archived")
+            return plan_archive_tree(tx, root).preview
+
+    def archive_tree(self, flow_id: int, expected_attempt_id: int, scope: str) -> ArchiveBatch:
+        changed: list[Flow] = []
+        with self.database.transaction() as tx:
+            root = self._finish_target(FlowStore(tx).get_cancellation_root(flow_id), expected_attempt_id)
+            if root is None:
+                raise ValueError("Already archived")
+            tx.lock_start_graph(root.repo, root.installation_id, exclusive=True)
+            candidate = plan_archive_tree(tx, root)
+            if scope != candidate.preview.scope:
+                raise ValueError("Archive scope changed")
+            locked = tx.lock_workflows(list(candidate.lock_ids))
+            # A creator without dependencies can append a child before its row lock is acquired.
+            plan = plan_archive_tree(tx, root)
+            if scope != plan.preview.scope or not plan.lock_ids <= locked.keys():
+                raise ValueError("Archive scope changed")
+            if not any("descendant" in item.reasons for item in plan.preview.targets):
+                raise ValueError("No active descendants")
+            for item in plan.preview.targets:
+                result = self._finish_locked(
+                    tx, plan.rows[item.flow_id], plan.deliveries.get(item.flow_id),
+                    ArchiveReason.ABANDONED, self._cause(root, item.sources),
+                )
+                if result is None:
+                    raise ValueError("Target already settling")
+                changed.append(result)
+        for flow in changed:
+            if flow.archive_reason is ArchiveReason.SUCCEEDED:
+                self.notify_merge(flow)
+            else:
+                self.notify_flow_state(flow)
+        return ArchiveBatch(results=[
+            ArchiveResult(flow_id=f.id, attempt_id=f.required_attempt_id, lifecycle=f.state,
+                          archive_reason=f.archive_reason) for f in changed
+        ])
 
     def resume(self, flow: Flow, *, expected_attempt_id: int, coding_agent: CodingBackend | None = None) -> Flow:
         """Explicitly start a new Attempt; stale/repeated requests cannot revive old work."""

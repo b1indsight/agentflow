@@ -256,8 +256,9 @@ def test_confirmed_stop_can_be_reacknowledged_after_flow_rebind(store, service):
 
 
 @pytest.mark.parametrize("remote_state", ["open", "closed", "merged"])
+@pytest.mark.parametrize("tree", [False, True])
 async def test_cancelled_creation_persists_pr_identity_and_merge_before_stop(
-    store, service,
+    store, service, tree,
     remote_state,
     recording_resources,
 ):
@@ -295,7 +296,16 @@ async def test_cancelled_creation_persists_pr_identity_and_merge_before_stop(
     dependent = FlowService(store.database).create_flow(
         flow.repo, None, flow.installation_id, task_content="wait for PR", depends_on=[flow.id],
     )
-    service.cancel(flow)
+    if tree:
+        root = store.flows.create_flow(flow.repo, 2, flow.installation_id)
+        store.flows.set_child_flow_ids(root.id, [flow.id])
+        preview = service.preview_archive_tree(root.id, root.required_attempt_id)
+        batch = service.archive_tree(root.id, root.required_attempt_id, preview.scope)
+        assert {item.flow_id: item.lifecycle for item in batch.results} == {
+            flow.id: FlowState.FINALIZING, root.id: FlowState.ARCHIVED, dependent.id: FlowState.ARCHIVED,
+        }
+    else:
+        service.cancel(flow)
     assert store.flows.get_flow(flow.id).state is FlowState.FINALIZING
     assert store.flows.get_flow(dependent.id).state is FlowState.ARCHIVED
     remote = PullRequest(
@@ -369,3 +379,31 @@ async def test_preparation_result_releases_cancelled_binding_after_application(
     await coordinator(store, RecordingGitHub()).results.apply(job.id)
     assert store.jobs.get_job(job.id).result_applied_at is not None
     assert store.flows.get_flow_execution(flow.id).released_at is not None
+
+
+def test_archive_tree_rollback_and_running_child(store, service, monkeypatch):
+    from app.persistence.flows import FlowStore
+
+    child, job = running(store)
+    root = store.flows.create_flow(child.repo, 2, child.installation_id)
+    store.flows.set_child_flow_ids(root.id, [child.id])
+    preview = service.preview_archive_tree(root.id, root.required_attempt_id)
+    notified = []
+    monkeypatch.setattr(service, "notify_flow_state", lambda flow: notified.append(flow.id))
+
+    def fail_archive(*args):
+        raise RuntimeError("archive interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(FlowStore, "archive_attempt", fail_archive)
+        with pytest.raises(RuntimeError, match="archive interrupted"):
+            service.archive_tree(root.id, root.required_attempt_id, preview.scope)
+    assert not notified and not store.stops.has_pending(child.id)
+    assert store.flows.get_flow(child.id).archive_reason is None
+    batch = service.archive_tree(root.id, root.required_attempt_id, preview.scope)
+    assert sorted(notified) == sorted([root.id, child.id])
+    assert store.stops.pending("w").job_id == job.id
+    assert store.flows.get_flow_execution(child.id).released_at is None
+    assert {item.flow_id: item.lifecycle for item in batch.results} == {
+        child.id: FlowState.ARCHIVED, root.id: FlowState.ARCHIVED,
+    }

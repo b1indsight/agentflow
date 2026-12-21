@@ -3200,3 +3200,24 @@ audio[controls] {
 .diff-quote:is(:hover, :focus-visible) {
   color: var(--ink);
 }
+.archive-tree.workspace-dialog {
+  border-radius: 0;
+}
+.archive-impact {
+  padding: 16px;
+  overflow-wrap: anywhere;
+  line-height: 1.7;
+}
+.archive-impact ul {
+  margin: 16px 0;
+}
+.archive-impact li {
+  border-top: 1px solid var(--line);
+  padding: 8px 0;
+}
+.archive-impact li div {
+  color: var(--muted);
+}
+.archive-impact a {
+  color: var(--accent);
+}

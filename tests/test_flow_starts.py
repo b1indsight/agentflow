@@ -727,3 +727,48 @@ async def test_concurrent_roots_cancel_shared_waiter_once(store, delegation, mon
     await asyncio.gather(*(asyncio.to_thread(runtime.service.cancel, root) for root in (a, b)))
     assert sorted(notified) == [a.id, b.id, join.id]
     assert runtime.console_store.detail(join.id).archive_reason == "abandoned"
+
+
+async def test_archive_tree_rechecks_creator_after_lock_wait(store, delegation):
+    # A dependency-free fork only takes its creator's workflow lock. The old preview
+    # must not silently abandon it or leave it behind after archiving its creator.
+    parent, create, _, runtime, _ = delegation
+    child = await create("creator")
+    preview = runtime.service.preview_archive_tree(parent.id, parent.required_attempt_id)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with runtime.database.transaction() as tx:
+            pid = tx.scalar("SELECT pg_backend_pid()")
+            tx.lock_workflow(child.id)
+            new = FlowService(tx).create_flow(parent.repo, None, parent.installation_id, task_content="new")
+            FlowStore(tx).set_child_flow_ids(child.id, [new.id])
+            pending = pool.submit(runtime.service.archive_tree, parent.id, parent.required_attempt_id, preview.scope)
+            await wait_for_blocked_transaction(store, pid, pending)
+        with pytest.raises(ValueError, match="scope changed"):
+            pending.result(timeout=5)
+    assert all(store.flows.get_flow(f.id).archive_reason is None for f in (parent, child, new))
+
+
+async def test_tree_archive_preserves_merged_child_and_external_waiter(store, delegation):
+    parent, create, _, runtime, _ = delegation
+    child = await create("delivered")
+    external = FlowService(store.database).create_flow(
+        parent.repo, None, parent.installation_id, task_content="other", depends_on=[child.id],
+    )
+    merge = make_pr(store, child, 88)
+    service = runtime.service
+    old = service.preview_archive_tree(parent.id, parent.required_attempt_id)
+    assert external.id in {item.flow_id for item in old.targets}
+    delivery = store.attempts.get_delivery(child.id)
+    delivery.state = DeliveryState.MERGED
+    delivery.merge_commit_sha = merge.merge_commit_sha
+    delivery.merged_at = merge.merged_at
+    store.attempts.update_delivery(delivery)
+    with pytest.raises(ValueError, match="scope changed"):
+        service.archive_tree(parent.id, parent.required_attempt_id, old.scope)
+    preview = service.preview_archive_tree(parent.id, parent.required_attempt_id)
+    assert {item.flow_id: item.reasons for item in preview.targets} == {
+        parent.id: ["root"], child.id: ["descendant", "merged"],
+    }
+    service.archive_tree(parent.id, parent.required_attempt_id, preview.scope)
+    assert store.flows.get_flow(child.id).archive_reason is ArchiveReason.SUCCEEDED
+    assert store.flows.get_flow(external.id).archive_reason is None
