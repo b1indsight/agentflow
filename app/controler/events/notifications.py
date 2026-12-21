@@ -8,7 +8,14 @@ from loguru import logger
 from pydantic import TypeAdapter, ValidationError
 
 from app.contracts.turn import CodingNotice, NotificationMember, TurnContext
-from app.controler.events.consumer import Callbacks, consume, cycle, database_work, process_receipt
+from app.controler.events.consumer import (
+    Callbacks,
+    consume,
+    cycle,
+    database_work,
+    fail_receipt,
+    process_receipt,
+)
 from app.controler.tasks import drain_bounded, periodic
 from app.controler.workflow import review_requests
 from app.controler.workflow.service import ControlService
@@ -125,6 +132,7 @@ class NotificationConsumer:
         if not github:
             return
         owner = self.owner()
+        reject = partial(fail_receipt, limit=_RETRY_LIMIT, fail=self._fail)
         empty = False
 
         async def deliver(_: int) -> None:
@@ -141,13 +149,13 @@ class NotificationConsumer:
                     review = review_requests.ReviewNotice.model_validate(item.payload)
                     matches = await review.matches(github)
                 except GitHubError as exc:
-                    await database_work(self._fail, claim, exc.kind.value, not exc.retryable)
+                    await database_work(reject, claim, exc.kind.value, not exc.retryable)
                     return
                 except Exception as error:  # noqa: BLE001 -- isolate per-recipient read failures
-                    await database_work(self._fail, claim, type(error).__name__, isinstance(error, ValueError))
+                    await database_work(reject, claim, type(error).__name__, isinstance(error, ValueError))
                     return
                 if not matches:
-                    await database_work(self._fail, claim, "PR 已关闭、改投或更新", True)
+                    await database_work(reject, claim, "PR 已关闭、改投或更新", True)
                     return
             await database_work(process_receipt, self.database, claim, partial(self._apply, owner),
                                 self._fail, limit=_RETRY_LIMIT)
@@ -187,7 +195,6 @@ class NotificationConsumer:
     def _fail(self, claim: NotificationClaim, code: str, permanent: bool) -> None:
         with self.database.transaction() as tx:
             tx.exec("SET LOCAL statement_timeout = '2s'")
-            permanent = permanent or claim.attempts >= _RETRY_LIMIT
             state = "failed" if permanent else "pending"
             delay = 0.0 if permanent else retry_delay(claim.tries, tx.now())
             if item := NotificationStore(tx).settle(claim, state, code, delay):

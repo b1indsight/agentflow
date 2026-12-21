@@ -2,7 +2,7 @@
 
 import asyncio
 import threading
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -244,3 +244,40 @@ async def test_shutdown_drains_review_failure_off_loop(store, delegated, monkeyp
     with pytest.raises(asyncio.CancelledError):
         await sweep
     assert store.database.scalar("SELECT state FROM notify") == "failed"
+
+
+async def test_cancel_during_review_backoff_retires_immediately(store, service, delegated, monkeypatch):
+    # A cancelled job must not wait for GitHub's Retry-After before releasing its result.
+    subject, _, _, job, _ = delegated
+    _, result = await prepare_delivery(store, delegated, monkeypatch)
+    merges.incoming.side_effect = GitHubError(GitHubErrorKind.TRANSIENT, "read", retry_after="60")
+    with pytest.raises(ResultPending):
+        await apply_result(subject, job, result)
+    service.cancel(store.flows.get_flow(job.flow_id))
+    assert store.jobs.get_job(job.id).verify_next_at > store.database.now()
+    assert await subject.results.apply(job.id) == JobState.DONE
+    assert store.jobs.get_job(job.id).result_applied_at is not None
+    merges.incoming.assert_awaited_once()
+    assert not store.database.scalar("SELECT count(*) FROM notify")
+
+
+@pytest.mark.parametrize("prior_tries,stop", [(3, False), (4, True)])
+@pytest.mark.parametrize("stage", ["read", "commit"])
+async def test_review_failure_resolves_retry_before_persistence(
+    store, delegated, monkeypatch, prior_tries, stop, stage,
+):
+    # The writer must receive the same final disposition for remote and transaction failures.
+    _, github, _, _, _ = delegated
+    await deliver(store, delegated, monkeypatch)
+    store.database.exec("UPDATE notify SET tries=%s", (prior_tries,))
+    consumer = NotificationConsumer(store.database, lambda: None, github)
+    if stage == "read":
+        merges.incoming.side_effect = GitHubError(GitHubErrorKind.TRANSIENT, "read")
+    else:
+        monkeypatch.setattr(consumer, "_apply", Mock(side_effect=RuntimeError("commit failed")))
+    writer = Mock(wraps=consumer._fail)
+    monkeypatch.setattr(consumer, "_fail", writer)
+    await consumer.sweep_reviews()
+    writer.assert_called_once()
+    assert writer.call_args.args[2] is stop
+    assert store.database.scalar("SELECT state FROM notify") == ("failed" if stop else "pending")

@@ -34,6 +34,13 @@ def consume[T: Receipt](
     return handled
 
 
+def fail_receipt[T: Receipt](
+    item: T, code: str, permanent: bool, *, limit: int, fail: Callable[[T, str, bool], None],
+) -> None:
+    """Resolve retry exhaustion before the writer persists the final disposition."""
+    fail(item, code, permanent or item.attempts >= limit)
+
+
 def process_receipt[T: Receipt](
     db: Database, item: T, apply: Callable[[Database, T, Callbacks], bool],
     fail: Callable[[T, str, bool], None], *, limit: int, loop: asyncio.AbstractEventLoop | None = None,
@@ -50,7 +57,7 @@ def process_receipt[T: Receipt](
                 return False
     except Exception as error:  # noqa: BLE001 -- persist a sanitized failure per receipt
         permanent = isinstance(error, (KeyError, TypeError, ValueError, ValidationError, FlowQuotaError))
-        fail(item, type(error).__name__, permanent or item.attempts >= limit)
+        fail_receipt(item, type(error).__name__, permanent, limit=limit, fail=fail)
         logger.warning("receipt processing failed: reason={}", type(error).__name__)
         return False
     for callback in callbacks:
