@@ -5,12 +5,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from random import uniform
 from typing import Literal
-from uuid import uuid4
 
+from psycopg import sql
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
-from app.persistence.database import Repository
+from app.persistence.leases import LeaseStore
 
 
 class DeliveryConflict(ValueError):
@@ -32,7 +32,7 @@ class Webhook(BaseModel):
     error_code: str | None
 
 
-class WebhookStore(Repository):
+class WebhookStore(LeaseStore):
     """Own durable receipt consumption and transaction-bound delivery audit deduplication."""
 
     def receive(self, delivery_id: str, event_type: str, payload: dict, digest: str) -> None:
@@ -58,27 +58,21 @@ class WebhookStore(Repository):
             if row is None or (row["event_type"], row["body_digest"]) != (event_type, digest):
                 raise DeliveryConflict("delivery identity conflicts with persisted receipt")
 
+    table = "events"
+    key = "delivery_id"
+    attempts_column = "attempts"
+    deadline = "next_at"
+
     def claim(self) -> Webhook | None:
-        now = self._db.now()
-        return self._db.one(
-            "WITH candidate AS (SELECT delivery_id FROM events head WHERE "
-            "((state='pending' AND next_at<=%s) OR (state='processing' AND claim_expires_at<=%s)) "
+        return self._claim(Webhook, sql.SQL(
             "AND NOT EXISTS (SELECT 1 FROM events older WHERE older.state != 'done' "
             "AND older.inbox_position < head.inbox_position AND "
             "older.payload #>> '{repository,full_name}' = head.payload #>> '{repository,full_name}') "
-            "ORDER BY inbox_position FOR UPDATE SKIP LOCKED LIMIT 1) "
-            "UPDATE events w SET state='processing',attempts=attempts+1,claim_token=%s,"
-            "claim_expires_at=%s FROM candidate c WHERE w.delivery_id=c.delivery_id RETURNING w.*",
-            (now, now, uuid4().hex, now + timedelta(seconds=60)), model=Webhook,
-        )
+            "ORDER BY inbox_position"
+        ))
 
     def lock(self, item: Webhook) -> bool:
-        """Fence a claimed delivery for the complete business transaction."""
-        return self._db.exists(
-            "SELECT delivery_id FROM events WHERE delivery_id=%s AND state='processing' "
-            "AND claim_token=%s AND claim_expires_at>%s FOR UPDATE",
-            (item.delivery_id, item.claim_token, self._db.now()),
-        )
+        return self._lock(item.delivery_id, item.claim_token) is not None
 
     def complete(self, item: Webhook) -> bool:
         return self._db.exists(

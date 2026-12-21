@@ -167,7 +167,7 @@ async def prepare_revision(
                 context=batch.context if batch else None, instruction=instruction,
             )
         turn = CodingTask(
-            turn=payload.get("turn"),
+            turn=payload.get("turn"), notification_batch=payload.get("notification_batch"),
             flow_id=flow.id, attempt_id=attempt.id, repo=flow.repo, issue_number=flow.issue_number,
             task_content=content, images=images, branch=delivery.branch, base_branch=remote.base_branch,
             purpose=purpose, pr_number=number,

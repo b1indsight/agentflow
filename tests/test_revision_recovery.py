@@ -4,11 +4,12 @@ import asyncio
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import httpx
 import pytest
+from psycopg import OperationalError
 from psycopg.types.json import Jsonb
 
 from app import github as gh
@@ -17,6 +18,7 @@ from app.contracts.protocol.execution import CodingTask, Succeeded, terminal_dig
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import EffectState, ResultPending
 from app.contracts.turn import TurnContext
+from app.controler.events.notifications import NotificationConsumer
 from app.controler.review.context import build_review_context
 from app.controler.workflow.lifecycle import prove_reopen
 from app.controler.workflow.revisions import verify_revision_result
@@ -26,6 +28,8 @@ from app.github import repositories as repo_api
 from app.persistence.activity import AgentInputStore
 from app.persistence.console import ConsoleStore
 from app.persistence.jobs import JobStore
+from app.persistence.notifications import NotificationStore
+from app.persistence.results import ResultStore
 from app.persistence.store import Store
 from tests.flow_fixtures import PNG_IMAGE, sql_exec, sql_one
 from tests.github import (
@@ -860,3 +864,335 @@ async def test_permanent_verification_failure_is_applied_without_backoff(store, 
     assert await subject.results.apply(job.id) is models.JobState.FAILED
     assert store.results.get_plan(job.id).error == str(error)
     assert store.jobs.get_job(job.id).verify_next_at is None
+
+
+async def _commit_finish(store, service, browser_recovery, mode="mixed", *, issue=842):
+    flow, subject, _ = browser_recovery
+    target = store.flows.create_flow(flow.repo, issue, flow.installation_id)
+    source = f"flow:{target.id}"
+    turn = TurnContext(source=source, source_attempt_id=target.required_attempt_id + int(mode == "late"),
+                       request_id=str(uuid4()), notify=[source, "user:alice"])
+    service.append_agent_task(flow.id, "Check row count", turn.request_id, turn=turn)
+    job = store.assignments.assign_job("worker-a", "check", "epoch")
+    task = await subject.prepare(job)
+    assert task.turn == turn
+    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "check", "epoch")
+    subject.mark_started(job, "worker-a")
+    notify = {"inherit": None, "empty": []}.get(mode, [source, "user:alice", source, "flow:999999"])
+    if mode == "long":
+        # A high-entropy subject cannot fit in a PostgreSQL B-tree key.
+        notify.append("user:" + "".join(uuid4().hex for _ in range(256)))
+    output = revision_output(summary="7 rows", finish={"message": "Check report", "notify": notify})
+    result = verified_result(task, output=output, input_request="Check report",
+                             commit_sha=None, remote_sha=None, baseline_sha=None)
+    assert await apply_result(subject, job, result) is models.JobState.DONE
+    report_settled(store, job.id, epoch="epoch")
+    assert await subject.results.apply(job.id) is models.JobState.DONE
+    assert not store.jobs.list_jobs(target.id)
+    return flow, target, turn, job
+
+
+@pytest.mark.parametrize("repository,method", [(ResultStore, "get_plan"), (JobStore, "get_job")])
+async def test_notification_delivery_does_not_read_sender(store, service, browser_recovery, monkeypatch, repository, method):
+    _, first, _, job = await _commit_finish(store, service, browser_recovery)
+    _, second, _, _ = await _commit_finish(store, service, browser_recovery, issue=843)
+    read = getattr(repository, method)
+    failures = 0
+
+    def unavailable(self, job_id):
+        nonlocal failures
+        if job_id == job.id:
+            failures += 1
+            raise OperationalError()
+        return read(self, job_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(repository, method, unavailable)
+        NotificationConsumer(store.database, lambda: "user:alice").sweep()
+    assert failures == 0
+    assert len(store.jobs.list_jobs(first.id)) == len(store.jobs.list_jobs(second.id)) == 1
+
+
+@pytest.mark.parametrize("offset", [-30, 30])
+async def test_notification_retry_clock_uses_database_time(store, service, browser_recovery, monkeypatch, offset):
+    _, _, turn, _ = await _commit_finish(store, service, browser_recovery)
+    before = store.database.scalar("SELECT now()")
+    monkeypatch.setattr(type(store.database), "now", lambda self: before + timedelta(seconds=offset))
+    monkeypatch.setattr(type(store.database), "lock_workers", Mock(side_effect=OperationalError))
+    NotificationConsumer(store.database, lambda: "user:alice").sweep()
+    assert store.database.scalar(
+        "SELECT due_at - interval '2 seconds' BETWEEN %s AND now() FROM notify WHERE recipient=%s",
+        (before, turn.source),
+    )
+
+
+async def test_notification_lost_ack_does_not_requeue(store, service, browser_recovery, monkeypatch):
+    _, target, turn, _ = await _commit_finish(store, service, browser_recovery)
+    source = turn.source
+    consumer = NotificationConsumer(store.database, lambda: "user:alice")
+    claim = NotificationStore.claim
+    receipts = []
+
+    def capture(*args, **kwargs):
+        item = claim(*args, **kwargs)
+        if item:
+            receipts.append(item)
+        return item
+
+    with monkeypatch.context() as patch:
+        patch.setattr(NotificationStore, "claim", capture)
+        consumer.sweep()
+    for receipt in receipts:
+        consumer._fail(receipt, "OperationalError", False)
+    assert sql_one(store, "SELECT state,tries FROM notify WHERE recipient=%s", (source,)) == {
+        "state": "queued", "tries": 1,
+    }
+    NotificationConsumer(store.database, lambda: "user:alice").sweep()
+    reply, = store.jobs.list_jobs(target.id)
+    assert reply.payload["awaiting_turn"]
+
+
+async def test_notification_lock_failure_exhausts_retries(store, service, browser_recovery, monkeypatch):
+    _, target, turn, _ = await _commit_finish(store, service, browser_recovery)
+    source = turn.source
+    with monkeypatch.context() as patch:
+        patch.setattr(type(store.database), "lock_workers", Mock(side_effect=OperationalError))
+        for attempt in range(1, 6):
+            sql_exec(store, "UPDATE notify SET due_at=now()")
+            NotificationConsumer(store.database, lambda: "user:alice").sweep()
+            NotificationConsumer(store.database, lambda: "user:alice").sweep()
+            assert sql_one(store, "SELECT state,tries FROM notify WHERE recipient=%s", (source,)) == {
+                "state": "failed" if attempt == 5 else "pending", "tries": attempt,
+            }
+    assert not store.jobs.list_jobs(target.id)
+
+
+async def test_notification_turnover_before_activation(store, service, browser_recovery):
+    from app.persistence.activity import ActivityStore
+
+    flow, target, turn, _ = await _commit_finish(store, service, browser_recovery)
+    NotificationConsumer(store.database, lambda: "user:alice").sweep()
+    reply, = store.jobs.list_jobs(target.id)
+    assert reply.payload["awaiting_turn"]
+    service.cancel(target)
+    replacement = service.resume(target, expected_attempt_id=target.required_attempt_id)
+    for _ in range(2):
+        NotificationConsumer(store.database, lambda: "user:alice").sweep()
+    assert not any(j.kind == models.JobKind.CODING and j.attempt_id == replacement.required_attempt_id
+                   for j in store.jobs.list_jobs(target.id))
+    assert [i.title for i in ActivityStore(store.database).page(flow.id).items].count(f"{turn.source} · 未送达") == 1
+
+
+@pytest.mark.parametrize("mode", ["inherit", "mixed", "empty", "late", "busy", "retry", "restart", "long"])
+async def test_finish_delivers_only_committed_results_once(store, service, browser_recovery, mode, monkeypatch):
+    from app.controler.workflow.service import ControlService
+    from app.domain.flow_policy import FlowEvent
+    from app.persistence.activity import ActivityStore
+    from tests.flow_fixtures import apply_flow_event, enqueue_job
+
+    flow, target, turn, job = await _commit_finish(store, service, browser_recovery, mode)
+    source = turn.source
+    if mode == "restart":
+        NotificationConsumer(store.database, lambda: None).sweep()
+        assert sql_one(store, "SELECT state,tries FROM notify WHERE recipient='user:alice'") == {
+            "state": "pending", "tries": 0,
+        }
+    register_worker(store, "worker-c", repo=flow.repo, epoch="epoch")
+    initial = enqueue_job(store, target.id, models.JobKind.INITIAL)
+    assert store.assignments.assign_job("worker-c", "start", "epoch").id == initial.id
+    if mode == "retry":
+        with monkeypatch.context() as patch:
+            patch.setattr(ControlService, "enqueue_locked_input", Mock(side_effect=OperationalError))
+            NotificationConsumer(store.database, lambda: "user:alice").sweep()
+        assert len(store.jobs.list_jobs(target.id)) == 1
+        sql_exec(store, "UPDATE notify SET due_at=now()")
+    if mode == "busy":
+        NotificationConsumer(store.database, lambda: "user:alice").sweep()
+        assert store.jobs.list_jobs(target.id)[-1].payload["awaiting_turn"]
+    assert store.assignments.finish_assignment(initial.id, "worker-c", "start", models.JobState.DONE, "epoch")
+    report_settled(store, initial.id, epoch="epoch")
+    delivery = store.attempts.bind_delivery(target.required_attempt_id, "flow/842")
+    delivery.pr_number, delivery.state = 842, models.DeliveryState.OPEN
+    store.attempts.update_delivery(delivery)
+    apply_flow_event(store, target, FlowEvent.DELIVERY_APPLIED)
+    for _ in range(2):
+        NotificationConsumer(store.database, lambda: "user:alice").sweep()
+        sql_exec(store, "UPDATE jobs SET payload=payload-'activate_after' WHERE payload ? 'activate_after'")
+        ControlService(database=store.database).dispatch_pending_inputs()
+    items = ActivityStore(store.database).page(flow.id).items
+    assert any(item.metadata.get("recipient") == "user:alice" for item in items) == (mode != "empty")
+    if mode == "late":
+        assert any(item.title == f"{source} · 未送达" for item in items)
+    queued = [j for j in store.jobs.list_jobs(target.id) if j.kind == models.JobKind.CODING]
+    if mode in {"late", "empty"}:
+        assert not queued
+        return
+    reply, = queued
+    assert store.assignments.assign_job("worker-c", "read", "epoch").id == reply.id
+    assert "7 rows" in reply.payload["instruction"] and turn.request_id in reply.payload["instruction"]
+    sender = TurnContext.model_validate(reply.payload["turn"])
+    assert sender.source == f"flow:{flow.id}" and sender.source_attempt_id == job.attempt_id
+    assert not sender.notify and sender.request_id != turn.request_id
+
+
+async def test_queued_delegate_cannot_restart_a_failed_turn(store, service, browser_recovery):
+    flow, subject, _ = browser_recovery
+    service.append_agent_task(flow.id, "Start", str(uuid4()))
+    job = store.assignments.assign_job("worker-a", "check", "epoch")
+    task = await subject.prepare(job)
+    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "check", "epoch")
+    subject.mark_started(job, "worker-a")
+    turn = TurnContext(source="flow:123", source_attempt_id=17, request_id=str(uuid4()))
+    service.append_agent_task(flow.id, "Agent follow-up", turn.request_id, turn=turn)
+    failed = verified_result(task, exit_code=1, output=None, failure_stage="execution")
+    assert await apply_result(subject, job, failed) is models.JobState.FAILED
+    report_settled(store, job.id, epoch="epoch")
+    service.dispatch_pending_inputs()
+    assert store.flows.get_flow(flow.id).state is models.FlowState.BLOCKED
+    owner = TurnContext(source="user:alice", request_id=str(uuid4()))
+    service.append_agent_task(flow.id, "Recover", owner.request_id, turn=owner)
+    resumed = store.assignments.assign_job("worker-a", "recover", "epoch")
+    assert resumed.payload["instruction"] == "Recover"
+
+
+@pytest.mark.parametrize("digest", [True, False])
+async def test_notification_key_upgrade_preserves_pending_delivery(store, service, browser_recovery, digest):
+    _, _, turn, job = await _commit_finish(store, service, browser_recovery)
+    NotificationConsumer(store.database, lambda: None).sweep()
+    fields = "recipient,target_attempt,request_id,state,tries,reason,due_at"
+    before = store.database.all(f"SELECT {fields},recipient_digest,payload FROM notify ORDER BY recipient")
+    sql_exec(store, f"CREATE TABLE result_notifications AS SELECT event_id::bigint job_id,{fields}"
+             + (",recipient_digest" if digest else "") + " FROM notify")
+    sql_exec(store, "DROP TABLE notify")
+    store.init_db()
+    store.init_db()
+    assert store.database.all(f"SELECT {fields},recipient_digest,payload FROM notify ORDER BY recipient") == before
+    assert store.database.scalar("SELECT count(*) FROM notify WHERE event_id=%s AND payload->>'reference'=%s",
+                                 (str(job.id), turn.request_id)) == len(before)
+
+
+def _notice(store, target, sender, event, *, message="Please check"):
+    NotificationStore(store.database).record(
+        event_type="coding_result", event_id=str(event),
+        recipients={f"flow:{target.id}": target.required_attempt_id},
+        payload={"flow_id": sender.id, "attempt_id": sender.required_attempt_id,
+                 "reference": f"request-{event}", "message": message, "summary": f"Result {event}"},
+    )
+
+
+async def test_concurrent_notifications_one_turn_and_pinned_replies(store, service, browser_recovery):
+    target, subject, _ = browser_recovery
+    senders = [store.flows.create_flow(target.repo, number, target.installation_id) for number in (842, 843)]
+    for index, sender in enumerate(senders):
+        _notice(store, target, sender, index + 1)
+        _notice(store, target, sender, index + 1, message="replay")
+    consumers = [NotificationConsumer(store.database, lambda: None) for _ in senders]
+    assert sum(await asyncio.gather(*(asyncio.to_thread(c.sweep) for c in consumers))) == 2
+    service.dispatch_pending_inputs()
+    queued, = [job for job in store.jobs.list_jobs(target.id) if (job.payload or {}).get("awaiting_turn")]
+    assert "replay" not in queued.payload["instruction"]
+    members = queued.payload["notification_members"]
+    assert len(members) == 2
+    assert store.database.scalar("SELECT count(*) FROM notify WHERE state='queued'") == 2
+    # Age the first receipt. New arrivals cannot extend its deadline.
+    sql_exec(store, """UPDATE jobs SET payload=jsonb_set(payload,'{activate_after}','1') WHERE id=%s""", (queued.id,))
+    _notice(store, target, senders[0], 3)
+    consumers[0].sweep()
+    service.dispatch_pending_inputs()
+    job = store.assignments.assign_job("worker-a", "batch", "epoch")
+    assert job.id == queued.id
+    task = await subject.prepare(job)
+    assert task.turn is None
+    batch = task.notification_batch
+    assert [m.reference for m in batch.members] == [m["reference"] for m in members] + ["request-3"]
+    assert {m.turn.source for m in batch.members} == {f"flow:{s.id}" for s in senders}
+    assert len({m.turn.request_id for m in batch.members}) == 3
+    assert store.database.scalar("SELECT count(*) FROM notify WHERE state='active'") == 3
+    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "batch", "epoch")
+    subject.mark_started(job, "worker-a")
+    _notice(store, target, senders[1], 4)
+    consumers[0].sweep()
+    assert store.jobs.get_job(job.id).payload["notification_batch"] == batch.model_dump(mode="json")
+    first = senders[0]
+    source = f"flow:{first.id}"
+    service.cancel(first)
+    service.resume(first, expected_attempt_id=first.required_attempt_id)
+    output = revision_output(summary="Handled", finish={"message": "Done", "notify": [source]})
+    result = verified_result(task, output=output, input_request="Done", commit_sha=None, remote_sha=None, baseline_sha=None)
+    assert await apply_result(subject, job, result) is models.JobState.DONE
+    consumers[1].sweep()
+    assert sql_one(store, "SELECT target_attempt,state FROM notify WHERE recipient=%s", (source,)) == {
+        "target_attempt": first.required_attempt_id, "state": "failed",
+    }
+
+
+def test_notification_queue_boundaries(store, service, browser_recovery):
+    sender, _, _ = browser_recovery
+    target = store.flows.create_flow(sender.repo, 842, sender.installation_id)
+    consumer = NotificationConsumer(store.database, lambda: None)
+    for index in range(33):
+        _notice(store, target, sender, index + 1)
+    assert consumer.sweep() == 33
+    service.append_agent_task(target.id, "Separate", str(uuid4()))
+    _notice(store, target, sender, 34)
+    consumer.sweep()
+    for index, text in enumerate(["a" * 9000, "b" * 9000, "c" * 17000]):
+        _notice(store, target, sender, index + 35, message=text)
+        consumer.sweep()
+    jobs = store.jobs.list_jobs(target.id)
+    assert [len(j.payload.get("notification_members", [])) for j in jobs] == [32, 1, 0, 2, 1, 1]
+    assert jobs[2].payload["instruction"] == "Separate"
+    assert "c" * 17000 in jobs[-1].payload["instruction"]
+
+
+def test_notification_reclaim_and_unknown_event_isolation(store, browser_recovery):
+    sender, _, _ = browser_recovery
+    target = store.flows.create_flow(sender.repo, 842, sender.installation_id)
+    receipts = NotificationStore(store.database)
+    receipts.record(event_type="other", event_id="1", recipients={f"flow:{target.id}": target.required_attempt_id},
+                    payload={"other": True})
+    _notice(store, target, sender, 1)
+    old = receipts.claim("coding_result", owner_known=False)
+    assert old and not receipts.claim("coding_result", owner_known=False)
+    sql_exec(store, "UPDATE notify SET claim_expires_at=now() WHERE state='processing'")
+    new = receipts.claim("coding_result", owner_known=False)
+    assert new.request_id == old.request_id and new.claim_token != old.claim_token
+    with store.database.transaction() as tx:
+        assert not receipts.using(tx).lock(old)
+        assert not receipts.using(tx).settle(old, "failed")
+        assert NotificationConsumer._apply(None, tx, new, [])
+    _notice(store, target, sender, 2)
+    sql_exec(store, "UPDATE notify SET payload='{}' WHERE event_id='2'")
+    _notice(store, target, sender, 3)
+    assert NotificationConsumer(store.database, lambda: None).sweep() == 1
+    assert sql_one(store, "SELECT state,reason FROM notify WHERE event_id='2'") == {
+        "state": "failed", "reason": "ValidationError",
+    }
+    assert store.database.scalar("SELECT state FROM notify WHERE event_type='other'") == "pending"
+
+
+def test_missing_legacy_result_rolls_back_upgrade(store):
+    from psycopg.errors import RaiseException
+
+    sql_exec(store, """CREATE TABLE result_notifications AS SELECT 999999 job_id,'user:a' recipient,
+             1 target_attempt,gen_random_uuid() request_id,'pending' state,0 tries,'' reason,now() due_at""")
+    sql_exec(store, "DROP TABLE notify")
+    with pytest.raises(RaiseException, match="missing coding result"):
+        store.init_db()
+    assert store.database.scalar("SELECT count(*) FROM result_notifications") == 1
+    assert store.database.scalar("SELECT to_regclass('notify')") is None
+
+
+def test_notifications_from_replaced_sender_are_separate(store, service, browser_recovery):
+    target, _, _ = browser_recovery
+    sender = store.flows.create_flow(target.repo, 842, target.installation_id)
+    _notice(store, target, sender, 1)
+    old = sender.required_attempt_id
+    service.cancel(sender)
+    replacement = service.resume(sender, expected_attempt_id=old)
+    _notice(store, target, replacement, 2)
+    assert NotificationConsumer(store.database, lambda: None).sweep() == 2
+    jobs = [job for job in store.jobs.list_jobs(target.id) if (job.payload or {}).get("awaiting_turn")]
+    assert [job.payload["notification_members"][0]["turn"]["source_attempt_id"] for job in jobs] == [
+        old, replacement.required_attempt_id,
+    ]

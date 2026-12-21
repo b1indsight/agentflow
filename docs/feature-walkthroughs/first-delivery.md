@@ -143,3 +143,7 @@ uv run pytest -q -rs tests/test_workflow_transactions.py tests/test_flow_tools.p
 ## 历史依据
 
 [重写前的说明](https://github.com/b1indsight/agentflow/blob/870a9bf35d6f2f4883f3f31d0f88108d96477d3b/docs/feature-walkthroughs/first-delivery.md)
+
+## 无 PR 时交付结果
+
+参照[示例](../plan/result-notifications-and-flow-wakeup.md)，在最终 JSON 中返回 `"finish":{"message":"等待核对结果","notify":[]}` 和 `"input_request":null`。控制台显示消息与摘要，运行槽位释放，原会话和工作区保留。无待办则等待，有排队任务则继续。已有 open_pr 回执时必须返回 `"finish":null`。旧客户端须移除 request_user_input 调用。[初轮和续轮测试](../../tests/test_remote_e2e.py)

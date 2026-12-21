@@ -127,3 +127,7 @@ agentflow flow verify 42
 ## 读不到的证据不能从状态反推
 
 账本可以解释为什么 Flow 进入某个状态，却无法从任务摘要恢复丢失的正文，也不能重建 Worker 上的工具输出。若缺少起点，重启不会用当前状态伪造一段历史；若怀疑作业错误，继续查对应 Attempt 的 `jobs`，若想看 Agent 当时的对话，转到[会话走查](../feature-walkthroughs/conversation.md)。[缺失起点的回归测试](../../tests/test_flow_states.py#L319-L337)
+
+## 查验结果投递
+
+从发送 Job 的 workflow_result 活动找到结果。`notify` 按事件类型、事件 ID 和接收方身份的 SHA-256 摘要去重。编码结果使用 `event_type=coding_result` 和发送 Job ID，保留完整身份用于核对和投递，保存目标 Attempt、请求号、重试次数及原因。每个请求号对应独立的投递活动。多个请求号可共用一个目标 Job，在激活后从 `notification_batch.members[].turn.request_id` 核对。已发布表示结果可见，已入队表示目标已接收任务，两者都不能证明对方已执行。队列尚未激活就失去原 Attempt 时，发送方会看到未送达。[投递与重放测试](../../tests/test_revision_recovery.py)

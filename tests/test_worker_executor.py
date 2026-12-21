@@ -12,7 +12,7 @@ from pydantic import SecretStr
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import execution as execution_rpc
 from app.contracts.protocol.common import StopFence
-from app.contracts.turn import TurnContext
+from app.contracts.turn import NotificationBatch, NotificationMember, TurnContext
 from app.contracts.turn_content import coding_failure_status
 from app.domain import models
 from app.domain.delivery_models import PreparedDelivery
@@ -155,12 +155,23 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
     assert "invalid coding output" in result.last_message
 
 
-async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path, initial_workspace, monkeypatch):
+@pytest.mark.parametrize("batched", [False, True])
+async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path, initial_workspace, monkeypatch, batched):
     journal, pool = initial_workspace
     task = journal.assignment.task
     task.resume_session_id = "session-1"
-    task.task_content = "Use five"
-    task.turn = TurnContext(source="flow:123", source_attempt_id=17, request_id="test")
+    if batched:
+        members = [
+            NotificationMember(
+                turn=TurnContext(source=f"flow:{i}", source_attempt_id=i, request_id=f"delivery-{i}"),
+                reference=f"request-{i}", message=f"Message {i}", summary=f"Summary {i}",
+            ) for i in (1, 2)
+        ]
+        task.notification_batch = NotificationBatch(request_id="batch", members=members)
+        task.task_content = "\n\n".join(m.instruction() for m in members)
+    else:
+        task.task_content = "Use five"
+        task.turn = TurnContext(source="flow:123", source_attempt_id=17, request_id="test")
     task.images = [PNG_IMAGE]
     agent = RecordingAgent()
     resume = AsyncMock(wraps=agent.resume)
@@ -169,9 +180,15 @@ async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path
     await executor.execute(task, assignment_secret(), tool_caller=RecordingToolCaller())
     assert not agent.started and len(agent.resumed) > 1
     session, prompt = agent.resumed[0]
-    assert "flow.request_user_input" in prompt
-    assert task.turn.model_dump_json() in prompt
-    assert session == task.resume_session_id and prompt.endswith("# Current request\nUse five")
+    assert "finish" in prompt
+    if batched:
+        assert "Default notify is empty" in prompt
+        for member in task.notification_batch.members:
+            assert member.turn.model_dump_json() in prompt
+            assert prompt.count(member.message) == 1
+    else:
+        assert task.turn.model_dump_json() in prompt
+    assert session == task.resume_session_id and prompt.endswith("# Current request\n" + task.task_content)
     assert task.branch in prompt and "# VCS guidance" not in prompt and "# Task" not in prompt
     assert resume.await_args_list[0].kwargs["context"].images == (PNG_IMAGE,)
     assert all(not call.kwargs["context"].images for call in resume.await_args_list[1:])
@@ -188,15 +205,16 @@ async def test_missing_completion_precedes_vcs_checks(tmp_path, initial_workspac
 
     class Agent(RecordingAgent):
         async def start(self, task, cwd, **kwargs):
-            assert "flow.request_user_input" in task
+            assert "finish" in task
             return models.CodingExecutionResult("session-1", output, 0)
 
         async def resume(self, session_id, prompt, *, context, **kwargs):
-            assert "[delivery]: completion tool required" in prompt
-            assert "flow.request_user_input" in prompt
+            assert "[delivery]: finish or open_pr required" in prompt
+            assert "finish" in prompt
             if pause_on_retry:
-                async with httpx.AsyncClient(trust_env=False) as client:
-                    await call_mcp(client, context, "request_user_input", message="Paused")
+                return models.CodingExecutionResult(session_id, models.CodingOutput(
+                    summary="done", addressed=[], deferred=[], finish=models.TurnFinish(message="Paused"),
+                ).model_dump_json(), 0)
             return models.CodingExecutionResult(session_id, output, 0)
 
     executor = WorkerExecutor(tmp_path, Agent(), worker_id="worker-1", state=journal, workspaces=pool)
@@ -206,7 +224,7 @@ async def test_missing_completion_precedes_vcs_checks(tmp_path, initial_workspac
         assert result.exit_code == 0 and result.input_request == "Paused"
     else:
         assert result.exit_code == 65 and result.failure_stage == "delivery"
-        assert "delivery: completion tool required" in coding_failure_status(result)
+        assert "delivery: finish or open_pr required" in coding_failure_status(result)
 
 
 async def test_selected_agent_usage_failure_preserves_coding_result(tmp_path, initial_workspace, monkeypatch):
@@ -262,7 +280,7 @@ async def test_initial_preserves_execution_failure_details(tmp_path, initial_wor
     ("amend", "captured"), ("amend", "amended"), ("amend", "parent"),
     ("schema-after-delivery", "captured"), ("missing-delivery", "captured"),
     ("dirty", "captured"), ("unpushed", "captured"),
-    ("verification-timeout", "captured"), ("verification-command", "captured"),
+    ("finish-after-delivery", "captured"), ("verification-timeout", "captured"), ("verification-command", "captured"),
     ("execution-timeout", "captured"), ("changed-after-delivery", "captured"),
 ])
 async def test_initial_corrects_completion_in_original_session(
@@ -289,8 +307,12 @@ async def test_initial_corrects_completion_in_original_session(
                  "-m", "implement", cwd=cwd)
             if problem not in {"amend", "unpushed", "execution-timeout"}:
                 _git("push", "origin", "flow/issue-8", cwd=cwd)
-            if problem in {"schema-after-delivery", "changed-after-delivery"}:
+            if problem in {"finish-after-delivery", "schema-after-delivery", "changed-after-delivery"}:
                 await self.finish(context)
+                if problem == "finish-after-delivery":
+                    return models.CodingExecutionResult("session-1", json.dumps({
+                        **json.loads(output), "finish": {"message": "Hold"},
+                    }), 0)
                 return models.CodingExecutionResult("session-1", "invalid output push-token", 0)
             if problem in {"verification-timeout", "verification-command"}:
                 return await self.finish(context)
@@ -323,7 +345,7 @@ async def test_initial_corrects_completion_in_original_session(
                         error="no pushed VCS outcome could be verified (git: target commit does not descend "
                               "from the captured base; jj: Agent declared jj but jj metadata is unavailable)",
                     )
-            if problem in {"schema-after-delivery", "changed-after-delivery",
+            if problem in {"finish-after-delivery", "schema-after-delivery", "changed-after-delivery",
                            "verification-timeout", "verification-command"} or repair_base != "captured":
                 return models.CodingExecutionResult(session_id, output, 0)
             return await self.finish(context)
@@ -513,7 +535,8 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
                         effort=None, max_output_bytes=None):
             self.started.append((task, cwd))
             schema = json.loads(output_schema.read_text())
-            assert set(schema["required"]) == {"summary", "addressed", "deferred", "input_request"}
+            assert set(schema["$defs"]["TurnFinish"]["required"]) == {"message", "notify"}
+            assert set(schema["required"]) == {"summary", "addressed", "deferred", "input_request", "finish"}
             assert schema["additionalProperties"] is False
             assert context.github.token == secret.token
             clock.return_value = late

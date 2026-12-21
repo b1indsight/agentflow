@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from app.contracts.protocol.execution import AskTask, CodingTask, WorkspaceInitTask
-from app.contracts.turn import TurnContext
+from app.contracts.turn import NotificationBatch, TurnContext
 from app.controler.workflow.preparation import AttemptTaskUnavailable, PreparationReads
 from app.domain.models import (
     Attempt,
@@ -46,7 +46,8 @@ class AttemptService:
 
     def enqueue_initial(self, flow: Flow, payload: dict | None = None, *, base_sha: str | None = None) -> Job:
         details = dict(payload or {})
-        if "turn" not in details and (turn := AgentInputStore(self._database).first_turn(flow.id)):
+        if ("turn" not in details and "notification_batch" not in details
+                and (turn := AgentInputStore(self._database).first_turn(flow.id))):
             details["turn"] = turn.model_dump(mode="json")
         if "workspace_init" in details:
             base_sha = WorkspaceInitTask.model_validate(details["workspace_init"]).base_sha
@@ -163,7 +164,7 @@ class AttemptService:
         inputs = AgentInputStore(self._database)
         details = dict(payload or {})
         if initial and initial.payload:
-            for key in ("turn", "coding"):
+            for key in ("turn", "notification_batch", "coding"):
                 if key in initial.payload:
                     details[key] = initial.payload[key]
         if "coding" in details:
@@ -183,7 +184,8 @@ class AttemptService:
                 raise AttemptTaskUnavailable("Coding requires the saved Issue content")
             text = content
         task = self.prepare_coding(
-            flow, attempt, turn=details.get("turn"), task_content=text, images=inputs.images_for(flow.id, text),
+            flow, attempt, turn=details.get("turn"), notification_batch=details.get("notification_batch"),
+            task_content=text, images=inputs.images_for(flow.id, text),
         )
         if task.pr_number is not None:
             details["pr_number"] = task.pr_number
@@ -194,12 +196,13 @@ class AttemptService:
     @staticmethod
     def prepare_coding(
         flow: Flow, attempt: Attempt, *, task_content: str, images: list[str], turn: TurnContext | None = None,
+        notification_batch: NotificationBatch | None = None,
     ) -> CodingTask:
         """Build the worker input from the prepared Attempt and this dispatch's user content."""
         delivery = attempt.delivery
         assert delivery is not None and delivery.base_branch is not None
         return CodingTask(
-            turn=turn,
+            turn=turn, notification_batch=notification_batch,
             flow_id=flow.id,
             attempt_id=attempt.id,
             repo=flow.repo,

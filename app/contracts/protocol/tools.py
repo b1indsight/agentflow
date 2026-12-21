@@ -137,7 +137,7 @@ FLOW_COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
 
 def flow_tool_names(*, allow_open_pr: bool = True, allow_commands: bool = True) -> list[str]:
     """List the MCP capabilities shared by the coding client and assignment server."""
-    names = ["request_user_input"]
+    names: list[str] = []
     if allow_open_pr:
         names.extend(("open_pr", "search_flows"))
     if allow_commands:

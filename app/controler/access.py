@@ -28,6 +28,7 @@ class OwnerAccess:
 
     def __init__(self, settings: ServerSettings, *, client: httpx.AsyncClient | None = None) -> None:
         self.settings = settings
+        self.owner_ref: str | None = None
         self.client = client if client is not None else httpx.AsyncClient(
             timeout=5.0, follow_redirects=False, trust_env=False,
         )
@@ -68,6 +69,7 @@ class OwnerAccess:
                 or email.casefold() != settings.access_owner_email.casefold()
                 or "common_name" in claims):
             raise HTTPException(403, "forbidden", headers=headers)
+        self.owner_ref = f"user:{claims['sub']}"
         return int(claims["exp"]), claims["sub"]
 
     async def _key(self, kid: str) -> jwt.PyJWK:

@@ -9,6 +9,7 @@ from psycopg.types.json import Jsonb
 
 from app.contracts.protocol.execution import CodingTask, Failed, terminal_digest
 from app.contracts.receipts import MergeArchiveNotice, ResultInbox, merge_notice_digest
+from app.contracts.turn import NotificationMember
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
     WORKSPACE_KINDS,
@@ -212,6 +213,31 @@ class JobStore(Repository):
             " ORDER BY id DESC LIMIT 1", (attempt_id,),
         )
 
+    def enqueue_notification(self, flow: Flow, member: NotificationMember) -> None:
+        """Under the target workflow lock, only the unactivated queue tail can grow."""
+        tail = self._db.one(
+            "SELECT * FROM jobs WHERE attempt_id=%s AND state='queued' AND payload ? 'awaiting_turn'"
+            " ORDER BY id DESC LIMIT 1 FOR UPDATE", (flow.required_attempt_id,), model=Job,
+        )
+        instruction = member.instruction()
+        data = member.model_dump(mode="json")
+        if tail and tail.payload and (members := tail.payload.get("notification_members")):
+            combined = tail.payload["instruction"] + "\n\n" + instruction
+            compatible = all(
+                item["turn"]["source"] != member.turn.source
+                or item["turn"]["source_attempt_id"] == member.turn.source_attempt_id for item in members
+            )
+            if compatible and len(members) < 32 and len(combined) <= 16_000:
+                payload = dict(tail.payload, instruction=combined, notification_members=[*members, data])
+                self._db.exec("UPDATE jobs SET payload=%s,updated_at=%s WHERE id=%s",
+                              (Jsonb(payload), self._db.now(), tail.id))
+                return
+        self.enqueue_job(flow, JobKind.CODING, {
+            "notification": True, "notification_members": [data], "instruction": instruction,
+            "awaiting_turn": True, "agent_task_request_id": member.turn.request_id,
+            "activate_after": self._db.scalar("SELECT extract(epoch FROM clock_timestamp())::float8 + 1"),
+        })
+
     def pending_turn_flows(self) -> list[int]:
         return [row["flow_id"] for row in self._db.all(
             "SELECT DISTINCT j.flow_id FROM jobs j JOIN flows f ON f.current_attempt_id=j.attempt_id"
@@ -219,11 +245,18 @@ class JobStore(Repository):
             " AND f.archive_reason IS NULL ORDER BY j.flow_id"
         )]
 
-    def next_pending_turn(self, attempt_id: int) -> Job | None:
-        return self._db.one(
+    def next_pending_turn(self, attempt_id: int, *, owner_only: bool = False) -> Job | None:
+        job = self._db.one(
             "SELECT * FROM jobs WHERE attempt_id=%s AND state='queued' AND payload ? 'awaiting_turn'"
-            " ORDER BY id LIMIT 1 FOR UPDATE", (attempt_id,), model=Job,
+            " AND (NOT %s OR starts_with(payload->'turn'->>'source','user:'))"
+            " ORDER BY id LIMIT 1 FOR UPDATE", (attempt_id, owner_only), model=Job,
         )
+
+        if (job and job.payload and (deadline := job.payload.get("activate_after"))
+                and len(job.payload["notification_members"]) < 32 and len(job.payload["instruction"]) < 16_000
+                and self._db.scalar("SELECT extract(epoch FROM clock_timestamp()) < %s", (deadline,))):
+            return None
+        return job
 
     def activate_turn(self, flow: Flow, job: Job, payload: dict) -> None:
         """Bind the queued browser request once its predecessor has settled, under the Flow lock."""

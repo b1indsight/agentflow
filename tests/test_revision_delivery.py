@@ -452,6 +452,15 @@ async def test_answer_checks_only_local_commit(revision_workspace, behavior, suc
         assert (repo / "change.txt").read_text() == "revision\n"
 
 
+@pytest.mark.parametrize("finish", [
+    {"message": "   "}, {"message": "ok", "notify": ["flow:0"]},
+    {"message": "ok", "source": "user:alice"}, {"message": "x" * 4001},
+])
+def test_invalid_finish_cannot_trigger_delivery(finish):
+    with pytest.raises(ValidationError):
+        revision_output(finish=finish)
+
+
 def test_coding_output_requires_summary_and_feedback_and_rejects_extra_data():
     schema = models.CodingOutput.model_json_schema()
     assert set(schema["required"]) == {"summary", "addressed", "deferred"}

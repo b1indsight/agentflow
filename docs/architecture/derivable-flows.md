@@ -21,7 +21,7 @@
 3. [写入前](../../app/controler/workers/flow/service.py#L82)，控制端在事务内重新核对当前 Attempt、编码任务、连接、分配凭据和停止状态。即使查询模型期间发生停止，也不能继续创建。见[停止时序测试](../../tests/test_flow_search.py#L204)。
 4. [常规创建流程](../../app/controler/workflow/creation.py#L18)写入 Flow 和首个 Attempt。`create_flow` 和 `fork_flow` 都在同一事务中向调用方的 `child_flow_ids` 追加真实子项，过滤历史自身占位。没有依赖时立即安排工作区初始化。[追加指令](../../app/controler/workflow/service.py#L252)沿用目标 Flow 的编码队列。追加指令按请求 ID 去重，直接创建 Flow 不按任务正文去重。重新调用 MCP 会生成新请求 ID，连接中断后应先核对任务记录，避免重复提交。
 
-当前 Flow 可用 `request_user_input` 暂停，待收到新输入后继续。其他 Flow 完成时不会自动唤醒它，也不会自动提交结果供它验收。下面的 `spawn`、`wait`、`accept` 等名称用于描述提案。
+当前 Flow 可在最终 JSON 中返回 `finish` 暂停，待收到新输入后继续。其他 Flow 可以指定它接收结果，验收仍需独立处理。下面的 `spawn`、`wait`、`accept` 等名称用于描述提案。
 
 ### 启动依赖与父子归属
 
