@@ -242,15 +242,8 @@ class ResultApplication:
                 raise ValueError("result plan digest conflicts with inbox")
         failure = await self.effects.run(plan)
         remote = None
-        if not failure and plan.review_summary and flow.current_attempt_id == plan.attempt_id:
-            if job.verify_next_at and self.database.now() < job.verify_next_at:
-                raise ResultPending(job.verify_last_error or "review lookup deferred")
-            try:
-                remote = await review_requests.destination(self.database, self.github, flow, job, plan)
-            except GitHubError as error:
-                if self._defer_read(job, PreparationReadFailure(error), prepared=True):
-                    raise ResultPending(str(error)) from error
-                logger.warning("Cannot verify review destination for job {}", job.id)
+        if not failure and plan.review_summary:
+            remote = await self._review_destination(job, plan)
         content = None
         ask_result: AskResult | None = None
         ask_existing_delivery: FlowDelivery | None = None
@@ -403,6 +396,26 @@ class ResultApplication:
         if not retired:
             self._after_commit(flow, current, plan, state)
         return state
+
+    async def _review_destination(self, job: Job, plan: ResultPlan) -> merges.Destination | None:
+        # Cancellation may have skipped PR creation while effects ran. Retired results
+        # still need their final commit, even during an earlier lookup's backoff.
+        with self.flows.locked(plan.flow_id) as context:
+            flow = context.flow
+            if not flow or not context.matches(attempt_id=plan.attempt_id):
+                return None
+            delivery = AttemptStore(context.database).get_delivery(flow.id)
+            if flow.state in TERMINAL_STATES or flow.retires(job.kind, job.attempt_id, delivery):
+                return None
+        if job.verify_next_at and self.database.now() < job.verify_next_at:
+            raise ResultPending(job.verify_last_error or "review lookup deferred")
+        try:
+            return await review_requests.destination(self.database, self.github, flow, job, plan)
+        except GitHubError as error:
+            if self._defer_read(job, PreparationReadFailure(error), prepared=True):
+                raise ResultPending(str(error)) from error
+            logger.warning("Cannot verify review destination for job {}", job.id)
+            return None
 
     def _prepare(
         self, tx: Database, flow: Flow, job: Job, revision_error: str | None = None,

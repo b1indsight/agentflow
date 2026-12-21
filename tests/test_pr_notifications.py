@@ -1,5 +1,7 @@
 """Review requests across two real assignments and a simulated GitHub PR."""
 
+import asyncio
+import threading
 from unittest.mock import AsyncMock
 
 import pytest
@@ -59,8 +61,8 @@ async def delegated(store, service, recording_resources, request):
     return subject, github, a, b, other
 
 
-async def deliver(store, delegated, monkeypatch, *, selection=None, default="main", retry=False):
-    subject, github, _, b, _ = delegated
+async def prepare_delivery(store, delegated, monkeypatch, *, selection=None, default="main"):
+    subject, _, _, b, _ = delegated
     child = subject.load_coding_task(b)
     child_id, base = child.flow_id, child.base_branch
     db = store.database
@@ -82,6 +84,13 @@ async def deliver(store, delegated, monkeypatch, *, selection=None, default="mai
     )
     monkeypatch.setattr(merges, "incoming", AsyncMock(return_value=remote))
     result = verified_result(child, delivery_receipt=receipt.result, session_id="b", commit_sha="abc123", remote_sha="abc123")
+    return remote, result
+
+
+async def deliver(store, delegated, monkeypatch, *, selection=None, default="main", retry=False):
+    subject, github, _, b, _ = delegated
+    db = store.database
+    remote, result = await prepare_delivery(store, delegated, monkeypatch, selection=selection, default=default)
     if retry:
         merges.incoming.side_effect = [GitHubError(GitHubErrorKind.TRANSIENT, "read"), remote, remote]
         with pytest.raises(ResultPending):
@@ -91,7 +100,7 @@ async def deliver(store, delegated, monkeypatch, *, selection=None, default="mai
     else:
         assert await apply_result(subject, b, result) == JobState.DONE
     assert await subject.results.apply(b.id) == JobState.DONE
-    assert store.flows.get_flow(child_id).state == FlowState.REVIEW
+    assert store.flows.get_flow(b.flow_id).state == FlowState.REVIEW
     assert github.labels[-1] == ["flow:in-review"]
     return remote
 
@@ -169,3 +178,69 @@ async def test_pr_review(store, service, delegated, monkeypatch, mode):
     assert activated.turn.source == f"flow:{child_id}" and activated.turn.notify == []
     assert "abc123" in activated.task_content and base in activated.task_content and "pull/17" in activated.task_content
     assert db.scalar("SELECT state FROM notify") == "active"
+
+
+async def test_cancel_before_pr_dispatch_retires_result(store, service, delegated, monkeypatch):
+    # Cancellation can skip all effects after preparation, leaving no PR receipt to read.
+    subject, github, _, job, _ = delegated
+    _, result = await prepare_delivery(store, delegated, monkeypatch)
+    run = subject.results.effects.run
+
+    async def cancel_then_run(plan):
+        service.cancel(store.flows.get_flow(job.flow_id))
+        return await run(plan)
+
+    monkeypatch.setattr(subject.results.effects, "run", cancel_then_run)
+    assert await apply_result(subject, job, result) == JobState.DONE
+    assert await subject.results.apply(job.id) == JobState.DONE
+    assert store.jobs.get_job(job.id).result_applied_at is not None
+    assert not github.opened and not store.database.scalar("SELECT count(*) FROM notify")
+    merges.incoming.assert_not_awaited()
+
+
+async def test_slow_review_does_not_block_other_claims(store, delegated, monkeypatch):
+    # A slow GitHub read must not hold up a different recipient's review.
+    _, github, _, _, other = delegated
+    remote = await deliver(store, delegated, monkeypatch, selection=[f"flow:{other.id}", "user:alice"])
+    barrier = asyncio.Barrier(2)
+
+    async def read(*args):
+        await barrier.wait()
+        return remote
+
+    monkeypatch.setattr(merges, "incoming", read)
+    async with asyncio.timeout(3):
+        await NotificationConsumer(store.database, lambda: "user:alice", github).sweep_reviews()
+    assert store.database.scalar("SELECT count(*) FROM notify WHERE state IN ('published','queued')") == 2
+
+
+async def test_shutdown_drains_review_failure_off_loop(store, delegated, monkeypatch):
+    # A pending failure write must finish before runtime shutdown closes the pool.
+    _, github, _, _, _ = delegated
+    remote = await deliver(store, delegated, monkeypatch)
+    remote.pr.state = "CLOSED"
+    consumer = NotificationConsumer(store.database, lambda: None, github)
+    fail = consumer._fail
+    started = asyncio.Event()
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    main_thread = threading.get_ident()
+
+    def blocked(*args):
+        loop.call_soon_threadsafe(started.set)
+        assert threading.get_ident() != main_thread
+        assert release.wait(5)
+        fail(*args)
+
+    monkeypatch.setattr(consumer, "_fail", blocked)
+    sweep = asyncio.create_task(consumer.sweep_reviews())
+    try:
+        await asyncio.wait_for(started.wait(), 3)
+        sweep.cancel()
+        await asyncio.sleep(0)
+        assert not sweep.done()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await sweep
+    assert store.database.scalar("SELECT state FROM notify") == "failed"

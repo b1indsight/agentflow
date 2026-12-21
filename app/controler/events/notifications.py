@@ -8,8 +8,8 @@ from loguru import logger
 from pydantic import TypeAdapter, ValidationError
 
 from app.contracts.turn import CodingNotice, NotificationMember, TurnContext
-from app.controler.events.consumer import Callbacks, consume, cycle
-from app.controler.tasks import periodic
+from app.controler.events.consumer import Callbacks, consume, cycle, database_work, process_receipt
+from app.controler.tasks import drain_bounded, periodic
 from app.controler.workflow import review_requests
 from app.controler.workflow.service import ControlService
 from app.domain.identity import IdentityRef
@@ -22,6 +22,7 @@ from app.persistence.notifications import Notification, NotificationClaim, Notif
 
 _RECIPIENT = TypeAdapter(IdentityRef)
 _RESULT = "coding_result"
+_RETRY_LIMIT = 5
 
 
 def _publish(tx: Database, item: Notification, state: str, reason: str = "") -> None:
@@ -106,44 +107,64 @@ class NotificationConsumer:
             except Exception:  # noqa: BLE001 -- leases recover after database outages
                 logger.exception("PR notification sweep unavailable")
 
-    async def sweep_reviews(self) -> None:
-        """Read GitHub without holding a database transaction, then fence delivery by lease."""
-        if not self.github:
-            return
-        owner = self.owner()
-        store = NotificationStore(self.database)
-        for _ in range(50):
-            claim = await asyncio.to_thread(store.claim, review_requests.REVIEW, owner_known=owner is not None)
-            if not claim:
-                break
-            try:
-                if claim.tries > 5:
-                    self._fail(claim, "AttemptsExhausted", True)
-                    continue
-                item = await asyncio.to_thread(store.lock, claim)
-                if not item:
-                    continue
-                review = review_requests.ReviewNotice.model_validate(item.payload)
-                if not await review.matches(self.github):
-                    self._fail(claim, "PR 已关闭、改投或更新", True)
-                    continue
-                await asyncio.to_thread(self._commit_review, owner, claim)
-            except GitHubError as exc:
-                self._fail(claim, exc.kind.value, not exc.retryable or claim.tries >= 5)
-            except Exception as exc:  # noqa: BLE001 -- isolate each failed recipient
-                self._fail(claim, type(exc).__name__, isinstance(exc, ValueError) or claim.tries >= 5)
-
-    def _commit_review(self, owner: str | None, claim: NotificationClaim) -> None:
+    def _claim_review(self, owner_known: bool) -> tuple[NotificationClaim, Notification] | None:
         with self.database.transaction() as tx:
             tx.exec("SET LOCAL statement_timeout = '2s'")
-            self._apply(owner, tx, claim, [])
+            store = NotificationStore(tx)
+            claim = store.claim(review_requests.REVIEW, owner_known=owner_known)
+            if not claim:
+                return None
+            item = store.lock(claim)
+            if not item:
+                raise RuntimeError("lost notification lease")
+            return claim, item
+
+    async def sweep_reviews(self) -> None:
+        """Read GitHub without holding a database transaction, then fence delivery by lease."""
+        github = self.github
+        if not github:
+            return
+        owner = self.owner()
+        empty = False
+
+        async def deliver(_: int) -> None:
+            nonlocal empty
+            if empty:
+                return
+            claimed = await database_work(self._claim_review, owner is not None)
+            if not claimed:
+                empty = True
+                return
+            claim, item = claimed
+            if claim.attempts <= _RETRY_LIMIT:
+                try:
+                    review = review_requests.ReviewNotice.model_validate(item.payload)
+                    matches = await review.matches(github)
+                except GitHubError as exc:
+                    await database_work(self._fail, claim, exc.kind.value, not exc.retryable)
+                    return
+                except Exception as error:  # noqa: BLE001 -- isolate per-recipient read failures
+                    await database_work(self._fail, claim, type(error).__name__, isinstance(error, ValueError))
+                    return
+                if not matches:
+                    await database_work(self._fail, claim, "PR 已关闭、改投或更新", True)
+                    return
+            await database_work(process_receipt, self.database, claim, partial(self._apply, owner),
+                                self._fail, limit=_RETRY_LIMIT)
+
+        def unavailable(_: int) -> None:
+            nonlocal empty
+            empty = True
+            logger.exception("PR receipt unavailable")
+
+        await drain_bounded(range(50), 4, deliver, on_error=unavailable)
 
     def sweep(self) -> int:
         owner = self.owner()
         store = NotificationStore(self.database)
         count = consume(
             self.database, partial(store.claim, _RESULT, owner_known=owner is not None),
-            partial(self._apply, owner), self._fail, limit=5,
+            partial(self._apply, owner), self._fail, limit=_RETRY_LIMIT,
         )
         with self.database.transaction() as tx:
             for kind in (_RESULT, review_requests.REVIEW):
@@ -165,6 +186,8 @@ class NotificationConsumer:
 
     def _fail(self, claim: NotificationClaim, code: str, permanent: bool) -> None:
         with self.database.transaction() as tx:
+            tx.exec("SET LOCAL statement_timeout = '2s'")
+            permanent = permanent or claim.attempts >= _RETRY_LIMIT
             state = "failed" if permanent else "pending"
             delay = 0.0 if permanent else retry_delay(claim.tries, tx.now())
             if item := NotificationStore(tx).settle(claim, state, code, delay):
