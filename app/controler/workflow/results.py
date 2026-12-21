@@ -30,6 +30,7 @@ from app.contracts.turn import CodingNotice
 from app.contracts.turn_content import coding_failure_status
 from app.controler.config import ServerSettings
 from app.controler.tasks import drain_bounded
+from app.controler.workflow import review_requests
 from app.controler.workflow.archive import merge_notice_plan
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.effects import ResultEffects
@@ -57,7 +58,7 @@ from app.domain.models import (
     TriageVerdict,
 )
 from app.domain.review_models import BatchState
-from app.github import GitHubApp
+from app.github import GitHubApp, GitHubError, merges
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
@@ -161,11 +162,11 @@ class ResultApplication:
                 return await self._apply_inference(job)
             return await self._apply(job_id)
 
-    def _defer_read(self, job: Job, failure: PreparationReadFailure) -> bool:
+    def _defer_read(self, job: Job, failure: PreparationReadFailure, *, prepared: bool = False) -> bool:
         if not failure.error.retryable or job.result_received_at is None:
             return False
         deadline = job.result_received_at + timedelta(seconds=self.settings.prepare_retry_window_seconds)
-        return self.result_store.defer_verification(job, failure.error, deadline=deadline)
+        return self.result_store.defer_verification(job, failure.error, deadline=deadline, prepared=prepared)
 
     async def _apply_inference(self, job: Job) -> JobState:
         """Validate saved inference results and commit their terminal state."""
@@ -240,6 +241,9 @@ class ResultApplication:
             if plan.digest != current.result_digest:
                 raise ValueError("result plan digest conflicts with inbox")
         failure = await self.effects.run(plan)
+        remote = None
+        if not failure and plan.review_summary:
+            remote = await self._review_destination(job, plan)
         content = None
         ask_result: AskResult | None = None
         ask_existing_delivery: FlowDelivery | None = None
@@ -374,7 +378,7 @@ class ResultApplication:
                         except (ValueError, AttemptTaskUnavailable) as error:
                             failure = f"Could not queue coding after Ask preparation: {error}"
                             state = JobState.FAILED
-                    self._commit(tx, flow, current, plan, failure)
+                    self._commit(tx, flow, current, plan, failure, remote)
             if failure or plan.error:
                 jobs_tx.set_job_error(job_id, failure or plan.error or "result failed")
                 result_store_tx.skip_remaining(job_id, failure or plan.error or "result failed")
@@ -392,6 +396,26 @@ class ResultApplication:
         if not retired:
             self._after_commit(flow, current, plan, state)
         return state
+
+    async def _review_destination(self, job: Job, plan: ResultPlan) -> merges.Destination | None:
+        # Cancellation may have skipped PR creation while effects ran. Retired results
+        # still need their final commit, even during an earlier lookup's backoff.
+        with self.flows.locked(plan.flow_id) as context:
+            flow = context.flow
+            if not flow or not context.matches(attempt_id=plan.attempt_id):
+                return None
+            delivery = AttemptStore(context.database).get_delivery(flow.id)
+            if flow.state in TERMINAL_STATES or flow.retires(job.kind, job.attempt_id, delivery):
+                return None
+        if job.verify_next_at and self.database.now() < job.verify_next_at:
+            raise ResultPending(job.verify_last_error or "review lookup deferred")
+        try:
+            return await review_requests.destination(self.database, self.github, flow, job, plan)
+        except GitHubError as error:
+            if self._defer_read(job, PreparationReadFailure(error), prepared=True):
+                raise ResultPending(str(error)) from error
+            logger.warning("Cannot verify review destination for job {}", job.id)
+            return None
 
     def _prepare(
         self, tx: Database, flow: Flow, job: Job, revision_error: str | None = None,
@@ -460,16 +484,19 @@ class ResultApplication:
                 "finish_summary": result.output.summary,
                 "recipients": recipients,
             })
-        if isinstance(result, CodingResult) and not job.continues_pr:
-            return initial_plan(
-                base, flow, job, attempt, result, tool_calls=ToolCallStore(tx),
-                in_review_label=self.settings.in_review_label, reviewers=self.settings.reviewers,
-            )
         if isinstance(result, CodingResult):
-            return revision_plan(
-                tx, base, flow, job, attempt, batch, result, revision_error,
-                in_review_label=self.settings.in_review_label, reviewers=self.settings.reviewers,
-            )
+            reviewers = review_requests.reviewers(self.settings, delivery.review_recipients if delivery else None)
+            if job.continues_pr:
+                plan = revision_plan(
+                    tx, base, flow, job, attempt, batch, result, revision_error,
+                    in_review_label=self.settings.in_review_label, reviewers=reviewers,
+                )
+            else:
+                plan = initial_plan(
+                    base, flow, job, attempt, result, tool_calls=ToolCallStore(tx),
+                    in_review_label=self.settings.in_review_label, reviewers=reviewers,
+                )
+            return review_requests.freeze(tx, job, plan, result.output.summary, self.settings) if result.output else plan
         raise TypeError(f"unsupported result: {type(result).__name__}")
 
     @staticmethod
@@ -509,6 +536,7 @@ class ResultApplication:
         job: Job,
         plan: ResultPlan,
         failure: str | None,
+        remote: merges.Destination | None = None,
     ) -> None:
         """Commit local consequences under the same connection as the final result marker."""
         attempts_tx = AttemptStore(tx)
@@ -536,6 +564,8 @@ class ResultApplication:
             raise ValueError(f"unsupported result Flow outcome: {state}")
         if failure or plan.state is JobState.FAILED:
             return
+        batch_state = plan.batch_state
+        current = None
         if plan.delivery is not None:
             current = attempts_tx.get_delivery(flow.id)
             if current is None or current.version != plan.delivery.version:
@@ -581,9 +611,8 @@ class ResultApplication:
             else:
                 self._commit_initial_delivery(tx, job, current, flow)
             flows_tx.transition(flow, FlowEvent.DELIVERY_APPLIED)
-        if plan.batch_id is not None and plan.batch_state is not None:
+        if plan.batch_id is not None and batch_state is not None:
             consumed = plan.consumed
-            batch_state = plan.batch_state
             addressed_by = None
             if plan.pr_turn is not None:
                 records = ResultStore(tx).list_effects(plan.job_id)
@@ -599,6 +628,8 @@ class ResultApplication:
                 assert plan.addressed_sha is not None
                 addressed_by = (plan.addressed_sha, job.id)
             ReviewStore(tx).complete(plan.batch_id, batch_state, consumed, addressed_by=addressed_by)
+        if current and plan.review_summary and batch_state != BatchState.WAITING and not ReviewStore(tx).pending(flow.id):
+            review_requests.record(tx, flow, job, current, plan, remote)
 
     @staticmethod
     def _commit_initial_delivery(tx: Database, job: Job, current: FlowDelivery, flow: Flow) -> None:
@@ -610,7 +641,7 @@ class ResultApplication:
         AttemptStore(tx).update_delivery(current)
 
     def _after_commit(self, flow: Flow, job: Job, plan: ResultPlan, state: JobState) -> None:
-        if self.wakeup and plan.recipients and state is JobState.DONE:
+        if self.wakeup and (plan.recipients or plan.review_summary) and state is JobState.DONE:
             self.wakeup.set()
         if state is not JobState.DONE or flow.state is FlowState.BLOCKED:
             return

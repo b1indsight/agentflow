@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- F06：PR 进入待审后自动唤醒目标分支唯一所属的活跃 Flow。可在 [open_pr 指定评审对象](docs/feature-walkthroughs/first-delivery.md#唤醒目标分支的评审-flow)，评审请求不改变合并权限。
+
 - F08（协议 v65）：创建者可用 `confirm_completion(flow_id)` [验收无 PR 结果](docs/feature-walkthroughs/first-delivery.md#跨-worker-验收无-pr-报告)。只结清已进入创建者执行轮次的结果，仍有工作时保留会话。Controller 和 Worker 需同步升级。
 
 - F10（协议 v64）：Flow 详情和搜索新增[工作区调度状态](docs/plan/worker-concurrency-and-workspace-quotas.md)。Controller 和 Worker 需同步升级。重连后按剩余配额补齐工作区，保留缺失绑定的配额并阻止旧代次续办。

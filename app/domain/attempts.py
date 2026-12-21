@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from app.domain import utcnow
+from app.domain.identity import IdentityRef
 from app.domain.jobs import JobKind
 
 
@@ -36,6 +37,7 @@ class FlowDelivery(BaseModel):
     merge_commit_sha: str | None = None
     title: str | None = None
     body: str | None = None
+    review_recipients: list[IdentityRef] | None = None
     version: int = 0
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)

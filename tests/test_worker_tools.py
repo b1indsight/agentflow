@@ -36,6 +36,7 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
 
         async def call_tool(self, name, arguments, *, call_id, vcs_outcome):
             assert name == "flow.open_pr" and vcs_outcome == outcome and call_id
+            assert arguments["review_recipients"] == ["flow:42", "user:alice"]
             deliveries.append(call_id)
             return PreparedDelivery(head_sha="abc", delivery_version=1)
 
@@ -88,7 +89,9 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
         assert server.last_result is None
         called = (await client.post(server.url, headers=headers, json={
             "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-            "params": {"name": "open_pr", "arguments": {"title": "Implement", "body": "Done"}},
+            "params": {"name": "open_pr", "arguments": {
+                "title": "Implement", "body": "Done", "review_recipients": ["flow:42", "user:alice"],
+            }},
         })).json()
         assert called["result"]["structuredContent"]["status"] == "prepared"
         assert server.last_result == PreparedDelivery(head_sha="abc", delivery_version=1)

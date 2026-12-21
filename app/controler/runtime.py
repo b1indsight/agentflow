@@ -69,7 +69,7 @@ class ServerRuntime:
         plugins = get_plugin_manager()
         self.github = github = GitHubApp(self.settings)
         effects = ResultEffects(github, database=database, plugins=plugins)
-        self.notifications = NotificationConsumer(database, lambda: self.access.owner_ref)
+        self.notifications = NotificationConsumer(database, lambda: self.access.owner_ref, github)
         self.results = ResultApplication(
             github,
             self.settings,

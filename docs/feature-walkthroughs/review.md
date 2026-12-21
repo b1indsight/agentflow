@@ -99,3 +99,9 @@ uv run pytest -q -rs tests/test_review_batches.py tests/test_revision_delivery.p
 ## 历史依据
 
 [重写前的说明](https://github.com/b1indsight/agentflow/blob/870a9bf35d6f2f4883f3f31d0f88108d96477d3b/docs/feature-walkthroughs/review.md)
+
+## 确认修订后的复审通知
+
+沿用[首次交付的名单](first-delivery.md#唤醒目标分支的评审-flow)。让 B 解决反馈并推送新提交，检查待审后 A 收到新 SHA 的请求。重放同一结果、只回答问题、未产生新提交或反馈仍待处理时，不应再唤醒 A。控制台修订和 CI 修复完成新提交后也走这条通知路径，GitHub 原有标签和请求规则保持不变。
+
+在投递前改投 PR，或在排队期间替换目标 Attempt，检查旧请求未送达，新 Attempt 不接收旧任务。审阅者用 `flow.get_flow_info(flow_id=...)` 核对实际分支、提交和检查状态。第三方可以审阅，不能据此合并。见[修订与恢复测试](../../tests/test_revision_recovery.py)。

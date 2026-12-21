@@ -24,6 +24,7 @@ from app.controler.workflow.lifecycle import prove_reopen
 from app.controler.workflow.revisions import verify_revision_result
 from app.domain import models
 from app.domain.review_models import FeedbackUpdate
+from app.github import merges
 from app.github import repositories as repo_api
 from app.persistence.activity import AgentInputStore
 from app.persistence.console import ConsoleStore
@@ -139,6 +140,16 @@ async def test_external_updates_use_fetched_baseline_without_claiming_external_w
 
     monkeypatch.setattr(gh.Repository, "compare_commits", compare)
     github.sha = "revision" if new_commit else "fetched"
+    target = store.flows.create_flow(flow.repo, 842, flow.installation_id)
+    store.attempts.bind_delivery(target.required_attempt_id, "release")
+    pr = merges.IncomingPR(
+        node_id="PR", number=task.pr_number, base_ref="release", base_sha="base", head_ref=task.branch,
+        head_sha=github.sha, state="OPEN", draft=False, checks="PENDING", mergeability="UNKNOWN",
+        merged_at=None, merge_sha=None,
+    )
+    monkeypatch.setattr(merges, "incoming", AsyncMock(return_value=merges.Destination(
+        repo_id="R", default="main", method="merge", target_sha="base", pr=pr,
+    )))
     item, = store.reviews.for_job(job).feedback
     result = verified_result(task, baseline_sha="fetched", commit_sha=github.sha,
         remote_sha=github.sha, output=revision_output(addressed=[models.AddressedComment(
@@ -152,6 +163,9 @@ async def test_external_updates_use_fetched_baseline_without_claiming_external_w
     assert delivery.head_sha == github.sha and delivery.base_branch == "release"
     assert not store.reviews.pending(flow.id)
     assert bool(github.review_requests) is new_commit
+    assert store.database.all("SELECT recipient,payload->>'head' AS head FROM notify") == (
+        [{"recipient": f"flow:{target.id}", "head": "revision"}] if new_commit else []
+    )
     assert any(("已核验新提交" if new_commit else "无新提交") in body for body in github.comments)
 
 

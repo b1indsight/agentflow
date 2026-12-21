@@ -15,6 +15,7 @@ from app.contracts.protocol.execution import CodingResult, CodingTask, Succeeded
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.turn import NotificationBatch, NotificationMember, TurnContext
 from app.contracts.turn_content import coding_failure_status
+from app.controler.workflow import review_requests
 from app.controler.workflow.archive import verify_merge_notice
 from app.controler.workflow.archive_tree import (
     ArchiveScope,
@@ -393,6 +394,13 @@ class ControlService:
         if payload.pop("notification", False):
             members = [NotificationMember.model_validate(m) for m in payload.pop("notification_members", [])]
             payload.pop("activate_after", None)
+            if members:
+                members = review_requests.active_members(tx, members)
+                if not members:
+                    jobs.retire_input(job)
+                    return
+                payload.update(instruction="\n\n".join(m.instruction() for m in members),
+                               agent_task_request_id=members[0].turn.request_id)
             requests = [member.turn.request_id for member in members]
             if len(members) > 1:
                 batch_context = NotificationBatch(request_id=str(uuid4()), members=members)

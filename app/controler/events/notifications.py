@@ -4,14 +4,24 @@ import asyncio
 from collections.abc import Callable
 from functools import partial
 
+from loguru import logger
 from pydantic import TypeAdapter, ValidationError
 
 from app.contracts.turn import CodingNotice, NotificationMember, TurnContext
-from app.controler.events.consumer import Callbacks, consume, cycle
+from app.controler.events.consumer import (
+    Callbacks,
+    consume,
+    cycle,
+    database_work,
+    fail_receipt,
+    process_receipt,
+)
+from app.controler.tasks import drain_bounded, periodic
+from app.controler.workflow import review_requests
 from app.controler.workflow.service import ControlService
 from app.domain.identity import IdentityRef
 from app.domain.models import FlowState
-from app.github import retry_delay
+from app.github import GitHubApp, GitHubError, retry_delay
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
@@ -19,12 +29,18 @@ from app.persistence.notifications import Notification, NotificationClaim, Notif
 
 _RECIPIENT = TypeAdapter(IdentityRef)
 _RESULT = "coding_result"
+_RETRY_LIMIT = 5
 
 
 def _publish(tx: Database, item: Notification, state: str, reason: str = "") -> None:
     try:
-        notice = CodingNotice.model_validate(item.payload)
-        job_id = int(item.event_id)
+        notice: CodingNotice
+        if item.event_type == review_requests.REVIEW:
+            notice = review_requests.ReviewNotice.model_validate(item.payload)
+            job_id = notice.job_id
+        else:
+            notice = CodingNotice.model_validate(item.payload)
+            job_id = int(item.event_id)
     except (ValidationError, ValueError):
         # A corrupt snapshot cannot identify a trustworthy activity stream.
         return
@@ -40,14 +56,29 @@ def _publish(tx: Database, item: Notification, state: str, reason: str = "") -> 
 
 
 def _deliver(tx: Database, item: Notification, owner: str | None) -> tuple[str, str]:
-    notice = CodingNotice.model_validate(item.payload)
     recipient = _RECIPIENT.validate_python(item.recipient)
-    if not (item.event_id.isascii() and item.event_id.isdecimal() and 0 < len(item.event_id) <= 19):
-        raise ValueError("invalid coding result ID")
+    notice: CodingNotice
+    target = None
+    if item.event_type == review_requests.REVIEW:
+        notice = review_requests.ReviewNotice.model_validate(item.payload)
+        if item.event_id != notice.reference:
+            raise ValueError("invalid PR review ID")
+        if recipient.startswith("flow:"):
+            target_id = int(recipient[5:])
+            target = tx.lock_workflows([notice.flow_id, target_id]).get(target_id)
+        else:
+            tx.lock_workflow(notice.flow_id)
+        if not review_requests.current(tx, item):
+            return "failed", "评审版本或接收对象已失效"
+    else:
+        notice = CodingNotice.model_validate(item.payload)
+        if not (item.event_id.isascii() and item.event_id.isdecimal() and 0 < len(item.event_id) <= 19):
+            raise ValueError("invalid coding result ID")
     if recipient.startswith("user:"):
         return ("published", "") if recipient == owner else ("failed", "无法确认接收用户")
-    tx.lock_workers()
-    target = tx.lock_workflow(int(recipient[5:]))
+    if item.event_type == _RESULT:
+        tx.lock_workers()
+        target = tx.lock_workflow(int(recipient[5:]))
     if (not target or target.history_only or target.archive_reason or not item.target_attempt
             or target.current_attempt_id != item.target_attempt
             or target.state in {FlowState.ARCHIVED, FlowState.FINALIZING}):
@@ -62,26 +93,91 @@ def _deliver(tx: Database, item: Notification, owner: str | None) -> tuple[str, 
 
 
 class NotificationConsumer:
-    def __init__(self, database: Database, owner: Callable[[], str | None]) -> None:
+    def __init__(self, database: Database, owner: Callable[[], str | None], github: GitHubApp | None = None) -> None:
         self.database = database
         self.owner = owner
+        self.github = github
         self.wakeup = asyncio.Event()
 
     async def run(self) -> None:
-        while True:
-            self.wakeup.clear()
-            await cycle(self.wakeup, self.sweep)
+        async with asyncio.TaskGroup() as tasks:
+            if self.github:
+                tasks.create_task(self._reviews())
+            while True:
+                self.wakeup.clear()
+                await cycle(self.wakeup, self.sweep)
+
+    async def _reviews(self) -> None:
+        async for _ in periodic(1, subscribe=lambda: self.wakeup):
+            try:
+                await self.sweep_reviews()
+            except Exception:  # noqa: BLE001 -- leases recover after database outages
+                logger.exception("PR notification sweep unavailable")
+
+    def _claim_review(self, owner_known: bool) -> tuple[NotificationClaim, Notification] | None:
+        with self.database.transaction() as tx:
+            tx.exec("SET LOCAL statement_timeout = '2s'")
+            store = NotificationStore(tx)
+            claim = store.claim(review_requests.REVIEW, owner_known=owner_known)
+            if not claim:
+                return None
+            item = store.lock(claim)
+            if not item:
+                raise RuntimeError("lost notification lease")
+            return claim, item
+
+    async def sweep_reviews(self) -> None:
+        """Read GitHub without holding a database transaction, then fence delivery by lease."""
+        github = self.github
+        if not github:
+            return
+        owner = self.owner()
+        reject = partial(fail_receipt, limit=_RETRY_LIMIT, fail=self._fail)
+        empty = False
+
+        async def deliver(_: int) -> None:
+            nonlocal empty
+            if empty:
+                return
+            claimed = await database_work(self._claim_review, owner is not None)
+            if not claimed:
+                empty = True
+                return
+            claim, item = claimed
+            if claim.attempts <= _RETRY_LIMIT:
+                try:
+                    review = review_requests.ReviewNotice.model_validate(item.payload)
+                    matches = await review.matches(github)
+                except GitHubError as exc:
+                    await database_work(reject, claim, exc.kind.value, not exc.retryable)
+                    return
+                except Exception as error:  # noqa: BLE001 -- isolate per-recipient read failures
+                    await database_work(reject, claim, type(error).__name__, isinstance(error, ValueError))
+                    return
+                if not matches:
+                    await database_work(reject, claim, "PR 已关闭、改投或更新", True)
+                    return
+            await database_work(process_receipt, self.database, claim, partial(self._apply, owner),
+                                self._fail, limit=_RETRY_LIMIT)
+
+        def unavailable(_: int) -> None:
+            nonlocal empty
+            empty = True
+            logger.exception("PR receipt unavailable")
+
+        await drain_bounded(range(50), 4, deliver, on_error=unavailable)
 
     def sweep(self) -> int:
         owner = self.owner()
         store = NotificationStore(self.database)
         count = consume(
             self.database, partial(store.claim, _RESULT, owner_known=owner is not None),
-            partial(self._apply, owner), self._fail, limit=5,
+            partial(self._apply, owner), self._fail, limit=_RETRY_LIMIT,
         )
         with self.database.transaction() as tx:
-            for item in NotificationStore(tx).retire_stale(_RESULT):
-                _publish(tx, item, "failed", "目标已归档或更换 Attempt")
+            for kind in (_RESULT, review_requests.REVIEW):
+                for item in NotificationStore(tx).retire_stale(kind):
+                    _publish(tx, item, "failed", "目标已归档或更换 Attempt")
         return count
 
     @staticmethod
@@ -98,6 +194,7 @@ class NotificationConsumer:
 
     def _fail(self, claim: NotificationClaim, code: str, permanent: bool) -> None:
         with self.database.transaction() as tx:
+            tx.exec("SET LOCAL statement_timeout = '2s'")
             state = "failed" if permanent else "pending"
             delay = 0.0 if permanent else retry_delay(claim.tries, tx.now())
             if item := NotificationStore(tx).settle(claim, state, code, delay):

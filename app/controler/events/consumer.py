@@ -29,40 +29,62 @@ def consume[T: Receipt](
         item = claim()
         if item is None:
             break
-        if item.attempts > limit:
-            fail(item, "AttemptsExhausted", True)
-            continue
-        callbacks: Callbacks = []
-        try:
-            with db.transaction() as tx:
-                tx.exec("SET LOCAL statement_timeout = '2s'")
-                if not apply(tx, item, callbacks):
-                    continue
-        except Exception as error:  # noqa: BLE001 -- persist a sanitized failure per receipt
-            permanent = isinstance(error, (KeyError, TypeError, ValueError, ValidationError, FlowQuotaError))
-            fail(item, type(error).__name__, permanent or item.attempts >= limit)
-            logger.warning("receipt processing failed: reason={}", type(error).__name__)
-            continue
-        handled += 1
-        for callback in callbacks:
-            try:
-                if loop is None:
-                    callback()
-                else:
-                    loop.call_soon_threadsafe(callback)
-            except Exception:  # noqa: BLE001 -- periodic sweeps recover committed facts
-                logger.warning("post-commit receipt callback failed")
+        if process_receipt(db, item, apply, fail, limit=limit, loop=loop):
+            handled += 1
     return handled
+
+
+def fail_receipt[T: Receipt](
+    item: T, code: str, permanent: bool, *, limit: int, fail: Callable[[T, str, bool], None],
+) -> None:
+    """Resolve retry exhaustion before the writer persists the final disposition."""
+    fail(item, code, permanent or item.attempts >= limit)
+
+
+def process_receipt[T: Receipt](
+    db: Database, item: T, apply: Callable[[Database, T, Callbacks], bool],
+    fail: Callable[[T, str, bool], None], *, limit: int, loop: asyncio.AbstractEventLoop | None = None,
+) -> bool:
+    """Commit a claimed receipt and its business writes together, after any remote checks."""
+    if item.attempts > limit:
+        fail(item, "AttemptsExhausted", True)
+        return False
+    callbacks: Callbacks = []
+    try:
+        with db.transaction() as tx:
+            tx.exec("SET LOCAL statement_timeout = '2s'")
+            if not apply(tx, item, callbacks):
+                return False
+    except Exception as error:  # noqa: BLE001 -- persist a sanitized failure per receipt
+        permanent = isinstance(error, (KeyError, TypeError, ValueError, ValidationError, FlowQuotaError))
+        fail_receipt(item, type(error).__name__, permanent, limit=limit, fail=fail)
+        logger.warning("receipt processing failed: reason={}", type(error).__name__)
+        return False
+    for callback in callbacks:
+        try:
+            if loop is None:
+                callback()
+            else:
+                loop.call_soon_threadsafe(callback)
+        except Exception:  # noqa: BLE001 -- periodic sweeps recover committed facts
+            logger.warning("post-commit receipt callback failed")
+    return True
+
+
+async def database_work[**P, T](operation: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    """Join in-flight database work before cancellation can close the pool."""
+    work = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        await asyncio.gather(work, return_exceptions=True)
+        raise
 
 
 async def cycle(wakeup: asyncio.Event, sweep: Callable[[], object]) -> None:
     """Keep the database open during shutdown and recover missed wakeups by polling."""
-    work = asyncio.create_task(asyncio.to_thread(sweep))
     try:
-        await asyncio.shield(work)
-    except asyncio.CancelledError:
-        await work
-        raise
+        await database_work(sweep)
     except Exception:  # noqa: BLE001 -- durable receipts survive database outages
         logger.exception("receipt sweep unavailable")
     with suppress(TimeoutError):

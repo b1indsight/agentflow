@@ -96,7 +96,7 @@ async def claim_coding(store, subject, *, worker="worker-a", token="token", epoc
     return await finish_naming_and_claim(store, subject, initial, worker, token, epoch)
 
 
-async def finish_naming_and_claim(store, subject, initial, worker, token, epoch):
+async def finish_naming_and_claim(store, subject, initial, worker, token, epoch, *, branch="feat/implement-task"):
     from tests.workspace_fixtures import report_settled
 
     flow = subject.flows.get_flow(initial.flow_id)
@@ -109,7 +109,7 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch)
     else:
         assert not task.need_naming
     assert store.assignments.start_assignment(ask.id, task.attempt_id, worker, "ask", epoch)
-    result = execution.AskResult() if has_delivery else execution.AskResult(title="Task title", branch_slug="feat/implement-task")
+    result = execution.AskResult() if has_delivery else execution.AskResult(title="Task title", branch_slug=branch)
     assert await apply_result(subject, ask, result) is JobState.DONE
     report_settled(store, ask.id, epoch=epoch)
     coding = store.assignments.assign_job(worker, token, epoch)

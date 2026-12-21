@@ -157,3 +157,9 @@ uv run pytest -q -rs tests/test_workflow_transactions.py tests/test_flow_tools.p
 A 用 `create_flow` 创建 B，设置 `notify=["flow:42"]`（假设 A 的 ID 是 42）。B 注册报告文件，把引用放入最终 JSON 的 `finish.message`，用 `notify: null` 继承接收人。A 收到报告后用 `read_file` 读取。若统计包含了表头，A 用 `send_coding_command` 要求重新统计，并再次指定 A 为接收人。
 
 B 沿用会话交付第二份报告。A 核对并留存所需文件后调用 `confirm_completion(flow_id=88)`（假设 B 的 ID 是 88）。两次结果均已进入 A 的执行轮次且 B 空闲时，回执为 `{"flow_id":88,"status":"archived","remaining":0}`。核对 B 的归档摘要为第二次结果。归档后工作区可能被清理。见[双 Worker 文件交付和验收测试](../../tests/test_file_delivery.py)。
+
+## 唤醒目标分支的评审 Flow
+
+A 推送工作分支 `feat/export` 后调用 `flow.create_flow(task_content="修复 CSV 转义", base_branch="feat/export", notify=[])`。B 推送修订，调用 `flow.open_pr(title="fix: escape CSV", body="Handle embedded quotes.")`，以 `finish=null` 交付。B 进入待审时，检查 GitHub 上的默认评审请求和 B 活动中的入队状态。即使 CI 尚未结束，A 也应收到含 PR 链接、分支和完整提交 ID 的一次审阅任务。A 忙时先排队，B 无需再发送指令。
+
+首次调用时传入 `review_recipients=["flow:123","user:alice"]`，改为只请求同仓第三方和用户。可单选。传入 `[]` 关闭新增请求，省略或 null 保留默认行为。用户活动只对已验证的控制台所有者发布。配置 `AGENTFLOW_REVIEWER_LOGINS='{"user:alice":"alice-gh"}'` 后，GitHub 还会请求对应账号。未映射时不推断登录名。评审通知不赋予合并权限。参见[跨 Worker 验收](../../tests/test_pr_notifications.py)。

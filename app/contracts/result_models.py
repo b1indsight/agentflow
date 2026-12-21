@@ -107,6 +107,9 @@ class ResultPlan(FrozenModel):
     input_request: str | None = None
     finish_summary: str | None = None
     recipients: dict[str, int | None] = Field(default_factory=dict)
+    review_summary: str | None = None
+    review_targets: dict[str, int | None] = Field(default_factory=dict)
+    unmapped_reviewers: list[str] = Field(default_factory=list)
     pr_turn: CodingResult | None = None
     addressed_sha: str | None = None
     archive: ArchiveResult | None = None  # Read-only pre-v53 result plans.

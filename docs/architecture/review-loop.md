@@ -182,3 +182,13 @@ uv run pytest -q -rs tests/test_review_batches.py tests/test_control_triage.py t
 ## 历史依据
 
 [重写前的说明](https://github.com/b1indsight/agentflow/blob/870a9bf35d6f2f4883f3f31d0f88108d96477d3b/docs/architecture/review-loop.md)
+
+## PR 待审时通知谁
+
+Worker 的 `open_pr` 可传 `review_recipients`。Controller 校验身份、仓库和安装，将名单保存在当前 Attempt 的 delivery。旧记录和缺省值沿用项目的 GitHub reviewers，显式列表替换默认对象。Access subject 与 GitHub 登录名只通过服务端的 `AGENTFLOW_REVIEWER_LOGINS` 映射。GitHub 侧仍由结果效果执行器处理标签、请求与恢复。
+
+[结果处理器](../../app/controler/workflow/results.py)冻结显式对象及 Attempt，在 GitHub 效果完成后核对实际 PR。进入 REVIEW 并完成反馈处理时，[评审通知](../../app/controler/workflow/review_requests.py)在同一事务中登记 `pr_review`。自动路由要求实际 base 与交付一致，并且同仓只有一个活跃 Attempt 持有该工作分支。默认分支、自己、无主或歧义目标均不唤醒，跳过原因进入 Controller 日志。合并仍须独立通过目标分支授权、提交和检查状态校验。
+
+通知沿用 notify 表的租约和每个接收者的唯一回执。事件标识包含 GitHub 仓库 ID、PR 号、来源 Attempt 和 head SHA。消费者在事务外重新读取 GitHub，在事务内核对本地交付与目标 Attempt 后入队或发布用户活动。普通结果无需等待网络读取。激活前剔除已失效的请求，同批其他输入保留。接收者仍须在审阅前复核实际 PR，外部改投与本地事务无法原子提交。
+
+交付效果结束后，结果处理器重新读取当前 Attempt 和交付状态。如果取消发生在创建 PR 前，跳过评审查询，仍提交已结束任务的执行记录。评审消费者最多并发处理四条请求，按空闲容量领取租约。它和普通通知共用回执提交与数据库关停保护。GitHub 读取可取消，数据库操作在线程中完成，关停时等待已启动的操作结束再关闭连接池。见[取消和并发回归测试](../../tests/test_pr_notifications.py)。

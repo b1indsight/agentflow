@@ -26,6 +26,7 @@ from app.contracts.protocol.tools import (
     FlowToolResponse,
     ForkFlowCall,
     MergeCall,
+    OpenPR,
     ReadFileCall,
     RegisterFileCall,
     SendCodingCommandCall,
@@ -396,18 +397,24 @@ class FlowToolService:
                 FlowToolErrorKind.CONFLICT,
                 "worker did not verify the pushed commit",
             )
-        title = arguments.arguments.get("title")
-        body = arguments.arguments.get("body")
-        if not isinstance(title, str) or not title.strip():
-            raise FlowToolRejected(
-                FlowToolErrorKind.INVALID_REQUEST,
-                "flow.open_pr title must be a non-empty string",
-            )
-        if not isinstance(body, str):
-            raise FlowToolRejected(
-                FlowToolErrorKind.INVALID_REQUEST,
-                "flow.open_pr body must be a string",
-            )
+        try:
+            intent = OpenPR.model_validate(arguments.arguments)
+        except ValueError as exc:
+            raise FlowToolRejected(FlowToolErrorKind.INVALID_REQUEST, "invalid open_pr arguments") from exc
+        title, body = intent.title, intent.body
+        if not title.strip():
+            raise FlowToolRejected(FlowToolErrorKind.INVALID_REQUEST, "flow.open_pr title must be a non-empty string")
+        selection = intent.review_recipients
+        if selection is not None:
+            selection = list(dict.fromkeys(selection))
+            for ref in selection:
+                if ref.startswith("flow:"):
+                    target = self.flows.get_flow(int(ref[5:]))
+                    if (not target or target.id == flow.id or target.history_only
+                            or target.repo != flow.repo or target.installation_id != flow.installation_id):
+                        raise FlowToolRejected(FlowToolErrorKind.INVALID_REQUEST, "invalid review Flow")
+        if delivery.state != DeliveryState.NONE and selection != delivery.review_recipients:
+            raise FlowToolRejected(FlowToolErrorKind.CONFLICT, "review recipients already frozen")
         try:
             call, _ = self.tool_calls.reserve(
                 call_id=arguments.call_id,
@@ -476,6 +483,7 @@ class FlowToolService:
                 prepared_response: DeliveryReceipt = self._delivery_response(delivery)
             else:
                 if delivery.state is not DeliveryState.OPENING or delivery.head_sha != remote.sha:
+                    delivery.review_recipients = selection
                     delivery.state = DeliveryState.OPENING
                     delivery.head_sha = remote.sha
                     if delivery.title is None:

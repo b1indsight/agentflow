@@ -68,9 +68,8 @@ async def read_pr(repo: Repository, branch: str, number: int) -> Destination:
 def merge_blocker(d: FlowDelivery, remote: Destination) -> str | None:
     """Shared eligibility for informational reads and the independent write preflight."""
     pr = remote.pr
-    if (not pr or not pr.head_ref or pr.head_ref == d.branch or pr.number == d.pr_number
-            or pr.base_ref != d.branch or not remote.default or remote.default == d.branch
-            or pr.base_sha != remote.target_sha):
+    if (not pr or not remote.targets(d.branch) or pr.number == d.pr_number
+            or not remote.default or remote.default == d.branch):
         return "outside_scope_or_changed_refs"
     if (not remote.method or pr.state != "OPEN" or pr.draft or pr.checks not in {"NONE", "SUCCESS"}
             or pr.mergeability != "CLEAN"):
