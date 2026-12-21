@@ -8,11 +8,11 @@
 
 ## Unreleased
 
-- F03：主动取消 Flow 时，[递归取消依赖它且尚未首次启动的下游](docs/feature-walkthroughs/continuation.md#任务还在等待首次启动)。单独重开上游不会恢复下游。请同步升级各 Controller，确保并发创建和取消使用一致的事务锁。
-
 - 编码 Agent 可以[跨 Worker 交接非代码文件](docs/feature-walkthroughs/README.md#把一份报告交给另一台-worker)。原件保留在源工作区，读取时由控制端转发。跨仓共享默认关闭，管理员放行方向后，源 Flow 可用 `share_file` 单独授权或撤销目标 Flow 当前轮次的读取权限。Controller 和 Worker 需同步升级至协议 v61。
 
 - F04：控制台和 Flow 委派的每轮任务携带已验证来源、请求号及混合接收方。此能力从协议 v60 开始支持。
+
+- F03：主动取消 Flow 时，[递归取消依赖它且尚未首次启动的下游](docs/feature-walkthroughs/continuation.md#任务还在等待首次启动)。单独重开上游不会恢复下游。请同步升级各 Controller，确保并发创建和取消使用一致的事务锁。
 
 - 调整配额时，旧事务快照仍能得到明确的隔离级别错误。用 `agentflow inbox status --blocked` 可按收件顺序查看待重放的阻塞投递。
 
