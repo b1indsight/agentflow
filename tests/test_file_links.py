@@ -180,8 +180,8 @@ async def test_slow_file_io_and_late_replies_do_not_interrupt_execution(
     async with remote_connection(runtime, worker):
         await asyncio.wait_for(executing.wait(), 10)
         link = await worker.register_file(path)
-        target = runtime.files.store if operation == "register" else worker.files
-        method = "register" if operation == "register" else "_lookup"
+        target = runtime.files if operation == "register" else worker.files
+        method = "_register" if operation == "register" else "_lookup"
         original = getattr(target, method)
 
         def slow(*args):

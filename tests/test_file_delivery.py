@@ -10,6 +10,7 @@ from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.contracts.protocol.tools import ShareFile, ShareOutcome
 from app.controler.config import FileShareRule, ServerSettings
 from app.controler.workflow.service import ControlService
+from app.persistence.console import FileLinkStore
 from app.worker.runtime import WorkerRuntime
 from app.worker.transfer import WorkerFileService, WorkspaceAccess
 from tests.test_remote_e2e import remote_connection
@@ -125,13 +126,13 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
             server.files.rules = (rule,)
             await read(denied)
             await share()
-            assert server.files.store.granted(ref, second)
+            assert FileLinkStore(store.database).granted(ref, second)
             store.database.exec("UPDATE worker_file_grants SET target_attempt_id=%s WHERE target_flow_id=%s",
                                 (second.required_attempt_id, other.id))
             await read(denied)
             await share()
 
-            fetch = server.files.fetch
+            fetch = server.files._fetch
 
             async def revoke_before_send(link):
                 content = await fetch(link)
@@ -139,10 +140,10 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
                 return content
 
             with monkeypatch.context() as patch:
-                patch.setattr(server.files, "fetch", revoke_before_send)
+                patch.setattr(server.files, "_fetch", revoke_before_send)
                 await read(denied)
             assert len(list((destination / "received").iterdir())) == 1
-            assert server.files.store.granted(ref, second)
+            assert FileLinkStore(store.database).granted(ref, second)
             await share()
 
         jobs = store.database.all("SELECT id FROM jobs ORDER BY id")
@@ -152,12 +153,12 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
         console_id = console.split("/")[-1]
         await read("file_not_found", console_id)
         # Reject crossed scopes even if a worker receives an incorrectly routed query.
-        workspace_link = server.files.store.get(ref)
+        workspace_link = FileLinkStore(store.database).get(ref)
         binding = workspace_link.owner.binding
         with pytest.raises(FileFailure, match="file_not_found"):
             await worker.files.read(workspace_link.file_id)
         with pytest.raises(FileFailure, match="file_not_found"):
-            await worker.files.read(server.files.store.get(console_id).file_id, binding)
+            await worker.files.read(FileLinkStore(store.database).get(console_id).file_id, binding)
         with pytest.raises(FileFailure, match="file_not_found"):
             await worker.files.read(workspace_link.file_id, binding.model_copy(update={"generation": binding.generation + 1}))
         await read("file_not_found", "0" * 32)
@@ -210,14 +211,14 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
             await link.aclose()
             await read("worker_unavailable")
         else:
-            fetch = server.files.fetch
+            fetch = server.files._fetch
 
             async def reuse(link):
                 content = await fetch(link)
                 store.database.exec("UPDATE flow_executions SET generation=generation+1 WHERE flow_id=%s", (source.id,))
                 return content
 
-            monkeypatch.setattr(server.files, "fetch", reuse)
+            monkeypatch.setattr(server.files, "_fetch", reuse)
             await read("file_not_found")
             assert not (destination / "received").exists()
             await read("file_not_found")
@@ -233,8 +234,8 @@ def test_file_share_rules(monkeypatch):
         ServerSettings(database_url="test")
 
 
-async def test_upgrade_keeps_existing_links_private(store, server_runtime):
-    files = server_runtime().files.store
+async def test_upgrade_keeps_existing_links_private(store):
+    files = FileLinkStore(store.database)
     existing = files.register("worker-a", "a" * 32)
     store.database.exec("DROP TABLE worker_file_grants")
     store.database.init_db()

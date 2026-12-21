@@ -176,7 +176,9 @@ uv run pytest -q -rs tests/test_boundaries.py tests/test_workflow_transactions.p
 
 [CodingAgent.register_file](../../app/worker/agents/base.py) 和 `read_file` 默认使用文件服务模块的本地文件实现。Codex 和 Agy 重写登记方法，解析历史会话相对路径后调用父类。Amp 重写登记和读取方法，负责验证附件 URL 和按需下载，普通文件交给父类。文件服务按句柄校验作用域后，由 Runtime 将控制台读取请求分发给登记时的后端。工作区引用不经过 Agent 后端。
 
-注册时[控制端文件服务](../../app/controler/workers/files.py)统一写入文件路由。Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.owner` 归属信息。控制台链接和旧记录此列为空，仅供控制台下载。
+[控制端文件服务](../../app/controler/workers/files.py)通过 `register` 登记路由、`read` 校验权限并转发读取、`share` 授予或撤销跨仓权限。服务管理事务，复用 `FlowToolService.require_coding_workspace` 校验当前任务，通过持久层的 `FileLinkStore` 访问路由和授权记录。连接回调从已认证会话取得 Worker 身份和连接代次，负责协议转换、并发调度和响应发送。发送文件内容前，回调在会话写锁内调用服务复核读取权限，并检查任务是否仍有效。
+
+Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.owner` 归属信息。控制台链接和旧记录此列为空，仅供控制台下载。
 
 协议 v61 下，同一 GitHub App 安装内的同仓读取沿用原规则。跨仓读取还需同时满足 [Controller 的单向配置](../../app/controler/config.py)和目标当前轮次的授权。仅原 Flow 的当前编码任务能调用 `flow.share_file`。控制端在事务内锁定源和目标 Flow，核实文件归属，以引用和目标 Flow 为键在 `worker_file_grants` 中记录目标仓库和 Attempt。撤销只删除该目标的授权。升级时创建空表，原有文件不会自动开放跨仓权限。
 

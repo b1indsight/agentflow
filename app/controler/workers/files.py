@@ -4,6 +4,7 @@ import asyncio
 import base64
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 
 from psycopg import Error as DatabaseError
@@ -37,29 +38,139 @@ type FileCall = ShareFileCall | FileRegister | RegisterFileCall | ReadFileCall
 type FileReply = ShareFileResult | FileRegistered | RegisterFileResult | ReadFileResult
 
 
+@dataclass(frozen=True)
+class FileCaller:
+    """Connection identity supplied by the authenticated session."""
+
+    worker_id: str
+    epoch: str | None
+
+
 class FileService(BoundedQueryBroker[FileFailure]):
     """Resolve durable links; the selected Session owns reply correlation and cleanup."""
 
     def __init__(self, peers: Gateway[WorkerMessageUnion, ServerMessageUnion], *, database: Database,
                  rules: tuple[FileShareRule, ...] = ()) -> None:
         super().__init__(peers, error_type=FileFailure, timeout=10.0)
-        self.store = FileLinkStore(database)
+        self._database = database
         self.rules = rules
 
-    def allows(self, installation: int, source: str, target: str) -> bool:
+    def _allows(self, installation: int, source: str, target: str) -> bool:
         return any(rule.installation_id == installation and rule.source == source and rule.target == target
                    for rule in self.rules)
 
-    async def read(self, link_id: str) -> bytes:
-        """Retrieve current bytes with no cache or retry on a different connection."""
-        if not re.fullmatch(r"[0-9a-f]{32}", link_id):
+    @staticmethod
+    def _workspace(
+        tx: Database, peer: FileCaller, call: RegisterFileCall | ReadFileCall | ShareFileCall,
+    ) -> tuple[Flow, Job, int]:
+        if not peer.epoch:
             raise FileFailure("file_not_found")
-        link = await asyncio.to_thread(self.store.get, link_id)
-        if link is None or link.owner is not None:
-            raise FileFailure("file_not_found")
-        return await self.fetch(link)
+        try:
+            return FlowToolService.require_coding_workspace(tx, call, peer.worker_id, peer.epoch)
+        except FlowToolRejected:
+            raise FileFailure("file_not_found") from None
 
-    async def fetch(self, link: FileLink) -> bytes:
+    @staticmethod
+    def _owner(flow: Flow, job: Job, installation: int) -> FileOwner:
+        assert job.workspace and job.generation
+        binding = WorkspaceBinding(workspace=job.workspace, generation=job.generation,
+                                   repository=flow.repo, flow_id=flow.id)
+        return FileOwner(binding=binding, installation_id=installation, attempt_id=flow.required_attempt_id)
+
+    async def register(self, peer: FileCaller, call: FileRegister | RegisterFileCall) -> FileLink:
+        return await asyncio.to_thread(self._register, peer, call)
+
+    def _register(self, peer: FileCaller, call: FileRegister | RegisterFileCall) -> FileLink:
+        """Keep console handles and assignment references in disjoint ownership scopes."""
+        owner = None
+        if isinstance(call, RegisterFileCall):
+            with self._database.transaction() as tx:
+                owner = self._owner(*self._workspace(tx, peer, call))
+                link = FileLinkStore(tx).register(peer.worker_id, call.file_id, owner)
+        else:
+            link = FileLinkStore(self._database).register(peer.worker_id, call.file_id)
+        if link.owner != owner:
+            raise FileFailure("file_not_found")
+        return link
+
+    async def share(self, peer: FileCaller, call: ShareFileCall) -> ShareOutcome:
+        return await asyncio.to_thread(self._share, peer, call)
+
+    def _share(self, peer: FileCaller, call: ShareFileCall) -> ShareOutcome:
+        query = call.query
+        target_id = query.target_flow_id
+        with self._database.transaction() as tx:
+            source, _, _ = self._workspace(tx, peer, call)
+            # Serialize grant changes with source retirement and target Attempt changes.
+            tx.lock_workflow(source.id, share_flow_id=target_id)
+            source, job, installation = self._workspace(tx, peer, call)
+            store = FileLinkStore(tx)
+            link = store.get(query.file_ref)
+            if not link or link.worker_id != peer.worker_id or link.owner != self._owner(source, job, installation):
+                raise FileFailure("file_not_found")
+            if query.revoke:
+                store.revoke(link.link_id, target_id)
+                return ShareOutcome(target_flow_id=target_id, granted=False)
+
+            target = FlowStore(tx).get_flow(target_id)
+            if (not target or target.history_only or target.archive_reason or target.state == FlowState.ARCHIVED
+                    or not target.current_attempt_id or target.installation_id != installation
+                    or target.repo == source.repo or not self._allows(installation, source.repo, target.repo)):
+                raise FileFailure("file_not_found")
+            store.grant(link.link_id, target)
+            return ShareOutcome(target_flow_id=target_id, target_attempt_id=target.current_attempt_id, granted=True)
+
+    def _resolve(self, peer: FileCaller, call: ReadFileCall) -> FileLink:
+        with self._database.read_snapshot() as tx:
+            caller, _, installation = self._workspace(tx, peer, call)
+            store = FileLinkStore(tx)
+            record = store.get(call.file_ref)
+            if record is None or record.owner is None:
+                raise FileFailure("file_not_found")
+            owner = record.owner
+            binding = owner.binding
+            if installation != owner.installation_id:
+                raise FileFailure("file_not_found")
+            if caller.repo != binding.repository and (
+                not self._allows(installation, binding.repository, caller.repo)
+                or not store.granted(record.link_id, caller)
+            ):
+                raise FileFailure("file_not_found")
+            flows = FlowStore(tx)
+            source = flows.get_flow(binding.flow_id)
+            execution = flows.get_flow_execution(binding.flow_id)
+            if (not source or source.history_only or source.archive_reason is not None
+                    or source.current_attempt_id != owner.attempt_id or source.repo != binding.repository
+                    or source.installation_id != installation or not execution or execution.released_at
+                    or (execution.worker_id, execution.workspace, execution.generation)
+                    != (record.worker_id, binding.workspace, binding.generation)):
+                raise FileFailure("file_not_found")
+            return record
+
+    async def read(self, reference: str | ReadFileCall, *, peer: FileCaller | None = None) -> bytes:
+        """Resolve the caller's scope before contacting the original Worker."""
+        link: FileLink | None
+        if isinstance(reference, ReadFileCall):
+            if peer is None:
+                raise FileFailure("file_not_found")
+            link = await asyncio.to_thread(self._resolve, peer, reference)
+        else:
+            if peer is not None or not re.fullmatch(r"[0-9a-f]{32}", reference):
+                raise FileFailure("file_not_found")
+            link = await asyncio.to_thread(FileLinkStore(self._database).get, reference)
+            if link is None or link.owner is not None:
+                raise FileFailure("file_not_found")
+        return await self._fetch(link)
+
+    async def still_authorized(self, peer: FileCaller, call: ReadFileCall) -> bool:
+        """Recheck the grant and both assignments immediately before sending bytes."""
+        try:
+            await asyncio.to_thread(self._resolve, peer, call)
+        except (FileFailure, DatabaseError, PoolTimeout):
+            return False
+        return True
+
+    async def _fetch(self, link: FileLink) -> bytes:
         request = FileQuery(**call_header(), method="worker.file_read", file_id=link.file_id,
                             binding=link.owner.binding if link.owner else None)
         response, _ = await self.request(link.worker_id, request, FileResult)
@@ -73,10 +184,10 @@ class ServerFileCallbacks:
     """Keep bounded registration and read IO off the serial driver; replies stay on that driver."""
 
     def __init__(self, *, worker_id: str, session: Session[WorkerMessageUnion, ServerMessageUnion],
-                 files: FileService, tools: FlowToolService, matches_current: Callable[[int, str], bool],
+                 files: FileService, matches_current: Callable[[int, str], bool],
                  is_stopping: Callable[[int], bool]) -> None:
         self.worker_id, self.session = worker_id, session
-        self.files, self.tools = files, tools
+        self.files = files
         self.matches_current, self.is_stopping = matches_current, is_stopping
         self._pending: dict[asyncio.Task[FileReply], FileCall] = {}
 
@@ -112,115 +223,30 @@ class ServerFileCallbacks:
             return RegisterFileResult(**header, method=call.method, error=exc.code)
         return FileRegistered(**header, method=call.method, error=exc.code)
 
-    @staticmethod
-    def _owner(flow: Flow, job: Job, installation: int) -> FileOwner:
-        assert job.workspace and job.generation
-        binding = WorkspaceBinding(workspace=job.workspace, generation=job.generation,
-                                   repository=flow.repo, flow_id=flow.id)
-        return FileOwner(binding=binding, installation_id=installation, attempt_id=flow.required_attempt_id)
-
-    def _register(self, call: FileRegister | RegisterFileCall) -> FileLink:
-        """Keep console handles and assignment references in disjoint ownership scopes."""
-        owner = None
-        if isinstance(call, RegisterFileCall):
-            epoch = self.session.epoch
-            if not epoch:
-                raise FileFailure("file_not_found")
-            with self.tools.database.transaction() as tx:
-                owner = self._owner(*self.tools.require_coding_workspace(tx, call, self.worker_id, epoch))
-                link = FileLinkStore(tx).register(self.worker_id, call.file_id, owner)
-        else:
-            link = self.files.store.register(self.worker_id, call.file_id)
-        if link.owner != owner:
-            raise FileFailure("file_not_found")
-        return link
-
-    def _share(self, call: ShareFileCall) -> ShareOutcome:
-        epoch = self.session.epoch
-        if not epoch:
-            raise FileFailure("file_not_found")
-        query = call.query
-        target_id = query.target_flow_id
-        with self.tools.database.transaction() as tx:
-            require = self.tools.require_coding_workspace
-            source, _, _ = require(tx, call, self.worker_id, epoch)
-            # Serialize grant changes with source retirement and target Attempt changes.
-            tx.lock_workflow(source.id, share_flow_id=target_id)
-            source, job, installation = require(tx, call, self.worker_id, epoch)
-            store = FileLinkStore(tx)
-            link = store.get(query.file_ref)
-            if not link or link.worker_id != self.worker_id or link.owner != self._owner(source, job, installation):
-                raise FileFailure("file_not_found")
-            if query.revoke:
-                store.revoke(link.link_id, target_id)
-                return ShareOutcome(target_flow_id=target_id, granted=False)
-
-            target = FlowStore(tx).get_flow(target_id)
-            if (not target or target.history_only or target.archive_reason or target.state == FlowState.ARCHIVED
-                    or not target.current_attempt_id or target.installation_id != installation
-                    or target.repo == source.repo or not self.files.allows(installation, source.repo, target.repo)):
-                raise FileFailure("file_not_found")
-            store.grant(link.link_id, target)
-            return ShareOutcome(target_flow_id=target_id, target_attempt_id=target.current_attempt_id, granted=True)
-
-    def _resolve(self, call: ReadFileCall) -> FileLink:
-        epoch = self.session.epoch
-        if not epoch:
-            raise FileFailure("file_not_found")
-        with self.tools.database.read_snapshot() as tx:
-            caller, _, installation = self.tools.require_coding_workspace(tx, call, self.worker_id, epoch)
-            store = FileLinkStore(tx)
-            record = store.get(call.file_ref)
-            if record is None or record.owner is None:
-                raise FileFailure("file_not_found")
-            owner = record.owner
-            binding = owner.binding
-            if installation != owner.installation_id:
-                raise FileFailure("file_not_found")
-            if caller.repo != binding.repository and (
-                not self.files.allows(installation, binding.repository, caller.repo)
-                or not store.granted(record.link_id, caller)
-            ):
-                raise FileFailure("file_not_found")
-            flows = FlowStore(tx)
-            source = flows.get_flow(binding.flow_id)
-            execution = flows.get_flow_execution(binding.flow_id)
-            if (not source or source.history_only or source.archive_reason is not None
-                    or source.current_attempt_id != owner.attempt_id or source.repo != binding.repository
-                    or source.installation_id != installation or not execution or execution.released_at
-                    or (execution.worker_id, execution.workspace, execution.generation)
-                    != (record.worker_id, binding.workspace, binding.generation)):
-                raise FileFailure("file_not_found")
-            return record
-
     async def _handle(self, call: FileCall) -> FileReply:
         """Only the authenticated connection supplies the worker identity."""
+        peer = FileCaller(self.worker_id, self.session.epoch)
         try:
             if isinstance(call, ShareFileCall):
-                outcome = await asyncio.to_thread(self._share, call)
+                outcome = await self.files.share(peer, call)
                 return ShareFileResult(**result_header(call.message_id), method=call.method, outcome=outcome)
             if isinstance(call, ReadFileCall):
-                link = await asyncio.to_thread(self._resolve, call)
-                content = await self.files.fetch(link)
+                content = await self.files.read(call, peer=peer)
                 return ReadFileResult(**result_header(call.message_id), method=call.method,
                                       content_base64=base64.b64encode(content).decode())
-            link = await asyncio.to_thread(self._register, call)
+            link = await self.files.register(peer, call)
             if isinstance(call, RegisterFileCall):
                 return RegisterFileResult(**result_header(call.message_id), method=call.method, file_ref=link.link_id)
             return FileRegistered(**result_header(call.message_id), method=call.method,
                                   link=f"/api/files/{link.link_id}")
         except FileFailure as exc:
             return self._error(call, exc)
-        except FlowToolRejected:
-            return self._error(call, FileFailure("file_not_found"))
         except (DatabaseError, PoolTimeout):
             return self._error(call, FileFailure("registration_unavailable"))
 
     async def _still_authorized(self, call: ReadFileCall) -> bool:
         # Run under the Session write guard, after waiting for earlier messages.
-        try:
-            await asyncio.to_thread(self._resolve, call)
-        except (FileFailure, FlowToolRejected, DatabaseError, PoolTimeout):
+        if not await self.files.still_authorized(FileCaller(self.worker_id, self.session.epoch), call):
             return False
         args = call.arguments
         return self.matches_current(args.job_id, args.assignment_token) and not self.is_stopping(args.job_id)
