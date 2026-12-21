@@ -112,9 +112,10 @@ class ServerCallbacks:
         self.session.drain_timeout = heartbeat_timeout
         self.poll_interval = poll_interval
         self.heartbeat_interval = heartbeat_interval
-        recovery = WorkerRecovery(
+        workers = WorkerStore(database)
+        self.recovery = WorkerRecovery(
             worker_id, self.epoch, self.jobs, self.stops, self.assignments, self.dispatch, metrics,
-            workers=WorkerStore(database), now=database.now, interval=timedelta(seconds=poll_interval),
+            workers=workers, now=database.now, interval=timedelta(seconds=poll_interval),
             verify_stored_result=self._verify_stored_result,
             transport=RecoveryTransport(
                 begin_stop=self._begin_stop,
@@ -123,7 +124,7 @@ class ServerCallbacks:
             ),
         )
         self.registration = WorkerRegistration(
-            worker_id, register, self.epoch, heartbeat_interval, recovery,
+            worker_id, register, self.epoch, heartbeat_interval, workers, self.recovery.reconcile,
         )
         self.protocol = ServerProtocol(session, worker_id, retryable=ResultPending)
         self.replies = CriticalReplies(session.send_payload)
@@ -202,6 +203,8 @@ class ServerCallbacks:
         self.registration.publish()
 
     async def on_opened(self) -> None:
+        # Gateway installs the disconnect hook after publication, before this first snapshot.
+        self.recovery.build_ledger()
         await self._handle_inventory_page(self.register)
 
     async def _handle_inventory_page(self, page: InventoryPage) -> None:
@@ -252,7 +255,7 @@ class ServerCallbacks:
                 self.dispatch.remove(entry)
                 self.assignments.requeue_assignment(entry.job_id, self.worker_id, entry.token, self.epoch)
         self.dispatch.stopping(intent)
-        self.registration.recovery.update(RecoveryUpdate(
+        self.recovery.update(RecoveryUpdate(
             self.epoch, intent.job_id, intent.assignment_token, "stopping", intent.request_id,
         ))
         await self.coordinator.close_claims(self.worker_id, self.epoch, flow_id=intent.flow_id)
@@ -271,7 +274,7 @@ class ServerCallbacks:
         if not self.registered:
             self.session.set_receive_timeout(self.heartbeat_timeout)
             return None
-        self.registration.recovery.reconcile_due(self.database.now())
+        self.recovery.reconcile_due(self.database.now())
         for message in self.dispatch.pending_skills():
             await self._send(message)
 
@@ -426,7 +429,7 @@ class ServerCallbacks:
             raise ProtocolViolation("assignment is no longer active")
         self.coordinator.mark_started(job, self.worker_id)
         entry.awaiting_start = False
-        self.registration.recovery.update(RecoveryUpdate(self.epoch, job_id, item.arguments.assignment_token, "started"))
+        self.recovery.update(RecoveryUpdate(self.epoch, job_id, item.arguments.assignment_token, "started"))
 
     async def on_result(self, item: ExecuteResult, message: WorkerMessageUnion) -> None:
         if self.is_stopping(item.job_id):
@@ -453,7 +456,7 @@ class ServerCallbacks:
         )
         if receipt in {"conflict", "rejected"}:
             raise ProtocolViolation("result conflicts with persisted assignment facts")
-        self.registration.recovery.update(RecoveryUpdate(self.epoch, job.id, item.assignment_token, "result_received"))
+        self.recovery.update(RecoveryUpdate(self.epoch, job.id, item.assignment_token, "result_received"))
         if receipt != "applied":
             if job.kind is JobKind.CODING and item.agent_usage and job.result_digest is None:
                 assert job.attempt_id is not None
@@ -477,7 +480,7 @@ class ServerCallbacks:
                 return
         if not await self._accept_result(item):
             return
-        self.registration.recovery.update(RecoveryUpdate(
+        self.recovery.update(RecoveryUpdate(
             self.epoch, job.id, item.arguments.assignment_token, "result_confirmed",
         ))
         if self.matches_current(job.id, item.arguments.assignment_token):
@@ -507,7 +510,7 @@ class ServerCallbacks:
         ):
             raise ProtocolViolation("stop blocked: receipt or external effects not converged")
         if isinstance(receipt, MissingExecution):
-            self.registration.recovery.update(RecoveryUpdate(
+            self.recovery.update(RecoveryUpdate(
                 self.epoch, receipt.job_id, receipt.assignment_token, "stop_confirmed", receipt.request_id,
             ))
             # No writer journal exists to acknowledge in a second exchange.
@@ -542,7 +545,7 @@ class ServerCallbacks:
                 **result_header(item.message_id), method="server.accept_stop", result=fence
             )
         ):
-            self.registration.recovery.update(RecoveryUpdate(
+            self.recovery.update(RecoveryUpdate(
                 self.epoch, fence.job_id, fence.assignment_token, "stop_confirmed", fence.request_id,
             ))
             if self.matches_current(fence.job_id, fence.assignment_token):
@@ -618,6 +621,7 @@ class ServerCallbacks:
         return respond
 
     def on_closed(self) -> None:
+        self.recovery.clear()
         self.registration.close(self.protocol.disconnect_reason)
 
     async def _send(self, item: ServerPayload) -> bool:

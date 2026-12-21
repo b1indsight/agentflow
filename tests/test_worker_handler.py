@@ -12,7 +12,7 @@ from app.contracts.protocol.queries import ConversationResult
 from app.contracts.result_models import ResultPending
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker
-from app.controler.workers.recovery import RecoveryBatch
+from app.controler.workers.recovery import RecoveryBatch, WorkerRecovery
 from app.controler.workers.transport import serve_worker
 from app.domain.models import JobKind, JobState, WorkerStatus
 from app.persistence.console import ConsoleStore
@@ -56,11 +56,12 @@ def queued_coding(store):
 
 @pytest.mark.parametrize("across_pages", [False, True])
 async def test_registration_rejects_duplicate_job_before_reconciling_page(
-    server_runtime, across_pages
+    server_runtime, across_pages, monkeypatch
 ):
+    reconcile = AsyncMock(return_value=RecoveryBatch())
+    monkeypatch.setattr(WorkerRecovery, "reconcile", reconcile)
     callbacks = worker_fixtures.server_callbacks(server_runtime(), "worker", "epoch")
     registration = callbacks.registration
-    registration.recovery.reconcile = AsyncMock(return_value=RecoveryBatch())
     callbacks.on_published()
     recovery = execution.RecoveryDescriptor(job_id=1, assignment_token="token", state="received")
     first = callbacks.register.model_copy(
@@ -68,13 +69,13 @@ async def test_registration_rejects_duplicate_job_before_reconciling_page(
     )
     if across_pages:
         await registration.handle_page(first)
-        registration.recovery.reconcile.reset_mock()
+        reconcile.reset_mock()
         repeated = first.model_copy(update={"inventory": []})
     else:
         repeated = first.model_copy(update={"recoveries": [recovery, recovery]})
     with pytest.raises(ProtocolViolation, match="duplicate execution"):
         await registration.handle_page(repeated)
-    registration.recovery.reconcile.assert_not_awaited()
+    reconcile.assert_not_awaited()
     assert not registration.ready
 
 
@@ -367,6 +368,26 @@ async def test_transport_checks_actual_first_message_before_session_dispatch(fir
     assert socket.accepted and socket.closed == 1008 and len(socket.sent) == 1
     error = messages.parse_server_message(socket.sent[0])
     assert isinstance(error, messages.ProtocolError) and error.code == code
+
+
+async def test_failed_ledger_build_disconnects_published_worker(store, server_runtime, monkeypatch):
+    # Snapshot reads can fail after worker_connected commits but before the first Registered reply.
+    runtime = server_runtime()
+    socket = ScriptedSocket()
+
+    def fail_snapshot(recovery):
+        worker, = store.workers.list_workers()
+        assert worker.status is WorkerStatus.ONLINE
+        raise RuntimeError("ledger snapshot failed")
+
+    monkeypatch.setattr(WorkerRecovery, "build_ledger", fail_snapshot)
+    with pytest.raises(RuntimeError, match="ledger snapshot failed"):
+        await worker_fixtures.serve_socket(runtime, socket, worker_id="worker-1")
+
+    worker, = store.workers.list_workers()
+    assert worker.status is WorkerStatus.OFFLINE
+    assert runtime.gateway.get("worker-1") is None
+    assert not socket.registered.is_set()
 
 
 @pytest.mark.parametrize("failure", ["disconnected", "runtime", "database", "cancel", "sealed"])

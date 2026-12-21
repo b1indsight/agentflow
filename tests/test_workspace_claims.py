@@ -493,7 +493,7 @@ async def test_server_retirement_between_recovery_checks(store, server_runtime, 
     queued(store)
     job = claim(store)
     runtime = server_runtime()
-    recovery = worker_fixtures.server_callbacks(runtime, "a", "epoch").registration.recovery
+    recovery = worker_fixtures.server_callbacks(runtime, "a", "epoch").recovery
     if cause == "control":
         terminal = Failed(job_id=job.id, assignment_token="token", error="preparation failed")
         with store.transaction() as tx:

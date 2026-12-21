@@ -125,9 +125,9 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 ### Worker 重连后，谁决定如何接回执行？
 
-[WorkerRegistration](../../app/controler/workers/registration.py) 发布连接后，由 [WorkerRecovery](../../app/controler/workers/recovery.py) 按 Worker 和连接 epoch 建立对账单，以 Job ID 和分配 token 区分每次分配。注册层负责库存分页、跨页查重和就绪检查。每页交给 `reconcile`，末页验证默认工作区后再核对缺失日志。注册回复只使用 `RecoveryBatch.decisions`，逐项的 `RecoveryResult` 留在控制端。
+[ServerCallbacks](../../app/controler/workers/callbacks.py#L115) 为同一连接分别装配 [WorkerRegistration](../../app/controler/workers/registration.py) 和 [WorkerRecovery](../../app/controler/workers/recovery.py)，两者共享同一个 `WorkerStore`。注册层负责库存分页、跨页查重和就绪检查，只通过 `reconcile` 回调提交每页执行记录，末页验证默认工作区后再核对缺失日志。注册回复只使用 `RecoveryBatch.decisions`，逐项的 `RecoveryResult` 留在控制端。
 
-[ServerCallbacks](../../app/controler/workers/callbacks.py) 通过 `RecoveryTransport` 提供停止握手、拒绝消息和结果路由。执行、结果和停止消息通过现有校验后，回调调用 `update` 更新对应条目。轮询调用 `reconcile_due` 复查到期未结清项。对账单随连接关闭而清空。[AssignmentStore](../../app/persistence/assignments.py) 继续在事务中裁决重排和恢复，后台扫描负责超时处理。见[重连流程](../feature-walkthroughs/recovery.md)。
+[Gateway 安装断线清理回调](../../app/communication/gateway.py#L60-L67)后，`ServerCallbacks.on_opened` 在首批上报前建账。每份账单对应一个 Worker 和连接 epoch，以 Job ID 和分配 token 区分每次分配。`ServerCallbacks` 通过 `RecoveryTransport` 提供停止握手、拒绝消息和结果路由。消息校验通过后直接调用 `update`，轮询时调用 `reconcile_due`。即使建账失败，`on_closed` 也会清空对账单并通知注册层按 epoch 处理断线。[AssignmentStore](../../app/persistence/assignments.py) 继续在事务中裁决重排和恢复，后台扫描负责超时处理。见[重连流程](../feature-walkthroughs/recovery.md)。
 
 ### 一个 Flow 为什么在首轮编码前先跑 `INITIAL` 和 `ASK`？
 
@@ -141,7 +141,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 只读的 [`search`](../../app/controler/workers/flow/service.py) 则从活跃首轮分配推导允许搜索的仓库，返回一页结果或错误；它不会完成交付。**执行终态**由 [`ExecutionState.complete`](../../app/worker/state/execution.py#L123) 把编码结果或异常连同 Job ID 和分配凭据写入本地日志。**业务结果**由控制端依据已接收终态处理；若没有这最后一步，不能据工具回复或本机日志宣布 PR 已经出现。
 
-细看最后一步：[`ServerCallbacks.on_result`](../../app/controler/workers/callbacks.py#L431)核对回复属于哪次执行，调用 [`AssignmentStore.record_assignment_result`](../../app/persistence/assignments.py#L490)。相同摘要重传得到 `pending` 或 `applied`，取决于是否已经处理；同一分配交回不同摘要得到 `conflict`，不覆盖旧结果。接下来 [`ResultApplication.apply(job_id)`](../../app/controler/workflow/results.py#L133)提交本地变化，或让未完成的远端操作留待恢复。已处理的 Job 返回保存的 `JobState`；仍须等待时抛出 `ResultPending`。恢复循环继续处理**这个 Job ID**，不会创建第二个编码任务。
+细看最后一步：[`ServerCallbacks.on_result`](../../app/controler/workers/callbacks.py#L434)核对回复属于哪次执行，调用 [`AssignmentStore.record_assignment_result`](../../app/persistence/assignments.py#L490)。相同摘要重传得到 `pending` 或 `applied`，取决于是否已经处理；同一分配交回不同摘要得到 `conflict`，不覆盖旧结果。接下来 [`ResultApplication.apply(job_id)`](../../app/controler/workflow/results.py#L133)提交本地变化，或让未完成的远端操作留待恢复。已处理的 Job 返回保存的 `JobState`；仍须等待时抛出 `ResultPending`。恢复循环继续处理**这个 Job ID**，不会创建第二个编码任务。
 
 **准备开 PR 以后，有三种不同的现场。** 可先看编码结果，再看控制端还缺哪种 GitHub 回执：
 

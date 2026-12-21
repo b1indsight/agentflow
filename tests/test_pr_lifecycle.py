@@ -133,7 +133,7 @@ async def test_closed_missing_journal_preserves_late_result_and_reopen(store, pe
     runtime = server_runtime(github=github, clock=store.now)
     handler = server_callbacks(runtime, "worker-a", "restart")
     # Missing journal is not proof of execution failure: its original result may still arrive.
-    recovery = handler.registration.recovery
+    recovery = handler.recovery
     recovery.build_ledger()
     await recovery.reconcile([], final=True)
     assert job.id in {entry.job_id for entry in recovery.pending()}

@@ -1,10 +1,21 @@
 """Worker inventory and readiness for one authenticated connection."""
 
+from typing import Protocol
+
 from app.communication.server_protocol import ProtocolViolation
 from app.contracts.protocol.common import message_header
+from app.contracts.protocol.execution import RecoveryDescriptor
 from app.contracts.protocol.messages import InventoryPage, Register, Registered
-from app.controler.workers.recovery import WorkerRecovery
+from app.controler.workers.recovery import RecoveryBatch
 from app.domain.models import WorkspaceInventory
+from app.persistence.workers import WorkerStore
+
+
+class ReconcilePage(Protocol):
+    """Reconcile one inventory page or finalize the inventory after workspace validation."""
+
+    async def __call__(self, reports: list[RecoveryDescriptor], *, final: bool) -> RecoveryBatch: ...
+
 
 
 class WorkerRegistration:
@@ -12,12 +23,12 @@ class WorkerRegistration:
 
     def __init__(
         self, worker_id: str, register: Register, epoch: str, heartbeat_interval: float,
-        recovery: WorkerRecovery,
+        workers: WorkerStore, reconcile: ReconcilePage,
     ) -> None:
-        self.workers = recovery.workers
+        self.workers = workers
         self.worker_id, self.register, self.epoch = worker_id, register, epoch
         self.heartbeat_interval = heartbeat_interval
-        self.recovery = recovery
+        self._reconcile = reconcile
         self._seen_workspaces: set[str] = set()
         self._seen_recoveries: set[int] = set()
         self.ready = False
@@ -29,7 +40,6 @@ class WorkerRegistration:
             coding_agent=self.register.coding_agent,
             allowed_coding_agents=self.register.allowed_coding_agents,
         )
-        self.recovery.build_ledger()
 
     async def handle_page(self, page: InventoryPage) -> Registered | None:
         """Apply a live workspace update or acknowledge a page of the registration handshake."""
@@ -51,7 +61,7 @@ class WorkerRegistration:
                 raise ProtocolViolation("duplicate execution in registration")
             self._seen_recoveries.add(recovery.job_id)
 
-        batch = await self.recovery.reconcile(page.recoveries, final=False)
+        batch = await self._reconcile(page.recoveries, final=False)
         if page.inventory_complete:
             await self._finish()
 
@@ -65,7 +75,7 @@ class WorkerRegistration:
         if self.register.workspace not in self._seen_workspaces:
             raise ProtocolViolation("default inference workspace was not reported")
 
-        await self.recovery.reconcile([], final=True)
+        await self._reconcile([], final=True)
         if not self.workers.worker_ready(self.worker_id, self.epoch, self.register.inference):
             raise ProtocolViolation("registration no longer owns the worker connection")
         self.ready = True
@@ -79,5 +89,4 @@ class WorkerRegistration:
 
     def close(self, reason: str | None) -> None:
         self.ready = False
-        self.recovery.clear()
         self.workers.worker_disconnected(self.worker_id, reason, connection_epoch=self.epoch)

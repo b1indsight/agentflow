@@ -72,7 +72,7 @@ assert not recovery.pending()
 
 ## 模块边界与验证
 
-[注册层](../../app/controler/workers/registration.py) 负责分页、跨页查重、默认工作区校验和连接就绪。注册发布后、处理首批报告前建立对账单。每页以 `final=False` 处理上报。末页接着校验默认工作区，以空列表和 `final=True` 核对缺失日志，最后尝试标记就绪。未结清条目不阻塞注册。对账单和缺失项的判断归 Recovery，移除独立的 `missing_journal` 调用入口。
+[注册层](../../app/controler/workers/registration.py) 负责分页、跨页查重、默认工作区校验和连接就绪。`ServerCallbacks` 直接持有注册和恢复组件，向两者传入同一个 `WorkerStore`，向注册层提供 `reconcile` 回调。连接发布并安装关闭回调后，`ServerCallbacks` 在首批报告前建账，连接关闭时清空对账单。建账失败也要按连接 epoch 清理在线状态。每页以 `final=False` 处理上报。末页接着校验默认工作区，以空列表和 `final=True` 核对缺失日志，最后尝试标记就绪。未结清条目不阻塞注册。对账单和缺失项的判断归 Recovery，移除独立的 `missing_journal` 调用入口。
 
 ```python
 def build_ledger(self) -> RecoveryLedger: ...

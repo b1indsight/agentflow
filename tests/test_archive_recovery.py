@@ -135,7 +135,7 @@ async def test_merged_coding_process_without_exit_proof_cannot_unlock_archive(st
     handler = server_callbacks(runtime, "worker-a", "restart")
     register_worker(store, "worker-a", repo=flow.repo, epoch="restart")
     if journal == "missing":
-        recovery = handler.registration.recovery
+        recovery = handler.recovery
         recovery.build_ledger()
         await recovery.reconcile([], final=True)
         assert old.id in {entry.job_id for entry in recovery.pending()}
@@ -143,7 +143,7 @@ async def test_merged_coding_process_without_exit_proof_cannot_unlock_archive(st
         # Merge requested a stop while the worker was offline. Reconnect must resume that handshake.
         handler.routes = Mock()
         handler._send = AsyncMock(return_value=True)
-        batch = await handler.registration.recovery.reconcile([RecoveryDescriptor(
+        batch = await handler.recovery.reconcile([RecoveryDescriptor(
             job_id=old.id, assignment_token=old.assignment_token,
             state="started", executor_active=False,
         )], final=False)

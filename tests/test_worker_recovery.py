@@ -51,7 +51,7 @@ async def test_registration_restores_routes_in_report_order(server):
     second = JOB.model_copy(update={"id": 8, "flow_id": 2, "assignment_token": "t8"})
     server.jobs.get_job.side_effect = [JOB, second]
     resume = server.assignments.resume_assignment = Mock(return_value=True)
-    batch = await server.registration.recovery.reconcile([
+    batch = await server.recovery.reconcile([
         STARTED, RecoveryDescriptor(job_id=8, assignment_token="t8", state="failed", result_digest="d8"),
     ], final=False)
     assert [(d.job_id, d.action) for d in batch.decisions] == [(7, "resume"), (8, "replay")]
@@ -68,7 +68,7 @@ async def test_stop_precedes_assignment_lookup_even_for_stale_token(server, pend
     server.stops.pending_for_worker.return_value = [intent] if pending else []
     receipt = server.stops.receipt_request = Mock(return_value=intent)
     report = STARTED.model_copy(update={"assignment_token": "old", "stop_request_id": "stop"})
-    assert not (await server.registration.recovery.reconcile([report], final=False)).decisions
+    assert not (await server.recovery.reconcile([report], final=False)).decisions
     assert receipt.call_args_list == ([] if pending else [call("worker", "stop")])
     server._begin_stop.assert_awaited_once_with(intent)
     server.jobs.get_job.assert_not_called()
@@ -85,7 +85,7 @@ async def test_received_obeys_atomic_requeue_result(server, requeued, state, aut
         "state": state, "started_at": None, "dispatch_authorized_at": authorized,
     })
     requeue = server.assignments.requeue_assignment = Mock(return_value=requeued)
-    assert not (await server.registration.recovery.reconcile([RECEIVED], final=False)).decisions
+    assert not (await server.recovery.reconcile([RECEIVED], final=False)).decisions
     requeue.assert_called_once_with(7, "worker", "t7", "epoch")
     if reject:
         server._send_recovery_rejection.assert_awaited_once_with(7, "unstarted assignment abandoned")
@@ -95,7 +95,7 @@ async def test_received_obeys_atomic_requeue_result(server, requeued, state, aut
 
 async def test_failed_resume_does_not_restore_route(server):
     server.assignments.resume_assignment = Mock(return_value=False)
-    assert not (await server.registration.recovery.reconcile([STARTED], final=False)).decisions
+    assert not (await server.recovery.reconcile([STARTED], final=False)).decisions
     server._send_recovery_rejection.assert_awaited_once_with(7, "assignment can no longer be resumed")
     assert not server.dispatch.executions
     server.routes.expect_reply.assert_not_called()
@@ -108,13 +108,13 @@ async def test_applied_replay_requires_durable_verification_before_dispatch(serv
     server.assignments.resume_assignment = Mock()
     report = RecoveryDescriptor(job_id=7, assignment_token="t7", state="failed", result_digest=APPLIED.result_digest)
     if outcome == "applied":
-        decision, = (await server.registration.recovery.reconcile([report], final=False)).decisions
+        decision, = (await server.recovery.reconcile([report], final=False)).decisions
         assert decision.action == "replay"
         assert (7, "t7") in server.dispatch.executions
         server.metrics.replays.inc.assert_called_once_with()
     else:
         with pytest.raises(ProtocolViolation, match="invalid assignment/result identity"):
-            await server.registration.recovery.reconcile([report], final=False)
+            await server.recovery.reconcile([report], final=False)
         assert not server.dispatch.executions
         server.metrics.replays.inc.assert_not_called()
     assert server.jobs.get_job.call_args_list == [call(7), call(7)]
@@ -144,7 +144,7 @@ def test_recovery_decision(job, report, expected):
 async def test_inactive_executor_without_stop_retains_assignment(server):
     server.assignments.resume_assignment = Mock()
     report = STARTED.model_copy(update={"executor_active": False})
-    assert not (await server.registration.recovery.reconcile([report], final=False)).decisions
+    assert not (await server.recovery.reconcile([report], final=False)).decisions
     server.assignments.resume_assignment.assert_not_called()
     server._send_recovery_rejection.assert_not_awaited()
     assert not server.dispatch.executions
@@ -180,7 +180,7 @@ def workspace(job_id):
 
 
 async def test_recovery_ledger_settles_each_assignment_independently(server):
-    recovery = server.registration.recovery
+    recovery = server.recovery
     jobs = {
         7: JOB,
         8: JOB.model_copy(update={"id": 8, "assignment_token": "t8", "flow_id": 2}),
@@ -229,7 +229,7 @@ async def test_recovery_ledger_settles_each_assignment_independently(server):
 
 
 async def test_rejection_does_not_settle_live_assignment_or_requeue_it_as_missing(server):
-    recovery = server.registration.recovery
+    recovery = server.recovery
     server.registration.workers.list_workspaces.return_value = [workspace(7)]
     server.assignments.requeue_assignment = Mock()
     recovery.build_ledger()
@@ -246,7 +246,7 @@ async def test_rejection_does_not_settle_live_assignment_or_requeue_it_as_missin
 
 
 async def test_stop_requires_matching_confirmation_even_after_persisted_receipt(server):
-    recovery = server.registration.recovery
+    recovery = server.recovery
     server.registration.workers.list_workspaces.return_value = [workspace(7)]
     stop = Mock(job_id=7, assignment_token="t7", request_id="stop")
     server.stops.pending_for_worker.return_value = [stop]
@@ -270,7 +270,7 @@ def test_only_completed_outcomes_settle_an_entry():
 
 
 async def test_replayed_result_requires_successful_acceptance_write(server):
-    recovery = server.registration.recovery
+    recovery = server.recovery
     server.jobs.get_job.return_value = APPLIED
     server.assignments.record_assignment_result = Mock(return_value="applied")
     server._send = AsyncMock(side_effect=[False, True])
@@ -286,7 +286,7 @@ async def test_replayed_result_requires_successful_acceptance_write(server):
 
 
 async def test_replaced_epoch_discards_pending_work_without_rechecking_job(server):
-    recovery = server.registration.recovery
+    recovery = server.recovery
     slot = workspace(7)
     server.registration.workers.list_workspaces.return_value = [slot]
     recovery.build_ledger()
@@ -300,7 +300,7 @@ async def test_replaced_epoch_discards_pending_work_without_rechecking_job(serve
 
 @pytest.mark.parametrize("missing", [False, True])
 async def test_stop_settles_after_the_last_required_confirmation(server, missing):
-    recovery = server.registration.recovery
+    recovery = server.recovery
     fence = StopFence(job_id=7, assignment_token="t7", request_id="stop", flow_id=1)
     stop = Mock(**fence.model_dump(), workspace="a" * 32)
     server.registration.reported_at_registration = Mock(return_value=True)
@@ -333,7 +333,7 @@ async def test_stop_settles_after_the_last_required_confirmation(server, missing
 
 async def test_final_inventory_cannot_reopen_an_early_confirmation(server):
     # A receipt from the prior connection can arrive before the last workspace page.
-    recovery = server.registration.recovery
+    recovery = server.recovery
     server.registration.workers.list_workspaces.return_value = [workspace(7)]
     recovery.build_ledger()
     recovery.update(RecoveryUpdate("epoch", 7, "t7", "result_confirmed"))
@@ -342,11 +342,11 @@ async def test_final_inventory_cannot_reopen_an_early_confirmation(server):
 
 
 def test_disconnection_drops_evidence_and_reconnect_rebuilds_from_server(server):
-    recovery = server.registration.recovery
+    recovery = server.recovery
     server.registration.workers.list_workspaces.return_value = [workspace(7)]
     server.registration.workers.worker_disconnected = Mock()
     recovery.build_ledger()
-    server.registration.close("disconnect")
+    server.on_closed()
     assert not recovery.pending()
     assert not recovery.update(RecoveryUpdate("epoch", 7, "t7", "result_confirmed")).entries
     server.jobs.get_job.return_value = JOB.model_copy(update={"assignment_token": "new"})
@@ -357,7 +357,7 @@ def test_disconnection_drops_evidence_and_reconnect_rebuilds_from_server(server)
 @pytest.mark.parametrize("cause", ["archive", "control"])
 async def test_unstarted_terminal_assignment_needs_no_worker_at_any_phase(server, phase, cause):
     # Inventory can straddle archive or background application of a preparation failure.
-    recovery = server.registration.recovery
+    recovery = server.recovery
     slot = workspace(7)
     recovery.workers.list_workspaces.return_value = [slot]
     job = JOB.model_copy(update={"started_at": None})
@@ -393,7 +393,7 @@ async def test_unstarted_terminal_assignment_needs_no_worker_at_any_phase(server
 @pytest.mark.parametrize("source", ["worker", "control"])
 async def test_released_slot_does_not_confirm_a_started_execution(server, source):
     # Even a committed failure cannot stand in for an executor's exit or a worker acknowledgement.
-    recovery = server.registration.recovery
+    recovery = server.recovery
     slot = workspace(7)
     recovery.workers.list_workspaces.return_value = [slot]
     recovery.build_ledger()
@@ -411,7 +411,7 @@ async def test_released_slot_does_not_confirm_a_started_execution(server, source
 @pytest.mark.parametrize("evidence", ["pending_stop", "invalid_digest", "authorized"])
 async def test_terminal_state_alone_does_not_retire_an_assignment(server, evidence):
     # The worker may still own the workspace despite a terminal Job or an unreadable receipt.
-    recovery = server.registration.recovery
+    recovery = server.recovery
     recovery.workers.list_workspaces.return_value = [workspace(7)]
     job = JOB.model_copy(update={"state": JobState.FAILED, "started_at": None})
     if evidence == "pending_stop":
