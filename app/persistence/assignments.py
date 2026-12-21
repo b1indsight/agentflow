@@ -14,6 +14,7 @@ from uuid import uuid4
 from loguru import logger
 from psycopg.types.json import Jsonb
 
+from app.contracts.console import Scheduling
 from app.contracts.protocol.execution import (
     CodingResult,
     Failed,
@@ -62,6 +63,7 @@ from app.persistence.notifications import NotificationStore
 from app.persistence.results import RESOURCE_JOB_SQL
 from app.persistence.reviews import ReviewStore
 from app.persistence.stops import StopStore
+from app.persistence.workers import CHARGED_SLOT_SQL
 
 if TYPE_CHECKING:
     from app.github import GitHubError
@@ -81,22 +83,118 @@ _ACTIVE_ASSIGNMENT = (
 # Shared by demand and claims: demand publishes repositories, never job ownership.
 # A missing delivery is valid during workspace initialization.
 _SELECTED_AGENT = "COALESCE(a.coding_agent,owner.default_coding_agent,owner.coding_agent)"
-_ELIGIBLE_JOB = (
-    f" AND j.kind IN {WORKSPACE_KINDS_SQL} AND j.attempt_id=f.current_attempt_id"
-    f" AND {_SELECTED_AGENT}"
-    " = ANY(COALESCE(owner.allowed_coding_agents,ARRAY[owner.coding_agent]))"
-    f" AND {LIVE_FLOW_SQL}"
+_AGENT_ALLOWED = f"{_SELECTED_AGENT} = ANY(COALESCE(owner.allowed_coding_agents,ARRAY[owner.coding_agent]))"
+_PENDING_JOB = (
+    f"j.kind IN {WORKSPACE_KINDS_SQL} AND j.attempt_id=f.current_attempt_id AND {LIVE_FLOW_SQL}"
     " AND NOT COALESCE(j.payload ? 'awaiting_turn',FALSE)"
-    " AND (j.prepare_next_at IS NULL OR j.prepare_next_at<=%s)"
-    " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=f.id AND s.state<>'confirmed')"
     f" AND (a.delivery_state IS NULL OR a.delivery_state NOT IN {enum_values_sql(SUPERSEDING_DELIVERY_STATES)})"
-    " AND NOT EXISTS (SELECT 1 FROM jobs prior WHERE prior.flow_id=f.id AND prior.id<>j.id"
-    f" AND {RESOURCE_JOB_SQL.replace('j.', 'prior.')}"
-    " AND prior.kind<>'inference' AND (prior.state='running' OR (prior.result_received_at IS NOT NULL"
-    " AND prior.result_applied_at IS NULL) OR EXISTS (SELECT 1 FROM workers held"
-    " WHERE held.current_job_id=prior.id)))"
 )
+_JOB_WAIT = f"""
+CASE WHEN EXISTS (SELECT FROM execution_stops s WHERE s.flow_id=f.id AND s.state<>'confirmed')
+     THEN 'stop_pending'
+     WHEN EXISTS (SELECT FROM jobs prior WHERE prior.flow_id=f.id AND prior.id<>j.id
+          AND {RESOURCE_JOB_SQL.replace('j.', 'prior.')} AND prior.kind<>'inference'
+          AND (prior.state='running' OR (prior.result_received_at IS NOT NULL AND prior.result_applied_at IS NULL)
+               OR EXISTS (SELECT FROM workers held WHERE held.current_job_id=prior.id)))
+     THEN 'prior_job'
+     WHEN j.prepare_next_at>%s THEN 'prepare_backoff' END
+"""
+_ELIGIBLE_JOB = f" AND {_PENDING_JOB} AND {_AGENT_ALLOWED} AND ({_JOB_WAIT}) IS NULL"
 
+
+_BOUND_SLOT = "bound.worker_id=owner.worker_id AND bound.workspace=slot.workspace AND bound.generation=slot.generation"
+_FREE_SLOT = "slot.inventory_epoch=owner.connection_epoch AND slot.current_job_id IS NULL"
+
+# Keep one row per queued Flow and candidate Worker, including the no-worker case.
+_SCHEDULING_SQL = f"""
+WITH pending AS (
+    SELECT j.flow_id,j.id AS job_id,j.kind,j.created_at,f.repo,a.coding_agent, {_JOB_WAIT} AS job_wait
+    FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id
+    WHERE j.flow_id=ANY(%s) AND j.state='queued' AND {_PENDING_JOB}
+), next_job AS (
+    SELECT DISTINCT ON (flow_id) * FROM pending
+    ORDER BY flow_id,(job_wait IS NOT NULL),created_at,job_id
+)
+SELECT a.flow_id,a.job_id,a.job_wait,owner.worker_id,owner.status AS connection,
+       owner.inventory_epoch IS NOT DISTINCT FROM owner.connection_epoch AS inventory_ready,
+       owner.repo_workspace_limit AS repo_limit, bound.flow_id IS NOT NULL AS bound,
+       owner.execute AND ({_AGENT_ALLOWED}) AND
+          (bound.flow_id IS NOT NULL OR (a.kind='initial' AND NOT owner.draining)) AS eligible,
+       counts.*
+FROM next_job a
+LEFT JOIN flow_executions bound ON bound.flow_id=a.flow_id AND bound.released_at IS NULL
+LEFT JOIN workers owner ON owner.repository IS NULL
+    AND (bound.flow_id IS NULL OR bound.worker_id=owner.worker_id)
+CROSS JOIN LATERAL (
+    SELECT count(*) FILTER (WHERE slot.inventory_epoch=owner.connection_epoch) AS inventory,
+           count(*) FILTER (WHERE {CHARGED_SLOT_SQL}) AS charged,
+           count(occupied.flow_id) AS bindings, count(slot.current_job_id) AS executing,
+           count(*) FILTER (WHERE {_FREE_SLOT}
+               AND ((bound.flow_id IS NULL AND occupied.flow_id IS NULL) OR ({_BOUND_SLOT}))) AS available,
+           count(*) FILTER (WHERE slot.inventory_epoch=owner.connection_epoch AND {_BOUND_SLOT}) > 0 AS binding_matches
+    FROM workers slot LEFT JOIN flow_executions occupied ON occupied.worker_id=slot.worker_id
+        AND occupied.workspace=slot.workspace AND occupied.released_at IS NULL
+    WHERE slot.worker_id=owner.worker_id AND slot.repository=a.repo
+) counts
+ORDER BY a.flow_id,owner.worker_id
+"""
+
+
+@dataclass(frozen=True)
+class WorkerCapacity:
+    worker_id: str
+    connection: str
+    inventory_ready: bool
+    repo_limit: int
+    bound: bool
+    eligible: bool
+    inventory: int
+    charged: int
+    bindings: int
+    executing: int
+    available: int
+    binding_matches: bool
+
+    @property
+    def reason(self) -> str | None:
+        if not self.eligible:
+            return "no_eligible_worker"
+        if self.connection not in ("online", "busy"):
+            return "worker_offline"
+        if not self.inventory_ready:
+            return "inventory_pending"
+        if self.bound:
+            if not self.binding_matches:
+                return "binding_mismatch"
+            return None if self.available else "workspace_busy"
+        if self.bindings >= self.repo_limit:
+            return "repo_full"
+        if self.available:
+            return None
+        return "provisioning" if self.charged < self.repo_limit else "repo_full"
+
+
+@dataclass(frozen=True)
+class SchedulingStatus:
+    flow_id: int
+    job_id: int
+    observed_at: datetime
+    job_wait: str | None
+    candidates: list[WorkerCapacity]
+
+    @property
+    def summary(self) -> Scheduling:
+        """Expose only the best path, never another tenant's Worker or capacity details."""
+        if self.job_wait:
+            return Scheduling(state="waiting", reason=self.job_wait)
+        reasons = {worker.reason for worker in self.candidates}
+        if None in reasons:
+            return Scheduling(state="ready")
+        for reason in ("workspace_busy", "provisioning", "repo_full", "inventory_pending", "worker_offline"):
+            if reason in reasons:
+                return Scheduling(state="waiting", reason=reason)
+        reason = "binding_mismatch" if "binding_mismatch" in reasons else "no_eligible_worker"
+        return Scheduling(state="unschedulable", reason=reason)
 
 
 _TOUCH_WORKER_SEEN = (
@@ -121,16 +219,31 @@ class AssignmentStore(Repository):
     the slot's exact current claim. Locks are taken worker -> Flow -> job.
     """
 
+    def scheduling_status(self, flow_ids: list[int]) -> dict[int, SchedulingStatus]:
+        """Diagnose queued work in one statement without acquiring dispatch locks."""
+        if not flow_ids:
+            return {}
+        now = self._db.now()
+        rows = self._db.all(_SCHEDULING_SQL, (now, flow_ids))
+        statuses: dict[int, SchedulingStatus] = {}
+        for row in rows:
+            flow_id, job_id = row.pop("flow_id"), row.pop("job_id")
+            wait = row.pop("job_wait")
+            status = statuses.setdefault(flow_id, SchedulingStatus(flow_id, job_id, now, wait, []))
+            if row["worker_id"] is not None:
+                status.candidates.append(WorkerCapacity(**row))
+        return statuses
+
     def workspace_demand(self, worker_id: str, epoch: str) -> list[str]:
         """Return unbound queued repositories with room to provision, without claiming jobs."""
         return [row["repo"] for row in self._db.all(
             "SELECT DISTINCT f.repo FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id"
             " JOIN workers owner ON owner.worker_id=%s AND owner.repository IS NULL"
             " WHERE owner.connection_epoch=%s AND owner.status IN ('online','busy') AND owner.execute AND NOT owner.draining"
-            " AND j.state='queued' AND j.kind='initial'"
+            " AND owner.inventory_epoch=owner.connection_epoch AND j.state='queued' AND j.kind='initial'"
             " AND NOT EXISTS (SELECT 1 FROM flow_executions e WHERE e.flow_id=f.id AND e.released_at IS NULL)"
             " AND (SELECT count(*) FROM workers slot WHERE slot.worker_id=owner.worker_id"
-            " AND slot.repository=f.repo) < owner.repo_workspace_limit"
+            f" AND slot.repository=f.repo AND {CHARGED_SLOT_SQL}) < owner.repo_workspace_limit"
             + _ELIGIBLE_JOB + " ORDER BY f.repo", (worker_id, epoch, self._db.now()),
         )]
 
@@ -204,9 +317,7 @@ class AssignmentStore(Repository):
             " LEFT JOIN flow_executions occupied ON occupied.worker_id=slot.worker_id"
             " AND occupied.workspace=slot.workspace AND occupied.released_at IS NULL"
             " WHERE owner.connection_epoch=%s AND owner.execute AND owner.status IN ('online','busy')"
-            " AND slot.inventory_epoch=owner.connection_epoch AND slot.current_job_id IS NULL"
-            " AND j.state='queued' AND ((bound.worker_id=owner.worker_id AND bound.workspace=slot.workspace"
-            " AND bound.generation=slot.generation)"
+            f" AND {_FREE_SLOT} AND j.state='queued' AND (({_BOUND_SLOT})"
             " OR (bound.flow_id IS NULL AND occupied.flow_id IS NULL AND j.kind='initial'"
             " AND NOT owner.draining"
             " AND (SELECT count(*) FROM flow_executions active JOIN flows owned ON owned.id=active.flow_id"

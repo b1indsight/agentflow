@@ -61,6 +61,7 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
         initial, = store.jobs.list_jobs(child.id)
         assert initial.kind is JobKind.INITIAL
     item = next(item for item in (await call(str(d.id))).page.items if item.id == d.id)
+    assert item.scheduling is None
     assert item.phase == "queued" and item.depends_on == item.start_wait.pending == [b.id, c.id]
     assert not store.jobs.list_jobs(d.id) and not store.flows.get_flow_execution(d.id)
     assert console.detail(d.id).action == "waiting_dependencies"
@@ -141,6 +142,8 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
     assert compare.await_count == 4
     await restarted.schedule_once()
     assert console.detail(d.id).start_wait is None
+    admitted = next(i for i in (await call(str(d.id))).page.items if i.id == d.id)
+    assert admitted.scheduling is not None and admitted.scheduling == console.detail(d.id).scheduling
     initial, = [job for job in store.jobs.list_jobs(d.id) if job.kind is JobKind.INITIAL]
     assert initial.payload["workspace_init"]["base_sha"] == pr_b.merge_commit_sha
     assert initial.payload["turn"]["source"] == f"flow:{parent.id}"

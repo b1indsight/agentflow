@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- F10（协议 v64）：Flow 详情和搜索新增[工作区调度状态](docs/plan/worker-concurrency-and-workspace-quotas.md)。Controller 和 Worker 需同步升级。重连清单缺失的空闲目录不再阻止同仓库补充工作区，每仓库配额保持不变。
+
 - F05（协议 v63）：先升级 Controller 再升级 Worker。移除 request_user_input MCP，改用[最终 JSON 的 finish](docs/plan/result-notifications-and-flow-wakeup.md) 指定用户和 Flow。升级会迁移旧投递记录到 `notify`。同一目标的相邻通知可以合并执行，逐接收方去重，迟到回复不会唤醒新 Attempt。
 
 - 编码 Agent 可以[跨 Worker 交接非代码文件](docs/feature-walkthroughs/README.md#把一份报告交给另一台-worker)。原件保留在源工作区，读取时由控制端转发。跨仓共享默认关闭，管理员放行方向后，源 Flow 可用 `share_file` 单独授权或撤销目标 Flow 当前轮次的读取权限。Controller 和 Worker 需同步升级至协议 v61。

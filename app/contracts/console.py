@@ -182,10 +182,16 @@ class StartWait(ConsoleModel):
     baseline: BaselineWait | None = None
 
 
+class Scheduling(ConsoleModel):
+    state: Literal["ready", "waiting", "unschedulable"]
+    reason: str | None = None
+
+
 class FlowSummary(ConsoleModel):
     child_flow_ids: list[int] = Field(default_factory=list)
     depends_on: list[int] = Field(default_factory=list)
     start_wait: StartWait | None = None
+    scheduling: Scheduling | None = None
     id: int
     repo: str
     issue_number: int | None

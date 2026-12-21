@@ -76,7 +76,7 @@ def server(monkeypatch):
     workers = callbacks.registration.workers
     workers.list_workspaces = Mock(return_value=[workspace(7)])
     workers.worker_ready = Mock(return_value=True)
-    workers.report_workspace = Mock(return_value=True)
+    workers.report_inventory = Mock()
     workers.worker_disconnected = Mock()
     callbacks.stops.pending_for_worker = Mock(return_value=[])
     callbacks.jobs.get_job = Mock(return_value=JOB)
