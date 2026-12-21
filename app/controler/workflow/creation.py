@@ -26,6 +26,8 @@ class FlowService:
         """Reserve the Issue, persist the input, and start its first Attempt atomically."""
         with self.database.transaction() as tx:
             flows = FlowStore(tx)
+            if depends_on:
+                tx.lock_start_graph(repo, installation_id, exclusive=False)
             tx.serialize_issue(repo, issue_number)
             if flows.get_active_flow(repo, issue_number):
                 logger.info("flow already active for {}#{}", repo, issue_number)

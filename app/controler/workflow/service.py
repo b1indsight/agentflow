@@ -123,9 +123,14 @@ class ControlService:
         self, flow: Flow, *, reason: ArchiveReason, summary: str, expected_attempt_id: int
     ) -> None:
         """End the selected Attempt; a conclusion without a PR can succeed independently."""
-        with self.flows.locked(flow.id) as context:
-            tx = context.database
-            fresh = context.flow
+        cancelled: list[Flow] = []
+        with self.database.transaction() as tx:
+            if reason is ArchiveReason.ABANDONED:
+                scope = FlowStore(tx).lock_cancellation_scope(flow)
+                fresh = scope.pop(flow.id, None)
+            else:
+                scope = {}
+                fresh = tx.lock_workflow(flow.id)
             if fresh is not None and fresh.history_only:
                 raise FlowReadOnly()
             if fresh is None or fresh.current_attempt_id != expected_attempt_id:
@@ -153,15 +158,26 @@ class ControlService:
                 if fresh.archive_reason is not None:
                     return
                 fresh = finalize_flow(tx, fresh, reason, summary=summary.strip() or None)
+                affected = {fresh.id, *scope}
+                for child in scope.values():
+                    sources = sorted(affected.intersection(child.depends_on))
+                    dependencies = ", ".join(f"#{key}" for key in sources)
+                    cause = (f"Cancelled due to dependencies {dependencies} "
+                             f"(root #{fresh.id}, attempt {expected_attempt_id}).")
+                    cancelled.append(finalize_flow(tx, child, reason, summary=cause))
         if merged:
             self.notify_merge(fresh)
         else:
             self.notify_flow_state(fresh)
+            for child in cancelled:
+                self.notify_flow_state(child)
         logger.info("flow {} finalization requested", flow.id)
 
     def resume(self, flow: Flow, *, expected_attempt_id: int, coding_agent: CodingBackend | None = None) -> Flow:
         """Explicitly start a new Attempt; stale/repeated requests cannot revive old work."""
         with self.database.transaction() as tx:
+            if flow.depends_on:
+                tx.lock_start_graph(flow.repo, flow.installation_id, exclusive=False)
             tx.serialize_issue(flow.repo, flow.issue_number)
             fresh = tx.lock_workflow(flow.id)
             flows = FlowStore(tx)

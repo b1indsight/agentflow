@@ -3,6 +3,7 @@ import pytest
 
 from app.controler.config import ServerSettings
 from app.controler.events.router import EventRouter
+from app.controler.workflow.creation import FlowService
 from app.domain.models import ArchiveReason, DeliveryState, FlowState
 from app.persistence.activity import ActivityStore
 from app.persistence.console_sync import ConsoleSyncStore
@@ -73,14 +74,23 @@ async def test_unlabel_and_stop_comment_cancel_active_flow(
     router: EventRouter, store: Store, label: str,
 ) -> None:
     router.dispatch("issues", "create-1", issue_event(action="labeled"))
+    source = store.flows.list_flows()[0]
+    creator = FlowService(store.database)
+    first = creator.create_flow(source.repo, None, 42, task_content="first", depends_on=[source.id])
+    assert first is not None
     unlabel = issue_event(action="unlabeled")
     unlabel["label"]["name"] = label
     router.dispatch("issues", "cancel-1", unlabel)
-    cancelled = store.flows.list_flows()[0]
+    waiter = store.flows.get_flow(first.id)
+    assert waiter is not None and waiter.archive_reason is ArchiveReason.ABANDONED
+    cancelled = store.flows.get_flow(source.id)
+    assert cancelled is not None
     assert cancelled.state is FlowState.ARCHIVED
     assert cancelled.archive_reason is ArchiveReason.ABANDONED
 
     replacement = store.flows.create_flow("owner/repo", 7, installation_id=42)
+    second = creator.create_flow(source.repo, None, 42, task_content="second", depends_on=[replacement.id])
+    assert second is not None
     stop_payload = {
         "action": "created",
         "repository": {"full_name": "owner/repo"},
@@ -90,6 +100,8 @@ async def test_unlabel_and_stop_comment_cancel_active_flow(
     }
     router.dispatch("issue_comment", "cancel-2", stop_payload)
 
+    waiter = store.flows.get_flow(second.id)
+    assert waiter is not None and waiter.archive_reason is ArchiveReason.ABANDONED
     stopped = store.flows.get_flow(replacement.id)
     assert stopped is not None
     assert stopped.state is FlowState.ARCHIVED

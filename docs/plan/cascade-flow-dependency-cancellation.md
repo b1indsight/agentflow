@@ -44,18 +44,18 @@ assert all(detail(f.id).lifecycle == "archived" for f in (b, c))
 
 ## 跨模块契约与事务
 
-保留外部命令、响应和数据库结构。拟议的内部边界如下，锁的生命周期均为调用方的写事务。
+保留外部命令、响应和数据库结构。内部边界如下，锁的生命周期均为调用方的写事务。
 
 ```text
 ControlService.cancel(flow) -> None
 ControlService.finish(flow, *, reason, summary, expected_attempt_id) -> None
 Database.lock_start_graph(repo, installation_id, *, exclusive: bool) -> None
-FlowStore.lock_cancellation_scope(root_id) -> dict[int, Flow]
+FlowStore.lock_cancellation_scope(root: Flow) -> dict[int, Flow]
 ```
 
 **稳定创建和重开的先后顺序。** 由[数据库层](../../app/persistence/database.py)按仓库与安装提供独立命名空间的 PostgreSQL 事务级 advisory lock。带依赖的[创建命令](../../app/controler/workers/flow/service.py)和带依赖的重开取共享锁，主动放弃取排他锁。使用已验证身份，在最外层写事务、取得 Issue、Worker、Flow 或配额锁之前进入。MCP 创建先读来源，取得共享锁后仍按现有规则锁定并复验来源。[创建服务](../../app/controler/workflow/creation.py)的直接带依赖调用也须遵守相同顺序。无依赖创建和 fork 不参与。
 
-创建先取得共享锁，取消等它提交后用新语句读取，能看到新边，包括挂在 B 上的新 C。取消先取得排他锁，创建等取消提交后才写入。重开同理，根的重开还受根行锁和既有归档、释放检查约束。锁覆盖提交或回滚，跨 Controller 生效。所有写入实例须使用同一协议，混跑旧版本时无法保证创建与取消的顺序。
+创建先取得共享锁，取消等它提交后用新语句读取，能看到新边，包括挂在 B 上的新 C。取消先取得排他锁，创建等取消提交后才写入。重开同理，根的重开还受根行锁和既有归档、释放检查约束。锁覆盖提交或回滚，跨 Controller 生效。主动取消与创建一样要求 READ COMMITTED，避免固定快照漏掉等锁期间提交的依赖。所有写入实例须使用同一协议，混跑旧版本时无法保证创建与取消的顺序。
 
 **锁定和复核。** 工作流层在同一事务请求根及候选等待链。持久层批量读取活动依赖，按现有工作流锁规则先统一锁定相关 Worker，再按 ID 升序锁定去重的 Flow。沿用归属变化时释放本次锁并重新发现的规则。避免持有根锁后逐个嵌套获取其他工作流锁。锁后用新语句复核根的预期 Attempt、各节点当前 Attempt、活动等待条件和可达性，仅返回仍有效的集合。工作流层决定是否接受根命令和每条归档摘要。
 
@@ -63,7 +63,7 @@ FlowStore.lock_cancellation_scope(root_id) -> dict[int, Flow]
 
 **收尾与查询。** 根和下游的结束意图同事务提交，任何一项失败整批回滚。逐项复用 [finalize_flow](../../app/controler/workflow/lifecycle.py) 请求停止、撤销待派发工作并尝试归档。沿用原有结果确认、执行绑定释放和[配额](global-unarchived-flow-quota.md)规则。等待中的下游通常可直接归档。根若需等待 PR 创建结果，仍在收尾，已接受的取消同时结束下游。仅在提交后对实际变化的 Flow 发出既有状态通知。通知丢失无需重放级联。
 
-根保留原摘要。下游使用 `archive_reason=abandoned`，摘要示例为 `Cancelled because dependency #202 was cancelled (root #201, attempt 41).`。多个直接前置同时被取消时按 ID 排序列明，保留源头 Attempt。摘要随归档活动留存，不用于判断是否传播。[控制台](../../app/persistence/console.py)列表和详情可查摘要，详情退出 `waiting_dependencies`。MCP 搜索沿用已有字段，显示归档阶段。三处均保留原 `depends_on`，返回 `start_wait=null`。
+根保留原摘要。下游使用 `archive_reason=abandoned`，摘要示例为 `Cancelled due to dependencies #202 (root #201, attempt 41).`。多个直接前置同时被取消时按 ID 排序列明，保留源头 Attempt。摘要随归档活动留存，不用于判断是否传播。[控制台](../../app/persistence/console.py)列表和详情可查摘要，详情退出 `waiting_dependencies`。MCP 搜索沿用已有字段，显示归档阶段。三处均保留原 `depends_on`，返回 `start_wait=null`。
 
 ## 验收测试计划
 

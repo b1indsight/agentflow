@@ -1,7 +1,9 @@
 """First-start admission through the actual delegation, archive and assignment stores."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from time import monotonic
 from unittest.mock import AsyncMock
 
 import pytest
@@ -11,6 +13,7 @@ from app.contracts.protocol.tools import CreateFlow, SendCodingCommand
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.scheduler import FlowSchedulingService
+from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, JobKind
 from app.github import GitHubError, GitHubErrorKind, Repository
@@ -166,6 +169,7 @@ async def test_cancel_resume_and_late_merge_during_verification(store, delegatio
     merge = make_pr(store, b, 19)
     runtime.service.cancel(b)
     d = await create("downstream", b.id)
+    runtime.service.cancel(b)  # Repeating the old request must not sweep in a later dependency.
     console = runtime.console_store
     assert console.detail(d.id).start_wait.blocked[0].reason == "abandoned"
     runtime.service.on_merged(b, "correct", merge_payload(b, merge))
@@ -476,3 +480,205 @@ async def test_notification_during_schedule_triggers_next_snapshot(store, delega
         listen.cancel()
     initial, = store.jobs.list_jobs(d.id)
     assert initial.kind is JobKind.INITIAL
+
+
+async def test_cancel_existing_dependency_chain(store, delegation):
+    # A later scan of abandoned roots would miss this chain after immediate resume
+    # and would incorrectly retire the new dependency created after cancellation.
+    _, create, call, runtime, _ = delegation
+    a = await create("Export dates")
+    b = await create("Check date format", a.id)
+    c = await create("Publish report", b.id)
+    detail = runtime.console_store.detail
+    assert detail(b.id).start_wait.pending == [a.id]
+    assert detail(c.id).start_wait.pending == [b.id]
+    used, _ = store.flows.quota()
+    runtime.service.cancel(a)
+    for flow, upstream in ((b, a), (c, b)):
+        row = detail(flow.id)
+        assert row.lifecycle == "archived" and row.archive_reason == "abandoned"
+        assert f"#{upstream.id}" in row.archive_summary and f"root #{a.id}" in row.archive_summary
+        assert row.start_wait is None and row.action != "waiting_dependencies"
+        assert not store.jobs.list_jobs(flow.id) and not store.flows.get_flow_execution(flow.id)
+        item = next(i for i in (await call(str(flow.id))).page.items if i.id == flow.id)
+        assert item.phase == "archived" and item.start_wait is None and item.depends_on == [upstream.id]
+    assert store.flows.quota()[0] == used - 3
+    d = await create("Check timezone", a.id)
+    runtime.service.cancel(a)
+    assert detail(d.id).start_wait.blocked[0].reason == "abandoned"
+    resumed = runtime.service.resume(a, expected_attempt_id=a.required_attempt_id)
+    with pytest.raises(ValueError, match="no longer current"):
+        runtime.service.cancel(a)
+    await runtime.flow_scheduler.schedule_once()
+    assert detail(d.id).start_wait.pending == [a.id]
+    runtime.service.finish(resumed, reason=ArchiveReason.SUCCEEDED, summary="done",
+                           expected_attempt_id=resumed.required_attempt_id)
+    await runtime.flow_scheduler.schedule_once()
+    assert store.jobs.list_jobs(d.id)
+    assert all(detail(f.id).lifecycle == "archived" for f in (b, c))
+    runtime.service.resume(c, expected_attempt_id=c.required_attempt_id)
+    assert detail(c.id).start_wait.blocked[0].flow_id == b.id
+    runtime.service.resume(b, expected_attempt_id=b.required_attempt_id)
+    assert detail(c.id).start_wait.pending == [b.id]
+
+
+async def test_cancel_diamond_is_atomic_across_parents(store, delegation, monkeypatch):
+    parent, create, call, runtime, _ = delegation
+    a = await create("source")
+    b = await create("left", a.id)
+    c = await create("right", a.id)
+    x = await create("other source")
+    independent = await create("independent", x.id)
+    # This direct task has no parent and shares only dependency edges with the children.
+    d = FlowService(runtime.database).create_flow(
+        a.repo, None, a.installation_id, task_content="join", depends_on=[c.id, x.id, b.id],
+    )
+    await call(command=SendCodingCommand(flow_id=d.id, instruction="Include UTC"))
+    notified = []
+    monkeypatch.setattr(runtime.service, "notify_flow_state", lambda flow: notified.append(flow.id))
+    archive = FlowStore.archive_attempt
+
+    def interrupt(self, flow, delivery):
+        archive(self, flow, delivery)
+        if flow.id == d.id:
+            raise RuntimeError("interrupted join")
+
+    used = store.flows.quota()
+    with monkeypatch.context() as patch:
+        patch.setattr(FlowStore, "archive_attempt", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted join"):
+            runtime.service.cancel(a)
+    assert not notified and store.flows.quota() == used
+    detail = runtime.console_store.detail
+    assert all(detail(f.id).archive_reason is None for f in (a, b, c, d))
+    runtime.service.finish(a, reason=ArchiveReason.ABANDONED, summary="Stopped from console",
+                           expected_attempt_id=a.required_attempt_id)
+    runtime.service.cancel(a)
+    assert sorted(notified) == sorted(f.id for f in (a, b, c, d))
+    assert detail(a.id).archive_summary == "Stopped from console"
+    assert f"#{b.id}, #{c.id}" in detail(d.id).archive_summary
+    assert all(detail(f.id).archive_reason is None for f in (parent, x, independent))
+    assert detail(independent.id).start_wait.pending == [x.id]
+    await FlowSchedulingService(runtime.database, runtime.flow_scheduler.github).schedule_once()
+    instruction, = store.jobs.list_jobs(d.id)
+    assert instruction.state == "failed" and not store.flows.get_flow_execution(d.id)
+
+
+async def test_unmerged_close_does_not_cancel_existing_waiter(store, delegation):
+    _, create, _, runtime, _ = delegation
+    a = await create("source")
+    b = await create("waiting", a.id)
+    merge = make_pr(store, a, 51)
+    payload = merge_payload(a, merge)
+    payload["pull_request"]["merged"] = False
+    runtime.service.on_closed(a, "unmerged", payload)
+    detail = runtime.console_store.detail
+    assert detail(a.id).archive_reason == "abandoned"
+    assert detail(b.id).start_wait.blocked[0].flow_id == a.id
+    runtime.service.resume(a, expected_attempt_id=a.required_attempt_id)
+    runtime.service.on_merged(a, "late", merge_payload(a, merge))
+    assert detail(b.id).start_wait.pending == [a.id]
+
+
+@pytest.mark.parametrize("create_first", [True, False])
+async def test_dependency_creation_and_cancel_commit_order(store, delegation, create_first):
+    _, create, _, runtime, _ = delegation
+    a = await create("source")
+    b = await create("intermediate", a.id)
+
+    def add_waiter(db):
+        return FlowService(db).create_flow(a.repo, None, a.installation_id, task_content="last", depends_on=[b.id])
+
+    # Keep the first transaction uncommitted so the other connection cannot
+    # decide from an incomplete graph. Observe the actual lock wait before commit.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with runtime.database.transaction() as tx:
+            pid = tx.scalar("SELECT pg_backend_pid()")
+            if create_first:
+                c = add_waiter(tx)
+                pending = pool.submit(runtime.service.cancel, a)
+            else:
+                ControlService(database=tx, after_commit=[]).cancel(a)
+                pending = pool.submit(add_waiter, runtime.database)
+            deadline = monotonic() + 5
+            while not store.database.exists(
+                "SELECT FROM pg_stat_activity WHERE %s=ANY(pg_blocking_pids(pid))", (pid,),
+            ):
+                assert not pending.done() and monotonic() < deadline
+                await asyncio.sleep(0.01)
+        result = pending.result(timeout=5)
+    row = runtime.console_store.detail(c.id if create_first else result.id)
+    if create_first:
+        assert row.archive_reason == "abandoned" and row.start_wait is None
+    else:
+        assert row.start_wait.blocked[0].flow_id == b.id
+
+
+@pytest.mark.parametrize("release_first", [True, False])
+async def test_cancel_during_first_start_verification(store, delegation, monkeypatch, release_first):
+    _, create, _, runtime, github = delegation
+    a = await create("source")
+    merge = make_pr(store, a, 52)
+    runtime.service.on_merged(a, "merged", merge_payload(a, merge))
+    b = await create("candidate", a.id)
+    c = await create("next", b.id)
+    github.refs["main"] = "a" * 40
+
+    def cancel_new_attempt():
+        resumed = runtime.service.resume(a, expected_attempt_id=a.required_attempt_id)
+        runtime.service.cancel(resumed)
+
+    async def compare(repo, base, head):
+        if not release_first:
+            cancel_new_attempt()
+        return True
+
+    monkeypatch.setattr(Repository, "compare_commits", compare)
+    await runtime.flow_scheduler.schedule_once()
+    detail = runtime.console_store.detail
+    if release_first:
+        cancel_new_attempt()
+        assert len(store.jobs.list_jobs(b.id)) == 1 and detail(b.id).archive_reason is None
+        assert detail(c.id).start_wait.pending == [b.id]
+    else:
+        assert all(detail(f.id).archive_reason == "abandoned" for f in (b, c))
+        assert not store.jobs.list_jobs(b.id)
+
+
+async def test_cancellation_cannot_miss_edges_in_stale_snapshot(store, delegation):
+    _, create, _, _, _ = delegation
+    a = await create("source")
+    with store.database.transaction() as tx:
+        tx.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        assert FlowStore(tx).get_flow(a.id)
+        b = await create("added after snapshot", a.id)
+        with pytest.raises(RuntimeError, match="READ COMMITTED"):
+            ControlService(database=tx).cancel(a)
+    assert store.flows.get_flow(a.id).archive_reason is None
+    assert store.flows.get_flow(b.id).archive_reason is None
+
+
+async def test_cancel_stops_at_archived_flow_and_follows_other_paths(store, delegation):
+    _, create, _, runtime, _ = delegation
+    a = await create("source")
+    b = await create("middle", a.id)
+    runtime.service.cancel(b)
+    c = await create("only via middle", b.id)
+    d = await create("also direct", b.id, a.id)
+    runtime.service.cancel(a)
+    detail = runtime.console_store.detail
+    assert detail(b.id).archive_summary == "Explicitly abandoned"
+    assert detail(c.id).start_wait.blocked[0].flow_id == b.id
+    assert detail(d.id).archive_reason == "abandoned"
+
+
+async def test_concurrent_roots_cancel_shared_waiter_once(store, delegation, monkeypatch):
+    _, create, _, runtime, _ = delegation
+    a = await create("first")
+    b = await create("second")
+    join = await create("join", a.id, b.id)
+    notified = []
+    monkeypatch.setattr(runtime.service, "notify_flow_state", lambda flow: notified.append(flow.id))
+    await asyncio.gather(*(asyncio.to_thread(runtime.service.cancel, root) for root in (a, b)))
+    assert sorted(notified) == [a.id, b.id, join.id]
+    assert runtime.console_store.detail(join.id).archive_reason == "abandoned"

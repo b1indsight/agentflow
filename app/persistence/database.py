@@ -294,31 +294,53 @@ class Database:
                 (f"flowtool:{repo}#{issue_number}",),
             )
 
+    def lock_start_graph(self, repo: str, installation_id: int | None, *, exclusive: bool) -> None:
+        """Order cancellation against new edges and resumed waiters before taking row locks."""
+        connection = self._tx_connection("start graph lock requires a transaction")
+        key = (f"start-graph:{installation_id}:{repo}",)
+        if exclusive:
+            # A fixed snapshot can miss waiters committed while the lock was pending.
+            if not connection.execute(
+                "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))"
+                " WHERE current_setting('transaction_isolation')='read committed'", key,
+            ).fetchone():
+                raise RuntimeError("Flow cancellation requires READ COMMITTED")
+        else:
+            connection.execute("SELECT pg_advisory_xact_lock_shared(hashtextextended(%s, 0))", key)
+
     def lock_workflow(self, flow_id: int, *, share_flow_id: int | None = None) -> Flow | None:
         """Lock slot owners, then the writable Flow and optional read source in ID order."""
+        return self.lock_workflows([flow_id], share_flow_id=share_flow_id).get(flow_id)
+
+    def lock_workflows(self, flow_ids: list[int], *, share_flow_id: int | None = None) -> dict[int, Flow]:
+        """Lock all slot owners before any Flow, including when cancellation spans several owners."""
         connection = self._tx_connection("workflow lock requires a transaction")
         # A and B can fork each other. A self-fork only needs the caller's write lock.
-        targets = (flow_id,) if share_flow_id is None else sorted({flow_id, share_flow_id})
+        targets = set(flow_ids)
+        if share_flow_id is not None:
+            targets.add(share_flow_id)
         owners = (
             "SELECT worker_id,workspace FROM workers WHERE worker_id IN"
-            " (SELECT worker_id FROM flow_executions WHERE flow_id=%s)"
-            " OR current_job_id IN (SELECT id FROM jobs WHERE flow_id=%s)"
-            " OR current_inference_job_id IN (SELECT id FROM jobs WHERE flow_id=%s)"
+            " (SELECT worker_id FROM flow_executions WHERE flow_id=ANY(%s))"
+            " OR current_job_id IN (SELECT id FROM jobs WHERE flow_id=ANY(%s))"
+            " OR current_inference_job_id IN (SELECT id FROM jobs WHERE flow_id=ANY(%s))"
         )
         while True:
             try:
                 with connection.transaction():
                     locked = connection.execute(owners + " ORDER BY worker_id,workspace FOR UPDATE",
-                                                (flow_id, flow_id, flow_id)).fetchall()
-                    flow = None
-                    for target in targets:
-                        if target == flow_id:
+                                                (flow_ids, flow_ids, flow_ids)).fetchall()
+                    flows = {}
+                    for target in sorted(targets):
+                        if target != share_flow_id or target in flow_ids:
                             with connection.cursor(row_factory=class_row(Flow)) as cursor:
                                 flow = cursor.execute("SELECT * FROM flows WHERE id=%s FOR NO KEY UPDATE",
-                                                      (flow_id,)).fetchone()
+                                                      (target,)).fetchone()
+                            if flow is not None:
+                                flows[target] = flow
                         else:
                             connection.execute("SELECT id FROM flows WHERE id=%s FOR SHARE", (target,))
-                    current = connection.execute(owners, (flow_id, flow_id, flow_id)).fetchall()
+                    current = connection.execute(owners, (flow_ids, flow_ids, flow_ids)).fetchall()
                     if not {(row["worker_id"], row["workspace"]) for row in current} <= {
                         (row["worker_id"], row["workspace"]) for row in locked
                     }:
@@ -326,7 +348,7 @@ class Database:
                         # the Flow. Release this savepoint's locks instead of taking the
                         # newly discovered worker after the Flow (a lock-order inversion).
                         raise _WorkflowOwnershipChanged
-                    return flow
+                    return flows
             except _WorkflowOwnershipChanged:
                 continue
 
