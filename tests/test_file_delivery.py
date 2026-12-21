@@ -252,3 +252,71 @@ async def test_workspace_rejects_unsafe_paths(workspace_report):
         await files.read(handle, access.binding)
     with pytest.raises(FileFailure, match="file_unreadable"):
         await files.receive(access, b"unsafe")
+
+
+async def test_creator_reviews_revised_file_before_archive(store, remote_flow, tmp_path, coding_seed, monkeypatch):
+    from app.domain.models import CodingExecutionResult, CodingOutput, FlowState, TurnFinish
+    from tests.test_workspace_dispatch import wait_until
+
+    parent, server, _, worker, agent = remote_flow
+    original = agent.start
+    turns = asyncio.Queue()
+
+    async def expose(prompt, cwd, context):
+        answer = asyncio.get_running_loop().create_future()
+        turns.put_nowait((context, cwd, answer, prompt))
+        return await answer
+
+    async def start(task, cwd, *, context, **kwargs):
+        if not context or not context.github:
+            return await original(task, cwd, context=context, **kwargs)
+        return await expose(task, cwd, context)
+
+    async def resume(session_id, prompt, *, cwd, context, **kwargs):
+        return await expose(prompt, cwd, context)
+
+    def finish(answer, summary, message, notify):
+        output = CodingOutput(summary=summary, addressed=[], deferred=[],
+                              finish=TurnFinish(message=message, notify=notify))
+        answer.set_result(CodingExecutionResult("session-1", output.model_dump_json(), 0))
+
+    root = tmp_path / "second-worker"
+    coding_seed(tmp_path / "child", root, "remote")
+    second = WorkerRuntime(worker_settings(root, worker_id="worker-2"))
+    for backend in (agent, second._agents["codex"]):
+        monkeypatch.setattr(backend, "start", start)
+        monkeypatch.setattr(backend, "resume", resume)
+    async with AsyncExitStack() as stack, asyncio.timeout(30):
+        second.root_lock.acquire()
+        stack.callback(second.root_lock.release)
+        second.initialize()
+        client = await stack.enter_async_context(httpx.AsyncClient(trust_env=False))
+        await stack.enter_async_context(remote_connection(server, worker))
+        creator, destination, reply, _ = await turns.get()
+        store.workers.drain(worker.worker_id, True)
+        await stack.enter_async_context(remote_connection(server, second))
+        recipients = [f"flow:{parent.id}"]
+        child = (await call_mcp(client, creator, "create_flow", task_content="Count rows",
+                                base_branch="trunk", notify=recipients))["flow_id"]
+        for count in (7, 6):
+            sender, origin, result, _ = await turns.get()
+            assert store.flows.get_flow_execution(child).worker_id == second.worker_id
+            store.workers.drain(worker.worker_id, False)
+            (origin / "count.csv").write_text(str(count))
+            ref = (await call_mcp(client, sender, "register_file", path="count.csv"))["file_ref"]
+            finish(reply, "Waiting", "Await report", [])
+            finish(result, f"{count} rows", ref, None)
+            await wait_until(lambda: all(store.flows.get_flow(i).state is FlowState.REVIEW for i in (parent.id, child)))
+            server.notifications.sweep()
+            store.database.exec("UPDATE jobs SET payload=payload-'activate_after' WHERE payload ? 'activate_after'")
+            server.service.dispatch_pending_inputs()
+            creator, destination, reply, prompt = await turns.get()
+            assert ref in prompt
+            received = await call_mcp(client, creator, "read_file", file_ref=ref)
+            assert (destination / received["path"]).read_text() == str(count)
+            if count == 7:
+                await call_mcp(client, creator, "send_coding_command", flow_id=child,
+                               instruction="Exclude header", notify=recipients)
+        receipt = await call_mcp(client, creator, "confirm_completion", flow_id=child)
+        assert receipt == {"flow_id": child, "status": "archived", "remaining": 0}
+        assert store.flows.get_flow(child).archive_summary == "6 rows"

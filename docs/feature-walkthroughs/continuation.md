@@ -114,3 +114,9 @@ if (await appendOnce(message) === 200) {
 让 B 和 C 同时通知等待中的 A。首条通知入队后有一秒合并窗口，后续通知不会延长窗口。A 忙碌时，队尾仍在等待的通知可以继续合并，最多 32 条、合并指令最多 16,000 字符。超长单条独立执行，普通指令隔开前后两批。A 启动后，新通知进入下一轮。
 
 检查 A 的编码输入。单条使用 `turn`，多条使用 `notification_batch`，其中每条成员都有独立的来源、原请求关联和正文。省略接收方不会自动回复。A 要回复 C 时，把 C 的 `turn.source` 放入 `finish.notify`。C 已换 Attempt 时只记录未送达。同一来源的不同 Attempt 分批执行。[并发与重放测试](../../tests/test_revision_recovery.py)
+
+## 验收返回 waiting 时
+
+创建者调用 `confirm_completion(flow_id=88)` 后查看 status。waiting 表示 B 仍保留会话。remaining 只计算尚未结清的 finish。第二份结果仍在 A 排队时，确认只结清已送达的第一份。等第二份进入执行轮次后再主动确认。即使 remaining 为零，B 有修改任务时也会继续工作。
+
+每次 finish 都需要送达创建者。只通知其他人、清空接收人、投递失败或仅送达创建者旧 Attempt 的结果不能靠下一条通知补齐。此时用户可按原流程手工结束。存在 PR 时仍须满足原合并规则。见[部分结清和手工结束测试](../../tests/test_completion.py)。

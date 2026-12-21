@@ -11,6 +11,8 @@ from app.contracts.protocol.common import ToolCall, result_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.contracts.protocol.tools import (
     FORK_TIMEOUT_SECONDS,
+    CompletionReceipt,
+    ConfirmCompletionCall,
     CreateFlowCall,
     FlowCommandCall,
     FlowCommandOutcome,
@@ -77,6 +79,7 @@ class ServerFlowCallbacks:
         routes.register_unrouted(self.on_unrouted)
         routes.register("flow.open_pr", FlowToolRequest, self.on_tool)
         routes.register("flow.fork_flow", ForkFlowCall, self.on_command)
+        routes.register("flow.confirm_completion", ConfirmCompletionCall, self.on_command)
         routes.register("flow.create_flow", CreateFlowCall, self.on_command)
         routes.register("flow.send_coding_command", SendCodingCommandCall, self.on_command)
         routes.register("flow.get_flow_info", FlowInfoCall, self.on_flow_info)
@@ -97,7 +100,9 @@ class ServerFlowCallbacks:
         except (FlowToolRejected, ForkRejected, ConversationFailure) as exc:
             result = FlowCommandResult(**header, method=item.method, error=str(exc))
         else:
-            if isinstance(outcome, int):
+            if isinstance(outcome, CompletionReceipt):
+                result = FlowCommandResult(**header, method=item.method, completion=outcome)
+            elif isinstance(outcome, int):
                 result = FlowCommandResult(**header, method=item.method, flow_id=outcome)
             else:
                 result = FlowCommandResult(**header, method=item.method, candidates=outcome)
@@ -109,6 +114,8 @@ class ServerFlowCallbacks:
         if isinstance(item, ForkFlowCall):
             async with asyncio.timeout(FORK_TIMEOUT_SECONDS):
                 return await self.tools.fork_flow(item, self.conversations, self.worker_id, self.epoch)
+        if isinstance(item, ConfirmCompletionCall):
+            return await asyncio.to_thread(self.tools.confirm_completion, item, self.worker_id, self.epoch)
         if isinstance(item, CreateFlowCall):
             # Finish discovery before the transaction rechecks and locks the assignment.
             matches = await self.matching_backends(item.command.model) if item.command.model else []

@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
+from app.contracts.protocol.tools import CompletionReceipt
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import VcsKind
 from app.worker.execution import mcp
@@ -58,7 +59,7 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
         listed = (await client.post(server.url, headers=headers, json=request)).json()
         assert {item["name"] for item in listed["result"]["tools"]} == {
             "open_pr", "search_flows", "read_flow_history", "register_file", "read_file", "share_file",
-            "create_flow", "fork_flow", "send_coding_command",
+            "create_flow", "fork_flow", "send_coding_command", "confirm_completion",
             "get_flow_info", "merge_pr",
         }
         for _ in range(2):
@@ -112,7 +113,7 @@ async def test_pr_revision_can_delegate_without_reopening_pr(tmp_path):
     listed = await server._dispatch({"method": "tools/list"})
     assert {tool["name"] for tool in listed["tools"]} == {
         "read_flow_history", "register_file", "read_file", "share_file",
-        "create_flow", "fork_flow", "send_coding_command",
+        "create_flow", "fork_flow", "send_coding_command", "confirm_completion",
         "get_flow_info", "merge_pr",
     }
     lookup = next(tool for tool in listed["tools"] if tool["name"] == "get_flow_info")
@@ -130,6 +131,11 @@ async def test_pr_revision_can_delegate_without_reopening_pr(tmp_path):
             "name": "create_flow", "arguments": {"task_content": "Backport", "base_branch": "../bad"},
         }})
     assert caller.flow_command.await_count == 2
+    caller.flow_command.return_value = CompletionReceipt(flow_id=42, status="waiting", remaining=1)
+    reply = await server._dispatch({"method": "tools/call", "params": {
+        "name": "confirm_completion", "arguments": {"flow_id": 42},
+    }})
+    assert reply["structuredContent"] == {"flow_id": 42, "status": "waiting", "remaining": 1}
 
 
 async def test_cancelled_invocation_closes_mcp_without_replacing_worker_signal_handler(tmp_path):

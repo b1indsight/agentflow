@@ -9,6 +9,8 @@ from uuid import UUID
 from app.contracts.console import ConsoleFailure
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.tools import (
+    CompletionReceipt,
+    ConfirmCompletionCall,
     CreateFlowCall,
     FlowCall,
     FlowCommandOutcome,
@@ -33,6 +35,7 @@ from app.contracts.turn import TurnContext
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history, summarize
 from app.controler.workers.history import HistorySource
+from app.controler.workflow.completion import CompletionConflict, confirm_locked
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.service import AgentTaskRejected, ControlService, FlowReadOnly
 from app.domain.delivery_models import DeliveryReceipt, OpenedDelivery, PreparedDelivery
@@ -85,9 +88,11 @@ class FlowToolService:
         *,
         database: Database,
         console: ConsoleStore,
+        control: ControlService | None = None,
     ) -> None:
         self.database = database
         self.console = console
+        self.control = control or ControlService(database=database)
         self.attempts = AttemptStore(database)
         self.tool_calls = ToolCallStore(database)
         self.flows = FlowStore(database)
@@ -108,8 +113,8 @@ class FlowToolService:
         if (
             job is None or job.started_at is None or job.result_received_at is not None
             or (isinstance(request, FlowSearchCall) and job.continues_pr)
-            or (isinstance(request, (FlowHistoryCall, RegisterFileCall, ReadFileCall, ShareFileCall)) and (job.recovery_deadline is not None
-                or job.lease_expires_at is None or job.lease_expires_at <= tx.now()))
+            or (isinstance(request, (ConfirmCompletionCall, FlowHistoryCall, RegisterFileCall, ReadFileCall, ShareFileCall))
+                and (job.recovery_deadline is not None or job.lease_expires_at is None or job.lease_expires_at <= tx.now()))
             or flow is None or not flow.accepts(JobKind.CODING) or flow.current_attempt_id != job.attempt_id
             or not AssignmentStore(tx).assignment_active(job.id, worker_id, args.assignment_token, connection_epoch)
             or StopStore(tx).has_pending(flow.id)
@@ -119,7 +124,9 @@ class FlowToolService:
 
     @classmethod
     def require_coding_workspace(
-        cls, tx: Database, request: FlowInfoCall | MergeCall | RegisterFileCall | ReadFileCall | ShareFileCall, worker_id: str, connection_epoch: str,
+        cls, tx: Database,
+        request: ConfirmCompletionCall | FlowInfoCall | MergeCall | RegisterFileCall | ReadFileCall | ShareFileCall,
+        worker_id: str, connection_epoch: str,
     ) -> tuple[Flow, Job, int]:
         """Validate the live workspace and return its Flow, Job and GitHub installation ID."""
         flow, job = cls._require_source(tx, request, worker_id, connection_epoch)
@@ -245,6 +252,24 @@ class FlowToolService:
             children = dict.fromkeys(child for child in caller.child_flow_ids if child != caller.id)
             FlowStore(tx).set_child_flow_ids(caller.id, [*children, created.id])
             return created.id
+
+    def confirm_completion(
+        self, request: ConfirmCompletionCall, worker_id: str, connection_epoch: str,
+    ) -> CompletionReceipt:
+        target_id = request.command.flow_id
+        with self.database.transaction() as tx:
+            caller, _ = self._require_source(tx, request, worker_id, connection_epoch)
+            locked = tx.lock_workflows([caller.id, target_id])
+            caller, job, _ = self.require_coding_workspace(tx, request, worker_id, connection_epoch)
+            try:
+                receipt, archived = confirm_locked(tx, caller, locked.get(target_id), job.id, request.message_id)
+            except PermissionError as exc:
+                raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "not the creator") from exc
+            except CompletionConflict as exc:
+                raise FlowToolRejected(FlowToolErrorKind.CONFLICT, str(exc)) from exc
+        if archived:
+            self.control.notify_flow_state(archived)
+        return receipt
 
     def send_coding_command(
         self, request: SendCodingCommandCall, *, worker_id: str, connection_epoch: str,

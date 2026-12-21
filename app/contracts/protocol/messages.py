@@ -51,6 +51,7 @@ from app.contracts.protocol.queries import (
     FileResult,
 )
 from app.contracts.protocol.tools import (
+    ConfirmCompletionCall,
     CreateFlowCall,
     FlowCommandResult,
     FlowHistoryCall,
@@ -103,7 +104,8 @@ type WorkerResults = (
 type ServerCalls = (
     SessionStarted | Started | AcceptResultRequest | AcceptStop | FileRegister
     | ShareFileCall | RegisterFileCall | ReadFileCall
-    | ForkFlowCall | CreateFlowCall | SendCodingCommandCall | FlowHistoryCall | FlowInfoCall | MergeCall | FlowSearchCall | RenewPushCredential
+    | ForkFlowCall | ConfirmCompletionCall | CreateFlowCall | SendCodingCommandCall
+    | FlowHistoryCall | FlowInfoCall | MergeCall | FlowSearchCall | RenewPushCredential
 )
 
 

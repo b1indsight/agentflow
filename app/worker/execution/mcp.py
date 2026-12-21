@@ -17,6 +17,7 @@ from fastapi.responses import JSONResponse
 
 from app.contracts.protocol.tools import (
     FLOW_COMMANDS,
+    CompletionReceipt,
     FlowCommand,
     FlowCommandOutcome,
     FlowHistoryPage,
@@ -256,7 +257,9 @@ class WorkerMCP:
             elif name in FLOW_COMMANDS:
                 schema, _ = FLOW_COMMANDS[name]
                 command_result = await self.caller.flow_command(schema.model_validate(arguments))
-                if isinstance(command_result, int):
+                if isinstance(command_result, CompletionReceipt):
+                    data = command_result.model_dump(mode="json")
+                elif isinstance(command_result, int):
                     data = {"flow_id": command_result}
                 else:
                     data = {"state": "ambiguous", "candidates": [

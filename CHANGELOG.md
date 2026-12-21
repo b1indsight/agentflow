@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- F08（协议 v65）：创建者可用 `confirm_completion(flow_id)` [验收无 PR 结果](docs/feature-walkthroughs/first-delivery.md#跨-worker-验收无-pr-报告)。只结清已进入创建者执行轮次的结果，仍有工作时保留会话。Controller 和 Worker 需同步升级。
+
 - F10（协议 v64）：Flow 详情和搜索新增[工作区调度状态](docs/plan/worker-concurrency-and-workspace-quotas.md)。Controller 和 Worker 需同步升级。重连后按剩余配额补齐工作区，保留缺失绑定的配额并阻止旧代次续办。
 
 - F05（协议 v63）：先升级 Controller 再升级 Worker。移除 request_user_input MCP，改用[最终 JSON 的 finish](docs/plan/result-notifications-and-flow-wakeup.md) 指定用户和 Flow。升级会迁移旧投递记录到 `notify`。同一目标的相邻通知可以合并执行，逐接收方去重，迟到回复不会唤醒新 Attempt。

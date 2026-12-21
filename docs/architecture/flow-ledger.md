@@ -131,3 +131,11 @@ agentflow flow verify 42
 ## 查验结果投递
 
 从发送 Job 的 workflow_result 活动找到结果。`notify` 按事件类型、事件 ID 和接收方身份的 SHA-256 摘要去重。编码结果使用 `event_type=coding_result` 和发送 Job ID，保留完整身份用于核对和投递，保存目标 Attempt、请求号、重试次数及原因。每个请求号对应独立的投递活动。多个请求号可共用一个目标 Job，在激活后从 `notification_batch.members[].turn.request_id` 核对。已发布表示结果可见，已入队表示目标已接收任务，两者都不能证明对方已执行。队列尚未激活就失去原 Attempt 时，发送方会看到未送达。[投递与重放测试](../../tests/test_revision_recovery.py)
+
+## 创建者如何验收无 PR 结果
+
+[工具服务](../../app/controler/workers/flow/service.py)按既有顺序锁定调用方和目标的执行资源与 Flow，复验工作区和调用身份。[验收服务](../../app/controler/workflow/completion.py)核对调用方的直接子项与目标创建活动中的来源。后续委派、通知接收和文件访问都不改变创建关系。
+
+[验收存储](../../app/persistence/completion.py)按目标当前 Attempt 和来源 Job 关联结果活动与独立的通知。只有创建者当前 Attempt 的通知进入 active 才能结清相应结果。通知状态保持原值，结清记录、调用回执和验收归档标记追加到 workflow_result 活动。旧活动通过已校验的结果计划恢复版本和摘要，证据不足时保留手工结束路径。
+
+工作流在同一事务内检查剩余结果、最新交付版本、追加输入和作业，然后沿用无 PR 成功收尾逻辑。只有归档事务提交后才发布状态。下游仍读成功归档事实，原 Worker 确认停止后释放绑定。见[并发验收和首次放行测试](../../tests/test_completion.py)。
