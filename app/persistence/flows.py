@@ -147,15 +147,6 @@ class AttemptStore(Repository):
             row_factory=_DELIVERY_ROW,
         )
 
-    def branch_owners(self, repo: str, branch: str) -> list[Flow]:
-        """Two matches suffice to rule out unique ownership."""
-        return self._db.all(
-            "SELECT f.* FROM flows f JOIN attempts a ON a.id=f.current_attempt_id AND a.flow_id=f.id"
-            " WHERE lower(f.repo)=lower(%s) AND a.delivery_branch=%s AND NOT f.history_only"
-            " AND f.archive_reason IS NULL AND f.state NOT IN ('archived','finalizing') LIMIT 2",
-            (repo, branch), model=Flow,
-        )
-
     def get_delivery_by_pr(self, repo: str, pr_number: int) -> FlowDelivery | None:
         """Find the original delivery even if the flow has since selected a new attempt."""
         rows = self._db.all(
@@ -166,6 +157,15 @@ class AttemptStore(Repository):
         if len(rows) > 1:
             raise ValueError(f"multiple attempts claim PR {repo}#{pr_number}")
         return rows[0] if rows else None
+
+    def branch_owners(self, repo: str, branch: str) -> list[Flow]:
+        """Two matches suffice to rule out unique ownership."""
+        return self._db.all(
+            "SELECT f.* FROM flows f JOIN attempts a ON a.id=f.current_attempt_id AND a.flow_id=f.id"
+            " WHERE lower(f.repo)=lower(%s) AND a.delivery_branch=%s AND NOT f.history_only"
+            " AND f.archive_reason IS NULL AND f.state NOT IN ('archived','finalizing') LIMIT 2",
+            (repo, branch), model=Flow,
+        )
 
     def update_delivery(self, delivery: FlowDelivery) -> None:
         delivery.updated_at = self._db.now()
