@@ -9,7 +9,7 @@ from typing import Literal
 from loguru import logger
 
 from app.communication.server_protocol import ProtocolViolation
-from app.contracts.protocol.execution import RecoveryDescriptor, TerminalPayload
+from app.contracts.protocol.execution import Failed, RecoveryDescriptor, Succeeded, TerminalPayload
 from app.contracts.receipts import decode_result_inbox
 from app.controler.workers.dispatch_queue import DispatchQueue
 from app.domain.models import Job, JobState, WorkerStatus
@@ -180,7 +180,6 @@ class WorkerRecovery:
     assignments: AssignmentStore
     dispatch: DispatchQueue
     metrics: Metrics | None
-    verify_stored_result: Callable[[int, str], tuple[Job, TerminalPayload]]
     transport: RecoveryTransport
     workers: WorkerStore
     now: Callable[[], datetime]
@@ -303,10 +302,43 @@ class WorkerRecovery:
         # Polling may start before the worker receives Registered. Hold the Flow
         # against inference and successor dispatch without authorizing the execution.
         assert job is not None
-        self.dispatch.reserve_recovery(job)
+        assert job.assignment_token is not None
+        self.dispatch.ensure(job.required_flow_id, job.id, job.assignment_token)
         if action is RecoveryAction.RESUME:
             return outcome(RecoveryResult.AWAITING_REPORT, "waiting for live execution")
         return outcome(RecoveryResult.AWAITING_REPLAY, "waiting for terminal payload")
+
+    def verify_stored_result(self, job_id: int, token: str) -> tuple[Job, TerminalPayload]:
+        """Validate durable worker evidence against the original assignment and epoch."""
+        job = self.jobs.get_job(job_id)
+        if (
+            job is None
+            or job.assigned_worker_id != self.worker_id
+            or job.assignment_token != token
+            or job.result_payload is None
+            or job.result_digest is None
+        ):
+            raise ProtocolViolation("result acceptance has no matching durable result")
+        try:
+            inbox = decode_result_inbox(
+                job.result_payload,
+                job_id=job.id,
+                assignment_token=token,
+                result_digest=job.result_digest,
+            )
+        except ValueError as error:
+            raise ProtocolViolation("result acceptance conflicts with durable inbox") from error
+        if inbox.source != "worker" or not isinstance(inbox.terminal, (Succeeded, Failed)):
+            raise ProtocolViolation("result acceptance requires a remote execution result")
+        if self.assignments.record_assignment_result(
+            job.id,
+            self.worker_id,
+            token,
+            self.epoch,
+            inbox.terminal,
+        ) in {"conflict", "rejected"}:
+            raise ProtocolViolation("result acceptance has invalid assignment/result identity")
+        return job, inbox.terminal
 
     def synchronize(self, job_id: int, token: str, *, digest: str | None = None) -> None:
         """Bind a reported execution on its first live message, never on inventory alone."""
@@ -319,7 +351,7 @@ class WorkerRecovery:
                 raise ProtocolViolation("result conflicts with registration digest")
         elif report.state != "started" or not report.executor_active:
             return
-        route = self.dispatch.executions.get((job_id, token))
+        route = self.dispatch.get(job_id, token)
         if route is not None and (route.job is not None or route.stop is not None):
             return
         job = self.jobs.get_job(job_id)
@@ -337,11 +369,11 @@ class WorkerRecovery:
                 self.metrics.replays.inc()
             logger.bind(event="job_result", reason_code="ok", job_id=job.id, flow_id=job.flow_id,
                         worker_id=self.worker_id, epoch=self.epoch).info("")
-            self.dispatch.add(job)
+            self.dispatch.ensure(job.required_flow_id, job_id, token).bind(job)
             return
         if not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch):
             raise ProtocolViolation("assignment can no longer be resumed")
-        self.dispatch.add(job)
+        self.dispatch.ensure(job.required_flow_id, job_id, token).bind(job)
         if digest is None:
             self.transport.expect_result(job_id, token)
             self._record(replace(entry, result=RecoveryResult.RESUMED, reason=None))
@@ -393,8 +425,8 @@ class WorkerRecovery:
                     and self.assignments.requeue_assignment(job.id, self.worker_id, entry.assignment_token, self.epoch)):
                 updated = replace(updated, result=RecoveryResult.REQUEUED, state=JobState.QUEUED, reason=None)
             if updated.result.settled:
-                reservation = self.dispatch.executions.get((entry.job_id, entry.assignment_token))
+                reservation = self.dispatch.get(entry.job_id, entry.assignment_token)
                 if reservation is not None and reservation.job is None and reservation.stop is None:
-                    self.dispatch.remove(reservation)
+                    self.dispatch.remove(reservation.flow_id, reservation)
             entries.append(self._record(updated, now))
         return RecoveryBatch(tuple(entries))

@@ -14,6 +14,8 @@ from app.persistence.stops import StopIntent
 
 @dataclass(eq=False)
 class Execution:
+    """One assignment and any stop that must retain its queue position."""
+
     flow_id: int
     job_id: int
     token: str
@@ -23,6 +25,34 @@ class Execution:
     stop: StopIntent | None = None
     receipt: StopResult | None = None
 
+    def bind(self, job: Job, inputs: ExecutionInputs | None = None) -> None:
+        """Attach prepared or recovered work without losing a concurrent stop."""
+        assert (job.required_flow_id, job.id, job.assignment_token) == (self.flow_id, self.job_id, self.token)
+        self.job, self.inputs = job, inputs
+
+    def dispatched(self) -> None:
+        self.inputs = None
+        self.awaiting_start = True
+
+    def started(self) -> None:
+        self.awaiting_start = False
+
+    def stopping(self, stop: StopIntent) -> None:
+        """A receipt is valid only for the stop request that produced it."""
+        assert (stop.flow_id, stop.job_id, stop.assignment_token) == (self.flow_id, self.job_id, self.token)
+        if self.stop is None or self.stop.request_id != stop.request_id:
+            self.receipt = None
+        self.stop = stop
+
+    def stopped(self, receipt: StopResult) -> None:
+        assert self.stop and self.stop.request_id == receipt.result.request_id
+        self.receipt = receipt
+
+    def release_job(self) -> None:
+        """Leave the stop and its receipt at the same FIFO position."""
+        self.job = None
+        self.awaiting_start = False
+
 
 @dataclass(eq=False)
 class SessionArchiveCall:
@@ -30,86 +60,77 @@ class SessionArchiveCall:
     request: FlowArchived
 
 
+QueueEntry = Execution | SessionArchiveCall | InferenceRequest | SyncSkills
+
+
 class DispatchQueue:
-    """Index the same execution by claim for incoming receipts and by Flow for FIFO sends."""
+    """Keep per-Flow FIFO order and an identity index over the same executions."""
 
     def __init__(self) -> None:
-        # None groups worker-wide work; Flow-linked inference shares its Flow queue.
-        self.flows: dict[int | None, deque[Execution | SessionArchiveCall | InferenceRequest | SyncSkills]] = {}
-        self.executions: dict[tuple[int, str], Execution] = {}
+        self._flows: dict[int | None, deque[QueueEntry]] = {}
+        self._executions: dict[tuple[int, str], Execution] = {}
 
-    def skills(self, message: SyncSkills) -> None:
-        queue = self.flows.setdefault(None, deque())
-        # A worker-wide inference can already be running. Skills must pass it, in order.
-        index = next((i for i, item in enumerate(queue) if not isinstance(item, SyncSkills)), len(queue))
-        queue.insert(index, message)
+    def get(self, job_id: int, token: str) -> Execution | None:
+        return self._executions.get((job_id, token))
 
-    def pending_skills(self) -> Iterator[SyncSkills]:
-        queue = self.flows.get(None)
-        while queue and isinstance(queue[0], SyncSkills):
-            message = queue.popleft()
-            assert isinstance(message, SyncSkills)
-            if not queue:
-                del self.flows[None]
-            yield message
+    def executions(self) -> tuple[Execution, ...]:
+        return tuple(self._executions.values())
 
-    def waiting_jobs(self) -> tuple[Job, ...]:
-        """Workspace reservations to renew until the worker.execute send point."""
-        return tuple(entry.job for entry in self.executions.values() if entry.job is not None and entry.inputs is not None)
+    def entries(self, flow_id: int | None) -> tuple[QueueEntry, ...]:
+        return tuple(self._flows.get(flow_id, ()))
 
-    def heads(self) -> Iterator[tuple[int | None, Execution | SessionArchiveCall | InferenceRequest]]:
+    def heads(self) -> Iterator[tuple[int | None, QueueEntry]]:
         """Re-read each head after any intervening receipt or control message."""
-        for flow_id in list(self.flows):
-            queue = self.flows.get(flow_id)
-            if queue and not isinstance(head := queue[0], SyncSkills):
-                yield flow_id, head
+        for flow_id in list(self._flows):
+            if queue := self._flows.get(flow_id):
+                yield flow_id, queue[0]
 
     def rotate(self, flow_id: int | None) -> None:
         """Start the next scan with other Flows while retaining this Flow's FIFO."""
-        self.flows[flow_id] = self.flows.pop(flow_id)
+        self._flows[flow_id] = self._flows.pop(flow_id)
 
-    def add_session_archive(self, entry: SessionArchiveCall) -> None:
-        self.flows.setdefault(entry.request.flow_id, deque()).append(entry)
+    def enqueue(self, flow_id: int | None, entry: QueueEntry, *, index: int | None = None) -> None:
+        """Append by default. An explicit position allows stable priority insertion."""
+        if isinstance(entry, Execution) and (
+            flow_id != entry.flow_id or self.get(entry.job_id, entry.token) is not None
+        ):
+            raise ValueError("invalid flow or duplicate execution")
+        queue = self._flows.setdefault(flow_id, deque())
+        if index is None:
+            queue.append(entry)
+        else:
+            queue.insert(index, entry)
+        if isinstance(entry, Execution):
+            self._executions[entry.job_id, entry.token] = entry
 
-    def remove_session_archive(self, entry: SessionArchiveCall) -> None:
-        self._remove(entry.request.flow_id, entry)
-
-    def inference(self, job: Job, request: InferenceRequest) -> None:
-        self.flows.setdefault(job.flow_id, deque()).append(request)
-
-    def finish_inference(self, job: Job, request: InferenceRequest) -> None:
-        self._remove(job.flow_id, request)
-
-    def add(self, job: Job, inputs: ExecutionInputs | None = None) -> Execution:
-        assert job.assignment_token is not None
-        entry = self._entry(job.required_flow_id, job.id, job.assignment_token)
-        entry.job, entry.inputs = job, inputs
-        return entry
-
-    def reserve_recovery(self, job: Job) -> None:
-        """Hold this Flow's FIFO position without authorizing execution or a result route."""
-        assert job.assignment_token is not None
-        self._entry(job.required_flow_id, job.id, job.assignment_token)
-
-    def stopping(self, stop: StopIntent) -> Execution:
-        entry = self._entry(stop.flow_id, stop.job_id, stop.assignment_token)
-        entry.stop = stop
-        return entry
-
-    def _entry(self, flow: int, job_id: int, token: str) -> Execution:
-        key = job_id, token
-        if key not in self.executions:
-            entry = Execution(flow, job_id, token)
-            self.executions[key] = entry
-            self.flows.setdefault(flow, deque()).append(entry)
-        return self.executions[key]
-
-    def remove(self, entry: Execution) -> None:
-        del self.executions[entry.job_id, entry.token]
-        self._remove(entry.flow_id, entry)
-
-    def _remove(self, flow_id: int | None, entry: Execution | SessionArchiveCall | InferenceRequest) -> None:
-        queue = self.flows[flow_id]
-        queue.remove(entry)
+    def remove(self, flow_id: int | None, entry: QueueEntry) -> bool:
+        """Discard only the original object, even for equal protocol messages."""
+        queue = self._flows.get(flow_id)
         if not queue:
-            del self.flows[flow_id]
+            return False
+        if isinstance(entry, Execution) and self.get(entry.job_id, entry.token) is not entry:
+            return False
+        for index, current in enumerate(queue):
+            if current is entry:
+                del queue[index]
+                if isinstance(entry, Execution):
+                    del self._executions[entry.job_id, entry.token]
+                if not queue:
+                    del self._flows[flow_id]
+                return True
+        return False
+
+    def ensure(self, flow_id: int, job_id: int, token: str) -> Execution:
+        """Reuse the indexed object and its position, or append an empty entry."""
+        entry = self.get(job_id, token)
+        if entry is None:
+            entry = Execution(flow_id, job_id, token)
+            self.enqueue(flow_id, entry)
+        elif entry.flow_id != flow_id:
+            raise ValueError("execution belongs to another flow")
+        return entry
+
+
+def stop_for(dispatch: DispatchQueue, job_id: int) -> StopIntent | None:
+    """Find a pending stop by job before validating the incoming token."""
+    return next((e.stop for e in dispatch.executions() if e.job_id == job_id and e.stop is not None), None)
