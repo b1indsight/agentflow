@@ -85,7 +85,12 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         attempt.codex_session_id = SESSION
         store.attempts.update_attempt(attempt)
 
+        store.flows.set_quota(1)
         matches = await fork(through="CSV")
+        await fork(through="UTF-8 CSV", error="flow_quota_exceeded")
+        await call_mcp(client, context, "create_flow", task_content="overflow", base_branch="main",
+                       error="flow_quota_exceeded")
+        store.flows.set_quota(20)
         assert matches["state"] == "ambiguous"
         assert ConsoleStore(store.database).detail(source.id).child_flow_ids == []
         assert [c["excerpt"] for c in matches["candidates"]] == ["Export CSV and JSON.", requirements]
@@ -170,6 +175,17 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
 
         if legacy:
             return
+
+        async def fill_during_summary(task, **kwargs):
+            store.flows.set_quota(2)
+            return await StubInference(text=requirements).infer(task, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "infer", fill_during_summary)
+            await asyncio.wait_for(fork(through="UTF-8 CSV", error="flow_quota_exceeded"), 10)
+        assert store.flows.quota() == (2, 2)
+        assert store.flows.get_flow(created.id).child_flow_ids == [created.id]
+        store.flows.set_quota(20)
 
         # A valid Git SHA swapped into the receipt must not override its original digest.
         other = await _required_stdout("workspace", "git", "rev-parse", "HEAD~1", cwd=original)

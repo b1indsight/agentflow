@@ -100,7 +100,12 @@ class WebhookStore(Repository):
              error_code, item.delivery_id, item.claim_token),
         )
 
-    def list(self, limit: int = 50) -> list[Webhook]:
+    def list(self, limit: int = 50, *, blocked: bool = False) -> list[Webhook]:
+        if blocked:
+            return self._db.all(
+                "SELECT * FROM events WHERE inbox_position IS NOT NULL AND state='blocked'"
+                " ORDER BY inbox_position LIMIT %s", (limit,), model=Webhook,
+            )
         return self._db.all(
             "SELECT * FROM events WHERE inbox_position IS NOT NULL ORDER BY received_at DESC,delivery_id LIMIT %s",
             (limit,), model=Webhook,

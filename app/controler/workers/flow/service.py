@@ -47,7 +47,12 @@ from app.github import repositories as repo_api
 from app.persistence.assignments import AssignmentStore
 from app.persistence.console import ConsoleStore
 from app.persistence.database import Database
-from app.persistence.flows import AttemptStore, FlowStore, InvalidDependency
+from app.persistence.flows import (
+    AttemptStore,
+    FlowQuotaError,
+    FlowStore,
+    InvalidDependency,
+)
 from app.persistence.jobs import JobStore
 from app.persistence.results import ToolCallStore
 from app.persistence.stops import StopStore
@@ -175,6 +180,11 @@ class FlowToolService:
             raise ForkRejected("fork_source_changed")
         if isinstance(history, list):
             return history
+        # Avoid starting a durable inference job when full. Creation rechecks under lock.
+        try:
+            await asyncio.to_thread(self.flows.check_flow_capacity)
+        except FlowQuotaError as exc:
+            raise FlowToolRejected(FlowToolErrorKind.CONFLICT, str(exc)) from exc
         command = await summarize(self.database, history)
         command.notify = request.command.notify
         return await asyncio.to_thread(
@@ -220,6 +230,8 @@ class FlowToolService:
                     depends_on=command.depends_on,
                     turn=_sender(caller, job, request),
                 )
+            except FlowQuotaError as exc:
+                raise FlowToolRejected(FlowToolErrorKind.CONFLICT, str(exc)) from exc
             except InvalidDependency as exc:
                 raise FlowToolRejected(FlowToolErrorKind.INVALID_REQUEST, "invalid_dependency") from exc
             if created is None:

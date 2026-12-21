@@ -6,6 +6,14 @@
 
 从测试仓库导出一份关闭日期列的 CSV，留作对照。记录原有列名、顺序和一条跨日记录。后面两次导出使用同一批数据。
 
+## 确认全局剩余名额
+
+在控制端运行 `agentflow flow quota`。若显示 `unarchived=19 limit=20`，所有用户、Agent、仓库和 Worker 合计还能创建或重开一个任务。等待依赖、排队、运行、等待输入、评审、阻塞和收尾都占名额。管理员可用 `agentflow flow quota --limit 30` 设置正整数上限。降低上限不会中断已有任务。
+
+在测试环境让两个不同仓库同时提交任务。核对只有一方拿到新 ID，另一方收到 HTTP 409 和 `flow_quota_exceeded`。控制台会保留输入，CLI 非零退出，Agent 的 `create_flow` 和 `fork_flow` 返回相同错误码。[Issue 标签触发](../operations/webhook-inbox.md)需另查收件箱。等任务真正归档且用量低于上限后手动再试。见[多入口竞争测试](../../tests/test_console_api.py)和[跨事务回滚测试](../../tests/test_workflow_transactions.py)。
+
+如果提示 `flow_quota_requires_read_committed`，即使额度充足也无法创建或重开。用 Controller 或管理 CLI 实际使用的数据库连接执行 `SHOW transaction_isolation`，确认写入事务采用 `read committed`。修正连接配置并更新连接池后再试。提高额度或归档任务无法修复隔离级别错误。见[旧快照回归测试](../../tests/test_workflow_transactions.py)。
+
 ## 提前创建有前置依赖的 Flow
 
 用 A 调用 `create_flow` 创建等待依赖的 B。核对 B 创建活动的作者为 A。即使等待期间取消再恢复，首次放行时的 INITIAL 和随后编码任务仍引用 A 发起时的 Attempt。首次启动后再重新开工不会自动沿用 A。用控制台创建时，作者为登录用户的 `user:<sub>`。见[延迟启动测试](../../tests/test_flow_starts.py)和[用户创建测试](../../tests/test_console_api.py)。

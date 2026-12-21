@@ -15,9 +15,10 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.review_models import FeedbackUpdate
 from app.github import GitHubError, GitHubErrorKind
 from app.persistence.database import Database
+from app.persistence.flows import FlowQuotaExceeded, FlowQuotaIsolationError
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_all
+from tests.flow_fixtures import PNG_IMAGE, apply_flow_event, enqueue_job, sql_all
 from tests.github import RecordingGitHub
 from tests.review_memory import review_context
 from tests.test_coordinator import coordinator
@@ -38,8 +39,9 @@ def test_owned_repository_keeps_its_connection_scope_on_rollback(store):
     # Binding a transaction must not enroll a previously retained ordinary repository in it.
     flows = store.flows
     with pytest.raises(RuntimeError, match="abort transaction"), store.database.transaction() as tx:
-        rolled_back = flows.using(tx).create_flow("owner/repo", 708, 42)
+        # Use the standalone connection before the outer transaction holds the admission lock.
         committed = flows.create_flow("owner/repo", 709, 42)
+        rolled_back = flows.using(tx).create_flow("owner/repo", 708, 42)
         raise RuntimeError("abort transaction")
     assert flows.get_flow(rolled_back.id) is None
     assert flows.get_flow(committed.id) is not None
@@ -84,11 +86,32 @@ def test_first_job_failure_rolls_back_flow_and_attempt(store, service, monkeypat
 
     monkeypatch.setattr(JobStore, "enqueue_job", fail)
     with pytest.raises(RuntimeError, match="enqueue interrupted"):
-        service.create_flow("owner/repo", issue, 42, task_content=content)
+        service.create_flow("owner/repo", issue, 42, task_content=content, images=[PNG_IMAGE] if content else None)
     assert store.flows.list_flows() == []
+    assert not store.database.exists("SELECT FROM flow_input_images")
     assert sql_all(store, "SELECT id FROM attempts") == []
     if issue:
         assert store.flows.get_active_flow("owner/repo", issue) is None
+
+
+def test_archive_and_resume_rollback_preserve_capacity(store, service):
+    store.flows.set_quota(1)
+    flow = store.flows.create_flow("owner/repo", 7, 42)
+    with pytest.raises(RuntimeError, match="abort archive"), store.transaction() as tx:
+        ControlService(database=tx.database).cancel(flow)
+        assert tx.flows.quota() == (0, 1)
+        raise RuntimeError("abort archive")
+    assert store.flows.quota() == (1, 1)
+    service.cancel(flow)
+    archived = store.flows.get_flow(flow.id)
+    with pytest.raises(RuntimeError, match="abort resume"), store.transaction() as tx:
+        ControlService(database=tx.database).resume(archived, expected_attempt_id=flow.required_attempt_id)
+        assert tx.flows.quota() == (1, 1)
+        raise RuntimeError("abort resume")
+    assert store.flows.get_flow(flow.id) == archived
+    assert store.flows.quota() == (0, 1)
+    assert not store.jobs.list_jobs(flow.id)
+    assert store.database.scalar("SELECT count(*) FROM attempts") == 1
 
 
 def test_direct_tasks_keep_independent_inputs_through_retry_and_resume(store: Store, service):
@@ -172,6 +195,111 @@ def test_admin_cli_creates_only_valid_task_inputs(store, monkeypatch, source):
     assert shown.exit_code == 0 and "#None" not in shown.output
     if source == "content":
         assert "完整保留 β" in shown.output
+        quota = ["flow", "quota"]
+        assert "unarchived=1 limit=20" in runner.invoke(cli.app, quota).output
+        assert runner.invoke(cli.app, [*quota, "--limit", "0"]).exit_code == 2
+        assert "unarchived=1 limit=1" in runner.invoke(cli.app, [*quota, "--limit", "1"]).output
+        refused = runner.invoke(cli.app, ["flow", "create", "owner/repo", "--installation-id", "42",
+                                         "--content", "another task"])
+        assert refused.exit_code == 1 and "flow_quota_exceeded" in refused.output
+        assert store.flows.quota() == (1, 1)
+
+
+@pytest.mark.parametrize("resume", [False, True])
+def test_stale_snapshot_cannot_claim_last_slot(store, service, resume):
+    archived = store.flows.create_flow("owner/repo", 7, 42)
+    service.cancel(archived)
+    store.flows.set_quota(1)
+
+    # A second connection takes the last slot after the first has fixed its snapshot.
+    with store.transaction() as stale:
+        stale.database.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        assert stale.flows.quota() == (0, 1)
+        assert service.create_flow("other/repo", 1, 43)
+        assert stale.flows.quota() == (0, 1)
+        caller = ControlService(database=stale.database)
+        with pytest.raises(FlowQuotaIsolationError):
+            if resume:
+                caller.resume(archived, expected_attempt_id=archived.required_attempt_id)
+            else:
+                caller.create_flow("owner/repo", 8, 42)
+
+    assert store.flows.quota() == (1, 1)
+    assert store.flows.get_flow(archived.id).state is models.FlowState.ARCHIVED
+    assert store.database.scalar("SELECT count(*) FROM attempts") == 2
+    assert store.database.scalar("SELECT count(*) FROM jobs") == 1
+
+
+@pytest.mark.parametrize("rollback", [True, False])
+@pytest.mark.parametrize("operation", ["create", "lower_limit"])
+def test_outer_commit_controls_last_slot(store, service, rollback, operation):
+    from time import monotonic
+
+    expected = []
+    if operation == "lower_limit":
+        store.flows.set_quota(2)
+        expected.append(service.create_flow("owner/repo", 1, 42).id)
+    else:
+        store.flows.set_quota(1)
+    ready = Event()
+
+    def compete():
+        with store.transaction() as second:
+            ready.set()
+            return FlowService(second.database).create_flow("other/repo", 8, 43)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            with store.transaction() as first:
+                pid = first.database.scalar("SELECT pg_backend_pid()")
+                if operation == "lower_limit":
+                    first.flows.set_quota(1)
+                else:
+                    created = FlowService(first.database).create_flow("owner/repo", 7, 42)
+                    if not rollback:
+                        expected.append(created.id)
+                pending = pool.submit(compete)
+                assert ready.wait(5)
+                deadline = monotonic() + 5
+                while not store.database.exists(
+                    "SELECT FROM pg_stat_activity WHERE %s=ANY(pg_blocking_pids(pid))", (pid,),
+                ):
+                    assert not pending.done() and monotonic() < deadline
+                    Event().wait(0.01)
+                if rollback:
+                    raise RuntimeError("abort outer transaction")
+        except RuntimeError as exc:
+            assert rollback and str(exc) == "abort outer transaction"
+        if rollback:
+            expected.append(pending.result(timeout=5).id)
+        else:
+            with pytest.raises(FlowQuotaExceeded):
+                pending.result(timeout=5)
+
+    assert store.flows.quota() == (len(expected), len(expected))
+    assert sorted(flow.id for flow in store.flows.list_flows()) == expected
+    owners = [{"flow_id": key} for key in expected]
+    assert sql_all(store, "SELECT flow_id FROM attempts ORDER BY flow_id") == owners
+    assert sql_all(store, "SELECT flow_id FROM jobs ORDER BY flow_id") == owners
+
+
+def test_upgrade_with_excess_flows_keeps_existing_work(store, service):
+    store.flows.set_quota(23)
+    existing = [store.flows.create_flow("owner/repo", n, 42) for n in range(1, 24)]
+    store.database.exec("ALTER TABLE runtime_settings DROP COLUMN max_unarchived_flows")
+    store.init_db()
+    for offset, flow in enumerate(existing[:4]):
+        assert store.flows.quota() == (23 - offset, 20)
+        assert service.create_flow(flow.repo, flow.issue_number, 42) is None
+        with pytest.raises(FlowQuotaExceeded):
+            store.flows.check_flow_capacity()
+        with pytest.raises(FlowQuotaExceeded):
+            store.flows.create_flow("other/repo", 1, 99)
+        service.cancel(flow)
+    assert store.flows.quota() == (19, 20)
+    store.flows.check_flow_capacity()
+    assert service.create_flow("other/repo", 1, 99)
+    assert store.flows.quota() == (20, 20)
 
 
 def test_assignment_skips_a_flow_locked_for_cancellation(store: Store, service):

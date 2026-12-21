@@ -360,6 +360,10 @@ BASE_BRANCH_UPGRADE = (
 
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
+    ("runtime_settings", "max_unarchived_flows"): (
+        "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS max_unarchived_flows"
+        " INTEGER NOT NULL DEFAULT 20 CHECK (max_unarchived_flows > 0)"
+    ),
     ("jobs", "observed_session_id"): "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS observed_session_id TEXT",
     ("attempts", "awaiting_input"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS awaiting_input BOOLEAN NOT NULL DEFAULT FALSE",
     ("flows", "base_branch"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT 'main'",

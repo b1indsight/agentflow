@@ -2,6 +2,10 @@
 
 Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 的执行现场，记录 Flow ID、Attempt、Job 和工作区代次。即使另一台机器能克隆同一仓库，也未必有原执行日志或尚未提交的文件。
 
+## 满额时继续、重试与重新开工
+
+用 `agentflow flow quota` 核对全局用量。已在进行中的 Flow 继续输入、安全重试和解除依赖都沿用已有名额。已归档任务重新开工需要一个空位。若控制台或 `agentflow flow resume ID` 返回 `flow_quota_exceeded`，原归档和 Attempt 保持不变。等用量低于上限后刷新详情再提交。成功时沿用 Flow ID 并产生新 Attempt，旧轮次的请求不能再次重开。见[归档、重开与重试测试](../../tests/test_console_api.py)。
+
 ## 场景一：保留原工作端，让它重新连接
 
 ### 在测试环境复现一次断线
