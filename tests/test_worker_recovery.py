@@ -265,7 +265,7 @@ async def test_stop_requires_matching_confirmation_even_after_persisted_receipt(
 def test_only_completed_outcomes_settle_an_entry():
     assert {result for result in RecoveryResult if result.settled} == {
         RecoveryResult.RESUMED, RecoveryResult.REQUEUED, RecoveryResult.REJECTED,
-        RecoveryResult.RESULT_CONFIRMED, RecoveryResult.STOP_CONFIRMED, RecoveryResult.SUPERSEDED,
+        RecoveryResult.RESULT_CONFIRMED, RecoveryResult.STOP_CONFIRMED, RecoveryResult.SUPERSEDED, RecoveryResult.RETIRED,
     }
 
 
@@ -351,3 +351,82 @@ def test_disconnection_drops_evidence_and_reconnect_rebuilds_from_server(server)
     assert not recovery.update(RecoveryUpdate("epoch", 7, "t7", "result_confirmed")).entries
     server.jobs.get_job.return_value = JOB.model_copy(update={"assignment_token": "new"})
     assert [e.assignment_token for e in recovery.build_ledger().entries] == ["new"]
+
+
+@pytest.mark.parametrize("phase", ["build", "final", "due"])
+@pytest.mark.parametrize("cause", ["archive", "control"])
+async def test_unstarted_terminal_assignment_needs_no_worker_at_any_phase(server, phase, cause):
+    # Inventory can straddle archive or background application of a preparation failure.
+    recovery = server.registration.recovery
+    slot = workspace(7)
+    recovery.workers.list_workspaces.return_value = [slot]
+    job = JOB.model_copy(update={"started_at": None})
+    if cause == "control":
+        job = job.model_copy(update={
+            "result_received_at": NOW, "result_digest": terminal_digest(FAILED),
+            "result_payload": ResultInbox(source="control", terminal=FAILED).model_dump(mode="json"),
+        })
+    server.jobs.get_job.return_value = job
+    server.assignments.requeue_assignment = Mock(return_value=False)
+    if phase != "build":
+        recovery.build_ledger()
+        if phase == "due":
+            await recovery.reconcile([], final=True)
+            pending = recovery.reconcile_due(NOW + timedelta(seconds=3))
+            assert pending.entries[0].result is RecoveryResult.RETAINED
+        slot.current_job_id = None
+
+    server.jobs.get_job.return_value = job.model_copy(update={
+        "state": JobState.FAILED, "result_applied_at": NOW if cause == "control" else None,
+    })
+    if phase == "build":
+        # The job may have retired after list_workspaces returned its ID.
+        assert not recovery.build_ledger().entries
+    elif phase == "final":
+        assert (await recovery.reconcile([], final=True)).entries[0].result is RecoveryResult.RETIRED
+    else:
+        assert recovery.reconcile_due(NOW + timedelta(seconds=6)).entries[0].result is RecoveryResult.RETIRED
+    assert not recovery.pending()
+    assert not recovery.reconcile_due(NOW + timedelta(seconds=9)).entries
+
+
+@pytest.mark.parametrize("source", ["worker", "control"])
+async def test_released_slot_does_not_confirm_a_started_execution(server, source):
+    # Even a committed failure cannot stand in for an executor's exit or a worker acknowledgement.
+    recovery = server.registration.recovery
+    slot = workspace(7)
+    recovery.workers.list_workspaces.return_value = [slot]
+    recovery.build_ledger()
+    await recovery.reconcile([], final=True)
+    slot.current_job_id = None
+    server.jobs.get_job.return_value = APPLIED.model_copy(update={
+        "result_received_at": NOW,
+        "result_payload": ResultInbox(source=source, terminal=FAILED).model_dump(mode="json"),
+    })
+    recovery.reconcile_due(NOW + timedelta(seconds=3))
+    expected = RecoveryResult.AWAITING_RESULT_ACK if source == "worker" else RecoveryResult.RETAINED
+    assert recovery.pending()[0].result is expected
+
+
+@pytest.mark.parametrize("evidence", ["pending_stop", "invalid_digest", "authorized"])
+async def test_terminal_state_alone_does_not_retire_an_assignment(server, evidence):
+    # The worker may still own the workspace despite a terminal Job or an unreadable receipt.
+    recovery = server.registration.recovery
+    recovery.workers.list_workspaces.return_value = [workspace(7)]
+    job = JOB.model_copy(update={"state": JobState.FAILED, "started_at": None})
+    if evidence == "pending_stop":
+        server.stops.pending_for_worker.return_value = [Mock(job_id=7, assignment_token="t7", request_id="stop")]
+    elif evidence == "invalid_digest":
+        job = job.model_copy(update={
+            "result_received_at": NOW, "result_applied_at": NOW, "result_digest": "mismatch",
+            "result_payload": ResultInbox(source="control", terminal=FAILED).model_dump(mode="json"),
+        })
+    else:
+        job = job.model_copy(update={"dispatch_authorized_at": NOW})
+    server.jobs.get_job.return_value = job
+    server.assignments.requeue_assignment = Mock(return_value=False)
+    assert len(recovery.build_ledger().entries) == 1
+    await recovery.reconcile([], final=True)
+    recovery.reconcile_due(NOW + timedelta(seconds=3))
+    expected = RecoveryResult.AWAITING_STOP_ACK if evidence == "pending_stop" else RecoveryResult.RETAINED
+    assert recovery.pending()[0].result is expected

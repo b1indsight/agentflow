@@ -9,6 +9,7 @@ from typing import Literal
 from loguru import logger
 
 from app.contracts.protocol.execution import RecoveryDecision, RecoveryDescriptor, TerminalPayload
+from app.contracts.receipts import decode_result_inbox
 from app.controler.workers.dispatch_queue import DispatchQueue
 from app.domain.models import Job, JobState, WorkerStatus
 from app.persistence.assignments import AssignmentStore
@@ -63,11 +64,12 @@ class RecoveryResult(Enum):
     RESULT_CONFIRMED = auto()
     STOP_CONFIRMED = auto()
     SUPERSEDED = auto()
+    RETIRED = auto()
 
     @property
     def settled(self) -> bool:
         return self in (self.RESUMED, self.REQUEUED, self.REJECTED, self.RESULT_CONFIRMED,
-                        self.STOP_CONFIRMED, self.SUPERSEDED)
+                        self.STOP_CONFIRMED, self.SUPERSEDED, self.RETIRED)
 
 
 @dataclass(frozen=True)
@@ -118,10 +120,10 @@ def _awaiting_stop(stop: StopIntent, report: RecoveryDescriptor | None = None) -
 
 
 def _refresh(entry: RecoveryEntry, job: Job | None, stop: StopIntent | None, worker_id: str) -> RecoveryEntry:
-    """A stored receipt alone cannot prove that the final acknowledgement was sent."""
+    """Apply the same durable evidence at publication, inventory completion and each due check."""
     if entry.request_id is not None:
         return entry
-    if stop is not None:
+    if stop is not None and stop.assignment_token == entry.assignment_token:
         return _awaiting_stop(stop, entry.report)
     if job is None:
         return entry
@@ -130,7 +132,30 @@ def _refresh(entry: RecoveryEntry, job: Job | None, stop: StopIntent | None, wor
         return replace(entry, result=RecoveryResult.REQUEUED, reason=None)
     if job.assignment_token != entry.assignment_token or job.assigned_worker_id != worker_id:
         return replace(entry, result=RecoveryResult.SUPERSEDED, reason=None)
-    if job.result_received_at is not None and entry.result is RecoveryResult.RETAINED:
+    if entry.result in (RecoveryResult.AWAITING_REPLAY, RecoveryResult.AWAITING_RESULT_ACK):
+        return entry
+
+    # Retirement preserves the assignment identity. Only a never-dispatched job can
+    # finish without a receipt or a stop handshake.
+    if job.result_received_at is None:
+        if (job.state in _TERMINAL and job.started_at is None and job.dispatch_authorized_at is None
+                and job.result_payload is None and job.result_digest is None and job.result_applied_at is None):
+            return replace(entry, result=RecoveryResult.RETIRED, reason="retired before dispatch")
+        return entry
+    if job.result_payload is None or job.result_digest is None:
+        return entry
+    try:
+        inbox = decode_result_inbox(
+            job.result_payload, job_id=job.id, assignment_token=job.assignment_token, result_digest=job.result_digest,
+        )
+    except ValueError:
+        # A corrupt receipt cannot establish its source or prove that the writer exited.
+        return replace(entry, reason="invalid result inbox")
+    if inbox.source == "control":
+        if job.started_at is None and job.state in _TERMINAL and job.result_applied_at is not None:
+            return replace(entry, result=RecoveryResult.RETIRED, reason="controller result applied before start")
+        return entry
+    if entry.result is RecoveryResult.RETAINED:
         return replace(entry, result=RecoveryResult.AWAITING_RESULT_ACK, reason="waiting for result confirmation")
     return entry
 
@@ -176,8 +201,11 @@ class WorkerRecovery:
                 continue
             job = self.jobs.get_job(slot.current_job_id)
             if job and job.assignment_token and job.assigned_worker_id == self.worker_id:
-                self._record(RecoveryEntry(job.id, job.assignment_token, RecoveryResult.AWAITING_REPORT,
-                                           state=job.state, reason="waiting for inventory"))
+                entry = RecoveryEntry(job.id, job.assignment_token, RecoveryResult.AWAITING_REPORT,
+                                      reason="waiting for inventory")
+                current = _refresh(entry, job, None, self.worker_id)
+                if not current.result.settled:
+                    self._record(current)
         for stop in self.stops.pending_for_worker(self.worker_id):
             self._record(_awaiting_stop(stop))
         return RecoveryLedger(self.worker_id, self.epoch, tuple(self._entries.values()))
@@ -238,22 +266,26 @@ class WorkerRecovery:
             previous = self._entries.get((job_id, job.assignment_token))
             if previous is not None and previous.result is not RecoveryResult.AWAITING_REPORT:
                 continue
-            stop = stops.get(job_id)
-            if stop is not None and stop.assignment_token == job.assignment_token:
-                entry = _awaiting_stop(stop)
-            elif job.started_at is None and self.assignments.requeue_assignment(
-                job_id, self.worker_id, job.assignment_token, self.epoch
-            ):
-                entry = RecoveryEntry(job_id, job.assignment_token, RecoveryResult.REQUEUED, state=JobState.QUEUED)
-            else:
-                logger.warning("retaining workspace for job {}: original journal is missing", job_id)
-                entry = RecoveryEntry(job_id, job.assignment_token, RecoveryResult.RETAINED,
-                                      state=job.state, reason="missing journal")
-            changed.append(self._record(entry))
+            entry = RecoveryEntry(job_id, job.assignment_token, RecoveryResult.RETAINED, reason="missing journal")
+            entry = _refresh(entry, job, stops.get(job_id), self.worker_id)
+            if entry.result is RecoveryResult.RETAINED:
+                if job.started_at is None and self.assignments.requeue_assignment(
+                    job_id, self.worker_id, job.assignment_token, self.epoch
+                ):
+                    entry = replace(entry, result=RecoveryResult.REQUEUED, state=JobState.QUEUED, reason=None)
+                else:
+                    logger.warning("retaining workspace for job {}: original journal is missing", job_id)
+            if previous is not None or entry.result is not RecoveryResult.RETIRED:
+                changed.append(self._record(entry))
+
+        # A released slot vanishes from the final inventory. Recheck its original
+        # assignment too, without requeueing a replacement or a rejected report.
         for entry in self.pending():
             if entry.result is RecoveryResult.AWAITING_REPORT:
-                changed.append(self._record(replace(entry, result=RecoveryResult.RETAINED,
-                                                    reason="no matching journal")))
+                missing = replace(entry, result=RecoveryResult.RETAINED, reason="no matching journal")
+                job = self.jobs.get_job(entry.job_id)
+                current = _refresh(missing, job, stops.get(entry.job_id), self.worker_id)
+                changed.append(self._record(current))
         return changed
 
     async def _recover(self, report: RecoveryDescriptor) -> RecoveryEntry:
