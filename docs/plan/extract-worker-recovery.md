@@ -1,13 +1,13 @@
 # 抽离 Controller 端 Worker 断线恢复逻辑
 
-重连时，Controller 需要根据停止请求、Worker 日志和持久化记录，决定能否接回原执行。将这部分判断和动作协调从 [ServerCallbacks](../../app/controler/workers/callbacks.py) 移到同包的 `recovery.py`，让维护者可以脱离数据库和 WebSocket 验证分支优先级。保留现有业务行为、Worker、数据库结构和消息协议。Completion、超时回收和缺失日志处理保持原位。
+重连时，Controller 需要根据停止请求、Worker 日志和持久化记录，决定能否接回原执行。将这部分判断和动作协调从 [ServerCallbacks](../../app/controler/workers/callbacks.py) 移到同包的 `recovery.py`，让维护者可以脱离数据库和 WebSocket 验证分支优先级。保留现有业务行为、Worker、数据库结构和消息协议。Completion 和超时回收保持原位。
 
 ## 验收示例
 
 Worker 重新注册，上报两个任务。两项分配均属于当前 Worker，token 匹配，数据库已记录启动，没有停止请求或已应用结果，两次恢复写入都成功。
 
 ```python
-decisions = await registration.reconcile([
+decisions = await registration.recovery.reconcile([
     RecoveryDescriptor(job_id=7, assignment_token="t7", state="started", executor_active=True),
     RecoveryDescriptor(job_id=8, assignment_token="t8", state="failed", result_digest="d8"),
 ])
@@ -30,19 +30,20 @@ assert [(d.job_id, d.action) for d in decisions] == [(7, "resume"), (8, "replay"
 
 ## 模块边界与验证
 
-[WorkerRegistration](../../app/controler/workers/registration.py) 继续负责分页、跨页查重和就绪判断。保留现有回调签名，按连接装配恢复协调器。拟议接口如下。
+[WorkerRegistration](../../app/controler/workers/registration.py) 继续负责分页、跨页查重和就绪判断。注册层按页调用恢复协调器，末页才根据跨页记录识别缺失的日志。协调器提供两个入口，单条执行的恢复只在内部调用。
 
 ```python
 async def reconcile(recoveries: list[RecoveryDescriptor]) -> list[RecoveryDecision]: ...
-def decide(worker_id: str, report: RecoveryDescriptor, stop: StopIntent | None,
-           job: Job | None) -> RecoveryAction: ...
+async def missing_journal(job_id: int) -> None: ...
 ```
 
-纯判断只读取给定证据，返回停止、拒绝及原因、保留、尝试重排、尝试恢复或重放已应用结果。协调器按需取证，空页直接返回，非空页只读取一次待停止列表，逐项完成动作后再处理下一项。通信层继续执行停止握手、构造并发送拒绝消息、登记回复路由和接收结果。保留已有结果校验入口与异常传播，删除回调中迁出的重复分支。实现时同步更新[组件职责](../architecture/components.md)和恢复流程中的源码链接。
+上报执行统一经过 `reconcile`。空页直接返回，非空页只读取一次待停止列表，逐条处理。命中停止请求后继续握手，跳过 Job 查询。其余记录读取 Job 后交给纯函数 `decide` 判断。通信层通过 `RecoveryTransport` 提供停止握手、发送拒绝和登记结果路由三项操作，保留结果接收和持久化校验入口。见[组件职责](../architecture/components.md)。
+
+对工作区仍占用但各页都未上报的 Job，注册层在标记就绪前调用 `missing_journal`。Job 或令牌缺失时直接返回。只有未记录启动时才尝试原子重排。已启动或重排失败时保留工作区并记录警告，不发送拒绝。
 
 [分配存储](../../app/persistence/assignments.py)继续用 Job、Worker、token 和当前连接 epoch 执行原子操作。已应用结果必须重新读取并解码持久化内容，校验来源和终态，保留 record_assignment_result 对 conflict 和 rejected 的协议错误处理。校验失败时不得记录重放成功或加入调度。
 
-先在现有入口固定调用顺序、返回值和失败时禁止出现的副作用，再抽离并用无数据库、无 WebSocket 的决策表覆盖上述分支。协调测试分别模拟重排和恢复成功与失败、持久化校验失败及两种重放。结合[重连](../../tests/test_remote_e2e.py)、[停止](../../tests/test_stop_protocol.py)和[结果确认与重复消息](../../tests/test_worker_handler.py)验证通信行为。
+先在现有入口固定调用顺序、返回值和失败时禁止出现的副作用，再抽离并用无数据库、无 WebSocket 的决策表覆盖上述分支。通过协调入口验证停止优先和末页缺失日志的处理顺序。协调测试分别模拟重排和恢复成功与失败、持久化校验失败及两种重放。结合[重连](../../tests/test_remote_e2e.py)、[停止](../../tests/test_stop_protocol.py)和[结果确认与重复消息](../../tests/test_worker_handler.py)验证通信行为。
 
 ## 方案取舍
 

@@ -61,7 +61,7 @@ from app.contracts.validation import HeartbeatHeaders, RejectedMessage
 from app.controler.workers.dispatch_queue import DispatchQueue, Execution, SessionArchiveCall
 from app.controler.workers.inference import WorkerInferenceSlot
 from app.controler.workers.provisioning import WorkspaceProvisioning
-from app.controler.workers.recovery import WorkerRecovery
+from app.controler.workers.recovery import RecoveryTransport, WorkerRecovery
 from app.controler.workers.registration import WorkerRegistration
 from app.controler.workers.replies import CriticalReplies
 from app.controler.workers.session_archives import SessionArchives
@@ -110,14 +110,17 @@ class ServerCallbacks:
         self.session.drain_timeout = heartbeat_timeout
         self.poll_interval = poll_interval
         self.heartbeat_interval = heartbeat_interval
-        self.recovery = WorkerRecovery(
+        recovery = WorkerRecovery(
             worker_id, self.epoch, self.jobs, self.stops, self.assignments, self.dispatch, metrics,
-            begin_stop=self._begin_stop, reject=self._send_recovery_rejection,
-            verify_stored_result=self._verify_stored_result, expect_result=self._expect_recovered_result,
+            verify_stored_result=self._verify_stored_result,
+            transport=RecoveryTransport(
+                begin_stop=self._begin_stop,
+                reject=self._send_recovery_rejection,
+                expect_result=self._expect_recovered_result,
+            ),
         )
         self.registration = WorkerRegistration(
-            database, worker_id, register, self.epoch, heartbeat_interval,
-            self.recovery.reconcile, self._reject_missing_journal,
+            database, worker_id, register, self.epoch, heartbeat_interval, recovery,
         )
         self.protocol = ServerProtocol(session, worker_id, retryable=ResultPending)
         self.replies = CriticalReplies(session.send_payload)
@@ -677,13 +680,3 @@ class ServerCallbacks:
             ToolCall(**call_header(execution_call_id(job_id, token)), method="worker.execute"),
             ExecuteResult, self.on_result,
         )
-
-    async def _reject_missing_journal(self, job_id: int) -> None:
-        job = self.jobs.get_job(job_id)
-        if job is None or job.assignment_token is None:
-            return
-        if job.started_at is None and self.assignments.requeue_assignment(
-            job.id, self.worker_id, job.assignment_token, self.epoch
-        ):
-            return
-        logger.warning("retaining workspace for job {}: original journal is missing", job.id)

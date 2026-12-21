@@ -29,11 +29,13 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 
 断线后，两边各自掌握一部分证据。新控制端启动时[调用 `recover_abandoned_assignments`](../../app/controler/runtime.py)，[在数据库事务内](../../app/persistence/workers.py)把 worker 标为离线，并为可能已经执行的[作业记录恢复期限](../../app/persistence/workers.py)。工作区绑定没有独立的恢复期限。即使作业超时，[控制端仍保留绑定](../../app/persistence/assignments.py)，直到确认可以安全释放。原 worker 重新注册时，[`WorkerExecution.recovery()`](../../app/worker/execution/lifecycle.py)先收集刚刚结束的执行，再从本地记录生成恢复说明，包括执行器是否还在；[注册消息](../../app/worker/transport/state.py)只带上尚未获确认的记录。断开网络没有删除这些记录。[同一场景的断言](../../tests/test_remote_e2e.py)检查断线时执行器仍活着，重连后原结果获确认，编码调用总数仍是一。
 
-[控制端处理每页恢复记录](../../app/controler/workers/recovery.py#L70)时，先按 Job 查待确认的停止请求。若未命中且 Worker 带回停止请求 ID，再按 Worker 和请求 ID 查原请求。找到就继续停止握手。其余记录才查 Job，核对工作区任务类型、Worker、分配令牌和双方已有的结果摘要。身份不符或摘要冲突时拒绝恢复。
+[控制端处理每页恢复记录](../../app/controler/workers/recovery.py#L72)时，先按 Job 查待确认的停止请求。若未命中且 Worker 带回停止请求 ID，再按 Worker 和请求 ID 查原请求。找到就继续停止握手。其余记录才查 Job，核对工作区任务类型、Worker、分配令牌和双方已有的结果摘要。身份不符或摘要冲突时拒绝恢复。
 
 仅上报 `received` 时，控制端尝试[原子重排](../../app/persistence/assignments.py#L648)。成功后拒绝旧分配。重排失败时，只有已终结、没有启动记录也没有派发授权的任务会收到同样的拒绝，其余保留。上报 `started` 却没有活跃执行器时也保留任务。
 
-结果已应用、Job 已终结且双方摘要一致时，控制端[重新校验持久化结果](../../app/controler/workers/callbacks.py#L608)，成功后直接回复 `replay`。其余运行中或已结束的执行必须先[恢复分配](../../app/persistence/assignments.py#L441)，成功后才登记结果路由。[Worker 收到决定](../../app/worker/transport/state.py)后，按 `resume` 接回活执行器，按 `replay` 补传原结果。两种重放都无需重新编码。见[恢复决策表和调用顺序测试](../../tests/test_worker_recovery.py)。
+结果已应用、Job 已终结且双方摘要一致时，控制端[重新校验持久化结果](../../app/controler/workers/callbacks.py#L611)，成功后直接回复 `replay`。其余运行中或已结束的执行必须先[恢复分配](../../app/persistence/assignments.py#L441)，成功后才登记结果路由。[Worker 收到决定](../../app/worker/transport/state.py)后，按 `resume` 接回活执行器，按 `replay` 补传原结果。两种重放都无需重新编码。
+
+[注册层收齐所有页面](../../app/controler/workers/registration.py)后，检查仍占用工作区却没有上报执行的 Job。对仍有分配令牌且没有启动记录的 Job，[恢复协调器](../../app/controler/workers/recovery.py)尝试原子重排。已启动或重排失败时保留工作区，不发送拒绝消息。全部处理完毕后，注册层才尝试把连接标记为就绪。见[恢复决策表和调用顺序测试](../../tests/test_worker_recovery.py)。
 
 若原机器不能回来，情况不同：控制端可能已经允许执行，只是没有收到启动确认。此时等待租约过期也不能证明命令从未运行。工作区会继续保留，任务可能需要人工核查；不要删除本地记录或另起一份任务来制造一个“空闲”位置。见[丢失启动确认的测试](../../tests/test_cancel_drain.py#L210)。
 

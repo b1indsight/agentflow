@@ -133,7 +133,7 @@ async def test_closed_missing_journal_preserves_late_result_and_reopen(store, pe
     runtime = server_runtime(github=github, clock=store.now)
     handler = server_callbacks(runtime, "worker-a", "restart")
     # Missing journal is not proof of execution failure: its original result may still arrive.
-    await handler._reject_missing_journal(job.id)
+    await handler.registration.recovery.missing_journal(job.id)
     assert store.jobs.get_job(job.id).result_received_at is None
     assert store.jobs.get_job(job.id).state is models.JobState.RUNNING
     assert store.flows.get_flow_execution(flow.id).released_at is None

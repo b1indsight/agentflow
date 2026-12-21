@@ -20,7 +20,6 @@ _TERMINAL = (JobState.DONE, JobState.FAILED)
 class RecoveryAction(Enum):
     """Next operation on a report. Store writes can still deny recovery."""
 
-    STOP = auto()
     REJECT_ASSIGNMENT = auto()
     REJECT_DIGEST = auto()
     REPLAY_APPLIED = auto()
@@ -30,12 +29,8 @@ class RecoveryAction(Enum):
     REPLAY = auto()
 
 
-def decide(
-    worker_id: str, report: RecoveryDescriptor, stop: StopIntent | None, job: Job | None,
-) -> RecoveryAction:
-    """Choose the next step from existing evidence without authorizing any write."""
-    if stop is not None:
-        return RecoveryAction.STOP
+def decide(worker_id: str, report: RecoveryDescriptor, job: Job | None) -> RecoveryAction:
+    """Choose the next operation after ruling out a stop. Store writes remain authoritative."""
     if (job is None or not job.uses_workspace or job.assigned_worker_id != worker_id
             or job.assignment_token != report.assignment_token):
         return RecoveryAction.REJECT_ASSIGNMENT
@@ -51,6 +46,15 @@ def decide(
     return RecoveryAction.REPLAY
 
 
+@dataclass(frozen=True)
+class RecoveryTransport:
+    """Connection operations available during recovery, without access to the session or routes."""
+
+    begin_stop: Callable[[StopIntent], Awaitable[None]]
+    reject: Callable[[int, str], Awaitable[None]]
+    expect_result: Callable[[int, str], None]
+
+
 @dataclass
 class WorkerRecovery:
     """Coordinate one connection's recovery using its original assignment fences."""
@@ -62,10 +66,8 @@ class WorkerRecovery:
     assignments: AssignmentStore
     dispatch: DispatchQueue
     metrics: Metrics | None
-    begin_stop: Callable[[StopIntent], Awaitable[None]]
-    reject: Callable[[int, str], Awaitable[None]]
     verify_stored_result: Callable[[int, str], tuple[Job, TerminalPayload]]
-    expect_result: Callable[[int, str], None]
+    transport: RecoveryTransport
 
     async def reconcile(self, recoveries: list[RecoveryDescriptor]) -> list[RecoveryDecision]:
         """Process a page in order. Only resume and replay enter the registration reply."""
@@ -78,25 +80,35 @@ class WorkerRecovery:
             stop = pending.get(report.job_id)
             if stop is None and report.stop_request_id is not None:
                 stop = self.stops.receipt_request(self.worker_id, report.stop_request_id)
-            decision = await self.recover(report, stop)
+            if stop is not None:
+                await self.transport.begin_stop(stop)
+                continue
+            decision = await self._recover(report)
             if decision is not None:
                 decisions.append(decision)
         return decisions
 
-    async def recover(self, report: RecoveryDescriptor, stop: StopIntent | None) -> RecoveryDecision | None:
-        """Reconcile one report after the caller has looked up its stop intent."""
+    async def missing_journal(self, job_id: int) -> None:
+        """Try a fenced requeue only when the final inventory lacks a journal and no start is recorded."""
+        job = self.jobs.get_job(job_id)
+        if job is None or job.assignment_token is None:
+            return
+        if job.started_at is None and self.assignments.requeue_assignment(
+            job.id, self.worker_id, job.assignment_token, self.epoch
+        ):
+            return
+        logger.warning("retaining workspace for job {}: original journal is missing", job.id)
+
+    async def _recover(self, report: RecoveryDescriptor) -> RecoveryDecision | None:
+        """Apply one decision after checking stop precedence for this report."""
         job_id, token = report.job_id, report.assignment_token
-        job = self.jobs.get_job(job_id) if stop is None else None
-        action = decide(self.worker_id, report, stop, job)
-        if action is RecoveryAction.STOP:
-            assert stop is not None
-            await self.begin_stop(stop)
-            return None
+        job = self.jobs.get_job(job_id)
+        action = decide(self.worker_id, report, job)
         if action is RecoveryAction.REJECT_ASSIGNMENT:
-            await self.reject(job_id, "assignment fence expired")
+            await self.transport.reject(job_id, "assignment fence expired")
             return None
         if action is RecoveryAction.REJECT_DIGEST:
-            await self.reject(job_id, "recovery result conflicts with persisted digest")
+            await self.transport.reject(job_id, "recovery result conflicts with persisted digest")
             return None
 
         assert job is not None
@@ -109,17 +121,17 @@ class WorkerRecovery:
             if not requeued and not retired_unstarted:
                 logger.warning("retaining dispatched job {} with incomplete start evidence", job_id)
                 return None
-            await self.reject(job_id, "unstarted assignment abandoned")
+            await self.transport.reject(job_id, "unstarted assignment abandoned")
             return None
         if action is RecoveryAction.RETAIN:
             logger.warning("retaining job {}: original executor exit cannot be confirmed", job_id)
             return None
         if not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch):
-            await self.reject(job_id, "assignment can no longer be resumed")
+            await self.transport.reject(job_id, "assignment can no longer be resumed")
             return None
 
         self.dispatch.add(job)
-        self.expect_result(job_id, token)
+        self.transport.expect_result(job_id, token)
         return RecoveryDecision(
             job_id=job_id, assignment_token=token,
             action="replay" if action is RecoveryAction.REPLAY else "resume",

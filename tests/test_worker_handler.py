@@ -59,7 +59,7 @@ async def test_registration_rejects_duplicate_job_before_reconciling_page(
 ):
     callbacks = worker_fixtures.server_callbacks(server_runtime(), "worker", "epoch")
     registration = callbacks.registration
-    registration.reconcile = AsyncMock(return_value=[])
+    registration.recovery.reconcile = AsyncMock(return_value=[])
     callbacks.on_published()
     recovery = execution.RecoveryDescriptor(job_id=1, assignment_token="token", state="received")
     first = callbacks.register.model_copy(
@@ -67,13 +67,13 @@ async def test_registration_rejects_duplicate_job_before_reconciling_page(
     )
     if across_pages:
         await registration.handle_page(first)
-        registration.reconcile.reset_mock()
+        registration.recovery.reconcile.reset_mock()
         repeated = first.model_copy(update={"inventory": []})
     else:
         repeated = first.model_copy(update={"recoveries": [recovery, recovery]})
     with pytest.raises(ProtocolViolation, match="duplicate execution"):
         await registration.handle_page(repeated)
-    registration.reconcile.assert_not_awaited()
+    registration.recovery.reconcile.assert_not_awaited()
     assert not registration.ready
 
 
