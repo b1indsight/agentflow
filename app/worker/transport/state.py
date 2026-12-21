@@ -276,13 +276,14 @@ class WorkerStateCallbacks:
                 if self._pages:
                     raise WorkerProtocolError("registration completed before all inventory pages")
                 self._authorize_reported_executions()
-                self.ready = True
-                self.on_ready(True)
                 if self._authorized:
                     # Yield between heartbeats so the peer can drain its bounded ACK queue.
                     for beat in self.heartbeat():
                         await self.session.send(beat)
                 await self.flush_execution()
+                # Executor requests must follow every reconnect heartbeat on this connection.
+                self.ready = True
+                self.on_ready(True)
                 if self._inventory_dirty:
                     await self.report_inventory()
                 logger.bind(event="worker_connected", reason_code="ok", worker_id=self.worker_id).info("")

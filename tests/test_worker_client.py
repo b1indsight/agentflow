@@ -334,14 +334,15 @@ async def test_replacing_connection_preserves_running_executor_and_renews_lease(
             await executor.started.wait()
             await asyncio.wait_for(disconnected.wait(), 1)
         assert executor.cancelled.is_set() is False
-        heartbeat = asyncio.Event()
+        heartbeat, release = asyncio.Event(), asyncio.Event()
 
-        def on_send(_conn: ScriptedConnection, _raw: str, message) -> None:
+        async def on_send(_conn: ScriptedConnection, _raw: str, message) -> None:
             if isinstance(message, Heartbeat):
                 assert message.job_id == assignment.job_id
                 assert message.assignment_token == assignment.assignment_token
                 assert message.connection_epoch == "epoch-2"
                 heartbeat.set()
+                await release.wait()
 
         resumed_conn = ScriptedConnection(
             incoming=[wire.registered("epoch-2", interval=60)],
@@ -350,7 +351,11 @@ async def test_replacing_connection_preserves_running_executor_and_renews_lease(
         )
         async with managed_tasks(run_worker(client, resumed_conn)):
             await asyncio.wait_for(heartbeat.wait(), 1)
-            assert client._connected  # Recovery succeeded even though the executor is still busy.
+            assert not client._connected  # Credential requests must not overtake the first heartbeat.
+            release.set()
+            async with asyncio.timeout(1):
+                while not client._connected:
+                    await asyncio.sleep(0)
             assert executor.invocations == 1
             assert not executor.cancelled.is_set()
     finally:

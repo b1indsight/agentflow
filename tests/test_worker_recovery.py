@@ -162,7 +162,8 @@ async def test_recovery_ledger_settles_each_assignment_independently(server):
     assert [e.result for e in batch.entries] == [
         RecoveryResult.AWAITING_REPORT, RecoveryResult.AWAITING_REPLAY, RecoveryResult.RETAINED,
     ]
-    assert set(server.dispatch.flows) == {2}
+    assert server.occupied_flows() == {("worker", "epoch", 1), ("worker", "epoch", 2)}
+    assert not server.matches_current(7, "t7")
     assert not server.matches_current(8, "t8")
     server.registration.ready = True
     with pytest.raises(ProtocolViolation, match="registration digest"):
@@ -183,7 +184,7 @@ async def test_recovery_ledger_settles_each_assignment_independently(server):
     assert server.assignments.resume_assignment.call_args_list == [
         call(8, "worker", "t8", "epoch"), call(7, "worker", "t7", "epoch"),
     ]
-    assert list(server.dispatch.executions) == [(8, "t8"), (7, "t7")]
+    assert server.matches_current(7, "t7") and server.matches_current(8, "t8")
     assert server.routes.expect_reply.call_count == 1
     assert server.routes.expect_reply.call_args.args[0].message_id == execution_call_id(7, "t7")
     assert [(e.job_id, e.result) for e in recovery.pending()] == [
@@ -245,13 +246,31 @@ async def test_applied_result_waits_for_successful_ack_without_resuming(server):
     assert not server.recovery.pending()
 
 
+async def test_live_reservation_blocks_inference_until_superseded(server):
+    server.registration.ready = True
+    server._dispatch_one = AsyncMock(return_value=False)
+    await server.recovery.reconcile([STARTED], final=True)
+    await server.poll()
+    assert server.blocked_inference_flows() == {("worker", "epoch", 1)}
+    server.session.set_receive_timeout.assert_called_with(server.heartbeat_timeout)
+    assert not server.matches_current(7, "t7")
+    server.assignments.resume_assignment.assert_not_called()
+
+    # Still reserved if the heartbeat is late. Changing the token retires only the old claim.
+    assert server.recovery.reconcile_due(DUE).entries[0].result is RecoveryResult.RETAINED
+    assert server.blocked_inference_flows() == {("worker", "epoch", 1)}
+    server.jobs.get_job.return_value = JOB.model_copy(update={"assignment_token": "replacement"})
+    assert server.recovery.reconcile_due(DUE + server.recovery.interval).entries[0].result is RecoveryResult.SUPERSEDED
+    assert not server.occupied_flows()
+
+
 async def test_failed_resume_does_not_restore_route(server):
     server.assignments.resume_assignment.return_value = False
     await server.recovery.reconcile([STARTED], final=False)
     with pytest.raises(ProtocolViolation, match="assignment can no longer be resumed"):
         server.recovery.synchronize(7, "t7")
     assert server.recovery.pending()
-    assert not server.dispatch.executions
+    assert not server.matches_current(7, "t7")
     server.routes.expect_reply.assert_not_called()
 
 

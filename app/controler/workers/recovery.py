@@ -297,15 +297,16 @@ class WorkerRecovery:
         if action is RecoveryAction.REJECT_DIGEST:
             return await reject("recovery result conflicts with persisted digest")
 
-        if action in (RecoveryAction.REPLAY_APPLIED, RecoveryAction.REPLAY):
-            # The database may already allow a successor while the worker journal
-            # still holds the previous result. Keep its place until acknowledgement.
-            assert job is not None
-            self.dispatch.reserve_replay(job)
-            return outcome(RecoveryResult.AWAITING_REPLAY, "waiting for terminal payload")
+        if action in (RecoveryAction.REQUEUE, RecoveryAction.RETAIN):
+            return outcome(RecoveryResult.RETAINED, "waiting for execution evidence")
+
+        # Polling may start before the worker receives Registered. Hold the Flow
+        # against inference and successor dispatch without authorizing the execution.
+        assert job is not None
+        self.dispatch.reserve_recovery(job)
         if action is RecoveryAction.RESUME:
             return outcome(RecoveryResult.AWAITING_REPORT, "waiting for live execution")
-        return outcome(RecoveryResult.RETAINED, "waiting for execution evidence")
+        return outcome(RecoveryResult.AWAITING_REPLAY, "waiting for terminal payload")
 
     def synchronize(self, job_id: int, token: str, *, digest: str | None = None) -> None:
         """Bind a reported execution on its first live message, never on inventory alone."""
@@ -391,7 +392,7 @@ class WorkerRecovery:
                     and job.id in owned and (entry.report is None or entry.report.state == "received")
                     and self.assignments.requeue_assignment(job.id, self.worker_id, entry.assignment_token, self.epoch)):
                 updated = replace(updated, result=RecoveryResult.REQUEUED, state=JobState.QUEUED, reason=None)
-            if updated.result.settled and entry.result is RecoveryResult.AWAITING_REPLAY:
+            if updated.result.settled:
                 reservation = self.dispatch.executions.get((entry.job_id, entry.assignment_token))
                 if reservation is not None and reservation.job is None and reservation.stop is None:
                     self.dispatch.remove(reservation)

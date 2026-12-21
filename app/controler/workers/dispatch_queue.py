@@ -86,7 +86,7 @@ class DispatchQueue:
         entry.job, entry.inputs = job, inputs
         return entry
 
-    def reserve_replay(self, job: Job) -> None:
+    def reserve_recovery(self, job: Job) -> None:
         """Hold this Flow's FIFO position without authorizing execution or a result route."""
         assert job.assignment_token is not None
         self._entry(job.required_flow_id, job.id, job.assignment_token)
