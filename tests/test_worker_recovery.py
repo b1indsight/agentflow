@@ -20,9 +20,12 @@ from app.contracts.protocol.execution import (
 )
 from app.contracts.protocol.messages import InventoryPage
 from app.contracts.receipts import ResultInbox
+from app.contracts.result_models import ResultPending
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.recovery import RecoveryAction, RecoveryResult, RecoveryUpdate, decide
+from app.controler.workflow.preparation import ExecutionInputs
 from app.domain.models import Job, JobKind, JobState, WorkerStatus, WorkspaceInventory
+from app.persistence.stops import StopIntent
 from tests import wire
 from tests.worker_fixtures import bind_recovered_job
 
@@ -566,9 +569,49 @@ async def test_stop_confirmation_does_not_release_changed_execution(server, chan
         assert not server.dispatch.entries(1) and not server.dispatch.executions()
 
 
-@pytest.mark.parametrize("change", ["stop", "replace", "none"])
-async def test_rejected_assignment_releases_only_original_job_after_commit(server, change):
-    # Result application yields while the connection can acquire a stop or a replacement.
+@pytest.mark.parametrize("retired", [True, False])
+async def test_expired_dispatch_only_discards_retired_claim(server, retired):
+    # Authorization can expire while prepared inputs wait behind another Flow head.
+    args = wire.assignment_args(job_id=7, flow_id=1, attempt_id=1, assignment_token="t7")
+    server.enqueue_job(JOB, ExecutionInputs(args.task, args.secret, args.model, args.effort))
+    server.assignments.authorize_dispatch = Mock(return_value=False)
+    server.coordinator.claim_retired.return_value = retired
+    server.inference_slot.try_dispatch = AsyncMock(return_value=False)
+    if retired:
+        assert not await server._dispatch_one()
+        server.session.wake.assert_called_once()
+        assert not server.dispatch.entries(1)
+    else:
+        with pytest.raises(ProtocolViolation, match="before dispatch authorization"):
+            await server._dispatch_one()
+        assert server.waiting_jobs() == (JOB,)
+    server.assignments.authorize_dispatch.assert_called_once_with(7, "worker", "t7", "epoch")
+    server.routes.expect_reply.assert_not_called()
+    server.session.send_payload.assert_not_awaited()
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_started_notifies_workflow_only_after_committing_once(server, accepted):
+    # A stale or duplicate Started must never generate a second Workflow transition.
+    entry = bind_recovered_job(server, JOB)
+    entry.dispatched()
+    server.assignments.start_assignment = Mock(return_value=accepted)
+    item = wire.started_item(7, "t7")
+    message = wire.worker_message(item, epoch="epoch")
+    if accepted:
+        await server.on_started(item, message)
+        server.coordinator.mark_started.assert_called_once_with(JOB, "worker")
+        assert not entry.awaiting_start
+    with pytest.raises(ProtocolViolation):
+        await server.on_started(item, message)
+    server.assignments.start_assignment.assert_called_once_with(7, 1, "worker", "t7", "epoch")
+    if not accepted:
+        server.coordinator.mark_started.assert_not_called()
+        assert entry.awaiting_start
+
+
+@pytest.fixture
+def rejected_execution(server):
     entry = bind_recovered_job(server, JOB)
     entry.dispatched()
     server.assignments.reject_assignment = Mock(return_value=True)
@@ -576,8 +619,17 @@ async def test_rejected_assignment_releases_only_original_job_after_commit(serve
         **result_header(execution_call_id(7, "t7")), method="worker.execute",
         error={"code": "validation_error", "message": "message payload failed validation"},
     )
+    return entry, error
+
+
+@pytest.mark.parametrize("change", ["stop", "replace", "none"])
+async def test_rejected_assignment_releases_only_original_job_after_commit(server, rejected_execution, change):
+    # Result application yields while the connection can acquire a stop or a replacement.
+    entry, error = rejected_execution
 
     async def commit(_):
+        assert server.dispatch.get(7, "t7") is entry
+        server.routes.forget_reply.assert_not_called()
         if change == "stop":
             entry.stopping(Mock(job_id=7, flow_id=1, assignment_token="t7", request_id="stop"))
         elif change == "replace":
@@ -597,3 +649,58 @@ async def test_rejected_assignment_releases_only_original_job_after_commit(serve
             assert entry.job is None and not entry.awaiting_start
         else:
             assert not server.dispatch.entries(1) and not server.dispatch.executions()
+
+
+@pytest.mark.parametrize("change", ["pending", "closed", "epoch", "worker", "token"])
+async def test_rejection_retains_execution_when_commit_or_identity_is_lost(server, rejected_execution, change):
+    # The old connection can finish applying the failure after a replacement takes ownership.
+    entry, error = rejected_execution
+
+    async def apply(_):
+        server.session.closed = change == "closed"
+        if change == "epoch":
+            server.session.epoch = "next"
+        updates = {
+            "pending": {"result_applied_at": None},
+            "worker": {"assigned_worker_id": "other"},
+            "token": {"assignment_token": "next"},
+        }
+        server.jobs.get_job.return_value = APPLIED.model_copy(update=updates.get(change, {}))
+
+    server.results.apply.side_effect = apply
+    with pytest.raises(ResultPending if change == "pending" else ProtocolViolation):
+        await server.on_error(error, wire.worker_message(error, epoch="epoch"))
+    assert server.dispatch.get(7, "t7") is entry and entry.awaiting_start
+    server.routes.forget_reply.assert_not_called()
+
+
+async def test_rejection_keeps_existing_stop_blocked(server, rejected_execution):
+    # Even a worker that rejected the payload must supply separate stop evidence.
+    entry, error = rejected_execution
+    intent = Mock(job_id=7, flow_id=1, assignment_token="t7", request_id="stop")
+    entry.stopping(intent)
+    await server.on_error(error, wire.worker_message(error, epoch="epoch"))
+    server.assignments.reject_assignment.assert_not_called()
+    server._begin_stop.assert_not_awaited()
+    server.routes.forget_reply.assert_not_called()
+    assert server.dispatch.get(7, "t7") is entry and entry.stop is intent
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+async def test_rejection_rechecks_pending_stop_on_failed_write(server, rejected_execution, cancelled):
+    # Cancellation can win the database lock before its stop reaches this connection.
+    entry, error = rejected_execution
+    server.assignments.reject_assignment.return_value = False
+    message = wire.worker_message(error, epoch="epoch")
+    if cancelled:
+        intent = Mock(spec=StopIntent, job_id=7)
+        server.stops.pending_for_worker.return_value = [Mock(job_id=8), intent]
+        await server.on_error(error, message)
+        server._begin_stop.assert_awaited_once_with(intent)
+    else:
+        with pytest.raises(ProtocolViolation, match="rejection fence expired"):
+            await server.on_error(error, message)
+        server._begin_stop.assert_not_awaited()
+    server.results.apply.assert_not_awaited()
+    server.routes.forget_reply.assert_not_called()
+    assert server.dispatch.get(7, "t7") is entry

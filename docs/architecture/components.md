@@ -125,7 +125,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 ### 分到一个位置，不等于已经启动进程
 
 1. **领取。** 控制端轮询时调用 [`AssignmentStore.assign_job(worker_id, token, connection_epoch, slot=…)`](../../app/persistence/assignments.py)。三个身份参数分别表示哪台机器、哪次分配、哪条连接。`execute` 选一份可写工作区并沿用原 Flow 的绑定（依次承接 `INITIAL`、`ASK` 和 `CODING`）；`infer` 选推理位置，不占仓库。返回 `None` 表示本次没有领到匹配的工作；返回 `Job` 只意味着分配已记录。
-2. **准备与授权。** [`JobCoordinator.initialize_execution`](../../app/controler/workflow/coordinator.py)用该 Job 和同一组身份准备任务、模型设置和临时授权：`ASK` 读取工具模型设置且不签发 GitHub 推送令牌，`CODING` 读取编码模型设置并签发推送令牌。成功返回 `ExecutionInputs`，与 Job 一起入队；也可能返回 `JobState`，此时连接处理器应重新排队或结束这次准备，不能把状态值发给编码器。即便准备成功，发送前仍须经过 [`StopStore.authorize_dispatch` 的调用点](../../app/controler/workers/callbacks.py)：准备期间收到的取消，不能因为参数已经组装好就被忽略。
+2. **准备与授权。** [`JobCoordinator.initialize_execution`](../../app/controler/workflow/coordinator.py)用该 Job 和同一组身份准备任务、模型设置和临时授权：`ASK` 读取工具模型设置且不签发 GitHub 推送令牌，`CODING` 读取编码模型设置并签发推送令牌。成功返回 `ExecutionInputs`，与 Job 一起入队；也可能返回 `JobState`，此时连接处理器应重新排队或结束这次准备，不能把状态值发给编码器。即便准备成功，发送前仍须经过 [`AssignmentStore.authorize_dispatch` 的调用点](../../app/controler/workers/assignment_dispatch.py)：准备期间收到的取消，不能因为参数已经组装好就被忽略。
 3. **执行。** [`WorkerStateCallbacks.on_execute`](../../app/worker/transport/state.py)核对连接已就绪、调用编号与分配凭据匹配，再交给本机执行对象。重复送达且已越过接收阶段的分配不会再启动编码器。执行器按日志里的完整绑定调用 [`RepositoryWorkspaces.get`](../../app/worker/workspace/workspaces.py)。只有 INITIAL 可以准备目录，仓库对齐并完成常驻 Skill 安装后才会返回 [`Workspace`](../../app/worker/workspace/workspace.py)。ASK 和 CODING 直接使用已准备好的目录。旧对象在位置换代后无法再读取或修改该目录。
 4. **调用编码后端。** [`WorkerExecutor.execute`](../../app/worker/execution/executor.py)接收有类型的任务、可选临时授权和工具调用接口，返回对应的 `ExecutionResult`。`ASK` 在工作区只读运行并核验仓库洁净与 HEAD 未移动；首轮编码与修订分别走自己的核验路径。合并后由[停止回执](../../app/persistence/stops.py)和结果记录决定何时释放工作区。[会话归档](../../app/worker/agents/amp/archive.py)单独处理 Amp 对话。[`CodingAgent.start` 和 `resume`](../../app/worker/agents/base.py)只在调用方指定的目录运行后端；后者还需要明确的会话 ID。它们返回编码进程的结果，解释最终 JSON 是否满足业务契约仍是执行器的责任。
 
@@ -154,6 +154,8 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 细看最后一步：[`WorkerCompletion.receive_result`](../../app/controler/workers/completion.py)核对回复属于哪次执行，调用 [`AssignmentStore.record_assignment_result`](../../app/persistence/assignments.py#L610)。相同摘要重传得到 `pending` 或 `applied`，取决于是否已经处理；同一分配交回不同摘要得到 `conflict`，不覆盖旧结果。接下来 [`ResultApplication.apply(job_id)`](../../app/controler/workflow/results.py#L133)提交本地变化，或让未完成的远端操作留待恢复。已处理的 Job 返回保存的 `JobState`；仍须等待时抛出 `ResultPending`。恢复循环继续处理**这个 Job ID**，不会创建第二个编码任务。
 
 [WorkerCompletion](../../app/controler/workers/completion.py) 与恢复和心跳路径共用 `WorkerRecovery.verify_stored_result`，核验持久化结果和分配身份。它负责准备结果与停止确认，并在发送成功后复核原记录，决定是否释放。执行被拒绝且失败结果已提交时，也由它复核原记录并决定是否保留并发登记的停止请求。消息收发、回复路由和 [CriticalReplies](../../app/controler/workers/replies.py) 的缓存重放由通信层负责。
+
+[AssignmentDispatch](../../app/controler/workers/assignment_dispatch.py) 每条连接一个实例，与 WorkerRecovery、WorkerCompletion 共用同一条执行记录。ServerCallbacks 选择队首并负责公平调度、协议关联、路由、发送和唤醒。AssignmentDispatch 在授权后轮转队列并准备请求，收到 Started 后先提交启动记录，再通知 Workflow、更新执行状态和恢复记录。启动前拒绝若遇到取消，交回待停止请求，由 ServerCallbacks 发起停止。失败结果提交后，AssignmentDispatch 复核连接和任务身份，再交给 WorkerCompletion 释放原执行。
 
 [DispatchQueue](../../app/controler/workers/dispatch_queue.py) 按 Flow 排队、轮转各队首，用 Job ID 和分配令牌索引同一条执行记录。只有原对象才能出队。单条 `Execution` 维护派发、启动、停止和回执状态。恢复占位可以先于 Job 或 Stop 建立，后续绑定保留原有顺序。
 

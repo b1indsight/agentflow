@@ -21,7 +21,6 @@ from app.contracts.protocol.common import (
 from app.contracts.protocol.execution import (
     AcceptResultRequest,
     AcceptStop,
-    ExecuteRequest,
     ExecuteResult,
     RecoveryRejected,
     RecoveryRejectedArguments,
@@ -47,6 +46,7 @@ from app.contracts.protocol.messages import (
 from app.contracts.protocol.workspace import RenewPushCredential, SyncSkills
 from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
+from app.controler.workers.assignment_dispatch import AssignmentDispatch
 from app.controler.workers.completion import PreparedResult, PreparedStop, WorkerCompletion
 from app.controler.workers.dispatch_queue import (
     DispatchQueue,
@@ -124,6 +124,11 @@ class ServerCallbacks:
         self.completion = WorkerCompletion(
             worker_id, self.epoch, self.jobs, self.stops, self.assignments, self.dispatch,
             self.recovery, self.registration, results, coordinator.plugins,
+        )
+        self.assignment_dispatch = AssignmentDispatch(
+            worker_id=worker_id, epoch=self.epoch, session=session, dispatch=self.dispatch,
+            assignments=self.assignments, jobs=self.jobs, stops=self.stops, coordinator=coordinator,
+            results=results, recovery=self.recovery, completion=self.completion,
         )
         self.protocol = ServerProtocol(session, worker_id, retryable=ResultPending)
         self.replies = CriticalReplies(session.send_payload)
@@ -314,7 +319,7 @@ class ServerCallbacks:
         if not self._last_dispatch_was_inference and await self.inference_slot.try_dispatch():
             self._last_dispatch_was_inference = True
             return True
-        for flow_id, head in self.dispatch.heads():
+        for _, head in self.dispatch.heads():
             if isinstance(head, SessionArchiveCall):
                 if await self.session_archives.dispatch(head):
                     self._last_dispatch_was_inference = False
@@ -324,18 +329,10 @@ class ServerCallbacks:
                 continue  # These have separate send paths.
             if head.inputs is None or head.stop is not None:
                 continue
-            assert head.job is not None
-            inputs = head.inputs
-            if not self.assignments.authorize_dispatch(head.job_id, self.worker_id, head.token, self.epoch):
-                if not self.coordinator.claim_retired(head.job):
-                    raise ProtocolViolation("assignment changed before dispatch authorization")
-                self.dispatch.remove(flow_id, head)
+            request = self.assignment_dispatch.prepare_dispatch(head)
+            if request is None:
                 self.session.wake()
                 continue
-            self.dispatch.rotate(flow_id)
-            request = ExecuteRequest.from_job(head.job, inputs.task, secret=inputs.secret,
-                                              model=inputs.model, effort=inputs.effort)
-            head.dispatched()
             self.routes.expect_reply(request, ExecuteResult, self.on_result)
             await self._send(request)
             self._last_dispatch_was_inference = False
@@ -441,20 +438,7 @@ class ServerCallbacks:
             )
 
     async def on_started(self, item: Started, message: WorkerMessageUnion) -> None:
-        job_id = item.arguments.job_id
-        entry = self.dispatch.get(job_id, item.arguments.assignment_token)
-        if entry is None or not entry.awaiting_start or entry.job is None or entry.stop is not None:
-            raise ProtocolViolation("unexpected Started")
-        self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
-        job = entry.job
-        assert job.attempt_id is not None
-        if not self.assignments.start_assignment(
-            job.id, job.attempt_id, self.worker_id, item.arguments.assignment_token, self.epoch
-        ):
-            raise ProtocolViolation("assignment is no longer active")
-        self.coordinator.mark_started(job, self.worker_id)
-        entry.started()
-        self.recovery.update(RecoveryUpdate(self.epoch, job_id, item.arguments.assignment_token, "started"))
+        self.assignment_dispatch.started(item.arguments.job_id, item.arguments.assignment_token)
 
     async def on_result(self, item: ExecuteResult, message: WorkerMessageUnion) -> None:
         await self.completion.receive_result(item)
@@ -497,35 +481,12 @@ class ServerCallbacks:
                     error.reply_to == execution_call_id(job.id, token)
                     and error.method == "worker.execute"
                 ):
-                    if self.is_stopping(job.id):
-                        return  # No journal exists to supply R; preserve the safe blocked stop.
-                    if not self.assignments.reject_assignment(
-                        job.id, self.worker_id, token, self.epoch
-                    ):
-                        stop = next((intent for intent in self.stops.pending_for_worker(self.worker_id)
-                                     if intent.job_id == job.id), None)
-                        if stop is not None:
-                            await self._begin_stop(stop)
-                            return
-                        raise ProtocolViolation(
-                            "assignment rejection fence expired; recovery required"
-                        )
-                    await self.results.apply(job.id)
-                    current = self.jobs.get_job(job.id)
-                    if (
-                        current is None
-                        or current.result_applied_at is None
-                        or current.state is not JobState.FAILED
-                    ):
-                        raise ResultPending("assignment rejection application has not committed")
-                    if (
-                        self.session.closed
-                        or current.assigned_worker_id != self.worker_id
-                        or current.assignment_token != token
-                    ):
-                        raise ProtocolViolation("assignment rejection lost its connection fence")
-                    for route in self.completion.release_execution(entry):
-                        self.routes.forget_reply(route)
+                    outcome = await self.assignment_dispatch.rejected(entry)
+                    if isinstance(outcome, StopIntent):
+                        await self._begin_stop(outcome)
+                    else:
+                        for route in outcome:
+                            self.routes.forget_reply(route)
                     return
             if self.replies.was_rejected(error) or (
                 error.method == "worker.stop"
