@@ -1831,6 +1831,15 @@ def test_archive_creation_tree(headers, client, store, service, console_runtime,
             (upstream.id, both.id, "unchanged"), (both.id, outside.id, "cancelled"),
         }
         assert not notified and all(store.flows.get_flow(i).archive_reason is None for i in expected)
+        # A generated title may arrive while the operator is reading the confirmation.
+        with store.transaction() as tx:
+            job = tx.jobs.list_jobs(leaf.id)[0]
+            tx.flows.set_title_job(leaf.id, job.id)
+            tx.flows.set_title(leaf.id, job.id, "Updated title")
+        updated = client.post(path + "/preview", headers=headers, json=body).json()
+        assert updated["scope"] == preview["scope"]
+        assert next(t for t in updated["targets"] if t["flow_id"] == leaf.id)["title"] == "Updated title"
+        assert targets[outside.id]["title"] == f"Flow #{outside.id}"
         request = body | {"scope": preview["scope"], "include_descendants": True,
                           "reason": "abandoned", "summary": "Close project"}
         result = client.post(path, headers=headers, json=request)

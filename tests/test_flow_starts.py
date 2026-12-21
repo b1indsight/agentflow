@@ -743,7 +743,7 @@ async def test_archive_tree_rechecks_creator_after_lock_wait(store, delegation):
             FlowStore(tx).set_child_flow_ids(child.id, [new.id])
             pending = pool.submit(
                 runtime.service.finish, parent, reason=ArchiveReason.ABANDONED, summary="",
-                expected_attempt_id=parent.required_attempt_id, descendant_scope=preview.scope,
+                expected_attempt_id=parent.required_attempt_id, descendant_scope=preview.fingerprint(),
             )
             await wait_for_blocked_transaction(store, pid, pending)
         with pytest.raises(ValueError, match="scope changed"):
@@ -760,7 +760,7 @@ async def test_tree_archive_preserves_merged_child_and_external_waiter(store, de
     merge = make_pr(store, child, 88)
     service = runtime.service
     old = service.preview_archive_tree(parent.id, parent.required_attempt_id)
-    assert external.id in {item.flow_id for item in old.targets}
+    assert external.id in old.targets
     delivery = store.attempts.get_delivery(child.id)
     delivery.state = DeliveryState.MERGED
     delivery.merge_commit_sha = merge.merge_commit_sha
@@ -768,12 +768,12 @@ async def test_tree_archive_preserves_merged_child_and_external_waiter(store, de
     store.attempts.update_delivery(delivery)
     with pytest.raises(ValueError, match="scope changed"):
         service.finish(parent, reason=ArchiveReason.ABANDONED, summary="",
-                       expected_attempt_id=parent.required_attempt_id, descendant_scope=old.scope)
+                       expected_attempt_id=parent.required_attempt_id, descendant_scope=old.fingerprint())
     preview = service.preview_archive_tree(parent.id, parent.required_attempt_id)
-    assert {item.flow_id: item.reasons for item in preview.targets} == {
-        parent.id: ["root"], child.id: ["descendant", "merged"],
-    }
+    assert preview.root.id == parent.id
+    assert preview.targets.keys() == preview.selected == {parent.id, child.id}
+    assert preview.deliveries[child.id].state is DeliveryState.MERGED
     service.finish(parent, reason=ArchiveReason.ABANDONED, summary="",
-                   expected_attempt_id=parent.required_attempt_id, descendant_scope=preview.scope)
+                   expected_attempt_id=parent.required_attempt_id, descendant_scope=preview.fingerprint())
     assert store.flows.get_flow(child.id).archive_reason is ArchiveReason.SUCCEEDED
     assert store.flows.get_flow(external.id).archive_reason is None

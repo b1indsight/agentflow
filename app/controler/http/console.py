@@ -20,9 +20,13 @@ from app.contracts.console import (
     ArchivePreview,
     ArchivePreviewRequest,
     ArchiveRequest,
+    ArchiveResult,
+    ArchiveSkip,
+    ArchiveTarget,
     ConsoleFailure,
     ContentPage,
     CreateFlowRequest,
+    ExternalDependency,
     FlowDetail,
     FlowPage,
     FlowTarget,
@@ -45,12 +49,15 @@ from app.contracts.protocol.workspace import WorkspaceDiffQuery, WorkspaceDiffRe
 from app.contracts.turn import TurnContext
 from app.controler.runtime import ServerRuntime
 from app.controler.workers.catalog import read_catalog
+from app.controler.workflow.archive_tree import ArchiveScope
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.service import AgentTaskRejected, RetryRejected
 from app.domain.models import (
     CodingBackend,
     CodingModelSettings,
+    DeliveryState,
     Flow,
+    FlowState,
     WorkspaceBinding,
     WorkspacePatch,
 )
@@ -371,19 +378,59 @@ async def archive(request: Request, runtime: Runtime, flow_id: FlowId, body: Arc
             )
         except ValueError as error:
             raise ConsoleFailure("archive_scope_changed" if body.include_descendants else "archive_rejected") from error
-        return batch if batch is not None else runtime.console_store.detail(flow_id)
+        if batch is None:
+            return runtime.console_store.detail(flow_id)
+        return ArchiveBatch(results=[
+            ArchiveResult(flow_id=f.id, attempt_id=f.required_attempt_id, lifecycle=f.state,
+                          archive_reason=f.archive_reason) for f in batch
+        ])
 
     return await runtime.console.db(command)
+
+
+def _archive_preview(scope: ArchiveScope, titles: dict[int, str]) -> ArchivePreview:
+    targets = []
+    for key, flow in scope.targets.items():
+        delivery = scope.deliveries.get(key)
+        item = ArchiveTarget(
+            flow_id=key, attempt_id=flow.required_attempt_id, state=flow.state,
+            title=titles.get(key, f"Flow #{key}"), pr_number=delivery.pr_number if delivery else None,
+            reasons=[], sources=scope.waiters.get(key, []),
+        )
+        if key in scope.selected:
+            item.reasons.append("root" if key == scope.root.id else "descendant")
+        if key in scope.waiters:
+            item.reasons.append("dependency")
+        if delivery and delivery.state is DeliveryState.MERGED:
+            item.reasons.append("merged")
+        targets.append(item)
+    skipped = [
+        ArchiveSkip(flow_id=key, attempt_id=f.required_attempt_id,
+                    reason="archived" if f.state is FlowState.ARCHIVED else "finalizing")
+        for key, f in scope.skipped.items()
+    ]
+    outside = scope.waiters.keys() - scope.selected
+    warnings = [
+        ExternalDependency(upstream_id=a, downstream_id=b,
+                           effect="cancelled" if a in outside or b in outside else "unchanged")
+        for a, b in scope.external
+    ]
+    return ArchivePreview(scope=scope.fingerprint(), targets=targets, skipped=skipped, external_dependencies=warnings)
 
 
 @router.post("/flows/{flow_id}/archive/preview")
 async def preview_archive(request: Request, runtime: Runtime, flow_id: FlowId,
                           body: ArchivePreviewRequest) -> ArchivePreview:
     _require_same_origin_json(request)
-    try:
-        return await runtime.console.db(lambda: runtime.service.preview_archive_tree(flow_id, body.expected_attempt_id))
-    except ValueError as error:
-        raise ConsoleFailure("archive_scope_unavailable") from error
+
+    def preview() -> ArchivePreview:
+        try:
+            scope = runtime.service.preview_archive_tree(flow_id, body.expected_attempt_id)
+        except ValueError as error:
+            raise ConsoleFailure("archive_scope_unavailable") from error
+        return _archive_preview(scope, runtime.console_store.titles(list(scope.targets)))
+
+    return await runtime.console.db(preview)
 
 
 @router.post("/flows/{flow_id}/resume", response_model=FlowDetail)

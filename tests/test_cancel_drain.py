@@ -301,8 +301,8 @@ async def test_cancelled_creation_persists_pr_identity_and_merge_before_stop(
         store.flows.set_child_flow_ids(root.id, [flow.id])
         preview = service.preview_archive_tree(root.id, root.required_attempt_id)
         batch = service.finish(root, reason=ArchiveReason.ABANDONED, summary="",
-                               expected_attempt_id=root.required_attempt_id, descendant_scope=preview.scope)
-        assert {item.flow_id: item.lifecycle for item in batch.results} == {
+                               expected_attempt_id=root.required_attempt_id, descendant_scope=preview.fingerprint())
+        assert {item.id: item.state for item in batch} == {
             flow.id: FlowState.FINALIZING, root.id: FlowState.ARCHIVED, dependent.id: FlowState.ARCHIVED,
         }
     else:
@@ -392,21 +392,29 @@ def test_archive_tree_rollback_and_running_child(store, service, monkeypatch):
     notified = []
     monkeypatch.setattr(service, "notify_flow_state", lambda flow: notified.append(flow.id))
 
-    def fail_archive(*args):
-        raise RuntimeError("archive interrupted")
+    archive = FlowStore.archive_attempt
+    completed = []
+
+    def fail_archive(self, flow, delivery):
+        if completed:
+            raise RuntimeError("archive interrupted")
+        archive(self, flow, delivery)
+        completed.append(flow.id)
 
     with monkeypatch.context() as patch:
         patch.setattr(FlowStore, "archive_attempt", fail_archive)
         with pytest.raises(RuntimeError, match="archive interrupted"):
             service.finish(root, reason=ArchiveReason.ABANDONED, summary="",
-                           expected_attempt_id=root.required_attempt_id, descendant_scope=preview.scope)
+                           expected_attempt_id=root.required_attempt_id, descendant_scope=preview.fingerprint())
+    assert completed == [child.id]
     assert not notified and not store.stops.has_pending(child.id)
-    assert store.flows.get_flow(child.id).archive_reason is None
+    assert all(store.flows.get_flow(f.id).archive_reason is None for f in (child, root))
+    assert store.flows.verify(child.id) == {}
     batch = service.finish(root, reason=ArchiveReason.ABANDONED, summary="",
-                           expected_attempt_id=root.required_attempt_id, descendant_scope=preview.scope)
+                           expected_attempt_id=root.required_attempt_id, descendant_scope=preview.fingerprint())
     assert sorted(notified) == sorted([root.id, child.id])
     assert store.stops.pending("w").job_id == job.id
     assert store.flows.get_flow_execution(child.id).released_at is None
-    assert {item.flow_id: item.lifecycle for item in batch.results} == {
+    assert {item.id: item.state for item in batch} == {
         child.id: FlowState.ARCHIVED, root.id: FlowState.ARCHIVED,
     }

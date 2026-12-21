@@ -880,8 +880,7 @@ function DetailPanel({
     onChanged(value);
   };
   const submit = async (
-    action: "archive" | "resume" | "retry",
-    scope?: string,
+    ...[action, scope]: ["archive", string?] | ["resume" | "retry"]
   ) => {
     // Fence all writes synchronously, before React renders disabled buttons.
     if (writing.current || !flow || flow.history_only) return;
@@ -1380,9 +1379,6 @@ function DetailPanel({
                                     </p>
                                   ) : null}
                                   <ArchiveTree
-                                    key={
-                                      flow.id + "-" + flow.current_attempt_id
-                                    }
                                     flow={flow}
                                     disabled={pending !== null}
                                     archiving={pending === "archive"}

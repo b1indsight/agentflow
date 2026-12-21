@@ -8318,6 +8318,7 @@ test("archive descendants previews external waiters and requires fresh confirmat
 }) => {
   await mockFlows(page, () => [blockedFlow]);
   let confirmations = 0;
+  let single = 0;
   let version = 1;
   const targets = [
     {
@@ -8359,6 +8360,18 @@ test("archive descendants previews external waiters and requires fresh confirmat
     }),
   );
   await page.route("**/api/flows/42/archive", (route) => {
+    if (!route.request().postDataJSON().include_descendants) {
+      expect(route.request().postDataJSON()).toEqual({
+        expected_attempt_id: 73,
+        reason: "abandoned",
+        summary: "",
+      });
+      single++;
+      return route.fulfill({
+        status: 409,
+        json: { detail: "archive_rejected" },
+      });
+    }
     expect(route.request().postDataJSON()).toEqual({
       expected_attempt_id: 73,
       reason: "abandoned",
@@ -8395,6 +8408,9 @@ test("archive descendants previews external waiters and requires fresh confirmat
   await expect(dialog).toContainText("PR #88");
   await ui.exactButton("关闭归档清单").click();
   expect(confirmations).toBe(0);
+  expect(single).toBe(0);
+  await ui.exactButton("归档").click();
+  await expect.poll(() => single).toBe(1);
   await open();
   await ui.exactButton("确认归档").click();
   await expect(dialog).toContainText("影响范围已变化");
@@ -8413,6 +8429,11 @@ test("archive scope shows ordinary cancellation effects without descendants", as
   await mockFlows(page, () => [blockedFlow]);
   let writes = 0;
   await page.route("**/api/flows/42/archive", (route) => {
+    expect(route.request().postDataJSON()).toEqual({
+      expected_attempt_id: 73,
+      reason: "abandoned",
+      summary: "",
+    });
     writes++;
     return route.fulfill({ json: archivedFlow });
   });
@@ -8456,4 +8477,89 @@ test("archive scope shows ordinary cancellation effects without descendants", as
   expect(writes).toBe(0);
   await ui.exactButton("归档").click();
   await expect.poll(() => writes).toBe(1);
+});
+
+test("dismissing a pending archive preview releases the primary action", async ({
+  page,
+  ui,
+}) => {
+  await mockFlows(page, () => [blockedFlow]);
+  const { promise, resolve } = deferred();
+  await page.route("**/api/flows/42/archive/preview", async (route) => {
+    await promise;
+    return route.abort();
+  });
+  await page.goto("/#flow/42/overview");
+  const menu = ui.exactButton("归档范围");
+  await menu.click();
+  const request = page.waitForRequest("**/api/flows/42/archive/preview");
+  await page.getByRole("menuitem", { name: "同时归档活跃子孙…" }).click();
+  await request;
+  try {
+    await page.keyboard.press("Escape");
+    await expect(ui.exactButton("归档")).toBeEnabled({ timeout: 1500 });
+    await expect(menu).toBeFocused();
+  } finally {
+    resolve();
+  }
+});
+
+test("a concurrent archive keeps the original results when the root reopens", async ({
+  page,
+  ui,
+}) => {
+  let current = blockedFlow;
+  const child = { ...archivedFlow, id: 43, current_attempt_id: 74 };
+  await mockFlows(page, () => [current, child]);
+  let confirmed = false;
+  const conflict = { status: 409, json: { detail: "archive_scope_changed" } };
+  await page.route("**/api/flows/42/archive/preview", (route) =>
+    route.fulfill(
+      confirmed
+        ? conflict
+        : {
+            json: {
+              scope: "first",
+              targets: [
+                {
+                  flow_id: 42,
+                  attempt_id: 73,
+                  title: "原始任务",
+                  state: "blocked",
+                  reasons: ["root"],
+                  sources: [],
+                },
+                {
+                  flow_id: 43,
+                  attempt_id: 74,
+                  title: "子任务",
+                  state: "running",
+                  reasons: ["descendant"],
+                  sources: [],
+                },
+              ],
+              skipped: [],
+              external_dependencies: [],
+            },
+          },
+    ),
+  );
+  await page.route("**/api/flows/42/archive", (route) => {
+    confirmed = true;
+    current = {
+      ...current,
+      current_attempt_id: 75,
+      state_version: current.state_version + 1,
+    };
+    return route.fulfill(conflict);
+  });
+  await page.goto("/#flow/42/overview");
+  await ui.exactButton("归档范围").click();
+  await page.getByRole("menuitem", { name: "同时归档活跃子孙…" }).click();
+  await ui.exactButton("确认归档").click();
+  const dialog = ui.namedDialog("归档当前和活跃子孙");
+  await expect(dialog).toContainText("轮次已变");
+  await expect(dialog).toContainText("#43 子任务");
+  await expect(ui.exactButton("刷新归档结果")).toBeEnabled();
+  await expect(ui.exactButton("确认归档")).toHaveCount(0);
 });

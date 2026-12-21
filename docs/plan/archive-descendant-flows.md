@@ -68,11 +68,11 @@ results[] = {flow_id, attempt_id, lifecycle, archive_reason}
 
 省略 `include_descendants` 或传 `false` 沿用原行为。只有显式传 `true` 才要求预览摘要，且只允许主动放弃。缺少摘要、单项请求夹带摘要、非布尔范围或批量成功结束均返回 422，无写入。摘要已过期返回 409，不能退回单项提交。移除本 PR 新增的 `/archive-tree` 和 `/archive-tree/preview` 路由，前后端同步切换。
 
-`scope` 为服务端对根、创建关系、各项 Attempt、影响原因、跳过项、PR 及跨界警示的稳定摘要。仅用于校验预览，客户端不能指定目标或归档结论。复用控制台访问控制、同源校验和现有错误映射。根须仍可主动归档。逐项校验同仓库同安装、可见可写和当前 Attempt。遇缺失、越界、历史只读或无法核实的创建引用，拒绝整批，提示范围无法核实，不泄露不可见详情。
+`scope` 为服务端对根、创建关系、各项 Attempt、影响原因、跳过项、PR 及跨界警示的稳定摘要。摘要由工作流内部的 `ArchiveScope` 生成，标题、提示文字和响应格式不参与计算。仅用于校验预览，客户端不能指定目标或归档结论。复用控制台访问控制、同源校验和现有错误映射。根须仍可主动归档。逐项校验同仓库同安装、可见可写和当前 Attempt。遇缺失、越界、历史只读或无法核实的创建引用，拒绝整批，提示范围无法核实，不泄露不可见详情。
 
 ### 两种规则如何合用
 
-[ControlService](../../app/controler/workflow/service.py) 的 `finish(flow, *, reason, summary, expected_attempt_id, descendant_scope=None)` 统一执行结束命令。HTTP 层验证请求组合后传入可选摘要，不接收目标 ID 列表。原调用方省略摘要，沿用单项返回约定，控制台照常读取根详情。带摘要时返回逐项结果。删除独立的 `archive_tree()` 写命令。
+[ControlService](../../app/controler/workflow/service.py) 的 `finish(flow, *, reason, summary, expected_attempt_id, descendant_scope=None)` 统一执行结束命令。HTTP 层验证请求组合后传入可选摘要，不接收目标 ID 列表。原调用方省略摘要，沿用单项返回约定，控制台照常读取根详情。带摘要时返回已处理的 Flow，由控制台转换为逐项结果。删除独立的 `archive_tree()` 写命令。
 
 主动放弃在一个事务中确定范围、锁定并复核、逐项收尾，提交后统一通知。范围选择只决定主动目标和是否需要校验预览。默认只选根，跳过创建树遍历和跨界查询，保留已归档重放和过期 Attempt 的快速判定。批量选择根和活跃子孙，锁定范围另含跳过的中间项和警示关联。两者都将主动放弃源交给同一等待链计算。成功结束保持原校验，也不参与依赖传播。
 
