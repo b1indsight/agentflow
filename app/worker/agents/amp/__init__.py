@@ -16,7 +16,7 @@ from typing import Any, Literal
 from urllib.parse import unquote, urlsplit
 
 from loguru import logger
-from pydantic import JsonValue, TypeAdapter, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError, field_validator
 
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import (
@@ -42,7 +42,7 @@ from app.worker.agents.cli_process import run_cli_process
 from app.worker.agents.history_file import masked_message
 from app.worker.agents.model_catalog import read_model_catalog
 from app.worker.agents.permissions import FULL_ACCESS, PermissionProfile
-from app.worker.transfer import Attachment
+from app.worker.transfer import WorkerFileService
 from app.worker.workspace.credentials import (
     agent_environment,
     credential_values,
@@ -187,8 +187,27 @@ class AmpCodingAgent(CliCodingAgent):
         """Read a native thread without granting permission to execute coding tasks."""
         return self._history.query(query)
 
-    def attachment_type(self) -> type[Attachment]:
-        return AmpAttachment
+    async def register_file(
+        self, source: Path | str, files: WorkerFileService, *, session_id: str | None = None,
+    ) -> str:
+        """Register native attachments lazily; local paths use the common identity checks."""
+        if isinstance(source, Path):
+            return await super().register_file(source, files, session_id=session_id)
+        try:
+            attachment = AmpAttachment(url=source)
+            return await files.register(attachment.model_dump(mode="json"), self.backend)
+        except ValidationError:
+            raise FileFailure("file_unreadable") from None
+
+    async def read_file(self, source: dict[str, JsonValue], *, root: Path) -> bytes:
+        """Read a native attachment with this backend's sign-in, or use the local default."""
+        if "url" not in source:
+            return await super().read_file(source, root=root)
+        try:
+            attachment = AmpAttachment.model_validate(source)
+        except ValidationError:
+            raise FileFailure("file_unreadable") from None
+        return await attachment.read(root)
 
     @staticmethod
     async def archive_thread(thread_id: str) -> bool:
@@ -321,8 +340,12 @@ class AmpCodingAgent(CliCodingAgent):
             return redact_execution_result(result, secrets)
 
 
-class AmpAttachment(Attachment):
+class AmpAttachment(BaseModel):
     """A remote file identity; media-source fragments never grant local file access."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    url: str
 
     @field_validator("url")
     @classmethod

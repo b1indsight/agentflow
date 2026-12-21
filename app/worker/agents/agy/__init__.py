@@ -1,5 +1,6 @@
 """Execute one Antigravity CLI print-mode turn in the caller's workspace."""
 
+import asyncio
 import json
 import tempfile
 from pathlib import Path
@@ -23,6 +24,7 @@ from app.worker.agents.base import (
 )
 from app.worker.agents.cli_process import ProcessResult, run_cli_process
 from app.worker.agents.model_catalog import CatalogUnavailable, read_catalog_output
+from app.worker.transfer import WorkerFileService, resolve_session_file
 from app.worker.workspace.credentials import (
     agent_environment,
     credential_values,
@@ -115,8 +117,13 @@ class AgyAgent(CliCodingAgent):
     def read_history(self, query: HistoryQuery) -> HistoryPage:
         return read_agy_history(query)
 
-    def session_directory(self, session_id: str) -> Path:
-        return agy_working_directory(session_id)
+    async def register_file(
+        self, source: Path | str, files: WorkerFileService, *, session_id: str | None = None,
+    ) -> str:
+        if session_id and isinstance(source, Path) and not source.is_absolute():
+            root = await asyncio.to_thread(agy_working_directory, session_id)
+            source = await asyncio.to_thread(resolve_session_file, root, source)
+        return await super().register_file(source, files, session_id=session_id)
 
     async def discover_models(self) -> list[CatalogModel]:
         """Group the tiered slugs from `agy models` into base models for --model and --effort."""

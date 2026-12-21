@@ -5,14 +5,13 @@ from __future__ import annotations
 import asyncio
 import os
 import stat
-from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.contracts.protocol.tools import ShareFile, ShareOutcome
@@ -22,7 +21,7 @@ from app.worker.state.database import FileLinks
 from app.worker.workspace.workspaces import RepositoryWorkspaces
 
 
-def _resolve_session_file(directory: Path, relative: Path) -> Path:
+def resolve_session_file(directory: Path, relative: Path) -> Path:
     """Bind a relative Markdown link to an existing file within the original workspace."""
     try:
         root = directory.resolve(strict=True)
@@ -34,16 +33,6 @@ def _resolve_session_file(directory: Path, relative: Path) -> Path:
     except (OSError, ValueError, RuntimeError):
         pass
     raise FileFailure("file_unreadable")
-
-
-class Attachment(BaseModel, ABC):
-    """Remote identity stored with its original backend for lazy retrieval."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    url: str
-
-    @abstractmethod
-    async def read(self, worker_root: Path) -> bytes: ...
 
 
 class LocalFile(BaseModel):
@@ -146,24 +135,30 @@ class WorkspaceAccess:
     active: Callable[[], bool]
 
 
+async def read_local_file(source: dict[str, JsonValue]) -> bytes:
+    """Read a registered local identity without interpreting native backend records."""
+    try:
+        local = LocalFile.model_validate(source)
+        return (await asyncio.to_thread(_read, local.path, local))[1]
+    except FileNotFoundError:
+        raise FileFailure("file_not_found") from None
+    except (OSError, ValidationError):
+        raise FileFailure("file_unreadable") from None
+
+
 class WorkerFileService:
     """Local file identities and workspace operations, independent of transport."""
 
-    def __init__(
-        self, root: Path, workspaces: Callable[[], RepositoryWorkspaces], *,
-        attachments: Mapping[str, type[Attachment]] | None = None,
-    ) -> None:
-        self._root = root
-        self._attachments = dict(attachments or {})
+    def __init__(self, root: Path, workspaces: Callable[[], RepositoryWorkspaces]) -> None:
         self._workspaces = workspaces
         self.store = FileLinks(root)
 
     async def register(
-        self, source: Path | Attachment | str, owner: str | WorkspaceAccess, *, directory: Path | None = None,
+        self, source: Path | dict[str, JsonValue] | str, owner: str | WorkspaceAccess,
     ) -> str:
         """Return a local handle. Workspace sources always use the bound directory."""
         if isinstance(owner, WorkspaceAccess):
-            if not isinstance(source, str) or directory is not None:
+            if not isinstance(source, str):
                 raise FileFailure("file_unreadable")
             return await _operate(
                 self._workspaces(), owner.binding,
@@ -172,24 +167,25 @@ class WorkerFileService:
             )
         if isinstance(source, str):
             raise FileFailure("file_unreadable")
-        return await asyncio.to_thread(self._register_console, source, owner, directory)
+        return await asyncio.to_thread(self._register_console, source, owner)
 
-    def _register_console(self, source: Path | Attachment, backend: str, directory: Path | None) -> str:
+    def _register_console(self, source: Path | dict[str, JsonValue], backend: str) -> str:
         try:
             if isinstance(source, Path):
-                if directory is not None:
-                    source = _resolve_session_file(directory, source)
                 identity, _ = _read(source.resolve(strict=True))
                 record = identity.model_dump(mode="json")
             else:
-                record = source.model_dump(mode="json")
+                record = source
             return self.store.register(backend, record)
         except FileNotFoundError:
             raise FileFailure("file_not_found") from None
         except (OSError, ValueError, RuntimeError):
             raise FileFailure("file_unreadable") from None
 
-    async def read(self, handle: str, binding: WorkspaceBinding | None = None) -> bytes:
+    async def read(
+        self, handle: str, binding: WorkspaceBinding | None = None, *,
+        read_console: Callable[[str, dict[str, JsonValue]], Awaitable[bytes]] | None = None,
+    ) -> bytes:
         """Serve the Controller using the recorded backend, never a caller-supplied path."""
         backend, source = await asyncio.to_thread(self.store.lookup, handle)
         try:
@@ -205,13 +201,9 @@ class WorkerFileService:
                 )
             if backend == "workspace":
                 raise FileFailure("file_not_found")
-            if "url" in source:
-                adapter = self._attachments.get(backend)
-                if adapter is None:
-                    raise FileFailure("file_unreadable")
-                return await adapter.model_validate(source).read(self._root)
-            local = LocalFile.model_validate(source)
-            return (await asyncio.to_thread(_read, local.path, local))[1]
+            if read_console is not None:
+                return await read_console(backend, source)
+            return await read_local_file(source)
         except FileNotFoundError:
             raise FileFailure("file_not_found") from None
         except (OSError, ValidationError):

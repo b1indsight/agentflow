@@ -39,6 +39,7 @@ from app.worker.agents.codex.rollout import CodexRollouts
 from app.worker.agents.codex.usage import read_usage
 from app.worker.agents.model_catalog import read_model_catalog
 from app.worker.agents.permissions import FULL_ACCESS, PermissionProfile
+from app.worker.transfer import WorkerFileService, resolve_session_file
 from app.worker.workspace.credentials import (
     agent_environment,
     credential_values,
@@ -180,11 +181,19 @@ class CodexAgent(CliCodingAgent):
         """Read native rollout history independently of coding authorization."""
         return self._history.query(query)
 
-    def session_directory(self, session_id: str) -> Path:
-        try:
-            return self._history.working_directory(session_id)
-        except ConversationFailure:
-            raise FileFailure("file_unreadable") from None
+    async def register_file(
+        self, source: Path | str, files: WorkerFileService, *, session_id: str | None = None,
+    ) -> str:
+        """Resolve relative links against the Codex session before registering the file identity."""
+        if session_id is not None and isinstance(source, Path) and not source.is_absolute():
+            try:
+                root = await asyncio.to_thread(self._history.working_directory, session_id)
+            except FileNotFoundError:
+                raise FileFailure("file_not_found") from None
+            except (ConversationFailure, OSError, ValueError, RuntimeError):
+                raise FileFailure("file_unreadable") from None
+            source = await asyncio.to_thread(resolve_session_file, root, source)
+        return await super().register_file(source, files)
 
     async def _resume_settings(
         self, session_id: str, model: str | None, effort: str | None,

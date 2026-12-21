@@ -255,9 +255,9 @@ async def test_links_reject_file_substitution_and_growth(tmp_path, agent_type):
     root = tmp_path / "worker"
     files = WorkerFileService(root, lambda: pytest.fail("workspace accessed"))
     agent = agent_type(trusted_host=False)
-    handle = await agent.register_file(files, path)
+    handle = await agent.register_file(path, files)
     other = AmpCodingAgent() if agent_type is CodexAgent else CodexAgent()
-    assert await other.register_file(files, path) == handle
+    assert await other.register_file(path, files) == handle
     owner, _ = FileLinks(root).lookup(handle)
     assert owner == agent.backend
     restarted = WorkerRuntime(WorkerSettings(
@@ -293,8 +293,8 @@ async def test_local_file_needs_no_attachment_adapter(tmp_path):
     handle = await files.register(path, "codex")
     assert await files.read(handle) == b"local"
     with pytest.raises(FileFailure, match="file_unreadable"):
-        await CodexAgent().register_file(files, AMP_ATTACHMENT)
-    attachment = await AmpCodingAgent().register_file(files, AMP_ATTACHMENT)
+        await CodexAgent().register_file(AMP_ATTACHMENT, files)
+    attachment = await AmpCodingAgent().register_file(AMP_ATTACHMENT, files)
     with pytest.raises(FileFailure, match="file_unreadable"):
         await files.read(attachment)
 
@@ -316,7 +316,7 @@ async def test_amp_attachment_rejects_other_authorities_and_paths(url, tmp_path)
     with pytest.raises(ValidationError):
         AmpAttachment(url=url)
     with pytest.raises(FileFailure, match="file_unreadable"):
-        await AmpCodingAgent().register_file(WorkerRuntime(worker_settings(tmp_path)).files, url)
+        await AmpCodingAgent().register_file(url, WorkerRuntime(worker_settings(tmp_path)).files)
 
 
 async def test_amp_download_is_lazy_private_ephemeral_and_restartable(server_runtime, tmp_path, monkeypatch):
@@ -343,7 +343,7 @@ async def test_amp_download_is_lazy_private_ephemeral_and_restartable(server_run
         local_link = await worker.register_file(local)
         link = await worker.register_file(source.url, backend="amp")
         assert await worker.register_file(AMP_ATTACHMENT, backend="amp") == link
-        handle = await AmpCodingAgent().register_file(worker.files, source.url)
+        handle = await AmpCodingAgent().register_file(source.url, worker.files)
         assert worker.files.store.lookup(handle)[0] == "amp"
         assert downloads == []
         assert (await http.get(link, headers={"cf-access-jwt-assertion": "invalid"})).status_code == 401

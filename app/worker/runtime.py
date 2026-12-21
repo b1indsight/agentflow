@@ -15,6 +15,7 @@ from tempfile import TemporaryDirectory
 from typing import IO, Protocol, cast, get_args
 
 from loguru import logger
+from pydantic import JsonValue
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -241,11 +242,13 @@ class WorkerRuntime:
 
     @cached_property
     def files(self) -> WorkerFileService:
-        attachments = {
-            name: adapter for name, agent in self._agents.items()
-            if (adapter := agent.attachment_type()) is not None
-        }
-        return WorkerFileService(self.settings.worker_root, lambda: self.workspaces, attachments=attachments)
+        return WorkerFileService(self.settings.worker_root, lambda: self.workspaces)
+
+    async def read_console_file(self, backend: str, source: dict[str, JsonValue]) -> bytes:
+        agent = self._agents.get(backend)
+        if agent is None:
+            raise FileFailure("file_unreadable")
+        return await agent.read_file(source, root=self.settings.worker_root)
 
     @cached_property
     def root_lock(self) -> WorkerRootLock:
@@ -617,7 +620,7 @@ class WorkerRuntime:
         """Publish a console link without granting workspace access."""
         async with self._registration() as connection:
             owner = backend or self.settings.coding_agent
-            handle = await self._agents[owner].register_file(self.files, source, session_id=session_id)
+            handle = await self._agents[owner].register_file(source, self.files, session_id=session_id)
             call = FileRegister(**call_header(), method="server.file_register", file_id=handle)
             result = await self._request_server(call, FileRegistered, timeout=10, registration=connection)
             if result.error is not None:

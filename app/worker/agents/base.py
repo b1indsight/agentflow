@@ -23,7 +23,7 @@ from app.worker.agents.permissions import (
     PermissionProfile,
     require_supported_permissions,
 )
-from app.worker.transfer import Attachment, WorkerFileService
+from app.worker.transfer import WorkerFileService, read_local_file
 from app.worker.workspace.credentials import redact_agent_text
 
 type AgentPrompt = str | list[InferenceMessage]
@@ -171,30 +171,16 @@ class CodingAgent(Protocol):
 
     def read_history(self, query: HistoryQuery) -> HistoryPage: ...
 
-    def session_directory(self, session_id: str) -> Path:
-        """Only the native backend can interpret a session's original directory."""
-        raise FileFailure("file_unreadable")
-
-    def attachment_type(self) -> type[Attachment] | None:
-        return None
-
     async def register_file(
-        self, files: WorkerFileService, source: Path | str, *, session_id: str | None = None,
+        self, source: Path | str, files: WorkerFileService, *, session_id: str | None = None,
     ) -> str:
-        """Adapt native history sources before registering a local handle."""
-        if isinstance(source, str):
-            adapter = self.attachment_type()
-            if adapter is None:
-                raise FileFailure("file_unreadable")
-            try:
-                attachment = adapter(url=source)
-            except ValueError:
-                raise FileFailure("file_unreadable") from None
-            return await files.register(attachment, self.backend)
-        directory = None
-        if session_id is not None and not source.is_absolute():
-            directory = await asyncio.to_thread(self.session_directory, session_id)
-        return await files.register(source, self.backend, directory=directory)
+        """Only the native backend may resolve a session-relative link."""
+        if not isinstance(source, Path) or (session_id is not None and not source.is_absolute()):
+            raise FileFailure("file_unreadable")
+        return await files.register(source, self.backend)
+
+    async def read_file(self, source: dict[str, JsonValue], *, root: Path) -> bytes:
+        return await read_local_file(source)
 
 
 def mcp_endpoint(context: CodingExecutionContext | None) -> tuple[str | None, str | None]:

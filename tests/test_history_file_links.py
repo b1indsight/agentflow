@@ -203,7 +203,7 @@ async def test_only_message_markdown_destinations_are_registered(worker, tmp_pat
 
     async def register(path, backend, *, session_id=None):
         if session_id is not None:
-            return await worker._agents[backend].register_file(worker.files, path, session_id=session_id)
+            return await worker._agents[backend].register_file(path, worker.files, session_id=session_id)
         assert path == target
         assert backend == "codex"
         return LINK
@@ -238,7 +238,7 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
     async def register(path, backend, *, session_id):
         assert not path.is_absolute()
         assert backend == "codex" and session_id == SESSION
-        file_id = await worker._agents[backend].register_file(worker.files, path, session_id=session_id)
+        file_id = await worker._agents[backend].register_file(path, worker.files, session_id=session_id)
         registered.append(worker.files.store.lookup(file_id)[1]["path"])
         return LINK
 
@@ -255,6 +255,27 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
     assert type(first) is HistoryPage  # Only the public page leaves the worker.
     assert str(cwd) not in first.model_dump_json()
     assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize("failure", [FileNotFoundError, PermissionError, ValueError, RuntimeError])
+async def test_codex_history_keeps_link_when_session_lookup_fails(worker, tmp_path, monkeypatch, failure):
+    text = "Report [file](./report.md)"
+    rollout(tmp_path / "codex", [message("assistant", text)], cwd=tmp_path)
+    agent = worker._agents["codex"]
+    looked_up = []
+
+    def unavailable(session_id):
+        looked_up.append(session_id)
+        raise failure()
+
+    async def register(path, backend, *, session_id):
+        return await agent.register_file(path, worker.files, session_id=session_id)
+
+    monkeypatch.setattr(agent._history, "working_directory", unavailable)
+    monkeypatch.setattr(worker, "register_file", register)
+    page = await worker.read_history(HistoryQuery(session_id=SESSION, limit=1))
+    assert looked_up == [SESSION]
+    assert page.items[0].content.text == text
 
 
 async def test_amp_repeat_and_next_page_keep_native_cursor_and_cache(worker, monkeypatch):
@@ -406,7 +427,7 @@ async def test_uploaded_history_and_refresh_use_real_registered_files(
     text = f"[报告](<{destination}>)"
     rollout(tmp_path / "codex", [message("assistant", text)] * 53, cwd=tmp_path)
     if relative:
-        monkeypatch.setattr(agent, "session_directory", CodexAgent().session_directory)
+        monkeypatch.setattr(agent, "register_file", CodexAgent().register_file)
     finish = agent.finish
 
     async def finish_session(context):
