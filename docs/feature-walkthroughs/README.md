@@ -32,3 +32,25 @@
 因此看到「消息已记录」后可以分两步核对。先在[会话走查](conversation.md)中确认这条输入没有被重复保存；再按[续办走查](continuation.md)认出哪个 Job 真正继承了这条要求。两次观察之间可能隔着其他工作，刷新页面既不会重发指令，也不能让尚未派发的进程提前看到它。其余走查也用这个顺序：先观察一次具体操作，再沿文中链接检查接收方承诺了哪些结果。
 
 每篇都附有验证该行为的仓库测试。测试中的外部服务可以用替身，不需要向真实仓库发评论。准备在自己的环境做完整演练时，请使用[真实环境验收清单](../verification/m5-live-e2e.md)。读完想知道这些保证从何而来，可以换到[架构目录](../architecture/README.md)。
+
+## 把一份报告交给另一台 Worker
+
+两个编码 Flow 须使用同一 GitHub App 安装。同仓可直接交付，跨仓需先按下文授权。源 Agent 在工作区生成 `out/count.csv` 后调用 `register_file(path="out/count.csv")`，把返回的 `file_ref` 原样放进给目标 Flow 的指令。只分享允许接收方读取的普通非代码文件，单个文件最多 2 MiB。代码走 PR。
+
+目标 Agent 调用 `read_file(file_ref="收到的32位引用")`，按返回的相对路径 `path` 在自己的工作区读取文件，用 `size_bytes` 核对大小。每次成功都会在 `received/` 下新建一份，提交代码时请排除接收件。读取不会唤醒源 Agent。
+
+引用指向当前文件，原地更新后再读会得到新内容。遇到 `worker_unavailable` 可在源 Worker 恢复连接后重试。文件替换后须重新登记。文件丢失、工作区释放或重用、权限不足时可能得到 `file_not_found`。控制台下载地址不能用作引用。见[同机和双 Worker 行为测试](../../tests/test_file_delivery.py)。
+
+### 跨仓交付给指定 Flow
+
+默认关闭。管理员在所有 Controller 上配置相同的环境变量并重启。下例仅放行安装 1001 中从后端仓库到前端仓库的交付，仓库名需与 Flow 记录完全一致。
+
+```dotenv
+AGENTFLOW_FILE_SHARE_RULES='[{"installation_id":1001,"source":"acme/backend","target":"acme/frontend"}]'
+```
+
+1. 后端 Flow 登记文件后，调用 `share_file(file_ref=ref, target_flow_id=42)`。返回 `granted=true` 和目标当前的 `target_attempt_id`。授权不会唤醒目标。将引用通过现有指令发给 42。
+2. 前端 Flow 42 调用 `read_file(file_ref=ref)`。同一前端仓库的其他 Flow 即使拿到引用也没有权限。42 重新开工后需要重新授权。
+3. 源 Flow 调用 `share_file(file_ref=ref, target_flow_id=42, revoke=True)` 撤销。再次读取会得到 `file_not_found`，已下载的副本不受影响。
+
+关闭配置规则会暂停该方向的读取，重新启用时原有有效授权会恢复。若要永久收回某个目标的权限，请显式撤销。参见[跨仓授权测试](../../tests/test_file_delivery.py)。

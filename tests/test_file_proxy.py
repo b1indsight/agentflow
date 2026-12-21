@@ -9,9 +9,15 @@ from pydantic import ValidationError
 from app.communication.gateway import Gateway
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.contracts.protocol import messages
-from app.contracts.protocol.common import call_header, message_header, result_header
+from app.contracts.protocol.common import (
+    ExecutionIdentity,
+    call_header,
+    message_header,
+    result_header,
+)
 from app.contracts.protocol.queries import FileRegister, FileResult
-from app.controler.workers.files import FileService
+from app.contracts.protocol.tools import ReadFileCall, RegisterFileCall, ShareFile, ShareFileCall
+from app.controler.workers.files import FileCaller, FileService
 from app.persistence.database import Database
 from scripts.migrate_flow_attempts import migrate
 from tests.test_conversation_proxy import history_connection as history_connection  # noqa: PLC0414
@@ -26,6 +32,11 @@ def peers():
 @pytest.fixture
 def files(store, peers):
     return FileService(peers, database=store.database)
+
+
+async def register(files, worker_id, file_id):
+    call = FileRegister(**call_header(), method="server.file_register", file_id=file_id)
+    return await files.register(FileCaller(worker_id, "epoch"), call)
 
 
 async def request_from(socket):
@@ -46,21 +57,44 @@ async def test_cutover_retires_old_file_links_without_reusing_them(legacy, peers
     db = Database(legacy)
     files = FileService(peers, database=db)
     try:
-        old = files.store.register("worker", uuid4().hex)
+        old = await register(files, "worker", uuid4().hex)
         assert migrate(legacy, apply=True)["applied"]
         with pytest.raises(FileFailure, match="file_not_found"):
             await files.read(old.link_id)
-        fresh = files.store.register(old.worker_id, old.file_id)
+        fresh = await register(files, old.worker_id, old.file_id)
         assert fresh.link_id != old.link_id
-        assert files.store.get(fresh.link_id) == fresh
+        assert await register(files, old.worker_id, old.file_id) == fresh
     finally:
         db.close()
 
 
+async def test_file_service_rejects_missing_agent_identity_and_crossed_scopes(files):
+    link = await register(files, "worker", uuid4().hex)
+    peer = FileCaller("worker", None)
+    identity = ExecutionIdentity(job_id=1, assignment_token="stale")
+    registration = RegisterFileCall(**call_header(), method="flow.register_file",
+                                    arguments=identity, file_id=link.file_id)
+    read = ReadFileCall(**call_header(), method="flow.read_file", arguments=identity, file_ref=link.link_id)
+    share = ShareFileCall(**call_header(), method="flow.share_file", arguments=identity,
+                          query=ShareFile(file_ref=link.link_id, target_flow_id=2))
+    with pytest.raises(FileFailure, match="file_not_found"):
+        await files.register(peer, registration)
+    with pytest.raises(FileFailure, match="file_not_found"):
+        await files.share(peer, share)
+    with pytest.raises(FileFailure, match="file_not_found"):
+        await files.read(read)
+    with pytest.raises(FileFailure, match="file_not_found"):
+        await files.read(read, peer=peer)
+    with pytest.raises(FileFailure, match="file_not_found"):
+        await files.read(link.link_id, peer=FileCaller("worker", "epoch"))
+    assert not await files.still_authorized(peer, read)
+    assert not files._inflight
+
+
 async def test_file_routing_isolates_worker_identity(files, peers, history_connection):
     file_id = uuid4().hex
-    link = files.store.register("worker", file_id)
-    other_link = files.store.register("other", file_id)
+    link = await register(files, "worker", file_id)
+    other_link = await register(files, "other", file_id)
     assert link.link_id != other_link.link_id
     _, owner = await history_connection(peers)
     _, other = await history_connection(peers, worker="other", epoch="other-epoch")
@@ -77,7 +111,7 @@ async def test_file_routing_isolates_worker_identity(files, peers, history_conne
 
 @pytest.mark.parametrize("ending", ["timeout", "cancel", "replace", "disconnect", "stale-epoch"])
 async def test_pending_file_reads_release_slots(files, peers, history_connection, ending):
-    link = files.store.register("worker", uuid4().hex)
+    link = await register(files, "worker", uuid4().hex)
     registration, socket = await history_connection(peers)
     if ending == "timeout":
         files.timeout = 0.02
@@ -101,7 +135,7 @@ async def test_pending_file_reads_release_slots(files, peers, history_connection
 
 @pytest.mark.parametrize("payload", ["not-base64!", base64.b64encode(b"x" * (MAX_FILE_BYTES + 1)).decode()])
 async def test_worker_response_must_be_valid_bounded_bytes(files, peers, history_connection, payload):
-    link = files.store.register("worker", uuid4().hex)
+    link = await register(files, "worker", uuid4().hex)
     _, socket = await history_connection(peers)
     reading = asyncio.create_task(files.read(link.link_id))
     await answer(socket, await request_from(socket), payload=payload)
@@ -110,7 +144,7 @@ async def test_worker_response_must_be_valid_bounded_bytes(files, peers, history
 
 
 async def test_file_queries_have_per_worker_backpressure(files, peers, history_connection):
-    link = files.store.register("worker", uuid4().hex)
+    link = await register(files, "worker", uuid4().hex)
     _, socket = await history_connection(peers)
     queries = [asyncio.create_task(files.read(link.link_id)) for _ in range(4)]
     try:

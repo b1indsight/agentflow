@@ -42,7 +42,7 @@ from app.worker.agents.cli_process import run_cli_process
 from app.worker.agents.history_file import masked_message
 from app.worker.agents.model_catalog import read_model_catalog
 from app.worker.agents.permissions import FULL_ACCESS, PermissionProfile
-from app.worker.state.database import FileLinks
+from app.worker.transfer import WorkerFileService
 from app.worker.workspace.credentials import (
     agent_environment,
     credential_values,
@@ -187,13 +187,15 @@ class AmpCodingAgent(CliCodingAgent):
         """Read a native thread without granting permission to execute coding tasks."""
         return self._history.query(query)
 
-    def register_file(self, source: Path | str, files: FileLinks, *, session_id: str | None = None) -> str:
+    async def register_file(
+        self, source: Path | str, files: WorkerFileService, *, session_id: str | None = None,
+    ) -> str:
         """Register native attachments lazily; local paths use the common identity checks."""
         if isinstance(source, Path):
-            return super().register_file(source, files, session_id=session_id)
+            return await super().register_file(source, files, session_id=session_id)
         try:
             attachment = AmpAttachment(url=source)
-            return files.register(self.backend, attachment.model_dump(mode="json"))
+            return await files.register(attachment.model_dump(mode="json"), self.backend)
         except ValidationError:
             raise FileFailure("file_unreadable") from None
 

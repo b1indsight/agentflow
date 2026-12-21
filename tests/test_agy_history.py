@@ -8,9 +8,9 @@ import pytest
 
 from app.contracts.conversation import ConversationFailure, HistoryQuery
 from app.contracts.files import FileFailure
-from app.worker.agents.agy import AgyAgent
 from app.worker.agents.agy import history as agy_history
-from app.worker.state.database import FileLinks
+from app.worker.runtime import WorkerRuntime
+from tests.worker_fixtures import worker_settings
 
 UUID = "055a398f-db14-4c5f-abbb-1bf03f8120a7"
 SESSION = f"agy-{UUID}"
@@ -182,13 +182,14 @@ async def test_register_and_read_links_from_primary_workspace(tmp_path, monkeypa
         conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, workspace_uris TEXT)")
         conn.execute("INSERT INTO conversation_summaries VALUES (?,?)",
                      (UUID, json.dumps([checkout.as_uri(), tmp_path.as_uri()])))
-    files = FileLinks(tmp_path)
-    agent = AgyAgent()
-    relative = agent.register_file(Path("report"), files, session_id=SESSION)
-    assert agent.register_file(checkout / "report", files) == relative
-    owner, source = FileLinks(tmp_path).lookup(relative)
-    assert owner == "agy" and await AgyAgent().read_file(source, root=tmp_path) == b"report"
+    worker = WorkerRuntime(worker_settings(tmp_path))
+    files = worker.files
+    agent = worker._agents["agy"]
+    relative = await agent.register_file(Path("report"), files, session_id=SESSION)
+    assert await files.register(checkout / "report", "agy") == relative
+    owner, _ = files._lookup(relative)
+    assert owner == "agy" and await WorkerRuntime(worker_settings(tmp_path)).files.read(relative) == b"report"
     with pytest.raises(FileFailure):
-        agent.register_file(Path("escape"), files, session_id=SESSION)
+        await agent.register_file(Path("escape"), files, session_id=SESSION)
     with pytest.raises(FileFailure):
-        agent.register_file(Path("report"), files, session_id=SESSION.replace("055a", "155a"))
+        await agent.register_file(Path("report"), files, session_id=SESSION.replace("055a", "155a"))

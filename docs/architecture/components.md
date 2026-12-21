@@ -174,3 +174,26 @@ uv run pytest -q -rs tests/test_boundaries.py tests/test_workflow_transactions.p
 ## 历史依据
 
 [重写前的说明](https://github.com/b1indsight/agentflow/blob/870a9bf35d6f2f4883f3f31d0f88108d96477d3b/docs/architecture/components.md)
+
+## Agent 文件读取
+
+[WorkerFileService](../../app/worker/transfer.py) 在 SQLite 的 `file_links` 表中登记文件来源、生成句柄、去重和查询。建表、迁移和事务由[数据库模块](../../app/worker/state/database.py)负责。文件服务可在没有 Runtime 和网络连接的情况下执行本地文件操作。
+
+| 服务方法 | 输入和职责 |
+| --- | --- |
+| `register` | 按后端和会话登记控制台文件，或按当前任务的工作区绑定登记相对路径。返回本地句柄。 |
+| `read` | 按句柄查找原始记录并读取内容。工作区文件须匹配绑定，控制台文件不接受工作区绑定。 |
+| `receive` | 校验内容大小，在工作区锁内复核任务和绑定，写入接收件并返回路径和大小。 |
+| `share` | 确认任务仍有效，通过调用方提供的授权函数让 Controller 裁定授予或撤销。 |
+
+[Runtime](../../app/worker/runtime.py) 解析任务身份，分发 MCP 请求，组装协议消息，并将本地句柄发布为控制台链接或 Agent 引用。控制台登记和 Agent 登记共用连接、超时和最多四个并发登记的限制。历史链接复用控制台登记流程。
+
+[CodingAgent.register_file](../../app/worker/agents/base.py) 和 `read_file` 默认使用文件服务模块的本地文件实现。Codex 和 Agy 重写登记方法，解析历史会话相对路径后调用父类。Amp 重写登记和读取方法，负责验证附件 URL 和按需下载，普通文件交给父类。文件服务按句柄校验作用域后，由 Runtime 将控制台读取请求分发给登记时的后端。工作区引用不经过 Agent 后端。
+
+[控制端文件服务](../../app/controler/workers/files.py)通过 `register` 登记路由、`read` 校验权限并转发读取、`share` 授予或撤销跨仓权限。服务管理事务，复用 `FlowToolService.require_coding_workspace` 校验当前任务，通过持久层的 `FileLinkStore` 访问路由和授权记录。连接回调从已认证会话取得 Worker 身份和连接代次，负责协议转换、并发调度和响应发送。发送文件内容前，回调在会话写锁内调用服务复核读取权限，并检查任务是否仍有效。
+
+Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.owner` 归属信息。控制台链接和旧记录此列为空，仅供控制台下载。
+
+协议 v61 下，同一 GitHub App 安装内的同仓读取沿用原规则。跨仓读取还需同时满足 [Controller 的单向配置](../../app/controler/config.py)和目标当前轮次的授权。仅原 Flow 的当前编码任务能调用 `flow.share_file`。控制端在事务内锁定源和目标 Flow，核实文件归属，以引用和目标 Flow 为键在 `worker_file_grants` 中记录目标仓库和 Attempt。撤销只删除该目标的授权。升级时创建空表，原有文件不会自动开放跨仓权限。
+
+`flow.read_file` 不要求源任务正在执行。控制端在请求前和发送回复前检查调用分配、源 Attempt 和工作区代次。它通过原连接的 `worker.file_read` 取回当前字节，不写入持久层。同机请求也在 Session 串行回调之外等待源 Worker。源端比对本地登记和工作区库存，接收端在自己的工作区创建新文件。见[操作演练](../feature-walkthroughs/README.md#把一份报告交给另一台-worker)。

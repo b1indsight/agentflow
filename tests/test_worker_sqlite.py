@@ -1,6 +1,6 @@
+import asyncio
 import hashlib
 import json
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -8,8 +8,9 @@ import pytest
 from app.contracts.protocol.execution import HistoricalArchiveResult, Succeeded
 from app.worker.errors import VcsVerificationError
 from app.worker.runtime import WorkerRootLock
-from app.worker.state.database import ExecutionStateError, FileLinks, KeyValue, transaction
+from app.worker.state.database import ExecutionStateError, KeyValue, transaction
 from app.worker.state.execution import ExecutionState
+from app.worker.transfer import WorkerFileService
 from scripts.migrate_worker_storage import migrate
 from tests.wire import assignment_args
 from tests.worker_storage import prepare_workspace
@@ -17,6 +18,7 @@ from tests.worker_storage import prepare_workspace
 
 def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path) -> None:
     # A bad last input must roll back even the journal and KV rows already imported.
+    files = WorkerFileService(tmp_path, lambda: pytest.fail("workspace accessed"))
     slot = "a" * 32
     inference = tmp_path / "inference" / slot
     inference.mkdir(parents=True)
@@ -65,7 +67,7 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
         assert json.loads(KeyValue(tmp_path, "workspace/root").get() or "null") == manifest["root_identity"]
         assert KeyValue(tmp_path, f"skill/version/{slot}/org/skills").get() == "b" * 40
         assert KeyValue(tmp_path, f"skill/link/{slot}/review").get() == "/skills/review"
-        assert FileLinks(tmp_path).lookup(slot) == ("codex", {"path": "/old"})
+        assert files._lookup(slot) == ("codex", {"path": "/old"})
         with transaction(tmp_path) as db:
             row = db.execute("SELECT * FROM executions WHERE flow_id=3").fetchone()
             assert row["job_id"] == journal["job_id"]
@@ -77,7 +79,7 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
         lock.release()
     with pytest.raises(FileExistsError):
         migrate(tmp_path)
-    assert FileLinks(tmp_path).lookup(slot) == ("codex", {"path": "/old"})
+    assert files._lookup(slot) == ("codex", {"path": "/old"})
 
 
 @pytest.mark.parametrize(("conflict", "message"), [
@@ -159,13 +161,16 @@ def test_migrate_finished_archive_preserves_its_original_receipt(tmp_path: Path)
     assert ExecutionState.scan(tmp_path) == []
 
 
-def test_concurrent_first_registrations_share_a_handle(tmp_path: Path) -> None:
+async def test_concurrent_first_registrations_share_a_handle(tmp_path: Path) -> None:
     # Concurrent connections may both encounter a new database and the same source.
-    with ThreadPoolExecutor(max_workers=4) as threads:
-        handles = list(threads.map(
-            lambda _: FileLinks(tmp_path).register("codex", {"inode": 123, "device": 42}), range(12)
-        ))
+    path = tmp_path / "report"
+    path.write_bytes(b"report")
+    files = WorkerFileService(tmp_path, lambda: pytest.fail("workspace accessed"))
+    handles = await asyncio.gather(*(files.register(path, "codex") for _ in range(12)))
     assert len(set(handles)) == 1
+    restarted = WorkerFileService(tmp_path, lambda: pytest.fail("workspace accessed"))
+    assert await restarted.register(path, "amp") == handles[0]
+    assert await restarted.read(handles[0]) == b"report"
 
 
 async def test_claim_writes_only_the_selected_slot(tmp_path: Path) -> None:

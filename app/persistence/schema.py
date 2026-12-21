@@ -360,6 +360,7 @@ BASE_BRANCH_UPGRADE = (
 
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
+    ("worker_file_links", "owner"): "ALTER TABLE worker_file_links ADD COLUMN IF NOT EXISTS owner JSONB",
     ("runtime_settings", "max_unarchived_flows"): (
         "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS max_unarchived_flows"
         " INTEGER NOT NULL DEFAULT 20 CHECK (max_unarchived_flows > 0)"
@@ -449,6 +450,16 @@ CREATE TABLE IF NOT EXISTS worker_identities (
 );
 """
 
+FILE_GRANTS = """
+CREATE TABLE IF NOT EXISTS worker_file_grants (
+  link_id TEXT NOT NULL REFERENCES worker_file_links(link_id) ON DELETE CASCADE,
+  target_flow_id BIGINT NOT NULL REFERENCES flows(id) ON DELETE CASCADE,
+  target_repo TEXT NOT NULL,
+  target_attempt_id BIGINT NOT NULL,
+  PRIMARY KEY (link_id, target_flow_id)
+);
+"""
+
 MERGE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS pr_merge_writes (
  repo_id TEXT NOT NULL, number INTEGER NOT NULL, request_id TEXT NOT NULL UNIQUE,
@@ -462,6 +473,7 @@ JOB_FLOW_KIND_INDEX = "CREATE INDEX IF NOT EXISTS ix_jobs_flow_kind ON jobs(flow
 
 SCHEMAS = (
     SCHEMA,
+    FILE_GRANTS,
     MERGE_SCHEMA,
     WORKER_IDENTITIES,
     *COLUMN_ADDITIONS.values(),

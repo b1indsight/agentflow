@@ -5,7 +5,7 @@ import base64
 import io
 import json
 import wave
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import quote
 
 import pytest
@@ -156,7 +156,7 @@ async def test_oversized_tool_screenshots_use_local_file_registration(worker, tm
     registered = {}
 
     async def register(path, owner):
-        handle = worker._agents[owner].register_file(path, worker.files)
+        handle = await worker.files.register(path, owner)
         registered[handle] = path.read_bytes()
         return "/api/files/" + handle
 
@@ -203,7 +203,7 @@ async def test_only_message_markdown_destinations_are_registered(worker, tmp_pat
 
     async def register(path, backend, *, session_id=None):
         if session_id is not None:
-            return worker._agents[backend].register_file(path, worker.files, session_id=session_id)
+            return await worker._agents[backend].register_file(path, worker.files, session_id=session_id)
         assert path == target
         assert backend == "codex"
         return LINK
@@ -238,8 +238,8 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
     async def register(path, backend, *, session_id):
         assert not path.is_absolute()
         assert backend == "codex" and session_id == SESSION
-        file_id = worker._agents[backend].register_file(path, worker.files, session_id=session_id)
-        registered.append(worker.files.lookup(file_id)[1]["path"])
+        file_id = await worker._agents[backend].register_file(path, worker.files, session_id=session_id)
+        registered.append(worker.files._lookup(file_id)[1]["path"])
         return LINK
 
     monkeypatch.setattr(worker, "register_file", register)
@@ -255,6 +255,13 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
     assert type(first) is HistoryPage  # Only the public page leaves the worker.
     assert str(cwd) not in first.model_dump_json()
     assert source.read_bytes() == original
+
+    # Errors resolving a relative link must leave the original page readable.
+    for failure in (FileNotFoundError, PermissionError, ValueError, RuntimeError):
+        lookup = Mock(side_effect=failure)
+        monkeypatch.setattr(worker._agents["codex"]._history, "working_directory", lookup)
+        assert (await worker.read_history(query)).items[0].content.text == text
+        lookup.assert_called_with(SESSION)
 
 
 async def test_amp_repeat_and_next_page_keep_native_cursor_and_cache(worker, monkeypatch):
