@@ -16,7 +16,7 @@ from app.domain.models import JobKind, WorkspaceInventory
 from app.github import Installation
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.github import record_create_push_capability
-from tests.worker_fixtures import server_callbacks
+from tests.worker_fixtures import bind_recovered_job, server_callbacks
 
 
 def renewal_message(job_id, token):
@@ -29,7 +29,7 @@ def renewal_message(job_id, token):
 
 async def renew(runtime, job):
     callbacks = server_callbacks(runtime, "worker-a", "epoch")
-    callbacks.dispatch.add(job)
+    bind_recovered_job(callbacks, job)
     flow = runtime.create_flow_callbacks(callbacks)
     routes = Dispatcher(callbacks.session.record_peer_activity)
     flow.bind(routes)
@@ -182,7 +182,7 @@ async def test_slow_signer_does_not_block_sibling_heartbeat_renewal_or_stop(
     callbacks.registration.ready = True
     callbacks.session.set_receive_timeout(10)
     for job in (first, second):
-        callbacks.dispatch.add(job)
+        bind_recovered_job(callbacks, job)
     session = callbacks.session
     socket = session._transport
     session.start()

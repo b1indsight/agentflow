@@ -91,7 +91,7 @@ class WorkerInferenceSlot:
             model=model, effort=effort,
         )
         self.request = request
-        self.dispatch.inference(job, request)
+        self.dispatch.enqueue(job.flow_id, request)
         self.routes.expect_reply(
             request, InferenceResult, self.on_inference_result,
             on_rejected=partial(self._inference_rejected, request),
@@ -101,7 +101,7 @@ class WorkerInferenceSlot:
 
     def _finish(self, job: Job) -> None:
         assert self.request is not None
-        self.dispatch.finish_inference(job, self.request)
+        self.dispatch.remove(job.flow_id, self.request)
         self.current, self.request = None, None
         self.cancelling = False
 

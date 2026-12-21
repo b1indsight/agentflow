@@ -150,8 +150,8 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
             assert callbacks is not None
             # Ready permits the first heartbeats. Each installs its own route on arrival.
             await wait_until(lambda: not callbacks.recovery.pending())
-            assert {job_id for (job_id, token) in callbacks.dispatch.executions
-                    if callbacks.matches_current(job_id, token)} == initial
+            assert {entry.job_id for entry in callbacks.dispatch.executions()
+                    if callbacks.matches_current(entry.job_id, entry.token)} == initial
             assert all(journal_json(worker.executions[flow].state) == raw for flow, raw in before.items())
             for execution in worker.executions.values():
                 assert worker.receive(execution.state.assignment) is execution
@@ -177,7 +177,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
             assert replacement.workspace == stopped_job.workspace
             assert replacement.generation == stopped_job.generation + 1
             assert worker.executions[finished_job.required_flow_id].state.load().acknowledged
-            assert callbacks is not None and len(callbacks.dispatch.executions) == 2 * limit - 1
+            assert callbacks is not None and len(callbacks.dispatch.executions()) == 2 * limit - 1
         finally:
             await host_transport.close()
             outcomes = await asyncio.gather(host_task, worker_task, return_exceptions=True)

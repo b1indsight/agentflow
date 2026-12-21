@@ -206,13 +206,13 @@ async def test_history_revoked_while_waiting_to_send(store, prepared_initial, se
     from app.contracts.protocol.messages import parse_server_message
     from app.contracts.protocol.tools import FlowHistoryCall, FlowHistoryPage, FlowHistoryQuery
     from tests.wire import worker_message
-    from tests.worker_fixtures import server_callbacks
+    from tests.worker_fixtures import bind_recovered_job, server_callbacks
 
     flow, _, _, request, _ = prepared_initial
     runtime = server_runtime()
     worker = server_callbacks(runtime, "worker-a", "epoch")
     job = store.jobs.get_job(request.arguments.job_id)
-    entry = worker.dispatch.add(job)
+    entry = bind_recovered_job(worker, job)
     routes = runtime.create_flow_callbacks(worker)
     call = FlowHistoryCall(
         **call_header(), method="flow.read_flow_history",
@@ -234,7 +234,7 @@ async def test_history_revoked_while_waiting_to_send(store, prepared_initial, se
             reply = tasks.spawn(routes.on_history(call, worker_message(call, epoch="epoch")))
             await ready.wait()
             if race == "removed":
-                worker.dispatch.remove(entry)
+                worker.dispatch.remove(entry.flow_id, entry)
             else:
                 with store.transaction() as tx:
                     tx.lock_workflow(flow.id)

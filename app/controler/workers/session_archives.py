@@ -30,11 +30,11 @@ class SessionArchives:
             await self.finish(self.current, "worker session archive receipt timed out")
         if not self.ready() or self.current is not None:
             return
-        for job in self.store.pending(self.worker_id, occupied=self.queue.flows, limit=1):
+        for job in self.store.pending(self.worker_id, occupied=(flow for flow, _ in self.queue.heads()), limit=1):
             assert job.payload is not None
             request = FlowArchived(**call_header(), method="worker.flow_archived", **job.payload)
             self.current = SessionArchiveCall(job, request)
-            self.queue.add_session_archive(self.current)
+            self.queue.enqueue(self.current.request.flow_id, self.current)
 
     async def dispatch(self, entry: SessionArchiveCall) -> bool:
         if self.reply_deadline is not None:
@@ -58,6 +58,6 @@ class SessionArchives:
         self.remove(entry)
 
     def remove(self, entry: SessionArchiveCall) -> None:
-        self.queue.remove_session_archive(entry)
+        self.queue.remove(entry.request.flow_id, entry)
         self.current = None
         self.reply_deadline = None

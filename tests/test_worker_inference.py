@@ -298,7 +298,7 @@ async def test_inference_only_does_not_grant_full_host_access(monkeypatch):
 
 async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(store, server_runtime):
     from app.communication.dispatch import Dispatcher
-    from tests.worker_fixtures import server_callbacks
+    from tests.worker_fixtures import bind_recovered_job, server_callbacks
 
     runtime = server_runtime()
     callbacks = server_callbacks(runtime, "worker-a", "epoch")
@@ -314,7 +314,7 @@ async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(sto
     flow = store.flows.create_flow("owner/repo", 8, 42)
     coding = enqueue_job(store, flow.id, JobKind.CODING)
     # A recovered execution occupies the Flow while inference waits for final acceptance.
-    callbacks.dispatch.add(coding.model_copy(update={"assignment_token": "coding-token"}))
+    bind_recovered_job(callbacks, coding.model_copy(update={"assignment_token": "coding-token"}))
     queued = store.inference.enqueue_inference(request(), flow_id=flow.id)
     await routes.prepare()
     await callbacks.poll()
@@ -348,7 +348,7 @@ async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(sto
     assert callbacks.inference_slot.current.id == other.id
     assert store.jobs.get_job(queued.id).state is JobState.FAILED
     assert callbacks._send.await_count == 1
-    assert len(callbacks.dispatch.flows[flow.id]) == 1
+    assert len(callbacks.dispatch.entries(flow.id)) == 1
 
 
 

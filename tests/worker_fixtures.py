@@ -17,9 +17,10 @@ from app.contracts.protocol.execution import RecoveryDescriptor
 from app.contracts.protocol.messages import Register
 from app.contracts.validation import parse_worker_input
 from app.controler.workers.callbacks import ServerCallbacks
+from app.controler.workers.dispatch_queue import Execution
 from app.controler.workers.transport import control_ack, serve_worker
 from app.domain.inference_models import InferenceCapability, InferenceOutput
-from app.domain.models import WorkspaceInventory
+from app.domain.models import Job, WorkspaceInventory
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.runtime import WebSocketTransport, WorkerRuntime
@@ -153,6 +154,14 @@ async def serve_socket(
     await serve_worker(
         socket, serve=handler.serve_worker_session, authenticate={token: resolved}.get
     )
+
+
+def bind_recovered_job(callbacks: ServerCallbacks, job: Job) -> Execution:
+    """Install already-dispatched work without scheduling a new worker.execute."""
+    assert job.assignment_token is not None
+    entry = callbacks.dispatch.ensure(job.required_flow_id, job.id, job.assignment_token)
+    entry.bind(job)
+    return entry
 
 
 def server_callbacks(runtime, worker_id, epoch):
