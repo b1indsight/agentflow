@@ -370,7 +370,8 @@ class WorkerExecutor:
                      "Ordinary push to the existing PR branch if needed; no change is acceptable.")
             prompt = add_backend_instructions(
                 task.task_content, f"\n\n{rules} Target PR #{task.pr_number}, branch {task.branch}. "
-                "To pause this turn call flow.request_user_input. Return the requested JSON schema.",
+                "To pause return finish with message and notify (null inherits, [] suppresses) and input_request=null. "
+                "Otherwise return finish=null. Return the requested JSON schema.",
             )
         elif task.resume_session_id:
             prompt = build_resume_prompt(task.task_content, task.branch)
@@ -423,13 +424,17 @@ class WorkerExecutor:
                         return _vcs_failure(
                             session_id, run.last_message, "session", "resume returned a different session",
                         )
-                    expired = (bool(session_id) and answer_sha is None and mcp.input_request is None
+                    try:
+                        output = CodingOutput.model_validate_json(run.last_message) if not run.exit_code else None
+                    except ValidationError:
+                        output = None
+                    expired = (bool(session_id) and answer_sha is None and not (output and output.finish)
                                and capability.expires_at <= utcnow())
                     if expired:
                         capability = await self._credentials(capability, task.repo, assignment)
                         context = replace(context, github=capability)
                         mcp.vcs_context = vcs_context = replace(vcs_context, push_token=capability)
-                    result = await self._turn_result(task, run, vcs_context, mcp, answer_sha)
+                    result = await self._turn_result(task, run, vcs_context, mcp, answer_sha, output)
                     # Verification awaits subprocesses; check authority before accepting or resuming.
                     if self.state.assignment is not assignment:
                         raise VcsVerificationError("binding", "assignment changed during completion checks")
@@ -440,7 +445,7 @@ class WorkerExecutor:
                                 f"\n\nCorrection attempts: {corrections}/{CORRECTION_LIMIT}"
                             )
                         return result
-                    if expired and mcp.last_result is None and mcp.input_request is None:
+                    if expired and mcp.last_result is None:
                         correction = PUSH_RENEWED
                     elif task.pr_number is not None:
                         correction = (f"Completion check failed: {coding_failure_status(result)}. Continue in this session. "
@@ -475,7 +480,7 @@ class WorkerExecutor:
 
     async def _turn_result(
         self, task: CodingTask, run: CodingExecutionResult, vcs_context: VcsExecutionContext,
-        mcp: WorkerMCP, answer_sha: str | None,
+        mcp: WorkerMCP, answer_sha: str | None, output: CodingOutput | None,
     ) -> CodingResult:
         """Verify only the action authorized for this turn before accepting its receipt."""
         result = CodingResult(session_id=run.session_id, last_message=run.last_message, exit_code=run.exit_code)
@@ -486,14 +491,17 @@ class WorkerExecutor:
         try:
             if not run.session_id:
                 raise VcsVerificationError("session", "missing coding session")
-            output = CodingOutput.model_validate_json(run.last_message)
-            if task.pr_number is None and mcp.input_request is None and mcp.last_result is None:
-                raise VcsVerificationError("delivery", "completion tool required")
+            if output is None:
+                return _vcs_failure(run.session_id, run.last_message, "result", "invalid coding output")
+            if output.finish and mcp.last_result:
+                raise VcsVerificationError("delivery", "finish conflicts with open_pr")
+            if task.pr_number is None and output.finish is None and mcp.last_result is None:
+                raise VcsVerificationError("delivery", "finish or open_pr required")
             if answer_sha is not None:
                 if await local_commit(vcs_context.repo_path) != answer_sha:
                     raise VcsVerificationError("commit", "answer changed the local commit")
                 result.commit_sha = answer_sha
-            elif mcp.input_request is None:
+            elif output.finish is None:
                 backend = self.state.coding_vcs(task.attempt_id)
                 if backend is None:
                     if mcp.last_vcs_outcome is not None:
@@ -511,7 +519,7 @@ class WorkerExecutor:
                 result.branch, result.commit_sha, result.remote_sha = outcome.branch, outcome.commit_sha, outcome.remote_sha
             result.output = output
             result.delivery_receipt = mcp.last_result
-            result.input_request = mcp.input_request
+            result.input_request = output.finish.message if output.finish else None
         except ValidationError:
             return _vcs_failure(run.session_id, run.last_message, "result", "invalid coding output")
         except VcsVerificationError as error:
@@ -527,6 +535,9 @@ def _write_output_schema(model: type[CodingOutput]) -> Path:
     ) as output:
         schema = model.model_json_schema()
         schema["required"] = list(schema["properties"])
+        for definition in schema.get("$defs", {}).values():
+            if "properties" in definition:
+                definition["required"] = list(definition["properties"])
         json.dump(schema, output)
         return Path(output.name)
 

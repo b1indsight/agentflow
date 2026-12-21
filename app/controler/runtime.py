@@ -270,7 +270,7 @@ class ServerRuntime:
                 logger.exception("result recovery sweep failed; retrying next sweep")
 
     def _settle_reviews(self) -> None:
-        self.service.dispatch_pending_inputs()
+        self.service.dispatch_pending_inputs(owner=self.access.owner_ref)
         self.reviews.claim_due()
 
         if self._triage_task is None or self._triage_task.done():

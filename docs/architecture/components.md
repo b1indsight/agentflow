@@ -197,3 +197,7 @@ Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.
 协议 v61 下，同一 GitHub App 安装内的同仓读取沿用原规则。跨仓读取还需同时满足 [Controller 的单向配置](../../app/controler/config.py)和目标当前轮次的授权。仅原 Flow 的当前编码任务能调用 `flow.share_file`。控制端在事务内锁定源和目标 Flow，核实文件归属，以引用和目标 Flow 为键在 `worker_file_grants` 中记录目标仓库和 Attempt。撤销只删除该目标的授权。升级时创建空表，原有文件不会自动开放跨仓权限。
 
 `flow.read_file` 不要求源任务正在执行。控制端在请求前和发送回复前检查调用分配、源 Attempt 和工作区代次。它通过原连接的 `worker.file_read` 取回当前字节，不写入持久层。同机请求也在 Session 串行回调之外等待源 Worker。源端比对本地登记和工作区库存，接收端在自己的工作区创建新文件。见[操作演练](../feature-walkthroughs/README.md#把一份报告交给另一台-worker)。
+
+## 编码结果如何唤醒 Flow
+
+协议 v62 的 [Worker](../../app/worker/execution/executor.py) 从最终 JSON 读取 finish，和 open_pr 互斥。[分配存储](../../app/persistence/assignments.py) 在接收有效回执时按冻结的任务来源解析接收方，固定目标 Attempt。[结果处理](../../app/controler/workflow/results.py) 在提交成功结果的事务里写入[逐目标投递记录](../../app/persistence/notifications.py)。[调度服务](../../app/controler/workflow/service.py) 在后续扫描中发布控制台活动或追加编码指令，复用现有分配、会话和工作区。接收方看见的来源始终由 Controller 从发送作业构造。身份本身不授权文件访问。

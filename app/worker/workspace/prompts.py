@@ -22,8 +22,10 @@ from app.worker.workspace.vcs import VcsExecutionContext
 _INITIAL_START = "# VCS guidance\n"
 _TASK_SEPARATOR = "\n\n# Task\n"
 _COMPLETION_GUIDANCE = (
-    "Use one completion tool. For answers, investigation, or waiting for approval without delivery, "
-    "call flow.request_user_input even if no reply is needed. Returning input_request in JSON alone "
+    "To wait or answer without delivery, return finish with message and notify in final JSON, "
+    "and input_request=null. notify=null inherits task defaults, [] sends nothing, "
+    "and [source] with the actual identity replies to the sender. Otherwise set finish=null. "
+    "Returning input_request alone "
     "does not pause the turn. For authorized delivery, call flow.open_pr after committing and pushing."
 )
 _DELIVERY_SCOPE = (
@@ -63,12 +65,11 @@ def build_initial_correction_prompt(
     """Give the original session a completion failure without rebasing its acceptance criteria."""
     delivery_instruction = (
         f"flow.open_pr already confirmed delivery at {delivery.head_sha}. Keep that head and receipt. "
-        "Do not push or call flow.open_pr again. Correct the output or restore local state to that "
+        "Set finish=null. Do not push or call flow.open_pr again. Correct the output or restore local state to that "
         "delivery. If the remote has changed, report the blocker without overwriting it."
         if delivery is not None else
         "No successful flow.open_pr receipt was received. Inspect earlier tool results and verify "
-        "any uncertain side effects before retrying them. If request_user_input already "
-        "succeeded, keep that choice and correct the final result. Otherwise, "
+        "any uncertain side effects before retrying them. Then "
         f"complete the turn as follows. {_COMPLETION_GUIDANCE}"
     )
     return "\n\n".join([

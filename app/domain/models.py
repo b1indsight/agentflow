@@ -32,6 +32,7 @@ from app.domain.attempts import (  # noqa: F401 -- public model imports
     FlowDelivery,
 )
 from app.domain.delivery_models import DeliveryReceipt
+from app.domain.identity import IdentityRef
 from app.domain.inference_models import FailureCode, InferenceCapability, InferenceJob
 from app.domain.jobs import CodingPurpose, JobKind, JobState
 from app.github.apps import PushCapability
@@ -463,6 +464,19 @@ class DeferredComment(FeedbackRef):
     reason: str
 
 
+class TurnFinish(BaseModel):
+    """End this turn without a PR. Null recipients inherit the task defaults."""
+
+    model_config = ConfigDict(extra="forbid")
+    message: str = Field(min_length=1, max_length=4000)
+    notify: list[IdentityRef] | None = None
+
+    @field_validator("message", mode="before")
+    @classmethod
+    def trim_message(cls, value: object) -> object:
+        return value.strip() if isinstance(value, str) else value
+
+
 class CodingOutput(BaseModel):
     """Agent-authored outcome for one coding turn."""
 
@@ -472,3 +486,10 @@ class CodingOutput(BaseModel):
     addressed: list[AddressedComment]
     deferred: list[DeferredComment]
     input_request: str | None = Field(default=None, min_length=1, max_length=4000)
+    finish: TurnFinish | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @model_validator(mode="after")
+    def validate_finish(self) -> CodingOutput:
+        if self.finish and self.input_request:
+            raise ValueError("Put questions in finish.message when ending a turn")
+        return self

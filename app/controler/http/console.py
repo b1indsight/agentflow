@@ -454,6 +454,7 @@ async def input_image(
 
 @router.get("/flows/{flow_id}/activity", response_model=ActivityPage)
 async def activity(
+    request: Request,
     runtime: Runtime,
     flow_id: FlowId,
     backward: bool = False,
@@ -466,10 +467,14 @@ async def activity(
 ) -> ActivityPage:
     if refresh:
         await runtime.console.db(partial(runtime.console_store.request_sync, flow_id, active_only=False))
-    return await runtime.console.db(partial(
+    page = await runtime.console.db(partial(
         ActivityStore(runtime.database).page, flow_id,
         backward=backward, cursor=cursor, snapshot=snapshot, since=since, parent=parent, limit=limit,
     ))
+    for item in page.items:
+        if item.source == "workflow_result" and item.metadata.get("recipient") == f"user:{request.state.owner_sub}":
+            item.title = "给你的结果"
+    return page
 
 
 @router.get("/flows/{flow_id}/activity/versions", response_model=ActivityPage)

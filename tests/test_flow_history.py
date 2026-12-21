@@ -39,7 +39,7 @@ print('{{"type":"thread.st', end='', flush=True)
 wait('announce')
 print('arted","thread_id":"{SESSION}"}}', flush=True)
 wait('release')
-Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(dict(summary='done', addressed=[], deferred=[])))
+Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(dict(summary='done', addressed=[], deferred=[], finish=dict(message='Ready', notify=[(root / 'release').read_text()]))))
 """)
     cli.chmod(0o700)
     monkeypatch.setattr("app.worker.agents.codex.CODEX_BIN", str(cli))
@@ -140,8 +140,7 @@ Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(dict(summary='don
         assert activity() == before
         assert store.attempts.get_current_attempt(target).codex_session_id is None
         assert store.jobs.get_job(job.id).state == JobState.RUNNING
-        await call_mcp(client, original, "request_user_input", message="Ready")
-        (tmp_path / "release").touch()
+        (tmp_path / "release").write_text(f"flow:{other.id}")
         await wait_until(lambda: store.jobs.get_job(job.id).result_applied_at is not None)
         assert store.jobs.get_job(job.id).state == JobState.DONE
         assert store.attempts.get_current_attempt(target).codex_session_id == SESSION
@@ -150,6 +149,12 @@ Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(dict(summary='don
         if echoed not in path.read_text():
             pytest.fail("The original rollout was modified")
         assert contexts.empty()
+        # Explicit delivery to the live reader must queue without interrupting its MCP session.
+        server.service.dispatch_pending_inputs()
+        server.service.dispatch_pending_inputs()
+        reply, = [j for j in store.jobs.list_jobs(other.id) if (j.payload or {}).get("awaiting_turn")]
+        assert reply.payload["turn"]["source"] == f"flow:{target.id}"
+        assert "Ready" in reply.payload["instruction"]
         if separate:
             assert (await read(cursor=delta["next_cursor"]))["items"][0]["text"] == "Checked"
             path.write_text("")

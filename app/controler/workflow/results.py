@@ -63,6 +63,7 @@ from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
+from app.persistence.notifications import NotificationStore
 from app.persistence.results import ResultStore, ToolCallStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.session_archives import SessionArchiveStore
@@ -445,6 +446,17 @@ class ResultApplication:
         if error := observed_session_error(job, message):
             # Do not construct a RunUpdate: even a failed result can otherwise install a session.
             return failed_plan(base, error)
+        if isinstance(result, CodingResult) and result.output and result.output.finish:
+            finish = result.output.finish
+            if result.input_request != finish.message or result.delivery_receipt:
+                return failed_plan(base, "finish conflicts with the coding receipt")
+            recipients = (job.payload or {}).get("notification_targets", {})
+            if job.coding_purpose != "code" and any(ref.startswith("flow:") for ref in recipients):
+                return failed_plan(base, "read-only assignments cannot delegate")
+            base = base.model_copy(update={
+                "finish_summary": result.output.summary,
+                "recipients": recipients,
+            })
         if isinstance(result, CodingResult) and not job.continues_pr:
             return initial_plan(
                 base, flow, job, attempt, result, tool_calls=ToolCallStore(tx),
@@ -526,6 +538,7 @@ class ResultApplication:
             if current is None or current.version != plan.delivery.version:
                 raise ResultPending("delivery version changed before result commit")
             if plan.input_request is not None:
+                NotificationStore(tx).record(plan)
                 current.state = plan.delivery.state
                 current.head_sha = plan.delivery.head_sha
                 current.version += 1
@@ -533,7 +546,9 @@ class ResultApplication:
                 now = tx.now()
                 ActivityStore(tx).append(flow.id, Observation(
                     key=f"workflow_result:{job.id}", source="workflow_result", kind="message",
-                    attempt_id=job.attempt_id, author="Agent", title="待处理", body=plan.input_request,
+                    attempt_id=job.attempt_id, author="Agent", title="待处理",
+                    body=(f"{plan.input_request}\n\n{plan.finish_summary}"
+                          if plan.finish_summary else plan.input_request),
                     occurred_at=now, updated_at=now, metadata={"job_id": job.id},
                 ))
             elif plan.pr_turn is not None:

@@ -219,10 +219,11 @@ class JobStore(Repository):
             " AND f.archive_reason IS NULL ORDER BY j.flow_id"
         )]
 
-    def next_pending_turn(self, attempt_id: int) -> Job | None:
+    def next_pending_turn(self, attempt_id: int, *, owner_only: bool = False) -> Job | None:
         return self._db.one(
             "SELECT * FROM jobs WHERE attempt_id=%s AND state='queued' AND payload ? 'awaiting_turn'"
-            " ORDER BY id LIMIT 1 FOR UPDATE", (attempt_id,), model=Job,
+            " AND (NOT %s OR starts_with(payload->'turn'->>'source','user:'))"
+            " ORDER BY id LIMIT 1 FOR UPDATE", (attempt_id, owner_only), model=Job,
         )
 
     def activate_turn(self, flow: Flow, job: Job, payload: dict) -> None:

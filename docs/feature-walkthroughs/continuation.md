@@ -100,3 +100,7 @@ if (await appendOnce(message) === 200) {
 5. 超时或 `unknown` 时停止后续写入。已有未决记录时，同一 Attempt 用相同参数再次调用只核验远端。若提示 `target_mismatch` 或一直无法核实，保留现场并人工核查。不能直接推送、自动回滚或绕过 CI。
 
 [协议用例](../../tests/test_protocol.py)验证两个入口拒绝混用参数，[Worker 用例](../../tests/test_worker_tools.py)验证查询不会妨碍暂停。[Controller 用例](../../tests/test_pr_merges.py)覆盖授权、外部合并和并发请求。[端到端用例](../../tests/test_remote_e2e.py)覆盖保留已有文件、Agent 手动同步和交付。
+
+## 回复当前发起方
+
+让 C 委派 B。B 将本轮 source 的值填入 finish.notify 数组，可同时加入已验证用户。省略或 null 继承本轮默认列表，空列表取消通知。检查 B 的活动与 C 的指令队列。即使 A 创建了 B，也只有明确列出的接收方收到结果。C 正忙时保留当前任务，空闲后按序执行，收到的任务默认不再通知。见[同机与跨 Worker 测试](../../tests/test_flow_history.py)和[混合投递测试](../../tests/test_revision_recovery.py)。

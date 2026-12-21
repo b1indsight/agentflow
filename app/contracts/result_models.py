@@ -105,6 +105,8 @@ class ResultPlan(FrozenModel):
     run: RunUpdate | None = None
     delivery: FlowDelivery | None = None
     input_request: str | None = None
+    finish_summary: str | None = None
+    recipients: dict[str, int | None] = Field(default_factory=dict)
     pr_turn: CodingResult | None = None
     addressed_sha: str | None = None
     archive: ArchiveResult | None = None  # Read-only pre-v53 result plans.

@@ -477,12 +477,13 @@ async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeyp
         response.raise_for_status()
 
     async def pause(context):
-        async with httpx.AsyncClient(trust_env=False) as client:
-            await call_mcp(client, context, "request_user_input", message="Waiting for verification")
         if next_action == "early_input":
             # A delegated result can arrive through the input queue before the worker's terminal.
             await submit_input()
-        return await deliver(None)
+        return models.CodingExecutionResult("session-1", models.CodingOutput(
+            summary="initial done", addressed=[], deferred=[],
+            finish=models.TurnFinish(message="Waiting for verification", notify=["user:owner-id"]),
+        ).model_dump_json(), 0)
 
     async def resume(session_id, prompt, *, cwd, output_schema, context):
         assert session_id == "session-1" and "Verification passed" in prompt
@@ -504,7 +505,13 @@ async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeyp
         assert store.jobs.get_job(job.id).state is models.JobState.DONE
         assert store.flows.get_flow(flow.id).state is models.FlowState.REVIEW and not github.opened
         assert ConsoleStore(store.database).detail(flow.id).action == "awaiting_input"
-        assert any(item.body == "Waiting for verification" for item in ActivityStore(store.database).page(flow.id).items)
+        assert any(item.body == "Waiting for verification\n\ninitial done" for item in ActivityStore(store.database).page(flow.id).items)
+        if next_action != "early_input":
+            server.service.dispatch_pending_inputs(owner="user:owner-id")
+            for sub in ("owner-id", "other"):
+                page = await console.get(f"/api/flows/{flow.id}/activity", headers=issuer.headers(sub=sub))
+                page.raise_for_status()
+                assert any(i["title"] == "给你的结果" for i in page.json()["items"]) == (sub == "owner-id")
         if next_action not in {"succeeded", "abandoned"}:
             if next_action != "early_input":
                 # A failed continuation can leave these changes in the original workspace.

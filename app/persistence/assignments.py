@@ -15,6 +15,7 @@ from loguru import logger
 from psycopg.types.json import Jsonb
 
 from app.contracts.protocol.execution import (
+    CodingResult,
     Failed,
     Succeeded,
     TerminalPayload,
@@ -57,6 +58,7 @@ from app.persistence.jobs import (
     WRITABLE_JOB_SQL,
     JobStore,
 )
+from app.persistence.notifications import NotificationStore
 from app.persistence.results import RESOURCE_JOB_SQL
 from app.persistence.reviews import ReviewStore
 from app.persistence.stops import StopStore
@@ -533,6 +535,18 @@ class AssignmentStore(Repository):
                 return "rejected"
             if not AssignmentStore(tx).assignment_active(job_id, worker_id, token, connection_epoch):
                 return "rejected"
+            if (isinstance(terminal, Succeeded) and isinstance(terminal.result, CodingResult)
+                    and terminal.result.output and terminal.result.output.finish):
+                if not row.started_at or StopStore(tx).has_pending(row.required_flow_id):
+                    return "rejected"
+                task = JobStore.frozen_coding(row)
+                notify = terminal.result.output.finish.notify
+                if notify is None:
+                    notify = task.turn.notify if task.turn else []
+                # Pin non-source recipients at receipt, before delayed result processing.
+                targets = NotificationStore(tx).targets(notify, task.turn)
+                tx.exec("UPDATE jobs SET payload=payload || %s WHERE id=%s",
+                        (Jsonb({"notification_targets": targets}), job_id))
             stored = tx.exec(
                 "UPDATE jobs SET result_payload=%s, result_digest=%s, result_received_at=%s, updated_at=%s"
                 " WHERE id=%s AND state=%s",

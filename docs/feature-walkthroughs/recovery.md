@@ -135,3 +135,7 @@ uv run pytest -q -rs tests/test_cancel_drain.py tests/test_stop_protocol.py test
 ## 历史依据
 
 [重写前的说明](https://github.com/b1indsight/agentflow/blob/870a9bf35d6f2f4883f3f31d0f88108d96477d3b/docs/feature-walkthroughs/recovery.md)
+
+## 结果已保存但未送达
+
+按接收方检查发送 Flow 的活动。暂时入队失败会退避重试，最多五次。原 Attempt 已结束或无法确认用户身份时保留结果并显示未送达。Controller 重启后继续消费待投递记录，不必重新执行发送任务。系统异常仍需用户显式恢复，Agent 的排队指令无法解除阻塞。[恢复测试](../../tests/test_revision_recovery.py)

@@ -57,7 +57,7 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
         assert notified.status_code == 202 and not notified.content
         listed = (await client.post(server.url, headers=headers, json=request)).json()
         assert {item["name"] for item in listed["result"]["tools"]} == {
-            "open_pr", "request_user_input", "search_flows", "read_flow_history", "register_file", "read_file", "share_file",
+            "open_pr", "search_flows", "read_flow_history", "register_file", "read_file", "share_file",
             "create_flow", "fork_flow", "send_coding_command",
             "get_flow_info", "merge_pr",
         }
@@ -111,7 +111,7 @@ async def test_pr_revision_can_delegate_without_reopening_pr(tmp_path):
     server = mcp.WorkerMCP(caller, context, allow_open_pr=False)
     listed = await server._dispatch({"method": "tools/list"})
     assert {tool["name"] for tool in listed["tools"]} == {
-        "request_user_input", "read_flow_history", "register_file", "read_file", "share_file",
+        "read_flow_history", "register_file", "read_file", "share_file",
         "create_flow", "fork_flow", "send_coding_command",
         "get_flow_info", "merge_pr",
     }
@@ -186,12 +186,13 @@ async def test_flow_info_does_not_hold_up_completion(tmp_path):
     try:
         await asyncio.wait_for(started.wait(), 2)
         assert not server._delivery_lock.locked()
-        await server._dispatch({"method": "tools/call", "params": {
-            "name": "request_user_input", "arguments": {"message": "pause"},
-        }})
+        with pytest.raises(ValueError, match="unknown"):
+            await server._dispatch({"method": "tools/call", "params": {
+                "name": "request_user_input", "arguments": {"message": "pause"},
+            }})
+        server.last_result = SimpleNamespace()
     finally:
         release.set()
         await asyncio.gather(lookup, return_exceptions=True)
-    assert server.input_request == "pause"
     with pytest.raises(ValueError, match="completion"):
         await lookup
