@@ -111,8 +111,27 @@ class ForkFlowCall(_ExecutionCall):
     command: ForkFlow
 
 
-type FlowCommandOutcome = int | list[HistoryItem]
-type FlowCommand = CreateFlow | SendCodingCommand | ForkFlow
+class ConfirmCompletion(ProtocolModel):
+    flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+
+    def to_call(self, identity: ExecutionIdentity) -> ConfirmCompletionCall:
+        return ConfirmCompletionCall(**call_header(), method="flow.confirm_completion", arguments=identity, command=self)
+
+
+class ConfirmCompletionCall(_ExecutionCall):
+    method: Literal["flow.confirm_completion"]
+    arguments: ExecutionIdentity
+    command: ConfirmCompletion
+
+
+class CompletionReceipt(ProtocolModel):
+    flow_id: int
+    status: Literal["waiting", "archived"]
+    remaining: int = Field(ge=0)
+
+
+type FlowCommandOutcome = int | list[HistoryItem] | CompletionReceipt
+type FlowCommand = CreateFlow | SendCodingCommand | ConfirmCompletion | ForkFlow
 
 
 FLOW_COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
@@ -127,6 +146,11 @@ FLOW_COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
             "Use through for an inclusive literal excerpt. If ambiguous, ask the user "
             "to choose, then replace through with through_item_id. A unique selection waits for creation and returns flow_id."
         ),
+    ),
+    "confirm_completion": (
+        ConfirmCompletion,
+        ("Accept all no-PR results activated for this creator from a direct child. "
+         "Only archived means complete. waiting preserves outstanding results and work."),
     ),
     "send_coding_command": (
         SendCodingCommand,
@@ -157,7 +181,7 @@ class SendCodingCommandCall(_ExecutionCall):
     command: SendCodingCommand
 
 
-type FlowCommandCall = CreateFlowCall | SendCodingCommandCall | ForkFlowCall
+type FlowCommandCall = CreateFlowCall | SendCodingCommandCall | ConfirmCompletionCall | ForkFlowCall
 
 
 class RegisterFile(ProtocolModel):
@@ -223,7 +247,8 @@ type FlowCall = ShareFileCall | RegisterFileCall | ReadFileCall | FlowCommandCal
 
 
 class FlowCommandResult(ToolResult):
-    method: Literal["flow.create_flow", "flow.send_coding_command", "flow.fork_flow"]
+    method: Literal["flow.create_flow", "flow.send_coding_command", "flow.fork_flow", "flow.confirm_completion"]
+    completion: CompletionReceipt | None = Field(default=None, exclude_if=lambda value: value is None)
     flow_id: int | None = None
     candidates: list[HistoryItem] | None = Field(
         default=None, min_length=2, max_length=100, exclude_if=lambda value: value is None,
@@ -232,8 +257,10 @@ class FlowCommandResult(ToolResult):
 
     @model_validator(mode="after")
     def _check_result(self) -> FlowCommandResult:
-        if sum(value is not None for value in (self.flow_id, self.candidates, self.error)) != 1:
-            raise ValueError("flow command requires exactly one of flow_id, candidates or error")
+        if sum(value is not None for value in (self.flow_id, self.candidates, self.completion, self.error)) != 1:
+            raise ValueError("flow command requires exactly one outcome")
+        if self.error is None and (self.completion is not None) != (self.method == "flow.confirm_completion"):
+            raise ValueError("completion receipt requires a confirmation call")
         if self.candidates is not None and self.method != "flow.fork_flow":
             raise ValueError("only fork can return conversation matches")
         return self

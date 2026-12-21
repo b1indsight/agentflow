@@ -80,7 +80,6 @@ class ServerRuntime:
         )
         self.flow_scheduler = FlowSchedulingService(database, github)
         self.console_store = ConsoleStore(database, baseline_failures=self.flow_scheduler.baseline_failures)
-        self.tools = FlowToolService(github, database=database, console=self.console_store)
         self.gateway = Gateway[WorkerMessageUnion, ServerMessageUnion]()
         self.worker_sessions: dict[ServerCallbacks, WorkerSkillSync] = {}
         conversations = ConversationBroker(self.gateway)
@@ -96,6 +95,7 @@ class ServerRuntime:
             plugins,
             database=database,
         )
+        self.tools = FlowToolService(github, database=database, console=self.console_store, control=self.service)
         self.conversations = ConversationService(conversations, database=database)
         self.files = FileService(self.gateway, database=database, rules=settings.file_share_rules)
         self.console = ConsoleSynchronizer(github, self.conversations, database=database)
