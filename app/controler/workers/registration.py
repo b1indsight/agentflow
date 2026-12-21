@@ -3,7 +3,7 @@
 from app.communication.server_protocol import ProtocolViolation
 from app.contracts.protocol.messages import InventoryPage, Register
 from app.domain.models import WorkspaceInventory
-from app.persistence.workers import WorkerStore
+from app.persistence.workers import InventoryConflict, WorkerStore
 
 
 class WorkerRegistration:
@@ -12,6 +12,7 @@ class WorkerRegistration:
     def __init__(self, worker_id: str, register: Register, epoch: str, workers: WorkerStore) -> None:
         self.workers = workers
         self.worker_id, self.register, self.epoch = worker_id, register, epoch
+        self._inventory: list[WorkspaceInventory] = []
         self._seen_workspaces: set[str] = set()
         self._seen_recoveries: set[int] = set()
         self.ready = False
@@ -37,7 +38,7 @@ class WorkerRegistration:
             if item.workspace in self._seen_workspaces:
                 raise ProtocolViolation("duplicate workspace in registration")
             self._seen_workspaces.add(item.workspace)
-            self._report_workspace(item)
+            self._inventory.append(item)
 
         for recovery in page.recoveries:
             if recovery.job_id in self._seen_recoveries:
@@ -47,6 +48,12 @@ class WorkerRegistration:
     def validate_inventory(self) -> None:
         if self.register.workspace not in self._seen_workspaces:
             raise ProtocolViolation("default inference workspace was not reported")
+
+        try:
+            self.workers.report_inventory(self.worker_id, self.epoch, self._inventory)
+        except InventoryConflict as exc:
+            raise ProtocolViolation(str(exc)) from exc
+        self._inventory.clear()
 
     def mark_ready(self) -> None:
         if not self.workers.worker_ready(self.worker_id, self.epoch, self.register.inference):

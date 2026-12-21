@@ -37,10 +37,10 @@ class WorkspaceProvisioning:
                 self._finish_provision(call, "timeout", retryable=True)
         if len(self.pending) >= MAX_PAYLOAD_ITEMS:
             return
-        for repository in self.assignments.workspace_demand(self.worker_id, self.epoch):
+        for repository, target in self.assignments.workspace_demand(self.worker_id, self.epoch).items():
             if repository in self.pending or now < self.retry_at.get(repository, 0):
                 continue
-            call = RepositoryDemand(**call_header(), method="worker.provision", repository=repository)
+            call = RepositoryDemand(**call_header(), method="worker.provision", repository=repository, target_count=target)
             self.pending[repository] = call, now + self.timeout
             self.routes.expect_reply(
                 call, ProvisionResult, partial(self.on_provisioned, call),

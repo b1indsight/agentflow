@@ -8,10 +8,14 @@ from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 
-from app.contracts.protocol.common import PROTOCOL_VERSION
+from app.communication.server_protocol import ProtocolViolation
+from app.contracts.protocol.common import PROTOCOL_VERSION, message_header
 from app.contracts.protocol.execution import ExecutionStopped, Failed
+from app.contracts.protocol.messages import InventoryPage, Register
+from app.controler.workers.registration import WorkerRegistration
 from app.domain import inference_models, models
 from app.domain.flow_policy import FlowEvent
+from app.persistence.console import ConsoleStore
 from app.persistence.database import required
 from app.persistence.store import Store
 from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec
@@ -66,7 +70,7 @@ def finish(store: Store, job: models.Job) -> None:
 def test_demand_never_claims_without_registered_inventory(store: Store) -> None:
     connect(store, "a", 3)
     job = queued(store)
-    assert store.assignments.workspace_demand("a", "epoch") == ["owner/repo"]
+    assert store.assignments.workspace_demand("a", "epoch") == {"owner/repo": 3}
     assert store.assignments.assign_job("a", "none", "epoch") is None
     assert required(store.jobs.get_job(job.id)).state is models.JobState.QUEUED
     assert store.flows.get_flow_execution(job.required_flow_id) is None
@@ -87,13 +91,16 @@ def test_agent_capability_filters_provisioning_and_claims(store: Store) -> None:
         provision(store, worker, epoch=epoch)
     explicit = store.flows.create_flow("owner/repo", 1, None, coding_agent="amp")
     enqueue_job(store, explicit.id, models.JobKind.INITIAL)
+    status = store.assignments.scheduling_status([explicit.id])[explicit.id]
+    assert status.summary.state == "unschedulable"
+    assert status.summary.reason == "no_eligible_worker"
     for worker, epoch in (("a", "new"), ("legacy", "epoch")):
         assert not store.assignments.workspace_demand(worker, epoch)
         assert store.assignments.assign_job(worker, "no-match", epoch) is None
     queued(store, issue=2)
     assert not store.assignments.workspace_demand("a", "new")
     assert store.assignments.assign_job("a", "revoked-default", "new") is None
-    assert store.assignments.workspace_demand("legacy", "epoch") == ["owner/repo"]
+    assert store.assignments.workspace_demand("legacy", "epoch") == {"owner/repo": 2}
     ordinary = claim(store, "legacy")
     assert required(store.attempts.get_attempt(required(ordinary.attempt_id))).coding_agent == "codex"
     connect(store, "a", epoch="restored", allowed=["codex", "amp"])
@@ -139,7 +146,7 @@ def test_worker_specific_limits_and_cross_repository_capacity(store: Store) -> N
     assert store.assignments.assign_job("a", "full", "epoch") is None
     assert store.assignments.assign_job("b", "full", "epoch") is None
     other = queued(store, 1, "owner/other")
-    assert store.assignments.workspace_demand("a", "epoch") == ["owner/other"]
+    assert store.assignments.workspace_demand("a", "epoch") == {"owner/other": 3}
     provision(store, "a", repo="owner/other")
     assert claim(store, "a", "other").id == other.id
     assert len(store.workers.list_workers()) == 2
@@ -190,10 +197,7 @@ def test_lowered_limit_retains_bound_work_without_filling_old_idle_slots(store: 
     finish(store, first)
     revision = enqueue_job(store, first.required_flow_id, models.JobKind.CODING)
     connect(store, "a", 1, epoch="new")
-    for item in items:
-        if item.workspace == first.workspace:
-            item = item.model_copy(update={"flow_id": first.flow_id})
-        assert store.workers.report_workspace("a", "new", item)
+    store.workers.report_inventory("a", "new", items)
     assert claim(store, "a", "revision", "new").id == revision.id
     assert store.assignments.assign_job("a", "over-limit", "new") is None
 
@@ -262,8 +266,12 @@ def test_terminal_commit_reuses_binding_without_ack_and_preserves_drain(store: S
     queued(store)
     job = claim(store)
     next_job = enqueue_job(store, job.required_flow_id, models.JobKind.CODING)
+    status = store.assignments.scheduling_status([job.required_flow_id])[job.required_flow_id]
+    assert status.summary.reason == "prior_job"
+    assert not store.assignments.workspace_demand("a", "epoch")
     assert store.assignments.assign_job("a", "too-soon", "epoch") is None
     finish(store, job)
+    assert store.assignments.scheduling_status([job.required_flow_id])[job.required_flow_id].summary.state == "ready"
     queued(store, 2)
     store.workers.drain("a", True)
     revision = claim(store, "a", "revision")
@@ -345,7 +353,17 @@ def test_release_advances_once_and_reconnect_accepts_lower_inventory_without_rev
     assert not store.workers.report_workspace("a", "new", item.model_copy(update={"generation": 3}))
     assert not store.workers.report_workspace("a", "new", item.model_copy(update={"repository": "owner/other"}))
     queued(store, 2)
-    assert claim(store, token="new-generation", epoch="new").generation == 2
+    reused = claim(store, token="new-generation", epoch="new")
+    assert reused.generation == 2
+    assert store.assignments.finish_assignment(reused.id, "a", "new-generation", models.JobState.DONE, "new")
+    flow_id = reused.required_flow_id
+    continuation = enqueue_job(store, flow_id, models.JobKind.CODING)
+    connect(store, "a", epoch="restored")
+    assert store.workers.report_workspace("a", "restored", item)
+    assert store.assignments.scheduling_status([flow_id])[flow_id].summary.reason == "binding_mismatch"
+    assert store.assignments.assign_job("a", "stale", "restored") is None
+    assert store.workers.report_workspace("a", "restored", item.model_copy(update={"generation": 2}))
+    assert claim(store, token="current", epoch="restored").id == continuation.id
 
 
 def test_started_control_failure_retains_unknown_writer_claim(store: Store) -> None:
@@ -481,3 +499,112 @@ def test_app_server_upgrade_and_default_claim(store: Store) -> None:
     assigned = claim(store, epoch="new")
     assert assigned.id == job.id
     assert required(store.attempts.get_attempt(required(assigned.attempt_id))).coding_agent == "codex-app-server"
+
+
+def test_reconnect_replaces_missing_free_workspace(store: Store) -> None:
+    connect(store, "a", 1)
+    provision(store, "a")
+    job = queued(store)
+    default = models.WorkspaceInventory(workspace=identity("a:default"), generation=1, repository=None, flow_id=None)
+    register = Register(
+        **message_header(None), control="register", payload=[], worker_id="a", workspace=default.workspace,
+        repo_workspace_limit=1, coding_agent="codex", inference=None, inventory=[default],
+        recoveries=[], inventory_complete=False,
+    )
+    session = WorkerRegistration("a", register, "next", store.workers)
+    session.publish()
+    session.record_page(register)
+    status = store.assignments.scheduling_status([job.required_flow_id])[job.required_flow_id]
+    assert status.summary.reason == "inventory_pending"
+    assert not store.assignments.workspace_demand("a", "next")
+    session.record_page(InventoryPage(inventory=[], recoveries=[], inventory_complete=True))
+    session.validate_inventory()
+    session.mark_ready()
+    assert store.assignments.workspace_demand("a", "next") == {"owner/repo": 1}
+    replacement = provision(store, "a", 1, epoch="next")
+    assert not store.workers.report_workspace("a", "next", inventory("a"))
+    # An early page must not create a third identity before the retained one is reported.
+    session = WorkerRegistration("a", register, "last", store.workers)
+    session.publish()
+    session.record_page(register)
+    session.record_page(InventoryPage(inventory=[inventory("a", 2)], recoveries=[], inventory_complete=False))
+    session.record_page(InventoryPage(inventory=[replacement], recoveries=[], inventory_complete=True))
+    with pytest.raises(ProtocolViolation, match="inventory conflicts"):
+        session.validate_inventory()
+    assert all(slot.inventory_epoch is None for slot in store.workers.list_workspaces("a"))
+
+    connect(store, "a", 1, epoch="retry")
+    assert store.workers.report_workspace("a", "retry", replacement)
+    assigned = claim(store, epoch="retry")
+    assert (assigned.id, assigned.workspace) == (job.id, replacement.workspace)
+
+
+def test_wait_reason_tracks_binding_separately_from_execution(store: Store) -> None:
+    connect(store, "a", 1)
+    provision(store, "a")
+    queued(store)
+    first = claim(store)
+    pending = queued(store, 2).required_flow_id
+    console = ConsoleStore(store.database)
+    detail = console.detail(pending)
+    visible = next(item for item in console.flows().items if item.id == pending)
+    assert visible.scheduling == detail.scheduling
+    assert required(detail.scheduling).model_dump() == {"state": "waiting", "reason": "repo_full"}
+    finish(store, first)
+    capacity, = store.assignments.scheduling_status([pending])[pending].candidates
+    assert (capacity.bindings, capacity.executing, capacity.available) == (1, 0, 0)
+    assert capacity.reason == "repo_full"
+    enqueue_job(store, first.required_flow_id, models.JobKind.CODING)
+    connect(store, "a", 1, epoch="new")
+    assert not store.assignments.workspace_demand("a", "new")
+    assert required(console.detail(first.required_flow_id).scheduling).reason == "binding_mismatch"
+    connect(store, "b", 1)
+    assert required(console.detail(pending).scheduling).reason == "provisioning"
+    provision(store, "b")
+    assert required(console.detail(pending).scheduling).state == "ready"
+    assert claim(store, "b").required_flow_id == pending
+
+
+def test_prepare_backoff_blocks_demand_and_claim_until_due(store: Store) -> None:
+    connect(store, "a")
+    provision(store, "a")
+    job = queued(store)
+    flow_id = job.required_flow_id
+    sql_exec(store, "UPDATE jobs SET prepare_next_at=%s WHERE id=%s", (store.now() + timedelta(hours=1), job.id))
+    assert store.assignments.scheduling_status([flow_id])[flow_id].summary.reason == "prepare_backoff"
+    assert not store.assignments.workspace_demand("a", "epoch")
+    assert store.assignments.assign_job("a", "early", "epoch") is None
+    sql_exec(store, "UPDATE jobs SET prepare_next_at=NULL WHERE id=%s", (job.id,))
+    assert store.assignments.workspace_demand("a", "epoch")
+    assert claim(store).id == job.id
+
+
+def test_stop_pending_blocks_idle_binding_until_confirmation(store: Store) -> None:
+    connect(store, "a")
+    provision(store, "a")
+    flow_id = queued(store).required_flow_id
+    first = claim(store)
+    assert store.assignments.authorize_dispatch(first.id, "a", "token", "epoch")
+    finish(store, first)
+    pending = enqueue_job(store, flow_id, models.JobKind.CODING)
+    with store.transaction() as tx:
+        tx.lock_workflow(flow_id)
+        tx.stops.request(flow_id)
+    assert store.assignments.scheduling_status([flow_id])[flow_id].summary.reason == "stop_pending"
+    assert not store.assignments.workspace_demand("a", "epoch")
+    assert store.assignments.assign_job("a", "early", "epoch") is None
+    intent, = store.stops.pending_for_worker("a")
+    receipt = ExecutionStopped(**intent.fence().model_dump(), execution_nonce="stopped")
+    assert store.stops.confirm("a", receipt, "epoch")
+    assert claim(store, token="later").id == pending.id
+
+
+def test_inventory_can_publish_while_another_worker_is_locked(store: Store) -> None:
+    # Reconnecting a large pool used to wait on every other worker's writes.
+    connect(store, "a")
+    connect(store, "b")
+    item = provision(store, "a")
+    with store.transaction() as other, store.transaction() as local:
+        other.database.lock_worker("b")
+        local.database.exec("SET LOCAL lock_timeout='500ms'")
+        local.workers.report_inventory("a", "epoch", [item])

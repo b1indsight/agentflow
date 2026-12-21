@@ -11,6 +11,8 @@
 | 分支已经推送 | [Flow 工具](../../app/controler/workers/flow/service.py)与[结果应用](../../app/controler/workflow/results.py) | 远端 SHA、调用回执、交付版本 |
 | GitHub 已有 PR | [交付生命周期](../../app/controler/workflow/lifecycle.py)与[评审循环](review-loop.md) | PR 号、当前提交、反馈版本 |
 
+[AssignmentStore.scheduling_status](../../app/persistence/assignments.py) 按一批 Flow ID 查询当前排队 Job、观测时间和各候选 Worker 的工作区容量。Controller 内部可用它区分目录不足、已有绑定、执行占用与后端不匹配。ConsoleStore 只向详情和搜索返回 `scheduling.state` 和 `scheduling.reason`。该查询不预留目录，领取时仍在锁内检查。
+
 ## 包依赖边界
 
 [领域层 `domain`](../../app/domain)定义 Flow、Attempt、Job 的含义，以及给定一组事实后可以做什么决定。它不用连数据库，也不需要知道 GitHub 的网址。[契约层 `contracts`](../../app/contracts)约定两端能交换哪些任务、结果和会话数据；[通信层 `communication`](../../app/communication)负责把这些消息送到正确的连接，把回复配回原来的请求。传输成功只能说明消息送达，不能替代业务层的交付确认。

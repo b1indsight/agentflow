@@ -225,7 +225,7 @@ class RepositoryWorkspaces:
         sync_directory(path.parent)
         return workspace.model_copy(update={"directory_identity": identity})
 
-    async def provision(self, repository: str) -> None:
+    async def provision(self, repository: str, *, target_count: int | None = None) -> None:
         """Register empty concrete directories up to this repository's configured quota."""
         try:
             owner, name = validate_repository(repository)
@@ -248,7 +248,10 @@ class RepositoryWorkspaces:
             raise RepositoryProvisionError(ProvisionError.FILESYSTEM_ERROR, "repository directory unavailable") from error
         # Failed creation reserves its ID, not a permanent failure state or an extra workspace.
         # No awaits in this transaction: concurrent demands cannot over-provision.
-        for index in range(max(len(registered), self.limit)):
+        # The target is absolute so a retried request cannot spend capacity twice.
+        target = self.limit if target_count is None else min(target_count, self.limit)
+        remaining = target - sum(w.registered for w in registered)
+        for index in range(max(len(registered), target)):
             if index == len(registered):
                 workspace_id = uuid4().hex
                 workspace = Workspace(
@@ -262,6 +265,10 @@ class RepositoryWorkspaces:
                 workspace = registered[index]
             if workspace.flow_id is not None:
                 continue
+            if not workspace.registered:
+                if remaining <= 0:
+                    continue
+                remaining -= 1
             try:
                 workspace = self._materialize(workspace)
             except VcsVerificationError as error:

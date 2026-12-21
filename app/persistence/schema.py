@@ -373,6 +373,7 @@ COLUMN_ADDITIONS = {
         " CHECK (coding_agent IN ('codex','amp','agy','codex-app-server'))",
     ("attempts", "coding_model"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_model TEXT"
         " CHECK (coding_model IS NULL OR coding_agent IS NOT NULL)",
+    ("workers", "reported_generation"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS reported_generation BIGINT",
     ("workers", "allowed_coding_agents"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS allowed_coding_agents TEXT[]"
         " CHECK (allowed_coding_agents <@ ARRAY['codex','amp','agy','codex-app-server'])",
     ("workers", "default_coding_agent"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS default_coding_agent TEXT"

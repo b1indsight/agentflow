@@ -239,7 +239,7 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
             if failure == "filesystem_error":
                 demand = cb.assignments.workspace_demand
                 monkeypatch.setattr(cb.assignments, "workspace_demand",
-                                    lambda *args: [bad_repo, *demand(*args)])
+                                    lambda *args: {bad_repo: 2, **demand(*args)})
 
         host, _ = _make_host(store, peers, coordinator(store, github), on_callbacks=patch_demand)
         host_task = asyncio.create_task(host(host_transport))

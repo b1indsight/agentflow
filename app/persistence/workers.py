@@ -21,7 +21,7 @@ from app.domain.models import (
     WorkerStatus,
     WorkspaceInventory,
 )
-from app.persistence.database import Database, Repository, required
+from app.persistence.database import Database, Repository, Row, required
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import WORKSPACE_KINDS_SQL
 from app.persistence.session_archives import SessionArchiveStore
@@ -82,6 +82,20 @@ class ListedWorker(WorkerRecord):
     """A connected or historical worker with its display name resolved."""
 
     name: str
+
+
+# A missing directory can still have a writer or a retained session.
+CHARGED_SLOT_SQL = """(
+    slot.inventory_epoch=owner.connection_epoch OR slot.current_job_id IS NOT NULL
+    OR EXISTS (SELECT FROM flow_executions e WHERE e.worker_id=slot.worker_id
+               AND e.workspace=slot.workspace AND e.released_at IS NULL)
+    OR EXISTS (SELECT FROM execution_stops s WHERE s.worker_id=slot.worker_id
+               AND s.workspace=slot.workspace AND s.state!='confirmed')
+)"""
+
+
+class InventoryConflict(ValueError):
+    """The reported snapshot cannot be accepted atomically."""
 
 
 class WorkerStore(Repository):
@@ -172,44 +186,66 @@ class WorkerStore(Repository):
             tx.exec("UPDATE workers SET inventory_epoch=NULL WHERE worker_id=%s", (worker_id,))
         return required(row)
 
-    def report_workspace(self, worker_id: str, epoch: str, item: WorkspaceInventory) -> bool:
-        """Register concrete identity and freshness without changing ownership.
-
-        The worker can retain a previous local binding until its next assignment.
-        Lower reported generations are therefore expected after controller release;
-        neither that generation nor the advisory flow_id overwrites controller facts.
-        """
+    def report_inventory(self, worker_id: str, epoch: str, items: list[WorkspaceInventory]) -> None:
+        """Publish all pages together, accounting for retained identities before additions."""
         with self._db.transaction() as tx:
-            tx.lock_workers()
-            owner = tx.one(
-                "SELECT * FROM workers WHERE worker_id=%s AND repository IS NULL"
-                " AND connection_epoch=%s AND status IN ('online','busy')", (worker_id, epoch),
-            )
+            tx.lock_worker(worker_id)
+            owner = self._inventory_owner(tx, worker_id, epoch)
             if owner is None:
-                return False
+                raise InventoryConflict("registration no longer owns the worker connection")
+            known = {r["workspace"]: r for r in tx.all(
+                "SELECT workspace,repository,generation,inventory_epoch FROM workers WHERE worker_id=%s", (worker_id,),
+            )}
+            for item in sorted(items, key=lambda item: item.workspace not in known):
+                if not self._report(tx, owner, item, known.get(item.workspace), snapshot=True):
+                    raise InventoryConflict("inventory conflicts with workspace ownership")
+
+    def report_workspace(self, worker_id: str, epoch: str, item: WorkspaceInventory) -> bool:
+        """Register a live update without changing controller generation or binding."""
+        with self._db.transaction() as tx:
+            tx.lock_worker(worker_id)
+            owner = self._inventory_owner(tx, worker_id, epoch)
             row = tx.one("SELECT * FROM workers WHERE worker_id=%s AND workspace=%s", (worker_id, item.workspace))
-            if row is not None and (row["repository"] != item.repository or item.generation > row["generation"]):
-                return False
-            if item.repository is None and (row is None or item.workspace != owner["workspace"] or item.flow_id is not None):
-                return False
-            if row is None:
-                if item.generation != 1:
-                    return False
-                if item.repository is not None and tx.scalar(
-                    "SELECT count(*) FROM workers WHERE worker_id=%s AND repository=%s",
-                    (worker_id, item.repository),
-                ) >= owner["repo_workspace_limit"]:
-                    return False
-            now = tx.now()
-            tx.exec(
-                "INSERT INTO workers(worker_id,workspace,repository,generation,inventory_epoch,"
-                " protocol_version,status,first_connected_at,last_connected_at,last_seen_at,execute)"
-                " VALUES (%s,%s,%s,%s,%s,%s,'online',%s,%s,%s,FALSE)"
-                " ON CONFLICT(worker_id,workspace) DO UPDATE SET inventory_epoch=EXCLUDED.inventory_epoch",
-                (worker_id, item.workspace, item.repository, item.generation, epoch,
-                 owner["protocol_version"], now, now, now),
-            )
-            return True
+            return owner is not None and self._report(tx, owner, item, row, snapshot=False)
+
+    @staticmethod
+    def _inventory_owner(tx: Database, worker_id: str, epoch: str) -> Row | None:
+        return tx.one(
+            "SELECT * FROM workers WHERE worker_id=%s AND repository IS NULL"
+            " AND connection_epoch=%s AND status IN ('online','busy')", (worker_id, epoch),
+        )
+
+    @staticmethod
+    def _report(tx: Database, owner: Row, item: WorkspaceInventory, row: Row | None, *, snapshot: bool) -> bool:
+        # A worker may still report the previous generation after controller release.
+        worker_id, epoch = owner["worker_id"], owner["connection_epoch"]
+        if row is not None and (row["repository"] != item.repository or item.generation > row["generation"]):
+            return False
+        if item.repository is None and (row is None or item.workspace != owner["workspace"] or item.flow_id is not None):
+            return False
+        if row is None and item.generation != 1:
+            return False
+        # Existing inventory survives a configuration decrease. Live additions
+        # (including a previously missing identity) must still fit.
+        addition = row is None or (not snapshot and row["inventory_epoch"] != epoch)
+        if item.repository is not None and addition and tx.scalar(
+            "SELECT count(*) FROM workers slot JOIN workers owner USING(worker_id)"
+            " WHERE owner.repository IS NULL AND slot.worker_id=%s AND slot.repository=%s"
+            f" AND slot.workspace<>%s AND {CHARGED_SLOT_SQL}",
+            (worker_id, item.repository, item.workspace),
+        ) >= owner["repo_workspace_limit"]:
+            return False
+        now = tx.now()
+        tx.exec(
+            "INSERT INTO workers(worker_id,workspace,repository,generation,reported_generation,inventory_epoch,"
+            " protocol_version,status,first_connected_at,last_connected_at,last_seen_at,execute)"
+            " VALUES (%s,%s,%s,%s,%s,%s,%s,'online',%s,%s,%s,FALSE)"
+            " ON CONFLICT(worker_id,workspace) DO UPDATE SET inventory_epoch=EXCLUDED.inventory_epoch,"
+            " reported_generation=EXCLUDED.reported_generation",
+            (worker_id, item.workspace, item.repository, item.generation, item.generation, epoch,
+             owner["protocol_version"], now, now, now),
+        )
+        return True
 
     def worker_ready(self, worker_id: str, connection_epoch: str,
                      capability: InferenceCapability | None) -> bool:

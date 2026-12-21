@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 from pydantic import Field, field_validator, model_validator
 
 from app.contracts.catalog import ModelId
-from app.contracts.console import Phase, StartWait
+from app.contracts.console import Phase, Scheduling, StartWait
 from app.contracts.conversation import HistoryItem
 from app.contracts.files import MAX_FILE_BASE64, FileError, FileId
 from app.contracts.protocol.common import (
@@ -299,6 +299,7 @@ class FlowSearchItem(ProtocolModel):
     child_flow_ids: list[int] = Field(default_factory=list)
     depends_on: list[int] = Field(default_factory=list)
     start_wait: StartWait | None = None
+    scheduling: Scheduling | None = None
     id: int
     title: str | None
     phase: Phase
