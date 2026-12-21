@@ -147,6 +147,14 @@ class AttemptStore(Repository):
             row_factory=_DELIVERY_ROW,
         )
 
+    def selected_deliveries(self, ids: list[int]) -> dict[int, FlowDelivery]:
+        rows = self._db.all(
+            "SELECT a.* FROM attempts a JOIN flows f ON f.current_attempt_id=a.id"
+            " WHERE f.id=ANY(%s) AND a.delivery_branch IS NOT NULL",
+            (ids,), row_factory=_DELIVERY_ROW,
+        )
+        return {d.flow_id: d for d in rows if d is not None}
+
     def get_delivery_by_pr(self, repo: str, pr_number: int) -> FlowDelivery | None:
         """Find the original delivery even if the flow has since selected a new attempt."""
         rows = self._db.all(
@@ -666,33 +674,64 @@ class FlowStore(Repository):
             raise RuntimeError("Flow cancellation requires READ COMMITTED")
         return self.get_flow(flow_id)
 
-    def lock_cancellation_scope(self, root: Flow) -> dict[int, Flow]:
-        """Fence new waiters, lock the reachable set, then prune paths released while locking."""
-        self._db.lock_start_graph(root.repo, root.installation_id, exclusive=True)
+    def creation_tree(self, root: Flow) -> dict[int, Flow]:
+        """Follow creator links through settled rows. UNION bounds cycles and legacy self-links."""
+        rows = self._db.all(
+            "WITH RECURSIVE tree(id) AS (SELECT %s::bigint UNION"
+            " SELECT unnest(f.child_flow_ids) FROM tree JOIN flows f USING(id)"
+            " WHERE f.repo=%s AND f.installation_id IS NOT DISTINCT FROM %s AND NOT f.history_only)"
+            " SELECT f.* FROM tree JOIN flows f USING(id) ORDER BY f.id",
+            (root.id, root.repo, root.installation_id), model=Flow,
+        )
+        tree = {f.id: f for f in rows}
+        if root.id not in tree or any(
+            f.history_only or f.repo != root.repo or f.installation_id != root.installation_id
+            or f.current_attempt_id is None or not set(f.child_flow_ids) <= tree.keys()
+            for f in rows
+        ):
+            raise ValueError("Cannot verify creation scope")
+        return tree
 
-        def reachable(ids: list[int] | None = None) -> set[int]:
-            edges: dict[int, list[int]] = defaultdict(list)
-            for row in self._db.all(
-                f"SELECT f.id, f.depends_on FROM flows f WHERE {_ACTIVE_START}"
-                " AND f.repo=%s AND f.installation_id=%s AND (%s::bigint[] IS NULL OR f.id=ANY(%s))",
-                (root.repo, root.installation_id, ids, ids),
-            ):
-                for upstream in row["depends_on"]:
-                    edges[int(upstream)].append(row["id"])
-            seen = {root.id}
-            pending = [root.id]
-            while pending:
-                for child in edges.get(pending.pop(), ()):
-                    if child not in seen:
-                        seen.add(child)
-                        pending.append(child)
-            return seen
+    def cancellation_rows(self, ids: set[int]) -> dict[int, Flow]:
+        rows = self._db.all("SELECT * FROM flows WHERE id=ANY(%s)", (list(ids),), model=Flow)
+        return {f.id: f for f in rows}
 
-        locked = self._db.lock_workflows(list(reachable()))
-        if len(locked) <= 1:
-            return locked
-        active = reachable(list(locked))
-        return {key: flow for key, flow in locked.items() if key in active}
+    def external_dependencies(self, root: Flow, tree: set[int]) -> list[tuple[int, int]]:
+        """Read both directions across the creation boundary, including admitted work."""
+        return [(row["upstream"], row["downstream"]) for row in self._db.all(
+            "SELECT DISTINCT u.id AS upstream, d.id AS downstream FROM flows d"
+            " CROSS JOIN LATERAL unnest(d.depends_on) dep JOIN flows u ON u.id=dep::bigint"
+            " WHERE d.repo=%s AND d.installation_id=%s AND NOT d.history_only"
+            " AND u.repo=d.repo AND u.installation_id=d.installation_id AND NOT u.history_only"
+            " AND (u.id=ANY(%s))<>(d.id=ANY(%s)) ORDER BY 1,2",
+            (root.repo, root.installation_id, list(tree), list(tree)),
+        )]
+
+    def cancellation_waiters(self, root: Flow, sources: set[int],
+                             ids: list[int] | None = None) -> dict[int, list[int]]:
+        """Return each reachable first-start waiter and all its cancelled prerequisites.
+
+        A source can itself be waiting on another source. Keep both reasons in that case.
+        """
+        edges: dict[int, list[int]] = defaultdict(list)
+        for row in self._db.all(
+            f"SELECT f.id, f.depends_on FROM flows f WHERE {_ACTIVE_START}"
+            " AND f.repo=%s AND f.installation_id=%s AND (%s::bigint[] IS NULL OR f.id=ANY(%s))",
+            (root.repo, root.installation_id, ids, ids),
+        ):
+            for upstream in row["depends_on"]:
+                edges[int(upstream)].append(row["id"])
+        seen = sources.copy()
+        pending = list(sources)
+        waiters: dict[int, list[int]] = defaultdict(list)
+        while pending:
+            source = pending.pop()
+            for child in edges.get(source, ()):
+                waiters[child].append(source)
+                if child not in seen:
+                    seen.add(child)
+                    pending.append(child)
+        return {key: sorted(set(values)) for key, values in waiters.items()}
 
     def start_candidates(self, flow_ids: list[int] | None = None) -> list[Flow]:
         """Read all queued first starts or just the requested page and its active ancestors."""

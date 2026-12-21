@@ -1,3 +1,4 @@
+import { ArchiveTree } from "./ArchiveTree";
 import {
   Component,
   createRef,
@@ -15,7 +16,6 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
-  Archive,
   ArrowDown,
   ArrowDownToLine,
   ArrowLeft,
@@ -879,7 +879,9 @@ function DetailPanel({
     }
     onChanged(value);
   };
-  const submit = async (action: "archive" | "resume" | "retry") => {
+  const submit = async (
+    ...[action, scope]: ["archive", string?] | ["resume" | "retry"]
+  ) => {
     // Fence all writes synchronously, before React renders disabled buttons.
     if (writing.current || !flow || flow.history_only) return;
     writing.current = true;
@@ -888,6 +890,8 @@ function DetailPanel({
     setWriteNotice("");
     try {
       // Let the write finish after navigation so the board can refresh its committed outcome.
+      if (action === "archive" && scope !== undefined)
+        return await archiveFlow(id, flow.current_attempt_id, scope);
       const value = await (action === "retry"
         ? retryFlow(id)
         : action === "resume"
@@ -904,6 +908,7 @@ function DetailPanel({
         );
       }
     } catch (error) {
+      if (scope !== undefined) throw error;
       if (mounted.current) {
         setWriteError(
           action === "retry"
@@ -1372,18 +1377,16 @@ function DetailPanel({
                                     <p>
                                       正在结束本次执行。停止确认、结果对账及收尾完成后才会归档。
                                     </p>
-                                  ) : (
-                                    <Button
-                                      className="btn"
-                                      disabled={pending !== null}
-                                      onClick={() => void submit("archive")}
-                                    >
-                                      <Archive />
-                                      {pending === "archive"
-                                        ? "正在请求归档…"
-                                        : "归档"}
-                                    </Button>
-                                  )}
+                                  ) : null}
+                                  <ArchiveTree
+                                    flow={flow}
+                                    disabled={pending !== null}
+                                    archiving={pending === "archive"}
+                                    onArchive={(scope) =>
+                                      submit("archive", scope)
+                                    }
+                                    onChanged={acceptDetail}
+                                  />
                                 </div>
                                 {writeError && <p role="alert">{writeError}</p>}
                                 {writeNotice && (

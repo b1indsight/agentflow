@@ -317,3 +317,12 @@ export interface ContentPage {
   total: number;
   previous_version: number | null;
 }
+
+export type ArchiveBatch = {
+  results: {
+    flow_id: number;
+    attempt_id: number;
+    lifecycle: FlowLifecycle;
+    archive_reason: ArchiveReason | null;
+  }[];
+};

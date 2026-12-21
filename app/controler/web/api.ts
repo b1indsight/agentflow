@@ -3,6 +3,7 @@ import { jsonCacheBytes, SessionCache } from "./sessionCache";
 import { codingAgents, type CodingAgent, type WorkerAgent } from "./types";
 import type {
   ActivityPage,
+  ArchiveBatch,
   UsageSnapshot,
   CodingModelSettings,
   TokenUsage,
@@ -490,12 +491,31 @@ export function subscribeFlowEvents({
 
 export const getFlow = (id: number, signal?: AbortSignal, sync = true) =>
   api<FlowDetail>(`/api/flows/${id}`, sync ? {} : { sync: false }, signal);
-export const archiveFlow = (id: number, expectedAttemptId: number) =>
-  sendJson<FlowDetail>(`/api/flows/${id}/archive`, "POST", {
-    reason: "abandoned",
-    summary: "",
-    expected_attempt_id: expectedAttemptId,
-  });
+export function archiveFlow(
+  id: number,
+  expectedAttemptId: number,
+): Promise<FlowDetail>;
+export function archiveFlow(
+  id: number,
+  expectedAttemptId: number,
+  scope: string,
+): Promise<ArchiveBatch>;
+export function archiveFlow(
+  id: number,
+  expectedAttemptId: number,
+  scope?: string,
+) {
+  return sendJson<FlowDetail | ArchiveBatch>(
+    `/api/flows/${id}/archive`,
+    "POST",
+    {
+      reason: "abandoned",
+      summary: "",
+      expected_attempt_id: expectedAttemptId,
+      ...(scope === undefined ? {} : { include_descendants: true, scope }),
+    },
+  );
+}
 export const resumeFlow = (
   id: number,
   expectedAttemptId: number,

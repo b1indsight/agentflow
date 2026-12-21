@@ -135,6 +135,8 @@ _SERVER_ONLY = {"app.controler", "app.worker", "app.persistence", "app.telemetry
       for backend in sorted(_CODING_BACKENDS)),
     ("worker/execution", {"app.worker.transport"} | _CODING_BACKENDS),
     ("worker/transport", {"app.worker.agents"}),
+    *((f"controler/workflow/{name}.py", {"app.contracts.console"})
+      for name in ("archive_tree", "service")),
     ("controler/workflow/lifecycle.py", {"app.controler.workflow.results", "app.controler.workflow.effects",
                                          "app.controler.workflow.service", "app.controler.workers.flow"}),
     *((f"controler/workflow/{name}.py", {"app.controler"})

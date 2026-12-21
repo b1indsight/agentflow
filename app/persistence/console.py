@@ -316,6 +316,14 @@ class ConsoleStore(Repository):
             if more else None,
         )
 
+    def titles(self, ids: list[int]) -> dict[int, str]:
+        """Use the same title precedence as the board without loading task bodies."""
+        rows = self._db.all(
+            "SELECT flow_id, coalesce(facts->>'task_title',title,facts->>'delivery_title') AS title"
+            " FROM console_flows WHERE flow_id=ANY(%s)", (ids,),
+        )
+        return {row["flow_id"]: row["title"] for row in rows if row["title"]}
+
     def detail(self, flow_id: int) -> FlowDetail:
         with self._db.read_snapshot() as tx:
             return self.using(tx)._detail(flow_id)

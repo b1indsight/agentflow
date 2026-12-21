@@ -129,12 +129,26 @@ class CreateFlowRequest(FlowTarget):
         return self
 
 
-class ArchiveRequest(ConsoleModel):
+class ArchivePreviewRequest(ConsoleModel):
+    expected_attempt_id: int = Field(strict=True, gt=0)
+
+
+class ArchiveRequest(ArchivePreviewRequest):
     """Request Attempt completion, never a direct state override."""
 
     reason: ArchiveReason
     summary: str = Field(max_length=10000)
-    expected_attempt_id: int = Field(strict=True, gt=0)
+    include_descendants: bool = Field(default=False, strict=True)
+    scope: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+
+    @model_validator(mode="after")
+    def validate_scope(self) -> ArchiveRequest:
+        if self.include_descendants:
+            if self.scope is None or self.reason is not ArchiveReason.ABANDONED:
+                raise ValueError("Descendants require abandonment and a preview scope")
+        elif "scope" in self.model_fields_set:
+            raise ValueError("Unexpected scope for a single Flow")
+        return self
 
 
 class ResumeRequest(ConsoleModel):
@@ -329,3 +343,43 @@ class ConsoleFailure(Exception):
         super().__init__(code)
         self.code = code
         self.status = status
+
+
+class ArchiveTarget(ConsoleModel):
+    flow_id: int
+    attempt_id: int
+    title: str
+    state: FlowState
+    reasons: list[Literal["root", "descendant", "dependency", "merged"]]
+    sources: list[int]
+    pr_number: int | None
+
+
+class ArchiveSkip(ConsoleModel):
+    flow_id: int
+    attempt_id: int
+    reason: Literal["archived", "finalizing"]
+
+
+class ExternalDependency(ConsoleModel):
+    upstream_id: int
+    downstream_id: int
+    effect: Literal["cancelled", "unchanged"]
+
+
+class ArchivePreview(ConsoleModel):
+    scope: str
+    targets: list[ArchiveTarget]
+    skipped: list[ArchiveSkip]
+    external_dependencies: list[ExternalDependency]
+
+
+class ArchiveResult(ConsoleModel):
+    flow_id: int
+    attempt_id: int
+    lifecycle: FlowState
+    archive_reason: ArchiveReason | None
+
+
+class ArchiveBatch(ConsoleModel):
+    results: list[ArchiveResult]

@@ -508,7 +508,7 @@ async def test_cancel_existing_dependency_chain(store, delegation):
     assert store.flows.quota()[0] == used - 3
     d = await create("Check timezone", a.id)
     # Neither an archived root nor a command for its old Attempt should lock new waiters.
-    with patch.object(FlowStore, "lock_cancellation_scope") as lock_scope:
+    with patch.object(FlowStore, "cancellation_waiters") as lock_scope:
         runtime.service.cancel(a)
         assert detail(d.id).start_wait.blocked[0].reason == "abandoned"
         resumed = runtime.service.resume(a, expected_attempt_id=a.required_attempt_id)
@@ -730,3 +730,53 @@ async def test_concurrent_roots_cancel_shared_waiter_once(store, delegation, mon
     await asyncio.gather(*(asyncio.to_thread(runtime.service.cancel, root) for root in (a, b)))
     assert sorted(notified) == [a.id, b.id, join.id]
     assert runtime.console_store.detail(join.id).archive_reason == "abandoned"
+
+
+async def test_archive_tree_rechecks_creator_after_lock_wait(store, delegation):
+    # A dependency-free fork only takes its creator's workflow lock. The old preview
+    # must not silently abandon it or leave it behind after archiving its creator.
+    parent, create, _, runtime, _ = delegation
+    child = await create("creator")
+    preview = runtime.service.preview_archive_tree(parent.id, parent.required_attempt_id)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with runtime.database.transaction() as tx:
+            pid = tx.scalar("SELECT pg_backend_pid()")
+            tx.lock_workflow(child.id)
+            new = FlowService(tx).create_flow(parent.repo, None, parent.installation_id, task_content="new")
+            FlowStore(tx).set_child_flow_ids(child.id, [new.id])
+            pending = pool.submit(
+                runtime.service.finish, parent, reason=ArchiveReason.ABANDONED, summary="",
+                expected_attempt_id=parent.required_attempt_id, descendant_scope=preview.fingerprint(),
+            )
+            await wait_for_blocked_transaction(store, pid, pending)
+        with pytest.raises(ValueError, match="scope changed"):
+            pending.result(timeout=5)
+    assert all(store.flows.get_flow(f.id).archive_reason is None for f in (parent, child, new))
+
+
+async def test_tree_archive_preserves_merged_child_and_external_waiter(store, delegation):
+    parent, create, _, runtime, _ = delegation
+    child = await create("delivered")
+    external = FlowService(store.database).create_flow(
+        parent.repo, None, parent.installation_id, task_content="other", depends_on=[child.id],
+    )
+    merge = make_pr(store, child, 88)
+    service = runtime.service
+    old = service.preview_archive_tree(parent.id, parent.required_attempt_id)
+    assert external.id in old.targets
+    delivery = store.attempts.get_delivery(child.id)
+    delivery.state = DeliveryState.MERGED
+    delivery.merge_commit_sha = merge.merge_commit_sha
+    delivery.merged_at = merge.merged_at
+    store.attempts.update_delivery(delivery)
+    with pytest.raises(ValueError, match="scope changed"):
+        service.finish(parent, reason=ArchiveReason.ABANDONED, summary="",
+                       expected_attempt_id=parent.required_attempt_id, descendant_scope=old.fingerprint())
+    preview = service.preview_archive_tree(parent.id, parent.required_attempt_id)
+    assert preview.root.id == parent.id
+    assert preview.targets.keys() == preview.selected == {parent.id, child.id}
+    assert preview.deliveries[child.id].state is DeliveryState.MERGED
+    service.finish(parent, reason=ArchiveReason.ABANDONED, summary="",
+                   expected_attempt_id=parent.required_attempt_id, descendant_scope=preview.fingerprint())
+    assert store.flows.get_flow(child.id).archive_reason is ArchiveReason.SUCCEEDED
+    assert store.flows.get_flow(external.id).archive_reason is None

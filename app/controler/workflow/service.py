@@ -16,6 +16,11 @@ from app.contracts.receipts import decode_result_inbox
 from app.contracts.turn import NotificationBatch, NotificationMember, TurnContext
 from app.contracts.turn_content import coding_failure_status
 from app.controler.workflow.archive import verify_merge_notice
+from app.controler.workflow.archive_tree import (
+    ArchiveScope,
+    lock_cancellation_scope,
+    resolve_scope,
+)
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.lifecycle import (
@@ -32,6 +37,7 @@ from app.domain.models import (
     CodingBackend,
     DeliveryState,
     Flow,
+    FlowDelivery,
     FlowState,
     Job,
     JobKind,
@@ -135,55 +141,80 @@ class ControlService:
         return None if flow.state is FlowState.ARCHIVED else flow
 
     def finish(
-        self, flow: Flow, *, reason: ArchiveReason, summary: str, expected_attempt_id: int
-    ) -> None:
-        """End the selected Attempt; a conclusion without a PR can succeed independently."""
-        cancelled: list[Flow] = []
+        self, flow: Flow, *, reason: ArchiveReason, summary: str, expected_attempt_id: int,
+        descendant_scope: str | None = None,
+    ) -> list[Flow] | None:
+        """Commit all conclusions together and return changed rows for a confirmed tree."""
+        changed: list[Flow] = []
         with self.database.transaction() as tx:
             if reason is ArchiveReason.ABANDONED:
-                # Replayed commands need no graph lock. Revalidate live targets under row locks below.
-                flows = FlowStore(tx)
-                root = self._finish_target(flows.get_cancellation_root(flow.id), expected_attempt_id)
+                root = self._finish_target(FlowStore(tx).get_cancellation_root(flow.id), expected_attempt_id)
                 if root is None:
-                    return
-                scope = flows.lock_cancellation_scope(root)
-                fresh = scope.pop(flow.id, None)
+                    if descendant_scope is not None:
+                        raise ValueError("Already archived")
+                    return None
+                scope = lock_cancellation_scope(tx, root, descendant_scope)
+                root = self._finish_target(scope.root, expected_attempt_id)
+                if root is None:
+                    return None
+                targets, deliveries, waiters = scope.targets, scope.deliveries, scope.waiters
             else:
-                scope = {}
-                fresh = tx.lock_workflow(flow.id)
-            fresh = self._finish_target(fresh, expected_attempt_id)
-            if fresh is None:
-                return
-            delivery = AttemptStore(tx).get_delivery(fresh.id)
-            merged = delivery is not None and delivery.state is DeliveryState.MERGED
-            if merged:
-                assert delivery is not None
-                record_merge(
-                    tx, fresh, delivery, PullRequestMerge.model_validate({
-                        "number": delivery.pr_number, "merged": True,
-                        "merged_at": delivery.merged_at, "merge_commit_sha": delivery.merge_commit_sha,
-                    }), origin="finish",
-                )
+                if descendant_scope is not None:
+                    raise ValueError("Only abandonment can include descendants")
+                root = self._finish_target(tx.lock_workflow(flow.id), expected_attempt_id)
+                if root is None:
+                    return None
+                targets = {root.id: root}
+                deliveries = AttemptStore(tx).selected_deliveries([root.id])
+                waiters = {}
+
+            for key, target in targets.items():
+                cause = summary if key == root.id else self._cause(root, waiters.get(key, []))
+                result = self._finish_locked(tx, target, deliveries.get(key), reason, cause)
+                if result is None:
+                    if descendant_scope is None and key == root.id:
+                        return None
+                    raise ValueError("Target already settling")
+                changed.append(result)
+        for item in changed:
+            delivery = deliveries.get(item.id)
+            if delivery and delivery.state is DeliveryState.MERGED:
+                self.notify_merge(item)
             else:
-                if reason is ArchiveReason.SUCCEEDED:
-                    validate_conclusion(tx, fresh, delivery, summary)
-                if fresh.archive_reason is not None:
-                    return
-                fresh = finalize_flow(tx, fresh, reason, summary=summary.strip() or None)
-                affected = {fresh.id, *scope}
-                for child in scope.values():
-                    sources = sorted(affected.intersection(child.depends_on))
-                    dependencies = ", ".join(f"#{key}" for key in sources)
-                    cause = (f"Cancelled due to dependencies {dependencies} "
-                             f"(root #{fresh.id}, attempt {expected_attempt_id}).")
-                    cancelled.append(finalize_flow(tx, child, reason, summary=cause))
-        if merged:
-            self.notify_merge(fresh)
-        else:
-            self.notify_flow_state(fresh)
-            for child in cancelled:
-                self.notify_flow_state(child)
+                self.notify_flow_state(item)
         logger.info("flow {} finalization requested", flow.id)
+        return changed if descendant_scope is not None else None
+
+    @staticmethod
+    def _finish_locked(tx: Database, flow: Flow, delivery: FlowDelivery | None,
+                       reason: ArchiveReason, summary: str) -> Flow | None:
+        """Apply one conclusion under the workflow lock, giving verified merges priority."""
+        if delivery is not None and delivery.state is DeliveryState.MERGED:
+            record_merge(
+                tx, flow, delivery, PullRequestMerge.model_validate({
+                    "number": delivery.pr_number, "merged": True,
+                    "merged_at": delivery.merged_at, "merge_commit_sha": delivery.merge_commit_sha,
+                }), origin="finish",
+            )
+            return flow
+        if reason is ArchiveReason.SUCCEEDED:
+            validate_conclusion(tx, flow, delivery, summary)
+        if flow.archive_reason is not None:
+            return None
+        return finalize_flow(tx, flow, reason, summary=summary.strip() or None)
+
+    @staticmethod
+    def _cause(root: Flow, sources: list[int]) -> str:
+        dependencies = ", ".join(f"#{key}" for key in sources)
+        cause = f"Cancelled due to dependencies {dependencies}" if sources else "Archived with descendants"
+        return f"{cause} (root #{root.id}, attempt {root.required_attempt_id})."
+
+    def preview_archive_tree(self, flow_id: int, expected_attempt_id: int) -> ArchiveScope:
+        with self.database.read_snapshot() as tx:
+            root = self._finish_target(FlowStore(tx).get_flow(flow_id), expected_attempt_id)
+            if root is None:
+                raise ValueError("Already archived")
+            return resolve_scope(tx, root, descendants=True)
 
     def resume(self, flow: Flow, *, expected_attempt_id: int, coding_agent: CodingBackend | None = None) -> Flow:
         """Explicitly start a new Attempt; stale/repeated requests cannot revive old work."""

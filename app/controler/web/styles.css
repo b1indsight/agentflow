@@ -3200,3 +3200,88 @@ audio[controls] {
 .diff-quote:is(:hover, :focus-visible) {
   color: var(--ink);
 }
+.archive-tree[open] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border-radius: 0;
+}
+.archive-tree:focus-visible {
+  outline: 1px solid var(--accent-soft);
+  outline-offset: -1px;
+}
+.archive-tree .workspace-dialog-header,
+.archive-tree footer {
+  flex: none;
+  padding-inline: 16px 4px;
+}
+.archive-impact {
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding: 12px 16px;
+  line-height: 1.7;
+}
+.archive-impact strong {
+  display: block;
+  font-weight: 550;
+  margin-bottom: 8px;
+}
+.archive-impact ul {
+  margin-block: 8px;
+}
+.archive-impact li,
+.archive-tree footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border-top: 1px solid var(--line);
+  padding-block: 10px;
+}
+.archive-impact li {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+.archive-impact span,
+.archive-impact > div,
+.archive-tree footer {
+  color: var(--muted);
+}
+.archive-impact [data-effect="cancelled"],
+.archive-impact [role="alert"] {
+  color: var(--destructive);
+}
+.archive-tree footer {
+  padding-block: 8px;
+  background: var(--surface-soft);
+}
+.archive-tree [data-variant="destructive"] {
+  margin-right: 12px;
+  color: var(--paper);
+}
+.archive-actions {
+  display: inline-flex;
+  align-items: center;
+}
+.archive-actions .btn[aria-haspopup] {
+  padding-inline: 6px;
+  border-left: 1px solid var(--line);
+}
+.archive-menu {
+  z-index: 50;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  font-size: var(--text-control);
+}
+.archive-menu [role="menuitem"] {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  cursor: pointer;
+}
+.archive-menu [data-highlighted] {
+  background: var(--wash);
+  color: var(--accent);
+  outline: 1px solid var(--accent-soft);
+}
