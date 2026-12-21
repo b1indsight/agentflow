@@ -550,24 +550,15 @@ class WorkerRuntime:
             shared = await self._flow_request(share, ShareFileResult)
             assert shared.outcome is not None
             return shared.outcome.model_dump(exclude_none=True)
-        binding = assignment.binding
-        attempt = assignment.task.attempt_id
         try:
             if isinstance(query, RegisterFile):
-                handle = await transfer.operate(
-                    self.workspaces, binding, lambda root: transfer.register(root, self.files, binding, attempt, query.path),
-                    active=lambda: execution.lease() is assignment,
-                )
-                registration = RegisterFileCall(**call_header(), arguments=identity, method="flow.register_file",
-                                                file_id=handle)
-                registered = await self._flow_request(registration, RegisterFileResult)
-                return {"file_ref": registered.file_ref}
+                return {"file_ref": await self.register_file(query, execution=execution)}
             call = ReadFileCall(**call_header(), arguments=identity, method="flow.read_file", file_ref=query.file_ref)
             response = await self._flow_request(call, ReadFileResult)
             assert response.content_base64 is not None
             content = decode_file(response.content_base64)
             return await transfer.operate(
-                self.workspaces, binding, lambda root: transfer.receive(root, content),
+                self.workspaces, assignment.binding, lambda root: transfer.receive(root, content),
                 active=lambda: execution.lease() is assignment,
             )
         except FileFailure as exc:
@@ -612,7 +603,7 @@ class WorkerRuntime:
         return response.result
 
     async def _flow_request[R: (
-        ShareFileResult, ReadFileResult, RegisterFileResult, FlowSearchResult, FlowHistoryResult, FlowInfoResult, FlowCommandResult, MergeResult,
+        ShareFileResult, ReadFileResult, FlowSearchResult, FlowHistoryResult, FlowInfoResult, FlowCommandResult, MergeResult,
     )](
         self, call: FlowCall, reply_type: type[R],
     ) -> R:
@@ -635,9 +626,10 @@ class WorkerRuntime:
         return response
 
     async def register_file(
-        self, source: Path | str, backend: str | None = None, *, session_id: str | None = None,
+        self, source: Path | str | RegisterFile, backend: str | None = None, *, session_id: str | None = None,
+        execution: WorkerExecution | None = None,
     ) -> str:
-        """Return an owner-only URL for local bytes or a private Amp attachment (at most 2 MiB).
+        """Return a console URL or, for a live coding assignment, a scoped workspace reference.
 
         Call on this runtime's loop, outside Session callbacks, after registration.
         A timed-out call may be retried: both local and server mappings are idempotent.
@@ -651,19 +643,37 @@ class WorkerRuntime:
         try:
             registration.session.check_request()
             async with asyncio.timeout(10):
-                agent = self._agents[backend or self.settings.coding_agent]
-                if session_id is None:
-                    file_id = await asyncio.to_thread(agent.register_file, source, self.files)
+                call: RegisterFileCall | FileRegister
+                reply: type[RegisterFileResult | FileRegistered]
+                if isinstance(source, RegisterFile):
+                    if execution is None or backend is not None or session_id is not None:
+                        raise FileFailure("file_unreadable")
+                    assignment = execution.lease()
+                    if not assignment or not isinstance(assignment.task, CodingTask):
+                        raise FileFailure("file_unreadable")
+                    identity = ExecutionIdentity(job_id=assignment.job_id, assignment_token=assignment.assignment_token)
+                    binding = assignment.binding
+                    attempt = assignment.task.attempt_id
+                    file_id = await transfer.operate(
+                        self.workspaces, binding,
+                        lambda root: transfer.register(root, self.files, binding, attempt, source.path),
+                        active=lambda: execution.lease() is assignment,
+                    )
+                    call = RegisterFileCall(**call_header(), arguments=identity, method="flow.register_file", file_id=file_id)
+                    reply = RegisterFileResult
                 else:
+                    if execution is not None:
+                        raise FileFailure("file_unreadable")
+                    agent = self._agents[backend or self.settings.coding_agent]
                     file_id = await asyncio.to_thread(agent.register_file, source, self.files, session_id=session_id)
-                call = FileRegister(**call_header(), method="server.file_register", file_id=file_id)
-                response = await self._request_server(
-                    call, FileRegistered, timeout=10.0, registration=registration,
-                )
+                    call = FileRegister(**call_header(), method="server.file_register", file_id=file_id)
+                    reply = FileRegistered
+                response = await self._request_server(call, reply, timeout=10.0, registration=registration)
             if response.error is not None:
                 raise FileFailure(response.error)
-            assert response.link is not None
-            return response.link
+            result = response.file_ref if isinstance(response, RegisterFileResult) else response.link
+            assert result is not None
+            return result
         except TimeoutError:
             raise FileFailure("query_timeout") from None
         except SessionClosed:

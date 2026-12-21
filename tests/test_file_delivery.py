@@ -58,6 +58,32 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
         report = origin / "out/count.csv"
         report.parent.mkdir()
         report.write_bytes(b"n\n7\n")
+        if not separate:
+            # Console and Agent requests share the same Worker registration budget.
+            request = worker._request_server
+            full, release = asyncio.Event(), asyncio.Event()
+            waiting = 0
+
+            async def hold_registration(*args, **kwargs):
+                nonlocal waiting
+                waiting += 1
+                if waiting == 4:
+                    full.set()
+                if waiting <= 4:
+                    await release.wait()
+                return await request(*args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(worker, "_request_server", hold_registration)
+                async with asyncio.TaskGroup() as group:
+                    for _ in range(4):
+                        group.create_task(worker.register_file(report))
+                    await asyncio.wait_for(full.wait(), 5)
+                    try:
+                        await register(error="query_busy")
+                    finally:
+                        release.set()
+
         item = await register()
         assert item == await register()
         ref = item["file_ref"]

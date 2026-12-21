@@ -28,7 +28,7 @@ from app.contracts.protocol.tools import (
 )
 from app.controler.config import FileShareRule
 from app.controler.workers.flow.service import FlowToolRejected, FlowToolService
-from app.domain.models import FlowState, WorkspaceBinding
+from app.domain.models import Flow, FlowState, Job, WorkspaceBinding
 from app.persistence.console import FileLink, FileLinkStore, FileOwner
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore
@@ -112,6 +112,29 @@ class ServerFileCallbacks:
             return RegisterFileResult(**header, method=call.method, error=exc.code)
         return FileRegistered(**header, method=call.method, error=exc.code)
 
+    @staticmethod
+    def _owner(flow: Flow, job: Job, installation: int) -> FileOwner:
+        assert job.workspace and job.generation
+        binding = WorkspaceBinding(workspace=job.workspace, generation=job.generation,
+                                   repository=flow.repo, flow_id=flow.id)
+        return FileOwner(binding=binding, installation_id=installation, attempt_id=flow.required_attempt_id)
+
+    def _register(self, call: FileRegister | RegisterFileCall) -> FileLink:
+        """Keep console handles and assignment references in disjoint ownership scopes."""
+        owner = None
+        if isinstance(call, RegisterFileCall):
+            epoch = self.session.epoch
+            if not epoch:
+                raise FileFailure("file_not_found")
+            with self.tools.database.transaction() as tx:
+                owner = self._owner(*self.tools.require_coding_workspace(tx, call, self.worker_id, epoch))
+                link = FileLinkStore(tx).register(self.worker_id, call.file_id, owner)
+        else:
+            link = self.files.store.register(self.worker_id, call.file_id)
+        if link.owner != owner:
+            raise FileFailure("file_not_found")
+        return link
+
     def _share(self, call: ShareFileCall) -> ShareOutcome:
         epoch = self.session.epoch
         if not epoch:
@@ -126,13 +149,7 @@ class ServerFileCallbacks:
             source, job, installation = require(tx, call, self.worker_id, epoch)
             store = FileLinkStore(tx)
             link = store.get(query.file_ref)
-            if not link or not link.owner or link.worker_id != self.worker_id:
-                raise FileFailure("file_not_found")
-            owner = link.owner
-            binding = owner.binding
-            if (owner.installation_id != installation or owner.attempt_id != source.current_attempt_id
-                    or binding.flow_id != source.id or binding.repository != source.repo
-                    or (binding.workspace, binding.generation) != (job.workspace, job.generation)):
+            if not link or link.worker_id != self.worker_id or link.owner != self._owner(source, job, installation):
                 raise FileFailure("file_not_found")
             if query.revoke:
                 store.revoke(link.link_id, target_id)
@@ -146,23 +163,13 @@ class ServerFileCallbacks:
             store.grant(link.link_id, target)
             return ShareOutcome(target_flow_id=target_id, target_attempt_id=target.current_attempt_id, granted=True)
 
-    def _resolve(self, call: RegisterFileCall | ReadFileCall) -> FileLink:
+    def _resolve(self, call: ReadFileCall) -> FileLink:
         epoch = self.session.epoch
         if not epoch:
             raise FileFailure("file_not_found")
-        database = self.tools.database
-        with (database.read_snapshot() if isinstance(call, ReadFileCall) else database.transaction()) as tx:
-            caller, job, installation = self.tools.require_coding_workspace(tx, call, self.worker_id, epoch)
+        with self.tools.database.read_snapshot() as tx:
+            caller, _, installation = self.tools.require_coding_workspace(tx, call, self.worker_id, epoch)
             store = FileLinkStore(tx)
-            if isinstance(call, RegisterFileCall):
-                assert job.workspace and job.generation
-                binding = WorkspaceBinding(workspace=job.workspace, generation=job.generation,
-                                           repository=caller.repo, flow_id=caller.id)
-                owner = FileOwner(binding=binding, installation_id=installation, attempt_id=caller.required_attempt_id)
-                link = store.register(self.worker_id, call.file_id, owner)
-                if link.owner != owner:
-                    raise FileFailure("file_not_found")
-                return link
             record = store.get(call.file_ref)
             if record is None or record.owner is None:
                 raise FileFailure("file_not_found")
@@ -197,12 +204,9 @@ class ServerFileCallbacks:
                 content = await self.files.fetch(link)
                 return ReadFileResult(**result_header(call.message_id), method=call.method,
                                       content_base64=base64.b64encode(content).decode())
+            link = await asyncio.to_thread(self._register, call)
             if isinstance(call, RegisterFileCall):
-                link = await asyncio.to_thread(self._resolve, call)
                 return RegisterFileResult(**result_header(call.message_id), method=call.method, file_ref=link.link_id)
-            link = await asyncio.to_thread(self.files.store.register, self.worker_id, call.file_id)
-            if link.owner is not None:
-                raise FileFailure("file_not_found")
             return FileRegistered(**result_header(call.message_id), method=call.method,
                                   link=f"/api/files/{link.link_id}")
         except FileFailure as exc:
