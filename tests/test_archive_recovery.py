@@ -1,10 +1,11 @@
 """PostgreSQL merge archival, original stop fences, and atomic resource release."""
 
 from datetime import timedelta
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 
+from app.communication.dispatch import Dispatcher
 from app.contracts.protocol.execution import (
     ExecutionStopped,
     RecoveryDescriptor,
@@ -134,20 +135,16 @@ async def test_merged_coding_process_without_exit_proof_cannot_unlock_archive(st
     runtime = server_runtime()
     handler = server_callbacks(runtime, "worker-a", "restart")
     register_worker(store, "worker-a", repo=flow.repo, epoch="restart")
-    if journal == "missing":
-        recovery = handler.recovery
-        recovery.build_ledger()
-        await recovery.reconcile([], final=True)
-        assert old.id in {entry.job_id for entry in recovery.pending()}
-    else:
-        # Merge requested a stop while the worker was offline. Reconnect must resume that handshake.
-        handler.routes = Mock()
-        handler._send = AsyncMock(return_value=True)
-        batch = await handler.recovery.reconcile([RecoveryDescriptor(
-            job_id=old.id, assignment_token=old.assignment_token,
-            state="started", executor_active=False,
-        )], final=False)
-        assert batch.entries[0].request_id is not None
+    handler.bind(Dispatcher())
+    handler._send = AsyncMock(return_value=True)
+    reports = [] if journal == "missing" else [RecoveryDescriptor(
+        job_id=old.id, assignment_token=old.assignment_token, state="started", executor_active=False,
+    )]
+    handler.recovery.build_ledger()
+    await handler.recovery.reconcile(reports, final=True)
+    pending, = handler.recovery.pending()
+    assert pending.job_id == old.id and pending.request_id is not None
+    if reports:
         assert handler.is_stopping(old.id)
         handler._send.assert_awaited_once()
     assert store.jobs.get_job(old.id).state is JobState.RUNNING

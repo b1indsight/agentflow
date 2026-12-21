@@ -15,7 +15,7 @@ from app.contracts.protocol.tools import FlowToolRequest
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import JobState, VcsKind
 from app.worker.execution.executor import WorkerExecutor
-from app.worker.execution.lifecycle import WorkerExecution
+from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome
@@ -154,6 +154,40 @@ async def test_assignment_never_launches_before_started_is_sent_and_persisted(
     await owner.shutdown()
     assert journal.load().state == "received"
     assert executor.invocations == 0
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_delayed_rejection_only_clears_the_reported_assignment(journal, replaced):
+    work = wire.assignment_args()
+    journal.record_received(work)
+    owner = WorkerExecution(worker_id="worker", executor=StubExecutor(), state=journal)
+    client = await worker_runtime(execution=owner)
+    connection = QueueConnection()
+    async with managed_tasks(run_worker(client, connection)) as (running,):
+        register = await connection.receive_message()
+        assert isinstance(register, Register)
+        await connection.incoming.put(wire.registered("new").model_dump_json())
+        async with asyncio.timeout(1):
+            while not client._connected:
+                await asyncio.sleep(0)
+            if replaced:
+                journal.clear_rejected(work.job_id)
+                journal.record_received(work.model_copy(update={"assignment_token": "replacement"}))
+            reject = execution.RecoveryRejected(
+                **call_header(), method="worker.reject_recovery",
+                arguments=execution.RecoveryRejectedArguments(
+                    job_id=work.job_id, reason="requeued", register_message_id=register.message_id,
+                ),
+            )
+            await connection.incoming.put(wire.server_message(reject, epoch="new").model_dump_json())
+            if replaced:
+                with pytest.raises(WorkerProtocolError, match="token does not match"):
+                    await running
+                assert journal.load().assignment_token == "replacement" and not journal.load().acknowledged
+            else:
+                while not journal.load().acknowledged:
+                    await asyncio.sleep(0)
+                assert journal.assignment is None
 
 
 @pytest.mark.parametrize("journal_unavailable", [False, True])

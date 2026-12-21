@@ -12,7 +12,7 @@ from app.contracts.protocol.queries import ConversationResult
 from app.contracts.result_models import ResultPending
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker
-from app.controler.workers.recovery import RecoveryBatch, WorkerRecovery
+from app.controler.workers.recovery import RecoveryResult, WorkerRecovery
 from app.controler.workers.transport import serve_worker
 from app.domain.models import JobKind, JobState, WorkerStatus
 from app.persistence.console import ConsoleStore
@@ -23,7 +23,7 @@ from tests.fakes import ScriptedSocket, Socket
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.test_conversation_history import SESSION
 from tests.test_workflow_transactions import accepted_coding
-from tests.workspace_fixtures import report_settled
+from tests.workspace_fixtures import register_worker, report_settled
 
 pytestmark = pytest.mark.usefixtures("recording_resources")
 
@@ -55,12 +55,9 @@ def queued_coding(store):
 
 
 @pytest.mark.parametrize("across_pages", [False, True])
-async def test_registration_rejects_duplicate_job_before_reconciling_page(
-    server_runtime, across_pages, monkeypatch
-):
-    reconcile = AsyncMock(return_value=RecoveryBatch())
-    monkeypatch.setattr(WorkerRecovery, "reconcile", reconcile)
+async def test_registration_rejects_duplicate_job_before_reconciling_page(server_runtime, across_pages):
     callbacks = worker_fixtures.server_callbacks(server_runtime(), "worker", "epoch")
+    reconcile = callbacks.recovery.reconcile = AsyncMock()
     callbacks.session.send = AsyncMock(return_value=True)
     callbacks.on_published()
     recovery = execution.RecoveryDescriptor(job_id=1, assignment_token="token", state="received")
@@ -318,6 +315,44 @@ async def test_gateway_disconnect_policy(
         .current_job_id
         == job.id
     )
+
+
+@pytest.mark.parametrize("cause", ["control", "archive"])
+async def test_reconnect_retires_unstarted_job_without_worker_ack(store, server_runtime, cause):
+    flow = store.flows.create_flow("owner/repo", 1, None)
+    enqueue_job(store, flow.id, JobKind.INITIAL)
+    register_worker(store, "worker", repo=flow.repo, epoch="epoch")
+    job = required(store.assignments.assign_job("worker", "token", "epoch"))
+    runtime = server_runtime()
+    recovery = worker_fixtures.server_callbacks(runtime, "worker", "epoch").recovery
+    if cause == "control":
+        terminal = execution.Failed(job_id=job.id, assignment_token="token", error="preparation failed")
+        with store.transaction() as tx:
+            tx.lock_workflow(flow.id)
+            tx.lock_job(job.id)
+            tx.jobs.record_control_result(job.id, terminal, terminal.error)
+
+    assert [e.job_id for e in recovery.build_ledger().entries] == [job.id]
+    if cause == "archive":
+        runtime.service.cancel(required(store.flows.get_flow(flow.id)))
+        batch = await recovery.reconcile([], final=True)
+    else:
+        # A restart can separate writing the failure receipt from applying it.
+        await recovery.reconcile([], final=True)
+        due = store.now() + recovery.interval
+        assert recovery.reconcile_due(due).entries[0].result is RecoveryResult.RETAINED
+        pending = required(store.jobs.get_job(job.id))
+        assert pending.result_received_at is not None and pending.result_applied_at is None
+        assert pending.started_at is None and pending.state is JobState.RUNNING
+        await runtime.results.recover_pending_results()
+        assert required(store.jobs.get_job(job.id)).result_applied_at is not None
+        batch = recovery.reconcile_due(due + recovery.interval)
+
+    assert required(store.jobs.get_job(job.id)).state is JobState.FAILED
+    assert all(w.current_job_id != job.id for w in store.workers.list_workspaces("worker"))
+    assert [e.result for e in batch.entries] == [RecoveryResult.RETIRED]
+    assert not recovery.pending()
+    assert not recovery.build_ledger().entries
 
 
 async def test_gateway_resumes_started_assignment_under_a_new_epoch(store, server_runtime):

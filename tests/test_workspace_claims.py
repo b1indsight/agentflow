@@ -10,12 +10,10 @@ import pytest
 
 from app.contracts.protocol.common import PROTOCOL_VERSION
 from app.contracts.protocol.execution import ExecutionStopped, Failed
-from app.controler.workers.recovery import RecoveryResult
 from app.domain import inference_models, models
 from app.domain.flow_policy import FlowEvent
 from app.persistence.database import required
 from app.persistence.store import Store
-from tests import worker_fixtures
 from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec
 
 
@@ -483,34 +481,3 @@ def test_app_server_upgrade_and_default_claim(store: Store) -> None:
     assigned = claim(store, epoch="new")
     assert assigned.id == job.id
     assert required(store.attempts.get_attempt(required(assigned.attempt_id))).coding_agent == "codex-app-server"
-
-@pytest.mark.parametrize("cause", ["control", "archive"])
-async def test_server_retirement_between_recovery_checks(store, server_runtime, cause):
-    # A restart can interrupt application of a controller failure. An archive can
-    # also release a claim between inventory pages without changing its token.
-    connect(store, "a")
-    provision(store, "a")
-    queued(store)
-    job = claim(store)
-    runtime = server_runtime()
-    recovery = worker_fixtures.server_callbacks(runtime, "a", "epoch").recovery
-    if cause == "control":
-        terminal = Failed(job_id=job.id, assignment_token="token", error="preparation failed")
-        with store.transaction() as tx:
-            tx.lock_workflow(job.required_flow_id)
-            tx.lock_job(job.id)
-            tx.jobs.record_control_result(job.id, terminal, terminal.error)
-    assert [e.job_id for e in recovery.build_ledger().entries] == [job.id]
-    if cause == "control":
-        await recovery.reconcile([], final=True)
-        assert recovery.pending()[0].result is RecoveryResult.RETAINED
-        await runtime.results.recover_pending_results()
-        batch = recovery.reconcile_due(store.now() + timedelta(minutes=1))
-    else:
-        runtime.service.cancel(required(store.flows.get_flow(job.required_flow_id)))
-        batch = await recovery.reconcile([], final=True)
-    assert required(store.jobs.get_job(job.id)).state is models.JobState.FAILED
-    assert all(w.current_job_id != job.id for w in store.workers.list_workspaces("a"))
-    assert [e.result for e in batch.entries] == [RecoveryResult.RETIRED]
-    assert not recovery.pending()
-    assert not recovery.build_ledger().entries

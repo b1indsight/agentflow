@@ -29,7 +29,7 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 
 断线后，两边各自掌握一部分证据。新控制端启动时[调用 `recover_abandoned_assignments`](../../app/controler/runtime.py)，[在数据库事务内](../../app/persistence/workers.py)把 worker 标为离线，并为可能已经执行的[作业记录恢复期限](../../app/persistence/workers.py)。工作区绑定没有独立的恢复期限。即使作业超时，[控制端仍保留绑定](../../app/persistence/assignments.py)，直到确认可以安全释放。原 worker 重新注册时，[`WorkerExecution.recovery()`](../../app/worker/execution/lifecycle.py)先收集刚刚结束的执行，再从本地记录生成恢复说明，包括执行器是否还在；[注册消息](../../app/worker/transport/state.py)只带上尚未获确认的记录。断开网络没有删除这些记录。[同一场景的断言](../../tests/test_remote_e2e.py)检查断线时执行器仍活着，重连后原结果获确认，编码调用总数仍是一。
 
-注册发布且断线清理回调安装后，控制端根据工作区当前分配和待确认停止请求[建立对账单](../../app/controler/workers/recovery.py#L196)。连接 epoch 限定本轮对账范围，同一 Job 换 token 后属于另一项分配。拒绝旧报告不会结清当前分配。若[建账查询失败](../../tests/test_worker_handler.py#L373)，连接关闭时仍会清理本轮账单和在线状态，Worker 收不到注册成功回复。
+注册发布且断线清理回调安装后，控制端根据工作区当前分配和待确认停止请求[建立对账单](../../app/controler/workers/recovery.py#L196)。连接 epoch 限定本轮对账范围，同一 Job 换 token 后属于另一项分配。拒绝旧报告不会结清当前分配。若[建账查询失败](../../tests/test_worker_handler.py#L408)，连接关闭时仍会清理本轮账单和在线状态，Worker 收不到注册成功回复。
 
 [控制端处理每页恢复记录](../../app/controler/workers/recovery.py#L223)时，先按 Job 查待确认的停止请求。若未命中且 Worker 带回停止请求 ID，再按 Worker 和请求 ID 查原请求。找到就继续停止握手。其余记录才查 Job，核对工作区任务类型、Worker、分配令牌和双方已有的结果摘要。身份不符或摘要冲突时拒绝恢复。
 
@@ -45,7 +45,7 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 
 每隔 `worker_poll_interval`，连接轮询有机会[复查到期条目](../../app/controler/workers/recovery.py)。若数据库已将任务 9 重新入队，本轮将它记为 `REQUEUED`。若仍缺少证据则继续等待。复算不会重发注册回复、重复应用结果或自行释放工作区。连接关闭后丢弃本轮证据，下次重连重新建账。
 
-建账、末页核对和到期复算都按[同一套数据库证据](../../app/controler/workers/recovery.py#L122)判断任务是否仍需 Worker 参与。归档可能在分页期间撤销从未授权派发、从未启动的任务。即使工作区记录已清空，末页也会重新读取原 Job。对于准备阶段由 Controller 写入的失败，后台完成结果应用后即可结清，无需等待 Worker 回执。这两类任务在建账前已终止时跳过，建账后终止时记为 `RETIRED`。仍需确认停止或接收 Worker 回执时，单凭工作区已释放不能结清。见[数据库回归测试](../../tests/test_workspace_claims.py)。
+建账、末页核对和到期复算都按[同一套数据库证据](../../app/controler/workers/recovery.py#L122)判断任务是否仍需 Worker 参与。归档可能在分页期间撤销从未授权派发、从未启动的任务。即使工作区记录已清空，末页也会重新读取原 Job。对于准备阶段由 Controller 写入的失败，首次复查若只有接收时间，就保留分配。后台应用结果后，下次复查读到终态和应用时间，确认任务从未启动，即可结清，无需等待 Worker 回执。这两类任务在建账前已终止时跳过，建账后终止时记为 `RETIRED`。仍需确认停止或接收 Worker 回执时，单凭工作区已释放不能结清。见[数据库回归测试](../../tests/test_worker_handler.py#L321)。
 
 若原机器不能回来，情况不同：控制端可能已经允许执行，只是没有收到启动确认。此时等待租约过期也不能证明命令从未运行。工作区会继续保留，任务可能需要人工核查；不要删除本地记录或另起一份任务来制造一个“空闲”位置。见[丢失启动确认的测试](../../tests/test_cancel_drain.py#L210)。
 
