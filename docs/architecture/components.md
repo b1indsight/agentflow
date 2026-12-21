@@ -163,7 +163,7 @@ uv run pytest -q -rs tests/test_boundaries.py tests/test_workflow_transactions.p
 
 ## Agent 文件读取
 
-[WorkerFileService](../../app/worker/transfer.py) 通过构造参数取得 Worker 根目录、Agent 后端映射和工作区管理器的获取函数。服务独占本地文件注册表的访问，无需启动 Runtime 或建立连接即可执行本地文件操作。
+[WorkerFileService](../../app/worker/transfer.py) 通过构造参数取得 Worker 根目录、工作区管理器的获取函数和可选的附件类型映射。服务独占本地文件注册表的访问，无需启动 Runtime 或建立连接即可执行本地文件操作。
 
 | 服务方法 | 输入和职责 |
 | --- | --- |
@@ -172,7 +172,9 @@ uv run pytest -q -rs tests/test_boundaries.py tests/test_workflow_transactions.p
 | `receive` | 校验内容大小，在工作区锁内复核任务和绑定，写入接收件并返回路径和大小。 |
 | `share` | 确认任务仍有效，通过调用方提供的授权函数让 Controller 裁定授予或撤销。 |
 
-[Runtime](../../app/worker/runtime.py) 解析任务身份，分发 MCP 请求，组装协议消息，并将本地句柄发布为控制台链接或 Agent 引用。控制台登记和 Agent 登记共用连接、超时和最多四个并发登记的限制。历史链接复用控制台登记流程。后端提供会话目录和私有附件适配。
+[Runtime](../../app/worker/runtime.py) 解析任务身份，分发 MCP 请求，组装协议消息，并将本地句柄发布为控制台链接或 Agent 引用。控制台登记和 Agent 登记共用连接、超时和最多四个并发登记的限制。历史链接复用控制台登记流程。
+
+[CodingAgent.register_file](../../app/worker/agents/base.py) 默认调用文件服务登记本地文件。Codex 和 Agy 提供会话目录，Amp 提供私有附件类型，负责 URL 验证和按需下载。文件服务不持有 Agent 实例，普通文件的登记和读取不需要附件适配器。
 
 注册时[控制端文件服务](../../app/controler/workers/files.py)统一写入文件路由。Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.owner` 归属信息。控制台链接和旧记录此列为空，仅供控制台下载。
 

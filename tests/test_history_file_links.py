@@ -203,7 +203,7 @@ async def test_only_message_markdown_destinations_are_registered(worker, tmp_pat
 
     async def register(path, backend, *, session_id=None):
         if session_id is not None:
-            return await worker.files.register(path, backend, session_id=session_id)
+            return await worker._agents[backend].register_file(worker.files, path, session_id=session_id)
         assert path == target
         assert backend == "codex"
         return LINK
@@ -238,7 +238,7 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
     async def register(path, backend, *, session_id):
         assert not path.is_absolute()
         assert backend == "codex" and session_id == SESSION
-        file_id = await worker.files.register(path, backend, session_id=session_id)
+        file_id = await worker._agents[backend].register_file(worker.files, path, session_id=session_id)
         registered.append(worker.files.store.lookup(file_id)[1]["path"])
         return LINK
 

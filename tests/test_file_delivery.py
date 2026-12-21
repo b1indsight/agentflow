@@ -248,7 +248,7 @@ async def test_file_service_without_runtime(tmp_path):
     binding = await acquire(pool, 1)
     active = True
     access = WorkspaceAccess(binding, 1, lambda: active)
-    files = WorkerFileService(root, {}, lambda: pool)
+    files = WorkerFileService(root, lambda: pool)
     received = await files.receive(access, b"report")
     handle = await files.register(str(received["path"]), access)
     assert await files.read(handle, binding) == b"report"

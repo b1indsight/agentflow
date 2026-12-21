@@ -241,7 +241,11 @@ class WorkerRuntime:
 
     @cached_property
     def files(self) -> WorkerFileService:
-        return WorkerFileService(self.settings.worker_root, self._agents, lambda: self.workspaces)
+        attachments = {
+            name: adapter for name, agent in self._agents.items()
+            if (adapter := agent.attachment_type()) is not None
+        }
+        return WorkerFileService(self.settings.worker_root, lambda: self.workspaces, attachments=attachments)
 
     @cached_property
     def root_lock(self) -> WorkerRootLock:
@@ -613,7 +617,7 @@ class WorkerRuntime:
         """Publish a console link without granting workspace access."""
         async with self._registration() as connection:
             owner = backend or self.settings.coding_agent
-            handle = await self.files.register(source, owner, session_id=session_id)
+            handle = await self._agents[owner].register_file(self.files, source, session_id=session_id)
             call = FileRegister(**call_header(), method="server.file_register", file_id=handle)
             result = await self._request_server(call, FileRegistered, timeout=10, registration=connection)
             if result.error is not None:

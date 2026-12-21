@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import stat
+from abc import ABC, abstractmethod
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -16,7 +17,6 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.contracts.protocol.tools import ShareFile, ShareOutcome
 from app.domain.models import WorkspaceBinding
-from app.worker.agents.base import CodingAgent
 from app.worker.errors import VcsVerificationError
 from app.worker.state.database import FileLinks
 from app.worker.workspace.workspaces import RepositoryWorkspaces
@@ -34,6 +34,16 @@ def _resolve_session_file(directory: Path, relative: Path) -> Path:
     except (OSError, ValueError, RuntimeError):
         pass
     raise FileFailure("file_unreadable")
+
+
+class Attachment(BaseModel, ABC):
+    """Remote identity stored with its original backend for lazy retrieval."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    url: str
+
+    @abstractmethod
+    async def read(self, worker_root: Path) -> bytes: ...
 
 
 class LocalFile(BaseModel):
@@ -139,35 +149,41 @@ class WorkspaceAccess:
 class WorkerFileService:
     """Local file identities and workspace operations, independent of transport."""
 
-    def __init__(self, root: Path, agents: Mapping[str, CodingAgent], workspaces: Callable[[], RepositoryWorkspaces]):
+    def __init__(
+        self, root: Path, workspaces: Callable[[], RepositoryWorkspaces], *,
+        attachments: Mapping[str, type[Attachment]] | None = None,
+    ) -> None:
         self._root = root
-        self._agents = agents
+        self._attachments = dict(attachments or {})
         self._workspaces = workspaces
         self.store = FileLinks(root)
 
     async def register(
-        self, source: Path | str, owner: str | WorkspaceAccess, *, session_id: str | None = None,
+        self, source: Path | Attachment | str, owner: str | WorkspaceAccess, *, directory: Path | None = None,
     ) -> str:
         """Return a local handle. Workspace sources always use the bound directory."""
         if isinstance(owner, WorkspaceAccess):
+            if not isinstance(source, str) or directory is not None:
+                raise FileFailure("file_unreadable")
             return await _operate(
                 self._workspaces(), owner.binding,
-                lambda root: _register_workspace(root, self.store, owner.binding, owner.attempt_id, str(source)),
+                lambda root: _register_workspace(root, self.store, owner.binding, owner.attempt_id, source),
                 active=owner.active,
             )
-        return await asyncio.to_thread(self._register_console, source, owner, session_id)
+        if isinstance(source, str):
+            raise FileFailure("file_unreadable")
+        return await asyncio.to_thread(self._register_console, source, owner, directory)
 
-    def _register_console(self, source: Path | str, backend: str, session_id: str | None) -> str:
-        agent = self._agents[backend]
+    def _register_console(self, source: Path | Attachment, backend: str, directory: Path | None) -> str:
         try:
             if isinstance(source, Path):
-                if session_id is not None and not source.is_absolute():
-                    source = _resolve_session_file(agent.session_directory(session_id), source)
+                if directory is not None:
+                    source = _resolve_session_file(directory, source)
                 identity, _ = _read(source.resolve(strict=True))
                 record = identity.model_dump(mode="json")
             else:
-                record = agent.attachment_source(source)
-            return self.store.register(agent.backend, record)
+                record = source.model_dump(mode="json")
+            return self.store.register(backend, record)
         except FileNotFoundError:
             raise FileFailure("file_not_found") from None
         except (OSError, ValueError, RuntimeError):
@@ -189,11 +205,11 @@ class WorkerFileService:
                 )
             if backend == "workspace":
                 raise FileFailure("file_not_found")
-            agent = self._agents.get(backend)
-            if agent is None:
-                raise FileFailure("file_unreadable")
             if "url" in source:
-                return await agent.read_attachment(source, root=self._root)
+                adapter = self._attachments.get(backend)
+                if adapter is None:
+                    raise FileFailure("file_unreadable")
+                return await adapter.model_validate(source).read(self._root)
             local = LocalFile.model_validate(source)
             return (await asyncio.to_thread(_read, local.path, local))[1]
         except FileNotFoundError:
