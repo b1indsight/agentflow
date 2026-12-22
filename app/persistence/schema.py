@@ -158,7 +158,7 @@ CREATE TABLE IF NOT EXISTS workers (
   last_assigned_at TIMESTAMPTZ,
   last_error TEXT,
   last_disconnect_reason TEXT,
-  coding_agent TEXT CHECK (coding_agent IN ('codex','amp','agy','codex-app-server')),
+  coding_agent TEXT CHECK (coding_agent IN ('codex','amp','agy')),
   execute BOOLEAN NOT NULL DEFAULT TRUE,
   inference JSONB,
   current_inference_job_id BIGINT REFERENCES jobs(id),
@@ -373,16 +373,16 @@ COLUMN_ADDITIONS = {
     ("flows", "base_branch"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT 'main'",
     ("flow_executions", "repo_identity"): "ALTER TABLE flow_executions ADD COLUMN IF NOT EXISTS repo_identity TEXT",
     ("attempts", "coding_agent"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_agent TEXT"
-        " CHECK (coding_agent IN ('codex','amp','agy','codex-app-server'))",
+        " CHECK (coding_agent IN ('codex','amp','agy'))",
     ("attempts", "coding_model"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_model TEXT"
         " CHECK (coding_model IS NULL OR coding_agent IS NOT NULL)",
     ("workers", "execution_limit"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS execution_limit"
         " INTEGER NOT NULL DEFAULT 10 CHECK (execution_limit>0)",
     ("workers", "reported_generation"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS reported_generation BIGINT",
     ("workers", "allowed_coding_agents"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS allowed_coding_agents TEXT[]"
-        " CHECK (allowed_coding_agents <@ ARRAY['codex','amp','agy','codex-app-server'])",
+        " CHECK (allowed_coding_agents <@ ARRAY['codex','amp','agy'])",
     ("workers", "default_coding_agent"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS default_coding_agent TEXT"
-        " CHECK (default_coding_agent IN ('codex','amp','agy','codex-app-server'))",
+        " CHECK (default_coding_agent IN ('codex','amp','agy'))",
     ("runtime_settings", "models"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS models JSONB NOT NULL DEFAULT '{}'::jsonb",
     ("runtime_settings", "agy_model"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_model TEXT",
     ("runtime_settings", "agy_effort"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_effort TEXT",
@@ -566,8 +566,16 @@ CREATE OR REPLACE TRIGGER scheduling_declaration AFTER INSERT ON scheduling_edge
 
 """
 
+TASK_SCHEDULES = """
+CREATE TABLE IF NOT EXISTS task_schedules (
+    name text PRIMARY KEY,
+    next_run_at timestamptz NOT NULL
+);
+"""
+
 SCHEMAS = (
     SCHEMA,
+    TASK_SCHEDULES,
     NOTIFY_SCHEMA,
     FILE_GRANTS,
     MERGE_SCHEMA,

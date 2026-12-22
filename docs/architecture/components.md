@@ -104,7 +104,11 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [控制台归档清单](../../app/controler/web/ArchiveTree.tsx)通过[同源接口](../../app/controler/http/console.py)提交根和当前 Attempt。[工作流层](../../app/controler/workflow/archive_tree.py)用 FlowStore 的创建树选择主动目标，排除已有结束意图的项和已合并的放弃源，再用同一套首次启动等待条件计算连带影响。单项、批量和预览共用工作流内部的 `ArchiveScope`，显式记录根、主动目标、等待者、跳过项、交付和跨界依赖。工作流在只读快照中解析预览范围，确认时在加锁后重新解析。控制台从 ConsoleStore 批量读取标题，组装 `/archive/preview` 和批量结果的响应。展示标题不参与摘要。两种范围都提交到 `/archive`，由 `ControlService.finish` 统一加锁、复核、收尾和通知。默认只检查根和等待链，保留详情响应。显式指定 `include_descendants=true` 时，还要锁定创建树和跨界关联、复验 `scope` 摘要，返回逐项结果。摘要不能授予操作权限。
 
-[Flow 调度](../../app/controler/workflow/scheduler.py#L79-L95)和[结果恢复、租约回收、评审检查](../../app/controler/runtime.py#L241-L300)共用 [`periodic`](../../app/controler/tasks.py#L10-L24)，各自在独立任务中运行。Flow 调度和结果恢复立即开始，租约回收和周期性评审检查先等一个周期。每轮结束后再计时。Flow 调度在读取快照前订阅变更，执行期间收到的通知会合并为下一轮。等待超时后也会重建依赖图，以补偿丢失的通知或远端变化。见[并发恢复测试](../../tests/test_recovery_concurrency.py#L168-L212)。
+[ServerRuntime](../../app/controler/runtime.py) 启动一个 [TaskScheduler](../../app/controler/scheduler.py)。每个名称对应一个独立协程，在同一个 serve 进程中串行执行该任务。[ScheduleStore](../../app/persistence/schedules.py) 只保存名称和下次 UTC 到期时间，读取后释放连接。首次等待一个周期，重启保留原到期时间，过期只补一次。成功或异常都从结束时重新计时。读取失败时暂停该任务，写入失败时重试同一个到期时间。
+
+分配回收通过 [database_work](../../app/controler/tasks.py) 在线程中执行，保留 AssignmentStore 的事务和锁顺序。停机时等待线程结束再关闭连接池。业务提交和调度进度分开写，崩溃可能导致重放，见[接入与恢复演练](../feature-walkthroughs/recovery.md#定时回收与重启)。
+
+[Flow 调度](../../app/controler/workflow/scheduler.py)、结果恢复和周期评审仍使用 [periodic](../../app/controler/tasks.py)，前两项立即运行，评审先等待一个周期。Flow 调度在读取快照前订阅变更，执行期间收到的通知会合并为下一轮。等待超时后也会重建依赖图，以补偿丢失的通知或远端变化。见[并发恢复测试](../../tests/test_recovery_concurrency.py#L168-L212)。
 
 [FlowSchedulingService](../../app/controler/workflow/scheduler.py#L41-L73)从本轮快照构建依赖图，隔离异常环并按拓扑顺序选出直接前置都已成功的任务。仅对选中任务分批核验共同基线。没有可领取的 INITIAL 就不会触发工作区需求。
 

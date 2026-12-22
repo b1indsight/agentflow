@@ -8,6 +8,7 @@ from typing import Protocol
 from loguru import logger
 from pydantic import ValidationError
 
+from app.controler.tasks import database_work
 from app.persistence.database import Database
 from app.persistence.flows import FlowQuotaError
 
@@ -69,16 +70,6 @@ def process_receipt[T: Receipt](
         except Exception:  # noqa: BLE001 -- periodic sweeps recover committed facts
             logger.warning("post-commit receipt callback failed")
     return True
-
-
-async def database_work[**P, T](operation: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
-    """Join in-flight database work before cancellation can close the pool."""
-    work = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
-    try:
-        return await asyncio.shield(work)
-    except asyncio.CancelledError:
-        await asyncio.gather(work, return_exceptions=True)
-        raise
 
 
 async def cycle(wakeup: asyncio.Event, sweep: Callable[[], object]) -> None:

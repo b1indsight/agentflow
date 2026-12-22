@@ -2,7 +2,6 @@
 
 import asyncio
 from collections.abc import Iterable
-from typing import get_args
 
 from app.communication.gateway import Gateway, Registration
 from app.communication.requests import ReplyRejected, server_request_reply
@@ -11,7 +10,7 @@ from app.contracts.protocol.common import call_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.contracts.protocol.queries import CatalogQuery, CatalogResult
 from app.controler.workers.callbacks import ServerCallbacks
-from app.domain.models import CodingBackend
+from app.domain.models import CODING_BACKENDS, CodingBackend
 
 
 async def _query(peer: Registration[WorkerMessageUnion, ServerMessageUnion]) -> dict[CodingBackend, list[CatalogModel] | None]:
@@ -25,7 +24,7 @@ async def _query(peer: Registration[WorkerMessageUnion, ServerMessageUnion]) -> 
 
 async def read_catalog(
     gateway: Gateway[WorkerMessageUnion, ServerMessageUnion],
-    connections: Iterable[ServerCallbacks], *, shared_settings: bool = False,
+    connections: Iterable[ServerCallbacks],
 ) -> dict[CodingBackend, CatalogGroup]:
     """Take one live snapshot; do not count a superseded session as a second worker."""
     agents = []
@@ -38,14 +37,9 @@ async def read_catalog(
             agents.append(worker.register.allowed_coding_agents or [agent])
             queries.append(_query(peer))
     replies = await asyncio.gather(*queries)
-    groups = {}
-    for backend in get_args(CodingBackend.__value__):
-        entries = []
-        for allowed, reply in zip(agents, replies, strict=True):
-            if backend in allowed:
-                entries.append(reply.get(backend))
-            elif shared_settings and backend == "codex" and "codex-app-server" in allowed:
-                entries.append(reply.get("codex-app-server"))
+    groups: dict[CodingBackend, CatalogGroup] = {}
+    for backend in CODING_BACKENDS:
+        entries = [reply.get(backend) for allowed, reply in zip(agents, replies, strict=True) if backend in allowed]
         successful = [entry for entry in entries if entry is not None]
         by_id: dict[str, CatalogModel] = {}
         for models in successful:
@@ -64,8 +58,4 @@ async def matching_backends(
 ) -> list[CodingBackend]:
     """Find each online backend advertising the exact model ID, once per backend."""
     catalog = await read_catalog(gateway, connections)
-    matches = [name for name, group in catalog.items() if any(model.id == model_id for model in group.models)]
-    # Preserve CLI routing for model-only requests when both Codex transports are available.
-    if "codex" in matches and "codex-app-server" in matches:
-        matches.remove("codex-app-server")
-    return matches
+    return [name for name, group in catalog.items() if any(model.id == model_id for model in group.models)]

@@ -12,11 +12,10 @@ from app.controler.events.consumer import (
     Callbacks,
     consume,
     cycle,
-    database_work,
     fail_receipt,
     process_receipt,
 )
-from app.controler.tasks import drain_bounded, periodic
+from app.controler.tasks import database_work, drain_bounded, periodic
 from app.controler.workflow import review_requests
 from app.controler.workflow.service import ControlService
 from app.domain.identity import IdentityRef

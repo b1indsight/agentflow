@@ -22,7 +22,8 @@ from app.controler.reconciliation.labels import LabelSynchronizer
 from app.controler.reconciliation.projects import ProjectSync
 from app.controler.reconciliation.pull_requests import Reconciler
 from app.controler.review.judge import ReviewJudge
-from app.controler.tasks import periodic
+from app.controler.scheduler import TaskScheduler
+from app.controler.tasks import database_work, periodic
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.catalog import matching_backends
 from app.controler.workers.conversation import ConversationBroker, ConversationService
@@ -44,6 +45,7 @@ from app.persistence.console import ConsoleStore
 from app.persistence.database import Database, database_ready
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
+from app.persistence.schedules import ScheduleStore
 from app.persistence.webhooks import WebhookStore
 from app.persistence.workers import SettingsStore, WorkerStore
 from app.plugins import get_plugin_manager
@@ -135,6 +137,10 @@ class ServerRuntime:
         self.database = database
         self.workers = WorkerStore(database)
         self.assignments = AssignmentStore(database)
+        self.scheduler = TaskScheduler(ScheduleStore(database))
+        self.scheduler.register(
+            "assignment-expiry", interval=settings.worker_sweep_interval, handler=self._recover_assignments,
+        )
         self.reviews = ReviewStore(database)
         self.result_store = ResultStore(database)
         self.webhook_store = WebhookStore(database)
@@ -225,7 +231,7 @@ class ServerRuntime:
             asyncio.create_task(self.label_sync.run()),
             asyncio.create_task(monitor_blocks(self.database, self.settings.worker_sweep_interval)),
             asyncio.create_task(self.flow_scheduler.run(self.settings.worker_sweep_interval)),
-            asyncio.create_task(self._sweep_assignments()),
+            asyncio.create_task(self.scheduler.run()),
             asyncio.create_task(self._sweep_results()),
             asyncio.create_task(self._sweep_reviews()),
         ]
@@ -249,20 +255,12 @@ class ServerRuntime:
             healthy = await database_ready(self.settings.database_url)
             return self._ready and healthy
 
-    async def _sweep_assignments(self) -> None:
-        async for _ in periodic(self.settings.worker_sweep_interval, immediate=False):
-            try:
-                requeued, failed = self.assignments.sweep_expired_assignments()
-                self.metrics.expired.labels("requeued").inc(requeued)
-                self.metrics.expired.labels("failed").inc(failed)
-                if requeued or failed:
-                    logger.warning(
-                        "expired worker assignments: {} requeued, {} failed",
-                        requeued,
-                        failed,
-                    )
-            except Exception:  # noqa: BLE001 -- keep periodic recovery alive after operational errors
-                logger.exception("assignment recovery sweep failed; retrying next sweep")
+    async def _recover_assignments(self) -> None:
+        requeued, failed = await database_work(self.assignments.sweep_expired_assignments)
+        self.metrics.expired.labels("requeued").inc(requeued)
+        self.metrics.expired.labels("failed").inc(failed)
+        if requeued or failed:
+            logger.warning("expired worker assignments: {} requeued, {} failed", requeued, failed)
 
     async def _sweep_results(self) -> None:
         """Recover immediately at startup; network waits never hold the local scheduling loops."""

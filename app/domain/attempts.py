@@ -2,9 +2,9 @@
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, BeforeValidator, Field
 
 from app.domain import utcnow
 from app.domain.identity import IdentityRef
@@ -53,7 +53,15 @@ class FlowDelivery(BaseModel):
         return self.state in SUPERSEDING_DELIVERY_STATES and kind is not JobKind.ARCHIVE
 
 
-type CodingBackend = Literal["codex", "amp", "agy", "codex-app-server"]
+CODING_BACKENDS: tuple[Literal["codex", "amp", "agy"], ...] = ("codex", "amp", "agy")
+
+
+def normalize_coding_backend(value: object) -> object:
+    """Fold the former opt-in codex-app-server transport into codex."""
+    return "codex" if value == "codex-app-server" else value
+
+
+type CodingBackend = Annotated[Literal["codex", "amp", "agy"], BeforeValidator(normalize_coding_backend)]
 
 
 class Attempt(BaseModel):

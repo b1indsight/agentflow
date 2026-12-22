@@ -26,10 +26,12 @@ from pydantic_core import PydanticUseDefault
 
 from app.domain import utcnow
 from app.domain.attempts import (  # noqa: F401 -- public model imports
+    CODING_BACKENDS,
     Attempt,
     CodingBackend,
     DeliveryState,
     FlowDelivery,
+    normalize_coding_backend,
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.identity import IdentityRef

@@ -18,7 +18,7 @@ from tests.test_amp_driver import THREAD, stream
 
 DRIVERS = {"codex": CodexAgent, "amp": AmpCodingAgent, "agy": AgyAgent}
 NATIVE = THREAD.removeprefix("T-")
-SESSIONS = {"codex": "session-1", "amp": THREAD, "agy": f"agy-{NATIVE}"}
+SESSIONS = {"codex": NATIVE, "amp": THREAD, "agy": f"agy-{NATIVE}"}
 
 
 def agy_stream(answer):
@@ -53,12 +53,31 @@ async def test_schema_calls_use_existing_cwd_and_clean_only_owned_files(monkeypa
         schemas.append(schema)
         assert json.loads(schema.read_text())["type"] == "object"
         if backend == "codex":
-            assert ("resume" in args) == resume
+            assert args[1] == "app-server"
             assert "enabled=false" in " ".join(args)
-            assert Path(args[args.index("--output-schema") + 1]) == schema
-            if not resume:
-                assert args[2].startswith("Return only the requested result") and evidence in args[2]
-            script = f"open({args[args.index('-o') + 1]!r},'w').write('{{\"caller_owned\":true}}')"
+            script = f"""
+import json, sys
+def read(method):
+    msg = json.loads(input())
+    assert msg["method"] == method
+    return msg["params"]
+def send(**msg):
+    print(json.dumps(msg), flush=True)
+read("initialize"); send(id=1, result={{}})
+read("initialized")
+read("thread/resume" if {resume!r} else "thread/start")
+send(id=2, result={{"thread": {{"id": {NATIVE!r}}}}})
+turn = read("turn/start")
+assert turn["outputSchema"] == {{"type": "object"}}
+if not {resume!r}:
+    text = turn["input"][0]["text"]
+    assert text.startswith("Return only the requested result") and {evidence!r} in text
+send(id=3, result={{"turn": {{"id": "t"}}}})
+send(method="item/completed", params={{"threadId": {NATIVE!r}, "turnId": "t",
+     "item": {{"type": "agentMessage", "text": '{{"caller_owned":true}}', "phase": "final_answer"}}}})
+send(method="turn/completed", params={{"threadId": {NATIVE!r}, "turn": {{"id": "t", "status": "completed"}}}})
+assert not sys.stdin.read()
+"""
         elif backend == "agy":
             assert ("--conversation" in args) == resume
             assert Path(args[args.index("--json-schema") + 1]) == schema
@@ -172,8 +191,24 @@ async def test_final_budget_is_call_local_and_separate_from_native_streams(monke
 
     async def cli(*args, **kwargs):
         if backend == "codex":
-            script = (f"from pathlib import Path; Path({args[args.index('-o') + 1]!r}).write_text({answer!r}); "
-                      "print('x'*4096)")
+            script = f"""
+import json, sys
+def read():
+    return json.loads(input())
+def send(**msg):
+    print(json.dumps(msg), flush=True)
+assert read()["method"] == "initialize"; send(id=1, result={{}})
+assert read()["method"] == "initialized"
+assert read()["method"] in ("thread/start", "thread/resume")
+send(id=2, result={{"thread": {{"id": {NATIVE!r}}}}})
+assert read()["method"] == "turn/start"; send(id=3, result={{"turn": {{"id": "t"}}}})
+send(method="item/completed", params={{"threadId": {NATIVE!r}, "turnId": "t",
+     "item": {{"type": "agentMessage", "text": "x" * 4096, "phase": "commentary"}}}})
+send(method="item/completed", params={{"threadId": {NATIVE!r}, "turnId": "t",
+     "item": {{"type": "agentMessage", "text": {answer!r}, "phase": "final_answer"}}}})
+send(method="turn/completed", params={{"threadId": {NATIVE!r}, "turn": {{"id": "t", "status": "completed"}}}})
+assert not sys.stdin.read()
+"""
         elif backend == "agy":
             script = f"import sys; sys.stdout.buffer.write({agy_stream(answer)!r})"
         else:

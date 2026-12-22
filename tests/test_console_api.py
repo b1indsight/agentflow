@@ -1821,6 +1821,7 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
 
 
 def test_codex_transports_share_persisted_model_settings(client, headers, store):
+    from app.contracts.console import CreateFlowRequest, ResumeRequest, UpdateWorkerAgentRequest
     from app.domain.models import AgentModelSettings
     from app.persistence.workers import SettingsStore
 
@@ -1833,6 +1834,17 @@ def test_codex_transports_share_persisted_model_settings(client, headers, store)
     assert saved.json()["models"] == {"codex": models["codex"]}
     settings = SettingsStore(store.database).get()
     assert settings.for_backend("codex-app-server") == settings.for_backend("codex")
+    assert CreateFlowRequest.model_validate({
+        "repo": "owner/repo", "installation_id": 1, "task_content": "task", "coding_agent": "codex-app-server",
+    }).coding_agent == "codex"
+    assert ResumeRequest.model_validate({
+        "expected_attempt_id": 1, "coding_agent": "codex-app-server",
+    }).coding_agent == "codex"
+    updated_worker = UpdateWorkerAgentRequest.model_validate({
+        "worker_id": "w1", "default_coding_agent": "codex-app-server",
+        "expected_default_coding_agent": "codex-app-server",
+    })
+    assert updated_worker.default_coding_agent == "codex" and updated_worker.expected_default_coding_agent == "codex"
 
 
 @pytest.mark.parametrize("tree", [False, True])
