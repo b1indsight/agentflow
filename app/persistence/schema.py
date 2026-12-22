@@ -318,9 +318,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_review_active_batch ON review_batches(flow_
   WHERE state IN ('ready','processing');
 """
 
+GITHUB_SYNC_UPGRADE = """
+ALTER TABLE reconcile_checks RENAME TO github_sync_state;
+ALTER TABLE github_sync_state ADD COLUMN pending BOOLEAN NOT NULL DEFAULT TRUE;
+DROP INDEX IF EXISTS ix_reconcile_checks_due;
+CREATE INDEX ix_github_sync_state_due ON github_sync_state(next_at,flow_id) WHERE pending;
+-- Recheck ambiguous old snapshots once. Keep pagination, retry and deferral deadlines.
+UPDATE github_sync_state SET next_at=LEAST(now(),next_at)
+WHERE failures=0 AND cursor IS NULL AND last_error IS DISTINCT FROM 'workflow changed during query';
+"""
+
 RECONCILE_SCHEMA = """
 -- One scheduled GitHub check per Flow and source: the PR status ('pull_request') or a feedback source.
-CREATE TABLE IF NOT EXISTS reconcile_checks (
+CREATE TABLE IF NOT EXISTS github_sync_state (
+  pending BOOLEAN NOT NULL DEFAULT TRUE,
   flow_id BIGINT NOT NULL REFERENCES flows(id),
   source TEXT NOT NULL,
   cursor TEXT,
@@ -332,7 +343,7 @@ CREATE TABLE IF NOT EXISTS reconcile_checks (
   hint_version BIGINT NOT NULL DEFAULT 0,
   PRIMARY KEY(flow_id,source)
 );
-CREATE INDEX IF NOT EXISTS ix_reconcile_checks_due ON reconcile_checks(next_at,flow_id);
+CREATE INDEX IF NOT EXISTS ix_github_sync_state_due ON github_sync_state(next_at,flow_id) WHERE pending;
 """
 
 PROJECT_SCHEMA = """

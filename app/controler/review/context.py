@@ -12,8 +12,8 @@ from app.domain.context_models import (
 from app.domain.models import Flow, ReviewItemKind
 from app.domain.review_models import ReviewBatch
 from app.github import PullRequest, Repository, ReviewThread
-from app.github import threads as thread_api
-from app.github.threads import MAX_THREAD_BYTES, MAX_THREAD_REQUESTS
+from app.github.models import threads as thread_api
+from app.github.models.threads import MAX_THREAD_BYTES, MAX_THREAD_REQUESTS
 
 
 async def _related_discussions(

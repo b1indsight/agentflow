@@ -6,15 +6,16 @@ from types import SimpleNamespace
 import pytest
 from psycopg.errors import CheckViolation, LockNotAvailable
 
-from app.controler.events.router import EventRouter
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind
 from app.github import PullRequestMerge
 from app.github.console import Observation
+from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.store import Store
 from tests.flow_fixtures import sql_all, sql_exec
+from tests.webhook_fixtures import DeliveryFixture
 from tests.workspace_fixtures import register_worker
 
 NOW = datetime(2026, 11, 9, 12, 0, 5, 500000, tzinfo=UTC)
@@ -69,8 +70,8 @@ def test_delayed_merge_automatically_corrects_without_resuming(store, activity, 
     # GitHub merged before local archive, but its delivery arrives after abandonment.
     original = activity.archived(archived.id, archived.required_attempt_id)
     before = authority(store, archived.id, corrected_attempt_id=archived.required_attempt_id)
-    router = EventRouter(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
-    router.dispatch("pull_request", "delayed", merge_payload(archived))
+    router = DeliveryFixture(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
+    router.dispatch(normalize_webhook("pull_request", "delayed", merge_payload(archived)))
     assert store.webhooks.event_seen("delayed")
     current = store.flows.get_flow(archived.id)
     assert current == archived.model_copy(update={"archive_reason": ArchiveReason.SUCCEEDED})
@@ -90,8 +91,8 @@ def test_delayed_merge_automatically_corrects_without_resuming(store, activity, 
     assert corrections[0].metadata["after"] == "succeeded"
     # A later webhook or poll must reuse the fact, not compare origin/arrival time.
     monkeypatch.setattr(store.database, "_clock", lambda: NOW + timedelta(days=1))
-    router.dispatch("pull_request", "delayed", merge_payload(archived))
-    router.dispatch("pull_request", "duplicate-fact", merge_payload(archived))
+    router.dispatch(normalize_webhook("pull_request", "delayed", merge_payload(archived)))
+    router.dispatch(normalize_webhook("pull_request", "duplicate-fact", merge_payload(archived)))
     assert not store.flows.observe_archived_merge(archived.id, archived.required_attempt_id, MERGE, origin="reconciliation")
     assert activity.history(archived.id, archived.required_attempt_id) == events
     assert authority(store, archived.id, corrected_attempt_id=archived.required_attempt_id) == before
@@ -107,14 +108,14 @@ def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, activity,
     current_delivery.pr_number, current_delivery.state = 29, DeliveryState.OPEN
     store.attempts.update_delivery(current_delivery)
     before = authority(store, archived.id, corrected_attempt_id=archived.required_attempt_id)
-    router = EventRouter(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
+    router = DeliveryFixture(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
     payload = merge_payload(resumed)
     payload["installation"]["id"] = 99
-    router.dispatch("pull_request", "late-merge", payload)
+    router.dispatch(normalize_webhook("pull_request", "late-merge", payload))
     assert not store.webhooks.event_seen("late-merge")
     payload["installation"]["id"] = 42
-    router.dispatch("pull_request", "late-merge", payload)
-    router.dispatch("pull_request", "late-merge", payload)
+    router.dispatch(normalize_webhook("pull_request", "late-merge", payload))
+    router.dispatch(normalize_webhook("pull_request", "late-merge", payload))
     assert store.flows.get_flow(resumed.id) == resumed
     assert authority(store, resumed.id, corrected_attempt_id=archived.required_attempt_id) == before
     assert activity.archived(resumed.id, archived.required_attempt_id) == original
@@ -134,7 +135,7 @@ def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, activity,
 def test_actual_merge_time_controls_correction_not_arrival(store, service, archived, seconds_before):
     merge = MERGE.model_copy(update={"merged_at": NOW - timedelta(seconds=seconds_before)})
     service.on_merged(
-        archived, "merge-time", merge_payload(archived, merge)
+        archived, normalize_webhook("pull_request", "merge-time", merge_payload(archived, merge))
     )
     current = store.flows.get_flow(archived.id)
     assert current.state is FlowState.ARCHIVED
@@ -144,11 +145,11 @@ def test_actual_merge_time_controls_correction_not_arrival(store, service, archi
 
 
 def test_conflicting_merge_is_rejected_without_changing_history(store, activity, service, archived):
-    service.on_merged(archived, "first", merge_payload(archived))
+    service.on_merged(archived, normalize_webhook("pull_request", "first", merge_payload(archived)))
     before = activity.history(archived.id, archived.required_attempt_id)
     conflict = MERGE.model_copy(update={"merge_commit_sha": "b" * 40})
     with pytest.raises(ValueError, match="conflict"):
-        service.on_merged(archived, "conflict", merge_payload(archived, conflict))
+        service.on_merged(archived, normalize_webhook("pull_request", "conflict", merge_payload(archived, conflict)))
     assert activity.history(archived.id, archived.required_attempt_id) == before
 
 
@@ -165,12 +166,12 @@ def test_correction_activity_failure_rolls_back_merge_and_outcome(store, activit
         patch.setattr(ActivityStore, "append_flow", fail_correction)
         with pytest.raises(RuntimeError, match="audit unavailable"):
             service.on_merged(
-                archived, "retryable", merge_payload(archived)
+                archived, normalize_webhook("pull_request", "retryable", merge_payload(archived))
             )
     assert store.flows.get_flow(archived.id) == archived
     assert activity.history(archived.id, archived.required_attempt_id) == before
     service.on_merged(
-        archived, "retryable", merge_payload(archived)
+        archived, normalize_webhook("pull_request", "retryable", merge_payload(archived))
     )
     assert store.flows.get_flow(archived.id).archive_reason is ArchiveReason.SUCCEEDED
 
@@ -215,7 +216,9 @@ def test_archive_activity_failure_rolls_back_release_and_cancellation(store, ser
 @pytest.mark.parametrize("first", ["correction", "resume"])
 def test_resume_and_automatic_correction_share_the_workflow_fence(store, archived, first):
     def correct(database):
-        ControlService(database=database).on_merged(archived, "concurrent", merge_payload(archived))
+        ControlService(database=database).on_merged(
+            archived, normalize_webhook("pull_request", "concurrent", merge_payload(archived)),
+        )
 
     def resume(database):
         ControlService(database=database).resume(archived, expected_attempt_id=archived.required_attempt_id)
@@ -270,7 +273,7 @@ def test_saved_merge_evidence_can_be_corrected_despite_unrelated_comments(store,
         ),
     )
     service.on_merged(
-        archived, "already-observed", merge_payload(archived)
+        archived, normalize_webhook("pull_request", "already-observed", merge_payload(archived))
     )
     assert store.flows.get_flow(archived.id).archive_reason is ArchiveReason.SUCCEEDED
     events = activity.history(archived.id, archived.required_attempt_id)

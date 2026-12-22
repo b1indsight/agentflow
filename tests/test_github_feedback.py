@@ -2,11 +2,10 @@
 
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import Mock
 
 import pytest
 
-from app.controler.reconciliation.feedback import FeedbackReconciler
+from app.controler.github_sync.feedback import discussion_updates
 from app.github import (
     GitHubApp,
     GitHubError,
@@ -16,7 +15,7 @@ from app.github import (
     Repository,
     ReviewThread,
 )
-from app.github.threads import fetch_threads, list_review_threads
+from app.github.models.threads import fetch_threads, list_review_threads
 from tests.github import AsyncEndpoint, install_client, mock_sdk, thread_node, thread_page
 from tests.github import github_settings as settings
 
@@ -86,19 +85,16 @@ async def test_deleted_author_stays_in_batch_but_does_not_become_reviewer_input(
     page = await pr.fetch_reviews(limit=1)
     assert len(page.items) == 1 and page.items[0].author is None
     assert page.items[0].body == "edited review" and not page.items[0].is_bot
-    scanner = FeedbackReconciler(
-        pr.repository.installation.app,
-        settle_seconds=0,
-        database=Mock(),
-    )
-    assert scanner._discussion_updates(page, "reviews") == ([], None)
+    assert discussion_updates(page, "reviews", "agentflow[bot]") == ([], None)
 
 
-@pytest.mark.parametrize("malformation", ["cursor", "missing"])
+@pytest.mark.parametrize("malformation", ["cursor", "missing", "actor_type"])
 async def test_incomplete_graphql_data_never_commits_a_page(tmp_path, monkeypatch, malformation):
     data = reviews()
     if malformation == "missing":
         data["repository"] = None
+    elif malformation == "actor_type":
+        del data["repository"]["pullRequest"]["reviews"]["nodes"][0]["author"]["__typename"]
     else:
         data["repository"]["pullRequest"]["reviews"]["pageInfo"] = {
             "hasNextPage": True,

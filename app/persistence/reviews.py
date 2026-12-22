@@ -27,6 +27,7 @@ from app.domain.review_models import (
 )
 from app.domain.review_policy import decide_review_batch
 from app.github import ReviewThreads
+from app.github.webhooks import Feedback, GitHubEvent, after_issue_cutoff
 from app.persistence.database import LIVE_FLOW_SQL, Repository, Row, required
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
@@ -56,9 +57,7 @@ class ReviewStore(Repository):
     def ingest(
         self,
         flow_id: int,
-        delivery_id: str,
-        event_type: str,
-        payload: dict,
+        event: GitHubEvent,
         update: FeedbackUpdate,
         *,
         settle_seconds: float,
@@ -67,7 +66,7 @@ class ReviewStore(Repository):
         """Commit delivery reservation, immutable content and the next deadline as one unit."""
         with self._db.transaction() as tx:
             flow = tx.lock_workflow(flow_id)
-            if not WebhookStore(tx).record_event(delivery_id, event_type, flow_id, payload):
+            if not WebhookStore(tx).reserve(event.audit, flow_id):
                 return False
             delivery = AttemptStore(tx).get_delivery(flow_id)
             if (
@@ -80,29 +79,21 @@ class ReviewStore(Repository):
                 or delivery.state not in {DeliveryState.OPEN, DeliveryState.CLOSED}
             ):
                 return False
-            number = (payload.get("issue" if event_type == "issue_comment" else "pull_request") or {}).get("number")
+            fact = event.fact
+            if not isinstance(fact, Feedback):
+                raise TypeError("expected feedback")
             # Routing happened before this lock; resume may have replaced that PR meanwhile.
-            if number is not None and number not in {flow.issue_number, delivery.pr_number}:
+            if fact.number is not None and fact.number not in {flow.issue_number, delivery.pr_number}:
                 return False
             reviews = self.using(tx)
-            if event_type == "issue_comment" and number == flow.issue_number:
-                cutoff = reviews.issue_comment_cutoff(flow)
-                if cutoff is not None:
-                    timestamp = (payload.get("comment") or {}).get("created_at")
-                    if not isinstance(timestamp, str):
-                        return False
-                    try:
-                        created_at = datetime.fromisoformat(timestamp)
-                    except ValueError:
-                        return False
-                    if created_at.tzinfo is None or created_at < cutoff:
-                        return False
-            previous_body = ((payload.get("changes") or {}).get("body") or {}).get("from")
+            if (event.audit.event_type == "issue_comment" and fact.number == flow.issue_number
+                    and not after_issue_cutoff(fact.comment.created_at, reviews.issue_comment_cutoff(flow))):
+                return False
             if not reviews._append_version(
                 flow.current_attempt_id,
-                delivery_id,
+                event.audit.delivery_id,
                 update,
-                previous_body=previous_body,
+                previous_body=fact.previous_body,
             ):
                 return False
             # Invalidating old content adds no discussion and must not wake a waiting batch.
@@ -215,7 +206,7 @@ class ReviewStore(Repository):
             )
             changed |= appended and not (update.deleted or update.inert)
         if changed:
-            self._touch(flow_id, settle_seconds)
+            self._touch(flow_id, settle_seconds, preserve_deadline=self._has_unused_signal(flow_id))
 
     def _has_unused_signal(self, flow_id: int, selected: list[ReviewFeedback] | None = None) -> bool:
         ids = [item.item_id for item in selected] if selected is not None else None
@@ -228,11 +219,12 @@ class ReviewStore(Repository):
             (flow_id, ids, ids),
         )
 
-    def _touch(self, flow_id: int, delay: float) -> None:
+    def _touch(self, flow_id: int, delay: float, *, preserve_deadline: bool = False) -> None:
         self._db.exec(
             "INSERT INTO review_buffers(flow_id,due_at) VALUES(%s,%s)"
-            " ON CONFLICT(flow_id) DO UPDATE SET due_at=excluded.due_at",
-            (flow_id, self._db.now() + timedelta(seconds=delay)),
+            " ON CONFLICT(flow_id) DO UPDATE SET due_at=CASE WHEN %s THEN"
+            " LEAST(review_buffers.due_at, excluded.due_at) ELSE excluded.due_at END",
+            (flow_id, self._db.now() + timedelta(seconds=delay), preserve_deadline),
         )
 
     def pending(self, flow_id: int, *, for_batch: bool = False) -> list[ReviewFeedback]:
@@ -425,14 +417,14 @@ class ReviewStore(Repository):
                     kind=ReviewItemKind.INLINE, github_id=comment.github_id,
                     author=comment.author, body=comment.body, updated_at=comment.updated_at,
                     path=thread.path, original_commit_id=comment.original_commit_id,
-                    diff_hunk=old.diff_hunk if old else None,
+                    diff_hunk=comment.diff_hunk or (old.diff_hunk if old else None),
                     signal=old.signal if old else "discussion",
                 )
                 changed |= self._append_version(
                     flow.current_attempt_id, None, update, previous_body=old.body if old else None,
                 )
         if changed:
-            self._touch(flow_id, settle_seconds)
+            self._touch(flow_id, settle_seconds, preserve_deadline=self._has_unused_signal(flow_id))
 
     def started(self, job: Job) -> bool:
         """Record model relay once per job stage; return whether this is its first Started."""

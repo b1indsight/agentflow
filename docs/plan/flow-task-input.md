@@ -128,7 +128,7 @@ Issue Flow 仍在 INITIAL/REVISION 准备时读取最新 Issue，并映射为 Ta
 
 - PR 正文：只在有关联 Issue 时自动添加 `Closes #N`；直接任务不追加虚假的关闭指令。[现有逻辑](../../app/controler/workers/flow/service.py#L316-L321)。
 - 合并归档：只向存在的目标发布完成标签和工作区处置凭据。直接任务仍向 PR 发布，省略 Issue 行和 Issue 副作用，工作区清理与 ACK 规则不变。[归档副作用](../../app/controler/workflow/archive.py#L63-L89)。
-- 反馈：直接任务不播种或消费 issue_comments；PR 普通评论、reviews 和 threads 继续工作。[来源调度](../../app/persistence/reconciliation.py#L43-L68)、[来源读取](../../app/controler/reconciliation/feedback.py#L124-L147)。
+- 反馈：直接任务不播种或消费 issue_comments；PR 普通评论、reviews 和 threads 继续工作。[来源调度](../../app/persistence/github_sync.py#L43-L68)、[来源读取](../../app/controler/github_sync/feedback.py#L124-L147)。
 - Projects：无 Issue owner 的 Flow 不参与现有 Issue 型同步，不新增 draft item 或 PR 型投影。[现有 join](../../app/persistence/projects.py#L63-L81)。
 - 关闭、合并、废弃、blocked、停止和恢复照常以 Flow/PR 身份工作，不能因 Issue 缺失而绕过原安全门槛。
 
@@ -209,7 +209,7 @@ ConsoleSync 的 SyncClaim、来源枚举和读取作用域支持可空 Issue。�
 
 新增受现有 owner 认证保护、`no-store` 的 `GET /api/flow-targets?cursor=...`，在现有 console 契约和 API 所有者中提供分页响应：`items: [{repo, installation_id}]`、`next_cursor`、`has_more`。前端选中项目时保存整对身份，再提交既有拟议 `POST /api/flows`；installation ID 不暴露为需要填写的表单字段。
 
-目标从已有 `GitHubApp.fetch_installations()` 和 `Installation.fetch_repositories()` 只读获取，排除暂停安装和归档仓库；不调用标签扫描器或执行标签写入。每次响应只推进有界的安装/仓库页读取，继续游标校验安装页、安装 ID 锚点和仓库页；不用易随过滤变化的数组下标充当身份，也不在一次请求中扫描全部仓库。锚点已失效时明确提示重新读取，不静默跳过目标。原始页过滤后为空仍保留后续游标。[现有安装与仓库分页](../../app/github/apps.py#L53-L104)、[清单和标签操作的边界](../../app/controler/reconciliation/labels.py#L50-L93)。
+目标从已有 `GitHubApp.fetch_installations()` 和 `Installation.fetch_repositories()` 只读获取，排除暂停安装和归档仓库；不调用标签扫描器或执行标签写入。每次响应只推进有界的安装/仓库页读取，继续游标校验安装页、安装 ID 锚点和仓库页；不用易随过滤变化的数组下标充当身份，也不在一次请求中扫描全部仓库。锚点已失效时明确提示重新读取，不静默跳过目标。原始页过滤后为空仍保留后续游标。[现有安装与仓库分页](../../app/github/apps.py#L53-L104)、[清单和标签操作的边界](../../app/controler/github_sync/labels.py#L50-L93)。
 
 现有 `/api/repos` 保持看板历史筛选语义：它只从 `console_flows` 取已出现的仓库，不能单独用于创建选择，否则零历史仓库永远无法开启首个 Flow。也不借用 Projects v2 的可选同步配置充当准入清单。[历史仓库查询](../../app/persistence/console.py#L319-L340)、[现有 API](../../app/controler/console/api.py#L49-L56)。
 

@@ -1,6 +1,8 @@
 """Schedule repairs for current pull-request checks under the workflow lock."""
 
+from app.controler.github_sync.observation import ObservationContext, ResourceService, Snapshot
 from app.domain.models import Flow, FlowState, JobKind
+from app.github.models.checks import CheckSnapshot
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore
 from app.persistence.jobs import JobStore
@@ -25,3 +27,13 @@ def queue_ci_revision(tx: Database, flow: Flow, head: str, failures: list[str]) 
         "instruction": ("CI failed on this pull request. Run the repository's CI checks locally, "
                         "fix the failures, rerun the checks and push the fix."),
     })
+
+
+class CIService(ResourceService):
+    def _apply(
+        self, tx: Database, context: ObservationContext, observation: Snapshot,
+    ) -> tuple[None, None, bool]:
+        if observation is not None:
+            assert isinstance(observation, CheckSnapshot)
+            queue_ci_revision(tx, context.flow, observation.head, observation.failures)
+        return None, None, True

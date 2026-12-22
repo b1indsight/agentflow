@@ -19,9 +19,9 @@ from app.controler.runtime import ServerRuntime
 from app.domain import models
 from app.domain.models import CodingOutput
 from app.github import Installation, Issue, PullRequest, Repository, ReviewThread
-from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
-from app.github import threads as thread_api
+from app.github.models import pull_requests as pr_api
+from app.github.models import threads as thread_api
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore
@@ -340,3 +340,17 @@ async def completed_open_initial(store: Store, prepared_initial):
     completed = store.flows.get_flow(flow.id)
     assert completed is not None
     return completed, subject, github, request, result
+
+
+@pytest.fixture
+def current_issue_labels(monkeypatch):
+    from app.controler.github_sync import issues
+    from app.github.console import SourcePage
+
+    labels = ["flow"]
+
+    async def current(*args):
+        return SourcePage(issue_labels=tuple(labels))
+
+    monkeypatch.setattr(issues, "read_source", current)
+    return labels

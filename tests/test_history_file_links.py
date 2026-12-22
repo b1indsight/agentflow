@@ -440,7 +440,7 @@ async def test_uploaded_history_and_refresh_use_real_registered_files(
                 assert claim is not None and claim.source == "worker"
                 if number == 0:
                     assert claim.cursor is None
-                await runtime.console.sync(claim)
+                await runtime.console.handle(claim)
             current = archive.page(flow.id, limit=50)
             assert current.total == 53
             assert not runtime.console.store.claim()

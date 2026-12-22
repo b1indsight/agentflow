@@ -29,6 +29,7 @@ from app.persistence.schema import (
     COLUMN_ADDITIONS,
     DISPATCH_NOTIFY,
     FILE_GRANTS,
+    GITHUB_SYNC_UPGRADE,
     JOB_FLOW_KIND_INDEX,
     MERGE_SCHEMA,
     NOTIFY_SCHEMA,
@@ -68,7 +69,7 @@ FLOW_TABLES = frozenset({
     "runtime_settings", "flows", "attempts", "jobs", "workers", "worker_file_links",
     "flow_executions", "flow_tool_calls", "events", "execution_stops",
     "result_applications", "result_effects", "review_versions", "review_buffers",
-    "review_batches", "reconcile_checks", "project_destinations", "project_projections",
+    "review_batches", "github_sync_state", "project_destinations", "project_projections",
     "console_flows", "console_activity", "console_sync", "console_installation_backoff",
 })
 
@@ -172,6 +173,11 @@ def require_worker_key(connection: Connection[Row]) -> None:
 def _pending_schema_updates(connection: Connection[Row], relations: dict[str, str]) -> list[str]:
     """Validate the v3 baseline before selecting updates for this installation."""
     tables = {name for name, kind in relations.items() if kind in ("r", "p")}
+    upgrade_sync = "reconcile_checks" in tables
+    if upgrade_sync:
+        if "github_sync_state" in relations:
+            raise ValueError("conflicting GitHub synchronization tables; inspect offline")
+        tables.add("github_sync_state")
     if not (FLOW_TABLES | {"flowtool_schema_version"} <= tables and relations.get("console_facts") == "v"):
         raise ValueError(
             "expected Flow schema v3; inspect the database offline with scripts.migrate_flow_attempts"
@@ -189,8 +195,17 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         raise ValueError(
             "expected Flow schema v3; inspect the database offline with scripts.migrate_flow_attempts"
         )
+    sync_table = "reconcile_checks" if upgrade_sync else "github_sync_state"
+    sync_fields = {"flow_id", "source", "next_at", "last_success_at", "cursor",
+                   "failures", "last_error", "scan_incomplete", "hint_version"}
+    if not upgrade_sync:
+        sync_fields.add("pending")
+    if any((sync_table, field) not in columns for field in sync_fields):
+        raise ValueError(f"incomplete {sync_table}; inspect offline")
     require_worker_key(connection)
     updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
+    if upgrade_sync:
+        updates.append(GITHUB_SYNC_UPGRADE)
     if "scheduling_edges" not in tables or ("scheduling_waits", "recheck_until") not in columns:
         if "scheduling_edges" in tables:
             updates.append(SCHEDULING_EDGE_UPGRADE)

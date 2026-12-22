@@ -5,14 +5,13 @@ from types import SimpleNamespace
 import pytest
 
 from app.contracts.protocol.execution import CodingTask
-from app.controler.reconciliation.ci import queue_ci_revision
-from app.controler.reconciliation.feedback import FeedbackReconciler
+from app.controler.github_sync.ci import CIService, queue_ci_revision
 from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobKind, JobState
 from tests.github import AsyncEndpoint, install_client
 from tests.test_coordinator import apply_result
 from tests.test_revision_delivery import verified_result
-from tests.test_webhook_inbox import consumer
+from tests.webhook_fixtures import consumer
 from tests.workspace_fixtures import report_settled
 
 
@@ -35,10 +34,10 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     nodes = [{"id": "ruff", "name": "Ruff", "status": "COMPLETED", "conclusion": "SUCCESS"}]
     endpoint = AsyncEndpoint(checks_page(pr, nodes))
     install_client(monkeypatch, lambda *a, **kw: SimpleNamespace(async_graphql=endpoint))
-    scanner = FeedbackReconciler(github, database=store.database, settle_seconds=0)
+    scanner = CIService(github, database=store.database, settle_seconds=0)
     store.reconcile.feedback_seed(64)
     check = store.reconcile.feedback_get(flow.id, "ci")
-    await scanner._check(check)
+    await scanner.handle(check)
     query, _ = endpoint.calls[0][0]
     assert "CheckRun{id status conclusion}" in query and "StatusContext{id state}" in query
     # Successful bot events can carry arbitrary text too. Only failure fields wake a scan.
@@ -63,7 +62,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     assert consumer(store).sweep() == 1
     due = [c for c in store.reconcile.feedback_due(64) if c.source == "ci"]
     assert len(due) == 1
-    await scanner._check(due[0])
+    await scanner.handle(due[0])
     job = store.assignments.assign_job("worker-a", "revision", "epoch")
     assert job is not None and job.kind is JobKind.CODING
     if new_head:
@@ -102,7 +101,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     subject.mark_started(job, "worker-a")
     assert await apply_result(subject, job, verified_result(replay)) is JobState.DONE
     # A controller restart can observe the very same failed run after the agent finished.
-    await scanner._check(check)
+    await scanner.handle(check)
     assert [j.id for j in store.jobs.list_jobs(flow.id) if j.continues_pr] == [job.id]
 
 
@@ -132,3 +131,85 @@ async def test_manual_ci_retry_after_head_change_preserves_separate_browser_job(
     assert job.payload["instruction"] in retry.task_content
     assert any((j.payload or {}).get("instruction") == note and j.state is JobState.QUEUED
                for j in store.jobs.list_jobs(flow.id))
+
+
+@pytest.mark.parametrize("scenario", ["webhook", "poll", "superseded", "timeout", "rerun-success"])
+async def test_cancelled_check_on_current_head(store, completed_open_initial, monkeypatch, scenario):
+    # PR #388 timed out in pytest but Actions reported CANCELLED. Only a live read proves ownership.
+    flow, _, github, _, _ = completed_open_initial
+    pr = github.pull_request
+    conclusion = "TIMED_OUT" if scenario == "timeout" else "CANCELLED"
+    nodes = [{"id": "run-388", "status": "COMPLETED", "conclusion": conclusion}]
+    page = checks_page(pr, nodes)
+    endpoint = AsyncEndpoint(page)
+    install_client(monkeypatch, lambda *a, **kw: SimpleNamespace(async_graphql=endpoint))
+    scanner = CIService(github, database=store.database, settle_seconds=0)
+    store.reconcile.feedback_seed(64)
+    check = store.reconcile.feedback_get(flow.id, "ci")
+    if scenario != "poll":
+        original = nodes.pop()
+        await scanner.handle(check)
+        nodes.append(original)
+        payload = {"action": "completed", "repository": {"full_name": flow.repo},
+                   "check_run": {"head_sha": pr.head_sha, "conclusion": conclusion.lower()}}
+        for delivery in ("first", "second"):
+            store.webhooks.receive(delivery, "check_run", payload, "digest")
+        assert consumer(store).sweep() == 2
+        assert not any(job.continues_pr for job in store.jobs.list_jobs(flow.id))
+        assert "ci" in {row.source for row in store.reconcile.feedback_due(64)}
+    target = page["repository"]["pullRequest"]["headRef"]["target"]
+    if scenario == "rerun-success":
+        target["statusCheckRollup"]["state"] = "SUCCESS"
+    if scenario == "superseded":
+        target["oid"] = "new-head"
+        nodes.clear()
+    await scanner.handle(check)
+    await scanner.handle(check)
+    jobs = [job for job in store.jobs.list_jobs(flow.id) if job.continues_pr]
+    if scenario in {"superseded", "rerun-success"}:
+        assert not jobs
+    else:
+        assert len(jobs) == 1
+        assert jobs[0].payload["ci_head_sha"] == pr.head_sha
+        assert jobs[0].payload["ci_failure_ids"] == ["run-388"]
+
+
+async def test_cancelled_run_discarded_when_head_moves_between_pages(store, completed_open_initial, monkeypatch):
+    # A new push cancels A while GraphQL is paging. Neither page proves a complete scan of B.
+    flow, _, github, _, _ = completed_open_initial
+    pr = github.pull_request
+    first = checks_page(pr, [{"id": "old", "status": "COMPLETED", "conclusion": "CANCELLED"}])
+    contexts = first["repository"]["pullRequest"]["headRef"]["target"]["statusCheckRollup"]["contexts"]
+    contexts["pageInfo"] = {"hasNextPage": True, "endCursor": "second"}
+    second = checks_page(pr.model_copy(update={"head_sha": "changed"}), [{"id": "new", "state": "ERROR"}])
+    cursors = []
+
+    async def graphql(query, variables):
+        cursor = variables["cursor"]
+        cursors.append(cursor)
+        return first if cursor is None else second
+
+    install_client(monkeypatch, lambda *a, **kw: SimpleNamespace(async_graphql=graphql))
+    scanner = CIService(github, database=store.database, settle_seconds=0)
+    store.reconcile.feedback_seed(64)
+    await scanner.handle(store.reconcile.feedback_get(flow.id, "ci"))
+    assert cursors == [None, "second"]
+    assert not any(job.continues_pr for job in store.jobs.list_jobs(flow.id))
+
+
+def test_ci_hint_before_first_scan_and_during_read(store, completed_open_initial):
+    # A run can finish before discovery, or after an in-flight query took its snapshot.
+    flow, _, github, _, _ = completed_open_initial
+    pr = github.pull_request
+    schedule = store.reconcile
+    schedule.hint_ci(flow.repo, pr.head_sha)
+    first = schedule.feedback_get(flow.id, "ci")
+    assert first is not None
+    schedule.hint_ci(flow.repo, pr.head_sha)
+    schedule.feedback_finish(first, None, 300)
+    second = schedule.feedback_get(flow.id, "ci")
+    assert second.next_at <= store.now()
+    schedule.feedback_failed(second, 600, "rate_limited")
+    deadline = schedule.feedback_get(flow.id, "ci").next_at
+    schedule.hint_ci(flow.repo, pr.head_sha)
+    assert schedule.feedback_get(flow.id, "ci").next_at == deadline

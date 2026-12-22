@@ -20,7 +20,7 @@ from app.contracts.receipts import stop_receipt_digest
 from app.contracts.result_models import ResultPending
 from app.domain.models import FlowState, JobKind, JobState, VcsKind, WorkspaceBinding
 from app.github import GitHubError, GitHubErrorKind
-from app.github import pull_requests as pr_api
+from app.github.models import pull_requests as pr_api
 from app.persistence.database import required
 from app.worker.agents import process_identity
 from app.worker.agents.cli_process import run_cli_process

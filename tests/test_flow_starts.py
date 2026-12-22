@@ -10,6 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.contracts.protocol.tools import CreateFlow, SendCodingCommand
+from app.controler.github_sync import pull_requests
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.scheduler import FlowSchedulingService
@@ -17,6 +18,7 @@ from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, JobKind
 from app.github import GitHubError, GitHubErrorKind, Repository
+from app.github.webhooks import normalize_webhook
 from app.persistence.console import ConsoleStore
 from app.persistence.flows import FlowStore, InvalidDependency
 from tests.flow_fixtures import apply_flow_event, sql_exec, sql_one
@@ -80,7 +82,7 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
     with runtime.database.read_snapshot() as tx:
         # MCP authorization already established the snapshot before the upstream commit.
         assert store.flows.using(tx).get_flow(c.id).archive_reason is None
-        runtime.service.on_merged(c, "merge-c", merge_payload(c, pr_c))
+        runtime.service.on_merged(c, normalize_webhook("pull_request", "merge-c", merge_payload(c, pr_c)))
         page = console.using(tx).flows()
         assert next(i for i in page.items if i.id == d.id).start_wait.pending == [b.id, c.id]
     standalone = ConsoleStore(store.database)
@@ -98,7 +100,7 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
     apply_flow_event(store, b, FlowEvent.RETRY_REQUESTED)
     assert console.detail(d.id).start_wait.pending == [b.id]
     assert console.detail(d.id).state_version == before
-    runtime.service.on_merged(b, "merge-b", merge_payload(b, pr_b))
+    runtime.service.on_merged(b, normalize_webhook("pull_request", "merge-b", merge_payload(b, pr_b)))
     now += timedelta(minutes=1)
     await runtime.flow_scheduler.schedule_once()
     assert console.detail(d.id).start_wait.baseline.reason == "branch_missing"
@@ -175,7 +177,7 @@ async def test_cancel_resume_and_late_merge_during_verification(store, delegatio
     runtime.service.cancel(b)  # Repeating the old request must not sweep in a later dependency.
     console = runtime.console_store
     assert console.detail(d.id).start_wait.blocked[0].reason == "abandoned"
-    runtime.service.on_merged(b, "correct", merge_payload(b, merge))
+    runtime.service.on_merged(b, normalize_webhook("pull_request", "correct", merge_payload(b, merge)))
     github.refs["main"] = "f" * 40
 
     async def cancel_while_comparing(repo, base, head):
@@ -201,7 +203,7 @@ async def test_old_attempt_cannot_release_and_enqueue_rollback_is_recoverable(st
     merge = make_pr(store, b, 24)
     runtime.service.cancel(b)
     resumed = runtime.service.resume(b, expected_attempt_id=b.required_attempt_id)
-    runtime.service.on_merged(b, "old", merge_payload(b, merge))
+    runtime.service.on_merged(b, normalize_webhook("pull_request", "old", merge_payload(b, merge)))
     d = await create("dependent", b.id)
     console = runtime.console_store
     assert console.detail(d.id).start_wait.pending == [b.id]
@@ -229,7 +231,7 @@ async def test_upstream_reopen_during_remote_read_invalidates_start(store, deleg
     _, create, _, runtime, github = delegation
     b = await create("upstream")
     merge = make_pr(store, b, 43)
-    runtime.service.on_merged(b, "merge-b", merge_payload(b, merge))
+    runtime.service.on_merged(b, normalize_webhook("pull_request", "merge-b", merge_payload(b, merge)))
     other = await create("no PR")
     runtime.service.finish(other, reason=ArchiveReason.SUCCEEDED, summary="done",
                            expected_attempt_id=other.required_attempt_id)
@@ -343,7 +345,7 @@ async def test_topological_frontier_beyond_blocked_prefix(store, delegation, mon
     g = await create("join", d.id, f.id)
     runtime.service.finish(c, reason=ArchiveReason.SUCCEEDED, summary="done", expected_attempt_id=c.required_attempt_id)
     merge = make_pr(store, b, 52)
-    runtime.service.on_merged(b, "merge-b", merge_payload(b, merge))
+    runtime.service.on_merged(b, normalize_webhook("pull_request", "merge-b", merge_payload(b, merge)))
     github.refs["main"] = merge.merge_commit_sha
     queries = runtime.console_store
     before = len(github.resource_calls)
@@ -570,19 +572,26 @@ async def test_cancel_diamond_is_atomic_across_parents(store, delegation, monkey
     assert instruction.state == "failed" and not store.flows.get_flow_execution(d.id)
 
 
-async def test_unmerged_close_does_not_cancel_existing_waiter(store, delegation):
+async def test_unmerged_close_does_not_cancel_existing_waiter(store, delegation, monkeypatch):
     _, create, _, runtime, _ = delegation
     a = await create("source")
     b = await create("waiting", a.id)
     merge = make_pr(store, a, 51)
-    payload = merge_payload(a, merge)
-    payload["pull_request"]["merged"] = False
-    runtime.service.on_closed(a, "unmerged", payload)
+    from tests.sync_fixtures import status
+
+    async def closed(repo, number):
+        assert number == 51
+        return status(a, number=number, merged=False, merged_at=None, merge_commit_sha=None)
+
+    monkeypatch.setattr(pull_requests, "read_pull_request", closed)
+    store.reconcile.hint(a.id)
+    service = pull_requests.PullRequestService(runtime.github, runtime.service, database=runtime.database)
+    await service.handle(store.reconcile.get(a.id))
     detail = runtime.console_store.detail
     assert detail(a.id).archive_reason == "abandoned"
     assert detail(b.id).start_wait.blocked[0].flow_id == a.id
     runtime.service.resume(a, expected_attempt_id=a.required_attempt_id)
-    runtime.service.on_merged(a, "late", merge_payload(a, merge))
+    runtime.service.on_merged(a, normalize_webhook("pull_request", "late", merge_payload(a, merge)))
     assert detail(b.id).start_wait.pending == [a.id]
 
 
@@ -651,7 +660,7 @@ async def test_cancel_during_first_start_verification(store, delegation, monkeyp
     _, create, _, runtime, github = delegation
     a = await create("source")
     merge = make_pr(store, a, 52)
-    runtime.service.on_merged(a, "merged", merge_payload(a, merge))
+    runtime.service.on_merged(a, normalize_webhook("pull_request", "merged", merge_payload(a, merge)))
     b = await create("candidate", a.id)
     c = await create("next", b.id)
     github.refs["main"] = "a" * 40

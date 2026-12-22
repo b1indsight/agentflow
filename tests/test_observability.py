@@ -279,7 +279,7 @@ def test_reconcile_metrics_match_scheduler_eligibility(store, service, postgresq
                     else FlowEvent.DELIVERY_APPLIED,
                 )
         store.reconcile.hint(flow.id)
-        sql_exec(store, "UPDATE reconcile_checks SET next_at=now()-(%s * interval '1 second')"
+        sql_exec(store, "UPDATE github_sync_state SET next_at=now()-(%s * interval '1 second')"
                      " WHERE flow_id=%s AND source='pull_request'",
                      (60 if number <= 2 else 3600, flow.id))
     due = store.reconcile.due(100)

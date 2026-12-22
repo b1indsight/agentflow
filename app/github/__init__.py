@@ -5,8 +5,10 @@ Import resources here; importing their types does not initialize authentication.
 
 from app.github.apps import GitHubApp, Installation, PushCapability
 from app.github.errors import GitHubError, GitHubErrorKind, retry_delay
-from app.github.feedback import FeedbackSource, RemoteFeedback
-from app.github.issues import Issue
+from app.github.models.comments import Comment, FeedbackSource, RemoteFeedback
+from app.github.models.issues import Issue
+from app.github.models.pull_requests import PullRequest, PullRequestMerge
+from app.github.models.threads import ReviewComment, ReviewThread, ReviewThreads
 from app.github.pagination import Batch
 from app.github.projects import (
     Project,
@@ -16,12 +18,11 @@ from app.github.projects import (
     ProjectStatus,
     ProjectTarget,
 )
-from app.github.pull_requests import PullRequest, PullRequestMerge
 from app.github.repositories import LabelDefinition, RemoteRef, Repository
-from app.github.threads import ReviewComment, ReviewThread, ReviewThreads
 
 __all__ = [
     "Batch",
+    "Comment",
     "FeedbackSource",
     "GitHubApp",
     "GitHubError",

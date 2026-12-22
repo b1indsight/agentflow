@@ -8,7 +8,7 @@ from pydantic import Field, PrivateAttr
 
 from app.github._fields import ObservedResource, unobserved_field
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
-from app.github.feedback import RemoteFeedback, fetch_feedback_page
+from app.github.models.comments import RemoteFeedback, fetch_feedback_page
 from app.github.pagination import Batch
 from app.github.repositories import Repository
 
@@ -66,10 +66,10 @@ _COMMENTS = """
 query($owner:String!,$name:String!,$number:Int!,$cursor:String,$limit:Int!){
   repository(owner:$owner,name:$name){issueOrPullRequest(number:$number){
     ... on Issue { comments(first:$limit,after:$cursor) { nodes {
-      fullDatabaseId body createdAt updatedAt author {login __typename}
+      id url fullDatabaseId body createdAt updatedAt author {login __typename}
     } pageInfo {hasNextPage endCursor} } }
     ... on PullRequest { comments(first:$limit,after:$cursor) { nodes {
-      fullDatabaseId body createdAt updatedAt author {login __typename}
+      id url fullDatabaseId body createdAt updatedAt author {login __typename}
     } pageInfo {hasNextPage endCursor} } }
   }}
 }

@@ -10,8 +10,8 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr, m
 
 from app.github._fields import ObservedResource, unobserved_field
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
-from app.github.feedback import RemoteFeedback, fetch_feedback_page
-from app.github.issues import (
+from app.github.models.comments import RemoteFeedback, fetch_feedback_page
+from app.github.models.issues import (
     _add_label,
     _comment,
     _fetch_comments,
@@ -29,7 +29,7 @@ _REVIEWS = """
 query($owner:String!,$name:String!,$number:Int!,$cursor:String,$limit:Int!){
   repository(owner:$owner,name:$name){pullRequest(number:$number){
     reviews(first:$limit,after:$cursor){
-      nodes { fullDatabaseId body updatedAt state author {login __typename} }
+      nodes { id url fullDatabaseId body createdAt updatedAt state author {login __typename} }
       pageInfo {hasNextPage endCursor}
     }
   }}

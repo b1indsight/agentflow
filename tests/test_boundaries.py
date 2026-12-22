@@ -90,7 +90,7 @@ def contains_forbidden(modules: set[str], prefixes: set[str]) -> bool:
 
 
 _SERVER_ENTRYPOINTS = {"app.controler.http", "app.controler.runtime"}
-_THREAD_MODULES = {"app.github.threads"}
+_THREAD_MODULES = {"app.github.models.threads"}
 _PROTOCOL_SUBS = {"execution", "tools", "inference", "workspace", "queries"}
 _CODING_BACKENDS = {f"app.worker.agents.{name}" for name in ("agy", "amp", "bub", "codex")}
 _SERVER_ONLY = {"app.controler", "app.worker", "app.persistence", "app.telemetry",
@@ -109,15 +109,15 @@ _SERVER_ONLY = {"app.controler", "app.worker", "app.persistence", "app.telemetry
     ("github", {"app.domain", "app.contracts", "app.communication", "app.controler",
                 "app.worker", "app.persistence", "app.plugins", "app.telemetry", "psycopg"}),
     ("github/apps.py", {"app.github.repositories", "app.github.projects", "app.controler"}),
-    ("github/repositories.py", {"app.github.issues", "app.github.pull_requests"} | _THREAD_MODULES),
-    ("github/issues.py", {"app.github.pull_requests"} | _THREAD_MODULES),
-    ("github/pull_requests.py", _THREAD_MODULES),
+    ("github/repositories.py", {"app.github.models.issues", "app.github.models.pull_requests"} | _THREAD_MODULES),
+    ("github/models/issues.py", {"app.github.models.pull_requests"} | _THREAD_MODULES),
+    ("github/models/pull_requests.py", _THREAD_MODULES),
     ("controler/access.py", _SERVER_ENTRYPOINTS | {"app.worker"}),
     ("controler/config.py", {"app.worker", "fastapi"}),
     ("controler/tasks.py", {"app.worker", "fastapi"}),
     ("controler/http", {"app.worker"}),
     ("controler/console", _SERVER_ENTRYPOINTS | {
-        "app.worker", "app.controler.events", "app.controler.reconciliation", "fastapi",
+        "app.worker", "app.controler.events", "app.controler.github_sync", "fastapi",
     }),
     ("controler/runtime.py", {
         "app.controler.http", "app.worker.agents", "app.worker.execution", "app.worker.state",
@@ -145,20 +145,28 @@ _SERVER_ONLY = {"app.controler", "app.worker", "app.persistence", "app.telemetry
                                         "app.controler.workflow.results", "app.controler.workflow.service"})
       for name in ("revisions", "archive")),
     ("controler/workflow/effects.py", {"app.controler.workers.flow"}),
-    ("controler/events", _SERVER_ENTRYPOINTS | {"app.worker", "app.controler.workers", "app.controler.reconciliation"}),
-    ("controler/workers", _SERVER_ENTRYPOINTS | {"app.worker", "app.controler.events", "app.controler.reconciliation"}),
-    ("controler/reconciliation", _SERVER_ENTRYPOINTS | {"app.worker", "app.controler.events", "app.controler.workers"}),
+    ("controler/events", _SERVER_ENTRYPOINTS | {"app.worker", "app.controler.workers", "app.controler.github_sync"}),
+    ("controler/workers", _SERVER_ENTRYPOINTS | {"app.worker", "app.controler.events", "app.controler.github_sync"}),
+    ("controler/github_sync", _SERVER_ENTRYPOINTS | {"app.worker", "app.controler.events", "app.controler.workers"}),
     ("controler/workflow", _SERVER_ENTRYPOINTS | {
-        "app.worker", "app.controler.events", "app.controler.workers", "app.controler.reconciliation",
+        "app.worker", "app.controler.events", "app.controler.workers", "app.controler.github_sync",
     }),
     ("controler/review", _SERVER_ENTRYPOINTS | {
         "app.worker", "app.controler.events", "app.controler.workers",
-        "app.controler.reconciliation", "app.controler.workflow",
+        "app.controler.github_sync", "app.controler.workflow",
     }),
 ])
 def test_packages_keep_responsibility_boundaries(package: str, forbidden: set[str]) -> None:
     github_layer = package.startswith("github/")
     modules = imported_modules(Path("app") / package, include_types=github_layer)
+    # Receipts hand off triggers and the console shares Issue reads. Neither runs the dispatcher.
+    allowed_sync = {
+        "controler/events": {"issues", "triggers"},
+        "controler/console": {"issues"},
+    }
+    for name in allowed_sync.get(package, set()):
+        prefix = f"app.controler.github_sync.{name}"
+        modules = {mod for mod in modules if mod != prefix and not mod.startswith(prefix + ".")}
     if package not in {"worker/errors.py", "contracts/protocol/__init__.py"}:
         assert modules, f"No imports found in {package}; check the package path"
     if github_layer:

@@ -21,6 +21,11 @@ class RemoteRef(BaseModel):
     sha: str
 
 
+def label_key(name: str) -> str:
+    """Repository label inventory and live actions use the same case-insensitive identity."""
+    return name.casefold()
+
+
 class LabelDefinition(BaseModel):
     """Defaults used only when a repository label does not already exist."""
 
@@ -102,13 +107,13 @@ class Repository(ObservedResource):
                     self.owner, self.name, per_page=100, page=page,
                 )
                 labels = _LABEL_NAMES.validate_python(result.parsed_data, from_attributes=True)
-                existing.update(label.name.casefold() for label in labels)
+                existing.update(label_key(label.name) for label in labels)
                 if len(labels) < 100:
                     break
                 page += 1
         created: list[str] = []
         for definition in definitions:
-            if definition.name.casefold() in existing:
+            if label_key(definition.name) in existing:
                 continue
             try:
                 with translate_errors(f"create_label ({definition.name})"):
@@ -131,9 +136,9 @@ class Repository(ObservedResource):
             else:
                 created.append(definition.name)
             with translate_errors("repository_label_identity"):
-                if data.name.casefold() != definition.name.casefold():
+                if label_key(data.name) != label_key(definition.name):
                     raise ValueError("label response identity mismatch")
-            existing.add(definition.name.casefold())
+            existing.add(label_key(definition.name))
         return tuple(created)
 
     async def compare_commits(self, base: str, head: str) -> bool:

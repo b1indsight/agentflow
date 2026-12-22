@@ -1,89 +1,29 @@
 import asyncio
-import hashlib
-import hmac
 import json
 from collections.abc import AsyncIterator
-from unittest.mock import Mock
 
 import httpx
 import pytest
 import pytest_asyncio
 from psycopg import OperationalError
 
-from app.communication.gateway import Gateway
-from app.controler.config import ServerSettings
-from app.controler.events.router import EventRouter
-from app.controler.events.webhooks import WebhookConsumer
-from app.controler.http.api import create_app
 from app.controler.runtime import ServerRuntime
-from app.controler.workers.conversation import ConversationService
 from app.domain.models import FlowState
 from app.persistence.store import Store
-from app.plugins import get_plugin_manager
-from app.telemetry.metrics import Metrics
-from tests.github import RecordingGitHub
-from tests.test_router import issue_event
-from tests.test_router import router as router  # noqa: PLC0414
+from tests.webhook_fixtures import issue_event, signed_headers, webhook_client
 from tests.workspace_fixtures import register_worker
 
 
-class WebhookRuntime(ServerRuntime):
-    def __init__(self, router: EventRouter | None = None, settings: ServerSettings | None = None, store: Store | None = None) -> None:
-        self.settings = settings or ServerSettings.model_construct(
-            database_url="postgresql://localhost/test",
-            github_webhook_secret="webhook-secret",
-        )
-        self.settings.webhook_max_body_bytes = 25 * 1024 * 1024
-        self.settings.metrics_token = None
-        self.settings.host, self.settings.port = "test", 0
-        self.metrics = Metrics()
-        self.router = router
-        self.gateway = Mock(spec=Gateway)
-        self.conversations = Mock(spec=ConversationService)
-        self.tasks: list[asyncio.Task[None]] = []
-        self.webhooks = Mock(spec=WebhookConsumer)
-        if store is not None:
-            self.webhooks = WebhookConsumer(
-                self.settings,
-                RecordingGitHub(),
-                database=store.database,
-                plugins=get_plugin_manager(),
-                request_skill_sync=lambda: None,
-            )
-
-    async def receive_webhook(self, event_type: str, delivery_id: str, payload: dict, digest: str) -> None:
-        assert isinstance(self.router, EventRouter)
-        self.webhooks.webhook_store.receive(delivery_id, event_type, payload, digest)
-
-        async def consume() -> None:
-            self.webhooks.sweep()
-
-        self.tasks.append(asyncio.create_task(consume()))
-
-    async def ready(self) -> bool:
-        return True
-
-    def startup(self) -> None:
-        pass
-
-    async def shutdown(self) -> None:
-        if self.tasks:
-            await asyncio.gather(*self.tasks)
-
-
 @pytest.fixture
-def runtime() -> WebhookRuntime:
-    return WebhookRuntime()
+def runtime(server_runtime) -> ServerRuntime:
+    return server_runtime(settings={
+        "github_webhook_secret": "webhook-secret", "allowlist": ["alice"], "trigger_label": "flow",
+    })
 
 
 @pytest_asyncio.fixture
-async def client(runtime: WebhookRuntime) -> AsyncIterator[httpx.AsyncClient]:
-    application = create_app(runtime)
-    transport = httpx.ASGITransport(app=application)
-    async with (
-        application.router.lifespan_context(application),
-        httpx.AsyncClient(transport=transport, base_url="http://test") as instance,
-    ):
+async def client(runtime: ServerRuntime) -> AsyncIterator[httpx.AsyncClient]:
+    async with webhook_client(runtime) as instance:
         yield instance
 
 
@@ -96,44 +36,18 @@ async def test_health_and_invalid_signature(client: httpx.AsyncClient) -> None:
 
 
 async def test_valid_signature_dispatches_webhook(
-    store: Store, router
+    store: Store, runtime, client, current_issue_labels,
 ) -> None:
-    runtime = WebhookRuntime(router, router.settings, store)
-    application = create_app(runtime)
-    transport = httpx.ASGITransport(app=application)
-    payload = issue_event(action="labeled")
-    body = json.dumps(payload).encode()
-    signature = "sha256=" + hmac.new(
-        runtime.settings.github_webhook_secret.encode(), body, hashlib.sha256
-    ).hexdigest()
-
-    async with (
-        application.router.lifespan_context(application),
-        httpx.AsyncClient(transport=transport, base_url="http://test") as client,
-    ):
-        response = await client.post(
-            "/webhook",
-            content=body,
-            headers={
-                "X-GitHub-Event": "issues",
-                "X-GitHub-Delivery": "delivery-1",
-                "X-Hub-Signature-256": signature,
-            },
-        )
-        await asyncio.gather(*runtime.tasks)
-
+    body = json.dumps(issue_event(action="labeled")).encode()
+    response = await client.post("/webhook", content=body, headers=signed_headers(body))
     assert response.status_code == 202
+    assert store.flows.get_active_flow("owner/repo", 7) is None
+    assert await asyncio.to_thread(runtime.webhooks.sweep, asyncio.get_running_loop()) == 1
     flow = store.flows.get_active_flow("owner/repo", 7)
     assert flow is not None
     assert flow.state is FlowState.QUEUED
     register_worker(store, "worker-1", repo=flow.repo)
     assert store.assignments.assign_job("worker-1", "assignment-1") is not None
-
-
-def signed_headers(body: bytes) -> dict[str, str]:
-    return {"X-GitHub-Event": "issues", "X-GitHub-Delivery": "receipt-1",
-            "X-Hub-Signature-256": "sha256=" + hmac.new(
-                b"webhook-secret", body, hashlib.sha256).hexdigest()}
 
 
 async def test_receipt_commit_failure_is_not_acknowledged(client, runtime, monkeypatch):

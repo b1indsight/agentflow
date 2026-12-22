@@ -76,6 +76,8 @@ def legacy(postgresql_url):
             INSERT INTO console_sync(flow_id,source,pending,dirty,claim_token,claim_until,status,limitations,reason)
               VALUES(9,'worker',true,true,'stale',now(),'syncing','["old gap"]','unreachable'),
                     (9,'worker:old',false,false,NULL,NULL,'partial','["old gap"]','unreachable');
+            ALTER TABLE github_sync_state DROP COLUMN pending;
+            ALTER TABLE github_sync_state RENAME TO reconcile_checks;
             INSERT INTO reconcile_checks(flow_id,source,next_at) VALUES(9,'pull_request',now());
             INSERT INTO project_projections(repo,issue_number,project_id,flow_id,config_key,desired_status,next_at)
               VALUES('o/r',2,'project',9,'v','blocked',now());
@@ -127,7 +129,7 @@ def test_upgrade_preserves_archived_history(legacy):
         }
         assert not c.execute("""SELECT flow_id FROM console_sync WHERE pending OR dirty OR claim_token IS NOT NULL
             OR claim_until IS NOT NULL UNION ALL SELECT flow_id FROM project_projections UNION ALL SELECT
-            flow_id FROM review_buffers WHERE due_at IS NOT NULL UNION ALL SELECT flow_id FROM reconcile_checks
+            flow_id FROM review_buffers WHERE due_at IS NOT NULL UNION ALL SELECT flow_id FROM github_sync_state
             UNION ALL SELECT flow_id FROM console_activity WHERE awaiting_agent""").fetchall()
         assert c.execute(
             "SELECT status,limitations,reason FROM console_sync WHERE source='worker:old'"

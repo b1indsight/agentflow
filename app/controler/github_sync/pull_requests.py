@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import suppress
 
 from loguru import logger
 
-from app.controler.tasks import drain_bounded
 from app.controler.workflow.lifecycle import (
     close_delivery,
+    merge_observation,
     pause_delivery,
     prove_reopen,
     record_merge,
@@ -17,25 +16,25 @@ from app.controler.workflow.lifecycle import (
 )
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
-from app.domain.models import TERMINAL_STATES, DeliveryState, FlowState
+from app.domain.models import DeliveryState, FlowState
 from app.github import (
     GitHubApp,
     GitHubError,
     GitHubErrorKind,
-    PullRequest,
     PullRequestMerge,
     Repository,
     retry_delay,
 )
+from app.github.queries import read_pull_request
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
+from app.persistence.github_sync import ReconcileState, ReconcileStore
 from app.persistence.jobs import JobStore
-from app.persistence.reconciliation import ReconcileState, ReconcileStore
 from app.persistence.results import ToolCallStore
 
 
-class Reconciler:
+class PullRequestService:
     """Read tracked PRs outside transactions and apply only still-current observations."""
 
     def __init__(
@@ -43,9 +42,7 @@ class Reconciler:
         github: GitHubApp,
         service: ControlService,
         *,
-        interval: float = 300.0,
         batch_size: int = 64,
-        concurrency: int = 4,
         database: Database,
     ) -> None:
         self.database = database
@@ -53,23 +50,13 @@ class Reconciler:
         self.reconcile_store = ReconcileStore(database)
         self.github = github
         self.service = service
-        self.interval, self.batch_size, self.concurrency = interval, batch_size, concurrency
-        self._stop = asyncio.Event()
-        self._sweep_lock = asyncio.Lock()
+        self.batch_size = batch_size
 
-    async def run(self) -> None:
-        logger.info("reconciler started")
-        while not self._stop.is_set():
-            try:
-                await self._sweep()
-            except Exception:  # noqa: BLE001 -- database failures leave due checks for the next sweep
-                logger.exception("reconcile sweep failed")
-            with suppress(TimeoutError):
-                await asyncio.wait_for(self._stop.wait(), timeout=min(5.0, self.interval))
-
-    async def _sweep(self) -> None:
-        async with self._sweep_lock:
-            for flow_id in self.reconcile_store.merged_backlog(self.batch_size):
+    async def recover_merges(self) -> None:
+        after = 0
+        while True:
+            batch = self.reconcile_store.merged_backlog(self.batch_size, after)
+            for flow_id in batch:
                 try:
                     with self.flows.locked(flow_id) as context:
                         tx, flow = context.database, context.flow
@@ -87,14 +74,12 @@ class Reconciler:
                         self.service.notify_merge(flow)
                 except Exception:  # noqa: BLE001 -- retain corrupt historical facts without starving the sweep
                     logger.exception("merged backlog recovery failed for flow {}", flow_id)
-            self.reconcile_store.seed(self.batch_size)
-            checks = self.reconcile_store.due(self.batch_size)
-            await drain_bounded(
-                checks, self.concurrency, self._check,
-                on_error=lambda check: logger.exception("reconcile failed for flow {}", check.flow_id),
-            )
+            if len(batch) < self.batch_size:
+                return
+            after = batch[-1]
+            await asyncio.sleep(0)
 
-    async def _check(self, check: ReconcileState) -> None:
+    async def handle(self, check: ReconcileState) -> None:
         try:
             with self.flows.locked(check.flow_id) as context:
                 tx = context.database
@@ -115,10 +100,7 @@ class Reconciler:
                 coding = jobs_tx.lifecycle_job(flow.id)
                 blocked = jobs_tx.reopen_blocked(flow.id)
             installation = self.github.installation(flow.installation_id)
-            remote = await PullRequest(Repository(installation, flow.repo), delivery.pr_number).refetch()
-            if (remote.repo != flow.repo or remote.number != delivery.pr_number
-                    or remote.head_repository != flow.repo):
-                raise ValueError("PR observation identity mismatch")
+            remote = await read_pull_request(Repository(installation, flow.repo), delivery.pr_number)
             proof, diagnostic = None, None
             if (
                 flow.archive_reason is None
@@ -163,10 +145,7 @@ class Reconciler:
                 if remote.merged:
                     if remote.state != "closed":
                         raise ValueError("merged PR is not closed")
-                    merge = PullRequestMerge.model_validate({
-                        "number": remote.number, "merged": True, "merged_at": remote.merged_at,
-                        "merge_commit_sha": remote.merge_commit_sha,
-                    })
+                    merge = merge_observation(remote)
                     merged = record_merge(tx, fresh, current, merge, origin="reconciliation")
                     if historical:
                         return  # Merge evidence belongs to A; B owns the active scheduling row.
@@ -190,8 +169,7 @@ class Reconciler:
                                 current, attempts=attempts_tx, assignments=AssignmentStore(tx))
                             FlowStore(tx).transition(fresh, FlowEvent.DELIVERY_BASELINE_REJECTED)
                             diagnostic = "PR source branch changed; verified delivery is unchanged"
-                delay = max(1800.0, self.interval) if fresh.state in TERMINAL_STATES else self.interval
-                reconcile_store_tx.succeeded(flow.id, delay, diagnostic, hint_version=check.hint_version)
+                reconcile_store_tx.succeeded(flow.id, diagnostic, hint_version=check.hint_version)
             if merged:
                 self.service.notify_merge(fresh)
             elif fresh.state != flow.state or current.version != delivery.version:
@@ -209,6 +187,3 @@ class Reconciler:
         with self.flows.locked(check.flow_id) as context:
             if context.flow is not None and context.flow.current_attempt_id == check.attempt_id:
                 ReconcileStore(context.database).failed(check.flow_id, delay, diagnostic)
-
-    def stop(self) -> None:
-        self._stop.set()

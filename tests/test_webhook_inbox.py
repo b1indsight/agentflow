@@ -14,9 +14,11 @@ import pytest
 from psycopg import OperationalError
 
 from app.controler.events.webhooks import WebhookConsumer
+from app.controler.github_sync import issues
 from app.controler.workflow.service import ControlService
 from app.domain.models import DeliveryState, FlowState
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
+from app.github.webhooks import Audit
 from app.persistence.metrics import read_snapshot
 from app.persistence.store import Store
 from app.persistence.webhooks import DeliveryConflict, WebhookStore
@@ -26,34 +28,9 @@ from app.plugins.hookspecs import hookimpl
 from tests.flow_fixtures import sql_all, sql_exec, sql_one
 from tests.github import RecordingGitHub, app_client, response, rest_client
 from tests.github import github_settings as app_settings
+from tests.webhook_fixtures import consumer, payload, receive, settings
 
-
-def settings():
-    return SimpleNamespace(
-        allowlist=["alice"], trigger_label="flow",
-        settle_seconds=75, submit_grace_seconds=15,
-    )
-
-
-def payload(number=7):
-    return {"action": "labeled", "label": {"name": "flow"},
-            "repository": {"full_name": "owner/repo"}, "issue": {"number": number},
-            "sender": {"login": "alice"}, "installation": {"id": 42}}
-
-
-def receive(inbox, delivery="one", body=None):
-    body = payload() if body is None else body
-    return inbox.receive(delivery, "issues", body, hashlib.sha256(json.dumps(body).encode()).hexdigest())
-
-
-def consumer(store, request_skill_sync=lambda: None):
-    return WebhookConsumer(
-        settings(),
-        RecordingGitHub(),
-        database=store.database,
-        plugins=get_plugin_manager(),
-        request_skill_sync=request_skill_sync,
-    )
+pytestmark = pytest.mark.usefixtures("current_issue_labels")
 
 
 def test_pushes_that_do_not_change_skill_source_do_not_wake_workers(store):
@@ -337,7 +314,7 @@ def test_receipt_expiration_keeps_only_business_registrations(store, postgresql_
     # must suppress business processing if GitHub redelivers after receipt expiry.
     now = store.now()
     store._db._clock = lambda: now
-    assert store.webhooks.record_event("registered", "issues", None, payload())
+    assert store.webhooks.reserve(Audit("registered", "issues", payload()), None)
     assert not store.webhooks.list() and store.webhooks.claim() is None
     assert not any(s.family == "inbox" for s in read_snapshot(postgresql_url).samples)
     receive(store.webhooks, "ignored")
@@ -438,7 +415,8 @@ def test_distinct_receipt_waits_for_older_repository_transaction(store: Store) -
     ("pull_request", "closed"), ("issues", "unlabeled"),
     ("pull_request_review_comment", "created"),
 ])
-def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, action):
+def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, action, current_issue_labels):
+    current_issue_labels.clear()
     flow = store.flows.create_flow("owner/repo", 7, 42)
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
@@ -500,11 +478,11 @@ async def test_consumer_shutdown_waits_for_db_transaction_without_blocking_loop(
     started, release = Event(), Event()
     worker = consumer(store)
 
-    def cycle(loop):
+    def cleanup():
         started.set()
         assert release.wait(5)
 
-    monkeypatch.setattr(worker, "_cycle", cycle)
+    monkeypatch.setattr(worker.webhook_store, "cleanup", cleanup)
     task = asyncio.create_task(worker.run())
     await asyncio.to_thread(started.wait, 5)
     task.cancel()
@@ -515,7 +493,7 @@ async def test_consumer_shutdown_waits_for_db_transaction_without_blocking_loop(
         await task
 
 
-def test_retry_cannot_be_overtaken_by_cancellation(store, monkeypatch):
+def test_retry_cannot_be_overtaken_by_cancellation(store, monkeypatch, current_issue_labels):
     trigger = ControlService.create_flow
     receive(store.webhooks, 'trigger')
     def fail(*args, **kwargs):
@@ -525,9 +503,103 @@ def test_retry_cannot_be_overtaken_by_cancellation(store, monkeypatch):
     cancelled = payload()
     cancelled['action'] = 'unlabeled'
     receive(store.webhooks, 'cancel', cancelled)
+    current_issue_labels.clear()
     # Cancellation must wait for the older accepted trigger, including its backoff.
     assert consumer(store).sweep() == 0
     monkeypatch.setattr(ControlService, 'create_flow', trigger)
     sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.now(),))
     assert consumer(store).sweep() == 2
     assert store.flows.get_active_flow('owner/repo', 7) is None
+
+
+def test_bot_comment_still_reaches_console_without_changing_workflow(store, review_flow):
+    from app.persistence.activity import ActivityStore
+
+    body = {
+        "action": "created", "repository": {"full_name": review_flow.repo},
+        "issue": {"number": 17, "pull_request": {}},
+        "sender": {"login": "build[bot]", "type": "Bot"},
+        "comment": {"id": 971, "body": "/flow stop", "created_at": review_flow.created_at.isoformat(),
+                    "user": {"login": "build[bot]", "type": "Bot"}},
+    }
+    store.webhooks.receive("bot", "issue_comment", body, "digest")
+    assert consumer(store).sweep() == 1
+    assert not store.webhooks.event_seen("bot")
+    assert store.flows.get_flow(review_flow.id) == review_flow
+    assert store.reviews.pending(review_flow.id) == []
+    versions = ActivityStore(store.database).page(review_flow.id).items
+    assert any(item.key.endswith(":comment:971") and item.source == "pr.comments" for item in versions)
+
+
+def test_late_label_event_cannot_start_flow_after_removal(store, current_issue_labels):
+    receive(store.webhooks)
+    current_issue_labels.clear()
+    assert consumer(store).sweep() == 1
+    assert store.webhooks.event_seen("one")
+    assert store.flows.get_active_flow("owner/repo", 7) is None
+
+
+def test_label_throttle_preserves_deadline_and_repository_order(store, clock, monkeypatch):
+    from app.github.console import SourcePage
+
+    async def read(*args):
+        if clock.now < deadline:
+            raise GitHubError(GitHubErrorKind.RATE_LIMITED, "issue", retry_after="600")
+        return SourcePage(issue_labels=("flow",))
+
+    deadline = clock.now + timedelta(seconds=600)
+    monkeypatch.setattr(issues, "read_source", read)
+    receive(store.webhooks)
+    receive(store.webhooks, "two", payload(8))
+    assert consumer(store).sweep() == 0
+    clock.now = deadline - timedelta(seconds=1)
+    assert store.webhooks.claim() is None
+    clock.now = deadline
+    assert consumer(store).sweep() == 2
+
+
+async def test_slow_label_does_not_block_other_repository_or_drain_backlog_on_shutdown(store, monkeypatch):
+    from app.github.console import SourcePage
+
+    started, other, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def read(repo, number, *args):
+        seen.append(number)
+        if number == 7:
+            started.set()
+            await release.wait()
+        elif number == 9:
+            other.set()
+        return SourcePage(issue_labels=())
+
+    monkeypatch.setattr(issues, "read_source", read)
+    receive(store.webhooks)
+    receive(store.webhooks, "two", payload(8))
+    receive(store.webhooks, "other", payload(9) | {"repository": {"full_name": "owner/other"}})
+    task = asyncio.create_task(consumer(store).run())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(other.wait(), 2)
+    finally:
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert 8 not in seen
+
+
+def test_rejected_label_is_audited_without_remote_lookup(store, monkeypatch):
+    warnings = []
+
+    async def unexpected(*args):
+        pytest.fail("unapproved label must not trigger a remote read")
+
+    monkeypatch.setattr(issues, "read_source", unexpected)
+    monkeypatch.setattr("app.controler.github_sync.issues.logger.warning", lambda *args: warnings.append(args))
+    receive(store.webhooks, body=payload() | {"sender": {"login": "mallory"}})
+    assert consumer(store).sweep() == 1
+    assert store.webhooks.event_seen("one")
+    assert store.flows.get_active_flow("owner/repo", 7) is None
+    assert len(warnings) == 1 and warnings[0][-1] == "mallory"

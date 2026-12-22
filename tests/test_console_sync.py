@@ -43,7 +43,7 @@ async def sync_worker_page(store, flow, page, cursor):
     sql_exec(store, "UPDATE console_sync SET next_at=now()")
     claim = sync.store.claim()
     assert claim and claim.source == "worker" and claim.cursor == cursor
-    await sync.sync(claim)
+    await sync.handle(claim)
     conversations.read.assert_awaited_once_with(flow.id, cursor, 50)
     return next(s for s in ConsoleStore(store.database).sources(flow.id) if s.source == "worker")
 
@@ -88,10 +88,10 @@ async def test_direct_task_registers_only_real_remote_sources_and_still_reads_wo
     sync = ConsoleSynchronizer(github, conversations, database=store.database)
     remote = sync.store.claim()
     assert remote and remote.source == "github" and remote.issue_number is None
-    await sync.sync(remote)
+    await sync.handle(remote)
     worker = sync.store.claim()
     assert worker and worker.source == "worker" and worker.issue_number is None
-    await sync.sync(worker)
+    await sync.handle(worker)
     conversations.read.assert_awaited_once_with(flow.id, None, 50)
     assert sync.store.claim() is None
     assert ActivityStore(store.database).history(flow.id, flow.required_attempt_id)
@@ -103,7 +103,7 @@ async def test_direct_task_registers_only_real_remote_sources_and_still_reads_wo
     store.attempts.update_delivery(delivery)
     remote = sync.store.claim()
     assert remote and remote.source == "github" and remote.pr_number == 17
-    await sync.sync(remote)
+    await sync.handle(remote)
     names = {row["source"] for row in sql_all(store, "SELECT source FROM console_sync")}
     assert "pr.comments" in names and "pr.review_threads" in names
     assert not any(name.startswith("issue.") for name in names)
@@ -126,7 +126,7 @@ async def test_queued_historical_ci_is_retired_without_github_reads(store, issue
     claims = [sync.store.claim() for _ in range(3)]
     for claim in claims:
         assert claim is not None
-        await sync.sync(claim)
+        await sync.handle(claim)
 
     github.installation.assert_not_called()
     rows = sql_all(store, "SELECT source,dirty FROM console_sync WHERE pending ORDER BY source")
@@ -176,7 +176,7 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
         control.cancel(issue_flow)
         issue_flow = control.resume(issue_flow, expected_attempt_id=issue_flow.required_attempt_id)
         assert issue_flow.current_attempt_id != attempt.id
-    await sync.sync(claim)
+    await sync.handle(claim)
     conversations.read.assert_awaited_once_with(issue_flow.id, None, 50)
     first = activity.page(issue_flow.id)
     message = next(i for i in first.items if i.source == "worker" and i.kind == "message")
@@ -198,7 +198,7 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     again = sync.store.claim()
     assert again and again.cursor == "eof-checkpoint"
     assert again.attempt_id == issue_flow.current_attempt_id
-    await sync.sync(again)
+    await sync.handle(again)
     assert activity.page(issue_flow.id).snapshot == first.snapshot
     [answer] = [i for i in first.items if i.key == f"worker:{attempt.id}:0:record-3"]
     assert (answer.source, answer.author) == ("worker", "assistant")
@@ -350,7 +350,7 @@ async def test_worker_availability_recovers_without_a_permanent_coverage_gap(
     sync = ConsoleSynchronizer(Mock(), conversations, database=store._db)
     claim = sync.store.claim()
     assert claim is not None
-    await sync.sync(claim)
+    await sync.handle(claim)
     before = next(s for s in ConsoleStore(store._db).sources(issue_flow.id) if s.source == "worker")
     assert before.status == "unavailable" and before.reason == reason
     assert before.limitations == [] and before.last_success_at is None
@@ -358,7 +358,7 @@ async def test_worker_availability_recovers_without_a_permanent_coverage_gap(
     only_worker(store._db)
     claim = sync.store.claim()
     assert claim is not None
-    await sync.sync(claim)
+    await sync.handle(claim)
     after = next(s for s in ConsoleStore(store._db).sources(issue_flow.id) if s.source == "worker")
     assert after.status == "available" and after.reason is None
     assert after.limitations == [] and after.last_success_at is not None
@@ -512,7 +512,7 @@ async def test_shutdown_during_failed_batch_waits_for_real_database_threads(
         finally:
             drained.append(done.is_set())
 
-    monkeypatch.setattr(sync, "sync", source)
+    monkeypatch.setattr(sync, "handle", source)
     run = asyncio.create_task(sync.run())
     try:
         async with asyncio.timeout(3):
@@ -575,7 +575,7 @@ async def test_batch_drains_siblings_before_retry_or_shutdown(store, monkeypatch
             await release.wait()
 
     monkeypatch.setattr(sync, "db", db)
-    monkeypatch.setattr(sync, "sync", source)
+    monkeypatch.setattr(sync, "handle", source)
     run = asyncio.create_task(sync.run())
     try:
         await asyncio.wait_for(started.wait(), 3)

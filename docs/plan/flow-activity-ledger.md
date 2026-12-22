@@ -18,7 +18,7 @@
   [`lifecycle.py`](../../app/controler/workflow/lifecycle.py)、
   [`results.py`](../../app/controler/workflow/results.py)、
   [`service.py`](../../app/controler/workflow/service.py) 和
-  [PR 对账](../../app/controler/reconciliation/pull_requests.py)；另有直接的 `UPDATE flows` 语句
+  [PR 对账](../../app/controler/github_sync/pull_requests.py)；另有直接的 `UPDATE flows` 语句
   位于 [`jobs.py`](../../app/persistence/jobs.py)、[`workers.py`](../../app/persistence/workers.py)、
   `results.py` 和 [`coordinator.py`](../../app/controler/workflow/coordinator.py)。
   状态变化的记录由[数据库触发器](../../app/persistence/console_schema.py)事后生成：它保存视图的前后快照，

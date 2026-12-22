@@ -14,7 +14,7 @@ from app.persistence.database import (
     require_worker_key,
     schema_relations,
 )
-from app.persistence.schema import SCHEMAS
+from app.persistence.schema import GITHUB_SYNC_UPGRADE, SCHEMAS
 
 
 def flow_schema_version(connection: Connection[Row]) -> str:
@@ -65,7 +65,7 @@ def flow_schema_version(connection: Connection[Row]) -> str:
         if not (legacy & columns) and "flow_attempt_legacy_map" not in names:
             return "current"
     elif (
-        FLOW_TABLES <= names
+        (FLOW_TABLES - {"github_sync_state"}) | {"reconcile_checks"} <= names
         and legacy <= columns
         and not (new & columns)
         and not ((obsolete | {"flow_attempt_legacy_map"}) & names)
@@ -201,6 +201,7 @@ def _freeze(c: Connection[Row]) -> None:
     c.execute("UPDATE flows SET history_only=true,is_issue_owner=false")
     # A public link names a worker file, not a Flow. Retire old capabilities as one registry.
     c.execute("ALTER TABLE worker_file_links RENAME TO historical_worker_file_links")
+    c.execute(GITHUB_SYNC_UPGRADE)
     for schema in SCHEMAS:
         c.execute(schema)
     # Keep coverage, timestamps, gaps, cursors and source content. Stopping a scan does not
@@ -211,7 +212,7 @@ def _freeze(c: Connection[Row]) -> None:
           status=CASE WHEN status IN ('pending','syncing') THEN 'partial' ELSE status END
           WHERE pending OR dirty OR claim_token IS NOT NULL OR claim_until IS NOT NULL;
         DELETE FROM project_projections;
-        DELETE FROM reconcile_checks;
+        DELETE FROM github_sync_state;
         UPDATE review_buffers SET due_at=NULL WHERE due_at IS NOT NULL;
         UPDATE console_activity SET awaiting_agent=false WHERE awaiting_agent;
     """)

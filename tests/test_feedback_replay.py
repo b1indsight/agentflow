@@ -8,6 +8,7 @@ import pytest
 
 from app.domain.models import ReviewItemKind
 from app.github import ReviewThreads
+from app.github.webhooks import normalize_webhook
 from app.persistence.reviews import ReviewStore
 from app.persistence.store import Store
 from tests.test_review_batches import batch_for, claim, feedback, ingest
@@ -16,8 +17,9 @@ from tests.test_review_resolution import human, snapshot
 
 def edit(store, flow, clock, delivery, previous, body, kind=ReviewItemKind.INLINE):
     return store.reviews.ingest(
-        flow.id, delivery, "pull_request_review_comment",
-        {"changes": {"body": {"from": previous}}}, feedback(clock, body=body, kind=kind),
+        flow.id,
+            normalize_webhook("pull_request_review_comment", delivery, {"changes": {"body": {"from": previous}}}),
+            feedback(clock, body=body, kind=kind),
         settle_seconds=75, submit_grace_seconds=15,
     )
 

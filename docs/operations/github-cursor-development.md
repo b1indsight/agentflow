@@ -9,8 +9,8 @@
 仅数据库内容全部已经采用新评论结构，而需要重新开始反馈扫描时，可在停止 serve 后执行：
 
 ```sql
-UPDATE reconcile_checks
-SET cursor = NULL, next_at = CURRENT_TIMESTAMP, failures = 0,
+UPDATE github_sync_state
+SET pending = TRUE, cursor = NULL, next_at = CURRENT_TIMESTAMP, failures = 0,
     last_error = NULL, scan_incomplete = FALSE, last_success_at = NULL
 WHERE source <> 'pull_request';
 ```

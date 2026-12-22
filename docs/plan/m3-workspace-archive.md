@@ -250,7 +250,7 @@ PostgreSQL 验证冻结身份/围栏拒绝，真实 worker/control 往返验证�
 - [`MergeArchiveNotice`](../../app/contracts/receipts.py) 只允许 v2/control 持久收件，不加入 Worker wire；真实执行继续写 v1。保留已知历史 reader 和摘要，通知没有 Worker/token/workspace/generation。[`ResultApplication`](../../app/controler/workflow/results.py) 与 [`ResultEffects`](../../app/controler/workflow/effects.py) 验证不可变归档活动后发送，权限失败保留冻结缺项，显式 retry 不派发编码或再次清理。旧未知评论先核对共享 marker；已恢复轮次及新 Issue owner 的标签不被旧通知覆盖。
 - [`WorkerStore`](../../app/persistence/workers.py)、[`StopStore`](../../app/persistence/stops.py) 继续用原 job/token/epoch/workspace/generation/binding 时间与持久回执保护资源。精确停止 ACK 与库存结清才允许复用；释放失败连同 claim 清空一起回滚。只有明确未分配的本地通知可不参与资源阻塞，远端或畸形相似记录继续阻塞。
 - 旧已授权 ARCHIVE 保持唯一清理拥有者，按原冻结身份恢复；只领取/冻结但未授权派发的准备退役并保留原停止责任。归档后的编码不能开始或恢复，迟到执行结果保留事实及回执但不能改写交付、会话或业务结论。
-- [`merged_backlog`](../../app/persistence/reconciliation.py) 有界恢复当前轮次的完整 merge 事实，包含已释放/缺失绑定历史；仍 open 的执行失败与证据不全记录不变。`flow show` 分开显示业务归档、执行绑定释放与通知状态，不把绑定释放表述成物理清理确认。同 Flow 的 resume 仍等待旧绑定释放。
+- [`merged_backlog`](../../app/persistence/github_sync.py) 有界恢复当前轮次的完整 merge 事实，包含已释放/缺失绑定历史；仍 open 的执行失败与证据不全记录不变。`flow show` 分开显示业务归档、执行绑定释放与通知状态，不把绑定释放表述成物理清理确认。同 Flow 的 resume 仍等待旧绑定释放。
 - README、CHANGELOG 与[升级说明](../operations/upgrade.md#合并归档与资源回收分离)已更新。本次不增加 DDL，不改变 wire20/journal v5/manifest v2；新通知收件写入后禁止直接降级到旧 reader。
 
 #### 已执行的验收

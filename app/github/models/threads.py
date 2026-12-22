@@ -10,26 +10,23 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr
 
 from app.github._fields import ObservedResource, unobserved_field
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
+from app.github.models.comments import InlineComment, graphql_comment_fields
+from app.github.models.pull_requests import PullRequest
 from app.github.pagination import Batch, next_cursor, validate_limit
-from app.github.pull_requests import PullRequest
 
 _RESOLVE = """mutation($threadId: ID!) {
   resolveReviewThread(input: {threadId: $threadId}) { thread { isResolved } }
 }"""
 
 
-class ReviewComment(BaseModel):
+class ReviewComment(InlineComment):
     """Remote comment identity and content version; node_id is never a thread ID."""
 
-    model_config = ConfigDict(frozen=True)
     github_id: int = Field(gt=0)
     node_id: str
     author: str
     is_bot: bool
-    body: str
     updated_at: AwareDatetime
-    reply_to_id: int | None = None
-    original_commit_id: str | None = None
 
 
 class ReviewThread(ObservedResource):
@@ -108,7 +105,7 @@ class ReviewThread(ObservedResource):
             return await reader.one(self.thread_id, root_comment_id=self.root_comment_id)
 
     async def fetch_comments(
-        self, *, cursor: str | None = None, limit: int = 20,
+        self, *, cursor: str | None = None, limit: int = 20, include_diff_hunk: bool = False,
     ) -> Batch[ReviewComment]:
         """Request one comment batch from this thread using its native comment cursor.
 
@@ -122,7 +119,7 @@ class ReviewThread(ObservedResource):
         client = pr.repository.installation._client(auto_retry=False)
         with translate_errors("review_thread_comments"):
             try:
-                data = await client.async_graphql(THREAD_QUERY, {
+                data = await client.async_graphql(_comments_query(include_diff_hunk), {
                     "id": self.thread_id, "cursor": cursor, "limit": limit,
                 })
             except GraphQLFailed as error:
@@ -218,21 +215,32 @@ THREAD_METADATA = """
 id isResolved isOutdated path
 pullRequest { number repository { nameWithOwner } }
 """
-COMMENT_FIELDS = """
+
+
+def _comment_fields(include_diff_hunk: bool) -> str:
+    # Wide context scans can exceed the response limit if every comment includes code.
+    excerpt = "diffHunk" if include_diff_hunk else ""
+    return """
   nodes { fullDatabaseId id body updatedAt author { login __typename }
-          replyTo { fullDatabaseId } originalCommit { oid } }
+          replyTo { fullDatabaseId } originalCommit { oid } """ + excerpt + """ }
   pageInfo { hasNextPage endCursor }
 """
-THREAD_FIELDS = THREAD_METADATA + "comments(first:20){" + COMMENT_FIELDS + "}"
-THREAD_QUERY = (
-    "query($id:ID!,$cursor:String,$limit:Int!){node(id:$id){... on PullRequestReviewThread{"
-    + THREAD_METADATA + "comments(first:$limit,after:$cursor){" + COMMENT_FIELDS + "}}}}"
-)
-_THREADS = """
+
+
+def _comments_query(include_diff_hunk: bool = False) -> str:
+    return (
+        "query($id:ID!,$cursor:String,$limit:Int!){node(id:$id){... on PullRequestReviewThread{"
+        + THREAD_METADATA + "comments(first:$limit,after:$cursor){" + _comment_fields(include_diff_hunk) + "}}}}"
+    )
+
+
+def _threads_query(include_diff_hunk: bool = False) -> str:
+    fields = THREAD_METADATA + "comments(first:20){" + _comment_fields(include_diff_hunk) + "}"
+    return """
 query($owner:String!,$name:String!,$pr:Int!,$cursor:String,$limit:Int!){
 repository(owner:$owner,name:$name){pullRequest(number:$pr){
 reviewThreads(first:$limit,after:$cursor){nodes{
-""" + THREAD_FIELDS + "} pageInfo {hasNextPage endCursor}}}}}"
+""" + fields + "} pageInfo {hasNextPage endCursor}}}}}"
 
 
 def belongs_to_pr(node: dict[str, Any], repo: str, pr: int) -> bool:
@@ -255,11 +263,11 @@ def decode_comment_batch(
         if raw is None:
             complete = False
             continue
-        author = raw["author"]
+        fields = graphql_comment_fields(raw)
+        if fields["author"] is None:
+            fields["author"] = "deleted-user"
         comment = ReviewComment(
-            github_id=raw["fullDatabaseId"], node_id=raw["id"], body=raw["body"],
-            updated_at=raw["updatedAt"], author=author["login"] if author else "deleted-user",
-            is_bot=bool(author and author["__typename"] == "Bot"),
+            **fields, diff_hunk=raw.get("diffHunk"),
             reply_to_id=raw["replyTo"]["fullDatabaseId"] if raw["replyTo"] else None,
             original_commit_id=raw["originalCommit"]["oid"] if raw["originalCommit"] else None,
         )
@@ -286,14 +294,14 @@ def decode_thread(node: dict[str, Any], pull_request: PullRequest) -> ReviewThre
 
 
 async def fetch_threads(
-    pr: PullRequest, *, cursor: str | None = None, limit: int = 100,
+    pr: PullRequest, *, cursor: str | None = None, limit: int = 100, include_diff_hunk: bool = False,
 ) -> Batch[ReviewThread]:
     """Request threads with their first 20 comments and independent comment cursors."""
     validate_limit(limit)
     repo = pr.repository
     client = repo.installation._client(auto_retry=False)
     with translate_errors("review_threads"):
-        data = await client.async_graphql(_THREADS, {
+        data = await client.async_graphql(_threads_query(include_diff_hunk), {
             "owner": repo.owner, "name": repo.name, "pr": pr.number, "cursor": cursor, "limit": limit,
         })
         if data.get("errors") or len(json.dumps(data).encode()) > MAX_THREAD_BYTES:
@@ -387,7 +395,7 @@ class ThreadReader:
             cursor = self._cursor(page, seen)
             if cursor is None:
                 break
-            data = await self._read(THREAD_QUERY, {"id": node["id"], "cursor": cursor, "limit": 20})
+            data = await self._read(_comments_query(), {"id": node["id"], "cursor": cursor, "limit": 20})
             follow = data.get("node") if data else None
             if (not follow or follow["id"] != node["id"]
                     or follow["pullRequest"] != pull):
@@ -402,7 +410,7 @@ class ThreadReader:
 
     async def one(self, thread_id: str, *, root_comment_id: int | None = None) -> ReviewThread:
         """Read bounded evidence, checking a known root against all collected comments."""
-        data = await self._read(THREAD_QUERY, {"id": thread_id, "cursor": None, "limit": 20})
+        data = await self._read(_comments_query(), {"id": thread_id, "cursor": None, "limit": 20})
         node = data.get("node") if data else None
         if node and node["id"] == thread_id:
             await self._thread(node)
@@ -431,7 +439,7 @@ class ThreadReader:
         seen: set[str] = set()
         ids: set[str] = set()
         while True:
-            data = await self._read(_THREADS, {"owner": owner, "name": name,
+            data = await self._read(_threads_query(), {"owner": owner, "name": name,
                 "pr": self.snapshot.pr_number, "cursor": cursor, "limit": 100})
             if data is None:
                 break

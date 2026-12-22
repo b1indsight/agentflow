@@ -13,10 +13,10 @@ from app.domain.models import Flow, Job, utcnow
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database, Row
 from app.persistence.flows import AttemptStore, FlowStore
+from app.persistence.github_sync import ReconcileStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
 from app.persistence.projects import ProjectStore
-from app.persistence.reconciliation import ReconcileStore
 from app.persistence.results import ResultStore, ToolCallStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.stops import StopStore

@@ -15,11 +15,11 @@
 
 Control 使用 `AGENTFLOW_GITHUB_APP_ID` 和 `AGENTFLOW_GITHUB_PRIVATE_KEY_PATH` 初始化 [GitHubApp](../../app/github/apps.py)，要求 ID 为正数、私钥可读且非空。SDK 用私钥签短期 [App JWT](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app)。Control 以 App 身份读取自身的 slug，得到 `slug[bot]`，并可换取[安装令牌](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)。安装令牌通常一小时过期，权限不能超过该 installation 已获授权的仓库与操作。
 
-对于标签触发的 Flow，[路由器](../../app/controler/events/router.py)从事件取 `installation.id`，和仓库、Issue 一起交给 control。Control 用安装 ID 选择请求身份，用仓库名和编号绑定操作对象。绑定资源时还没联网；持有一个 PR 编号也不等于知道它是否仍开放。[PR 资源](../../app/github/pull_requests.py)将已读取的事实与未读取的字段区分开；交付前仍需复读 PR 和分支。
+对于标签触发的 Flow，[投递处理模块](../../app/controler/github_sync/triggers.py)从事件取 `installation.id`，和仓库、Issue 一起交给 control。Control 用安装 ID 选择请求身份，用仓库名和编号绑定操作对象。绑定资源时还没联网；持有一个 PR 编号也不等于知道它是否仍开放。[PR 资源](../../app/github/models/pull_requests.py)将已读取的事实与未读取的字段区分开；交付前仍需复读 PR 和分支。
 
 调用方用 `Repository(installation, full_name)` 或 `Project(installation, config)` 本地绑定资源。需要最新默认分支或归档状态时，调用 [`await fetch_repository(installation, full_name)`](../../app/github/repositories.py) 取得新的 `Repository`。只查分支的 SHA 时，直接调用 [`await fetch_ref(installation, full_name, branch)`](../../app/github/repositories.py)，无需先读取仓库信息。两个函数均位于 `app.github.repositories`。
 
-知道编号时，用 `await Issue(repo, number).refetch()` 或 `await PullRequest(repo, number).refetch()` 读取当前状态；只有分支名时，用 [`find_pull_request_by_head(repo, branch)`](../../app/github/pull_requests.py) 查找 PR。读取审核线程时，把 PR 传给 [`fetch_threads(pr, cursor=...)` 或 `list_review_threads(pr)`](../../app/github/threads.py)：前者读一页，后者在请求和字节预算内遍历线程及评论。
+知道编号时，用 `await Issue(repo, number).refetch()` 或 `await PullRequest(repo, number).refetch()` 读取当前状态；只有分支名时，用 [`find_pull_request_by_head(repo, branch)`](../../app/github/models/pull_requests.py) 查找 PR。读取审核线程时，把 PR 传给 [`fetch_threads(pr, cursor=...)` 或 `list_review_threads(pr)`](../../app/github/models/threads.py)：前者读一页，后者在请求和字节预算内遍历线程及评论。
 
 例如，安装 42 只能为已授权的仓库申请推送凭据。下例需要已配置的 GitHub App 和真实安装，会签发凭据。只在有权限的测试环境里用现成的异步客户端调用，不输出令牌。
 
@@ -64,9 +64,9 @@ Control 默认每五分钟复查评审中 PR 的当前提交。安装时可额�
 
 ## A.3 仓库标签
 
-`AGENTFLOW_TRIGGER_LABEL`、`AGENTFLOW_IN_REVIEW_LABEL`、`AGENTFLOW_DONE_LABEL` 默认分别是 `flow`、`flow:in-review`、`flow:done`；三个名字不能为空，也不能忽略大小写后重名。[后台扫描器](../../app/controler/reconciliation/labels.py)约每 300 秒枚举有效安装及非归档仓库，完整读取标签后补缺，不改已有颜色、描述，也不代人给 Issue 加标签。确认齐全后每 24 小时复查，重启后重新确认。限流会延后扫描；`/readyz` 正常不保证标签已建好。[标签核对测试](../../tests/test_github_client.py)
+`AGENTFLOW_TRIGGER_LABEL`、`AGENTFLOW_IN_REVIEW_LABEL`、`AGENTFLOW_DONE_LABEL` 默认分别是 `flow`、`flow:in-review`、`flow:done`；三个名字不能为空，也不能忽略大小写后重名。[后台扫描器](../../app/controler/github_sync/labels.py)约每 300 秒枚举有效安装及非归档仓库，完整读取标签后补缺，不改已有颜色、描述，也不代人给 Issue 加标签。确认齐全后每 24 小时复查，重启后重新确认。限流会延后扫描；`/readyz` 正常不保证标签已建好。[标签核对测试](../../tests/test_github_client.py)
 
-真正启动任务的是白名单用户的 `labeled` 事件；移除触发标签会取消该 Issue 上活动的 Flow。系统回写评审、完成状态时只增删对应标签，保留用户的其他标签。[事件路由](../../app/controler/events/router.py) · [标签操作](../../app/github/issues.py)
+真正启动任务的是白名单用户的 `labeled` 事件；移除触发标签会取消该 Issue 上活动的 Flow。系统回写评审、完成状态时只增删对应标签，保留用户的其他标签。[事件映射与授权](../../app/controler/github_sync/triggers.py) · [标签操作](../../app/github/models/issues.py)
 
 **一个容易误判的空结果。** [标签分页用例](../../tests/test_repository_labels.py)构造了 100 个用户标签，再放入已有的 `Flow`，颜色是白色、描述是 `user text`。扫描器要保证 `flow` 和 `custom:review` 存在。虽然第一页里没有 `flow`，扫描器会读下一页，按忽略大小写的名字认出 `Flow`。`await repo.ensure_labels(definitions)` 首次返回 `("custom:review",)`，表示只创建了这个定义；远端列表包含两个定义后，再调用返回 `()`。两次共发送一次创建请求，已有标签保留原貌。
 
@@ -86,7 +86,15 @@ Control 默认每五分钟复查评审中 PR 的当前提交。安装时可额�
 例如，给 `owner/repo#7` 加标签后，若 GitHub 再次投递同一事件，可以沿两个调用点判断该由谁重试：
 
 1. [HTTP 入口](../../app/controler/http/api.py)经 [ServerRuntime.receive_webhook](../../app/controler/runtime.py) 调用 [WebhookStore.receive](../../app/persistence/webhooks.py)，传的是 **delivery ID**、事件类型、解析后的对象和**原始字节**的 SHA-256。正常返回没有 Flow ID：新收件已提交，或同一投递早已收下。重复请求不会重置处理进度。
-2. [WebhookConsumer.sweep](../../app/controler/events/webhooks.py) 调用 [WebhookStore.claim](../../app/persistence/webhooks.py)，拿到带领取凭据的 `Webhook`；`None` 表示此刻没有可领的投递。消费者在业务事务中用 `lock(item)` 核验领取权，再调用 `EventRouter.dispatch`；`complete(item)` 成功才能连同业务修改提交。处理失败由消费者调用 [WebhookStore.fail](../../app/persistence/webhooks.py) 安排退避或标记 `blocked`。已提交后即使唤醒失败，也由周期扫描接手，无须重新加标签。
+2. [WebhookConsumer.sweep](../../app/controler/events/webhooks.py) 调用 [WebhookStore.claim](../../app/persistence/webhooks.py)，拿到带领取凭据的 `Webhook`；`None` 表示此刻没有可领的投递。消费者调用 [normalize_webhook](../../app/github/webhooks.py) 一次。Issue 标签命令先由 IssueService 在事务外核对远端标签，再用 `lock(item)` 复核领取权，事务内登记目标、动作证据和控制台观测；`complete(item)` 成功才能连同业务修改提交。处理失败由消费者调用 [WebhookStore.fail](../../app/persistence/webhooks.py) 安排退避或标记 `blocked`。已提交后即使唤醒失败，也由周期扫描接手，无须重新加标签。
+
+[业务触发模块](../../app/controler/github_sync/triggers.py)保存投递身份和必要的操作证据。普通评论、未合并关闭、重开、同步及失败检查只触发目标读取。合并、编辑、删除、评审提交和授权命令保留不可由当前快照还原的证据。机器人过滤仅作用于需要用户行为的分支，不能挡住合并、CI 和控制台观测。默认分支更新只为配置的 Skill 仓库登记提交后回调。
+
+[TaskScheduler](../../app/controler/scheduler.py) 以 `github-reconciliation` 登记定时任务，默认每次登记完成后等待 300 秒。启动时另行发现缺失目标并恢复到期工作，已持久化的期限不重置。[执行器](../../app/controler/github_sync/dispatcher.py)按可用并发槽领取单个目标，同一 Flow 的同一来源串行读取，其他目标无需等整批完成。PR、CI 和讨论各有并发上限。提交后的提示能提前唤醒对应来源，不能提前结束限流退避。分页中到达的提示会在末页后触发一次完整复查。实时唤醒不改变下一周期的时间。
+
+[远端读取器](../../app/github/queries.py)在事务外用对应安装的凭据取回当前状态。[资源同步](../../app/controler/github_sync/observation.py)重新锁定 Flow，复核 Attempt 和交付，将评论与评审同时交给反馈处理器和控制台，连同扫描进度一起提交。控制台统一确定归属，忽略读取开始后已有新版本的对象，避免同秒编辑被旧页面覆盖。周期任务也会登记活跃 Issue 描述和标签的补读。标签现状无法证明谁执行了操作，因而不能据此启动或取消 Flow。
+
+[控制台适配器](../../app/github/console.py)生成目标、版本和刷新来源。[同步存储](../../app/persistence/console_sync.py)按 PR 优先、无关联 PR 时按 SHA 查找交付，按 Flow ID 顺序锁定发布行。历史 PR 允许追加历史，当前发布的 SHA 才能触发 CI 刷新。检查套件只触发补读，远端缺页不能作为删除凭据。
 
 入口保存原始摘要有一个具体后果：`{"action":"labeled"}` 与 `{ "action": "labeled" }` 解析后字段相同，签名和摘要的输入字节却不同。假定两次请求各自通过验签，事件名和 delivery ID 相同，第一份已经收件，第二份会遇到内容冲突。原样重送才是重复投递。代理转发请求时若先解码再生成 JSON，即使只多一个空格，也可能在摘要检查之前就因签名不匹配收到 401。
 
@@ -123,7 +131,7 @@ App 私钥和验签 secret 留在 control。首次派发与续签共用[同一�
 "options":{"todo":"option1","in_progress":"option2","in_review":"option3","blocked":"option4","done":"option5"}}}
 ```
 
-[投影查询](../../app/persistence/projects.py)取当前有权更新该 Issue 的 Flow，将 `queued / running / review / blocked / archived` 依次映射到上述五种状态；没有 Issue 的任务不会建卡。[同步器](../../app/controler/reconciliation/projects.py)分别确认「卡已添加」和「Status 已设置」。添加响应丢失时先查远端；无法确认时保留不确定状态，人工删除的已知卡也不会自动重建。限流或看板离线只延后同步，不阻止 Flow 归档和释放 worker。[投影故障测试](../../tests/test_project_sync.py)
+[投影查询](../../app/persistence/projects.py)取当前有权更新该 Issue 的 Flow，将 `queued / running / review / blocked / archived` 依次映射到上述五种状态；没有 Issue 的任务不会建卡。[同步器](../../app/controler/github_sync/projects.py)分别确认「卡已添加」和「Status 已设置」。添加响应丢失时先查远端；无法确认时保留不确定状态，人工删除的已知卡也不会自动重建。限流或看板离线只延后同步，不阻止 Flow 归档和释放 worker。[投影故障测试](../../tests/test_project_sync.py)
 
 `agentflow project check owner/repo` 只读核对安装、看板、字段和选项；`agentflow project status owner/repo` 查看期望版本、确认版本及错误。修复授权或字段后，`agentflow project retry owner/repo` 重新安排核对，不授权重复添加一张结果未知的卡。
 

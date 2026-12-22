@@ -10,7 +10,7 @@
 
 用户希望系统自动建立使用所需的三个仓库标签，省去部署时的人工准备。
 当前 [部署说明](../deployment/README.md#L39) 要求预先创建 `flow`、`flow:in-review`、
-`flow:done`；[标签写入](../../app/github/issues.py#L107) 只检查定义，不创建。
+`flow:done`；[标签写入](../../app/github/models/issues.py#L107) 只检查定义，不创建。
 [事件路由](../../app/controler/events/router.py#L37) 没有 installation 接入处理，
 [启动流程](../../app/controler/runtime.py#L137) 也没有发现仓库或初始化标签的后台任务。
 

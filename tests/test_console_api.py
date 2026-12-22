@@ -41,6 +41,7 @@ from app.domain.models import (
 from app.domain.review_models import BatchState, FeedbackUpdate
 from app.github import Batch, PullRequest
 from app.github import repositories as repo_api
+from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.persistence.console_schema import CONSOLE_NOTIFY
@@ -348,7 +349,7 @@ def test_creation_reports_incompatible_isolation_even_with_free_slots(
 
 
 def test_last_global_slot_across_creation_paths(
-    console_runtime, client, headers, prepared_initial, store, service, monkeypatch,
+    console_runtime, client, headers, prepared_initial, store, service, monkeypatch, current_issue_labels,
 ):
     from typer.testing import CliRunner
 
@@ -357,7 +358,7 @@ def test_last_global_slot_across_creation_paths(
     from app.contracts.protocol.tools import CreateFlow
     from app.controler.workers.flow.service import FlowToolRejected
     from app.persistence.flows import FlowQuotaExceeded
-    from tests.test_webhook_inbox import consumer, receive
+    from tests.webhook_fixtures import consumer, receive
 
     parent, subject, _, request, _ = prepared_initial
     console_runtime.github = RecordingGitHub()
@@ -1083,7 +1084,7 @@ def test_concurrent_agent_task_requests_enqueue_once(client, headers, store, flo
 def test_append_agent_task_preserves_due_feedback(headers, client, store, flow_ready_for_agent_task):
     # Already-relayed feedback keeps its deadline; the owner batch does not consume or reschedule it.
     flow = flow_ready_for_agent_task
-    store.reviews.ingest(flow.id, "feedback", "issue_comment", {}, FeedbackUpdate(
+    store.reviews.ingest(flow.id, normalize_webhook("issue_comment", "feedback", {}), FeedbackUpdate(
         kind=ReviewItemKind.CONVERSATION, github_id=101, author="alice", body="Which limit?",
         updated_at=flow.created_at,
     ), settle_seconds=0, submit_grace_seconds=0)
@@ -1751,13 +1752,13 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     only_worker_due(clear_dirty=True)
     first_claim = sync.store.claim()
     assert first_claim is not None and first_claim.source == "worker" and first_claim.cursor is None
-    await sync.sync(first_claim)
+    await sync.handle(first_claim)
 
     only_worker_due()
     second_claim = sync.store.claim()
     assert second_claim is not None and second_claim.source == "worker"
     assert second_claim.cursor is not None
-    await sync.sync(second_claim)
+    await sync.handle(second_claim)
     assert sync.store.claim() is None
     assert len(seen_cursors) == 2 and seen_cursors[0] is None and seen_cursors[1] is not None
     eof_source = next(s for s in ConsoleStore(store._db).sources(issue_flow.id) if s.source == "worker")
@@ -1779,7 +1780,7 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     third_claim = sync.store.claim()
     assert third_claim is not None and third_claim.source == "worker"
     assert third_claim.cursor == eof_cursor
-    await sync.sync(third_claim)
+    await sync.handle(third_claim)
     assert len(seen_cursors) == 3 and seen_cursors[2] is not None
 
     with TestClient(create_app(console_runtime)) as client:

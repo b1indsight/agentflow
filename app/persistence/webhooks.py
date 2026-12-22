@@ -10,6 +10,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
+from app.github.webhooks import Audit
 from app.persistence.leases import LeaseStore
 
 
@@ -83,14 +84,14 @@ class WebhookStore(LeaseStore):
             (self._db.now(), item.delivery_id, item.claim_token),
         )
 
-    def fail(self, item: Webhook, error_code: str, *, permanent: bool = False) -> None:
+    def fail(self, item: Webhook, error_code: str, *, permanent: bool = False, retry_after: float = 0) -> None:
         # Error codes are exception class names, never messages containing payload/secrets.
         blocked = permanent or item.attempts >= 10
         delay = min(60, uniform(0.8, 1.2) * 2 ** min(item.attempts - 1, 6))
         self._db.exec(
             "UPDATE events SET state=%s,next_at=%s,error_code=%s,"
             f"claim_token=NULL,claim_expires_at=NULL {self._PROCESSING_CLAIM}",
-            ("blocked" if blocked else "pending", self._db.now() + timedelta(seconds=delay),
+            ("blocked" if blocked else "pending", self._db.now() + timedelta(seconds=max(delay, retry_after)),
              error_code, item.delivery_id, item.claim_token),
         )
 
@@ -136,14 +137,12 @@ class WebhookStore(LeaseStore):
             "SELECT 1 FROM events WHERE delivery_id=%s AND recorded_at IS NOT NULL", (delivery_id,),
         )
 
-    def record_event(
-        self, delivery_id: str, event_type: str, flow_id: int | None, payload: dict
-    ) -> bool:
+    def reserve(self, audit: Audit, flow_id: int | None) -> bool:
         """Atomically reserve a delivery and report whether this caller won."""
         return self._db.exists(
             "INSERT INTO events(delivery_id, event_type, flow_id, payload, recorded_at)"
             " VALUES (%s,%s,%s,%s,%s) ON CONFLICT (delivery_id) DO UPDATE"
             " SET recorded_at=excluded.recorded_at,flow_id=excluded.flow_id WHERE events.recorded_at IS NULL"
             " RETURNING delivery_id",
-            (delivery_id, event_type, flow_id, Jsonb(payload), self._db.now()),
+            (audit.delivery_id, audit.event_type, flow_id, Jsonb(audit.payload), self._db.now()),
         )
