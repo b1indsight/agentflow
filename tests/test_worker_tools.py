@@ -217,6 +217,25 @@ async def test_unhandled_tool_cannot_open_pr(tmp_path, monkeypatch):
     verify.assert_not_awaited()
 
 
+async def test_delivery_and_merge_validate_on_opposite_sides_of_lock(tmp_path):
+    # A concurrent delivery can finish while merge waits. Its fence must win over invalid input.
+    context = VcsExecutionContext(tmp_path, "flow/test", "origin", None, None, None, None, None)
+    server = mcp.WorkerMCP(UnexpectedFlowTools(), context)
+
+    async def invalid(name):
+        await server._dispatch({"method": "tools/call", "params": {"name": name, "arguments": {}}})
+
+    async with asyncio.timeout(2):
+        async with server._delivery_lock:
+            with pytest.raises(ValueError, match="Field required"):
+                await invalid("open_pr")
+            pending = asyncio.create_task(invalid("merge_pr"))
+            await asyncio.sleep(0)
+            server.last_result = PreparedDelivery(head_sha="abc", delivery_version=1)
+        with pytest.raises(ValueError, match="a completion tool already succeeded"):
+            await pending
+
+
 async def test_delivery_waits_for_merge_serialization(tmp_path, monkeypatch):
     # Delivery must not verify a head while the merge result is still being collected.
     entered, release = asyncio.Event(), asyncio.Event()

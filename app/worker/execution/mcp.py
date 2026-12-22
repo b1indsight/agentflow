@@ -6,9 +6,9 @@ import asyncio
 import hmac
 import json
 import socket
-from collections.abc import Generator
-from contextlib import contextmanager, nullcontext
-from typing import Protocol, Self
+from collections.abc import AsyncIterator, Callable, Generator
+from contextlib import asynccontextmanager, contextmanager, nullcontext
+from typing import NamedTuple, Protocol, Self
 from uuid import uuid4
 
 import uvicorn
@@ -39,6 +39,28 @@ class FlowToolCaller(Protocol):
         self, name: str, arguments: dict[str, object], *,
         call_id: str | None = None, vcs_outcome: VcsOutcome,
     ) -> DeliveryReceipt: ...
+
+
+class _Guard(NamedTuple):
+    delivery_lock: bool = False
+    require_unfinished: bool = False
+    recheck: bool = False
+
+
+def tool(
+    *models: type[LiveQuery | OpenPR], delivery_lock: bool = False,
+    require_unfinished: bool = False, recheck: bool = False,
+):
+    """Declare per-model guards on a Worker handler. Visibility still comes from flow_tools."""
+    def decorate[F: Callable](handler: F) -> F:
+        guards = vars(handler).setdefault("__guards__", {})
+        for model in models:
+            if model in guards:
+                raise ValueError(f"duplicate MCP guard for {model.__name__}")
+            guards[model] = _Guard(delivery_lock, require_unfinished, recheck)
+        return handler
+
+    return decorate
 
 
 class _EmbeddedServer(uvicorn.Server):
@@ -158,42 +180,44 @@ class WorkerMCP:
         name = params.get("name")
         if not isinstance(name, str) or name not in self.available_tools:
             raise ValueError("unknown MCP method or tool")
-        tool = self.available_tools[name]
-        if tool.model is OpenPR:
+        spec = self.available_tools[name]
+        if spec.model is OpenPR:
             if name != "open_pr":
                 raise ValueError("unknown MCP method or tool")
             return await self._complete(arguments)
+        return await self._live(spec, arguments)
+
+    @asynccontextmanager
+    async def _guard(self, handler: Callable, model: type[OpenPR | LiveQuery]) -> AsyncIterator[_Guard]:
+        guards: dict[type[OpenPR | LiveQuery], _Guard] = vars(handler)["__guards__"]
+        guard = guards.get(model, _Guard())
+        async with self._delivery_lock if guard.delivery_lock else nullcontext():
+            if guard.require_unfinished:
+                self._require_unfinished()
+            yield guard
+
+    @tool(MergePR, delivery_lock=True, require_unfinished=True)
+    @tool(GetFlowInfo, require_unfinished=True, recheck=True)
+    @tool(ReadFile, RegisterFile, ShareFile, require_unfinished=True)
+    async def _live(self, spec: ToolSpec, arguments: object) -> dict:
         try:
-            async with self._delivery_lock if tool.model is MergePR else nullcontext():
-                data = await self._live(tool, arguments)
+            async with self._guard(self._live, spec.model) as guard:
+                query = spec.model.model_validate(arguments)
+                assert not isinstance(query, OpenPR)
+                result = await self.caller.live_call(query)
+                if guard.recheck:
+                    self._require_unfinished()
+                data = _payload(result)
         except (RuntimeError, OSError) as exc:
             return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
         return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
                 "structuredContent": data}
 
-    async def _live(self, tool: ToolSpec, arguments: object) -> dict[str, object]:
-        if tool.model in (MergePR, GetFlowInfo, ReadFile, RegisterFile, ShareFile):
-            self._require_unfinished()
-        query = tool.model.model_validate(arguments)
-        assert not isinstance(query, OpenPR)
-        result = await self.caller.live_call(query)
-        if isinstance(query, GetFlowInfo):
-            self._require_unfinished()
-        if isinstance(result, dict):
-            return result
-        if isinstance(result, int):
-            return {"flow_id": result}
-        if isinstance(result, list):
-            return {"state": "ambiguous", "candidates": [
-                {"item_id": item.id, "role": item.role, "timestamp": item.timestamp,
-                 "excerpt": item.content.text} for item in result
-            ]}
-        return result.model_dump(mode="json")
-
+    @tool(OpenPR, delivery_lock=True)
     async def _complete(self, arguments: object) -> dict:
         arguments = OpenPR.model_validate(arguments).model_dump(exclude_unset=True)
         try:
-            async with self._delivery_lock:
+            async with self._guard(self._complete, OpenPR):
                 outcome = await verify_pushed_outcome(self.vcs_context)
                 if self.last_result is None:
                     call_id = uuid4().hex
@@ -207,3 +231,16 @@ class WorkerMCP:
             return {"content": [{"type": "text", "text": json.dumps(payload)}], "structuredContent": payload}
         except (RuntimeError, ValueError) as exc:
             return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+
+
+def _payload(result: LiveOutcome) -> dict[str, object]:
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, int):
+        return {"flow_id": result}
+    if isinstance(result, list):
+        return {"state": "ambiguous", "candidates": [
+            {"item_id": item.id, "role": item.role, "timestamp": item.timestamp,
+             "excerpt": item.content.text} for item in result
+        ]}
+    return result.model_dump(mode="json")
