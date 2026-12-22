@@ -55,7 +55,6 @@ const model = (id: string, efforts: string[], displayName = id) => ({
 });
 const levels = ["low", "medium", "high", "xhigh", "max"];
 const catalog: ModelCatalog = {
-  "codex-app-server": { status: "unavailable", models: [] },
   codex: {
     status: "ok",
     models: [
@@ -477,7 +476,6 @@ test("an empty discovery is distinct from a failed provider and keeps saved defa
       json: {
         codex: { status: "ok", models: [] },
         agy: catalog.agy,
-        "codex-app-server": catalog["codex-app-server"],
         amp: { status: "unavailable", models: [] },
       },
     }),
@@ -526,7 +524,6 @@ for (const width of [1440, 390]) {
         ],
       },
       agy: catalog.agy,
-      "codex-app-server": catalog["codex-app-server"],
       amp: { status: "unavailable", models: [] },
     });
     await refresh.click();

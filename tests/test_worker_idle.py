@@ -19,17 +19,41 @@ from tests.test_amp_driver import THREAD, stream
 @pytest.mark.parametrize("backend", ["amp", "codex"])
 async def test_cli_partial_output_renews_idle_timeout(monkeypatch, tmp_path, backend):
     # Each pipe alone stays active longer than the deadline; no newline is needed.
-    final = stream() if backend == "amp" else b'{"type":"thread.started","thread_id":"s"}\n'
-    python_cli(monkeypatch, backend, f"""
-import os, sys, time
+    sid = THREAD.removeprefix("T-")
+    if backend == "amp":
+        script = f"""
+import os, time
 for fd in (2, 1):
     for _ in range(6):
         os.write(fd, b" ")
         time.sleep(.055)
-os.write(1, {final!r})
-if "-o" in sys.argv:
-    open(sys.argv[sys.argv.index("-o") + 1], "w").write('{{"caller_owned":true}}')
-""")
+os.write(1, {stream()!r})
+"""
+    else:
+        script = f"""
+import json, os, sys, time
+def read(method):
+    msg = json.loads(input())
+    assert msg["method"] == method
+def send(**msg):
+    print(json.dumps(msg), flush=True)
+read("initialize"); send(id=1, result={{}})
+read("initialized")
+read("thread/start"); send(id=2, result={{"thread": {{"id": {sid!r}}}}})
+read("turn/start"); send(id=3, result={{"turn": {{"id": "t"}}}})
+for _ in range(6):
+    os.write(2, b" ")
+    time.sleep(.055)
+item = json.dumps({{"method": "item/completed", "params": {{"threadId": {sid!r}, "turnId": "t",
+    "item": {{"type": "agentMessage", "text": '{{"caller_owned":true}}', "phase": "final_answer"}}}}}}).encode() + b"\\n"
+step = max(1, len(item) // 6)
+for i in range(0, len(item), step):
+    os.write(1, item[i:i + step])
+    time.sleep(.055)
+send(method="turn/completed", params={{"threadId": {sid!r}, "turn": {{"id": "t", "status": "completed"}}}})
+assert not sys.stdin.read()
+"""
+    python_cli(monkeypatch, backend, script)
     agent = (AmpCodingAgent if backend == "amp" else CodexAgent)(trusted_host=True, timeout=0.25)
     result = await agent.start("task", tmp_path)
     assert result.exit_code == 0 and result.last_message == '{"caller_owned":true}'
@@ -38,7 +62,11 @@ if "-o" in sys.argv:
 @pytest.mark.parametrize("backend", ["amp", "codex", "agy"])
 async def test_silent_cli_reports_timeout_even_after_process_exit(monkeypatch, tmp_path, backend):
     # A CLI can exit while a descendant holds its pipes open; wait() alone is insufficient.
-    process = SimpleNamespace(pid=999999999, returncode=0, stdin=None, wait=AsyncMock(return_value=0),
+    stdin = SimpleNamespace(
+        write=lambda _: None, is_closing=lambda: False, close=lambda: None,
+        drain=AsyncMock(), wait_closed=AsyncMock(),
+    )
+    process = SimpleNamespace(pid=999999999, returncode=0, stdin=stdin, wait=AsyncMock(return_value=0),
                               stdout=asyncio.StreamReader(), stderr=asyncio.StreamReader())
     process.stderr.feed_data(b"last progress")
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=process))
@@ -60,9 +88,9 @@ async def test_interrupted_cli_cleans_separate_child_group(monkeypatch, tmp_path
     # A shell can start its own PGID and go silent after the CLI has announced its session.
     existing = asyncio.all_tasks()
     sid = THREAD.removeprefix("T-") if backend == "codex" else THREAD
-    init = (f'{{"type":"thread.started","thread_id":"{sid}"}}'.encode()
-            if backend == "codex" else stream().split(b"\n")[0])
-    python_cli(monkeypatch, backend, f"""
+    if backend == "amp":
+        init = stream().split(b"\n")[0]
+        script = f"""
 import os, pathlib, signal, subprocess, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
@@ -70,7 +98,26 @@ child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
 os.write(1, {init!r} + b'\\n')
 pathlib.Path('child.pid').write_text(str(child.pid))
 time.sleep(60)
-""")
+"""
+    else:
+        script = f"""
+import json, pathlib, signal, subprocess, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+def read(method):
+    msg = json.loads(input())
+    assert msg["method"] == method
+def send(**msg):
+    print(json.dumps(msg), flush=True)
+read("initialize"); send(id=1, result={{}})
+read("initialized")
+read("thread/start"); send(id=2, result={{"thread": {{"id": {sid!r}}}}})
+read("turn/start"); send(id=3, result={{"turn": {{"id": "t"}}}})
+child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                         start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+pathlib.Path('child.pid').write_text(str(child.pid))
+time.sleep(60)
+"""
+    python_cli(monkeypatch, backend, script)
     monkeypatch.setattr("app.worker.agents.cli_process.TERMINATION_GRACE", 0.1)
     if backend == "amp":
         run = AmpCodingAgent(trusted_host=True, timeout=0.6).resume(sid, "task", cwd=tmp_path)

@@ -22,7 +22,7 @@ export function AgentUsage({ flow }: { flow: FlowDetail }) {
   const session = usageSnapshot.sessions[flow.current_attempt_id];
   const key =
     session?.quota_key ??
-    ((agent === "codex" || agent === "codex-app-server") && flow.worker_id
+    (agent === "codex" && flow.worker_id
       ? `codex:${flow.worker_id}`
       : undefined);
   const windows = key ? usageSnapshot.windows.get(key) : undefined;

@@ -147,7 +147,7 @@ AGENTFLOW_ALLOW_INSECURE_WORKER_WS=true
 AGENTFLOW_WORKER_ROOT=~/.agentflow/workers/worker-1
 AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT=2
 AGENTFLOW_WORKER_EXECUTION_LIMIT=10
-# Worker 按后端 ID 的字符串升序取首项作为启动默认值；下面的配置默认用 amp。未配置时允许 codex 和 codex-app-server，默认用 codex。
+# Worker 按后端 ID 的字符串升序取首项作为启动默认值；下面的配置默认用 amp。未配置时默认只允许 codex（旧配置里的 codex-app-server 会自动归并到 codex）。
 AGENTFLOW_ALLOWED_CODING_AGENTS='["codex","amp"]'
 AGENTFLOW_AGY_RUN_TIMEOUT_SECONDS=1200
 AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS=1200

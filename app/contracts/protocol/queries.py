@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import ConversationError, HistoryPage, SessionId
@@ -42,6 +42,17 @@ class CatalogResult(ToolResult):
     method: Literal["worker.model_catalog"]
     # Missing or null means unavailable; an empty list is a successful discovery.
     catalogs: dict[CodingBackend, Annotated[list[CatalogModel], Field(max_length=1024)] | None]
+
+    @field_validator("catalogs", mode="before")
+    @classmethod
+    def _fold_legacy_app_server(cls, value: object) -> object:
+        if not isinstance(value, dict) or "codex-app-server" not in value:
+            return value
+        folded = dict(value)
+        legacy = folded.pop("codex-app-server")
+        if folded.get("codex") is None:
+            folded["codex"] = legacy
+        return folded
 
 
 class FileRegister(ToolCall):

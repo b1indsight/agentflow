@@ -545,7 +545,7 @@ class AssignmentStore(Repository):
                     or (binding.workspace, binding.generation) != (job.workspace, job.generation)):
                 return
             attempt = AttemptStore(tx).get_current_attempt(flow)
-            if attempt.coding_agent not in ("codex", "codex-app-server"):
+            if attempt.coding_agent != "codex":
                 return
             if any(sid and sid != session_id for sid in (attempt.codex_session_id, job.observed_session_id)):
                 logger.warning("Ignoring conflicting session observation for job {}", job_id)

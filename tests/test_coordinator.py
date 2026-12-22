@@ -160,7 +160,6 @@ async def test_initial_freezes_flow_base_and_fetches_full_issue_for_naming_and_c
 
 
 @pytest.mark.parametrize("agent_type,expected,effort", [
-    ("codex-app-server", "codex-selected", "ultra"),
     ("codex", "codex-selected", "ultra"), ("amp", "openai/gpt-6.1-sol", "low"), ("agy", "gemini-4-neon", "high"),
 ])
 async def test_assignment_selects_coding_default_without_inference_capability(store, service, agent_type, expected, effort):

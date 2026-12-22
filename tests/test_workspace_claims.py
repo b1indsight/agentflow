@@ -609,25 +609,52 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
     assert expected and claimed == expected
 
 
-def test_app_server_upgrade_and_default_claim(store: Store) -> None:
+def test_legacy_app_server_rows_migrate_to_codex_and_claim(store: Store) -> None:
     connect(store, "a")
+    provision(store, "a")
+    flow = store.flows.create_flow("owner/repo", 77, 42, coding_agent="codex")
+    # Simulate an existing database upgraded from the dual-backend rollout.
     for table, column, check in (
-        ("workers", "coding_agent", "IN ('codex','amp','agy')"),
-        ("workers", "allowed_coding_agents", "<@ ARRAY['codex','amp','agy']"),
-        ("workers", "default_coding_agent", "IN ('codex','amp','agy')"),
-        ("attempts", "coding_agent", "IN ('codex','amp','agy')"),
+        ("workers", "coding_agent", "IN ('codex','amp','agy','codex-app-server')"),
+        ("workers", "allowed_coding_agents", "<@ ARRAY['codex','amp','agy','codex-app-server']"),
+        ("workers", "default_coding_agent", "IN ('codex','amp','agy','codex-app-server')"),
+        ("attempts", "coding_agent", "IN ('codex','amp','agy','codex-app-server')"),
     ):
         sql_exec(store, f"ALTER TABLE {table} DROP CONSTRAINT {table}_{column}_check,"
-                        f" ADD CHECK ({column} {check})")
+                        f" ADD CONSTRAINT {table}_{column}_check CHECK ({column} {check})")
+    sql_exec(
+        store,
+        "UPDATE workers SET coding_agent='codex-app-server', default_coding_agent='codex-app-server',"
+        " allowed_coding_agents=ARRAY['codex','codex-app-server','amp'] WHERE worker_id='a' AND repository IS NULL",
+    )
+    sql_exec(store, "UPDATE attempts SET coding_agent='codex-app-server' WHERE flow_id=%s", (flow.id,))
+    infer_job = store.inference.enqueue_inference(
+        inference_models.InferenceTask(
+            messages=[inference_models.InferenceMessage(role="user", content="hi")],
+        ),
+        flow_id=flow.id,
+    )
+    sql_exec(
+        store,
+        "UPDATE jobs SET inference = jsonb_set(inference, '{coding_agent}', '\"codex-app-server\"'::jsonb)"
+        " WHERE id=%s",
+        (infer_job.id,),
+    )
     store.init_db()
     store.init_db()
-    connect(store, "a", epoch="new", allowed=["codex", "codex-app-server"])
-    store.workers.set_default_coding_agent("a", "codex-app-server", expected=None)
-    provision(store, "a", epoch="new")
+
+    worker = next(w for w in store.workers.list_workers() if w.worker_id == "a")
+    assert worker.coding_agent == "codex"
+    assert worker.default_coding_agent == "codex"
+    assert worker.allowed_coding_agents == ["amp", "codex"]
+    assert required(store.attempts.get_current_attempt(required(store.flows.get_flow(flow.id)))).coding_agent == "codex"
+    migrated_infer = required(store.jobs.get_job(infer_job.id))
+    assert migrated_infer.inference is not None and migrated_infer.inference.coding_agent == "codex"
+
     job = queued(store)
-    assigned = claim(store, epoch="new")
+    assigned = claim(store)
     assert assigned.id == job.id
-    assert required(store.attempts.get_attempt(required(assigned.attempt_id))).coding_agent == "codex-app-server"
+    assert required(store.attempts.get_attempt(required(assigned.attempt_id))).coding_agent == "codex"
 
 
 def test_reconnect_replaces_missing_free_workspace(store: Store) -> None:

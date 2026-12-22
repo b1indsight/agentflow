@@ -160,7 +160,7 @@ async def test_unauthorized_coding_agent_is_rejected_before_claiming_workspace(t
     terminal = await owner.wait_terminal()
     assert isinstance(terminal, Failed) and "amp is not authorized" in terminal.error
     assert not owner.state.load().workspace_bound
-    assert runtime.settings.allowed_coding_agents == ("codex", "codex-app-server")
+    assert runtime.settings.allowed_coding_agents == ("codex",)
 
     # After restart only the journal remains; a duplicate cannot switch a failed call to Codex.
     restarted = WorkerRuntime(runtime.settings)
@@ -535,13 +535,33 @@ async def test_empty_root_needs_bootstrap_identity_and_unlocks_on_failure(tmp_pa
     lock.release()
 
 
-def test_codex_and_app_server_can_share_worker(tmp_path):
-    settings = worker_settings(
-        tmp_path, worker_id="worker", worker_token="secret",
-        serve_ws_url="wss://control.example/connect",
-    )
-    runtime = WorkerRuntime(settings)
-    executor = runtime._create_execution(1).executor
-    assert executor.code_agent.backend == "codex"
-    assert executor.allowed_agents["codex"] is executor.code_agent
-    assert executor.allowed_agents["codex-app-server"].backend == "codex-app-server"
+def test_legacy_codex_app_server_config_and_record_normalize_to_codex(tmp_path, monkeypatch):
+    from pydantic import ValidationError
+
+    from app.worker.state.record import ExecutionRecord
+
+    for raw in ('["codex","codex-app-server"]', '["codex-app-server"]'):
+        monkeypatch.setenv("AGENTFLOW_ALLOWED_CODING_AGENTS", raw)
+        settings = WorkerSettings(
+            worker_root=tmp_path, worker_id="worker", worker_token="secret",
+            serve_ws_url="wss://control.example/connect",
+        )
+        assert settings.allowed_coding_agents == ("codex",)
+        assert settings.coding_agent == "codex"
+        runtime = WorkerRuntime(settings)
+        executor = runtime._create_execution(1).executor
+        assert executor.code_agent.backend == "codex"
+        assert list(executor.allowed_agents) == ["codex"]
+
+    with pytest.raises(ValidationError, match="duplicate allowed coding agent"):
+        WorkerSettings(
+            worker_root=tmp_path, worker_id="worker", worker_token="secret",
+            serve_ws_url="wss://control.example/connect",
+            allowed_coding_agents=("codex", "codex"),
+        )
+
+    record = ExecutionRecord.model_validate({
+        "flow_id": 1, "job_id": 2, "assignment_token": "tok", "state": "started",
+        "version": 5, "root_identity": ("owner/repo", 1, 2), "coding_agent": "codex-app-server",
+    })
+    assert record.coding_agent == "codex"

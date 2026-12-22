@@ -9,7 +9,7 @@ from uuid import uuid4
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from app.domain.models import CodingBackend
+from app.domain.models import CodingBackend, normalize_coding_backend
 
 
 class WorkerSettings(BaseSettings):
@@ -32,7 +32,7 @@ class WorkerSettings(BaseSettings):
     worker_root: Path = Field(default_factory=lambda: Path("~/.agentflow/workers") / str(uuid4()))
     worker_repo_workspace_limit: int = Field(default=2, ge=1)
     worker_execution_limit: int = Field(default=10, ge=1)
-    allowed_coding_agents: tuple[CodingBackend, ...] = Field(default=("codex", "codex-app-server"), min_length=1)
+    allowed_coding_agents: tuple[CodingBackend, ...] = Field(default=("codex",), min_length=1)
     codex_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
     agy_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
     amp_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)
@@ -53,6 +53,15 @@ class WorkerSettings(BaseSettings):
     @property
     def coding_agent(self) -> CodingBackend:
         return self.allowed_coding_agents[0]
+
+    @field_validator("allowed_coding_agents", mode="before")
+    @classmethod
+    def _normalize_legacy_agents(cls, value: object) -> object:
+        if isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
+            if len(set(value)) != len(value):
+                raise ValueError("duplicate allowed coding agent")
+            return tuple(dict.fromkeys(normalize_coding_backend(item) for item in value))
+        return value
 
     @field_validator("allowed_coding_agents")
     @classmethod

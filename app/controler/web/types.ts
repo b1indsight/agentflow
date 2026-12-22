@@ -3,16 +3,10 @@ import type { CommandEvent, CommandStatus } from "./commandSessions";
 export type Phase = "queued" | "running" | "review" | "blocked" | "archived";
 export type FlowLifecycle = Phase | "finalizing";
 export type ArchiveReason = "succeeded" | "abandoned";
-export const codingAgents = [
-  "codex",
-  "amp",
-  "agy",
-  "codex-app-server",
-] as const;
+export const codingAgents = ["codex", "amp", "agy"] as const;
 export type CodingAgent = (typeof codingAgents)[number];
 export const agentLabels = {
   codex: "Codex",
-  "codex-app-server": "Codex App Server",
   amp: "Amp",
   agy: "Antigravity",
 };

@@ -32,14 +32,25 @@ root = Path(__file__).parent
 def wait(name):
     while not (root / name).exists():
         time.sleep(0.01)
-print('noise')
-print('{{"type":"thread.started","thread_id":"invalid"}}')
-print('{{"type":"thread.st', end='', flush=True)
+def read(method):
+    msg = json.loads(input())
+    assert msg["method"] == method
+def send(**msg):
+    print(json.dumps(msg), flush=True)
+read("initialize"); send(id=1, result={{}})
+read("initialized")
+read("thread/start")
+print('{{"id":2,"result":{{"thread":{{"id":"', end='', flush=True)
 (root / 'running').touch()
 wait('announce')
-print('arted","thread_id":"{SESSION}"}}', flush=True)
+print('{SESSION}"}}}}}}', flush=True)
+read("turn/start"); send(id=3, result={{"turn": {{"id": "t"}}}})
 wait('release')
-Path(sys.argv[sys.argv.index('-o') + 1]).write_text(json.dumps(dict(summary='done', addressed=[], deferred=[], finish=dict(message='Ready', notify=[(root / 'release').read_text()]))))
+answer = json.dumps(dict(summary='done', addressed=[], deferred=[], finish=dict(message='Ready', notify=[(root / 'release').read_text()])))
+send(method="item/completed", params={{"threadId": "{SESSION}", "turnId": "t",
+     "item": {{"type": "agentMessage", "text": answer, "phase": "final_answer"}}}})
+send(method="turn/completed", params={{"threadId": "{SESSION}", "turn": {{"id": "t", "status": "completed"}}}})
+assert not sys.stdin.read()
 """)
     cli.chmod(0o700)
     monkeypatch.setattr("app.worker.agents.codex.CODEX_BIN", str(cli))
