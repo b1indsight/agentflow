@@ -7,7 +7,7 @@ from app.domain.models import Flow
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Repository, Row
-from app.persistence.results import UNCONFIRMED_EFFECT_SQL, ResultStore
+from app.persistence.results import ResultStore
 
 
 @dataclass(frozen=True)
@@ -70,13 +70,6 @@ class CompletionStore(Repository):
                 delivered=version is not None and row["delivered"] is True,
             ))
         return finishes
-
-    def pending_pr(self, child: Flow) -> bool:
-        return self._db.exists(
-            "SELECT FROM result_effects e JOIN jobs j ON j.id=e.job_id"
-            f" WHERE j.attempt_id=%s AND e.payload->>'kind'='pull_request' AND {UNCONFIRMED_EFFECT_SQL}",
-            (child.required_attempt_id,),
-        )
 
     def has_work(self, child: Flow, version: int) -> bool:
         # Inputs accepted after the result invalidate it even if the queued job was later withdrawn.

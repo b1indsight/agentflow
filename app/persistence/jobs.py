@@ -45,6 +45,9 @@ CLEAR_WORKER_SLOT_SQL = (
     " AND w.worker_id=j.assigned_worker_id AND w.workspace=j.workspace"
     " AND w.generation=j.generation AND w.current_job_id=j.id"
 )
+_UNAPPLIED_RESULT_SQL = (
+    f"state=%s AND {WRITABLE_JOB_SQL} AND result_received_at IS NOT NULL AND result_applied_at IS NULL"
+)
 
 
 def _job_for_read(**row: Any) -> Job:
@@ -320,8 +323,7 @@ class JobStore(Repository):
     def unapplied_result_ceiling(self) -> int:
         """Freeze a finite scan boundary so new results cannot postpone older retries forever."""
         return int(self._db.scalar(
-            "SELECT COALESCE(MAX(id),0) FROM jobs WHERE state=%s"
-            f" AND {WRITABLE_JOB_SQL} AND result_received_at IS NOT NULL AND result_applied_at IS NULL",
+            f"SELECT COALESCE(MAX(id),0) FROM jobs WHERE {_UNAPPLIED_RESULT_SQL}",
             (JobState.RUNNING,),
         ))
 
@@ -330,8 +332,7 @@ class JobStore(Repository):
     ) -> list[Job]:
         """Page interrupted terminal results by stable job ID; recovery wraps after the last page."""
         return self._db.all(
-            "SELECT * FROM jobs WHERE state=%s AND result_received_at IS NOT NULL"
-            f" AND {WRITABLE_JOB_SQL} AND result_applied_at IS NULL AND id>%s"
+            f"SELECT * FROM jobs WHERE {_UNAPPLIED_RESULT_SQL} AND id>%s"
             " AND (%s::bigint IS NULL OR id<=%s) ORDER BY id LIMIT %s",
             (JobState.RUNNING, after_id, through_id, through_id, limit), model=Job,
         )

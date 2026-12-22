@@ -18,7 +18,7 @@ from app.domain.flow_policy import FlowEvent
 from app.persistence.console import ConsoleStore
 from app.persistence.database import required
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec
+from tests.flow_fixtures import apply_flow_event, capture_sql, enqueue_job, sql_exec
 
 
 def identity(name: str) -> str:
@@ -737,3 +737,83 @@ def test_inventory_can_publish_while_another_worker_is_locked(store: Store) -> N
         other.database.lock_worker("b")
         local.database.exec("SET LOCAL lock_timeout='500ms'")
         local.workers.report_inventory("a", "epoch", [item])
+
+
+def test_claim_job_and_inference_sweep_avoid_redundant_reads_and_locks(store: Store) -> None:
+    connect(store, "a", limit=2, epoch="epoch")
+    item = provision(store, "a", index=0, repo="owner/repo", epoch="epoch")
+    assert store.workers.worker_ready("a", "epoch", inference_models.InferenceCapability(adapter_version="codex/v1"))
+    initial = queued(store, issue=1, repo="owner/repo")
+
+    with capture_sql() as queries:
+        assigned = store.assignments.assign_job("a", "tok-1", "epoch")
+    assert assigned is not None and assigned.id == initial.id
+    assert (assigned.workspace, assigned.generation) == (item.workspace, item.generation)
+    assert queries.count("SELECT * FROM jobs WHERE id=%s FOR UPDATE") == 1
+    assert queries.count("SELECT * FROM jobs WHERE id=%s") == 0
+    assert not any("FROM flow_executions WHERE flow_id=%s" in q for q in queries)
+    assert store.flows.verify(initial.required_flow_id) == {}
+
+    # Bound coding continuation follows the same single-lock path without re-reading flow_executions.
+    finish(store, assigned)
+    followup = enqueue_job(store, initial.required_flow_id, models.JobKind.CODING)
+    with capture_sql() as queries:
+        continued = store.assignments.assign_job("a", "tok-2", "epoch")
+    assert continued is not None and continued.id == followup.id
+    assert (continued.workspace, continued.generation) == (item.workspace, item.generation)
+    assert queries.count("SELECT * FROM jobs WHERE id=%s FOR UPDATE") == 1
+    assert queries.count("SELECT * FROM jobs WHERE id=%s") == 0
+    assert not any("FROM flow_executions WHERE flow_id=%s" in q for q in queries)
+
+    # Flow-bound inference locks workflow and job once without re-querying jobs or the worker owner row.
+    task = inference_models.InferenceTask(
+        messages=[inference_models.InferenceMessage(role="user", content="Summarize")],
+        timeout_seconds=30,
+    )
+    flow_inf = store.inference.enqueue_inference(task, flow_id=initial.required_flow_id)
+    with capture_sql() as queries:
+        claimed_flow_inf = store.assignments.assign_job("a", "tok-inf-1", "epoch", slot="infer")
+    assert claimed_flow_inf is not None and claimed_flow_inf.id == flow_inf.id
+    assert queries.count("SELECT * FROM flows WHERE id=ANY(%s) ORDER BY id FOR NO KEY UPDATE") == 1
+    assert queries.count("SELECT * FROM jobs WHERE id=%s FOR UPDATE") == 1
+    assert queries.count("SELECT * FROM jobs WHERE id=%s") == 0
+    assert queries.count("SELECT * FROM flows WHERE id=%s") == 0
+    assert queries.count("SELECT * FROM workers WHERE worker_id=%s AND repository IS NULL") == 0
+
+    # Disconnect the worker and enqueue an expired generic call, then verify sweep_inference avoids re-locks.
+    generic = store.inference.enqueue_inference(task.model_copy(update={"request_id": identity("generic-1")}))
+    expired = store.inference.enqueue_inference(task.model_copy(update={"request_id": identity("expired-1")}))
+    past = (store.now() - timedelta(seconds=1)).isoformat()
+    sql_exec(store, "UPDATE jobs SET inference=jsonb_set(inference,'{deadline_at}',to_jsonb(%s::text)) WHERE id=%s",
+             (past, expired.id))
+    sql_exec(store, "UPDATE workers SET status='offline' WHERE worker_id='a' AND repository IS NULL")
+    with capture_sql() as queries:
+        requeued, failed = store.assignments.sweep_expired_assignments()
+    assert (requeued, failed) == (1, 1)
+    assert required(store.jobs.get_job(flow_inf.id)).state is models.JobState.QUEUED
+    assert required(store.jobs.get_job(expired.id)).state is models.JobState.FAILED
+    # Each of the 3 inference jobs is locked at most once during sweep, with no post-settlement get_job.
+    assert queries.count("SELECT * FROM jobs WHERE id=%s FOR UPDATE") == 3
+    assert queries.count("SELECT * FROM jobs WHERE id=%s") == 3
+
+    # Reconnect and claim the generic inference call: no workflow lock, single job lock, no worker re-query.
+    connect(store, "a", limit=2, epoch="epoch-2")
+    assert store.workers.worker_ready("a", "epoch-2", inference_models.InferenceCapability(adapter_version="codex/v1"))
+    sql_exec(store, "UPDATE jobs SET state='done' WHERE id=%s", (flow_inf.id,))
+    with capture_sql() as queries:
+        claimed_generic = store.assignments.assign_job("a", "tok-inf-2", "epoch-2", slot="infer")
+    assert claimed_generic is not None and claimed_generic.id == generic.id
+    assert queries.count("SELECT * FROM flows WHERE id=ANY(%s) ORDER BY id FOR NO KEY UPDATE") == 0
+    assert queries.count("SELECT * FROM jobs WHERE id=%s FOR UPDATE") == 1
+    assert queries.count("SELECT * FROM jobs WHERE id=%s") == 0
+    assert queries.count("SELECT * FROM workers WHERE worker_id=%s AND repository IS NULL") == 0
+
+    # An expired inference call settles to execution_timeout at claim time without occupying the slot.
+    store.inference.settle_inference(claimed_generic, None)
+    stale_at_claim = store.inference.enqueue_inference(task.model_copy(update={"request_id": identity("expired-claim")}))
+    sql_exec(store, "UPDATE jobs SET inference=jsonb_set(inference,'{deadline_at}',to_jsonb(%s::text)) WHERE id=%s",
+             (past, stale_at_claim.id))
+    assert store.assignments.assign_job("a", "tok-inf-3", "epoch-2", slot="infer") is None
+    assert required(store.jobs.get_job(stale_at_claim.id)).state is models.JobState.FAILED
+    assert required(store.jobs.get_job(stale_at_claim.id)).last_error == "execution_timeout"
+    assert required(store.workers.list_workers()[0]).current_inference_job_id is None

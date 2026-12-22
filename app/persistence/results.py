@@ -113,6 +113,14 @@ class ResultStore(Repository):
             (job_id,), model=EffectRecord,
         )
 
+    def has_unconfirmed_pr_effect(self, attempt_id: int) -> bool:
+        """Return whether this Attempt still has a dispatched PR write awaiting confirmation."""
+        return self._db.exists(
+            "SELECT 1 FROM result_effects e JOIN jobs j ON j.id=e.job_id"
+            f" WHERE j.attempt_id=%s AND e.payload->>'kind'='pull_request' AND {UNCONFIRMED_EFFECT_SQL} LIMIT 1",
+            (attempt_id,),
+        )
+
     def claim(self, job_id: int, token: str) -> EffectRecord | None:
         """Claim only the first unfinished effect, including reconciliation of an expired sender."""
         now = self._db.now()

@@ -7,6 +7,7 @@ from app.persistence.completion import CompletionStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore
 from app.persistence.jobs import JobStore
+from app.persistence.results import ResultStore
 from app.persistence.stops import StopStore
 
 
@@ -40,7 +41,8 @@ def confirm_locked(
     attempt = AttemptStore(tx).get_current_attempt(child)
     delivery = attempt.delivery
     if (child.state not in (FlowState.REVIEW, FlowState.RUNNING, FlowState.QUEUED)
-            or child.archive_reason or StopStore(tx).has_pending(child.id) or store.pending_pr(child)
+            or child.archive_reason or StopStore(tx).has_pending(child.id)
+            or ResultStore(tx).has_unconfirmed_pr_effect(child.required_attempt_id)
             or not delivery or delivery.state is not DeliveryState.NONE):
         raise CompletionConflict("completion_unavailable")
 

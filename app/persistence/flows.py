@@ -38,7 +38,7 @@ from app.domain.prerequisites import UpstreamEvidence
 from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database, Repository, required
-from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
+from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL, ResultStore
 from app.persistence.session_archives import SessionArchiveStore
 
 _EXECUTION_FIELDS = "flow_id,worker_id,workspace,generation,bound_at,released_at"
@@ -513,15 +513,6 @@ class FlowStore(Repository):
             (worker_id,), model=FlowExecution,
         )
 
-    def get_worker_execution(self, worker_id: str, workspace: str | None = None) -> FlowExecution | None:
-        """Compatibility for a single binding; never pick an arbitrary concurrent Flow."""
-        executions = self.get_worker_executions(worker_id)
-        if workspace is not None:
-            return next((item for item in executions if item.workspace == workspace), None)
-        if len(executions) > 1:
-            raise ValueError("worker has multiple executions; specify a workspace")
-        return executions[0] if executions else None
-
     def release_flow_execution(self, flow_id: int) -> bool:
         """Release a settled Flow and advance the controller-owned generation atomically."""
         now = self._db.now()
@@ -575,11 +566,7 @@ class FlowStore(Repository):
             # A server-side PR creation may already have succeeded without a receipt.
             # Settle that business outcome before freezing its PR identity in the ledger.
             if (delivery is not None and delivery.state is DeliveryState.OPENING and delivery.pr_number is None
-                    and tx.exists(
-                        "SELECT 1 FROM result_effects e JOIN jobs j ON j.id=e.job_id"
-                        f" WHERE j.attempt_id=%s AND e.payload->>'kind'='pull_request' AND {UNCONFIRMED_EFFECT_SQL} LIMIT 1",
-                        (flow.current_attempt_id,),
-                    )):
+                    and ResultStore(tx).has_unconfirmed_pr_effect(flow.required_attempt_id)):
                 return None
             if delivery is not None and delivery.state is DeliveryState.MERGED:
                 if flow.archive_reason is not ArchiveReason.SUCCEEDED:

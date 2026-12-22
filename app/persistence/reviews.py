@@ -27,7 +27,7 @@ from app.domain.review_models import (
 )
 from app.domain.review_policy import decide_review_batch
 from app.github import ReviewThreads
-from app.persistence.database import LIVE_FLOW_SQL, Repository, Row
+from app.persistence.database import LIVE_FLOW_SQL, Repository, Row, required
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.webhooks import WebhookStore
@@ -37,6 +37,7 @@ _CURRENT = ("NOT EXISTS (SELECT 1 FROM review_versions n"
             " WHERE n.kind=v.kind AND n.github_id=v.github_id AND n.version>v.version)")
 _KIND_CODES = {ReviewItemKind.REVIEW_BODY: 1, ReviewItemKind.INLINE: 2, ReviewItemKind.CONVERSATION: 3}
 _BATCH_COLUMNS = ",".join(f"b.{name}" for name in ReviewBatch.model_fields)
+_BATCH_RETURNING = ",".join(ReviewBatch.model_fields)
 
 _REVIEWABLE = f"{LIVE_FLOW_SQL} AND a.delivery_state='open' AND NOT a.awaiting_input"
 _TRIAGE_FROM = (
@@ -79,8 +80,9 @@ class ReviewStore(Repository):
             # Routing happened before this lock; resume may have replaced that PR meanwhile.
             if number is not None and number not in {flow.issue_number, delivery.pr_number}:
                 return False
+            reviews = ReviewStore(tx)
             if event_type == "issue_comment" and number == flow.issue_number:
-                cutoff = ReviewStore(tx).issue_comment_cutoff(flow)
+                cutoff = reviews.issue_comment_cutoff(flow)
                 if cutoff is not None:
                     timestamp = (payload.get("comment") or {}).get("created_at")
                     if not isinstance(timestamp, str):
@@ -92,7 +94,7 @@ class ReviewStore(Repository):
                     if created_at.tzinfo is None or created_at < cutoff:
                         return False
             previous_body = ((payload.get("changes") or {}).get("body") or {}).get("from")
-            if not ReviewStore(tx)._append_version(
+            if not reviews._append_version(
                 flow.current_attempt_id,
                 delivery_id,
                 update,
@@ -102,9 +104,9 @@ class ReviewStore(Repository):
             # Invalidating old content adds no discussion and must not wake a waiting batch.
             if update.deleted or delivery.state is DeliveryState.CLOSED:
                 return True
-            strong = ReviewStore(tx)._has_unused_signal(flow_id)
+            strong = reviews._has_unused_signal(flow_id)
             delay = submit_grace_seconds if strong or update.submitted else settle_seconds
-            ReviewStore(tx)._touch(flow_id, delay)
+            reviews._touch(flow_id, delay)
             return True
 
     def issue_comment_cutoff(self, flow: Flow) -> datetime | None:
@@ -305,7 +307,8 @@ class ReviewStore(Repository):
                 "instruction": decision.instruction, "purpose": "code",
             })
             self.advance(batch.id, job)
-        return self.get_batch(batch.id)
+            batch = batch.model_copy(update={"job_id": job.id, "state": BatchState.READY})
+        return batch
 
     def has_active_batch(self, flow_id: int) -> bool:
         """Include Judge prerequisites, which do not yet own a worker job."""
@@ -320,14 +323,13 @@ class ReviewStore(Repository):
     ) -> ReviewBatch:
         """Freeze ordinary revision inputs under the caller's workflow lock."""
         assert flow.current_attempt_id is not None
-        batch_id = self._db.scalar(
+        return required(self._db.one(
             "INSERT INTO review_batches(flow_id,attempt_id,state,trigger,feedback,"
-            " open_points,created_at) VALUES(%s,%s,'ready',%s,%s,'[]'::jsonb,%s) RETURNING id",
+            f" open_points,created_at) VALUES(%s,%s,'ready',%s,%s,'[]'::jsonb,%s) RETURNING {_BATCH_RETURNING}",
             (flow.id, flow.current_attempt_id, trigger,
              Jsonb([f.model_dump(mode="json") for f in feedback]), self._db.now()),
-        )
-        assert batch_id is not None
-        return self.get_batch(batch_id)
+            model=ReviewBatch,
+        ))
 
     def pending_triage(self) -> list[ReviewBatch]:
         """Read unfinished prerequisites; they have no job or execution ownership."""

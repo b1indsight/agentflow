@@ -7,9 +7,11 @@ import pytest
 from app.contracts.protocol.common import ExecutionIdentity
 from app.contracts.protocol.execution import ExecutionStopped
 from app.contracts.protocol.tools import ConfirmCompletion, CreateFlow, SendCodingCommand
+from app.contracts.result_models import EffectReceipt, EffectState, PullRequestEffect, ResultPlan
 from app.controler.events.notifications import NotificationConsumer
 from app.controler.workers.flow.service import FlowToolRejected
 from app.controler.workflow.scheduler import FlowSchedulingService
+from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from tests.github import RecordingGitHub
 from tests.test_coordinator import apply_result, claim_coding, coordinator
@@ -137,6 +139,52 @@ class TestCompletion:
         store.attempts.update_delivery(delivery)
         with pytest.raises(FlowToolRejected, match="completion_unavailable"):
             self.confirm(review)
+
+    async def test_unconfirmed_pr_effect_blocks_completion_and_archive_until_receipt(self, store):
+        await self.finish(self.child_job, "6 rows")
+        review = await self.start("worker-a")
+        child = store.flows.get_flow(self.child_id)
+        assert child is not None
+        effect = PullRequestEffect(
+            key="pr:open", installation_id=42, repo=child.repo,
+            branch="flow/child", base_branch="main", head_sha="b" * 40, title="Draft", body="Body",
+        )
+        plan = ResultPlan(
+            job_id=self.child_job.id, flow_id=child.id, attempt_id=child.required_attempt_id,
+            digest="d" * 64, state=JobState.DONE, effects=[effect],
+        )
+        # Replace the completed job's plan with an unconfirmed dispatched PR write to exercise the shared predicate.
+        store.database.exec("DELETE FROM result_applications WHERE job_id=%s", (self.child_job.id,))
+        store.database.exec("DELETE FROM result_effects WHERE job_id=%s", (self.child_job.id,))
+        store.database.exec("UPDATE jobs SET result_digest=%s WHERE id=%s", (plan.digest, self.child_job.id))
+        with store.transaction() as tx:
+            tx.lock_workflow(child.id)
+            tx.results.prepare(plan)
+        claimed = store.results.claim(self.child_job.id, "claim-1")
+        assert claimed is not None
+        store.results.mark_dispatched(claimed)
+        assert store.results.has_unconfirmed_pr_effect(child.required_attempt_id)
+
+        with pytest.raises(FlowToolRejected, match="completion_unavailable"):
+            self.confirm(review)
+
+        # Finalizing an OPENING delivery without a PR number also waits for that same unconfirmed effect.
+        delivery = store.attempts.get_delivery(child.id)
+        assert delivery is not None
+        delivery.state = DeliveryState.OPENING
+        store.attempts.update_delivery(delivery)
+        with store.flows.locked(child.id) as ctx:
+            locked = ctx.flow
+            assert locked is not None
+            locked.archive_reason = ArchiveReason.ABANDONED
+            locked.archive_summary = "Stopped"
+            store.flows.using(ctx.database).transition(locked, FlowEvent.FINALIZATION_REQUESTED)
+        assert store.flows.try_archive(child.id) is None
+
+        store.results.finish(claimed, EffectState.SUCCEEDED, receipt=EffectReceipt())
+        assert not store.results.has_unconfirmed_pr_effect(child.required_attempt_id)
+        archived = store.flows.try_archive(child.id)
+        assert archived is not None and archived.state is FlowState.ARCHIVED
 
     async def test_replayed_confirmation_keeps_original_receipt(self):
         review = await self.request_revision()

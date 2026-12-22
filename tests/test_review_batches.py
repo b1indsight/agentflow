@@ -18,7 +18,7 @@ from app.github import PullRequest
 from app.persistence.jobs import JobStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event, open_flow, sql_all, sql_exec
+from tests.flow_fixtures import apply_flow_event, capture_sql, open_flow, sql_all, sql_exec
 from tests.github import RecordingGitHub
 from tests.review_memory import feedback_threads, judge_decision, review_context
 from tests.test_coordinator import coordinator
@@ -495,3 +495,26 @@ async def test_approval_invalidates_body_without_waking_waiting_feedback(
     assert claim(store, clock) == []
     if approval_id == 101:
         assert all(f.kind is not models.ReviewItemKind.REVIEW_BODY for f in store.reviews.pending(review_flow.id))
+
+
+def test_claim_due_returns_batches_without_redundant_readback(store, review_flow, clock):
+    ingest(store, review_flow, feedback(clock, 301))
+    clock.now += timedelta(seconds=76)
+    with capture_sql() as queries:
+        triage_batch, = store.reviews.claim_due()
+    assert isinstance(triage_batch, ReviewBatch)
+    assert triage_batch.job_id is None and triage_batch.state is BatchState.READY
+    assert not any("FROM review_batches b WHERE b.id=%s" in q for q in queries)
+    assert store.reviews.get_batch(triage_batch.id) == triage_batch
+
+    with store.transaction() as tx:
+        tx.lock_workflow(review_flow.id)
+        tx.reviews.complete(triage_batch.id, BatchState.COMPLETED, triage_batch.feedback)
+    ingest(store, review_flow, feedback(clock, 302, kind=models.ReviewItemKind.REVIEW_BODY, signal="request_changes", submitted=True), "strong")
+    clock.now += timedelta(seconds=21)
+    with capture_sql() as queries:
+        coding_batch, = store.reviews.claim_due()
+    assert isinstance(coding_batch, ReviewBatch)
+    assert coding_batch.job_id is not None and coding_batch.state is BatchState.READY
+    assert not any("FROM review_batches b WHERE b.id=%s" in q for q in queries)
+    assert store.reviews.get_batch(coding_batch.id) == coding_batch

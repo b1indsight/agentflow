@@ -1,7 +1,13 @@
 """Build lifecycle fixtures through the same locked events as runtime callers."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import timedelta
 from typing import Any
+
+import psycopg
+import pytest
+from psycopg import sql
 
 from app.controler.workflow.attempts import AttemptService
 from app.domain.flow_policy import FlowEvent
@@ -51,6 +57,27 @@ def sql_one(store: Store, query: Any, params: Any = None) -> Any:
 def sql_all(store: Store, query: Any, params: Any = None) -> list[Any]:
     with store.connection() as connection:
         return connection.execute(query, params).fetchall()
+
+
+@contextmanager
+def capture_sql() -> Iterator[list[str]]:
+    """Record normalized SQL statements executed through psycopg cursors."""
+    queries: list[str] = []
+    original = psycopg.Cursor.execute
+
+    def wrapped(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(query, sql.Composable):
+            text = query.as_string(self)
+        elif isinstance(query, bytes):
+            text = query.decode()
+        else:
+            text = str(query)
+        queries.append(" ".join(text.split()))
+        return original(self, query, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(psycopg.Cursor, "execute", wrapped)
+        yield queries
 
 def activity_record(flow: Flow, key: str, source: str, kind: str, author: str, **fields: Any) -> Observation:
     """Start the record on the same clock as its flow."""

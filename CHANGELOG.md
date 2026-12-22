@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- 持久层消除编码/推理领取、准备重试重排、推理巡检和评审批次创建中的同事务重复读锁与冗余回读，将未确认 PR 效果判断统一归口到 `ResultStore.has_unconfirmed_pr_effect`，并移除过时的 `FlowStore.get_worker_execution`。
+
 - Codex、Amp 和 Agy 共用会话历史的页容量与游标边界检查。已有游标可继续使用，实时日志仍等末行写完后再返回。
 
 - Worker 查询、文件请求和推送凭据续签共用连接级后台任务池实现，保留各自的并发上限、写前权限复核和断连回收行为。

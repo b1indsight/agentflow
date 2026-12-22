@@ -16,7 +16,7 @@ from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
 from app.domain.models import JobKind, JobState
 from app.github import GitHubError, GitHubErrorKind, Installation, PullRequest
 from app.persistence.assignments import AssignmentStore
-from tests.flow_fixtures import enqueue_job, sql_exec
+from tests.flow_fixtures import capture_sql, enqueue_job, sql_exec
 from tests.test_revision_recovery import (
     pending_revision as pending_revision,  # noqa: PLC0414 - fixture re-export
 )
@@ -377,18 +377,44 @@ def test_another_worker_can_progress_while_original_binding_waits(store, pending
 
 def test_retry_budget_and_requeue_are_one_transaction(store, pending_revision, monkeypatch):
     _, job, _, _, _ = pending_revision
-    original = AssignmentStore.requeue_assignment
+    original = AssignmentStore._requeue_locked
 
     def crash(self, *args):
         original(self, *args)
         raise RuntimeError("before commit")
 
-    monkeypatch.setattr(AssignmentStore, "requeue_assignment", crash)
+    monkeypatch.setattr(AssignmentStore, "_requeue_locked", crash)
     with pytest.raises(RuntimeError):
         store.assignments.defer_preparation(job.id, "worker-a", "token", "epoch",
             GitHubError(GitHubErrorKind.TRANSIENT, "get_ref"), max_failures=5, window_seconds=900)
     assert store.jobs.get_job(job.id).state is JobState.RUNNING
     assert store.jobs.get_job(job.id).prepare_failures == 0
+
+
+def test_defer_preparation_and_dispatch_guards_reuse_locked_flow(store, pending_revision):
+    flow, job, _, _, _ = pending_revision
+    with capture_sql() as queries:
+        result = store.assignments.defer_preparation(
+            job.id, "worker-a", "token", "epoch",
+            GitHubError(GitHubErrorKind.TRANSIENT, "get_ref"), max_failures=5, window_seconds=900,
+        )
+    assert result is JobState.QUEUED
+    assert queries.count("SELECT * FROM flows WHERE id=ANY(%s) ORDER BY id FOR NO KEY UPDATE") == 1
+    assert queries.count("SELECT * FROM flows WHERE id=%s") == 0
+    assert queries.count("SELECT * FROM jobs WHERE id=%s FOR UPDATE") == 1
+    assert queries.count("SELECT * FROM jobs WHERE id=%s") == 1
+    assert all(w.current_job_id is None for w in store.workers.list_workspaces("worker-a"))
+    assert store.flows.verify(flow.id) == {}
+
+    sql_exec(store, "UPDATE jobs SET prepare_next_at=NULL WHERE id=%s", (job.id,))
+    reclaimed = store.assignments.assign_job("worker-a", "tok-auth", "epoch")
+    assert reclaimed is not None and reclaimed.id == job.id
+    with capture_sql() as queries:
+        assert store.assignments.authorize_dispatch(reclaimed.id, "worker-a", "tok-auth", "epoch")
+    assert queries.count("SELECT * FROM flows WHERE id=%s") == 0
+    with capture_sql() as queries:
+        assert store.assignments.reject_assignment(reclaimed.id, "worker-a", "tok-auth", "epoch")
+    assert queries.count("SELECT * FROM flows WHERE id=%s") == 0
 
 
 async def test_a_slow_retry_read_cannot_run_beyond_the_window(store, pending_revision, monkeypatch, preparation):
