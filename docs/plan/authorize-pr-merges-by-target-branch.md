@@ -4,7 +4,7 @@
 
 ## 方案
 
-在 [main 的 88be7917](https://github.com/b1indsight/agentflow/commit/88be7917c6ee983c16cf83f95fd97b80b9ead582) 上，[Flow 工具](../../app/controler/workers/flow/routes.py#L64)能开本 Flow 的交付 PR，[GitHub 客户端](../../app/github/pull_requests.py)能按来源分支找 PR、按编号读取事实，[对账](../../app/controler/reconciliation/pull_requests.py)能发现已合并的 PR。尚无按目标分支列出候选、让 Agent 选择版本并执行合并的工具。[委派提案](../architecture/derivable-flows.md)中的验收也不执行合并。
+在 [main 的 88be7917](https://github.com/b1indsight/agentflow/commit/88be7917c6ee983c16cf83f95fd97b80b9ead582) 上，[Flow 工具](../../app/controler/workers/flow/routes.py#L64)能开本 Flow 的交付 PR，[GitHub 客户端](../../app/github/models/pull_requests.py)能按来源分支找 PR、按编号读取事实，[对账](../../app/controler/github_sync/pull_requests.py)能发现已合并的 PR。尚无按目标分支列出候选、让 Agent 选择版本并执行合并的工具。[委派提案](../architecture/derivable-flows.md)中的验收也不执行合并。
 
 **授权边界**　多个 Flow 可共用一个 GitHub App。Controller 在写前复查目标、用完整来源 SHA 请求合并，写后重新核验落点。最后一次读取后仍可能改投。发现落点异常就报告风险、保留证据并停止同步，不能靠事后检查阻止已经发生的写入。
 

@@ -4,7 +4,7 @@ from datetime import datetime
 
 from app.domain.models import ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
-from app.github.feedback import Comment, InlineComment
+from app.github.models.comments import Comment, InlineComment
 
 
 def ignored_feedback(comment: Comment, app_login: str) -> bool:

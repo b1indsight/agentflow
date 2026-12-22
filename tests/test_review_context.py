@@ -16,7 +16,7 @@ from app.domain.context_models import MAX_CONTEXT_BYTES, ReviewContext
 from app.domain.inference_models import InferenceOutput
 from app.domain.models import Flow, FlowState, ReviewItemKind, Verdict
 from app.domain.review_models import BatchState, ReviewBatch, ReviewFeedback
-from app.github.threads import fetch_threads, list_review_threads
+from app.github.models.threads import fetch_threads, list_review_threads
 from tests import github as github_fakes
 from tests.github import (
     github_settings as settings,

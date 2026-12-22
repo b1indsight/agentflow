@@ -11,7 +11,7 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind
 from app.github import PullRequestMerge
 from app.github.console import Observation
-from app.github.events import normalize_webhook
+from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.store import Store
 from tests.flow_fixtures import sql_all, sql_exec

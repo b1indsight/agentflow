@@ -10,8 +10,8 @@ from pydantic import BaseModel, RootModel
 
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Repository
 from app.github.console import discussion_observation, read_source, sources
-from app.github.events import Feedback, normalize_webhook
-from app.github.feedback import decode_feedback
+from app.github.models.comments import decode_feedback
+from app.github.webhooks import Feedback, normalize_webhook
 from tests import github as github_fakes
 from tests.github import (
     github_settings as settings,

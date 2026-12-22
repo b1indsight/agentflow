@@ -8,7 +8,7 @@ import pytest
 
 from app.domain.models import ReviewItemKind
 from app.github import ReviewThreads
-from app.github.events import normalize_webhook
+from app.github.webhooks import normalize_webhook
 from app.persistence.reviews import ReviewStore
 from app.persistence.store import Store
 from tests.test_review_batches import batch_for, claim, feedback, ingest

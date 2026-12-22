@@ -1,8 +1,10 @@
 """Read failures from the current head of a tracked pull request."""
 
+from dataclasses import dataclass
+
 from app.github.errors import translate_errors
+from app.github.models.pull_requests import PullRequest
 from app.github.pagination import next_cursor
-from app.github.pull_requests import PullRequest
 
 _CHECKS = """
 query($owner:String!,$name:String!,$number:Int!,$cursor:String){
@@ -24,6 +26,12 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String){
 
 FAILED_CONCLUSIONS = {"FAILURE", "CANCELLED", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"}
 FAILED_STATUSES = {"FAILURE", "ERROR"}
+
+
+@dataclass(frozen=True)
+class CheckSnapshot:
+    head: str
+    failures: list[str]
 
 
 def failed_check(status: str | None, conclusion: str | None) -> bool:

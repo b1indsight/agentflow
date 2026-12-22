@@ -7,7 +7,7 @@ import pytest
 from app.controler.workflow.service import ControlService
 from app.domain.inference_models import InferenceMessage, InferenceSummary, InferenceTask
 from app.domain.models import ArchiveReason, DeliveryState, Flow, FlowState
-from app.github.events import normalize_webhook
+from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore, InferenceNoticeStore
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.store import Store

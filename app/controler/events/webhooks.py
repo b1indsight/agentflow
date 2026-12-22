@@ -13,9 +13,8 @@ from pluggy import PluginManager
 
 from app.controler.config import ServerSettings
 from app.controler.events.consumer import Callbacks, fail_receipt, process_receipt
-from app.controler.tasks import database_work, periodic
-from app.controler.workflow.github_triggers import (
-    IssueService,
+from app.controler.github_sync.issues import IssueService
+from app.controler.github_sync.triggers import (
     ReceiptContext,
     SkillService,
     ci_trigger,
@@ -23,9 +22,10 @@ from app.controler.workflow.github_triggers import (
     issue_trigger,
     pull_request_trigger,
 )
+from app.controler.tasks import database_work, periodic
 from app.controler.workflow.service import ControlService
 from app.github import GitHubApp, GitHubError, retry_delay
-from app.github.events import (
+from app.github.webhooks import (
     Check,
     Feedback,
     GitHubEvent,
@@ -35,7 +35,7 @@ from app.github.events import (
 )
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.database import Database
-from app.persistence.reconciliation import SyncSource
+from app.persistence.github_sync import SyncSource
 from app.persistence.webhooks import Webhook, WebhookStore
 
 

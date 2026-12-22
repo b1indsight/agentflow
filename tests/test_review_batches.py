@@ -14,7 +14,7 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.judge_models import JudgeDecision
 from app.domain.review_models import BatchState, FeedbackUpdate, ReviewBatch
 from app.github import PullRequest
-from app.github.events import normalize_webhook
+from app.github.webhooks import normalize_webhook
 from app.persistence.jobs import JobStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.store import Store

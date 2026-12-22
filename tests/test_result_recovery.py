@@ -22,7 +22,7 @@ from app.controler.workflow.service import ControlService
 from app.domain import models
 from app.domain.flow_policy import FlowEvent
 from app.github import GitHubError, GitHubErrorKind, Issue, PullRequest
-from app.github import pull_requests as pr_api
+from app.github.models import pull_requests as pr_api
 from app.persistence.jobs import JobStore
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution

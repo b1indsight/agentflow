@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.controler.reconciliation.feedback import discussion_updates
+from app.controler.github_sync.feedback import discussion_updates
 from app.github import (
     GitHubApp,
     GitHubError,
@@ -15,7 +15,7 @@ from app.github import (
     Repository,
     ReviewThread,
 )
-from app.github.threads import fetch_threads, list_review_threads
+from app.github.models.threads import fetch_threads, list_review_threads
 from tests.github import AsyncEndpoint, install_client, mock_sdk, thread_node, thread_page
 from tests.github import github_settings as settings
 

@@ -8,14 +8,14 @@ from types import SimpleNamespace
 import pytest
 
 from app import github as gh
-from app.controler.reconciliation.resources import FeedbackService
-from app.controler.reconciliation.scheduler import GitHubSync
+from app.controler.github_sync.dispatcher import GitHubSync
+from app.controler.github_sync.feedback import FeedbackService
 from app.domain import models
 from app.domain.flow_policy import FlowEvent
-from app.github import threads as thread_api
-from app.github.events import normalize_webhook
-from app.github.sync import ThreadScanState
-from app.persistence.reconciliation import DISCUSSIONS, ReconcileStore
+from app.github.models import threads as thread_api
+from app.github.queries import ThreadScanState
+from app.github.webhooks import normalize_webhook
+from app.persistence.github_sync import DISCUSSIONS, ReconcileStore
 from app.persistence.store import Store
 from tests import github as github_fakes
 from tests.flow_fixtures import apply_flow_event, sql_exec, sql_one

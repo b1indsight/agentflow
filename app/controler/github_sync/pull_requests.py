@@ -25,12 +25,12 @@ from app.github import (
     Repository,
     retry_delay,
 )
-from app.github.sync import read_pull_request
+from app.github.queries import read_pull_request
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
+from app.persistence.github_sync import ReconcileState, ReconcileStore
 from app.persistence.jobs import JobStore
-from app.persistence.reconciliation import ReconcileState, ReconcileStore
 from app.persistence.results import ToolCallStore
 
 

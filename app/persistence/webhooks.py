@@ -10,7 +10,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
-from app.github.events import Audit
+from app.github.webhooks import Audit
 from app.persistence.leases import LeaseStore
 
 

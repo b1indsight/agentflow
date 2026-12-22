@@ -46,15 +46,15 @@ from app.domain.models import (
     WorkerView,
 )
 from app.github import PullRequestMerge
-from app.github.events import GitHubEvent, PullChange
+from app.github.webhooks import GitHubEvent, PullChange
 from app.persistence.activity import ActivityStore, AgentInputStore
 from app.persistence.assignments import AssignmentStore
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
+from app.persistence.github_sync import ReconcileStore
 from app.persistence.jobs import JobStore
 from app.persistence.notifications import NotificationStore
-from app.persistence.reconciliation import ReconcileStore
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.stops import StopStore

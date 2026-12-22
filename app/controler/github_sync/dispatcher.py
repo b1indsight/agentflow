@@ -9,7 +9,7 @@ from loguru import logger
 
 from app.controler.tasks import database_work
 from app.persistence.database import Database
-from app.persistence.reconciliation import (
+from app.persistence.github_sync import (
     PR_SOURCE,
     FeedbackCheck,
     ReconcileSource,

@@ -9,8 +9,8 @@ from githubkit.exception import GraphQLFailed
 from githubkit.graphql.models import GraphQLResponse
 
 from app import github
-from app.github import threads as github_threads
 from app.github.errors import translate_errors
+from app.github.models import threads as github_threads
 from tests import github as github_fakes
 from tests.github import (
     github_settings as settings,

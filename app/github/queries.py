@@ -8,21 +8,15 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from app.github import threads as thread_api
-from app.github.checks import failed_check_ids
 from app.github.errors import GitHubError, GitHubErrorKind
-from app.github.feedback import FeedbackSource, RemoteFeedback
-from app.github.issues import Issue
+from app.github.models import threads as thread_api
+from app.github.models.checks import CheckSnapshot, failed_check_ids
+from app.github.models.comments import FeedbackSource, RemoteFeedback
+from app.github.models.issues import Issue
+from app.github.models.pull_requests import PullRequest
+from app.github.models.threads import ReviewComment, ReviewThread, ReviewThreads
 from app.github.pagination import Batch
-from app.github.pull_requests import PullRequest
 from app.github.repositories import Repository
-from app.github.threads import ReviewComment, ReviewThread, ReviewThreads
-
-
-@dataclass(frozen=True)
-class CheckSnapshot:
-    head: str
-    failures: list[str]
 
 
 @dataclass(frozen=True)

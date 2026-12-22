@@ -17,11 +17,12 @@ from app.controler.console.events import FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.events.notifications import NotificationConsumer
 from app.controler.events.webhooks import WebhookConsumer
-from app.controler.reconciliation.labels import LabelSynchronizer
-from app.controler.reconciliation.projects import ProjectSync
-from app.controler.reconciliation.pull_requests import PullRequestService
-from app.controler.reconciliation.resources import CIService, FeedbackService
-from app.controler.reconciliation.scheduler import GitHubSync
+from app.controler.github_sync.ci import CIService
+from app.controler.github_sync.dispatcher import GitHubSync
+from app.controler.github_sync.feedback import FeedbackService
+from app.controler.github_sync.labels import LabelSynchronizer
+from app.controler.github_sync.projects import ProjectSync
+from app.controler.github_sync.pull_requests import PullRequestService
 from app.controler.review.judge import ReviewJudge
 from app.controler.scheduler import TaskScheduler
 from app.controler.tasks import database_work, periodic
@@ -45,7 +46,7 @@ from app.persistence.assignments import AssignmentStore
 from app.persistence.console import ConsoleStore
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.database import Database, database_ready
-from app.persistence.reconciliation import CI, DISCUSSIONS, PR_SOURCE
+from app.persistence.github_sync import CI, DISCUSSIONS, PR_SOURCE
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.schedules import ScheduleStore

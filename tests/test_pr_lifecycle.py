@@ -17,7 +17,7 @@ from app.domain.delivery_models import PreparedDelivery
 from app.domain.flow_policy import FlowEvent
 from app.domain.review_models import BatchState, FeedbackRef
 from app.github import repositories as repo_api
-from app.github.events import normalize_webhook
+from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.assignments import AssignmentStore
 from app.persistence.store import Store

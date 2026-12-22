@@ -17,7 +17,7 @@ from app.controler.events.webhooks import WebhookConsumer
 from app.controler.workflow.service import ControlService
 from app.domain.models import DeliveryState, FlowState
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
-from app.github.events import Audit
+from app.github.webhooks import Audit
 from app.persistence.metrics import read_snapshot
 from app.persistence.store import Store
 from app.persistence.webhooks import DeliveryConflict, WebhookStore
@@ -38,7 +38,7 @@ def current_issue_labels(monkeypatch):
     async def current(*args):
         return SourcePage(issue_labels=tuple(labels))
 
-    monkeypatch.setattr("app.controler.workflow.github_triggers.read_source", current)
+    monkeypatch.setattr("app.controler.github_sync.issues.read_source", current)
     return labels
 
 
@@ -585,7 +585,7 @@ def test_label_throttle_preserves_deadline_and_repository_order(store, clock, mo
         return SourcePage(issue_labels=("flow",))
 
     deadline = clock.now + timedelta(seconds=600)
-    monkeypatch.setattr("app.controler.workflow.github_triggers.read_source", read)
+    monkeypatch.setattr("app.controler.github_sync.issues.read_source", read)
     receive(store.webhooks)
     receive(store.webhooks, "two", payload(8))
     assert consumer(store).sweep() == 0
@@ -610,7 +610,7 @@ async def test_slow_label_does_not_block_other_repository_or_drain_backlog_on_sh
             other.set()
         return SourcePage(issue_labels=())
 
-    monkeypatch.setattr("app.controler.workflow.github_triggers.read_source", read)
+    monkeypatch.setattr("app.controler.github_sync.issues.read_source", read)
     receive(store.webhooks)
     receive(store.webhooks, "two", payload(8))
     receive(store.webhooks, "other", payload(9) | {"repository": {"full_name": "owner/other"}})
@@ -633,8 +633,8 @@ def test_rejected_label_is_audited_without_remote_lookup(store, monkeypatch):
     async def unexpected(*args):
         pytest.fail("unapproved label must not trigger a remote read")
 
-    monkeypatch.setattr("app.controler.workflow.github_triggers.read_source", unexpected)
-    monkeypatch.setattr("app.controler.workflow.github_triggers.logger.warning", lambda *args: warnings.append(args))
+    monkeypatch.setattr("app.controler.github_sync.issues.read_source", unexpected)
+    monkeypatch.setattr("app.controler.github_sync.issues.logger.warning", lambda *args: warnings.append(args))
     receive(store.webhooks, body=payload() | {"sender": {"login": "mallory"}})
     assert consumer(store).sweep() == 1
     assert store.webhooks.event_seen("one")

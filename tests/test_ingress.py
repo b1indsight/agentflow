@@ -102,7 +102,7 @@ async def test_valid_signature_dispatches_webhook(
     async def snapshot(*args):
         return SourcePage(issue_labels=("flow",))
 
-    monkeypatch.setattr("app.controler.workflow.github_triggers.read_source", snapshot)
+    monkeypatch.setattr("app.controler.github_sync.issues.read_source", snapshot)
     runtime = WebhookRuntime(router, router.settings, store)
     application = create_app(runtime)
     transport = httpx.ASGITransport(app=application)

@@ -17,7 +17,7 @@ from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, JobKind
 from app.github import GitHubError, GitHubErrorKind, Repository
-from app.github.events import normalize_webhook
+from app.github.webhooks import normalize_webhook
 from app.persistence.console import ConsoleStore
 from app.persistence.flows import FlowStore, InvalidDependency
 from tests.flow_fixtures import apply_flow_event, sql_exec, sql_one
@@ -582,7 +582,7 @@ async def test_unmerged_close_does_not_cancel_existing_waiter(store, delegation,
         assert number == 51
         return status(a, number=number, merged=False, merged_at=None, merge_commit_sha=None)
 
-    monkeypatch.setattr("app.controler.reconciliation.pull_requests.read_pull_request", closed)
+    monkeypatch.setattr("app.controler.github_sync.pull_requests.read_pull_request", closed)
     store.reconcile.hint(a.id)
     await runtime.reconciler.handlers["pull_request"](store.reconcile.get(a.id))
     detail = runtime.console_store.detail

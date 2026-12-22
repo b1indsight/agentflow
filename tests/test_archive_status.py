@@ -19,8 +19,8 @@ from app.contracts.result_models import CommentEffect, EffectState, LabelEffect,
 from app.controler.workflow.archive import archive_effects, archive_progress
 from app.domain.models import Flow, FlowDelivery, FlowState, JobState
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Issue, PullRequest, Repository
-from app.github.events import normalize_webhook
-from app.github.threads import list_review_threads
+from app.github.models.threads import list_review_threads
+from app.github.webhooks import normalize_webhook
 from app.persistence.results import ResultStore
 from app.persistence.store import Store
 from app.plugins.hookspecs import hookimpl

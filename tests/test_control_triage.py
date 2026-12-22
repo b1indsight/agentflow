@@ -17,7 +17,7 @@ from app.domain import models
 from app.domain.inference_models import InferenceCapability, InferenceFailure, InferenceOutput
 from app.domain.models import JobKind, JobState, TriageVerdict, Verdict
 from app.domain.review_models import BatchState, FeedbackUpdate
-from app.github.events import normalize_webhook
+from app.github.webhooks import normalize_webhook
 from app.persistence.activity import InferenceNoticeStore
 from app.persistence.reviews import ReviewStore
 from tests.github import RecordingGitHub

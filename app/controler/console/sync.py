@@ -10,8 +10,8 @@ from psycopg import Error as DatabaseError
 from psycopg_pool import PoolTimeout
 
 from app.contracts.conversation import ConversationFailure, ConversationItem
+from app.controler.github_sync.issues import IssueService, IssueTarget
 from app.controler.workers.conversation import ConversationService
-from app.controler.workflow.github_triggers import IssueService, IssueTarget
 from app.github import GitHubApp, GitHubError, Repository, retry_delay
 from app.github.console import Observation, read_source, sources
 from app.persistence.console_sync import ConsoleSyncStore, SyncClaim

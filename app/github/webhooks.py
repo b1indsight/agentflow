@@ -6,9 +6,9 @@ from datetime import datetime
 from pydantic import ConfigDict
 from pydantic.dataclasses import dataclass
 
-from app.github.checks import failed_check, failed_status
 from app.github.console import ConsoleObservation, console_observation
-from app.github.feedback import Comment, InlineComment
+from app.github.models.checks import failed_check, failed_status
+from app.github.models.comments import Comment, InlineComment
 
 _STRICT = ConfigDict(strict=True)
 

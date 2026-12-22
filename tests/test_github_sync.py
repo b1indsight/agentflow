@@ -10,9 +10,10 @@ import pytest
 
 from app.controler.http.api import create_app
 from app.github import Batch, RemoteFeedback
-from app.github.sync import CheckSnapshot, DiscussionPage
+from app.github.models.checks import CheckSnapshot
+from app.github.queries import DiscussionPage
 from app.persistence.activity import ActivityStore
-from app.persistence.reconciliation import CI, DISCUSSIONS
+from app.persistence.github_sync import CI, DISCUSSIONS
 from tests.flow_fixtures import open_flow, sql_exec, sql_one
 from tests.test_ingress import signed_headers
 from tests.test_reconcile import status
@@ -45,8 +46,8 @@ async def test_receipt_returns_before_consumption_and_wakes_only_ci(
         reads["pull_request"] += 1
         return pr
 
-    monkeypatch.setattr("app.controler.reconciliation.resources.read_source", read)
-    monkeypatch.setattr("app.controler.reconciliation.pull_requests.read_pull_request", pull)
+    monkeypatch.setattr("app.controler.github_sync.observation.read_source", read)
+    monkeypatch.setattr("app.controler.github_sync.pull_requests.read_pull_request", pull)
     task = asyncio.create_task(runtime.reconciler.run())
     try:
         async with asyncio.timeout(3):
@@ -105,8 +106,8 @@ async def test_persistent_schedule_collects_without_delivery_and_shares_comment(
         record("pull_request")
         return status(flow, state="open", merged=False, merged_at=None, merge_commit_sha=None)
 
-    monkeypatch.setattr("app.controler.reconciliation.resources.read_source", read)
-    monkeypatch.setattr("app.controler.reconciliation.pull_requests.read_pull_request", pull)
+    monkeypatch.setattr("app.controler.github_sync.observation.read_source", read)
+    monkeypatch.setattr("app.controler.github_sync.pull_requests.read_pull_request", pull)
     task = asyncio.create_task(runtime.reconciler.run())
     timer = asyncio.create_task(runtime.scheduler.run())
     try:
@@ -175,7 +176,7 @@ async def test_ci_hint_uses_idle_slot_before_slow_peer_finishes(server_runtime, 
         else:
             started.set()
 
-    monkeypatch.setattr("app.controler.reconciliation.resources.read_source", read)
+    monkeypatch.setattr("app.controler.github_sync.observation.read_source", read)
     store.reconcile.hint(first.id, "ci")
     task = asyncio.create_task(sync._run_sources(CI, sync.wakeups[CI]))
     try:
@@ -209,14 +210,14 @@ async def test_delayed_page_cannot_replace_same_second_edit(store, review_flow, 
         archive.append(flow.id, edit.model_copy(update={"attempt_id": flow.current_attempt_id}))
         return DiscussionPage("pr_comments", Batch(items=[stale]))
 
-    monkeypatch.setattr("app.controler.reconciliation.resources.read_source", read)
+    monkeypatch.setattr("app.controler.github_sync.observation.read_source", read)
     await sync.handlers[DISCUSSIONS](store.reconcile.feedback_get(flow.id, "pr_comments"))
     assert store.reconcile.feedback_get(flow.id, "pr_comments").failures == 0
     assert [item.body for item in archive.versions(flow.id, edit.key).items] == ["new"]
 
 
 async def test_receipt_and_timer_call_same_registered_service(store, review_flow, server_runtime, monkeypatch):
-    from app.controler.reconciliation.resources import FeedbackService
+    from app.controler.github_sync.feedback import FeedbackService
 
     calls = []
     observed = asyncio.Event()
@@ -232,7 +233,7 @@ async def test_receipt_and_timer_call_same_registered_service(store, review_flow
         return DiscussionPage("pr_comments", Batch(items=[]))
 
     monkeypatch.setattr(FeedbackService, "handle", handle)
-    monkeypatch.setattr("app.controler.reconciliation.resources.read_source", read)
+    monkeypatch.setattr("app.controler.github_sync.observation.read_source", read)
     runtime = server_runtime()
     sync = runtime.reconciler
     store.webhooks.receive("comment", "issue_comment", {

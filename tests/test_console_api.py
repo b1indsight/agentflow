@@ -41,7 +41,7 @@ from app.domain.models import (
 from app.domain.review_models import BatchState, FeedbackUpdate
 from app.github import Batch, PullRequest
 from app.github import repositories as repo_api
-from app.github.events import normalize_webhook
+from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.persistence.console_schema import CONSOLE_NOTIFY
@@ -364,7 +364,7 @@ def test_last_global_slot_across_creation_paths(
     async def snapshot(*args):
         return SourcePage(issue_labels=("flow",))
 
-    monkeypatch.setattr("app.controler.workflow.github_triggers.read_source", snapshot)
+    monkeypatch.setattr("app.controler.github_sync.issues.read_source", snapshot)
 
     parent, subject, _, request, _ = prepared_initial
     console_runtime.github = RecordingGitHub()

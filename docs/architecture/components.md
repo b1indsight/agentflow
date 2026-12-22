@@ -5,7 +5,7 @@
 | 最后看到的证据 | 下一步查哪里 | 用什么关联 |
 | --- | --- | --- |
 | GitHub 返回投递结果 | [HTTP 入口](../../app/controler/http/api.py)与[收件箱](../operations/webhook-inbox.md) | 投递 ID、事件类型、仓库 |
-| 收件记录已完成 | [事件映射与授权](../../app/controler/workflow/github_triggers.py)与[创建事务](../../app/controler/workflow/creation.py) | 仓库、Issue、Flow ID |
+| 收件记录已完成 | [事件映射与授权](../../app/controler/github_sync/triggers.py)与[创建事务](../../app/controler/workflow/creation.py) | 仓库、Issue、Flow ID |
 | Flow 已排队 | [分配存储](../../app/persistence/assignments.py)与[协调器](../../app/controler/workflow/coordinator.py) | Attempt、Job、Worker、工作区代次 |
 | Worker 已接单 | [执行器](../../app/worker/execution/executor.py)与[本地记录](../../app/worker/state/execution.py) | Job 与本次分配身份 |
 | 分支已经推送 | [Flow 工具](../../app/controler/workers/flow/service.py)与[结果应用](../../app/controler/workflow/results.py) | 远端 SHA、调用回执、交付版本 |
@@ -58,7 +58,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [首次启动](../../app/controler/workflow/attempts.py)与[追加指令](../../app/controler/workflow/service.py)分别从创建活动及当前排队作业获取来源。[Worker](../../app/worker/execution/executor.py) 把 CodingTask.turn 的 JSON 放在指导区，与用户正文分开。协议 60 需要两端同时升级，旧持久化任务缺少 turn 时仍可读取。
 
-[事件入口](../../app/controler/events/webhooks.py)先保留原始通知，再由[投递处理模块](../../app/controler/workflow/github_triggers.py)识别它的含义：Issue 标签可能触发创建，评论进入反馈缓冲，合并交给生命周期处理。同一个通知可以多次送达；重复投递不会因此变成多项新任务。浏览器则经过[控制台 API](../../app/controler/http/console.py)校验登录身份和写请求来源，直接提出创建、补充指令或重新开工等命令。
+[事件入口](../../app/controler/events/webhooks.py)先保留原始通知，再由[投递处理模块](../../app/controler/github_sync/triggers.py)识别它的含义：Issue 标签可能触发创建，评论进入反馈缓冲，合并交给生命周期处理。同一个通知可以多次送达；重复投递不会因此变成多项新任务。浏览器则经过[控制台 API](../../app/controler/http/console.py)校验登录身份和写请求来源，直接提出创建、补充指令或重新开工等命令。
 
 两条路都需要[工作流服务](../../app/controler/workflow/service.py)判断当前 Attempt 能不能接受操作。比如人在工作端正忙时补充一条要求，服务可以先保存输入，等能派发时一起交付。收到浏览器请求与编码进程读到新要求并非同一时刻。[任务协调器](../../app/controler/workflow/coordinator.py)为已领取的 Job 准备具体输入，包括仓库、交付分支和本次执行配置；只有分配仍有效，工作才可发出。
 
@@ -66,7 +66,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 以 Issue 标签通知为例。[HTTP 入口 `webhook`](../../app/controler/http/api.py)检查原始请求体的签名、投递编号、事件名和 JSON 格式，把这次投递的编号、类型、正文及内容摘要交给 [`ServerRuntime.receive_webhook`](../../app/controler/runtime.py)。它等待 `WebhookStore.receive` 提交收件记录，再唤醒消费者。相同编号和内容重复到达不会重新启动处理；同一编号配上不同内容会被拒绝。数据库无法接收时返回 503，不向 GitHub 假报 202。[收件契约](../../app/persistence/webhooks.py)
 
-接下来是**另一笔事务**。[`WebhookConsumer.sweep`](../../app/controler/events/webhooks.py)领取一条待处理记录，由 [GitHub 适配器](../../app/github/events.py) 生成类型化事件，由消费者按类型映射到[业务目标](../../app/controler/workflow/github_triggers.py)，登记 Skill 回调和控制台观测。只有认出符合条件的触发动作，才会进入创建任务的路径；路由成功与标记收件已处理一起提交。异常会回滚业务写入，由收件箱记录失败。唤醒 worker 的通知在提交之后发送，即使这次通知没送到，已经排队的 Job 仍在。[事务回滚测试](../../tests/test_webhook_inbox.py)
+接下来是**另一笔事务**。[`WebhookConsumer.sweep`](../../app/controler/events/webhooks.py)领取一条待处理记录，由 [GitHub 适配器](../../app/github/webhooks.py) 生成类型化事件，由消费者按类型映射到[业务目标](../../app/controler/github_sync/triggers.py)，登记 Skill 回调和控制台观测。只有认出符合条件的触发动作，才会进入创建任务的路径；路由成功与标记收件已处理一起提交。异常会回滚业务写入，由收件箱记录失败。唤醒 worker 的通知在提交之后发送，即使这次通知没送到，已经排队的 Job 仍在。[事务回滚测试](../../tests/test_webhook_inbox.py)
 
 创建本身还有一层约束。[`ControlService.create_flow`](../../app/controler/workflow/service.py)接收仓库、安装身份，以及 Issue 编号或任务正文。在同一个事务中，[`FlowStore.create_flow`](../../app/persistence/flows.py)创建 Flow、首次 Attempt 及创建事实，随后 `JobStore.enqueue_job` 放入首轮工作。函数返回 `Flow`，不是执行结果；若该 Issue 已经有活跃 Flow，服务返回 `None`。读者在浏览器里再创建同一 Issue 时，[控制台入口](../../app/controler/http/console.py)会把这个返回值变成冲突，而不是再新增一张卡片。
 
@@ -187,9 +187,9 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 若要读的是**编码者当时说了什么**，则查原 worker 与会话 ID。[查询服务测试](../../tests/test_conversation_proxy.py#L311)用同一个 Flow 逐步补全线索：没有绑定时读到 `no_worker`；已分配位置、还没有会话 ID 时读到 `no_session`；补上会话 ID 后，即使取消任务、释放位置，查询服务仍把请求交给记录中的原 worker，并携带原会话 ID。这个例子验证了查询发往何处；原机器是否在线、是否仍保留相应文件，还要由实际读取来确认。释放写入位置和删除历史对话是两件不同的事。
 
-[Runtime](../../app/controler/runtime.py) 将 PR、CI 和讨论分别绑定到 PullRequestService、CIService 和 FeedbackService 的 `handle(target)`。Webhook 只提前登记指定目标，周期任务批量登记。两种触发共用 [GitHub 读取器](../../app/github/sync.py)。[同步状态](../../app/persistence/reconciliation.py)用 pending 区分待办和已完成目标，空闲记录没有自己的周期。控制台的 Issue 描述补读与标签命令共用 IssueService。
+[Runtime](../../app/controler/runtime.py) 将 PR、CI 和讨论分别绑定到 PullRequestService、CIService 和 FeedbackService 的 `handle(target)`。Webhook 只提前登记指定目标，周期任务批量登记。两种触发共用 [GitHub 读取器](../../app/github/queries.py)。[同步状态](../../app/persistence/github_sync.py)用 pending 区分待办和已完成目标，空闲记录没有自己的周期。控制台的 Issue 描述补读与标签命令共用 IssueService。
 
-[GitHub 执行器](../../app/controler/reconciliation/scheduler.py)接收收件提交后的来源通知和 TaskScheduler 的周期登记，按需调用[远端读取器](../../app/github/sync.py)核对已跟踪的 PR、CI 和讨论，同时登记 Issue 刷新。GitHub Projects 看板由独立任务维护，远端看板写入失败不会倒过来改变 Flow。类似地，[生命周期插件](../../app/plugins/hookspecs.py)可观察业务事件，插件执行成功不能充当 PR 已创建的证据。
+[GitHub 执行器](../../app/controler/github_sync/dispatcher.py)接收收件提交后的来源通知和 TaskScheduler 的周期登记，按需调用[远端读取器](../../app/github/queries.py)核对已跟踪的 PR、CI 和讨论，同时登记 Issue 刷新。GitHub Projects 看板由独立任务维护，远端看板写入失败不会倒过来改变 Flow。类似地，[生命周期插件](../../app/plugins/hookspecs.py)可观察业务事件，插件执行成功不能充当 PR 已创建的证据。
 
 要跟踪续聊时的执行顺序，从[一次分配怎样装进消息](simplified-architecture-table.md#从-job-到-message谁负责哪一步)继续。只想知道另一项任务的进度时，优先使用[只读历史查询](../plan/early-session-and-cross-flow-history.md)。
 

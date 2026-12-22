@@ -5,8 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.contracts.protocol.execution import CodingTask
-from app.controler.reconciliation.ci import queue_ci_revision
-from app.controler.reconciliation.resources import CIService
+from app.controler.github_sync.ci import CIService, queue_ci_revision
 from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobKind, JobState
 from tests.github import AsyncEndpoint, install_client

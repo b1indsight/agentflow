@@ -27,7 +27,7 @@ from app.domain.review_models import (
 )
 from app.domain.review_policy import decide_review_batch
 from app.github import ReviewThreads
-from app.github.events import Feedback, GitHubEvent, after_issue_cutoff
+from app.github.webhooks import Feedback, GitHubEvent, after_issue_cutoff
 from app.persistence.database import LIVE_FLOW_SQL, Repository, Row, required
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore

@@ -76,6 +76,9 @@ Runtime 显式绑定事件类型、目标类型、可选的周期发现函数和
 
 ### 跨模块接口与方向
 
+- `app/github/models/` 按资源组织评论、线程、Issue、PR 与检查。外部继续从 `app.github` 导入资源。投递解析归 `webhooks.py`，跨资源读取归 `queries.py`。
+- `app/controler/github_sync/` 中，`triggers.py` 负责事务内交接，`issues.py` 负责标签确认，`dispatcher.py` 只执行已登记目标。CI 和反馈服务分别在各自的业务模块，共享 `observation.py` 中的读取与事务复核。进度存储在 `app/persistence/github_sync.py`。保留原有调度任务名和数据库结构。
+
 - `app/github` 提供类型化事件规范化、安装级查询、分页、限流错误、远端模型和 GitHub 结论语义。不了解 Flow、Job 和数据库。评论和评审共享 Comment 的身份、作者、正文和时间。Webhook 外层保留操作证据，远端分页要求完整标识与时间，控制台单独投影安全展示字段。Service 接收类型化目标，按业务需要调用查询能力。业务授权、幂等和状态转换由各 Service 及既有领域接口负责。没有事件和周期各一套处理方法。
 - ConsoleSyncStore 统一决定远端活动的 Attempt 归属、版本顺序和归档。共享观测页，保留控制台详情队列及其独立退避、领取和发布锁。按 Flow ID 排序锁定，PR 优先于 SHA，历史 PR 只补历史。缺页或 404 不推断删除。
 - 存储层只维护事务、投递、同步进度和业务事实，不调用 GitHub API 或反向导入 Service。任务注册与运行时依赖在 Controller 组装。

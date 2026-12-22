@@ -1,11 +1,15 @@
 """Merge remote discussion facts without replaying commands or granting sender authority."""
 
+from app.controler.github_sync.observation import ObservationContext, ResourceService, Snapshot
 from app.controler.review.feedback import discussion_update, ignored_feedback
 from app.domain.models import Flow, ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
 from app.github import Batch, FeedbackSource, RemoteFeedback
-from app.github.events import after_issue_cutoff
-from app.github.sync import DiscussionPage, ThreadPage
+from app.github.console import discussion_observation
+from app.github.queries import DiscussionPage, ThreadPage
+from app.github.webhooks import after_issue_cutoff
+from app.persistence.console_sync import ConsoleSyncStore
+from app.persistence.database import Database
 from app.persistence.reviews import ReviewStore
 
 
@@ -55,3 +59,26 @@ def apply_threads(
         "partial thread fragments; resolution requires a complete fresh read"
         if any(not thread.complete for thread in threads) else None
     )
+
+
+class FeedbackService(ResourceService):
+    def _apply(
+        self, tx: Database, context: ObservationContext, observation: Snapshot,
+    ) -> tuple[str | None, str | None, bool]:
+        flow = context.flow
+        reviews = ReviewStore(tx)
+        if observation is None:
+            return None, None, True
+        if isinstance(observation, ThreadPage):
+            diagnostic = apply_threads(reviews, flow, observation, context.bot_login, context.review_boundary, self.settle_seconds)
+            return observation.cursor, diagnostic, not observation.snapshot.limitations
+        assert isinstance(observation, DiscussionPage)
+        diagnostic = apply_discussion(reviews, flow, observation, context.bot_login, context.review_boundary, self.settle_seconds)
+        items = [
+            item for comment in observation.comments.items
+            if (item := discussion_observation(flow.repo, observation.source, comment)) is not None
+        ]
+        ConsoleSyncStore(tx).publish_remote(
+            flow.id, flow.required_attempt_id, context.pr_number, context.activity_version, items,
+        )
+        return observation.comments.next_cursor, diagnostic, True

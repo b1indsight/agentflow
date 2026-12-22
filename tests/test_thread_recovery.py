@@ -10,8 +10,8 @@ from app.contracts.protocol.execution import CodingTask
 from app.contracts.result_models import EffectState, LabelEffect, ResolveEffect, ResultPending
 from app.domain import models
 from app.domain.review_models import FeedbackUpdate
-from app.github import threads as thread_api
-from app.github.events import normalize_webhook
+from app.github.models import threads as thread_api
+from app.github.webhooks import normalize_webhook
 from app.persistence.jobs import JobStore
 from tests.flow_fixtures import sql_exec
 from tests.github import NATIVE_THREAD_REFETCH, record_call

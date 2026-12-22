@@ -8,7 +8,7 @@ from pydantic import Field, PrivateAttr
 
 from app.github._fields import ObservedResource, unobserved_field
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
-from app.github.feedback import RemoteFeedback, fetch_feedback_page
+from app.github.models.comments import RemoteFeedback, fetch_feedback_page
 from app.github.pagination import Batch
 from app.github.repositories import Repository
 

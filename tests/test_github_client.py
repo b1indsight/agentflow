@@ -13,8 +13,8 @@ from githubkit_schemas.latest.models import Issue as SDKIssue
 from pydantic import BaseModel, ValidationError
 
 from app import github as gh
-from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
+from app.github.models import pull_requests as pr_api
 from tests import github as github_fakes
 from tests.github import (
     github_settings as settings,

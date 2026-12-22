@@ -15,7 +15,7 @@ from app.contracts.receipts import ResultInbox, decode_result_inbox, stop_receip
 from app.domain.delivery_models import OpenedDelivery
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
-from app.github.events import Audit
+from app.github.webhooks import Audit
 from app.persistence.console import ConsoleStore
 from app.persistence.store import Store
 from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec, sql_one

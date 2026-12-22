@@ -46,7 +46,7 @@ from app.github import (
     ReviewThread,
     retry_delay,
 )
-from app.github import pull_requests as pr_api
+from app.github.models import pull_requests as pr_api
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore, LockedFlow

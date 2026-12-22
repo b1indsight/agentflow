@@ -21,7 +21,12 @@ from urllib.parse import urlsplit
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
-from app.github.feedback import Comment, FeedbackSource, RemoteFeedback, graphql_comment_fields
+from app.github.models.comments import (
+    Comment,
+    FeedbackSource,
+    RemoteFeedback,
+    graphql_comment_fields,
+)
 from app.github.pagination import next_cursor
 from app.github.repositories import Repository
 

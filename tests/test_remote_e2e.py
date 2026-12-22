@@ -23,8 +23,8 @@ from app.controler.http.api import create_app
 from app.controler.workflow.service import ControlService
 from app.domain import models
 from app.github import GitHubError, GitHubErrorKind, Installation, RemoteRef
-from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
+from app.github.models import pull_requests as pr_api
 from app.persistence.database import required
 from app.persistence.workers import SettingsStore, TextSetting
 from app.worker.runtime import WorkerRuntime

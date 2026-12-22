@@ -14,7 +14,7 @@ from app.domain import models
 from app.domain.flow_policy import FlowEvent
 from app.domain.review_models import FeedbackUpdate
 from app.github import GitHubError, GitHubErrorKind
-from app.github.events import normalize_webhook
+from app.github.webhooks import normalize_webhook
 from app.persistence.database import Database
 from app.persistence.flows import FlowQuotaExceeded, FlowQuotaIsolationError
 from app.persistence.jobs import JobStore

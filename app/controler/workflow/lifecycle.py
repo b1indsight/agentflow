@@ -23,7 +23,7 @@ from app.domain.models import (
 )
 from app.github import Installation, PullRequest, PullRequestMerge, Repository
 from app.github import repositories as repo_api
-from app.github.events import PullChange
+from app.github.webhooks import PullChange
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore

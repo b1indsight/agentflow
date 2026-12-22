@@ -11,7 +11,7 @@
 
 允许协作者更新同一 PR 的来源分支。Flow 不再因为远端 SHA 与上次交付不同而进入 BLOCKED；每次编码前读取当前 PR，并把 Worker 工作区同步到该分支本轮 fetch 得到的提交。
 
-当前 [reconcile](../../app/controler/reconciliation/pull_requests.py) 会因 head SHA 或 base 分支变化关闭 delivery 并暂停 Flow；[任务准备](../../app/controler/workflow/coordinator.py) 还会要求远端等于上次 delivery head；[Worker](../../app/worker/execution/vcs.py) 只验证本地与旧 SHA 一致，不拉取代码。必须一起调整这些入口。
+当前 [reconcile](../../app/controler/github_sync/pull_requests.py) 会因 head SHA 或 base 分支变化关闭 delivery 并暂停 Flow；[任务准备](../../app/controler/workflow/coordinator.py) 还会要求远端等于上次 delivery head；[Worker](../../app/worker/execution/vcs.py) 只验证本地与旧 SHA 一致，不拉取代码。必须一起调整这些入口。
 
 用户要求原文：“允许外部更新，这里只要求是同一个分支就行，编码之前同步pr修订状态”。本计划按同仓库、同 PR、同来源分支识别目标；将同名分支的外部 rebase/force-push 也纳入支持范围，前提是不会丢弃 Worker 的未发布工作。PR 的目标分支使用编码准备时新读取的值。
 
@@ -47,7 +47,7 @@
 
 **Controller：**
 
-- [reconciliation/pull_requests.py](../../app/controler/reconciliation/pull_requests.py)：开放 PR 的暂停条件去掉历史 head/base 一致性，保留来源身份和生命周期检查；不在轮询中改写正在执行的 delivery head/version。
+- [github_sync/pull_requests.py](../../app/controler/github_sync/pull_requests.py)：开放 PR 的暂停条件去掉历史 head/base 一致性，保留来源身份和生命周期检查；不在轮询中改写正在执行的 delivery head/version。
 - [workflow/coordinator.py](../../app/controler/workflow/coordinator.py)：准备时重新读取原 PR 和分支事实，冻结最新 PR head/base 和 `previous_head_sha`。不要求远端等于旧 delivery，也不先把外部提交写成 Agent 的 delivery。继续在原 Flow 锁下复核 binding、任务和 delivery 版本，远端 I/O 留在锁外。
 - [workflow/revisions.py](../../app/controler/workflow/revisions.py)：把当前共用的“准备准入”和“结果核验”分开。现有 `verify_revision_remote` 改为只核验结果，拟用签名 `async def verify_revision_remote(repo: Repository, flow: Flow, task: RevisionTask, result: RevisionTaskResult) -> str | None`。校验原 open PR/来源分支、最终 ref/commit 和结果相对 `baseline_sha` 的祖先关系；不再对历史 delivery 做远端祖先要求。
 - [workflow/results.py](../../app/controler/workflow/results.py)：内部交付归属比较 `delivery.head_sha` 与 `task.previous_head_sha`；新版结果的起点、祖先关系、no-op 和新提交判定使用 `result.baseline_sha`。成功后才更新 delivery head，addressed 仍绑定实际结果提交及精确反馈版本。
@@ -66,7 +66,7 @@
 
 **本次停滞的独立前置问题：**
 
-用户提供的 traceback 指向 [_PullRequestRead](../../app/github/pull_requests.py) 要求 JSON 必须包含 `merge_commit_sha`。修正未合并 PR 的缺字段读取；`merged=True` 的完整合并证据仍须由 `PullRequestMerge` 严格验证。本计划纳入该修复，否则当前 Flow 在构建上下文时就会失败。
+用户提供的 traceback 指向 [_PullRequestRead](../../app/github/models/pull_requests.py) 要求 JSON 必须包含 `merge_commit_sha`。修正未合并 PR 的缺字段读取；`merged=True` 的完整合并证据仍须由 `PullRequestMerge` 严格验证。本计划纳入该修复，否则当前 Flow 在构建上下文时就会失败。
 
 ### Alternatives and rationale
 

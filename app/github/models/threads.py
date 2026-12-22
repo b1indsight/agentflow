@@ -10,9 +10,9 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, PrivateAttr
 
 from app.github._fields import ObservedResource, unobserved_field
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
-from app.github.feedback import InlineComment, graphql_comment_fields
+from app.github.models.comments import InlineComment, graphql_comment_fields
+from app.github.models.pull_requests import PullRequest
 from app.github.pagination import Batch, next_cursor, validate_limit
-from app.github.pull_requests import PullRequest
 
 _RESOLVE = """mutation($threadId: ID!) {
   resolveReviewThread(input: {threadId: $threadId}) { thread { isResolved } }

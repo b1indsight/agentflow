@@ -3,10 +3,11 @@ import pytest
 
 from app.controler.config import ServerSettings
 from app.controler.events.webhooks import WebhookConsumer
+from app.controler.github_sync.issues import IssueService
+from app.controler.github_sync.triggers import ReceiptContext
 from app.controler.workflow.creation import FlowService
-from app.controler.workflow.github_triggers import IssueService, ReceiptContext
 from app.domain.models import ArchiveReason, DeliveryState, FlowState
-from app.github.events import normalize_webhook
+from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.store import Store

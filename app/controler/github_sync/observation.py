@@ -3,16 +3,14 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 
-from app.controler.reconciliation.ci import queue_ci_revision
-from app.controler.reconciliation.feedback import apply_discussion, apply_threads
 from app.domain.models import DeliveryState, Flow, JobKind
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Repository, retry_delay
-from app.github.console import discussion_observation
-from app.github.sync import CheckSnapshot, DiscussionPage, ThreadPage, read_source
+from app.github.models.checks import CheckSnapshot
+from app.github.queries import DiscussionPage, ThreadPage, read_source
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore
-from app.persistence.reconciliation import (
+from app.persistence.github_sync import (
     FeedbackCheck,
     ReconcileStore,
 )
@@ -113,36 +111,3 @@ class ResourceService(ABC):
             fresh = tx.lock_workflow(check.flow_id)
             if fresh is not None and fresh.current_attempt_id == check.attempt_id:
                 ReconcileStore(tx).feedback_failed(check, delay, diagnostic)
-
-
-class CIService(ResourceService):
-    def _apply(
-        self, tx: Database, context: ObservationContext, observation: Snapshot,
-    ) -> tuple[None, None, bool]:
-        if observation is not None:
-            assert isinstance(observation, CheckSnapshot)
-            queue_ci_revision(tx, context.flow, observation.head, observation.failures)
-        return None, None, True
-
-
-class FeedbackService(ResourceService):
-    def _apply(
-        self, tx: Database, context: ObservationContext, observation: Snapshot,
-    ) -> tuple[str | None, str | None, bool]:
-        flow = context.flow
-        reviews = ReviewStore(tx)
-        if observation is None:
-            return None, None, True
-        if isinstance(observation, ThreadPage):
-            diagnostic = apply_threads(reviews, flow, observation, context.bot_login, context.review_boundary, self.settle_seconds)
-            return observation.cursor, diagnostic, not observation.snapshot.limitations
-        assert isinstance(observation, DiscussionPage)
-        diagnostic = apply_discussion(reviews, flow, observation, context.bot_login, context.review_boundary, self.settle_seconds)
-        items = [
-            item for comment in observation.comments.items
-            if (item := discussion_observation(flow.repo, observation.source, comment)) is not None
-        ]
-        ConsoleSyncStore(tx).publish_remote(
-            flow.id, flow.required_attempt_id, context.pr_number, context.activity_version, items,
-        )
-        return observation.comments.next_cursor, diagnostic, True

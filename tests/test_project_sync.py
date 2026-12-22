@@ -15,7 +15,7 @@ from typer.testing import CliRunner
 from app import cli, github
 from app.contracts.protocol.execution import ExecutionStopped
 from app.contracts.result_models import ResultPending
-from app.controler.reconciliation.projects import ProjectSync
+from app.controler.github_sync.projects import ProjectSync
 from app.domain import models
 from app.domain.flow_policy import FlowEvent
 from app.github.projects import ProjectStatus
@@ -123,7 +123,7 @@ def remote_app(monkeypatch):
             issue.repository.full_name, issue.number,
         )
 
-    monkeypatch.setattr("app.controler.reconciliation.projects.Project", project)
+    monkeypatch.setattr("app.controler.github_sync.projects.Project", project)
     monkeypatch.setattr(github.Issue, "fetch_content_id", content_id)
     return RemoteApp
 

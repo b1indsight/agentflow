@@ -21,7 +21,7 @@
 
 **断线后何时能接回原执行？** [控制端](../../app/controler/workers/callbacks.py#L697-L756)收到 `started` 却没有活跃执行器的报告时，不发 `resume`。[工作端](../../app/worker/state/execution.py#L87-L115)只接回本进程中的执行。普通编码任务超过[恢复期限](../../app/domain/recovery_policy.py#L35-L49)仍无法确认结果时保持阻塞。PR 合并后，控制端记录[合并通知](../../app/persistence/jobs.py#L153-L170)，通过 `worker.stop` 确认原执行停止。参见[合并后如何回收工作区](../feature-walkthroughs/recovery.md#合并后如何回收工作区)。
 
-**审计：重放能证明什么？** [`FlowStore.transition`](../../app/persistence/flows.py#L123-L175)要求调用者已开启事务；旧状态或 Attempt 不符就拒绝写入，受条件保护的空操作不留新事实。有效变化和相应事实同事务保存。[`FlowStore.verify`](../../app/persistence/flows.py#L209-L232)锁定要比对的 Flow，用持久正文和事实调用 [`replay_flow`](../../app/domain/flow_policy.py#L117-L148)：缺起点、正文摘要不符或重复开始同一 Attempt 都报错。输出是账本负责的列与当前行的差异，不会修改 Flow，也不会查 GitHub。PR 是否实际合并仍靠[主动对账](../../app/controler/reconciliation/pull_requests.py#L183)，已发评论能否恢复则靠[逐项回执](decisions.md)。见[非法迁移回滚测试](../../tests/test_flow_states.py#L92-L106)和[事实账本](flow-ledger.md)。
+**审计：重放能证明什么？** [`FlowStore.transition`](../../app/persistence/flows.py#L123-L175)要求调用者已开启事务；旧状态或 Attempt 不符就拒绝写入，受条件保护的空操作不留新事实。有效变化和相应事实同事务保存。[`FlowStore.verify`](../../app/persistence/flows.py#L209-L232)锁定要比对的 Flow，用持久正文和事实调用 [`replay_flow`](../../app/domain/flow_policy.py#L117-L148)：缺起点、正文摘要不符或重复开始同一 Attempt 都报错。输出是账本负责的列与当前行的差异，不会修改 Flow，也不会查 GitHub。PR 是否实际合并仍靠[主动对账](../../app/controler/github_sync/pull_requests.py#L183)，已发评论能否恢复则靠[逐项回执](decisions.md)。见[非法迁移回滚测试](../../tests/test_flow_states.py#L92-L106)和[事实账本](flow-ledger.md)。
 
 ### 从一次重复点击看“同一项工作”
 

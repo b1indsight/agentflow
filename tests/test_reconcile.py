@@ -10,12 +10,12 @@ import pytest
 from githubkit import GitHub as SDK
 
 from app import github as gh
-from app.controler.reconciliation.pull_requests import PullRequestService
-from app.controler.reconciliation.scheduler import GitHubSync
+from app.controler.github_sync.dispatcher import GitHubSync
+from app.controler.github_sync.pull_requests import PullRequestService
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
-from app.github.events import normalize_webhook
+from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store

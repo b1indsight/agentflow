@@ -19,9 +19,9 @@ from app.controler.runtime import ServerRuntime
 from app.domain import models
 from app.domain.models import CodingOutput
 from app.github import Installation, Issue, PullRequest, Repository, ReviewThread
-from app.github import pull_requests as pr_api
 from app.github import repositories as repo_api
-from app.github import threads as thread_api
+from app.github.models import pull_requests as pr_api
+from app.github.models import threads as thread_api
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore

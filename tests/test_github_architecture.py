@@ -15,7 +15,7 @@ def test_github_service_boundaries():
     assert not (controller / "events/router.py").exists()
     for module, forbidden in {
         "events/webhooks.py": {"create_flow", "cancel", "on_closed", "on_merged", "ingest", "enqueue_job"},
-        "reconciliation/scheduler.py": {"read_source", "read_pull_request", "queue_ci_revision", "apply_discussion"},
+        "github_sync/dispatcher.py": {"read_source", "read_pull_request", "queue_ci_revision", "apply_discussion"},
     }.items():
         tree = ast.parse((controller / module).read_text())
         calls = {getattr(node.func, "attr", getattr(node.func, "id", "")) for node in ast.walk(tree)

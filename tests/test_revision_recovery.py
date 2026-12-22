@@ -26,7 +26,7 @@ from app.domain import models
 from app.domain.review_models import FeedbackUpdate
 from app.github import merges
 from app.github import repositories as repo_api
-from app.github.events import normalize_webhook
+from app.github.webhooks import normalize_webhook
 from app.persistence.activity import AgentInputStore
 from app.persistence.console import ConsoleStore
 from app.persistence.jobs import JobStore

@@ -8,8 +8,8 @@ import httpx
 import pytest
 from githubkit import GitHub
 
+from app.controler.github_sync.labels import LabelSynchronizer
 from app.controler.http.api import create_app
-from app.controler.reconciliation.labels import LabelSynchronizer
 from app.controler.runtime import ServerRuntime
 from app.github import Batch, GitHubApp, GitHubError, GitHubErrorKind, Repository
 from app.github import repositories as repo_api
@@ -21,7 +21,7 @@ from tests.test_github_client import request_failed
 
 async def test_scan_paginates_filtered_inventory_and_only_checks_current_grants(tmp_path, monkeypatch):
     now, granted = 0.0, True
-    monkeypatch.setattr("app.controler.reconciliation.labels.monotonic", lambda: now)
+    monkeypatch.setattr("app.controler.github_sync.labels.monotonic", lambda: now)
 
     async def installations(*, page, **kwargs):
         # Entirely filtered pages must not hide the active repository on the next page.
@@ -128,7 +128,7 @@ async def test_scan_cadence_retries_failures_and_rescans_after_restart(tmp_path,
     github = GitHubApp(configured)
     remote_inventory(monkeypatch, github, ["owner/pending", "owner/ready"])
     now = 0.0
-    monkeypatch.setattr("app.controler.reconciliation.labels.monotonic", lambda: now)
+    monkeypatch.setattr("app.controler.github_sync.labels.monotonic", lambda: now)
     calls, failed = [], {"owner/pending"}
 
     async def ensure(self, definitions):
@@ -213,7 +213,7 @@ async def test_run_honors_retry_after_without_requesting_another_repository(
         assert delay == 900
         raise asyncio.CancelledError
 
-    monkeypatch.setattr("app.controler.reconciliation.labels.asyncio.sleep", sleep)
+    monkeypatch.setattr("app.controler.github_sync.labels.asyncio.sleep", sleep)
     with pytest.raises(asyncio.CancelledError):
         await LabelSynchronizer(github, configured).run()
     assert len(blocked.calls) == 1

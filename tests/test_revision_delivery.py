@@ -23,7 +23,7 @@ from app.controler.workflow.revisions import revision_mismatch
 from app.domain import models
 from app.domain.review_models import FeedbackUpdate
 from app.github import repositories as repo_api
-from app.github.events import normalize_webhook
+from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.state.execution import ExecutionState

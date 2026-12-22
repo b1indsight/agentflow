@@ -6,7 +6,7 @@ import pytest
 
 from app.domain.models import DeliveryState, FlowState, ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
-from app.github.events import normalize_webhook
+from app.github.webhooks import normalize_webhook
 from tests.flow_fixtures import sql_one
 from tests.worker_storage import prepare_workspace
 
