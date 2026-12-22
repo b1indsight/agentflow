@@ -10,7 +10,13 @@ from app.contracts.conversation import HistoryPage
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopFence, call_header, message_header, result_header
 from app.contracts.protocol.messages import Register, ServerMessage
-from app.contracts.protocol.queries import ConversationQuery, ConversationResult, HistoryArguments
+from app.contracts.protocol.queries import (
+    ConversationQuery,
+    ConversationResult,
+    FileQuery,
+    FileResult,
+    HistoryArguments,
+)
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.state.execution import ExecutionState, ExecutionStateError
@@ -115,6 +121,19 @@ async def test_history_is_bounded_and_disconnect_joins_pending_reads(tmp_path, m
         execution=WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=state),
     )
     monkeypatch.setattr(client, "read_history", read)
+    files_started, files_closed = asyncio.Event(), set()
+    reading = set()
+
+    async def read_file(self, file_id, *args, **kwargs):
+        reading.add(file_id)
+        if len(reading) == 4:
+            files_started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            files_closed.add(file_id)
+
+    monkeypatch.setattr(type(client.files), "read", read_file)
     requests = [ConversationQuery(
         **call_header(), method="worker.history", arguments=HistoryArguments(session_id=SESSION),
     ) for _ in range(3)]
@@ -127,6 +146,17 @@ async def test_history_is_bounded_and_disconnect_joins_pending_reads(tmp_path, m
         result = (await connection.receive_message()).payload[0]
         assert isinstance(result, ConversationResult)
         assert result.reply_to == requests[-1].message_id and result.error == "query_busy"
+
+        # History slots are full, but file reads have their own four slots.
+        files = [FileQuery(**call_header(), method="worker.file_read", file_id=f"{i:032x}") for i in range(5)]
+        for file in files:
+            await connection.incoming.put(server_message(file, epoch="old").model_dump_json())
+        await asyncio.wait_for(files_started.wait(), 2)
+        packet = await connection.receive_message()
+        busy, = packet.payload
+        assert packet.connection_epoch == "old" and isinstance(busy, FileResult)
+        assert busy.reply_to == files[-1].message_id and busy.error == "query_busy"
+    assert files_closed == {file.file_id for file in files[:4]}
     assert released == [True, True]
 
     async def available(query):
@@ -146,6 +176,17 @@ async def test_history_is_bounded_and_disconnect_joins_pending_reads(tmp_path, m
         result = response.payload[0]
         assert isinstance(result, ConversationResult) and result.reply_to == query.message_id
         assert result.page == HistoryPage(session_id=SESSION)
+
+        async def available_file(*args, **kwargs):
+            return b"new"
+
+        monkeypatch.setattr(type(client.files), "read", available_file)
+        retry = FileQuery(**call_header(), method="worker.file_read", file_id=files[0].file_id)
+        await connection.incoming.put(server_message(retry, epoch="new").model_dump_json())
+        packet = await connection.receive_message()
+        reply, = packet.payload
+        assert packet.connection_epoch == "new" and reply.reply_to == retry.message_id
+        assert isinstance(reply, FileResult) and reply.content_base64 == "bmV3"
 
 
 async def test_bad_cursor_returns_correlated_query_error(tmp_path):

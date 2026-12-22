@@ -126,8 +126,8 @@ flowchart TD
 |---|---|
 | `Registration` | `Gateway.register` 创建，保存 Session 和 Dispatcher，供调用方按 worker ID 找到连接。[登记连接](../../app/communication/gateway.py#L103) |
 | `ServerCallbacks` | Runtime 构造时传入。用于派工、停止、握手回复和唤醒等操作。[构造](../../app/controler/runtime.py) · [发送封装](../../app/controler/workers/callbacks.py) |
-| `ServerFileCallbacks` | Runtime 同时传入。文件回调可以唤醒 Session，也可直接发送回复。[构造](../../app/controler/runtime.py) · [发送](../../app/controler/workers/files.py) |
-| `ServerFlowCallbacks` | Runtime 为每条连接创建，传入 Session 和当前分配的校验方法。它负责 Flow 搜索、工具调用和凭据续签。[Runtime 接线](../../app/controler/runtime.py) · [Flow 路由](../../app/controler/workers/flow/routes.py) |
+| `ServerFileCallbacks` | 文件登记、读取和分享共用 4 个名额。成功读取在写前复核文件权限、分配和停止状态，失效时只发 `file_not_found`。[构造](../../app/controler/runtime.py) · [发送](../../app/controler/workers/files.py) |
+| `ServerFlowCallbacks` | Runtime 为每条连接创建，传入 Session 和当前分配的校验方法。它负责 Flow 搜索和工具调用，并托管[凭据续签](../../app/controler/workers/credentials.py)。续签按 Job 去重，上限为 `MAX_PAYLOAD_ITEMS`。写前复核分配、停止状态和签名范围，失效时只发 `inactive coding assignment`。[Runtime 接线](../../app/controler/runtime.py) · [Flow 路由](../../app/controler/workers/flow/routes.py) |
 
 Gateway 将各处理器挂到同一个 Dispatcher。worker 调用 `flow.open_pr` 时，ServerFlowCallbacks 通过注入的 `validate_active` 和 `is_stopping` 核对当前分配，执行工具后在原 Session 回复；写出前再次检查停止状态。[挂载顺序](../../app/communication/gateway.py) · [工具处理](../../app/controler/workers/flow/routes.py)
 
@@ -137,6 +137,10 @@ Gateway 将各处理器挂到同一个 Dispatcher。worker 调用 `flow.open_pr`
 - **这次执行的停止请求进展到哪里了？** `StopStore.request(flow_id)` 从工作区绑定找到具体 Job，将 Job、worker、目录代次和 token 写入 `execution_stops`。搜索测试先成功读取，再仅登记停止请求；同一调用随后被拒绝。服务层在读快照里同时检查 Flow 是否允许编码、分配是否有效和是否已有待处理停止请求。连接上匹配条目的 stop 字段则在开始处理该停止请求时记录，用于阻止仍在途的工具回复写出。[停止记录](../../app/persistence/stops.py) · [服务层判断](../../app/controler/workers/flow/service.py) · [前后两次搜索](../../tests/test_flow_search.py) · [发送前复查](../../app/controler/workers/flow/routes.py)
 
 这些业务回调通过同一条连接发送消息，实际写入共用该 Session 的发送锁。只统计 Runtime 的直接构造参数会漏掉 Flow 子回调。另有 `ConversationBroker` 和 `FileService` 在有请求时临时用 Session 作为计数键，请求结束后移除；这种引用的数量随请求变化。[发送锁](../../app/communication/session.py) · [会话查询计数](../../app/controler/workers/conversation.py) · [文件查询计数](../../app/controler/workers/files.py)
+
+**后台请求怎样交付和回收？** 控制端文件和续签回调各持有一个 [ConnectionTaskPool](../../app/communication/tasks.py)。[WorkerBusinessCallbacks](../../app/worker/transport/business.py) 也为每条连接分配两个独立的池。历史、目录和差异查询共用 2 个名额，回复沿用请求的 epoch。文件读取另有 4 个名额，发送时使用 Session 的 epoch。
+
+池满时端点立即回复。后台任务完成后唤醒原 Session，直到驱动在 `before_wait` 取出结果才释放名额和去重键。端点负责封包；敏感回复由 `send_guarded` 把端点的复核函数交给 Session 在发送锁内执行。断连时各回调取消并等待本连接剩余任务，重连后使用新池。
 
 每条 worker 连接有一个 ServerCallbacks 实例。它保存这条连接上业务协议走到了哪一步，并据此调用存储层和工作流服务。判断状态归谁，可以看它需要存活多久，以及谁有权更新它。
 
@@ -212,7 +216,7 @@ Issue 锁覆盖查重、创建 Flow、选定 Attempt 和首次入队。[存储�
 |---|---|---|
 | [CLI、发布信息与冒烟入口](../../app/cli.py)、[插件](../../app/plugins)、[遥测](../../app/telemetry) | 启动服务和管理命令、注册扩展、输出日志与指标。 | 启动接线与业务操作有不同调用方。 |
 | [控制端](../../app/controler)的 API、runtime、console、events、workflow、workers、review、reconciliation | 接收用户与 GitHub 事件，协调作业、外部效果及后台核对，把确认结果写回数据库。 | 文件登记任务可与工作端共用。作业回执和 GitHub 操作回执分别参与恢复。[结果应用](../../app/controler/workflow/results.py) |
-| [协议](../../app/contracts)、[领域策略](../../app/domain)、[通信](../../app/communication)、[推理](../../app/inference) | 协议校验入站数据，领域策略判断状态转换，会话负责消息与请求关联，推理适配器执行推理请求。 | 文件任务生命周期适合放在通信层，文件语义留给端点。 |
+| [协议](../../app/contracts)、[领域策略](../../app/domain)、[通信](../../app/communication)、[推理](../../app/inference) | 协议校验入站数据，领域策略判断状态转换，会话负责消息与请求关联，推理适配器执行推理请求。 | 通信层管理连接级后台任务，端点决定准入、封包和授权。 |
 | [数据库及具体仓储](../../app/persistence) | 保存 Flow、开工轮次、作业、租约、交付与控制台投影。 | 拒收分配和准备失败都需核对当前轮次，但拒收还要证明已授权派发，准备失败涉及重试预算；两者已有共用的锁定步骤。[分配事务](../../app/persistence/assignments.py) |
 | [GitHub 资源与 API](../../app/github) | 绑定安装与仓库身份，区分部分读取和完整读取，处理外部请求。 | 五类资源的未观测字段判断可收拢。 |
 | [工作端](../../app/worker)的 runtime、state、transport、execution 和 Codex、Amp、Agy、Bub 后端 | 维护本机工作区、会话和作业记录，启动编码器，回传结果。 | 文件任务与进程 I/O 见上表。各后端的会话标识和历史格式决定了各自的解析路径。 |

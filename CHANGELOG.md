@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Worker 查询、文件请求和推送凭据续签共用连接级后台任务池实现，保留各自的并发上限、写前权限复核和断连回收行为。
+
 - Controller 将分派授权、启动确认和启动前拒绝处理集中到每条连接的 AssignmentDispatch。保留并发停止请求，复核失败结果与执行身份后再释放队首。
 
 - F11（协议 v67）：控制台在[确认调度循环等待](docs/feature-walkthroughs/first-delivery.md#调度循环等待)时立即报警，恢复后自动解除。Controller 和 Worker 需同步升级。
