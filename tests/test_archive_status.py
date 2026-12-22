@@ -104,7 +104,7 @@ async def pending_archive(store):
 
 
 def settle_cleanup(store):
-    stop = store.stops.pending("worker-a")
+    stop, = store.stops.pending_for_worker("worker-a")
     assert store.stops.confirm("worker-a", ExecutionStopped(
         **stop.fence().model_dump(), execution_nonce="original-coding-executor",
     ), "epoch-a")

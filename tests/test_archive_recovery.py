@@ -26,7 +26,7 @@ async def test_archive_release_rolls_back_and_replays_atomically(store, service,
     await route_merge(store, flow)
     archived = store.flows.get_flow(flow.id)
     activity = ActivityStore(store.database).archived(flow.id, flow.required_attempt_id)
-    stop = store.stops.pending("worker-a")
+    stop, = store.stops.pending_for_worker("worker-a")
     receipt = ExecutionStopped(**stop.fence().model_dump(), execution_nonce="original-executor")
     original = FlowStore.release_flow_execution
 
@@ -38,7 +38,7 @@ async def test_archive_release_rolls_back_and_replays_atomically(store, service,
         patch.setattr(FlowStore, "release_flow_execution", interrupted)
         with pytest.raises(RuntimeError, match="commit interrupted"):
             store.stops.confirm("worker-a", receipt, "epoch-a")
-    assert store.stops.pending("worker-a") == stop
+    assert store.stops.pending_for_worker("worker-a") == [stop]
     assert store.flows.get_flow_execution(flow.id).released_at is None
     current = next(w for w in store.workers.list_workspaces("worker-a") if w.workspace == job.workspace)
     assert (current.current_job_id, current.generation) == (job.id, job.generation)
@@ -58,7 +58,7 @@ async def test_archive_fences_do_not_release_binding(store):
     job, _ = accepted_coding(store, receive=False)
     flow = store.flows.get_flow(job.flow_id)
     await route_merge(store, flow)
-    stop = store.stops.pending("worker-a")
+    stop, = store.stops.pending_for_worker("worker-a")
     receipt = ExecutionStopped(**stop.fence().model_dump(), execution_nonce="original-executor")
     for worker, evidence, epoch in [
         ("worker-b", receipt, "epoch-a"),
@@ -77,7 +77,7 @@ async def test_merge_after_abandonment_cannot_adopt_a_released_binding(
     # A historical merge observation cannot resurrect the archived round's workspace.
     flow, _subject, _github, _request, _result = completed_open_initial
     service.cancel(flow)
-    stop = store.stops.pending("worker-a")
+    stop, = store.stops.pending_for_worker("worker-a")
     assert store.stops.confirm(
         "worker-a", ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"), "epoch",
     )

@@ -329,8 +329,8 @@ async def test_reconnect_retires_unstarted_job_without_worker_ack(store, server_
         terminal = execution.Failed(job_id=job.id, assignment_token="token", error="preparation failed")
         with store.transaction() as tx:
             tx.lock_workflow(flow.id)
-            tx.lock_job(job.id)
-            tx.jobs.record_control_result(job.id, terminal, terminal.error)
+            locked = required(tx.lock_job(job.id))
+            tx.jobs.record_control_result(locked, terminal, terminal.error)
 
     assert [e.job_id for e in recovery.build_ledger().entries] == [job.id]
     if cause == "archive":

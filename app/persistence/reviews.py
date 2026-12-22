@@ -27,7 +27,7 @@ from app.domain.review_models import (
 )
 from app.domain.review_policy import decide_review_batch
 from app.github import ReviewThreads
-from app.persistence.database import LIVE_FLOW_SQL, Repository, Row
+from app.persistence.database import LIVE_FLOW_SQL, Repository, Row, required
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 from app.persistence.webhooks import WebhookStore
@@ -35,7 +35,12 @@ from app.persistence.webhooks import WebhookStore
 # A feedback object's current version is its highest one.
 _CURRENT = ("NOT EXISTS (SELECT 1 FROM review_versions n"
             " WHERE n.kind=v.kind AND n.github_id=v.github_id AND n.version>v.version)")
+_ACTIVE_FEEDBACK = (
+    f"{_CURRENT} AND v.consumed_at IS NULL AND NOT (v.content->>'deleted')::boolean"
+    " AND NOT COALESCE((v.content->>'inert')::boolean,FALSE)"
+)
 _KIND_CODES = {ReviewItemKind.REVIEW_BODY: 1, ReviewItemKind.INLINE: 2, ReviewItemKind.CONVERSATION: 3}
+_BATCH_FIELDS = ",".join(ReviewBatch.model_fields)
 _BATCH_COLUMNS = ",".join(f"b.{name}" for name in ReviewBatch.model_fields)
 
 _REVIEWABLE = f"{LIVE_FLOW_SQL} AND a.delivery_state='open' AND NOT a.awaiting_input"
@@ -79,8 +84,9 @@ class ReviewStore(Repository):
             # Routing happened before this lock; resume may have replaced that PR meanwhile.
             if number is not None and number not in {flow.issue_number, delivery.pr_number}:
                 return False
+            reviews = self.using(tx)
             if event_type == "issue_comment" and number == flow.issue_number:
-                cutoff = ReviewStore(tx).issue_comment_cutoff(flow)
+                cutoff = reviews.issue_comment_cutoff(flow)
                 if cutoff is not None:
                     timestamp = (payload.get("comment") or {}).get("created_at")
                     if not isinstance(timestamp, str):
@@ -92,7 +98,7 @@ class ReviewStore(Repository):
                     if created_at.tzinfo is None or created_at < cutoff:
                         return False
             previous_body = ((payload.get("changes") or {}).get("body") or {}).get("from")
-            if not ReviewStore(tx)._append_version(
+            if not reviews._append_version(
                 flow.current_attempt_id,
                 delivery_id,
                 update,
@@ -102,9 +108,9 @@ class ReviewStore(Repository):
             # Invalidating old content adds no discussion and must not wake a waiting batch.
             if update.deleted or delivery.state is DeliveryState.CLOSED:
                 return True
-            strong = ReviewStore(tx)._has_unused_signal(flow_id)
+            strong = reviews._has_unused_signal(flow_id)
             delay = submit_grace_seconds if strong or update.submitted else settle_seconds
-            ReviewStore(tx)._touch(flow_id, delay)
+            reviews._touch(flow_id, delay)
             return True
 
     def issue_comment_cutoff(self, flow: Flow) -> datetime | None:
@@ -233,10 +239,8 @@ class ReviewStore(Repository):
         """Bound batches while reserving one text item; empty reviews retain their authorization."""
         rows = self._db.all(
             "WITH pending AS (SELECT v.item_id AS id,v.version,v.content,v.relayed_at"
-            f" FROM review_versions v WHERE {_CURRENT}"
-            " AND v.attempt_id=(SELECT current_attempt_id FROM flows WHERE id=%s)"
-            " AND v.consumed_at IS NULL AND NOT (v.content->>'deleted')::boolean"
-            " AND NOT COALESCE((v.content->>'inert')::boolean,FALSE)), first_text AS ("
+            f" FROM review_versions v WHERE {_ACTIVE_FEEDBACK}"
+            " AND v.attempt_id=(SELECT current_attempt_id FROM flows WHERE id=%s)), first_text AS ("
             " SELECT id FROM pending WHERE content->>'body' !~ '^[[:space:]]*$'"
             " ORDER BY relayed_at IS NOT NULL,id LIMIT 1)"
             " SELECT id,version,content FROM pending"
@@ -304,8 +308,8 @@ class ReviewStore(Repository):
                 "pr_number": candidate["delivery_pr_number"],
                 "instruction": decision.instruction, "purpose": "code",
             })
-            self.advance(batch.id, job)
-        return self.get_batch(batch.id)
+            batch = self.advance(batch.id, job)
+        return batch
 
     def has_active_batch(self, flow_id: int) -> bool:
         """Include Judge prerequisites, which do not yet own a worker job."""
@@ -320,14 +324,13 @@ class ReviewStore(Repository):
     ) -> ReviewBatch:
         """Freeze ordinary revision inputs under the caller's workflow lock."""
         assert flow.current_attempt_id is not None
-        batch_id = self._db.scalar(
+        return required(self._db.one(
             "INSERT INTO review_batches(flow_id,attempt_id,state,trigger,feedback,"
-            " open_points,created_at) VALUES(%s,%s,'ready',%s,%s,'[]'::jsonb,%s) RETURNING id",
+            f" open_points,created_at) VALUES(%s,%s,'ready',%s,%s,'[]'::jsonb,%s) RETURNING {_BATCH_FIELDS}",
             (flow.id, flow.current_attempt_id, trigger,
              Jsonb([f.model_dump(mode="json") for f in feedback]), self._db.now()),
-        )
-        assert batch_id is not None
-        return self.get_batch(batch_id)
+            model=ReviewBatch,
+        ))
 
     def pending_triage(self) -> list[ReviewBatch]:
         """Read unfinished prerequisites; they have no job or execution ownership."""
@@ -491,9 +494,12 @@ class ReviewStore(Repository):
         self._db.exec("UPDATE review_batches SET decision=%s WHERE id=%s",
                       (Jsonb(decision.model_dump(mode="json")), batch.id))
 
-    def advance(self, batch_id: int, job: Job) -> None:
+    def advance(self, batch_id: int, job: Job) -> ReviewBatch:
         """Transfer a batch to its one derived job without releasing the active-batch constraint."""
-        self._db.exec("UPDATE review_batches SET job_id=%s,state='ready' WHERE id=%s", (job.id, batch_id))
+        return required(self._db.one(
+            f"UPDATE review_batches SET job_id=%s,state='ready' WHERE id=%s RETURNING {_BATCH_FIELDS}",
+            (job.id, batch_id), model=ReviewBatch,
+        ))
 
     def retry(self, previous: Job, replacement: Job) -> None:
         """An explicit retry reuses its frozen inputs and preserves later buffered versions."""
@@ -533,8 +539,7 @@ class ReviewStore(Repository):
             # Completing one bounded batch must expose omitted, never-relayed feedback.
             unseen = connection.execute(
                 "SELECT 1 FROM review_versions v JOIN attempts a ON a.id=v.attempt_id AND a.flow_id=%s"
-                f" WHERE {_CURRENT} AND v.consumed_at IS NULL AND v.relayed_at IS NULL"
-                " AND NOT (v.content->>'deleted')::boolean AND NOT COALESCE((v.content->>'inert')::boolean,FALSE)"
+                f" WHERE {_ACTIVE_FEEDBACK} AND v.relayed_at IS NULL"
                 " AND NOT EXISTS (SELECT 1 FROM jsonb_to_recordset(%s) AS seen(item_id bigint,version integer)"
                 " WHERE seen.item_id=v.item_id AND seen.version=v.version) LIMIT 1",
                 (batch.flow_id, Jsonb([item.model_dump(mode="json") for item in batch.feedback])),

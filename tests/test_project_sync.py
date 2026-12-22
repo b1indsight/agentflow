@@ -535,7 +535,7 @@ async def test_archive_ack_and_worker_release_succeed_while_projects_are_offline
     )
     await sync.sweep()
     assert state(store).failures == 1
-    stop = store.stops.pending("worker-a")
+    stop, = store.stops.pending_for_worker("worker-a")
     assert store.stops.confirm(
         "worker-a", ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"), "epoch-a",
     )

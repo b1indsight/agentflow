@@ -497,10 +497,11 @@ async def test_recovery_applies_unassigned_control_failure_without_rewriting_inb
     terminal = execution.Failed(job_id=job.id, assignment_token="control", error="preparation failed")
     with store.transaction() as tx:
         tx.lock_workflow(flow.id)
-        tx.lock_job(job.id)
+        locked = tx.lock_job(job.id)
+        assert locked is not None
         with tx.connection() as connection:
             connection.execute("UPDATE jobs SET state='running' WHERE id=%s", (job.id,))
-        tx.jobs.record_control_result(job.id, terminal, terminal.error)
+        tx.jobs.record_control_result(locked, terminal, terminal.error)
     accepted = store.jobs.get_job(job.id)
     github = RecordingGitHub()
     subject = coordinator(store, github)

@@ -185,7 +185,7 @@ async def test_merge_retires_review_but_keeps_resources_until_stop_cleanup(store
     assert store.assignments.assign_job("worker-a", "after-coding-ack", "epoch-a") is None
     assert [j.id for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING] == [job.id]
     assert store.flows.get_flow_execution(flow.id).released_at is None
-    stop = store.stops.pending("worker-a")
+    stop, = store.stops.pending_for_worker("worker-a")
     assert store.stops.confirm("worker-a", ExecutionStopped(
         **stop.fence().model_dump(), execution_nonce="original-executor",
     ), "epoch-a")

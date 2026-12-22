@@ -109,7 +109,7 @@ class TestCompletion:
         assert store.database.scalar(
             "SELECT count(*) FROM console_activity WHERE flow_id=%s AND starts_with(key,'settled:')", (self.child_id,),
         ) == 2
-        stop = store.stops.pending("worker-b")
+        stop, = store.stops.pending_for_worker("worker-b")
         stopped = ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned")
         assert store.stops.confirm("worker-b", stopped, "epoch")
         assert store.flows.get_flow_execution(self.child_id).released_at is not None

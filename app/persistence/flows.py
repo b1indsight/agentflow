@@ -513,15 +513,6 @@ class FlowStore(Repository):
             (worker_id,), model=FlowExecution,
         )
 
-    def get_worker_execution(self, worker_id: str, workspace: str | None = None) -> FlowExecution | None:
-        """Compatibility for a single binding; never pick an arbitrary concurrent Flow."""
-        executions = self.get_worker_executions(worker_id)
-        if workspace is not None:
-            return next((item for item in executions if item.workspace == workspace), None)
-        if len(executions) > 1:
-            raise ValueError("worker has multiple executions; specify a workspace")
-        return executions[0] if executions else None
-
     def release_flow_execution(self, flow_id: int) -> bool:
         """Release a settled Flow and advance the controller-owned generation atomically."""
         now = self._db.now()

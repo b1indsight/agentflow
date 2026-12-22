@@ -190,7 +190,7 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
                 assert await subject.results.apply(notice.id) is JobState.DONE
                 # The full smoke still requires resource settlement after business archival.
                 assert not observe(smoke, probe, store, "actual-revision").core_passed
-                stop = store.stops.pending("worker-1")
+                stop, = store.stops.pending_for_worker("worker-1")
                 assert store.stops.confirm(
                     "worker-1",
                     ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"),

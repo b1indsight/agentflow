@@ -106,7 +106,7 @@ async def test_closed_binding_waits_for_started_executor_stop_before_reuse(
     register_worker(store, "worker", repo=flow.repo, epoch="new-epoch")
     if started:
         assert store.flows.get_flow_execution(flow.id).released_at is None
-        stop = store.stops.pending("worker")
+        stop, = store.stops.pending_for_worker("worker")
         assert store.stops.confirm(
             "worker",
             ExecutionStopped(

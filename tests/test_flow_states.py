@@ -250,7 +250,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     with pytest.raises(ValueError, match="not released"):
         service.resume(flow, expected_attempt_id=flow.required_attempt_id)
-    stop = store.stops.pending("worker-a")
+    stop, = store.stops.pending_for_worker("worker-a")
     owner = WorkerExecution(worker_id="worker-a", executor=executor, state=state)
     receipt = await owner.stop(stop.fence())
     assert store.stops.confirm("worker-a", receipt, "epoch")

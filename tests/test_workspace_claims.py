@@ -500,7 +500,7 @@ def test_started_control_failure_retains_unknown_writer_claim(store: Store) -> N
     attempt = required(store.flows.get_flow(job.required_flow_id)).current_attempt_id
     assert attempt is not None
     assert store.assignments.start_assignment(job.id, attempt, "a", "token", "epoch")
-    store.jobs.record_control_result(job.id, Failed(job_id=job.id, assignment_token="token", error="lost"), "lost")
+    store.jobs.record_control_result(job, Failed(job_id=job.id, assignment_token="token", error="lost"), "lost")
     assert store.jobs.complete_persisted_result(job.id, models.JobState.FAILED)
     enqueue_job(store, job.required_flow_id, models.JobKind.CODING)
     assert not store.flows.release_flow_execution(job.required_flow_id)
@@ -737,3 +737,43 @@ def test_inventory_can_publish_while_another_worker_is_locked(store: Store) -> N
         other.database.lock_worker("b")
         local.database.exec("SET LOCAL lock_timeout='500ms'")
         local.workers.report_inventory("a", "epoch", [item])
+
+
+def test_assign_coding_locks_job_once_without_redundant_reads(store: Store, monkeypatch) -> None:
+    from app.persistence.database import Database
+    from app.persistence.flows import FlowStore
+    from app.persistence.jobs import JobStore
+
+    connect(store, "a")
+    item = provision(store, "a")
+    initial = queued(store)
+    flow_id = initial.required_flow_id
+
+    counts = {"lock_job": 0, "get_job": 0, "get_flow_execution": 0}
+    for cls, name in (
+        (Database, "lock_job"),
+        (JobStore, "get_job"),
+        (FlowStore, "get_flow_execution"),
+    ):
+        original = getattr(cls, name)
+
+        def counted(self, *args, _orig=original, _key=name, **kwargs):
+            counts[_key] += 1
+            return _orig(self, *args, **kwargs)
+
+        monkeypatch.setattr(cls, name, counted)
+
+    assigned = store.assignments.assign_job("a", "token-1", "epoch")
+    assert assigned is not None and assigned.state is models.JobState.RUNNING
+    assert (assigned.workspace, assigned.generation) == (item.workspace, item.generation)
+    assert counts == {"lock_job": 1, "get_job": 0, "get_flow_execution": 0}
+    assert store.flows.verify(flow_id) == {}
+
+    finish(store, assigned)
+    coding = enqueue_job(store, flow_id, models.JobKind.CODING)
+    counts.update(lock_job=0, get_job=0, get_flow_execution=0)
+    continued = store.assignments.assign_job("a", "token-2", "epoch")
+    assert continued is not None and continued.id == coding.id
+    assert (continued.workspace, continued.generation) == (item.workspace, item.generation)
+    assert counts == {"lock_job": 1, "get_job": 0, "get_flow_execution": 0}
+    assert store.flows.verify(flow_id) == {}

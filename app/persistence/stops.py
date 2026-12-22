@@ -13,7 +13,7 @@ from app.contracts.receipts import matches_stop_receipt, stop_receipt_digest
 from app.domain.models import DeliveryState, FlowState
 from app.persistence.database import Repository
 from app.persistence.flows import AttemptStore, FlowStore
-from app.persistence.jobs import JobStore
+from app.persistence.jobs import CLEAR_BOUND_WORKER_SLOT_SQL, JobStore
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
 
 _PENDING_WORKER_STOPS = (
@@ -82,11 +82,6 @@ class StopStore(Repository):
     def has_pending_for_worker(self, worker_id: str, flow_id: int) -> bool:
         return self._db.exists("SELECT 1" + _PENDING_WORKER_STOPS + " AND s.flow_id=%s LIMIT 1", (worker_id, flow_id))
 
-    def pending(self, worker_id: str) -> StopIntent | None:
-        """Return one intent for legacy single-message callers, never use for recovery scans."""
-        pending = self.pending_for_worker(worker_id)
-        return pending[0] if pending else None
-
     def pending_for_worker(self, worker_id: str) -> list[StopIntent]:
         """Enumerate every independent stop; omission is never cleanup evidence."""
         return self._db.all(
@@ -142,8 +137,7 @@ class StopStore(Repository):
             tx.exec("UPDATE execution_stops SET state='stopped',receipt_digest=%s WHERE request_id=%s",
                     (digest, intent.request_id))
             tx.exec(
-                "UPDATE workers SET current_job_id=NULL WHERE worker_id=%s AND workspace=%s"
-                " AND generation=%s AND current_job_id=%s",
+                CLEAR_BOUND_WORKER_SLOT_SQL,
                 (worker_id, intent.workspace, intent.generation, intent.job_id),
             )
             tx.exec("UPDATE jobs SET state='failed',last_error='execution stopped',updated_at=%s"

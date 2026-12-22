@@ -60,6 +60,7 @@ from app.persistence.database import (
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import (
+    CLEAR_BOUND_WORKER_SLOT_SQL,
     CLEAR_WORKER_SLOT_SQL,
     CURRENT_WORKSPACE_SQL,
     WORKSPACE_KINDS_SQL,
@@ -332,20 +333,24 @@ class AssignmentStore(Repository):
         if not any(w.worker_id == worker_id and w.connection_epoch == connection_epoch for w in available):
             return None
         pending = self._db.all(
-            f"SELECT * FROM jobs WHERE state='queued' AND kind='inference' AND {WRITABLE_JOB_SQL} ORDER BY created_at,id",
-            model=Job,
+            f"SELECT id,flow_id FROM jobs WHERE state='queued' AND kind='inference' AND {WRITABLE_JOB_SQL} ORDER BY created_at,id",
         )
         inference = InferenceStore(self._db)
         attempts = AttemptStore(self._db)
-        for job in pending:
-            call = required(job.inference)
-            if inference.inference_needs_cancel(job.id):
+        for row in pending:
+            # Lock Flow then job once in worker -> Flow -> job order before deciding.
+            flow = self._db.lock_workflow(row["flow_id"]) if row["flow_id"] is not None else None
+            job = self._db.lock_job(row["id"])
+            if job is None or job.state is not JobState.QUEUED:
                 continue
+            if inference.cancel_locked_inference(job, flow=flow) is not None:
+                continue
+            call = required(job.inference)
             attempt = plan_inference_attempt(call, request_id=uuid4().hex, now=self._db.now())
             if attempt is None:
                 continue
             if isinstance(attempt, InferenceFailure):
-                inference.settle_inference(job, attempt)
+                inference.settle_inference(job, attempt, flow=flow)
                 continue
             source_attempt = attempts.get_attempt(job.attempt_id) if job.attempt_id is not None else None
             flow_agent = source_attempt.coding_agent if source_attempt is not None else None
@@ -355,7 +360,8 @@ class AssignmentStore(Repository):
             chosen = choose_inference_worker(call, attempt, candidates, preferred_agent=flow_agent)
             if chosen is not None and chosen.worker_id == worker_id:
                 return self._claim_job(
-                    job.id, worker_id, token, connection_epoch, attempt, flow_coding_agent=flow_agent,
+                    job, worker_id, token, connection_epoch, chosen.workspace, chosen.generation,
+                    flow=flow, worker=chosen, current_task=attempt, flow_coding_agent=flow_agent,
                 )
         return None
 
@@ -395,7 +401,7 @@ class AssignmentStore(Repository):
             )
             if row is None:
                 continue
-            self._db.lock_job(row["id"])
+            job = required(self._db.lock_job(row["id"]))
             if row["bound_flow"] is None and not self._db.exists(
                 # Older databases require a value for the unused repo_identity column.
                 "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,repo_identity)"
@@ -411,27 +417,35 @@ class AssignmentStore(Repository):
                     "UPDATE attempts SET coding_agent=%s,updated_at=%s WHERE id=%s AND coding_agent IS NULL",
                     (row["pin_agent"], now, flow.required_attempt_id),
                 )
-            return self._claim_job(row["id"], worker_id, token, connection_epoch, None, flow=flow)
+            return self._claim_job(
+                job, worker_id, token, connection_epoch, row["workspace"], row["generation"], flow=flow,
+            )
         return None
 
-    def _claim_job(self, job_id: int, worker_id: str, token: str, epoch: str,
-                   current_task: InferenceTask | None, *, flow: Flow | None = None,
-                   flow_coding_agent: CodingBackend | None = None) -> Job | None:
+    def _claim_job(
+        self,
+        job: Job,
+        worker_id: str,
+        token: str,
+        epoch: str,
+        workspace: str,
+        generation: int,
+        *,
+        flow: Flow | None = None,
+        worker: WorkerRecord | None = None,
+        current_task: InferenceTask | None = None,
+        flow_coding_agent: CodingBackend | None = None,
+    ) -> Job | None:
         """Commit ownership and the authorized-attempt count under the allocator's locks."""
         now = self._db.now()
-        candidate = required(JobStore(self._db).get_job(job_id))
-        if candidate.flow_id is not None and flow is None:
-            flow = self._db.lock_workflow(candidate.flow_id)
-        job = required(self._db.lock_job(job_id))
         inference = job.inference
         if inference is not None:
             if inference.deadline_at <= now:
-                InferenceStore(self._db).settle_inference(job, InferenceFailure(code="execution_timeout"))
+                InferenceStore(self._db).settle_inference(
+                    job, InferenceFailure(code="execution_timeout"), flow=flow,
+                )
                 return None
             assert current_task is not None and job.attempt < MAX_INFERENCE_ATTEMPTS
-            worker = self._db.one(
-                "SELECT * FROM workers WHERE worker_id=%s AND repository IS NULL", (worker_id,), model=WorkerRecord,
-            )
             assert worker is not None and worker.inference is not None
             selected_agent = resolve_inference_backend(
                 worker.coding_agent, worker.allowed_coding_agents, flow_coding_agent,
@@ -445,10 +459,6 @@ class AssignmentStore(Repository):
                 "current_task": current_task, "assignment_epoch": epoch,
                 "coding_agent": selected_agent, "backend": backend, "next_attempt_at": None,
             })
-            workspace, generation = worker.workspace, worker.generation
-        else:
-            binding = required(FlowStore(self._db).get_flow_execution(job.required_flow_id))
-            workspace, generation = binding.workspace, binding.generation
         assigned = self._db.one(
             "UPDATE jobs SET state='running',assigned_worker_id=%s,assignment_token=%s,"
             " workspace=%s,generation=%s,"
@@ -489,20 +499,19 @@ class AssignmentStore(Repository):
         return candidate if candidate is not None and candidate.uses_workspace else None
 
     @contextmanager
-    def _locked_workspace_job(self, job_id: int) -> Iterator[tuple[Database, Job] | None]:
+    def _locked_workspace_job(self, job_id: int) -> Iterator[tuple[Database, Job, Flow | None] | None]:
         candidate = self._workspace_job(job_id)
         if candidate is None:
             yield None
             return
         with self._db.transaction() as tx:
-            tx.lock_workflow(candidate.required_flow_id)
-            yield tx, candidate
+            flow = tx.lock_workflow(candidate.required_flow_id)
+            yield tx, candidate, flow
 
-    def _accepts_assignment(self, job: Job) -> bool:
-        flow = FlowStore(self._db).get_flow(job.required_flow_id)
-        delivery = AttemptStore(self._db).get_delivery(job.required_flow_id)
+    def _accepts_assignment(self, job: Job, flow: Flow | None) -> bool:
         if flow is None or not flow.accepts(job.kind) or flow.current_attempt_id != job.attempt_id:
             return False
+        delivery = AttemptStore(self._db).get_delivery(job.required_flow_id)
         return delivery is None or not delivery.supersedes(job.kind)
 
     def authorize_dispatch(self, job_id: int, worker_id: str, token: str, epoch: str) -> bool:
@@ -510,9 +519,9 @@ class AssignmentStore(Repository):
         with self._locked_workspace_job(job_id) as locked:
             if locked is None:
                 return False
-            tx, job = locked
+            tx, job, flow = locked
             assignments = AssignmentStore(tx)
-            if not assignments._accepts_assignment(job):
+            if not assignments._accepts_assignment(job, flow):
                 return False
             if not assignments.assignment_active(job_id, worker_id, token, epoch):
                 return False
@@ -529,7 +538,7 @@ class AssignmentStore(Repository):
         with self._locked_workspace_job(job_id) as locked:
             if locked is None:
                 return
-            tx, _ = locked
+            tx, _, flow = locked
             job = tx.one(
                 f"SELECT * FROM jobs WHERE {_ACTIVE_ASSIGNMENT} AND {_ASSIGNMENT_FLOW}"
                 " AND kind='coding' AND started_at IS NOT NULL AND result_received_at IS NULL"
@@ -538,7 +547,6 @@ class AssignmentStore(Repository):
             )
             if job is None or job.attempt_id is None or StopStore(tx).has_pending(job.required_flow_id):
                 return
-            flow = FlowStore(tx).get_flow(job.required_flow_id)
             binding = FlowStore(tx).get_flow_execution(job.required_flow_id)
             if (flow is None or flow.archive_reason or not flow.accepts(JobKind.CODING)
                     or binding is None or binding.released_at is not None or binding.worker_id != worker_id
@@ -560,7 +568,7 @@ class AssignmentStore(Repository):
         with self._locked_workspace_job(job_id) as locked:
             if locked is None:
                 return False
-            tx, candidate = locked
+            tx, candidate, _ = locked
             job = tx.one(
                 f"SELECT flow_id,kind,workspace,generation FROM jobs WHERE {_ACTIVE_ASSIGNMENT}"
                 f" AND attempt_id=%s AND kind<>'inference' AND started_at IS NULL AND {_ASSIGNMENT_FLOW} FOR UPDATE",
@@ -615,7 +623,7 @@ class AssignmentStore(Repository):
         with self._locked_workspace_job(job_id) as locked:
             if locked is None:
                 return False
-            tx, _ = locked
+            tx, _, _ = locked
             resumed = tx.exec(
                 "UPDATE jobs SET recovery_deadline=NULL, heartbeat_at=%s,"
                 " lease_expires_at=%s, updated_at=%s"
@@ -738,17 +746,17 @@ class AssignmentStore(Repository):
                 tx.exec(CLEAR_WORKER_SLOT_SQL, (job_id,))
         return finished == 1
 
-    def _lock_preparation(self, job_id: int, worker: str, token: str, epoch: str) -> Job | None:
+    def _lock_preparation(self, job_id: int, worker: str, token: str, epoch: str) -> tuple[Flow | None, Job] | None:
         job = self._workspace_job(job_id)
         if job is None:
             return None
-        self._db.lock_workflow(job.required_flow_id)
+        flow = self._db.lock_workflow(job.required_flow_id)
         current = self._db.lock_job(job_id)
         if (current is None or current.started_at is not None or current.result_received_at is not None
                 or current.lease_expires_at is None or current.lease_expires_at <= self._db.now()
                 or not self.assignment_active(job_id, worker, token, epoch)):
             return None
-        return current
+        return flow, current
 
     def reject_assignment(self, job_id: int, worker: str, token: str, epoch: str) -> bool:
         """Persist a control failure only for a current, dispatched but unstarted assignment.
@@ -759,13 +767,16 @@ class AssignmentStore(Repository):
         """
         with self._db.transaction() as tx:
             assignments = AssignmentStore(tx)
-            current = assignments._lock_preparation(job_id, worker, token, epoch)
-            if (current is None or current.result_payload is not None
+            locked = assignments._lock_preparation(job_id, worker, token, epoch)
+            if locked is None:
+                return False
+            flow, current = locked
+            if (current.result_payload is not None
                     or current.result_digest is not None or current.result_applied_at is not None):
                 return False
             binding = FlowStore(tx).get_flow_execution(current.required_flow_id)
             if (
-                not assignments._accepts_assignment(current)
+                not assignments._accepts_assignment(current, flow)
                 or binding is None
                 or binding.worker_id != worker
                 or binding.released_at is not None
@@ -780,7 +791,7 @@ class AssignmentStore(Repository):
             ):
                 return False
             reason = "assignment payload failed validation"
-            JobStore(tx).record_control_result(job_id, Failed(job_id=job_id, assignment_token=token, error=reason), reason)
+            JobStore(tx).record_control_result(current, Failed(job_id=job_id, assignment_token=token, error=reason), reason)
             return True
 
     def clear_preparation(self, job_id: int, worker: str, token: str, epoch: str) -> bool:
@@ -805,10 +816,11 @@ class AssignmentStore(Repository):
         """
         with self._db.transaction() as tx:
             assignments = AssignmentStore(tx)
-            current = assignments._lock_preparation(job_id, worker, token, epoch)
-            if current is None:
+            locked = assignments._lock_preparation(job_id, worker, token, epoch)
+            if locked is None:
                 return None
-            if not assignments._accepts_assignment(current):
+            flow, current = locked
+            if not assignments._accepts_assignment(current, flow):
                 return JobState.DONE
             retry = decide_preparation_retry(
                 current, error, now=tx.now(), max_failures=max_failures, window_seconds=window_seconds,
@@ -820,7 +832,7 @@ class AssignmentStore(Repository):
             )
             if retry.next_at is None:
                 terminal = Failed(job_id=job_id, assignment_token=token, error=retry.reason)
-                JobStore(tx).record_control_result(job_id, terminal, retry.reason)
+                JobStore(tx).record_control_result(current, terminal, retry.reason)
                 return JobState.FAILED
             if not assignments.requeue_assignment(job_id, worker, token, epoch):
                 raise ValueError("locked preparation could not be requeued")
@@ -846,8 +858,7 @@ class AssignmentStore(Repository):
                 if flow is not None and flow.current_attempt_id == candidate.attempt_id:
                     FlowStore(tx).transition(flow, FlowEvent.ASSIGNMENT_REQUEUED)
                 tx.exec(
-                    "UPDATE workers SET current_job_id=NULL WHERE worker_id=%s AND workspace=%s"
-                    " AND generation=%s AND current_job_id=%s",
+                    CLEAR_BOUND_WORKER_SLOT_SQL,
                     (worker_id, candidate.workspace, candidate.generation, candidate.id),
                 )
         return requeued == 1
@@ -858,7 +869,7 @@ class AssignmentStore(Repository):
         Work that may have started is left alone: ending it requires stop proof.
         """
         with self._db.transaction() as tx:
-            tx.lock_workflow(flow_id)
+            flow = tx.lock_workflow(flow_id)
             ReviewStore(tx).cancel(flow_id)
             tx.exec(
                 "WITH retired AS (UPDATE jobs SET state=%s, last_error=%s, updated_at=%s WHERE flow_id=%s"
@@ -869,7 +880,8 @@ class AssignmentStore(Repository):
                 " UPDATE workers SET current_job_id=NULL WHERE current_job_id IN (SELECT id FROM retired)",
                 (JobState.FAILED, reason, self._db.now(), flow_id, keep_pending_turns, JobState.QUEUED),
             )
-            InferenceStore(tx).cancel_flow_inference(flow_id)
+            if flow is not None:
+                InferenceStore(tx).cancel_flow_inference(flow_id, flow=flow)
 
     def sweep_expired_assignments(self) -> tuple[int, int]:
         """Apply pure recovery decisions under the existing worker-first transaction fence."""
@@ -885,7 +897,7 @@ class AssignmentStore(Repository):
                     model=Flow,
                 )
             }
-            inference_requeued, inference_failed = InferenceStore(tx).sweep_inference()
+            inference_requeued, inference_failed = InferenceStore(tx).sweep_inference(flows)
             # Assignment/result/stop writers acquire these worker locks too. Keep
             # facts and updates in this transaction, and lock selected jobs before
             # deciding so a received result cannot be overwritten by a stale read.

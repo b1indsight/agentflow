@@ -137,7 +137,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
                     FlowState.ARCHIVED, ArchiveReason.SUCCEEDED,
                 )
                 assert owner.lease() is not None and not executor.cancelled.is_set() and dirty.exists()
-                stop = store.stops.pending("worker-a")
+                stop, = store.stops.pending_for_worker("worker-a")
                 assert (stop.job_id, stop.assignment_token, stop.workspace, stop.generation) == (
                     job.id, job.assignment_token, binding.workspace, binding.generation,
                 )

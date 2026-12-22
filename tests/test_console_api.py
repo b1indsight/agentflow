@@ -989,7 +989,7 @@ def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime,
     assert all(j.state is JobState.QUEUED and j.payload["awaiting_turn"] for j in queued)
     if scenario == "stop":
         # After a disconnect, a confirmed stop can be the only evidence the previous writer exited.
-        stop = store.stops.pending("worker-1")
+        stop, = store.stops.pending_for_worker("worker-1")
         receipt = ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned")
         assert store.stops.confirm("worker-1", receipt, "epoch")
         console_runtime.service.dispatch_pending_inputs()
@@ -1350,7 +1350,7 @@ def test_archive_request_reports_server_outcome_while_stop_is_pending(headers, c
     assert body["lifecycle"] == "archived" and body["phase"] == "archived"
     assert body["archive_reason"] == "abandoned" and body["archive_summary"] == "停止本次执行"
     assert body["archived_at"] is not None and body["current_attempt_id"] == flow.current_attempt_id
-    assert store.stops.pending("w").job_id == job.id
+    assert [s.job_id for s in store.stops.pending_for_worker("w")] == [job.id]
     assert store.flows.get_flow_execution(flow.id).released_at is None
 
 
