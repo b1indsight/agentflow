@@ -21,7 +21,6 @@ from app.worker.agents.history_file import (
     HistoryPageBuilder,
     LiveScan,
     check_boundary,
-    fit_history_item,
     masked_message,
 )
 from app.worker.workspace.credentials import credential_values, redact_agent_text
@@ -130,30 +129,23 @@ def _page(file: BinaryIO, query: HistoryQuery, *, compact: bool) -> HistoryPage:
             raise ConversationFailure("cursor_invalid") from None
         if part < 0 or identity != _anchor(file, offset, part):
             raise ConversationFailure("cursor_invalid")
-    scan = LiveScan(offset)
+    scan = LiveScan(file, MAX_SCAN)
     secrets = credential_values(os.environ)
     page = HistoryPageBuilder(query, MAX_PAGE)
-    while not scan.exhausted(MAX_SCAN):
-        raw = scan.read_complete(file, MAX_LINE)
-        if raw is None:
-            if part:
-                raise ConversationFailure("cursor_invalid")
-            return page.finish(scan.offset, _anchor(file, scan.offset, 0), has_more=False)
+    for raw in scan.rows(MAX_LINE):
         row = json.loads(raw)
         count = 0
         for count, item in enumerate(_items(row, query.session_id, scan.offset, secrets, compact=compact), start=1):
             if count <= part:
                 continue
-            item_size = fit_history_item(item)
-            if not page.fits(item_size):
+            if not page.try_append(item):
                 return page.finish(scan.offset, _anchor(file, scan.offset, count - 1), has_more=True)
-            page.append(item, item_size)
         if part > count:
             raise ConversationFailure("cursor_invalid")
-        scan.advance(raw)
         part = 0
-    more = scan.preview(file, MAX_LINE).endswith(b"\n")
-    return page.finish(scan.offset, _anchor(file, scan.offset, 0), has_more=more)
+    if part:  # A split row cannot resume at EOF or on an incomplete record.
+        raise ConversationFailure("cursor_invalid")
+    return page.finish(scan.offset, _anchor(file, scan.offset, 0), has_more=scan.has_more)
 
 
 def agy_working_directory(session_id: str) -> Path:

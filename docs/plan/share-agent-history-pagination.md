@@ -23,34 +23,30 @@ second = read_agy_history(HistoryQuery(session_id=SESSION, cursor=first.next_cur
 
 ### 跨模块接口与行为
 
-沿用[会话读取流程](../feature-walkthroughs/conversation.md)和[会话架构](../architecture/conversation-api.md)。Worker 将单会话 `HistoryQuery` 交给对应后端。后端验证源身份，提供条目和计费字节数，决定最终位置与后续记录是否存在。共享模块用 `HistoryQuery.cursor_at` 封装位置，返回原有 `HistoryPage`。实施时在架构页补充这一分工，在流程页链接续读用例。
+沿用[会话读取流程](../feature-walkthroughs/conversation.md)和[会话架构](../architecture/conversation-api.md)。Worker 将单会话 `HistoryQuery` 交给对应后端。后端验证源身份，提供公开条目或已规范化的缓存行，按来源生成游标身份。共享模块用 `HistoryQuery.cursor_at` 封装位置，返回原有 `HistoryPage`。
 
-三个后端仅向下依赖 `app/worker/agents/history_file.py`，共享层不导入后端，也不回调解码器。拟议接口如下。
+三个后端仅向下依赖 `app/worker/agents/history_file.py`，共享层不导入后端，也不回调解码器。共享接口如下。
 
 ```python
 def check_boundary(offset: int, preceding: bytes) -> None: ...
 
 class HistoryPageBuilder:
-    def __init__(self, query: HistoryQuery) -> None: ...
+    def __init__(self, query: HistoryQuery, max_page: int) -> None: ...
     @property
     def at_limit(self) -> bool: ...
-    def fits(self, size: int) -> bool: ...
-    def append(self, item: HistoryItem, size: int) -> None: ...
+    def try_append(self, item: HistoryItem | bytes) -> bool: ...
     def finish(self, offset: int, identity: str, *, has_more: bool) -> HistoryPage: ...
 
 class LiveScan:
-    def __init__(self, offset: int) -> None: ...
+    def __init__(self, file: BinaryIO, max_scan: int) -> None: ...
     offset: int
-    scanned: int
-    def exhausted(self, max_scan: int) -> bool: ...
-    def read_complete(self, file: BinaryIO, bound: int) -> bytes | None: ...
-    def advance(self, raw: bytes) -> None: ...
-    def preview(self, file: BinaryIO, bound: int) -> bytes: ...
+    has_more: bool
+    def rows(self, limit: int, *, limit_by_remaining: bool = False) -> Iterator[bytes]: ...
 ```
 
 - **边界**。偏移为正时，紧邻偏移之前的字节必须是换行，缺失或不符均报 `cursor_invalid`。Codex 和 Amp 定位到前一字节并读取，Agy 复用锚点已读的前缀。零偏移无需回退。文件身份、大小和首条可读位置仍由各后端验证。
-- **页容量**。构建器持有条目和已用字节，统一检查 `query.limit` 和 `MAX_PAGE`，恰好装满允许。追加时才计费。放不下时，后端用首个未返回条目的位置结束本页。Codex、Agy 用 `fit_history_item` 的返回值，继续跳过无可见条目的行，不能仅因条数已满就推断还有下一页。Amp 在读行前检查条数，读行后先检查字节容量再解析，避免提前验证下一页。
-- **实时扫描**。仅 Codex 和 Agy 共用。扫描器按本次上限多读一个字节，先报告超长，再判断换行。超长以独立的内部异常交回后端，EOF 或半行返回 `None`。完整行计入扫描量，只有整行处理完才推进逻辑偏移。达到 `MAX_SCAN` 时停止并限长预读一次，预读不推进游标。两者共享预算耗尽判断和预读，预读返回至多上限加一字节的原文，由后端判断是否还有数据。保留读取器各自的限额来源以支持现有边界用例。
+- **页容量**。`try_append` 统一检查条数和字节上限，成功后才计费。公开条目按 `fit_history_item` 裁剪后的大小计费，缓存行按含换行的原始字节数计费，放得下才解析。恰好装满允许。Amp 在读行前检查 `at_limit`。Codex 和 Agy 即使已达条数上限仍需跳过无可见条目的行，遇到放不下的条目时保留它的位置。
+- **实时扫描**。Codex 和 Agy 迭代 `rows()`，扫描器只交出完整行，迭代继续时才推进 `offset`。提前停页时游标仍在本行，后端返回 `has_more=True`。自然结束时读取扫描器的 `has_more`。扫描器按上限多读一个字节，先判断超长再判断换行。达到扫描阈值后预读一次，预读不推进游标。Codex 用 `limit_by_remaining=True` 从整页读取预算中扣除已消费字节，Agy 每行使用固定上限。
 
 | 后端 | 保留的读取与恢复规则 |
 | --- | --- |
@@ -58,7 +54,7 @@ class LiveScan:
 | Amp | 校验 `state.generation` 和偏移上界，仅在偏移小于 `state.size` 时读缓存。按含换行的原始行长计费，缺换行或超过 `MAX_PAGE` 报 `history_unreadable`。由剩余快照长度决定 `has_more`，以原代次生成游标，由 Amp 在返回页上按检查点设置 `unsupported` 状态。 |
 | Agy | 开始读行前判断扫描量，每行仍可读至 `MAX_LINE`，超长报 `history_limit`。最后一行允许跨过扫描预算，预读 `MAX_LINE + 1` 字节仅以末尾换行判断是否还有数据。保留 `_anchor(file, offset, part)` 的文件、前缀和行内容绑定。行内停页记录已消费条数，负数、锚点不符、`part > count` 或 EOF/半行带非零 part 均报 `cursor_invalid`，相等时正常跨行。 |
 
-移除三处重复的页容量计数、换行判断和游标封装，以及两处实时扫描的重复状态维护。保留源格式特有的循环和错误映射，无需迁移游标或重写缓存。
+移除三处重复的页容量计数、换行判断和游标封装，以及两处实时扫描的重复状态维护。保留源格式特有的解码与身份校验，无需迁移游标或重写缓存。
 
 ### 回归验证
 
@@ -66,4 +62,4 @@ class LiveScan:
 
 ### 取舍
 
-保留三份独立循环中的全部计数逻辑，会让一次页容量调整继续需要同步修改三处。统一成一个接收解码回调和多种模式的读取器，又会把 Amp 的缓存损坏、Codex 的剩余预算和 Agy 的行内位置混在一起。选择共享容量与实时扫描状态，代价是各后端仍需明确决定何时停止、如何解释预读以及如何生成身份。
+保留三份独立循环中的全部计数逻辑，会让一次页容量调整继续需要同步修改三处。统一成一个接收解码回调和多种模式的读取器，又会把 Amp 的缓存损坏、Codex 的剩余预算和 Agy 的行内位置混在一起。选择共享容量与实时扫描状态，各后端只需选择适用的读取上限、处理原生记录和生成游标身份。

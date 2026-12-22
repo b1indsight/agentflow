@@ -280,9 +280,8 @@ class AmpTranscript:
                 row = data.readline(MAX_PAGE + 1)
                 if not row.endswith(b"\n") or len(row) > MAX_PAGE:
                     raise ConversationFailure("history_unreadable")
-                if not page.fits(len(row)):
+                if not page.try_append(row):
                     break
-                page.append(HistoryItem.model_validate_json(row), len(row))
                 offset += len(row)
         result = page.finish(offset, state.generation, has_more=offset < state.size)
         if state.unsupported:

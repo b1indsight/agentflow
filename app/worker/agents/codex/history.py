@@ -35,11 +35,9 @@ from app.worker.agents.history_file import (
     MAX_PAGE,
     MAX_SCAN,
     HistoryPageBuilder,
-    LineTooLong,
     LiveScan,
     LocalFileItem,
     check_boundary,
-    fit_history_item,
     masked_message,
     open_history_file,
 )
@@ -334,18 +332,8 @@ class CodexHistory:
     def _read_page(self, file: BinaryIO, query: HistoryQuery, identity: str) -> HistoryPage:
         """Scan complete records, retaining the offset of any unconsumed record."""
         page = HistoryPageBuilder(query, MAX_PAGE)
-        scan = LiveScan(file.tell())
-        limit = max(MAX_LINE, MAX_SCAN)
-        while True:
-            try:
-                raw = scan.read_complete(file, limit - scan.scanned)
-            except LineTooLong:
-                if not scan.scanned:
-                    raise
-                # Retry with the full byte budget on the next page.
-                return page.finish(scan.offset, identity, has_more=True)
-            if raw is None:
-                return page.finish(scan.offset, identity, has_more=False)
+        scan = LiveScan(file, MAX_SCAN)
+        for raw in scan.rows(max(MAX_LINE, MAX_SCAN), limit_by_remaining=True):
             # Raw bytes bound I/O. Only the public projection below counts toward the line limit.
             row = _large_record(raw) if len(raw) > MAX_LINE else json.loads(raw)
             try:
@@ -355,19 +343,13 @@ class CodexHistory:
                     if sum(len(field.encode()) for field in (content.text, content.name, content.arguments)
                            if field) > MAX_LINE:
                         raise ConversationFailure("history_limit")
-                    item_size = fit_history_item(item)
+                accepted = item is None or page.try_append(item)
             except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
                 # The JSONL boundary and JSON are valid, but this record has an unfamiliar shape.
-                item = masked_message(f"{query.session_id}:{scan.offset}")
-                item_size = fit_history_item(item)
-            if item is not None:
-                if not page.fits(item_size):
-                    return page.finish(scan.offset, identity, has_more=True)
-                page.append(item, item_size)
-            scan.advance(raw)
-            if scan.exhausted(MAX_SCAN):
-                preview = scan.preview(file, limit)
-                return page.finish(scan.offset, identity, has_more=len(preview) > limit or preview.endswith(b"\n"))
+                accepted = page.try_append(masked_message(f"{query.session_id}:{scan.offset}"))
+            if not accepted:
+                return page.finish(scan.offset, identity, has_more=True)
+        return page.finish(scan.offset, identity, has_more=scan.has_more)
 
     def _media_blocks(self, blocks: list, redact: Callable[[str], str], *,
                       images: bool = True) -> tuple[str, dict[tuple[int, int], Path]]:

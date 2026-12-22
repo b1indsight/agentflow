@@ -2,7 +2,7 @@
 
 import os
 import stat
-from dataclasses import dataclass
+from collections.abc import Iterator
 from pathlib import Path
 from typing import BinaryIO
 
@@ -34,61 +34,58 @@ class HistoryPageBuilder:
     """Count projected items or stored rows without consuming a rejected candidate."""
 
     def __init__(self, query: HistoryQuery, max_page: int) -> None:
-        self.query = query
-        self.remaining = max_page
-        self.items: list[HistoryItem] = []
+        self._query = query
+        self._remaining = max_page
+        self._items: list[HistoryItem] = []
 
     @property
     def at_limit(self) -> bool:
-        return len(self.items) >= self.query.limit
+        return len(self._items) >= self._query.limit
 
-    def fits(self, size: int) -> bool:
-        return not self.at_limit and size <= self.remaining
-
-    def append(self, item: HistoryItem, size: int) -> None:
-        """Commit a candidate after fits(), so cached rows can be checked before decoding."""
-        self.items.append(item)
-        self.remaining -= size
+    def try_append(self, item: HistoryItem | bytes) -> bool:
+        """Charge a fitted item or an entire cached HistoryItem row, including its newline."""
+        size = len(item) if isinstance(item, bytes) else fit_history_item(item)
+        if self.at_limit or size > self._remaining:
+            return False
+        # Do not validate a cached row that belongs to the next page.
+        self._items.append(HistoryItem.model_validate_json(item) if isinstance(item, bytes) else item)
+        self._remaining -= size
+        return True
 
     def finish(self, offset: int, identity: str, *, has_more: bool) -> HistoryPage:
-        return HistoryPage(session_id=self.query.session_id, items=self.items, has_more=has_more,
-                           next_cursor=self.query.cursor_at(offset, identity))
+        return HistoryPage(session_id=self._query.session_id, items=self._items, has_more=has_more,
+                           next_cursor=self._query.cursor_at(offset, identity))
 
 
-class LineTooLong(ConversationFailure):
-    """A live row exceeded the current read bound, possibly just this scan's remainder."""
-
-    def __init__(self) -> None:
-        super().__init__("history_limit")
-
-
-@dataclass
 class LiveScan:
-    """Track complete JSONL rows separately from the next unconsumed cursor position."""
+    """Iterate over complete rows, keeping the cursor on a row until the caller resumes."""
 
-    offset: int
-    scanned: int = 0
+    def __init__(self, file: BinaryIO, max_scan: int) -> None:
+        self._file = file
+        self.offset = file.tell()
+        self._stop = self.offset + max_scan
+        self.has_more = False
 
-    def exhausted(self, max_scan: int) -> bool:
-        return self.scanned >= max_scan
+    def rows(self, limit: int, *, limit_by_remaining: bool = False) -> Iterator[bytes]:
+        """Use a fixed per-row bound or deduct consumed bytes from a shared read budget."""
+        start = self.offset
+        while self.offset < self._stop:
+            bound = limit - (self.offset - start) if limit_by_remaining else limit
+            raw = self._file.readline(bound + 1)
+            if len(raw) > bound:
+                if limit_by_remaining and self.offset > start:
+                    # Retry this row with a fresh budget on the next page.
+                    self.has_more = True
+                    return
+                raise ConversationFailure("history_limit")
+            if not raw.endswith(b"\n"):
+                return
+            yield raw
+            self.offset += len(raw)
 
-    @staticmethod
-    def preview(file: BinaryIO, bound: int) -> bytes:
-        """Read one byte beyond the bound without advancing the logical cursor."""
-        return file.readline(bound + 1)
-
-    def read_complete(self, file: BinaryIO, bound: int) -> bytes | None:
-        """Leave the cursor at the row start until all its public items have been accepted."""
-        raw = self.preview(file, bound)
-        if len(raw) > bound:
-            raise LineTooLong()
-        if not raw.endswith(b"\n"):
-            return None
-        self.scanned += len(raw)
-        return raw
-
-    def advance(self, raw: bytes) -> None:
-        self.offset += len(raw)
+        # A row beyond the full shared budget must surface as an error on the next page.
+        preview = self._file.readline(limit + 1)
+        self.has_more = preview.endswith(b"\n") or (limit_by_remaining and len(preview) > limit)
 
 
 def masked_message(item_id: str, timestamp: str | None = None) -> HistoryItem:
