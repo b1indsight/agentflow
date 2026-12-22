@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import Annotated, Literal, NamedTuple
+from typing import Annotated, Literal, NamedTuple, Self, TypeAliasType, get_args
 
 from pydantic import Field, field_validator, model_validator
 
@@ -18,6 +18,7 @@ from app.contracts.protocol.common import (
     ToolResult,
     _ExecutionCall,
     call_header,
+    result_header,
 )
 from app.contracts.turn import IdentityRef
 from app.domain.branches import validate_base_branch
@@ -118,7 +119,13 @@ class _LiveCall(_ExecutionCall):
     arguments: ExecutionIdentity
 
 
-class ForkFlowCall(_LiveCall):
+class _CommandCall(_LiveCall):
+    @staticmethod
+    def reply_type() -> type[FlowCommandResult]:
+        return FlowCommandResult
+
+
+class ForkFlowCall(_CommandCall):
     method: Literal["flow.fork_flow"]
     command: ForkFlow
 
@@ -130,7 +137,7 @@ class ConfirmCompletion(ProtocolModel):
         return ConfirmCompletionCall(**call_header(), method="flow.confirm_completion", arguments=identity, command=self)
 
 
-class ConfirmCompletionCall(_LiveCall):
+class ConfirmCompletionCall(_CommandCall):
     method: Literal["flow.confirm_completion"]
     command: ConfirmCompletion
 
@@ -145,17 +152,18 @@ type FlowCommandOutcome = int | list[HistoryItem] | CompletionReceipt
 type FlowCommand = CreateFlow | SendCodingCommand | ConfirmCompletion | ForkFlow
 
 
-class CreateFlowCall(_LiveCall):
+class CreateFlowCall(_CommandCall):
     method: Literal["flow.create_flow"]
     command: CreateFlow
 
 
-class SendCodingCommandCall(_LiveCall):
+class SendCodingCommandCall(_CommandCall):
     method: Literal["flow.send_coding_command"]
     command: SendCodingCommand
 
 
-type FlowCommandCall = CreateFlowCall | SendCodingCommandCall | ConfirmCompletionCall | ForkFlowCall
+ServiceCommand = SendCodingCommandCall | ConfirmCompletionCall
+type FlowCommandCall = CreateFlowCall | ServiceCommand | ForkFlowCall
 
 
 class RegisterFile(ProtocolModel):
@@ -217,10 +225,29 @@ class ReadFileResult(ToolResult):
     error: FileError | None = None
 
 
-type FlowCall = ShareFileCall | RegisterFileCall | ReadFileCall | FlowCommandCall | FlowSearchCall | FlowHistoryCall | FlowInfoCall | MergeCall
+type ServiceQuery = FlowSearchCall
+type ServiceCall = ServiceCommand | ServiceQuery
+type FlowCall = ShareFileCall | RegisterFileCall | ReadFileCall | FlowCommandCall | ServiceQuery | FlowHistoryCall | FlowInfoCall | MergeCall
+
+
+def call_models(package: TypeAliasType) -> tuple[type[ToolCall], ...]:
+    """Expand nested request aliases for both directional decoding and route binding."""
+    members = get_args(package.__value__) or (package.__value__,)
+    return tuple(
+        model for member in members
+        for model in (call_models(member) if isinstance(member, TypeAliasType) else (member,))
+    )
 
 
 class FlowCommandResult(ToolResult):
+    def success(self) -> FlowCommandOutcome:
+        if self.completion is not None:
+            return self.completion
+        if self.flow_id is not None:
+            return self.flow_id
+        assert self.candidates is not None
+        return self.candidates
+
     method: Literal["flow.create_flow", "flow.send_coding_command", "flow.fork_flow", "flow.confirm_completion"]
     completion: CompletionReceipt | None = Field(default=None, exclude_if=lambda value: value is None)
     flow_id: int | None = None
@@ -256,6 +283,10 @@ class FlowHistoryCall(ToolCall):
     arguments: ExecutionIdentity
     query: FlowHistoryQuery
 
+    @staticmethod
+    def reply_type() -> type[FlowHistoryResult]:
+        return FlowHistoryResult
+
 
 class HistoryMessage(ProtocolModel):
     kind: Literal["message"] = "message"
@@ -286,6 +317,10 @@ class FlowHistoryResult(ToolResult):
     page: FlowHistoryPage | None = None
     error: str | None = None
 
+    def success(self) -> FlowHistoryPage:
+        assert self.page is not None
+        return self.page
+
 
 class FlowSearchQuery(ProtocolModel):
     q: str = Field(max_length=2000, pattern=r"^[^\x00]*$")
@@ -299,6 +334,10 @@ class FlowSearchQuery(ProtocolModel):
 class FlowSearchCall(_LiveCall):
     method: Literal["flow.search_flows"]
     query: FlowSearchQuery
+
+    @staticmethod
+    def reply_type() -> type[FlowSearchResult]:
+        return FlowSearchResult
 
 
 class FlowSearchItem(ProtocolModel):
@@ -321,12 +360,25 @@ class FlowSearchPage(ProtocolModel):
     has_more: bool
 
 
-class FlowSearchResult(ToolResult):
+class _ServiceQueryResult(ToolResult):
+    @classmethod
+    def reply(cls, call: ServiceQuery, *, value: LiveOutcome | None = None, error: str | None = None) -> Self:
+        """Use the same success field as the wire validator."""
+        assert cls._outcome_spec is not None
+        field, _, _ = cls._outcome_spec
+        return cls.model_validate({**result_header(call.message_id), "method": call.method, field: value, "error": error})
+
+
+class FlowSearchResult(_ServiceQueryResult):
     _outcome_spec = ("page", "error", "flow search requires exactly one outcome")
 
     method: Literal["flow.search_flows"]
     page: FlowSearchPage | None = None
     error: str | None = None
+
+    def success(self) -> FlowSearchPage:
+        assert self.page is not None
+        return self.page
 
 
 class GetFlowInfo(ProtocolModel):
@@ -339,6 +391,10 @@ class GetFlowInfo(ProtocolModel):
 class FlowInfoCall(_LiveCall):
     method: Literal["flow.get_flow_info"]
     query: GetFlowInfo
+
+    @staticmethod
+    def reply_type() -> type[FlowInfoResult]:
+        return FlowInfoResult
 
 
 class FlowInfo(ProtocolModel):
@@ -361,6 +417,10 @@ class FlowInfoResult(ToolResult):
     method: Literal["flow.get_flow_info"]
     info: FlowInfo | None = None
     error: str | None = None
+
+    def success(self) -> FlowInfo:
+        assert self.info is not None
+        return self.info
 
 
 class FlowToolRequest(_ExecutionCall):
@@ -415,6 +475,10 @@ class MergeCall(_LiveCall):
     method: Literal["flow.merge_pr"]
     query: MergePR
 
+    @staticmethod
+    def reply_type() -> type[MergeResult]:
+        return MergeResult
+
 
 type MergeState = Literal["merged", "already_merged", "unknown", "stale", "blocked"]
 
@@ -437,19 +501,22 @@ class MergeResult(ToolResult):
     result: MergeOutcome | None = None
     error: str | None = None
 
+    def success(self) -> MergeOutcome:
+        assert self.result is not None
+        return self.result
 
+
+type LiveResult = FlowCommandResult | FlowHistoryResult | FlowInfoResult | MergeResult | FlowSearchResult
+type FlowResult = ShareFileResult | RegisterFileResult | ReadFileResult | LiveResult
 type LiveQuery = FlowCommand | GetFlowInfo | MergePR | ReadFile | RegisterFile | ShareFile | FlowHistoryQuery | FlowSearchQuery
 type LiveOutcome = FlowCommandOutcome | FlowInfo | MergeOutcome | dict[str, object] | FlowHistoryPage | FlowSearchPage
 
 
 class ToolSpec(NamedTuple):
-    """Every live guard checks before validation. Exclusive holds the delivery lock through serialization."""
-
     name: str
     model: type[OpenPR | LiveQuery]
     description: str
     read_only: bool = False
-    guard: Literal["unfinished", "recheck", "exclusive"] | None = None
 
 
 _INITIAL_TOOLS = (
@@ -471,19 +538,16 @@ _CODING_TOOLS = (
         "register_file", RegisterFile,
         "Register a non-code workspace file (relative path, up to 2 MiB). Pass file_ref to "
         "same-repo Flows or use share_file for cross-repo access. Use PRs for code.",
-        guard="unfinished",
     ),
     ToolSpec(
         "read_file", ReadFile,
         "Fetch a non-code file_ref into a new received/ file. Returns path and size_bytes. Do not "
         "commit the received file. Does not wake the source Flow.",
-        guard="unfinished",
     ),
     ToolSpec(
         "share_file", ShareFile,
         "Authorize one other repository's current target Flow attempt to read your file_ref if "
         "allowed by policy. Set revoke=true to withdraw access. Send the reference separately.",
-        guard="unfinished",
     ),
     ToolSpec(
         "read_flow_history", FlowHistoryQuery,
@@ -496,13 +560,11 @@ _CODING_TOOLS = (
         "get_flow_info", GetFlowInfo,
         "Get a same-repository Flow's branch, PR, commit IDs and whether you can merge it.",
         read_only=True,
-        guard="recheck",
     ),
     ToolSpec(
         "merge_pr", MergePR,
         "Merge a reviewed PR head into your own work branch. Check the returned state. Local files "
         "are unchanged. Preserve local work when syncing. This does not complete the turn.",
-        guard="exclusive",
     ),
     ToolSpec(
         "create_flow", CreateFlow,

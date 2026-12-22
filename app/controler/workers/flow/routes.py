@@ -2,17 +2,18 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from typing import get_args
 
 from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
 from app.communication.session import Session
+from app.contracts.console import ConsoleFailure
 from app.contracts.conversation import ConversationFailure
 from app.contracts.protocol.common import ExecutionIdentity, ToolCall, result_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.contracts.protocol.tools import (
     FORK_TIMEOUT_SECONDS,
     CompletionReceipt,
-    ConfirmCompletionCall,
     CreateFlowCall,
     FlowCommandCall,
     FlowCommandOutcome,
@@ -21,22 +22,21 @@ from app.contracts.protocol.tools import (
     FlowHistoryResult,
     FlowInfoCall,
     FlowInfoResult,
-    FlowSearchCall,
-    FlowSearchResult,
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
     ForkFlowCall,
     MergeCall,
     MergeResult,
-    SendCodingCommandCall,
+    ServiceCall,
+    ServiceCommand,
 )
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workers.flow.fork_history import ForkRejected
 from app.controler.workers.flow.info import get_flow_info
 from app.controler.workers.flow.merges import MergeService
-from app.controler.workers.flow.service import FlowToolRejected, FlowToolService
+from app.controler.workers.flow.service import FlowToolRejected, FlowToolService, flow_handlers
 from app.domain.models import CodingBackend
 from app.github import GitHubError
 from app.persistence.jobs import JobStore
@@ -83,13 +83,14 @@ class ServerFlowCallbacks:
         routes.register_unrouted(self.on_unrouted)
         routes.register("flow.open_pr", FlowToolRequest, self.on_tool)
         routes.register("flow.fork_flow", ForkFlowCall, self.on_command)
-        routes.register("flow.confirm_completion", ConfirmCompletionCall, self.on_command)
         routes.register("flow.create_flow", CreateFlowCall, self.on_command)
-        routes.register("flow.send_coding_command", SendCodingCommandCall, self.on_command)
         routes.register("flow.get_flow_info", FlowInfoCall, self.on_github)
         routes.register("flow.merge_pr", MergeCall, self.on_github)
         routes.register("flow.read_flow_history", FlowHistoryCall, self.on_history)
-        routes.register("flow.search_flows", FlowSearchCall, self.on_search)
+        self._handlers = flow_handlers(self.tools)
+        for model in self._handlers:
+            method, = get_args(model.model_fields["method"].annotation)
+            routes.register(method, model, self.on_service)
 
     async def aclose(self) -> None:
         await self.renewals.aclose()
@@ -122,8 +123,6 @@ class ServerFlowCallbacks:
         if isinstance(item, ForkFlowCall):
             async with asyncio.timeout(FORK_TIMEOUT_SECONDS):
                 return await self.tools.fork_flow(item, self.conversations, self.worker_id, self.epoch)
-        if isinstance(item, ConfirmCompletionCall):
-            return await asyncio.to_thread(self.tools.confirm_completion, item, self.worker_id, self.epoch)
         if isinstance(item, CreateFlowCall):
             # Finish discovery before the transaction rechecks and locks the assignment.
             matches = await self.matching_backends(item.command.model) if item.command.model else []
@@ -132,7 +131,7 @@ class ServerFlowCallbacks:
                 matching_backends=matches,
             )
         return await asyncio.to_thread(
-            self.tools.send_coding_command, item, worker_id=self.worker_id, connection_epoch=self.epoch,
+            self._handlers[type(item)], item, worker_id=self.worker_id, connection_epoch=self.epoch,
         )
 
     async def _github_outcome[T](
@@ -186,12 +185,21 @@ class ServerFlowCallbacks:
             result = FlowHistoryResult(**header, method=item.method, error="inactive coding assignment")
         await self.session.send_payload(result)
 
-    async def on_search(self, item: FlowSearchCall, message: WorkerMessageUnion) -> None:
+    async def on_service(self, item: ServiceCall, message: WorkerMessageUnion) -> None:
+        if isinstance(item, ServiceCommand):
+            await self.on_command(item, message)
+            return
         self._validate_active(item.arguments)
-        if self.is_stopping(item.arguments.job_id):
-            result = FlowSearchResult(**result_header(item.message_id), method=item.method, error="assignment stopping")
+        reply = item.reply_type().reply
+        try:
+            self._require_running(item.arguments)
+            value = await asyncio.to_thread(
+                self._handlers[type(item)], item, worker_id=self.worker_id, connection_epoch=self.epoch,
+            )
+        except (FlowToolRejected, ConsoleFailure) as exc:
+            result = reply(item, error=str(exc))
         else:
-            result = await asyncio.to_thread(self.tools.search, item, worker_id=self.worker_id, connection_epoch=self.epoch)
+            result = reply(item, value=value)
         await self.session.send_payload(result)
 
     def _validate_tool(self, item: FlowToolRequest) -> None:

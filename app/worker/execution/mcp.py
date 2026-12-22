@@ -16,9 +16,14 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.contracts.protocol.tools import (
+    GetFlowInfo,
     LiveOutcome,
     LiveQuery,
+    MergePR,
     OpenPR,
+    ReadFile,
+    RegisterFile,
+    ShareFile,
     ToolSpec,
     flow_tools,
 )
@@ -159,7 +164,7 @@ class WorkerMCP:
                 raise ValueError("unknown MCP method or tool")
             return await self._complete(arguments)
         try:
-            async with self._delivery_lock if tool.guard == "exclusive" else nullcontext():
+            async with self._delivery_lock if tool.model is MergePR else nullcontext():
                 data = await self._live(tool, arguments)
         except (RuntimeError, OSError) as exc:
             return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
@@ -167,12 +172,12 @@ class WorkerMCP:
                 "structuredContent": data}
 
     async def _live(self, tool: ToolSpec, arguments: object) -> dict[str, object]:
-        if tool.guard is not None:
+        if tool.model in (MergePR, GetFlowInfo, ReadFile, RegisterFile, ShareFile):
             self._require_unfinished()
         query = tool.model.model_validate(arguments)
         assert not isinstance(query, OpenPR)
         result = await self.caller.live_call(query)
-        if tool.guard == "recheck":
+        if isinstance(query, GetFlowInfo):
             self._require_unfinished()
         if isinstance(result, dict):
             return result

@@ -114,6 +114,8 @@ PY
 
 ### 分支已经推送，却没有 PR
 
+合并进行中发起交付时，Worker 会等合并结果序列化后再核对推送。参见[合并和交付并发测试](../../tests/test_worker_tools.py)。
+
 如果首次交付被限流，先查看错误中的重试信息。重试会重新核对推送并发起新请求。成功后再次调用时，相同提交复用回执，提交变化则拒绝交付。参见[交付重试测试](../../tests/test_worker_tools.py)和[断线重发测试](../../tests/test_worker_client.py)。已有 PR 的编码回合不再提供交付和搜索，见[分配切换测试](../../tests/test_worker_runtime.py)。
 
 先核对仓库、来源分支、目标分支与远端 SHA。工具接纳 `flow.open_pr` 时，[控制端](../../app/controler/workers/flow/service.py#L274)保存标题、正文和核对过的提交，返回的准备回执还没有 PR 号。等 Worker 交回匹配的终态，[首轮结果处理](../../app/controler/workflow/initial.py)才安排创建或认领 PR。

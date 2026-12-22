@@ -50,18 +50,14 @@ from app.contracts.protocol.tools import (
     FORK_TIMEOUT_SECONDS,
     CreateFlowCall,
     FlowCall,
-    FlowCommandResult,
     FlowHistoryCall,
-    FlowHistoryResult,
     FlowInfoCall,
-    FlowInfoResult,
-    FlowSearchCall,
-    FlowSearchResult,
+    FlowResult,
     ForkFlowCall,
     LiveOutcome,
     LiveQuery,
+    LiveResult,
     MergeCall,
-    MergeResult,
     ReadFile,
     ReadFileCall,
     ReadFileResult,
@@ -538,28 +534,11 @@ class WorkerRuntime:
         if isinstance(query, (ReadFile, RegisterFile, ShareFile)):
             return await self._transfer_file(identity, query)
         call = query.to_call(identity)
-        outcome: LiveOutcome | None
-        if isinstance(call, FlowHistoryCall):
-            outcome = (await self._flow_request(call, FlowHistoryResult)).page
-        elif isinstance(call, FlowSearchCall):
-            outcome = (await self._flow_request(call, FlowSearchResult)).page
-        elif isinstance(call, FlowInfoCall):
-            outcome = (await self._flow_request(call, FlowInfoResult)).info
-        elif isinstance(call, MergeCall):
-            outcome = (await self._flow_request(call, MergeResult)).result
-        else:
-            response = await self._flow_request(call, FlowCommandResult)
-            if response.completion is not None:
-                return response.completion
-            if response.flow_id is not None:
-                return response.flow_id
-            outcome = response.candidates
-        assert outcome is not None
-        return outcome
+        reply_type: type[LiveResult] = call.reply_type()
+        response = await self._flow_request(call, reply_type)
+        return response.success()
 
-    async def _flow_request[R: (
-        ShareFileResult, ReadFileResult, FlowSearchResult, FlowHistoryResult, FlowInfoResult, FlowCommandResult, MergeResult,
-    )](
+    async def _flow_request[R: FlowResult](
         self, call: FlowCall, reply_type: type[R],
     ) -> R:
         try:

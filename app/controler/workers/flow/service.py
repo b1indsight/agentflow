@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from typing import TypeVar, get_type_hints
 from uuid import UUID
 
-from app.contracts.console import ConsoleFailure
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.tools import (
     CompletionReceipt,
@@ -20,17 +20,19 @@ from app.contracts.protocol.tools import (
     FlowSearchCall,
     FlowSearchItem,
     FlowSearchPage,
-    FlowSearchResult,
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
     ForkFlowCall,
+    LiveOutcome,
     MergeCall,
     OpenPR,
     ReadFileCall,
     RegisterFileCall,
     SendCodingCommandCall,
+    ServiceCall,
     ShareFileCall,
+    call_models,
 )
 from app.contracts.turn import TurnContext
 from app.controler.workers.conversation import ConversationService
@@ -78,6 +80,37 @@ class FlowToolRejected(RuntimeError):
     def __init__(self, kind: FlowToolErrorKind, detail: str) -> None:
         self.kind = kind
         super().__init__(detail)
+
+
+_Handler = TypeVar("_Handler", bound=Callable[..., LiveOutcome])
+
+
+def flow_handler(model: type[ServiceCall]) -> Callable[[_Handler], _Handler]:
+    """Mark a service method without retaining a service instance or registering on import."""
+    def mark(method: _Handler) -> _Handler:
+        vars(method)["__flow_call__"] = model
+        return method
+
+    return mark
+
+
+def flow_handlers(service: FlowToolService) -> dict[type[ServiceCall], Callable]:
+    """Bind only marked methods on the known service class, never names from a request."""
+    handlers: dict[type[ServiceCall], Callable] = {}
+    for name, method in vars(FlowToolService).items():
+        model = getattr(method, "__flow_call__", None)
+        if model is None:
+            continue
+        if model in handlers:
+            raise ValueError(f"duplicate Flow handler for {model.__name__}")
+        if get_type_hints(method).get("request", object) is not model:
+            raise TypeError(f"Flow handler request type mismatch: {name}")
+        handlers[model] = getattr(service, name)
+    expected = set(call_models(ServiceCall))
+    if handlers.keys() != expected:
+        mismatch = sorted(model.__name__ for model in expected.symmetric_difference(handlers))
+        raise ValueError(f"Flow handler mismatch: {mismatch}")
+    return handlers
 
 
 class FlowToolService:
@@ -254,6 +287,7 @@ class FlowToolService:
             FlowStore(tx).set_child_flow_ids(caller.id, [*children, created.id])
             return created.id
 
+    @flow_handler(ConfirmCompletionCall)
     def confirm_completion(
         self, request: ConfirmCompletionCall, worker_id: str, connection_epoch: str,
     ) -> CompletionReceipt:
@@ -272,6 +306,7 @@ class FlowToolService:
             self.control.notify_flow_state(archived)
         return receipt
 
+    @flow_handler(SendCodingCommandCall)
     def send_coding_command(
         self, request: SendCodingCommandCall, *, worker_id: str, connection_epoch: str,
     ) -> int:
@@ -290,23 +325,18 @@ class FlowToolService:
                 raise FlowToolRejected(FlowToolErrorKind.CONFLICT, str(exc)) from exc
             return command.flow_id
 
-    def search(self, request: FlowSearchCall, *, worker_id: str, connection_epoch: str) -> FlowSearchResult:
+    @flow_handler(FlowSearchCall)
+    def search(self, request: FlowSearchCall, *, worker_id: str, connection_epoch: str) -> FlowSearchPage:
         """Resolve scope from the live, started delivery coding job in the same snapshot as its page."""
-        header = result_header(request.message_id)
         with self.database.read_snapshot() as tx:
-            try:
-                flow, _ = self._require_source(tx, request, worker_id, connection_epoch)
-                page = self.console.using(tx).flows(
-                    repo_scope=flow.repo, q=request.query.q, limit=request.query.limit, cursor=request.query.cursor,
-                )
-            except FlowToolRejected as exc:
-                return FlowSearchResult(**header, method=request.method, error=str(exc))
-            except ConsoleFailure as exc:
-                return FlowSearchResult(**header, method=request.method, error=exc.code)
-        return FlowSearchResult(**header, method=request.method, page=FlowSearchPage(
+            flow, _ = self._require_source(tx, request, worker_id, connection_epoch)
+            page = self.console.using(tx).flows(
+                repo_scope=flow.repo, q=request.query.q, limit=request.query.limit, cursor=request.query.cursor,
+            )
+        return FlowSearchPage(
             items=[FlowSearchItem.model_validate(item, from_attributes=True) for item in page.items],
             counts=page.counts, has_more=page.has_more, next_cursor=page.next_cursor,
-        ))
+        )
 
     async def execute(
         self,

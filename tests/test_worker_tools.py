@@ -217,6 +217,43 @@ async def test_unhandled_tool_cannot_open_pr(tmp_path, monkeypatch):
     verify.assert_not_awaited()
 
 
+async def test_delivery_waits_for_merge_serialization(tmp_path, monkeypatch):
+    # Delivery must not verify a head while the merge result is still being collected.
+    entered, release = asyncio.Event(), asyncio.Event()
+    order = []
+
+    def serialize(**kwargs):
+        assert server._delivery_lock.locked()
+        order.append("serialized")
+        return {}
+
+    async def merge(query):
+        entered.set()
+        await release.wait()
+        return SimpleNamespace(model_dump=serialize)
+
+    async def verify(context):
+        order.append("verified")
+        return VcsOutcome(backend=VcsKind.GIT, branch="flow/test", commit_sha="abc", remote_sha="abc")
+
+    monkeypatch.setattr(mcp, "verify_pushed_outcome", verify)
+    caller = SimpleNamespace(live_call=merge, call_tool=AsyncMock(return_value=PreparedDelivery(
+        head_sha="abc", delivery_version=1,
+    )))
+    context = VcsExecutionContext(tmp_path, "flow/test", "origin", None, None, None, None, None)
+    server = mcp.WorkerMCP(caller, context)
+    async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+        tasks.create_task(server._dispatch({"method": "tools/call", "params": {
+            "name": "merge_pr", "arguments": {"pr_number": 42, "expected_head_sha": "a" * 40},
+        }}))
+        await entered.wait()
+        asyncio.get_running_loop().call_soon(release.set)
+        await server._dispatch({"method": "tools/call", "params": {
+            "name": "open_pr", "arguments": {"title": "Implement", "body": "Done"},
+        }})
+    assert order == ["serialized", "verified"]
+
+
 async def test_flow_info_does_not_hold_up_completion(tmp_path):
     # A slow read must not prevent the agent from pausing its assignment.
     started, release = asyncio.Event(), asyncio.Event()
