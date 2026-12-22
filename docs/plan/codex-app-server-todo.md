@@ -15,13 +15,13 @@
 - [ ] 验证是否需要单进程预热。若仍有初始化竞争，在接收并发任务前完成一次握手，验证失败时能明确报告原因。
 - [ ] 补做数小时运行和 Worker 重启回归，核对每次交付只执行一次。
 
-### P0 验收方案（待执行）
+### P0 验收方案与本机结果
 
 扩大试用前要分别回答两个问题：共享目录冷启动能否稳定完成，以及中断后同一次交付是否只生效一次。握手压测不发送模型请求，交付由独立的 Worker 回归验证。
 
 #### 并发验收示例
 
-计划提供仅依赖 Python 标准库的脚本。本机可运行 `python3 scripts/smoke/codex_startup.py`。在 Linux amd64 上用同一脚本验证镜像：
+[脚本](../../scripts/smoke/codex_startup.py)仅依赖 Python 3.11+ 标准库。本机可运行 `python3 scripts/smoke/codex_startup.py`。在 Linux amd64 上用同一脚本验证镜像：
 
 ```sh
 docker build --platform linux/amd64 --target worker -t agentflow-worker:p0 .
@@ -29,6 +29,8 @@ docker run --rm --init --platform linux/amd64 --entrypoint sh \
   -v "$PWD/scripts/smoke/codex_startup.py:/probe.py:ro" agentflow-worker:p0 \
   -ec 'uname -m && codex --version && python3 /probe.py'
 ```
+
+对照实验在上面的 `/probe.py` 后追加 ` --prewarm`，另取 10 个新目录各串行握手一次，再各跑 8 路。脚本默认在用户主目录创建临时目录，可用 `CODEX_PROBE_ROOT` 指向已有可写目录。结束时自动清理。SIGINT 或 SIGTERM 会等待当前批次收尾。每轮按进程统计，未出现的错误类别省略；发现锁、SQLite 诊断、技能安装失败、握手或退出异常、清理前残留时返回非零。
 
 预期镜像报告 `x86_64` 和 `codex-cli 0.178.0`。逐个测试 10 个空目录，每个目录同时启动 8 个独立进程，共享该目录作为 `CODEX_HOME`。完成冷启动轮后，按原顺序复用全部目录。每路等待 `initialize` 成功，发送 `initialized`，再检查 `thread/start` 返回的线程 ID。
 
@@ -51,6 +53,42 @@ docker run --rm --init --platform linux/amd64 --entrypoint sh \
 | 执行中取消或停止并重启 Worker | 原进程组退出，无迟到交付 |
 
 计划连续运行至少 3 小时，循环上述场景和正常任务，每轮核对任务 ID、会话、提交、确认、实际交付次数及残留进程。重放消息可能多次到达，须在交付落点计数。记录运行时长、完成轮数和首个异常。短测、模拟断线和真实进程重启分开报告，未满足整项条件时保留未勾选状态。
+
+#### 本机结果（2026-12-22）
+
+macOS arm64、Python 3.12、`codex-cli 0.178.0`，未重试。下表按启动进程计数，残留列按进程组计数。
+
+| 阶段 | 握手成功 | SQLite 锁 | stderr 有输出 | 退出后 1 秒仍在 | 清理后仍在 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 冷启动 | 80/80 | 0 | 31 | 18 | 0 |
+| 同目录复跑 | 80/80 | 0 | 0 | 23 | 0 |
+| 另一批目录单进程预热 | 10/10 | 0 | 0 | 8 | 0 |
+| 预热后并发 | 80/80 | 0 | 0 | 21 | 0 |
+
+四组均无超时、协议错误、异常退出或 SQLite 初始化错误。冷启动的 31 路 stderr 均包含 `failed to install system skills`，涉及共享技能目录操作。握手成功不会触发驱动重试。预热对照组未观察到此错误，尚未验证技能可用性。没有复现需要重试的 SQLite 竞争，暂不改变 Worker 启动流程。目标镜像需复查技能安装，再决定是否为此预热。
+
+两次脚本都返回 1。抽样检查发现 Codex 退出后同组仍有 Git 和 git-remote-https 进程，串行启动也有残留。脚本用 SIGTERM、必要时 SIGKILL 回收并复查。不能据此认定原生退出已无残留。本机无 Docker，仅核对了 Dockerfile 的 amd64 限制和版本默认值。
+
+[驱动测试](../../tests/test_codex_app_server.py)用真实子进程模拟 stdio 服务，记录收到的每次提交，验证表中重试、断线、恢复和停止路径。重连通过重新绑定执行器模拟，重启通过从同一磁盘重建 WorkerExecution 模拟。[交付测试](../../tests/test_result_recovery.py)在 PostgreSQL 上重放确认前的结果，模拟 GitHub 仅创建一次 PR，确认后再次重启无待重放结果。上述故障相关的 15 个用例连续 5 轮通过。尚未进行真实容器重启或 3 小时长跑。
+
+#### 长跑复验
+
+在安装项目开发依赖的独立检出中，将 `AGENTFLOW_TEST_DATABASE_URL` 指向隔离的 PostgreSQL 测试库。用 Bash 执行，任一用例失败即停，确认输出没有跳过用例：
+
+```bash
+set -e
+: "${AGENTFLOW_TEST_DATABASE_URL:?set an isolated test database}"
+start=$SECONDS
+round=0
+while (( SECONDS - start < 10800 )); do
+  round=$((round + 1))
+  echo "round=$round elapsed=$((SECONDS - start))"
+  env -u GH_TOKEN uv run pytest --no-testmon -q -rs tests/test_codex_app_server.py \
+    tests/test_result_recovery.py tests/test_worker_idle.py tests/test_worker_recovery.py
+done
+```
+
+此循环验证驱动与恢复逻辑。目标环境另需在隔离测试仓库用真实 Worker 连续运行至少 3 小时，按表中时点切断连接、停止与重启容器，核对控制端记录和远端 PR、评论，检查容器内进程组。镜像握手脚本不会触发交付。
 
 ## P1 · 支持执行中交互和工具扩展
 
