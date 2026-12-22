@@ -130,8 +130,12 @@ async def test_unrelated_large_patch_and_discussion_do_not_block_current_questio
                    "updatedAt": batch.created_at.isoformat(), "state": "COMMENTED",
                    "author": {"login": "other-reviewer", "__typename": "User"}}
             return {"repository": {parent: {field: connection([row], "more-unrelated")}}}
+        # Unrelated code excerpts alone could exceed the thread response limit.
+        unrelated = comment(1, body="大" * 50_000)
+        if "diffHunk" in query:
+            unrelated["diffHunk"] = "+" * 2_000_000
         return {"repository": {"pullRequest": {"reviewThreads": connection([
-            thread("unrelated", [comment(1, body="大" * 50_000)], following="unread"),
+            thread("unrelated", [unrelated], following="unread"),
             thread(),
         ], "unrelated-later-threads")}}}
 
@@ -188,6 +192,7 @@ async def test_related_thread_pages_keep_order_authors_and_cutoff(remote):
     flow, batch = review_data()
 
     async def graphql(query, variables):
+        assert "diffHunk" not in query
         events.append((variables.get("id"), variables["cursor"]))
         if "reviewThreads(first:" in query:
             return {"repository": {"pullRequest": {"reviewThreads": connection([

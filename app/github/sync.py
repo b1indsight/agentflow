@@ -96,14 +96,16 @@ async def _scan_threads(
         repo=pr.repository.full_name, pr_number=pr.number, fetched_at=now,
     )
     if state.thread is None:
-        batch = await thread_api.fetch_threads(pr, cursor=state.cursor, limit=1)
+        batch = await thread_api.fetch_threads(pr, cursor=state.cursor, limit=1, include_diff_hunk=True)
         following = batch.next_cursor
         threads = batch.items
     else:
         thread = ReviewThread(pr, **state.thread.model_dump(exclude_unset=True))
         following = state.cursor
         try:
-            comments = await thread.fetch_comments(cursor=thread.comments.next_cursor, limit=20)
+            comments = await thread.fetch_comments(
+                cursor=thread.comments.next_cursor, limit=20, include_diff_hunk=True,
+            )
         except GitHubError as error:
             if error.kind is not GitHubErrorKind.NOT_FOUND:
                 raise

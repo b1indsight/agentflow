@@ -459,13 +459,13 @@ NATIVE_FETCH_COMMENTS = gh.ReviewThread.fetch_comments
 
 @pytest.fixture
 def thread_page_resources(recording_resources, monkeypatch):
-    async def read(pr, *, cursor=None, limit=100):
+    async def read(pr, *, cursor=None, limit=100, include_diff_hunk=False):
         batch = read_page(pr, "threads", cursor)
         return batch.model_copy(update={"items": tuple(
             gh.ReviewThread(pr, **thread.model_dump(exclude_unset=True)) for thread in batch.items
         )})
 
-    async def comments(thread, *, cursor=None, limit=20):
+    async def comments(thread, *, cursor=None, limit=20, include_diff_hunk=False):
         return read_page(thread.pull_request, "thread_comments", cursor)
 
     monkeypatch.setattr(thread_api, "fetch_threads", read)
@@ -575,6 +575,7 @@ async def test_nested_scan_retries_and_resumes_after_restart(
     calls = []
 
     async def graphql(query, variables):
+        assert "diffHunk" in query
         calls.append(variables)
         result = next(responses)
         if isinstance(result, Exception):

@@ -202,7 +202,9 @@ async def record_list_review_threads(pr: github.PullRequest) -> github.ReviewThr
     )
 
 
-async def record_fetch_threads(pr: github.PullRequest, *, cursor: str | None = None, limit: int = 100) -> github.Batch[github.ReviewThread]:
+async def record_fetch_threads(
+    pr: github.PullRequest, *, cursor: str | None = None, limit: int = 100, include_diff_hunk: bool = False,
+) -> github.Batch[github.ReviewThread]:
     state = record_call(pr.repository, "fetch_threads", number=pr.number)
     return github.Batch[github.ReviewThread](items=tuple(state.threads))
 
@@ -210,7 +212,9 @@ async def record_fetch_threads(pr: github.PullRequest, *, cursor: str | None = N
 class RecordingReviewThread(github.ReviewThread):
     """Thread observations and confirmed writes without extra identity lookups."""
 
-    async def fetch_comments(self, *, cursor: str | None = None, limit: int = 20) -> github.Batch[github.ReviewComment]:
+    async def fetch_comments(
+        self, *, cursor: str | None = None, limit: int = 20, include_diff_hunk: bool = False,
+    ) -> github.Batch[github.ReviewComment]:
         record_call(self.pull_request.repository, "fetch_thread_comments", number=self.pull_request.number,
                     thread_id=self.thread_id)
         return github.Batch[github.ReviewComment]()
