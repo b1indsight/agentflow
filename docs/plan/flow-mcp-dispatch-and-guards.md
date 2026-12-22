@@ -1,0 +1,73 @@
+# Flow MCP 工具分发与权限围栏
+
+**目标**　维护者在同一处声明工具的输入、展示信息和可见范围，Worker 从这份声明列举和调用工具。生命周期统一负责当前分配，控制端只共享条件相同的检查与响应路径。已有客户端、在途消息和持久回执均无需迁移。
+
+范围限于现有十二个工具。Flow #224 负责的连接任务池、文件和凭据路由、Worker transport/business 与 communication 保持原样。文件工具只调整 Worker 入口和绑定。
+
+## 方案
+
+### 验收示例
+
+在同仓库准备可读的 Flow 42。以下 Python 示例使用当前编码回合已认证的异步 HTTP 客户端。重构前后应得到相同结果。
+
+```python
+async def rpc(client, method, **params):
+    response = await client.post("/mcp", json={
+        "jsonrpc": "2.0", "id": 1, "method": method, "params": params,
+    })
+    return response.json()
+
+listing = await rpc(client, "tools/list")
+names = [tool["name"] for tool in listing["result"]["tools"]]
+info = await rpc(client, "tools/call", name="get_flow_info", arguments={"flow_id": 42})
+search = await rpc(client, "tools/call", name="search_flows", arguments={"q": ""})
+```
+
+- 首轮编码列出按名称排序的十二项。info 的 structuredContent.flow_id 为 42，文本解析后与结构化结果相同。search 返回当前仓库的一页。换成已有 PR 的编码回合，列表去掉 open_pr 和 search_flows，直接调用搜索也返回 JSON-RPC -32602，且不发出下游请求。
+- 在首轮暂停信息查询，令 open_pr 成功后再恢复查询。info 应返回 -32602 和 `a completion tool already succeeded`。相同 VCS 结果再次交付复用原回执，改变已推送提交后重试得到 isError，均不新增控制端交付调用。
+- 在[跨 Flow 历史读取](../feature-walkthroughs/conversation.md)取得页面后、写锁放行前替换调用方令牌。控制端只发出关联原请求的 `inactive coding assignment` 错误，不泄露页面。以可控事件固定这些时序。
+
+### 跨模块接口与行为
+
+沿用[组件边界](../architecture/components.md)和[首轮交付](../feature-walkthroughs/first-delivery.md)。实施时在组件说明补充调用方向，在相应走查链接上述回归场景。
+
+**协议与入口**　协议层在 tools.py 内以只读定义汇集 name、description、可选 annotations、输入模型和能力分组。保留 flow_tool_names 的签名和顺序，命令集合从同一来源取得。执行器继续从 pr_number 和 purpose 提供两个开关。allow_open_pr 控制交付和搜索，allow_commands 控制其余十项。Codex 配置仍使用共享名称接口。仅搜索和信息查询带 readOnlyHint，其余省略 annotations。
+
+WorkerMCP 将定义与本地执行策略绑定，按分配过滤一次。列表从过滤后的表生成 schema，调用先在同表查名再进入对应策略，删除两份手写分支。执行策略决定校验时机，协议层不引用 Worker。四种命令共用转换，保留 flow_id、完成回执以及 ambiguous 候选的 item_id、role、timestamp、excerpt。文件字典原样返回。保留文本编码和 structuredContent，普通调用的 RuntimeError、OSError 返回 isError，参数错误仍由 HTTP 入口映射到 -32602。
+
+| 工具 | Worker 执行顺序 |
+| --- | --- |
+| open_pr | 先校验并保留 exclude_unset，再持有 _delivery_lock。每次执行 verify_pushed_outcome，首次成功记录 last_call_id、last_result、last_vcs_outcome，重试比对 VCS。保留独立的 RuntimeError、ValueError 捕获范围。 |
+| merge_pr | 在同一把锁内先 _require_unfinished() 再校验、调用和序列化。 |
+| get_flow_info | 校验参数前和 await 成功返回后各检查一次未交付状态。 |
+| register_file、share_file、read_file | 校验前检查一次未交付状态。 |
+| read_flow_history、search_flows、四个命令 | 不新增交付检查。搜索另受实时分配限制。 |
+
+**执行接口草案**　用一个按输入类型重载的实时调用接口替换 FlowToolCaller 和生命周期的六个同名转发。以下展示接口形状，LiveQuery 和 LiveOutcome 指现有输入与对应返回类型的联合。
+
+```python
+# WorkerMCP -> execution lifecycle
+async def live_call(self, query: LiveQuery) -> LiveOutcome: ...
+# Runtime callback injected into the lifecycle
+async def dispatch_live(self, identity: ExecutionIdentity, query: LiveQuery) -> LiveOutcome: ...
+```
+
+生命周期在调用前取 lease，要求 CodingTask 且 purpose 为 code，搜索还要求 pr_number 为空。保留缺失处理器错误。由该分配构造身份，返回后按对象身份复核 lease。Runtime 一次绑定回调，根据已校验的输入类型选择现有消息构造、响应类型与解包逻辑，保留文件本地操作和命令 to_call。实时调用不跨连接重放。open_pr 仍走 call_tool，断线沿用原 future 和 call_id。execution 不导入 transport 或编码后端。
+
+**控制端**　保留显式方法注册。共享入口取 job_id 和 assignment_token，适用时在业务异常捕获外调用 validate_active。共享结果头继续关联 message_id 和 method。信息与合并共用限时执行、预期异常转换和写守卫。命令和历史共用 query_timeout 转换，按各自异常集合处理。发送时将检查函数交给 send_payload，避免提前求值。保留以下差异。
+
+| 路由 | 执行和写出 |
+| --- | --- |
+| 四个命令 | 活跃检查后停止则返回 assignment stopping。仅 fork 使用 FORK_TIMEOUT_SECONDS。FlowToolRejected、ForkRejected、ConversationFailure 保留原文。成功按结果类型填充，不追加写守卫。 |
+| 信息、合并 | 活跃检查后拒绝停止态。各限 30、90 秒。FlowToolRejected、GitHubError、TimeoutError 优先使用原文，空消息分别回退到 Flow lookup timed out 和 timeout: merge outcome unknown。保留 MergeService 内部停止检查。仅成功写出要求仍未停止。 |
+| 历史 | 保留服务内的调用方授权，不增加入口 validate_active 或停止短路。读取限 35 秒，拒绝与会话失败保留原文。成功页的异步 is_current 在线程复核 history_caller_active，再检查未停止及 matches_current。写入被拒时改发 inactive coding assignment。 |
+| 搜索 | 活跃检查后停止则直接构造 assignment stopping，否则在线程中取得服务结果。无新增超时、异常转换或写守卫。 |
+| 交付与未注册请求 | 共用活跃和任务所属 Flow 校验，越界仍抛 ProtocolViolation。停止时静默返回，所有响应写出时复查未停止。保留服务响应。未注册 FlowToolRequest 按原 call_id 回 INVALID_REQUEST，其他未路由消息仍属协议违规。 |
+
+控制端不导入 app.worker。验证时覆盖停止发生在执行前和等待写锁期间两种时序，分别断言错误、静默丢弃或降级，检查非预期异常和取消继续传播。
+
+**线协议与回执**　可在 tools.py 内为同属 _ExecutionCall 且 arguments 恰为 ExecutionIdentity 的请求提取窄基类。直接删除字段会放宽到 StopFence。历史与文件仍继承 ToolCall，交付仍用 FlowToolArguments。保留具名具体类、method 字面量、字段顺序、默认值和现有联合解码。结果中的 FileError、普通字符串、命令互斥校验及交付分类各有不同，保留独立模型。用现有消息和历史回执样本核对编码、解码和非法组合，特别检查 error_kind、retryable、retry_after。若基类改变 schema 或校验行为，保留显式字段。遵守[包边界检查](../../tests/test_boundaries.py)，不增加协议子模块间依赖。
+
+### 取舍
+
+继续分别维护列表和分支容易让隐藏工具仍可调用。共享定义消除这种漂移，代价是需要核对每项定义都有执行策略。跨层共享可执行注册表会把锁、租约和控制端授权混在一起，故只共享静态契约。统一套用六条路由的超时或停止异常会改变交付重试与历史保密行为，保留独立写出策略。动态生成全部协议类也会削弱静态类型和历史兼容性检查，收益有限。
