@@ -41,6 +41,7 @@ from app.domain.models import (
 from app.domain.review_models import BatchState, FeedbackUpdate
 from app.github import Batch, PullRequest
 from app.github import repositories as repo_api
+from app.github.events import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.persistence.console_schema import CONSOLE_NOTIFY
@@ -1083,7 +1084,7 @@ def test_concurrent_agent_task_requests_enqueue_once(client, headers, store, flo
 def test_append_agent_task_preserves_due_feedback(headers, client, store, flow_ready_for_agent_task):
     # Already-relayed feedback keeps its deadline; the owner batch does not consume or reschedule it.
     flow = flow_ready_for_agent_task
-    store.reviews.ingest(flow.id, "feedback", "issue_comment", {}, FeedbackUpdate(
+    store.reviews.ingest(flow.id, normalize_webhook("issue_comment", "feedback", {}), FeedbackUpdate(
         kind=ReviewItemKind.CONVERSATION, github_id=101, author="alice", body="Which limit?",
         updated_at=flow.created_at,
     ), settle_seconds=0, submit_grace_seconds=0)

@@ -6,6 +6,7 @@ import pytest
 
 from app.domain.models import DeliveryState, FlowState, ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
+from app.github.events import normalize_webhook
 from tests.flow_fixtures import sql_one
 from tests.worker_storage import prepare_workspace
 
@@ -114,9 +115,7 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store, service):
     store.attempts.update_delivery(delivery)
     store.reviews.ingest(
         flow.id,
-        "old-feedback",
-        "pull_request_review",
-        {},
+        normalize_webhook("pull_request_review", "old-feedback", {}),
         FeedbackUpdate(
             kind=ReviewItemKind.REVIEW_BODY,
             github_id=12,

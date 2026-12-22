@@ -19,6 +19,7 @@ from app.domain.delivery_models import PreparedDelivery
 from app.domain.flow_policy import FlowEvent
 from app.domain.review_models import BatchState, FeedbackRef
 from app.github import repositories as repo_api
+from app.github.events import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.assignments import AssignmentStore
 from app.persistence.store import Store
@@ -365,8 +366,8 @@ async def test_close_webhook_archives_flow_while_other_lifecycle_events_are_hint
         "installation": {"id": flow.installation_id},
         "pull_request": {"number": 17, "merged": False},
     }
-    router.dispatch("pull_request", "hint", payload)
-    router.dispatch("pull_request", "hint", payload)
+    router.dispatch(normalize_webhook("pull_request", "hint", payload))
+    router.dispatch(normalize_webhook("pull_request", "hint", payload))
     assert store.webhooks.event_seen("hint")
     assert (store.reconcile.get(flow.id) is not None) is (action != "closed")
     assert store.attempts.get_delivery(flow.id).state is (
@@ -395,7 +396,7 @@ def test_late_pr_merge_records_only_its_original_attempt(store, service, lifecyc
     router = EventRouter(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
     jobs = store.jobs.list_jobs(flow.id)
     for receipt in ("merge", "redelivered"):
-        router.dispatch("pull_request", receipt, payload)
+        router.dispatch(normalize_webhook("pull_request", receipt, payload))
     original = store.attempts.get_current_attempt(flow).delivery
     assert original.state is models.DeliveryState.MERGED and original.pr_number == 17
     facts = [item.kind for item in ActivityStore(store.database).history(flow.id, flow.required_attempt_id)]

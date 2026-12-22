@@ -26,6 +26,7 @@ from app.domain import models
 from app.domain.review_models import FeedbackUpdate
 from app.github import merges
 from app.github import repositories as repo_api
+from app.github.events import normalize_webhook
 from app.persistence.activity import AgentInputStore
 from app.persistence.console import ConsoleStore
 from app.persistence.jobs import JobStore
@@ -94,7 +95,7 @@ async def pending_revision(store, revision_resources, request, delivered_revisio
     update = FeedbackUpdate(kind=models.ReviewItemKind.REVIEW_BODY, github_id=101, author="alice",
                             body="Fix the bound", updated_at=datetime.now(UTC),
                             signal="request_changes", submitted=True)
-    store.reviews.ingest(flow.id, "review", "pull_request_review", {}, update,
+    store.reviews.ingest(flow.id, normalize_webhook("pull_request_review", "review", {}), update,
                          settle_seconds=0, submit_grace_seconds=0)
     queued = settle(store)[0]
     assert queued.kind is models.JobKind.CODING
@@ -288,7 +289,7 @@ async def test_result_commit_failure_replays_facts_without_new_execution(store, 
     result = verified_result(task, commit_sha="revision", remote_sha="revision", output=output)
     github.sha = "revision"
     # Feedback arriving while the worker runs must not be consumed by this frozen result.
-    store.reviews.ingest(flow.id, "new-review", "pull_request_review_comment", {},
+    store.reviews.ingest(flow.id, normalize_webhook("pull_request_review_comment", "new-review", {}),
                          FeedbackUpdate(kind=models.ReviewItemKind.INLINE, github_id=102, author="alice",
                                         body="Also fix another bound", updated_at=datetime.now(UTC)),
                          settle_seconds=0, submit_grace_seconds=0)

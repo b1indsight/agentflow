@@ -132,3 +132,67 @@ async def test_manual_ci_retry_after_head_change_preserves_separate_browser_job(
     assert job.payload["instruction"] in retry.task_content
     assert any((j.payload or {}).get("instruction") == note and j.state is JobState.QUEUED
                for j in store.jobs.list_jobs(flow.id))
+
+
+@pytest.mark.parametrize("scenario", ["webhook", "poll", "superseded", "timeout", "rerun-success"])
+async def test_cancelled_check_on_current_head(store, completed_open_initial, monkeypatch, scenario):
+    # PR #388 timed out in pytest but Actions reported CANCELLED. Only a live read proves ownership.
+    flow, _, github, _, _ = completed_open_initial
+    pr = github.pull_request
+    conclusion = "TIMED_OUT" if scenario == "timeout" else "CANCELLED"
+    nodes = [{"id": "run-388", "status": "COMPLETED", "conclusion": conclusion}]
+    page = checks_page(pr, nodes)
+    endpoint = AsyncEndpoint(page)
+    install_client(monkeypatch, lambda *a, **kw: SimpleNamespace(async_graphql=endpoint))
+    scanner = FeedbackReconciler(github, database=store.database, settle_seconds=0)
+    store.reconcile.feedback_seed(64)
+    check = store.reconcile.feedback_get(flow.id, "ci")
+    if scenario != "poll":
+        original = nodes.pop()
+        await scanner._check(check)
+        nodes.append(original)
+        payload = {"action": "completed", "repository": {"full_name": flow.repo},
+                   "check_run": {"head_sha": pr.head_sha, "conclusion": conclusion.lower()}}
+        for delivery in ("first", "second"):
+            store.webhooks.receive(delivery, "check_run", payload, "digest")
+        assert consumer(store).sweep() == 2
+        assert not any(job.continues_pr for job in store.jobs.list_jobs(flow.id))
+        assert "ci" in {row.source for row in store.reconcile.feedback_due(64)}
+    target = page["repository"]["pullRequest"]["headRef"]["target"]
+    if scenario == "rerun-success":
+        target["statusCheckRollup"]["state"] = "SUCCESS"
+    if scenario == "superseded":
+        target["oid"] = "new-head"
+        nodes.clear()
+    await scanner._check(check)
+    await scanner._check(check)
+    jobs = [job for job in store.jobs.list_jobs(flow.id) if job.continues_pr]
+    if scenario in {"superseded", "rerun-success"}:
+        assert not jobs
+    else:
+        assert len(jobs) == 1
+        assert jobs[0].payload["ci_head_sha"] == pr.head_sha
+        assert jobs[0].payload["ci_failure_ids"] == ["run-388"]
+
+
+async def test_cancelled_run_discarded_when_head_moves_between_pages(store, completed_open_initial, monkeypatch):
+    # A new push cancels A while GraphQL is paging. Neither page proves a complete scan of B.
+    flow, _, github, _, _ = completed_open_initial
+    pr = github.pull_request
+    first = checks_page(pr, [{"id": "old", "status": "COMPLETED", "conclusion": "CANCELLED"}])
+    contexts = first["repository"]["pullRequest"]["headRef"]["target"]["statusCheckRollup"]["contexts"]
+    contexts["pageInfo"] = {"hasNextPage": True, "endCursor": "second"}
+    second = checks_page(pr.model_copy(update={"head_sha": "changed"}), [{"id": "new", "state": "ERROR"}])
+    cursors = []
+
+    async def graphql(query, variables):
+        cursor = variables["cursor"]
+        cursors.append(cursor)
+        return first if cursor is None else second
+
+    install_client(monkeypatch, lambda *a, **kw: SimpleNamespace(async_graphql=graphql))
+    scanner = FeedbackReconciler(github, database=store.database, settle_seconds=0)
+    store.reconcile.feedback_seed(64)
+    await scanner._check(store.reconcile.feedback_get(flow.id, "ci"))
+    assert cursors == [None, "second"]
+    assert not any(job.continues_pr for job in store.jobs.list_jobs(flow.id))

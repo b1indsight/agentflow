@@ -27,6 +27,7 @@ from app.domain.review_models import (
 )
 from app.domain.review_policy import decide_review_batch
 from app.github import ReviewThreads
+from app.github.events import Feedback, GitHubEvent, after_issue_cutoff
 from app.persistence.database import LIVE_FLOW_SQL, Repository, Row, required
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
@@ -56,9 +57,7 @@ class ReviewStore(Repository):
     def ingest(
         self,
         flow_id: int,
-        delivery_id: str,
-        event_type: str,
-        payload: dict,
+        event: GitHubEvent,
         update: FeedbackUpdate,
         *,
         settle_seconds: float,
@@ -67,7 +66,7 @@ class ReviewStore(Repository):
         """Commit delivery reservation, immutable content and the next deadline as one unit."""
         with self._db.transaction() as tx:
             flow = tx.lock_workflow(flow_id)
-            if not WebhookStore(tx).record_event(delivery_id, event_type, flow_id, payload):
+            if not WebhookStore(tx).reserve(event.audit, flow_id):
                 return False
             delivery = AttemptStore(tx).get_delivery(flow_id)
             if (
@@ -80,29 +79,21 @@ class ReviewStore(Repository):
                 or delivery.state not in {DeliveryState.OPEN, DeliveryState.CLOSED}
             ):
                 return False
-            number = (payload.get("issue" if event_type == "issue_comment" else "pull_request") or {}).get("number")
+            fact = event.fact
+            if not isinstance(fact, Feedback):
+                raise TypeError("expected feedback")
             # Routing happened before this lock; resume may have replaced that PR meanwhile.
-            if number is not None and number not in {flow.issue_number, delivery.pr_number}:
+            if fact.number is not None and fact.number not in {flow.issue_number, delivery.pr_number}:
                 return False
             reviews = self.using(tx)
-            if event_type == "issue_comment" and number == flow.issue_number:
-                cutoff = reviews.issue_comment_cutoff(flow)
-                if cutoff is not None:
-                    timestamp = (payload.get("comment") or {}).get("created_at")
-                    if not isinstance(timestamp, str):
-                        return False
-                    try:
-                        created_at = datetime.fromisoformat(timestamp)
-                    except ValueError:
-                        return False
-                    if created_at.tzinfo is None or created_at < cutoff:
-                        return False
-            previous_body = ((payload.get("changes") or {}).get("body") or {}).get("from")
+            if (event.audit.event_type == "issue_comment" and fact.number == flow.issue_number
+                    and not after_issue_cutoff(fact.created_at, reviews.issue_comment_cutoff(flow))):
+                return False
             if not reviews._append_version(
                 flow.current_attempt_id,
-                delivery_id,
+                event.audit.delivery_id,
                 update,
-                previous_body=previous_body,
+                previous_body=fact.previous_body,
             ):
                 return False
             # Invalidating old content adds no discussion and must not wake a waiting batch.

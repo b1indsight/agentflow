@@ -105,3 +105,9 @@ uv run pytest -q -rs tests/test_review_batches.py tests/test_revision_delivery.p
 沿用[首次交付的名单](first-delivery.md#唤醒目标分支的评审-flow)。让 B 解决反馈并推送新提交，检查待审后 A 收到新 SHA 的请求。重放同一结果、只回答问题、未产生新提交或反馈仍待处理时，不应再唤醒 A。控制台修订和 CI 修复完成新提交后也走这条通知路径，GitHub 原有标签和请求规则保持不变。
 
 在投递前改投 PR，或在排队期间替换目标 Attempt，检查旧请求未送达，新 Attempt 不接收旧任务。审阅者用 `flow.get_flow_info(flow_id=...)` 核对实际分支、提交和检查状态。第三方可以审阅，不能据此合并。见[修订与恢复测试](../../tests/test_revision_recovery.py)。
+
+## 检验 CI 取消与换头
+
+用[本地回归场景](../../tests/test_ci_revision.py)模拟空闲的评审中 PR。将当前提交 B 的检查设为已完成且结论为 `CANCELLED`。重复投递后先检查 CI 扫描是否到期，此时没有新增编码作业。补读确认 B 后应只有一个带有对应检查 ID 的修复作业。省略投递，定时扫描应得到相同结果。
+
+将失败改到旧提交 A，令 B 没有失败，或让同一提交重跑后的汇总为成功，均应没有修复作业。若第一页为 A、第二页切换到 B，整轮结果作废，等待下一轮读取。

@@ -9,11 +9,17 @@ import pytest
 from pydantic import BaseModel, RootModel
 
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Repository
-from app.github.console import read_source, sources, webhook_observations
+from app.github.console import read_source, sources
+from app.github.events import normalize_webhook
 from tests import github as github_fakes
 from tests.github import (
     github_settings as settings,
 )
+
+
+def webhook_observations(event):
+    assert event.console is not None
+    return list(event.console.versions)
 
 
 def comment(**changes):
@@ -54,12 +60,12 @@ async def test_sdk_comments_full_body_paging_and_webhook_identity(tmp_path, monk
     with pytest.raises(ValueError, match="cursor"):
         await read_source(repo, 7, 17, "pr.comments", first.next_cursor, 1)
     payload = {"repository": {"full_name": "owner/repo"}, "action": "edited", "comment": comment()}
-    edit = webhook_observations("issue_comment", payload)[0]
-    deleted = webhook_observations("issue_comment", payload | {"action": "deleted"})[0]
+    edit = webhook_observations(normalize_webhook("issue_comment", "observation", payload))[0]
+    deleted = webhook_observations(normalize_webhook("issue_comment", "observation", payload | {"action": "deleted"}))[0]
     assert edit.key == first.items[0].key == deleted.key
     assert edit.body == deleted.body == first.items[0].body
     assert not edit.deleted and deleted.deleted
-    assert webhook_observations("issue_comment", payload | {"comment": {"id": 9}}) == []
+    assert webhook_observations(normalize_webhook("issue_comment", "observation", payload | {"comment": {"id": 9}})) == []
 
 
 async def test_commit_archive_does_not_schedule_historical_ci(tmp_path, monkeypatch):
@@ -127,7 +133,7 @@ def test_check_run_author_is_the_producing_app_name():
             "app": {"name": "GitHub Actions", "slug": "github-actions"},
         },
     }
-    item = webhook_observations("check_run", payload)[0]
+    item = webhook_observations(normalize_webhook("check_run", "observation", payload))[0]
     assert item.author == "GitHub Actions"
     assert item.metadata["workflow_name"] is None
     assert item.metadata["workflow_name_reason"] == "not_loaded"
@@ -364,7 +370,7 @@ def test_inline_webhook_code_context_is_bounded_and_keeps_patch_coordinates(
         "action": "created",
         "comment": comment(diff_hunk=hunk, line=line, original_line=original_line, side=side),
     }
-    metadata = webhook_observations("pull_request_review_comment", payload)[0].metadata
+    metadata = webhook_observations(normalize_webhook("pull_request_review_comment", "observation", payload))[0].metadata
     assert metadata["code_excerpt"] == expected
     assert len(expected) <= 4000
     assert metadata["code_summary_truncated"] is (not expected or len(hunk) > 4000)

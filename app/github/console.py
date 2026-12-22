@@ -12,6 +12,7 @@ import base64
 import json
 import re
 from collections import deque
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from io import StringIO
 from typing import Any
@@ -634,45 +635,57 @@ async def read_source(
     return result
 
 
-def webhook_observations(event_type: str, payload: dict) -> list[Observation]:
-    """Archive only explicit observations; remote absence/404 never means deletion."""
-    repo = (payload.get("repository") or {}).get("full_name")
-    if not isinstance(repo, str):
-        return []
-    action = payload.get("action")
-    target: dict = {}
-    kind, source = "", "webhook"
-    if event_type in ("issue_comment", "pull_request_review_comment"):
-        target = payload.get("comment") or {}
-        kind = "comment" if event_type == "issue_comment" else "inline_comment"
-        source = (
-            "pr.comments" if (payload.get("issue") or {}).get("pull_request") else "issue.comments"
-        )
-    elif event_type == "pull_request_review":
-        target, kind, source = payload.get("review") or {}, "review", "pr.reviews"
-    elif event_type in ("issues", "pull_request"):
-        target = payload.get("issue" if event_type == "issues" else "pull_request") or {}
-        kind, source = (
-            "description",
-            "issue.description" if event_type == "issues" else "pr.description",
-        )
-    elif event_type in ("check_run", "status"):
-        target, kind = (
-            payload.get("check_run") or payload,
-            "check" if event_type == "check_run" else "status",
-        )
-    else:
-        return []
+@dataclass(frozen=True)
+class ConsoleObservation:
+    repo: str
+    issue_number: int | None
+    pull_numbers: frozenset[int]
+    sha: str | None
+    ci_source: str | None
+    versions: tuple[Observation, ...]
+
+
+def console_observation(
+    repo: str, event_type: str, action: str, target: dict, number: int | None, on_pr: bool,
+    sha: str | None, pulls: list[dict], sender: str, attributes: dict[str, dict],
+) -> ConsoleObservation:
+    """Preserve explicit versions even when no workflow consumer accepts the actor."""
+    if type(number) is not int or number <= 0:
+        number = None
+    numbers = {p["number"] for p in pulls if type(p.get("number")) is int and p["number"] > 0}
+    if on_pr and number is not None:
+        numbers.add(number)
+    ci_source = {"check_run": "pr.check_runs", "check_suite": "pr.check_runs", "status": "pr.statuses"}.get(event_type)
+    version = _webhook_version(repo, event_type, action, target, on_pr, sender, attributes)
+    return ConsoleObservation(repo, None if on_pr else number, frozenset(numbers), sha, ci_source,
+                              (version,) if version else ())
+
+
+def _webhook_version(
+    repo: str, event_type: str, action: str, target: dict, on_pr: bool, sender: str, attributes: dict[str, dict],
+) -> Observation | None:
+    match event_type:
+        case "issue_comment" | "pull_request_review_comment":
+            kind = "comment" if event_type == "issue_comment" else "inline_comment"
+            source = "pr.comments" if on_pr else "issue.comments"
+        case "pull_request_review":
+            kind, source = "review", "pr.reviews"
+        case "issues" | "pull_request":
+            kind, source = "description", "issue.description" if event_type == "issues" else "pr.description"
+        case "check_run" | "status":
+            kind, source = "check" if event_type == "check_run" else "status", "webhook"
+        case _:
+            return None
     if (
         action != "deleted"
         and kind in ("comment", "inline_comment", "review", "description")
         and "body" not in target
     ):
-        return []
+        return None
     try:
         item = _object(repo, source, kind, target)
     except (ValueError, TypeError, KeyError):
-        return []
+        return None
     if action == "deleted":
         # GitHub IDs cannot be resurrected. Keep its remote timestamp, with a separate
         # collection timestamp; a repeated delete delivery remains idempotent.
@@ -683,16 +696,15 @@ def webhook_observations(event_type: str, payload: dict) -> list[Observation]:
             }
         )
     if event_type in ("issues", "pull_request") and action not in ("edited", "opened", "deleted"):
-        actor = (payload.get("sender") or {}).get("login") or "deleted-user"
+        actor = sender or "deleted-user"
         meta: dict[str, str | int | bool | None] = {
             **item.metadata,
             "action": str(action),
             "actor": actor,
         }
-        for field in ("label", "assignee", "requested_reviewer", "requested_team"):
-            value = payload.get(field) or {}
+        for field, value in attributes.items():
             meta[field] = value.get("login") or value.get("name") or value.get("slug")
         # The canonical timeline source owns the action's event identity. Preserve the
         # observed payload on its resource version, not a second delivery-shaped event.
         item = item.model_copy(update={"metadata": meta})
-    return [item]
+    return item

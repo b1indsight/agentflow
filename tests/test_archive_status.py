@@ -19,6 +19,7 @@ from app.contracts.result_models import CommentEffect, EffectState, LabelEffect,
 from app.controler.workflow.archive import archive_effects, archive_progress
 from app.domain.models import Flow, FlowDelivery, FlowState, JobState
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Issue, PullRequest, Repository
+from app.github.events import normalize_webhook
 from app.github.threads import list_review_threads
 from app.persistence.results import ResultStore
 from app.persistence.store import Store
@@ -149,8 +150,8 @@ async def test_merge_notice_survives_permission_failure_without_worker(
             raise RuntimeError("optional plugin failed")
 
     service.plugins.register(BrokenPlugin())
-    service.on_merged(merge_flow, "merge", merge_payload(merge_flow))
-    service.on_merged(merge_flow, "merge", merge_payload(merge_flow))
+    service.on_merged(merge_flow, normalize_webhook("pull_request", "merge", merge_payload(merge_flow)))
+    service.on_merged(merge_flow, normalize_webhook("pull_request", "merge", merge_payload(merge_flow)))
     assert observed == [FlowState.ARCHIVED]
     job = store.jobs.list_jobs(merge_flow.id)[-1]
     github = ArchiveGitHub()

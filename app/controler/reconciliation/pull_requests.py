@@ -10,6 +10,7 @@ from loguru import logger
 from app.controler.tasks import drain_bounded
 from app.controler.workflow.lifecycle import (
     close_delivery,
+    merge_observation,
     pause_delivery,
     prove_reopen,
     record_merge,
@@ -163,10 +164,7 @@ class Reconciler:
                 if remote.merged:
                     if remote.state != "closed":
                         raise ValueError("merged PR is not closed")
-                    merge = PullRequestMerge.model_validate({
-                        "number": remote.number, "merged": True, "merged_at": remote.merged_at,
-                        "merge_commit_sha": remote.merge_commit_sha,
-                    })
+                    merge = merge_observation(remote)
                     merged = record_merge(tx, fresh, current, merge, origin="reconciliation")
                     if historical:
                         return  # Merge evidence belongs to A; B owns the active scheduling row.

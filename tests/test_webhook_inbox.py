@@ -17,6 +17,7 @@ from app.controler.events.webhooks import WebhookConsumer
 from app.controler.workflow.service import ControlService
 from app.domain.models import DeliveryState, FlowState
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
+from app.github.events import Audit
 from app.persistence.metrics import read_snapshot
 from app.persistence.store import Store
 from app.persistence.webhooks import DeliveryConflict, WebhookStore
@@ -337,7 +338,7 @@ def test_receipt_expiration_keeps_only_business_registrations(store, postgresql_
     # must suppress business processing if GitHub redelivers after receipt expiry.
     now = store.now()
     store._db._clock = lambda: now
-    assert store.webhooks.record_event("registered", "issues", None, payload())
+    assert store.webhooks.reserve(Audit("registered", "issues", payload()), None)
     assert not store.webhooks.list() and store.webhooks.claim() is None
     assert not any(s.family == "inbox" for s in read_snapshot(postgresql_url).samples)
     receive(store.webhooks, "ignored")
@@ -531,3 +532,22 @@ def test_retry_cannot_be_overtaken_by_cancellation(store, monkeypatch):
     sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.now(),))
     assert consumer(store).sweep() == 2
     assert store.flows.get_active_flow('owner/repo', 7) is None
+
+
+def test_bot_comment_still_reaches_console_without_changing_workflow(store, review_flow):
+    from app.persistence.activity import ActivityStore
+
+    body = {
+        "action": "created", "repository": {"full_name": review_flow.repo},
+        "issue": {"number": 17, "pull_request": {}},
+        "sender": {"login": "build[bot]", "type": "Bot"},
+        "comment": {"id": 971, "body": "/flow stop", "created_at": review_flow.created_at.isoformat(),
+                    "user": {"login": "build[bot]", "type": "Bot"}},
+    }
+    store.webhooks.receive("bot", "issue_comment", body, "digest")
+    assert consumer(store).sweep() == 1
+    assert not store.webhooks.event_seen("bot")
+    assert store.flows.get_flow(review_flow.id) == review_flow
+    assert store.reviews.pending(review_flow.id) == []
+    versions = ActivityStore(store.database).page(review_flow.id).items
+    assert any(item.key.endswith(":comment:971") and item.source == "pr.comments" for item in versions)

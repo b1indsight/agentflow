@@ -15,6 +15,7 @@ from app.contracts.receipts import ResultInbox, decode_result_inbox, stop_receip
 from app.domain.delivery_models import OpenedDelivery
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
+from app.github.events import Audit
 from app.persistence.console import ConsoleStore
 from app.persistence.store import Store
 from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec, sql_one
@@ -244,7 +245,7 @@ def test_persisted_timestamps_follow_the_injected_clock(postgresql_url):
 
         now += timedelta(seconds=10)
         store.attempts.update_attempt(attempt)
-        store.webhooks.record_event("clock-event", "issues", flow.id, {})
+        store.webhooks.reserve(Audit("clock-event", "issues", {}), flow.id)
         event = sql_one(store, 
             "SELECT recorded_at FROM events WHERE delivery_id='clock-event'"
         )
@@ -833,8 +834,8 @@ def test_concurrent_stores_reserve_a_delivery_once(
         with ThreadPoolExecutor(max_workers=2) as executor:
             recorded = list(
                 executor.map(
-                    lambda current: current.webhooks.record_event(
-                        "shared-delivery", "issues", None, {"action": "labeled"}
+                    lambda current: current.webhooks.reserve(
+                        Audit("shared-delivery", "issues", {"action": "labeled"}), None
                     ),
                     (store, other),
                 )

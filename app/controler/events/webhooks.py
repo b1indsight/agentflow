@@ -15,19 +15,18 @@ from app.controler.events.consumer import Callbacks, consume, cycle
 from app.controler.events.router import EventRouter
 from app.controler.workflow.service import ControlService
 from app.github import GitHubApp, GitHubError, retry_delay
+from app.github.events import GitHubEvent, Push, normalize_webhook
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.database import Database
 from app.persistence.webhooks import Webhook, WebhookStore
 from app.persistence.workers import SettingsStore, TextSetting
 
 
-def _updates_skill_source(payload: dict, database: Database) -> bool:
-    # Workers clone the default branch, regardless of which ref triggered a push.
-    repo = payload["repository"]
-    if payload.get("deleted") or payload.get("ref") != f"refs/heads/{repo['default_branch']}":
-        return False
-    configured = SettingsStore(database).get_value(TextSetting.SKILL_REPOSITORY)
-    return configured is not None and configured.casefold() == repo["full_name"].casefold()
+def _skill_sync(event: GitHubEvent, tx: Database, callbacks: Callbacks, request: Callable[[], None]) -> None:
+    if isinstance(event.fact, Push) and event.fact.default_branch_updated:
+        configured = SettingsStore(tx).get_value(TextSetting.SKILL_REPOSITORY)
+        if configured is not None and configured.casefold() == event.repository.casefold():
+            callbacks.append(request)
 
 
 class WebhookConsumer:
@@ -66,14 +65,14 @@ class WebhookConsumer:
                 database=tx,
             )
             router = EventRouter(service, self.settings, bot_login=bot_login, database=tx)
-            router.dispatch(
-                item.event_type,
-                item.delivery_id,
-                item.payload,
+            event = normalize_webhook(item.event_type, item.delivery_id, item.payload)
+            consumers: tuple[Callable[[GitHubEvent], None], ...] = (
+                router.dispatch,
+                partial(_skill_sync, tx=tx, callbacks=callbacks, request=self.request_skill_sync),
+                lambda event: ConsoleSyncStore(tx).observe_webhook(event.console),
             )
-            if item.event_type == "push" and _updates_skill_source(item.payload, tx):
-                callbacks.append(self.request_skill_sync)
-            ConsoleSyncStore(tx).observe_webhook(item.event_type, item.payload)
+            for consume_event in consumers:
+                consume_event(event)
             if not leased.complete(item):
                 raise RuntimeError("webhook claim changed")
             callbacks.append(lambda: logger.bind(event="webhook_applied", reason_code="ok",

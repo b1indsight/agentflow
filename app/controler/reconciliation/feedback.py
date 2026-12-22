@@ -8,6 +8,7 @@ from loguru import logger
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from app.controler.reconciliation.ci import queue_ci_revision
+from app.controler.review.feedback import discussion_update, ignored_feedback
 from app.controler.tasks import drain_bounded
 from app.domain.models import DeliveryState, JobKind, ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
@@ -28,6 +29,7 @@ from app.github import (
 )
 from app.github import threads as thread_api
 from app.github.checks import failed_check_ids
+from app.github.events import Actor, after_issue_cutoff
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore
 from app.persistence.reconciliation import FeedbackCheck, ReconcileStore
@@ -133,8 +135,9 @@ class FeedbackReconciler:
                 threads, following = await self._scan_threads(PullRequest(repo, number), check.cursor)
                 threads = threads.model_copy(update={"threads": tuple(thread.model_copy(update={
                     "comments": thread.comments.model_copy(update={"items": tuple(
-                        comment.model_copy(update={"is_bot": comment.is_bot
-                        or comment.author.casefold() == bot_login}) for comment in thread.comments.items),
+                        comment.model_copy(update={"is_bot": Actor(
+                            comment.author, comment.is_bot,
+                        ).automated(bot_login)}) for comment in thread.comments.items),
                     }),
                 }) for thread in threads.threads)})
                 diagnostic = "; ".join(threads.limitations) or (
@@ -171,7 +174,7 @@ class FeedbackReconciler:
                     if cutoff is not None:
                         current_ids = {
                             item.github_id for item in page.items
-                            if item.created_at is not None and item.created_at >= cutoff
+                            if after_issue_cutoff(item.created_at, cutoff)
                         }
                         if len(current_ids) < len(page.items):
                             diagnostic = "historical or undated Issue comments ignored"
@@ -245,16 +248,15 @@ class FeedbackReconciler:
     ) -> tuple[list[FeedbackUpdate], str | None]:
         updates, diagnostic = [], None
         for item in page.items:
-            if (item.author is None or item.is_bot or item.author.casefold() == self.github.bot_login.casefold()
-                    or item.state == "pending"):
+            if item.author is None or ignored_feedback(
+                Actor(item.author, item.is_bot), item.state, self.github.bot_login,
+            ):
                 continue
-            inert = item.body.strip().startswith("/flow")
-            if inert:
+            update = discussion_update(
+                ReviewItemKind.REVIEW_BODY if source == "reviews" else ReviewItemKind.CONVERSATION,
+                item.github_id, item.author, item.body, item.updated_at, item.state,
+            )
+            if update.inert:
                 diagnostic = "historical command ignored"
-            deleted = source == "reviews" and item.state in {"approved", "dismissed"}
-            updates.append(FeedbackUpdate(
-                kind=ReviewItemKind.REVIEW_BODY if source == "reviews" else ReviewItemKind.CONVERSATION,
-                github_id=item.github_id, author=item.author, body="" if deleted else item.body,
-                updated_at=item.updated_at, deleted=deleted, inert=inert,
-            ))
+            updates.append(update)
         return updates, diagnostic

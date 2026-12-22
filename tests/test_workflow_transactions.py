@@ -14,6 +14,7 @@ from app.domain import models
 from app.domain.flow_policy import FlowEvent
 from app.domain.review_models import FeedbackUpdate
 from app.github import GitHubError, GitHubErrorKind
+from app.github.events import normalize_webhook
 from app.persistence.database import Database
 from app.persistence.flows import FlowQuotaExceeded, FlowQuotaIsolationError
 from app.persistence.jobs import JobStore
@@ -422,7 +423,7 @@ def bound_review_flow(store: Store):
 def accepted_coding(store: Store, *, receive: bool = True, started: bool = True):
     """A remote coding assignment for worker journal/stop recovery tests."""
     flow = bound_review_flow(store)
-    store.reviews.ingest(flow.id, "coding-review", "pull_request_review", {}, FeedbackUpdate(
+    store.reviews.ingest(flow.id, normalize_webhook("pull_request_review", "coding-review", {}), FeedbackUpdate(
         kind=models.ReviewItemKind.REVIEW_BODY, github_id=101, author="alice", body="Fix the bound",
         updated_at=store.now(), signal="request_changes", submitted=True,
     ), settle_seconds=0, submit_grace_seconds=0)

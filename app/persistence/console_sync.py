@@ -8,16 +8,11 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
 from app.contracts.conversation import SessionHistory
-from app.github.console import Observation, webhook_observations
+from app.github.console import ConsoleObservation, Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database, Repository
 
 _WORKER_AVAILABILITY = ("no_worker", "no_session", "not_found", "unsupported")
-_CI_SOURCE_BY_EVENT = {
-    "check_run": "pr.check_runs",
-    "check_suite": "pr.check_runs",
-    "status": "pr.statuses",
-}
 
 
 def _enqueue_sources(tx: Database, flow_id: int, sources: Sequence[str], now: datetime) -> None:
@@ -257,27 +252,12 @@ class ConsoleSyncStore(Repository):
                  claim.flow_id, claim.source, claim.claim_token),
             )
 
-    def observe_webhook(self, event_type: str, payload: dict) -> None:
+    def observe_webhook(self, observation: ConsoleObservation | None) -> None:
         """Archive explicit observed versions inside the webhook's business transaction."""
-        repo = payload.get("repository", {}).get("full_name")
-        if not isinstance(repo, str):
+        if observation is None:
             return
-        issue = payload.get("issue") or payload.get("pull_request") or {}
-        number = issue.get("number")
-        if type(number) is not int or number <= 0:
-            number = None
-        is_pr = event_type.startswith("pull_request") or "pull_request" in issue
-        issue_number = None if is_pr else number
-        check = payload.get("check_run") or payload.get("check_suite") or {}
-        sha = check.get("head_sha") or payload.get("sha")
-        pull_numbers = {
-            p["number"] for p in check.get("pull_requests", [])
-            if type(p.get("number")) is int and p["number"] > 0
-        }
-        if is_pr and number is not None:
-            pull_numbers.add(number)
-        observations = webhook_observations(event_type, payload)
-        ci_source = _CI_SOURCE_BY_EVENT.get(event_type)
+        repo, issue_number, pull_numbers = observation.repo, observation.issue_number, observation.pull_numbers
+        sha, ci_source, observations = observation.sha, observation.ci_source, observation.versions
         with self._db.transaction() as tx:
             flows = tx.all(
                 "SELECT f.id,a.id AS attempt_id,a.delivery_pr_number AS pr_number FROM flows f"

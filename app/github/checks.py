@@ -22,8 +22,17 @@ query($owner:String!,$name:String!,$number:Int!,$cursor:String){
 """
 
 
-FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"}
+FAILED_CONCLUSIONS = {"FAILURE", "CANCELLED", "TIMED_OUT", "STARTUP_FAILURE", "ACTION_REQUIRED"}
 FAILED_STATUSES = {"FAILURE", "ERROR"}
+
+
+def failed_check(status: str | None, conclusion: str | None) -> bool:
+    """A webhook action and a GraphQL run status both identify completion."""
+    return (status or "").upper() == "COMPLETED" and (conclusion or "").upper() in FAILED_CONCLUSIONS
+
+
+def failed_status(state: str | None) -> bool:
+    return (state or "").upper() in FAILED_STATUSES
 
 
 async def failed_check_ids(pr: PullRequest, branch: str) -> tuple[str, list[str]] | None:
@@ -54,8 +63,7 @@ async def failed_check_ids(pr: PullRequest, branch: str) -> tuple[str, list[str]
                 return None
             contexts = rollup["contexts"]
             for item in contexts["nodes"]:
-                if ((item.get("status") == "COMPLETED" and item.get("conclusion") in FAILED_CONCLUSIONS)
-                        or item.get("state") in FAILED_STATUSES):
+                if failed_check(item.get("status"), item.get("conclusion")) or failed_status(item.get("state")):
                     failures.append(item["id"])
             cursor = next_cursor(contexts, cursor)
             if cursor is None:

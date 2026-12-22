@@ -66,7 +66,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 以 Issue 标签通知为例。[HTTP 入口 `webhook`](../../app/controler/http/api.py)检查原始请求体的签名、投递编号、事件名和 JSON 格式，把这次投递的编号、类型、正文及内容摘要交给 [`ServerRuntime.receive_webhook`](../../app/controler/runtime.py)。它等待 `WebhookStore.receive` 提交收件记录，再唤醒消费者。相同编号和内容重复到达不会重新启动处理；同一编号配上不同内容会被拒绝。数据库无法接收时返回 503，不向 GitHub 假报 202。[收件契约](../../app/persistence/webhooks.py)
 
-接下来是**另一笔事务**。[`WebhookConsumer.sweep`](../../app/controler/events/webhooks.py)领取一条待处理记录，把事务绑定的服务交给 `EventRouter.dispatch(event_type, delivery_id, payload)`。只有认出符合条件的触发动作，才会进入创建任务的路径；路由成功与标记收件已处理一起提交。异常会回滚业务写入，由收件箱记录失败。唤醒 worker 的通知在提交之后发送，即使这次通知没送到，已经排队的 Job 仍在。[事务回滚测试](../../tests/test_webhook_inbox.py)
+接下来是**另一笔事务**。[`WebhookConsumer.sweep`](../../app/controler/events/webhooks.py)领取一条待处理记录，由 [GitHub 适配器](../../app/github/events.py) 生成类型化事件，再依次调用事务绑定的 `EventRouter.dispatch(event)`、Skill 同步登记和控制台观测。只有认出符合条件的触发动作，才会进入创建任务的路径；路由成功与标记收件已处理一起提交。异常会回滚业务写入，由收件箱记录失败。唤醒 worker 的通知在提交之后发送，即使这次通知没送到，已经排队的 Job 仍在。[事务回滚测试](../../tests/test_webhook_inbox.py)
 
 创建本身还有一层约束。[`ControlService.create_flow`](../../app/controler/workflow/service.py)接收仓库、安装身份，以及 Issue 编号或任务正文。在同一个事务中，[`FlowStore.create_flow`](../../app/persistence/flows.py)创建 Flow、首次 Attempt 及创建事实，随后 `JobStore.enqueue_job` 放入首轮工作。函数返回 `Flow`，不是执行结果；若该 Issue 已经有活跃 Flow，服务返回 `None`。读者在浏览器里再创建同一 Issue 时，[控制台入口](../../app/controler/http/console.py)会把这个返回值变成冲突，而不是再新增一张卡片。
 

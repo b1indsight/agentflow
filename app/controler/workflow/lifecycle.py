@@ -23,6 +23,7 @@ from app.domain.models import (
 )
 from app.github import Installation, PullRequest, PullRequestMerge, Repository
 from app.github import repositories as repo_api
+from app.github.events import PullChange
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
@@ -92,7 +93,7 @@ def adopt_created_pull_request(
         archived = False
         if remote.merged:
             archived = record_merge(
-                tx, flow, current, _merge_observation(remote), origin="delivery_recovery",
+                tx, flow, current, merge_observation(remote), origin="delivery_recovery",
             )
         elif cancelled:
             current.state = DeliveryState.CLOSED if remote.state == "closed" else DeliveryState.OPEN
@@ -109,10 +110,9 @@ def adopt_created_pull_request(
         emit_hook(plugins, "on_archived", flow=flow)
 
 
-def _merge_observation(remote: PullRequest) -> PullRequestMerge:
-    assert remote.merged_at is not None and remote.merge_commit_sha is not None
-    return PullRequestMerge(number=remote.number, merged=True, merged_at=remote.merged_at,
-                            merge_commit_sha=remote.merge_commit_sha)
+def merge_observation(remote: PullRequest | PullChange) -> PullRequestMerge:
+    """Require the same affirmative merge evidence for delivery recovery, polling and webhooks."""
+    return PullRequestMerge.model_validate(remote, from_attributes=True)
 
 
 def pause_delivery(

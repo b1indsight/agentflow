@@ -12,6 +12,7 @@ from app.controler.reconciliation.feedback import FeedbackReconciler, ThreadScan
 from app.domain import models
 from app.domain.flow_policy import FlowEvent
 from app.github import threads as thread_api
+from app.github.events import normalize_webhook
 from app.persistence.reconciliation import ReconcileStore
 from app.persistence.store import Store
 from tests import github as github_fakes
@@ -417,13 +418,13 @@ async def test_resumed_attempt_rejects_old_issue_comments_even_if_first_seen_or_
             allowlist={"alice"}, settle_seconds=75, submit_grace_seconds=15,
         ), bot_login="agentflow[bot]", database=store.database)
         for i, timestamp in enumerate(created):
-            router.dispatch("issue_comment", f"round-comment-{i}", {
+            router.dispatch(normalize_webhook("issue_comment", f"round-comment-{i}", {
                 "repository": {"full_name": review_flow.repo}, "issue": {"number": review_flow.issue_number},
                 "sender": {"login": "alice"}, "action": "edited",
                 "comment": {"id": 101 + i, "user": {"login": "alice"}, "body": "newly observed",
                             "created_at": timestamp.isoformat() if timestamp else None,
                             "updated_at": clock.now.isoformat()},
-            })
+            }))
             assert store.webhooks.event_seen(f"round-comment-{i}")
     assert [item.github_id for item in store.reviews.pending(review_flow.id)] == [104]
     clock.now += timedelta(seconds=76)

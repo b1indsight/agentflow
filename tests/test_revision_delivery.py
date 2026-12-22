@@ -23,6 +23,7 @@ from app.controler.workflow.revisions import revision_mismatch
 from app.domain import models
 from app.domain.review_models import FeedbackUpdate
 from app.github import repositories as repo_api
+from app.github.events import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.state.execution import ExecutionState
@@ -489,7 +490,7 @@ async def revision_control(store, completed_open_initial, revision_feedback, req
         if purpose == "answer":
             update = update.model_copy(update={"signal": "discussion"})
         assert store.reviews.ingest(
-            flow.id, f"review-{index}", "pull_request_review_comment", {}, update,
+            flow.id, normalize_webhook("pull_request_review_comment", f"review-{index}", {}), update,
             settle_seconds=0, submit_grace_seconds=0,
         )
     batch, = store.reviews.claim_due()

@@ -11,6 +11,7 @@ from app.contracts.result_models import EffectState, LabelEffect, ResolveEffect,
 from app.domain import models
 from app.domain.review_models import FeedbackUpdate
 from app.github import threads as thread_api
+from app.github.events import normalize_webhook
 from app.persistence.jobs import JobStore
 from tests.flow_fixtures import sql_exec
 from tests.github import NATIVE_THREAD_REFETCH, record_call
@@ -99,10 +100,12 @@ async def thread_revision(store, request, thread_resources, delivered_revision_f
         update = FeedbackUpdate(kind=models.ReviewItemKind.INLINE, github_id=comment.github_id,
             author=comment.author, body=comment.body, updated_at=comment.updated_at,
             signal="request_changes", submitted=True)
-        store.reviews.ingest(flow.id, f"inline-{comment.github_id}", "pull_request_review_comment", {}, update,
+        store.reviews.ingest(flow.id,
+            normalize_webhook("pull_request_review_comment", f"inline-{comment.github_id}", {}),
+            update,
                              settle_seconds=0, submit_grace_seconds=0)
     if mode == "namespace":
-        store.reviews.ingest(flow.id, "review-body", "pull_request_review", {}, update.model_copy(
+        store.reviews.ingest(flow.id, normalize_webhook("pull_request_review", "review-body", {}), update.model_copy(
             update={"kind": models.ReviewItemKind.REVIEW_BODY}), settle_seconds=0, submit_grace_seconds=0)
     if mode == "incomplete":
         github.thread = github.thread.model_copy(update={"complete": False})
@@ -276,7 +279,7 @@ async def test_discovered_feedback_and_late_webhook_share_one_version(store, thr
     await subject.results.apply(job.id)
     update = FeedbackUpdate(kind=models.ReviewItemKind.INLINE, github_id=2, author=new.author,
         body=new.body, updated_at=new.updated_at, path="app.py")
-    assert not store.reviews.ingest(flow.id, "late-webhook", "pull_request_review_comment", {}, update,
+    assert not store.reviews.ingest(flow.id, normalize_webhook("pull_request_review_comment", "late-webhook", {}), update,
                                     settle_seconds=0, submit_grace_seconds=0)
     queued = settle(store)
     assert len(queued) == 1
@@ -287,8 +290,9 @@ async def test_webhook_edit_blocks_resolve_even_if_remote_read_lags(store, threa
     flow, job, github, subject = thread_revision
     update = FeedbackUpdate(kind=models.ReviewItemKind.INLINE, github_id=1, author="alice",
         body="A new requirement", updated_at=human().updated_at)
-    store.reviews.ingest(flow.id, "edit", "pull_request_review_comment",
-        {"changes": {"body": {"from": human().body}}}, update,
+    store.reviews.ingest(flow.id,
+        normalize_webhook("pull_request_review_comment", "edit", {"changes": {"body": {"from": human().body}}}),
+        update,
         settle_seconds=0, submit_grace_seconds=0)
     await subject.results.apply(job.id)
     assert github.resolves == [] and github.review_requests == []
@@ -301,8 +305,9 @@ async def test_same_second_round_trip_keeps_the_latest_webhook_version(store, th
     # A reviewer edits A→B→A in one second; the remote query is still showing B.
     for delivery, previous, body in [("edit-b", original, "Intermediate"),
                                      ("edit-a", "Intermediate", original)]:
-        store.reviews.ingest(flow.id, delivery, "pull_request_review_comment",
-            {"changes": {"body": {"from": previous}}}, FeedbackUpdate(
+        store.reviews.ingest(flow.id,
+            normalize_webhook("pull_request_review_comment", delivery, {"changes": {"body": {"from": previous}}}),
+            FeedbackUpdate(
                 kind=models.ReviewItemKind.INLINE, github_id=1, author="alice",
                 body=body, updated_at=human().updated_at,
             ), settle_seconds=0, submit_grace_seconds=0)
@@ -349,7 +354,7 @@ async def test_new_feedback_during_notification_query_fences_dispatch(
 
     async def with_feedback(*args, **kwargs):
         # The old batch has already resolved its thread; a new question arrives during the last read.
-        store.reviews.ingest(flow.id, "new-question", "issue_comment", {}, FeedbackUpdate(
+        store.reviews.ingest(flow.id, normalize_webhook("issue_comment", "new-question", {}), FeedbackUpdate(
             kind=models.ReviewItemKind.CONVERSATION, github_id=2, author="alice",
             body="Please also check the edge case", updated_at=human().updated_at,
         ), settle_seconds=0, submit_grace_seconds=0)
@@ -371,8 +376,9 @@ async def test_dispatch_rechecks_input_arriving_during_head_read(store, thread_r
 
     async def edited(pr):
         if github.replies:
-            store.reviews.ingest(flow.id, "just-before-resolve", "pull_request_review_comment",
-                {"changes": {"body": {"from": human().body}}}, FeedbackUpdate(
+            store.reviews.ingest(flow.id,
+                normalize_webhook("pull_request_review_comment", "just-before-resolve", {"changes": {"body": {"from": human().body}}}),
+                FeedbackUpdate(
                     kind=models.ReviewItemKind.INLINE, github_id=1, author="alice",
                     body="Last moment edit", updated_at=human().updated_at,
                 ), settle_seconds=0, submit_grace_seconds=0)
@@ -410,7 +416,7 @@ async def test_next_revision_combines_valid_historical_coverage_on_the_same_pr(
     assert github.resolves == []
     new = human(3, reply_to_id=1, body="Decision made; finish the remaining change")
     github.thread = github.thread.model_copy(update={"comments": gh.Batch[gh.ReviewComment](items=(*github.thread.comments.items, new))})
-    store.reviews.ingest(flow.id, "decision", "pull_request_review_comment", {}, FeedbackUpdate(
+    store.reviews.ingest(flow.id, normalize_webhook("pull_request_review_comment", "decision", {}), FeedbackUpdate(
         kind=models.ReviewItemKind.INLINE, github_id=3, author=new.author, body=new.body,
         updated_at=new.updated_at, signal="request_changes", submitted=True,
     ), settle_seconds=0, submit_grace_seconds=0)

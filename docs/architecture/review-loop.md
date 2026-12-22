@@ -42,6 +42,10 @@ worker 交回结构化结果后，control 仍会核验交付、保存摘要及�
 
 ## 先确认控制端收到了哪个版本
 
+[共享判定](../../app/controler/review/feedback.py)过滤机器人和未提交的评审，批准或撤销会清空对应反馈。只有实时投递能证明发送者与作者一致且得到授权。补扫遇到历史命令时仅记录惰性版本。PR 合并通过[生命周期模块](../../app/controler/workflow/lifecycle.py)校验编号、合并时间和提交，重开仍需远端证明。
+
+[检查读取器](../../app/github/checks.py)和实时提示共用失败判定。对账读取同仓同分支的打开 PR，跨页换头时丢弃本轮结果。成功汇总跳过修复。已完成检查的 `CANCELLED` 与 `TIMED_OUT` 都算失败，无法从结论区分手动取消和超时。[调度](../../app/controler/reconciliation/ci.py)在锁内按 Attempt、SHA 和检查 ID 排除已报告项。等待输入、评审批次或停止操作阻塞时由后续轮次重新判断。
+
 [Webhook](github-app.md)提供及时通知，[后台对账](../../app/controler/reconciliation/feedback.py)补读遗漏的评论、评审和线程。慢速读取到的旧页面不能覆盖后来收到的编辑或删除。线程下的评论有独立游标，扫描没有完成时要保留进度。
 
 ### B.1 反馈版本与合批截止时间

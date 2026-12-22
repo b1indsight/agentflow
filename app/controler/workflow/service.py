@@ -27,6 +27,7 @@ from app.controler.workflow.creation import FlowService
 from app.controler.workflow.lifecycle import (
     close_delivery,
     finalize_flow,
+    merge_observation,
     record_merge,
     validate_conclusion,
 )
@@ -46,6 +47,7 @@ from app.domain.models import (
     WorkerView,
 )
 from app.github import PullRequestMerge
+from app.github.events import GitHubEvent, PullChange
 from app.persistence.activity import ActivityStore, AgentInputStore
 from app.persistence.assignments import AssignmentStore
 from app.persistence.console_sync import ConsoleSyncStore
@@ -253,52 +255,53 @@ class ControlService:
                 )
         return resumed
 
-    def on_closed(self, flow: Flow, delivery_id: str, payload: dict) -> None:
+    def on_closed(self, flow: Flow, event: GitHubEvent) -> None:
         """An authenticated unmerged close retires current work in the event transaction."""
         with self.flows.locked(flow.id) as context:
             tx, fresh = context.database, context.flow
             delivery = AttemptStore(tx).get_delivery(flow.id)
-            remote = payload.get("pull_request") or {}
+            remote = event.fact
             if (
                 fresh is None
                 or fresh.history_only
                 or fresh.current_attempt_id != flow.current_attempt_id
                 or delivery is None
-                or delivery.pr_number != remote.get("number")
+                or not isinstance(remote, PullChange)
+                or delivery.pr_number != remote.number
                 or fresh.installation_id is None
-                or (payload.get("installation") or {}).get("id") != fresh.installation_id
-                or (payload.get("repository") or {}).get("full_name") != fresh.repo
-                or payload.get("action") != "closed"
-                or remote.get("merged") is not False
+                or event.installation_id != fresh.installation_id
+                or event.repo != fresh.repo
+                or event.action != "closed"
+                or remote.merged is not False
             ):
                 return
-            if not WebhookStore(tx).record_event(
-                delivery_id, "pull_request", flow.id, payload
-            ):
+            if not WebhookStore(tx).reserve(event.audit, flow.id):
                 return
             fresh = close_delivery(tx, fresh, delivery)
         self.notify_flow_state(fresh)
 
-    def on_merged(self, flow: Flow, delivery_id: str, payload: dict) -> None:
+    def on_merged(self, flow: Flow, event: GitHubEvent) -> None:
         """Commit the webhook reservation, merge fact and retirement of old work together."""
-        merge = PullRequestMerge.model_validate(payload["pull_request"])
+        if not isinstance(event.fact, PullChange):
+            raise TypeError("expected pull request")
+        merge = merge_observation(event.fact)
         with self.flows.locked(flow.id) as context:
             tx = context.database
             fresh = context.flow
             if (
                 fresh is None
                 or fresh.history_only
-                or payload.get("action") != "closed"
-                or (payload.get("repository") or {}).get("full_name") != fresh.repo
+                or event.action != "closed"
+                or event.repo != fresh.repo
                 or fresh.installation_id is None
-                or (payload.get("installation") or {}).get("id") != fresh.installation_id
+                or event.installation_id != fresh.installation_id
             ):
                 logger.warning("merge identity does not match flow {}", flow.id)
                 return
             delivery = AttemptStore(tx).get_delivery_by_pr(fresh.repo, merge.number)
             if delivery is None or delivery.flow_id != fresh.id:
                 return
-            if not WebhookStore(tx).record_event(delivery_id, "pull_request", fresh.id, payload):
+            if not WebhookStore(tx).reserve(event.audit, fresh.id):
                 return
             first_merge = record_merge(tx, fresh, delivery, merge, origin="webhook")
         if first_merge:

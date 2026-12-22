@@ -10,6 +10,7 @@ from psycopg import sql
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
+from app.github.events import Audit
 from app.persistence.leases import LeaseStore
 
 
@@ -136,14 +137,12 @@ class WebhookStore(LeaseStore):
             "SELECT 1 FROM events WHERE delivery_id=%s AND recorded_at IS NOT NULL", (delivery_id,),
         )
 
-    def record_event(
-        self, delivery_id: str, event_type: str, flow_id: int | None, payload: dict
-    ) -> bool:
+    def reserve(self, audit: Audit, flow_id: int | None) -> bool:
         """Atomically reserve a delivery and report whether this caller won."""
         return self._db.exists(
             "INSERT INTO events(delivery_id, event_type, flow_id, payload, recorded_at)"
             " VALUES (%s,%s,%s,%s,%s) ON CONFLICT (delivery_id) DO UPDATE"
             " SET recorded_at=excluded.recorded_at,flow_id=excluded.flow_id WHERE events.recorded_at IS NULL"
             " RETURNING delivery_id",
-            (delivery_id, event_type, flow_id, Jsonb(payload), self._db.now()),
+            (audit.delivery_id, audit.event_type, flow_id, Jsonb(audit.payload), self._db.now()),
         )

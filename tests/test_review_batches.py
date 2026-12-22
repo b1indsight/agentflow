@@ -15,6 +15,7 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.judge_models import JudgeDecision
 from app.domain.review_models import BatchState, FeedbackUpdate, ReviewBatch
 from app.github import PullRequest
+from app.github.events import normalize_webhook
 from app.persistence.jobs import JobStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.store import Store
@@ -37,9 +38,7 @@ def feedback(clock, github_id=101, **changes):
 def ingest(store, flow, update, delivery="delivery-1"):
     return store.reviews.ingest(
         flow.id,
-        delivery,
-        "pull_request_review_comment",
-        {},
+        normalize_webhook("pull_request_review_comment", delivery, {}),
         update,
         settle_seconds=75,
         submit_grace_seconds=15,
@@ -185,9 +184,7 @@ def test_same_second_edit_uses_the_github_predecessor_to_order_versions(store, r
     update = feedback(clock, body="Use a strict bound.")
     assert store.reviews.ingest(
         review_flow.id,
-        "same-second-edit",
-        "pull_request_review_comment",
-        {"changes": {"body": {"from": "Add a bound."}}},
+        normalize_webhook("pull_request_review_comment", "same-second-edit", {"changes": {"body": {"from": "Add a bound."}}}),
         update,
         settle_seconds=75,
         submit_grace_seconds=15,
@@ -297,12 +294,14 @@ def review_router(service, store):
     ("pull_request_review", "changes_requested", "submitted", "outsider", "discussion"),
     ("pull_request_review", "changes_requested", "edited", "alice", "discussion"),
     ("pull_request_review", "approved", "submitted", "alice", None),
+    ("pull_request_review", "PENDING", "submitted", "alice", None),
+    ("pull_request_review", "DISMISSED", "edited", "alice", None),
     ("pull_request_review", "changes_requested", "dismissed", "alice", None),
 ])
 def test_review_dispatch(store, review_flow, clock, review_router, event, state, action, sender, expected):
     # Even an allowlisted author's direct mention still needs Judge.
     body = "@agentflow[bot] add a bound" if state == "commented" else "Add a bound."
-    review_router.dispatch(event, "review", {
+    review_router.dispatch(normalize_webhook(event, "review", {
         "action": action, "repository": {"full_name": "owner/repo"},
         ("issue" if event == "issue_comment" else "pull_request"): {"number": 17},
         "sender": {"login": sender, "type": "User"},
@@ -310,7 +309,7 @@ def test_review_dispatch(store, review_flow, clock, review_router, event, state,
             "id": 101, "body": body, "state": state,
             "user": {"login": sender}, "updated_at": clock.now.isoformat(),
         },
-    })
+    }))
     jobs = claim(store, clock)
     assert [j.trigger if isinstance(j, ReviewBatch) else j.kind for j in jobs] == ([] if expected is None else [expected])
     if state == "commented":
@@ -486,12 +485,12 @@ async def test_approval_invalidates_body_without_waking_waiting_feedback(
     batch = batch_for(store, claim(store, clock)[0])
     store.reviews.complete(batch.id, BatchState.WAITING, [])
     # Both a fresh approval and approval of an existing review must leave discussion asleep.
-    review_router.dispatch("pull_request_review", "approval", {
+    review_router.dispatch(normalize_webhook("pull_request_review", "approval", {
         "action": "submitted", "repository": {"full_name": "owner/repo"},
         "pull_request": {"number": 17}, "sender": {"login": "alice"},
         "review": {"id": approval_id, "state": "approved", "body": "Looks good",
                    "user": {"login": "alice"}, "updated_at": clock.now.isoformat()},
-    })
+    }))
     assert claim(store, clock) == []
     if approval_id == 101:
         assert all(f.kind is not models.ReviewItemKind.REVIEW_BODY for f in store.reviews.pending(review_flow.id))

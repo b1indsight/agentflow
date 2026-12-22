@@ -7,6 +7,7 @@ import pytest
 from app.controler.workflow.service import ControlService
 from app.domain.inference_models import InferenceMessage, InferenceSummary, InferenceTask
 from app.domain.models import ArchiveReason, DeliveryState, Flow, FlowState
+from app.github.events import normalize_webhook
 from app.persistence.activity import ActivityStore, InferenceNoticeStore
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.store import Store
@@ -107,24 +108,24 @@ def test_old_pr_webhooks_find_original_owner_but_issue_content_stays_shared(stor
         "comment": {"id": 101, "body": "old PR", "created_at": current.updated_at.isoformat()},
     }
     sql_exec(store, "UPDATE console_sync SET pending=FALSE WHERE flow_id=%s", (current.id,))
-    sync.observe_webhook("issue_comment", old_pr)
+    sync.observe_webhook(normalize_webhook("issue_comment", "observation", old_pr).console)
     assert sql_one(store, "SELECT 1 FROM console_sync WHERE flow_id=%s AND pending",
                               (current.id,)) is None
-    sync.observe_webhook("issue_comment", {
+    sync.observe_webhook(normalize_webhook("issue_comment", "observation", {
         **old_pr, "issue": {"number": 18, "pull_request": old_pr["issue"]["pull_request"]},
         "comment": {**old_pr["comment"], "id": 102, "body": "new PR"},
-    })
-    sync.observe_webhook("issue_comment", {
+    }).console)
+    sync.observe_webhook(normalize_webhook("issue_comment", "observation", {
         **old_pr, "issue": {"number": 7},
         "comment": {**old_pr["comment"], "id": 103, "body": "shared Issue"},
-    })
+    }).console)
     # A later edit keeps the same external identity and original round.
-    sync.observe_webhook("issue_comment", {
+    sync.observe_webhook(normalize_webhook("issue_comment", "observation", {
         **old_pr, "action": "edited", "comment": {
             **old_pr["comment"], "body": "old PR edited",
             "updated_at": (current.updated_at + timedelta(seconds=1)).isoformat(),
         },
-    })
+    }).console)
     old = {item.key: item for item in activity.page(flow.id).items}
     fresh = {item.key: item for item in activity.page(current.id).items}
     assert old["github:owner/repo:comment:101"].attempt_id == flow.current_attempt_id
@@ -152,11 +153,12 @@ def test_check_webhooks_only_refresh_current_head_ci(store):
         },
     }
     sql_exec(store, "UPDATE console_sync SET pending=FALSE")
-    sync.observe_webhook("check_run", payload)
+    sync.observe_webhook(normalize_webhook("check_run", "observation", payload).console)
     assert sync.claim() is None
     assert ActivityStore(store.database).page(flow.id).items == []
 
-    sync.observe_webhook("check_run", {**payload, "check_run": {**payload["check_run"], "head_sha": "a" * 40}})
+    payload["check_run"]["head_sha"] = "a" * 40
+    sync.observe_webhook(normalize_webhook("check_run", "current", payload).console)
     claimed = sync.claim()
     assert claimed is not None and claimed.source == "pr.check_runs"
     assert sync.claim() is None

@@ -17,6 +17,7 @@ from app.domain import models
 from app.domain.inference_models import InferenceCapability, InferenceFailure, InferenceOutput
 from app.domain.models import JobKind, JobState, TriageVerdict, Verdict
 from app.domain.review_models import BatchState, FeedbackUpdate
+from app.github.events import normalize_webhook
 from app.persistence.activity import InferenceNoticeStore
 from app.persistence.reviews import ReviewStore
 from tests.github import RecordingGitHub
@@ -251,7 +252,7 @@ async def test_revision_and_batch_transition_commit_together(
 async def test_judge_failure_then_ignore_keeps_cleanup_owner(store, completed_open_initial):
     # A provider failure must not release the checkout of a completed remote execution.
     flow, subject, _github, initial, _result = completed_open_initial
-    store.reviews.ingest(flow.id, "review", "pull_request_review_comment", {},
+    store.reviews.ingest(flow.id, normalize_webhook("pull_request_review_comment", "review", {}),
         FeedbackUpdate(kind=models.ReviewItemKind.INLINE, github_id=101, author="alice", body="Check",
                        updated_at=store.now()), settle_seconds=0, submit_grace_seconds=0)
     batch = store.reviews.claim_due()[0]

@@ -13,6 +13,7 @@ from app.controler.events.router import EventRouter
 from app.controler.workflow.service import ControlService
 from app.domain.models import ArchiveReason, DeliveryState, Flow, FlowState, JobKind, JobState
 from app.domain.review_models import BatchState
+from app.github.events import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
@@ -47,11 +48,11 @@ async def route_merge(store: Store, flow: Flow, event: str = "merge-1", payload=
         settings,
         bot_login="agentflow[bot]",
         database=store.database,
-    ).dispatch(
+    ).dispatch(normalize_webhook(
         "pull_request",
         event,
         payload if payload is not None else merge_payload(flow),
-    )
+    ))
 
 
 @pytest.fixture

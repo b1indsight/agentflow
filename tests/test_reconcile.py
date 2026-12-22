@@ -14,6 +14,7 @@ from app.controler.reconciliation.pull_requests import Reconciler
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
+from app.github.events import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
@@ -211,7 +212,7 @@ async def test_late_query_cannot_overwrite_a_changed_workflow(store, merge_flow,
         if change == "merged":
             ControlService(
                 database=store.database,
-            ).on_merged(merge_flow, "real-merge", merge_payload(merge_flow))
+            ).on_merged(merge_flow, normalize_webhook("pull_request", "real-merge", merge_payload(merge_flow)))
         elif change == "version":
             delivery = store.attempts.get_delivery(merge_flow.id)
             delivery.version += 1
