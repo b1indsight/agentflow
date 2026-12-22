@@ -4,23 +4,29 @@ from datetime import datetime
 
 from app.domain.models import ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
-from app.github.events import Actor, Feedback
+from app.github.feedback import Comment, InlineComment
 
 
-def ignored_feedback(author: Actor, state: str, app_login: str) -> bool:
-    return author.automated(app_login) or state == "pending"
+def ignored_feedback(comment: Comment, app_login: str) -> bool:
+    return comment.automated(app_login) or comment.state == "pending"
 
 
 def discussion_update(
-    kind: ReviewItemKind, github_id: int, author: str, body: str, updated_at: datetime, state: str,
-    *, action: str | None = None, authorized: bool = False, inline: Feedback | None = None,
+    kind: ReviewItemKind, comment: Comment, *, observed_at: datetime | None = None,
+    action: str | None = None, authorized: bool = False,
 ) -> FeedbackUpdate:
     """Only a live submission can authorize a strong signal. Polling never executes commands."""
+    updated_at = comment.updated_at or observed_at
+    if comment.github_id is None or updated_at is None:
+        raise ValueError("missing feedback identity or timestamp")
+    inline = comment if isinstance(comment, InlineComment) else None
+    state, body = comment.state, comment.body
     review = kind is ReviewItemKind.REVIEW_BODY
     deleted = action in {"deleted", "dismissed"} or (review and state in {"approved", "dismissed"})
     submitted = review and action == "submitted"
     return FeedbackUpdate(
-        kind=kind, github_id=github_id, author=author, body="" if deleted else body, updated_at=updated_at,
+        kind=kind, github_id=comment.github_id, author=comment.author or "unknown",
+        body="" if deleted else body, updated_at=updated_at,
         deleted=deleted, submitted=submitted, inert=action is None and body.strip().startswith("/flow"),
         signal="request_changes" if authorized and submitted and state == "changes_requested" else "discussion",
         path=inline.path if inline else None,

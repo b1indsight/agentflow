@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
-from app.github.feedback import FeedbackSource, RemoteFeedback
+from app.github.feedback import Comment, FeedbackSource, RemoteFeedback, graphql_comment_fields
 from app.github.pagination import next_cursor
 from app.github.repositories import Repository
 
@@ -178,12 +178,23 @@ def _code_excerpt(hunk: str, line: int | None, side: str | None) -> tuple[str, b
 
 
 def _object(
-    repo: str, source: str, kind: str, node: dict, *, parent: str | None = None
+    repo: str, source: str, kind: str, node: dict, *, parent: str | None = None,
+    comment: Comment | None = None,
 ) -> Observation:
     """Whitelist display facts; never archive SDK/auth/internal request envelopes."""
-    occurred = _date(node.get("created_at") or node.get("submitted_at") or node.get("started_at"))
-    updated = _date(node.get("updated_at") or node.get("completed_at") or occurred)
-    user = node.get("user") or node.get("actor") or node.get("author") or {}
+    if comment is not None:
+        occurred = _date(comment.created_at or node.get("created_at") or node.get("submitted_at"))
+        updated = _date(comment.updated_at or occurred)
+        author, body, url = comment.author, comment.body, comment.url
+        key = _key(repo, kind, {"node_id": comment.node_id, "id": comment.github_id})
+    else:
+        occurred = _date(node.get("created_at") or node.get("submitted_at") or node.get("started_at"))
+        updated = _date(node.get("updated_at") or node.get("completed_at") or occurred)
+        user = node.get("user") or node.get("actor") or node.get("author") or {}
+        author = user.get("login")
+        body = node.get("body") or node.get("description") or ""
+        url = node.get("html_url") or node.get("target_url") or node.get("details_url")
+        key = _key(repo, kind, node)
     metadata: dict[str, str | int | bool | None] = {}
     for field in (
         "state",
@@ -228,8 +239,6 @@ def _object(
             code_characters=len(hunk),
             code_summary_truncated=truncated,
         )
-    author = user.get("login")
-    body = node.get("body") or node.get("description")
     if kind == "check":
         author = (node.get("app") or {}).get("name")
         output = node.get("output") or {}
@@ -237,7 +246,7 @@ def _object(
         metadata["workflow_name"] = node.get("workflow_name")
         metadata["workflow_name_reason"] = node.get("workflow_name_reason", "not_loaded")
     return Observation(
-        key=_key(repo, kind, node),
+        key=key,
         source=source,
         kind=kind,
         occurred_at=occurred,
@@ -249,7 +258,7 @@ def _object(
         or node.get("context")
         or "",
         body=body if isinstance(body, str) else "",
-        url=_url(node.get("html_url") or node.get("target_url") or node.get("details_url"), repo),
+        url=_url(url, repo),
         parent_key=parent,
         metadata=metadata,
     )
@@ -262,10 +271,8 @@ def discussion_observation(repo: str, source: FeedbackSource, item: RemoteFeedba
     review = source == "reviews"
     origin = {"issue_comments": "issue.comments", "pr_comments": "pr.comments", "reviews": "pr.reviews"}[source]
     return _object(repo, origin, "review" if review else "comment", {
-        "node_id": item.node_id, "html_url": item.url, "user": {"login": item.author},
-        "created_at": item.created_at, "updated_at": item.updated_at, "body": item.body,
         "state": item.state.upper() if review else None,
-    })
+    }, comment=item)
 
 
 def _cursor(scope: list, position: str) -> str:
@@ -356,13 +363,8 @@ async def _threads(
     items, children = [], []
     for node in nodes:
         if thread:
+            comment = Comment.model_validate(graphql_comment_fields(node, display=True))
             native_node = {
-                "id": node["id"],
-                "body": node["body"],
-                "created_at": node["createdAt"],
-                "updated_at": node["updatedAt"],
-                "html_url": node["url"],
-                "user": node.get("author"),
                 "path": node.get("path"),
                 "line": node.get("line"),
                 "original_line": node.get("originalLine"),
@@ -371,7 +373,7 @@ async def _threads(
                 "commit_id": node.get("commit", {}).get("oid"),
             }
             parent_key = f"github:{repo.full_name.casefold()}:thread:{thread}"
-            item = _object(repo.full_name, source, "inline_comment", native_node, parent=parent_key)
+            item = _object(repo.full_name, source, "inline_comment", native_node, parent=parent_key, comment=comment)
             if node.get("fullDatabaseId"):
                 children.append(f"inline.reactions:{node['fullDatabaseId']}")
         else:
@@ -436,16 +438,8 @@ async def _reviews(
             }
             item = _object(repo.full_name, source, "reaction", native_node)
         else:
-            native_node = {
-                "id": node["id"],
-                "body": node["body"],
-                "created_at": node["createdAt"],
-                "updated_at": node["updatedAt"],
-                "html_url": node["url"],
-                "user": node.get("author"),
-                "state": node["state"],
-            }
-            item = _object(repo.full_name, source, "review", native_node)
+            item = _object(repo.full_name, source, "review", {"state": node["state"]},
+                           comment=Comment.model_validate(graphql_comment_fields(node, display=True)))
             children.append(f"review.reactions:{node['id']}")
         items.append(item)
     return items, following, children
@@ -647,7 +641,8 @@ async def read_source(
                 ):
                     limitations.append("source_event_timestamp_unavailable")
                     continue
-                item = _object(repo.full_name, source, kind, node)
+                comment = Comment.from_rest(node) if kind == "comment" else None
+                item = _object(repo.full_name, source, kind, node, comment=comment)
                 items.append(item)
     if "reactions" in source:
         limitations.append("reaction_removals_have_no_webhook_or_revision_clock")
@@ -676,6 +671,7 @@ class ConsoleObservation:
 def console_observation(
     repo: str, event_type: str, action: str, target: dict, number: int | None, on_pr: bool,
     sha: str | None, pulls: list[dict], sender: str, attributes: dict[str, dict],
+    comment: Comment | None,
 ) -> ConsoleObservation:
     """Preserve explicit versions even when no workflow consumer accepts the actor."""
     if type(number) is not int or number <= 0:
@@ -684,13 +680,14 @@ def console_observation(
     if on_pr and number is not None:
         numbers.add(number)
     ci_source = {"check_run": "pr.check_runs", "check_suite": "pr.check_runs", "status": "pr.statuses"}.get(event_type)
-    version = _webhook_version(repo, event_type, action, target, on_pr, sender, attributes)
+    version = _webhook_version(repo, event_type, action, target, on_pr, sender, attributes, comment)
     return ConsoleObservation(repo, None if on_pr else number, frozenset(numbers), sha, ci_source,
                               (version,) if version else ())
 
 
 def _webhook_version(
     repo: str, event_type: str, action: str, target: dict, on_pr: bool, sender: str, attributes: dict[str, dict],
+    comment: Comment | None,
 ) -> Observation | None:
     match event_type:
         case "issue_comment" | "pull_request_review_comment":
@@ -711,7 +708,7 @@ def _webhook_version(
     ):
         return None
     try:
-        item = _object(repo, source, kind, target)
+        item = _object(repo, source, kind, target, comment=comment)
     except (ValueError, TypeError, KeyError):
         return None
     if action == "deleted":

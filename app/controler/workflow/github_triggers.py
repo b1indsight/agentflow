@@ -149,6 +149,7 @@ def feedback_trigger(ctx: ReceiptContext, fact: Feedback, event: GitHubEvent) ->
         return None
     if fact.number is None:
         raise ValueError("missing discussion number")
+    comment = fact.comment
     conversation = event.audit.event_type == "issue_comment"
     review = event.audit.event_type == "pull_request_review"
     flow = ctx.flows.get_flow_by_pr(event.repository, fact.number)
@@ -156,18 +157,18 @@ def feedback_trigger(ctx: ReceiptContext, fact: Feedback, event: GitHubEvent) ->
         flow = ctx.flows.get_active_flow(event.repository, fact.number)
     allowed = {"submitted", "edited", "dismissed"} if review else {"created", "edited", "deleted"}
     action = event.action
-    if flow is None or action not in allowed or ignored_feedback(fact.author, fact.state, ctx.bot_login):
+    if flow is None or action not in allowed or ignored_feedback(comment, ctx.bot_login):
         ctx.webhook_store.reserve(event.audit, flow.id if flow else None)
         return None
-    authorized = event.sender.login in ctx.settings.allowlist and event.sender.login == fact.author.login
-    if conversation and action == "created" and fact.body.strip() == "/flow stop":
+    authorized = event.sender.login in ctx.settings.allowlist and event.sender.login == comment.author
+    if conversation and action == "created" and comment.body.strip() == "/flow stop":
         if not ctx.webhook_store.reserve(event.audit, flow.id) or not authorized:
             return None
         cutoff = ctx.reviews.issue_comment_cutoff(flow) if fact.number == flow.issue_number else None
-        if after_issue_cutoff(fact.created_at, cutoff):
+        if after_issue_cutoff(comment.created_at, cutoff):
             ctx.service.cancel(flow)
         return None
-    if fact.github_id is None:
+    if comment.github_id is None:
         raise ValueError("missing feedback id")
     # Preserve versions only where the original action supplies information
     # a current page cannot recover (edit order, tombstone or submitted review).
@@ -181,8 +182,7 @@ def feedback_trigger(ctx: ReceiptContext, fact: Feedback, event: GitHubEvent) ->
         kind = (ReviewItemKind.CONVERSATION if conversation else
                 ReviewItemKind.REVIEW_BODY if review else ReviewItemKind.INLINE)
         update = discussion_update(
-            kind, fact.github_id, fact.author.login or "unknown", fact.body, fact.updated_at or ctx.database.now(),
-            fact.state, action=action, authorized=authorized, inline=fact if kind is ReviewItemKind.INLINE else None,
+            kind, comment, observed_at=ctx.database.now(), action=action, authorized=authorized,
         )
         if not ctx.reviews.ingest(
             flow.id, event, update, settle_seconds=ctx.settings.settle_seconds,

@@ -9,8 +9,9 @@ import pytest
 from pydantic import BaseModel, RootModel
 
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Repository
-from app.github.console import read_source, sources
-from app.github.events import normalize_webhook
+from app.github.console import discussion_observation, read_source, sources
+from app.github.events import Feedback, normalize_webhook
+from app.github.feedback import decode_feedback
 from tests import github as github_fakes
 from tests.github import (
     github_settings as settings,
@@ -60,7 +61,17 @@ async def test_sdk_comments_full_body_paging_and_webhook_identity(tmp_path, monk
     with pytest.raises(ValueError, match="cursor"):
         await read_source(repo, 7, 17, "pr.comments", first.next_cursor, 1)
     payload = {"repository": {"full_name": "owner/repo"}, "action": "edited", "comment": comment()}
-    edit = webhook_observations(normalize_webhook("issue_comment", "observation", payload))[0]
+    event = normalize_webhook("issue_comment", "observation", payload)
+    edit = webhook_observations(event)[0]
+    assert isinstance(event.fact, Feedback)
+    raw = comment()
+    page = decode_feedback({
+        "nodes": [{"fullDatabaseId": "9", "id": "IC_9", "author": None, "body": raw["body"],
+                   "createdAt": raw["created_at"], "updatedAt": raw["updated_at"], "url": raw["html_url"]}],
+        "pageInfo": {"hasNextPage": False, "endCursor": None},
+    }, None, 1)
+    assert event.fact.comment.model_dump(exclude_defaults=True) == page.items[0].model_dump(exclude_defaults=True)
+    assert discussion_observation("owner/repo", "issue_comments", page.items[0]) == edit == first.items[0]
     deleted = webhook_observations(normalize_webhook("issue_comment", "observation", payload | {"action": "deleted"}))[0]
     assert edit.key == first.items[0].key == deleted.key
     assert edit.body == deleted.body == first.items[0].body

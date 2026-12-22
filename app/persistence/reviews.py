@@ -87,7 +87,7 @@ class ReviewStore(Repository):
                 return False
             reviews = self.using(tx)
             if (event.audit.event_type == "issue_comment" and fact.number == flow.issue_number
-                    and not after_issue_cutoff(fact.created_at, reviews.issue_comment_cutoff(flow))):
+                    and not after_issue_cutoff(fact.comment.created_at, reviews.issue_comment_cutoff(flow))):
                 return False
             if not reviews._append_version(
                 flow.current_attempt_id,

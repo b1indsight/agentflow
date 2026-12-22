@@ -88,11 +88,13 @@ async def test_deleted_author_stays_in_batch_but_does_not_become_reviewer_input(
     assert discussion_updates(page, "reviews", "agentflow[bot]") == ([], None)
 
 
-@pytest.mark.parametrize("malformation", ["cursor", "missing"])
+@pytest.mark.parametrize("malformation", ["cursor", "missing", "actor_type"])
 async def test_incomplete_graphql_data_never_commits_a_page(tmp_path, monkeypatch, malformation):
     data = reviews()
     if malformation == "missing":
         data["repository"] = None
+    elif malformation == "actor_type":
+        del data["repository"]["pullRequest"]["reviews"]["nodes"][0]["author"]["__typename"]
     else:
         data["repository"]["pullRequest"]["reviews"]["pageInfo"] = {
             "hasNextPage": True,

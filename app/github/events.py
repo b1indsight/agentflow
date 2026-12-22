@@ -8,6 +8,7 @@ from pydantic.dataclasses import dataclass
 
 from app.github.checks import failed_check, failed_status
 from app.github.console import ConsoleObservation, console_observation
+from app.github.feedback import Comment, InlineComment
 
 _STRICT = ConfigDict(strict=True)
 
@@ -50,32 +51,13 @@ class IssueChange:
 class Feedback:
     number: int | None
     on_pr: bool
-    author: Actor
-    github_id: int | None
-    body: str
-    state: str
-    created_at: datetime | None
-    updated_at: datetime | None
+    comment: Comment
     previous_body: str | None
-    path: str | None
-    original_commit_id: str | None
-    diff_hunk: str | None
 
 
 def after_issue_cutoff(created: datetime | None, cutoff: datetime | None) -> bool:
     """A resumed Attempt requires positive evidence that an Issue comment belongs to this round."""
     return cutoff is None or (created is not None and created >= cutoff)
-
-
-def _created_at(value: object) -> datetime | None:
-    """Unproven creation times cannot cross a shared Issue's resume boundary."""
-    if not isinstance(value, str):
-        return None
-    try:
-        created = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return created if created.tzinfo is not None else None
 
 
 @dataclass(frozen=True, config=_STRICT)
@@ -140,15 +122,12 @@ def normalize_webhook(event_type: str, delivery_id: str, payload: dict) -> GitHu
         case "issue_comment" | "pull_request_review_comment" | "pull_request_review":
             review = event_type == "pull_request_review"
             target = payload.get("review" if review else "comment") or {}
-            timestamp = target.get("updated_at")
-            if timestamp is None and action in {"created", "submitted"}:
-                timestamp = target.get("submitted_at" if review else "created_at")
+            model = InlineComment if event_type == "pull_request_review_comment" else Comment
+            fallback = target.get("submitted_at" if review else "created_at") if action in {"created", "submitted"} else None
+            comment = model.from_rest(target, fallback)
             fact = Feedback(
-                number, on_pr, _actor(target.get("user") or {}), target.get("id"), target.get("body") or "",
-                (target.get("state") or "").lower(), _created_at(target.get("created_at")),
-                datetime.fromisoformat(timestamp) if timestamp else None,
+                number, on_pr, comment,
                 ((payload.get("changes") or {}).get("body") or {}).get("from"),
-                target.get("path"), target.get("original_commit_id"), target.get("diff_hunk"),
             )
         case "check_run":
             target = check
@@ -165,6 +144,7 @@ def normalize_webhook(event_type: str, delivery_id: str, payload: dict) -> GitHu
         console = console_observation(
             repo, event_type, action, target, number, on_pr, sha, check.get("pull_requests", []), sender.login,
             {key: payload.get(key) or {} for key in ("label", "assignee", "requested_reviewer", "requested_team")},
+            fact.comment if isinstance(fact, Feedback) else None,
         )
     return GitHubEvent(Audit(delivery_id, event_type, payload), repo, (payload.get("installation") or {}).get("id"),
                        sender, action, fact, console)
