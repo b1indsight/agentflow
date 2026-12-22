@@ -27,6 +27,19 @@ search = await rpc(client, "tools/call", name="search_flows", arguments={"q": ""
 - 在首轮暂停信息查询，令 open_pr 成功后再恢复查询。info 应返回 -32602 和 `a completion tool already succeeded`。相同 VCS 结果再次交付复用原回执，改变已推送提交后重试得到 isError，均不新增控制端交付调用。
 - 在[跨 Flow 历史读取](../feature-walkthroughs/conversation.md)取得页面后、写锁放行前替换调用方令牌。控制端只发出关联原请求的 `inactive coding assignment` 错误，不泄露页面。以可控事件固定这些时序。
 
+另在独立的首轮回合中，使用已推送且保持不变的分支，让受控调用方首次返回限流错误（`error="busy"`、`error_kind="rate_limited"`、`retryable=True`、`retry_after="60"`），第二次返回成功回执。
+
+```python
+delivery = {"title": "docs: update guide", "body": "Update the setup steps."}
+first = await rpc(client, "tools/call", name="open_pr", arguments=delivery)
+assert first["result"]["isError"]
+assert first["result"]["content"][0]["text"] == "rate_limited: busy; retryable=true; retry_after=60"
+second = await rpc(client, "tools/call", name="open_pr", arguments=delivery)
+assert second["result"]["structuredContent"] == receipt.model_dump(mode="json")
+```
+
+失败不写入成功缓存。第二次显式调用重新核验推送并生成新的 call_id。若首次请求仅因断线而未收到响应，重连应沿用原请求。生命周期按 method、reply_to、call_id 三项匹配响应，错配仍触发 WorkerProtocolError，匹配的拒绝仍由 FlowToolCallError 携带分类和重试信息。
+
 ### 跨模块接口与行为
 
 沿用[组件边界](../architecture/components.md)和[首轮交付](../feature-walkthroughs/first-delivery.md)。实施时在组件说明补充调用方向，在相应走查链接上述回归场景。
@@ -53,6 +66,8 @@ async def dispatch_live(self, identity: ExecutionIdentity, query: LiveQuery) -> 
 ```
 
 生命周期在调用前取 lease，要求 CodingTask 且 purpose 为 code，搜索还要求 pr_number 为空。保留缺失处理器错误。由该分配构造身份，返回后按对象身份复核 lease。Runtime 一次绑定回调，根据已校验的输入类型选择现有消息构造、响应类型与解包逻辑，保留文件本地操作和命令 to_call。实时调用不跨连接重放。open_pr 仍走 call_tool，断线沿用原 future 和 call_id。execution 不导入 transport 或编码后端。
+
+验收时让搜索发出后挂起，替换为字段相同的新 lease，再释放原响应。入口应返回 isError 和 `Flow tool assignment ended`，不返回页面。另从生命周期直接以已有 PR 的编码分配发起搜索，预期在进入 Runtime 前拒绝。这样可独立验证入口隐藏和租约检查。
 
 **控制端**　保留显式方法注册。共享入口取 job_id 和 assignment_token，适用时在业务异常捕获外调用 validate_active。共享结果头继续关联 message_id 和 method。信息与合并共用限时执行、预期异常转换和写守卫。命令和历史共用 query_timeout 转换，按各自异常集合处理。发送时将检查函数交给 send_payload，避免提前求值。保留以下差异。
 
