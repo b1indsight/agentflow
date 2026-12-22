@@ -185,7 +185,7 @@ async def _live_flow_worker(tmp_path, *, revision=False):
     executor = StubExecutor(block_forever=True)
     execution.executor = executor
     with pytest.raises(WorkerProtocolError, match="active"):
-        await execution.search_flows(tools.FlowSearchQuery(q=""))
+        await execution.live_call(tools.FlowSearchQuery(q=""))
 
     conn = QueueConnection()
     try:
@@ -204,12 +204,12 @@ async def _live_flow_worker(tmp_path, *, revision=False):
 async def test_revision_can_send_flow_commands_but_not_search(tmp_path):
     async with _live_flow_worker(tmp_path, revision=True) as (execution, conn, identity, _):
         with pytest.raises(WorkerProtocolError, match="initial"):
-            await execution.search_flows(tools.FlowSearchQuery(q=""))
+            await execution.live_call(tools.FlowSearchQuery(q=""))
         for command, model in [
             (tools.CreateFlow(task_content="Backport", base_branch="release/1.x"), tools.CreateFlowCall),
             (tools.SendCodingCommand(flow_id=42, instruction="Add tests"), tools.SendCodingCommandCall),
         ]:
-            pending = asyncio.create_task(execution.flow_command(command))
+            pending = asyncio.create_task(execution.live_call(command))
             _, sent = await _next_payload(conn, model)
             assert sent.arguments == identity and sent.command == command
             accepted = tools.FlowCommandResult(**result_header(sent.message_id), method=sent.method, flow_id=42)
@@ -217,14 +217,14 @@ async def test_revision_can_send_flow_commands_but_not_search(tmp_path):
             assert await pending == 42 and execution.pending_tool_call() is None
 
 
-@pytest.mark.parametrize("outcome", ["page", "disconnect", "stop"])
+@pytest.mark.parametrize("outcome", ["page", "disconnect", "stop", "replaced"])
 async def test_search_belongs_to_one_live_assignment_and_connection(tmp_path, outcome):
     # Unlike delivery, a disconnected read must fail, and a reply after stop grants no data.
     query = tools.FlowSearchQuery(q="status:blocked", limit=2, cursor=None)
     async with _live_flow_worker(tmp_path) as (execution, conn, identity, serving):
         assignment = execution.lease()
         assert assignment is not None
-        search = asyncio.create_task(execution.search_flows(query))
+        search = asyncio.create_task(execution.live_call(query))
         frame, call = await _next_payload(conn, tools.FlowSearchCall)
         assert call.arguments == identity and call.query == query
         assert frame.connection_epoch == "epoch-1" and execution.pending_tool_call() is None
@@ -235,17 +235,20 @@ async def test_search_belongs_to_one_live_assignment_and_connection(tmp_path, ou
                 await search
             assert execution.lease() == assignment
             with pytest.raises(WorkerProtocolError, match="unavailable"):
-                await execution.search_flows(query)
+                await execution.live_call(query)
             return
 
         if outcome == "stop":
             await execution.stop(StopFence(request_id="stop", flow_id=assignment.flow_id,
                                            **identity.model_dump()))
+        if outcome == "replaced":
+            # An equal replacement assignment must not inherit a pending read.
+            execution.state.assignment = assignment.model_copy()
         page = tools.FlowSearchPage(items=[], counts={}, next_cursor=None, has_more=False)
         reply = tools.FlowSearchResult(**result_header(call.message_id), method=call.method,
                                  page=page, error=None)
         await conn.incoming.put(server_message(reply).model_dump_json())
-        if outcome == "stop":
+        if outcome in ("stop", "replaced"):
             with pytest.raises(WorkerProtocolError, match="assignment"):
                 await search
         else:

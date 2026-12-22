@@ -260,7 +260,11 @@ def test_unknown_flow_methods_keep_the_typed_error_path(method: str) -> None:
     assert isinstance(parsed.payload[0], FlowToolRequest)
     assert parsed.payload[0].method == method
     # An unknown lifecycle shape must not enter the Flow fallback; known methods cannot either.
-    for malformed in (call(method, IDENTITY), call("server.accept_result", FLOW)):
+    # Nested command and query aliases must also stay on their fixed decoders.
+    for malformed in (
+        call(method, IDENTITY), call("server.accept_result", FLOW),
+        call("flow.send_coding_command", FLOW), call("flow.search_flows", FLOW),
+    ):
         with pytest.raises(ValidationError):
             messages.parse_worker_message(json.dumps(message([malformed])))
 

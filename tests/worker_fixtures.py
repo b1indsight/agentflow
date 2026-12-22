@@ -32,23 +32,8 @@ from tests.wire import register_message
 class UnexpectedFlowTools:
     """Fail on any Flow interaction the test caller has not opted into."""
 
-    async def get_flow_info(self, query):
-        raise AssertionError("unexpected Flow lookup")
-
-    async def merge(self, query):
-        raise AssertionError("unexpected merge")
-
-    async def transfer_file(self, query):
-        raise AssertionError("unexpected file transfer")
-
-    async def read_flow_history(self, query):
-        raise AssertionError("unexpected history request")
-
-    async def flow_command(self, command):
-        raise AssertionError("unexpected Flow command")
-
-    async def search_flows(self, query):
-        raise AssertionError("unexpected task search")
+    async def live_call(self, query):
+        raise AssertionError(f"unexpected Flow tool: {type(query).__name__}")
 
 
 async def call_mcp(client: httpx.AsyncClient, context, name: str, *, error=None, hidden=(), **arguments):

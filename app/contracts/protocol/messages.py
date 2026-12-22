@@ -51,27 +51,11 @@ from app.contracts.protocol.queries import (
     FileResult,
 )
 from app.contracts.protocol.tools import (
-    ConfirmCompletionCall,
-    CreateFlowCall,
-    FlowCommandResult,
-    FlowHistoryCall,
-    FlowHistoryResult,
-    FlowInfoCall,
-    FlowInfoResult,
-    FlowSearchCall,
-    FlowSearchResult,
+    FlowCall,
+    FlowResult,
     FlowToolRequest,
     FlowToolResponse,
-    ForkFlowCall,
-    MergeCall,
-    MergeResult,
-    ReadFileCall,
-    ReadFileResult,
-    RegisterFileCall,
-    RegisterFileResult,
-    SendCodingCommandCall,
-    ShareFileCall,
-    ShareFileResult,
+    call_models,
 )
 from app.contracts.protocol.workspace import (
     FlowArchived,
@@ -103,23 +87,18 @@ type WorkerResults = (
 
 type ServerCalls = (
     SessionStarted | Started | AcceptResultRequest | AcceptStop | FileRegister
-    | ShareFileCall | RegisterFileCall | ReadFileCall
-    | ForkFlowCall | ConfirmCompletionCall | CreateFlowCall | SendCodingCommandCall
-    | FlowHistoryCall | FlowInfoCall | MergeCall | FlowSearchCall | RenewPushCredential
+    | FlowCall | RenewPushCredential
 )
 
 
-type ServerResults = (
-    AcceptResultResponse | StopAccepted | FileRegistered
-    | ShareFileResult | RegisterFileResult | ReadFileResult
-    | FlowCommandResult | FlowHistoryResult | FlowInfoResult | MergeResult | FlowSearchResult | RenewPushCredentialResult
-)
+type ServerResults = AcceptResultResponse | StopAccepted | FileRegistered | FlowResult | RenewPushCredentialResult
 
 
 _FIXED_METHODS = frozenset(
-    get_args(model.model_fields["method"].annotation)[0]
+    method
     for package in (WorkerCalls, ServerCalls)
-    for model in get_args(package.__value__)
+    for model in call_models(package)
+    for method in get_args(model.model_fields["method"].annotation)
 )
 
 
