@@ -57,11 +57,9 @@ uv run agentflow worker-token --name worker-1
 
 控制端自动生成 UUID 作为 Worker ID。省略 `--name` 时，显示名默认为该 UUID。升级已有部署时，请先[导入旧凭据](docs/operations/upgrade.md#导入原有-worker)，保留原来的 ID、令牌和工作目录。
 
-在 Worker 的独立源码目录执行 `uv sync --locked`。准备 Git、GitHub CLI（`gh`）和目标项目的工具链，安装并认证所选编码工具。Worker 默认授权 `codex` 和 `codex-app-server`，启动默认值为 Codex CLI。新建 Flow 时可选择「Codex App Server」，也可在「设置」中将它设为某台 Worker 的默认后端。App Server 在执行时按次启动，追加消息仍按原流程排队。
+在 Worker 的独立源码目录执行 `uv sync --locked`。准备 Git、GitHub CLI（`gh`）和目标项目的工具链，安装并认证所选编码工具。Worker 默认授权 `codex`，直接通过 `codex app-server` 按次启动执行，追加消息仍按原流程排队。
 
-两个后端共用「Codex」下的编码模型、工具模型及各自的推理强度。升级时优先沿用已有 Codex 设置，仅有 App Server 设置时沿用该设置。按模型名创建子任务时，两者都提供该模型则优先 CLI。
-
-升级时先更新控制端。已有的 `AGENTFLOW_ALLOWED_CODING_AGENTS` 显式配置仍然生效。若原来只允许 `["codex"]`，可移除该变量或改为 `["codex","codex-app-server"]`，再重启 Worker。参见[迁移待办清单](docs/plan/codex-app-server-todo.md)。
+升级时先更新控制端，再重启 Worker。此前试点期间写入数据库、设置或 `AGENTFLOW_ALLOWED_CODING_AGENTS` 的 `codex-app-server` 值会在升级和启动时自动兼容归并到 `codex`。后续演进参见[迁移待办清单](docs/plan/codex-app-server-todo.md)。
 
 按[部署指南](docs/deployment/README.md#2-启动-serve-和-worker)将令牌设为 `AGENTFLOW_WORKER_TOKEN`，并在进程环境中配置 WebSocket 地址和固定的工作目录。Worker 不会自动读取 `.env`。**默认允许编码工具以 Worker 账号的权限执行命令**，启动前请隔离该账号。仅验证连接时请设置 `AGENTFLOW_TRUSTED_HOST_EXECUTION=false`。
 

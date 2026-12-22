@@ -552,3 +552,37 @@ def test_current_receipts_round_trip_through_tool_and_terminal_messages(receipt)
     restored = messages.parse_worker_message(worker_message(message, epoch="epoch").model_dump_json())
     assert restored.payload == [message]
     assert restored.payload[0].result.delivery_receipt == response.result
+
+
+def test_legacy_codex_app_server_wire_messages_normalize_to_codex() -> None:
+    from app.contracts.protocol.common import message_header
+    from app.contracts.protocol.inference import InferenceRequest
+    from app.domain.inference_models import InferenceMessage, InferenceTask
+
+    reg = messages.parse_worker_message(json.dumps({
+        **message_header(None), "control": "register", "payload": [],
+        "worker_id": "w1", "workspace": "a" * 32, "repo_workspace_limit": 1, "execution_limit": 2,
+        "coding_agent": "codex-app-server", "allowed_coding_agents": ["codex", "codex-app-server", "amp"],
+        "inference": None, "inventory": [], "recoveries": [], "inventory_complete": True,
+    }))
+    assert isinstance(reg, messages.Register)
+    assert reg.coding_agent == "codex"
+    assert reg.allowed_coding_agents == ["codex", "amp"]
+
+    coding = execution.CodingTask.model_validate({
+        "flow_id": 1, "attempt_id": 2, "repo": "owner/repo", "issue_number": None,
+        "branch": "flow/1", "task_content": "task", "base_branch": "main", "coding_agent": "codex-app-server",
+    })
+    assert coding.coding_agent == "codex"
+    ask = execution.AskTask.model_validate({
+        "flow_id": 1, "attempt_id": 2, "repo": "owner/repo", "issue_number": None,
+        "task_content": "task", "coding_agent": "codex-app-server",
+    })
+    assert ask.coding_agent == "codex"
+    task = InferenceTask(messages=[InferenceMessage(role="user", content="hi")])
+    infer = InferenceRequest.model_validate({
+        **call_header(task.request_id), "method": "worker.infer", "job_id": 3, "assignment_token": "tok",
+        "coding_agent": "codex-app-server",
+        "arguments": task.model_dump(mode="json"),
+    })
+    assert infer.coding_agent == "codex"

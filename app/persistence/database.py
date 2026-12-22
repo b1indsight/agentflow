@@ -77,17 +77,36 @@ _V3_REQUIRED_COLUMNS = frozenset({
 })
 
 _SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        ("SELECT 1 WHERE EXISTS (SELECT 1 FROM workers WHERE coding_agent='codex-app-server'"
+         " OR default_coding_agent='codex-app-server'"
+         " OR 'codex-app-server' = ANY(COALESCE(allowed_coding_agents, ARRAY[]::TEXT[])))"
+         " OR EXISTS (SELECT 1 FROM attempts WHERE coding_agent='codex-app-server')"
+         " OR EXISTS (SELECT 1 FROM jobs WHERE kind='inference' AND inference->>'coding_agent'='codex-app-server')"),
+        (
+            "UPDATE workers SET coding_agent='codex' WHERE coding_agent='codex-app-server'",
+            "UPDATE workers SET default_coding_agent='codex' WHERE default_coding_agent='codex-app-server'",
+            ("UPDATE workers SET allowed_coding_agents = ("
+             "SELECT ARRAY(SELECT DISTINCT CASE WHEN item = 'codex-app-server' THEN 'codex' ELSE item END"
+             " FROM unnest(allowed_coding_agents) AS item ORDER BY 1))"
+             " WHERE allowed_coding_agents IS NOT NULL AND 'codex-app-server' = ANY(allowed_coding_agents)"),
+            "UPDATE attempts SET coding_agent='codex' WHERE coding_agent='codex-app-server'",
+            ("UPDATE jobs SET inference = jsonb_set(inference, '{coding_agent}', '\"codex\"'::jsonb)"
+             " WHERE kind='inference' AND inference->>'coding_agent'='codex-app-server'"),
+        ),
+    ),
     *((
         (f"SELECT 1 FROM pg_constraint WHERE conrelid='{table}'::regclass"
-        f" AND conname='{table}_{column}_check'"
-        " AND strpos(pg_get_constraintdef(oid), quote_literal('codex-app-server'))=0"),
+         f" AND conname='{table}_{column}_check'"
+         " AND (strpos(pg_get_constraintdef(oid), quote_literal('agy'))=0"
+         " OR strpos(pg_get_constraintdef(oid), quote_literal('codex-app-server'))>0)"),
         ((f"ALTER TABLE {table} DROP CONSTRAINT {table}_{column}_check,"
-         f" ADD CONSTRAINT {table}_{column}_check CHECK ({column} {condition})"),),
+          f" ADD CONSTRAINT {table}_{column}_check CHECK ({column} {condition})"),),
     ) for table, column, condition in (
-        ("workers", "coding_agent", "IN ('codex','amp','agy','codex-app-server')"),
-        ("workers", "default_coding_agent", "IN ('codex','amp','agy','codex-app-server')"),
-        ("workers", "allowed_coding_agents", "<@ ARRAY['codex','amp','agy','codex-app-server']"),
-        ("attempts", "coding_agent", "IN ('codex','amp','agy','codex-app-server')"),
+        ("workers", "coding_agent", "IN ('codex','amp','agy')"),
+        ("workers", "default_coding_agent", "IN ('codex','amp','agy')"),
+        ("workers", "allowed_coding_agents", "<@ ARRAY['codex','amp','agy']"),
+        ("attempts", "coding_agent", "IN ('codex','amp','agy')"),
     )),
     (
         "SELECT 1 FROM attempts WHERE delivery_state='waiting' LIMIT 1",

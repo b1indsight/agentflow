@@ -16,7 +16,7 @@ import { WorkerAgentSettings } from "./WorkerAgentSettings";
 import { codingAgents, agentLabels as labels } from "./types";
 import type { CodingModelSettings, ModelCatalog } from "./types";
 
-const agents = codingAgents.filter((agent) => agent !== "codex-app-server");
+const agents = codingAgents;
 
 type Models = CodingModelSettings["models"];
 type Slot = "coding" | "utility";

@@ -53,7 +53,7 @@ spec:
         # Codex remains the default. Change this worker through an overlay and drain it before
         # switching an idle worker to Amp; do not mix agent backends for an active Flow.
         - name: AGENTFLOW_ALLOWED_CODING_AGENTS
-          value: '["codex","codex-app-server"]'
+          value: '["codex"]'
         - name: AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS
           value: '1200'
         - name: AGENTFLOW_TRUSTED_HOST_EXECUTION

@@ -19,6 +19,7 @@ from app.worker.workspace.credentials import (
 )
 from app.worker.workspace.vcs import VcsVerificationError
 from tests.fakes import FakeProcess
+from tests.test_conversation_history import SESSION
 
 
 def capability(token: str = "current-bot-secret") -> PushCapability:
@@ -81,6 +82,16 @@ sys.exit(7)
     gh.chmod(0o700)
     codex = binaries / "codex"
     codex.write_text(f"#!{sys.executable}\n" + f'''import json, os, pathlib, subprocess, sys
+def read(method):
+    msg = json.loads(input())
+    assert msg['method'] == method
+def send(**msg):
+    print(json.dumps(msg), flush=True)
+read('initialize'); send(id=1, result={{}})
+read('initialized')
+read('thread/resume' if {resume!r} else 'thread/start')
+send(id=2, result={{'thread': {{'id': {SESSION!r}}}}})
+read('turn/start'); send(id=3, result={{'turn': {{'id': 't'}}}})
 args = ['api', 'value with spaces', '"quoted"', '$(touch forbidden)']
 config = pathlib.Path(os.environ['GH_CONFIG_DIR'])
 wrapper = pathlib.Path(os.environ['PATH'].split(os.pathsep)[0]) / 'gh'
@@ -90,10 +101,14 @@ for command in ('gh', {str(gh)!r}):
     result = subprocess.run([command, *args], input='request body', text=True, capture_output=True)
     assert result.returncode == 7 and result.stderr == 'fake error\\n'
     assert json.loads(result.stdout) == {{'args':args, 'stdin':'request body'}}
-pathlib.Path(sys.argv[sys.argv.index('-o')+1]).write_text(str(config)+'\\ncurrent-bot-secret ' + {issued!r})
-print('{{"type":"thread.started","thread_id":"session"}}')
+answer = str(config) + '\\ncurrent-bot-secret ' + {issued!r}
+send(method='item/completed', params={{'threadId': {SESSION!r}, 'turnId': 't',
+     'item': {{'type': 'agentMessage', 'text': answer, 'phase': 'final_answer'}}}})
+send(method='turn/completed', params={{'threadId': {SESSION!r}, 'turn': {{'id': 't', 'status': 'completed'}}}})
+assert not sys.stdin.read()
 ''')
     codex.chmod(0o700)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
     monkeypatch.setenv("PATH", f"{binaries}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("GH_TOKEN", "personal")
     monkeypatch.setenv("GITHUB_TOKEN", "personal")
@@ -105,7 +120,7 @@ print('{{"type":"thread.started","thread_id":"session"}}')
     # A resumed agent may quote an earlier turn even though its process only got the new token.
     scope = push_redactions.set({SecretStr("current-bot-secret"), SecretStr(issued)})
     try:
-        result = (await agent.resume("session", "task", cwd=tmp_path, context=context) if resume
+        result = (await agent.resume(SESSION, "task", cwd=tmp_path, context=context) if resume
                   else await agent.start("task", tmp_path, context=context))
     finally:
         push_redactions.reset(scope)
@@ -142,7 +157,7 @@ async def test_expired_wrapper_refuses_to_exec_and_cancel_reaps_before_cleanup(t
         seen.append(Path(kwargs["env"]["GH_CONFIG_DIR"]))
         return FakeProcess(returncode=None, block_on=entered, on_wait=check_private_files)
 
-    monkeypatch.setattr("app.worker.agents.codex.asyncio.create_subprocess_exec", spawn)
+    monkeypatch.setattr("app.worker.agents.cli_process.asyncio.create_subprocess_exec", spawn)
     monkeypatch.setattr("app.worker.agents.cli_process.os.killpg", lambda *_: None)
     run = asyncio.create_task(CodexAgent(trusted_host=True).start(
         "task", tmp_path, context=CodingExecutionContext(github=capability()),

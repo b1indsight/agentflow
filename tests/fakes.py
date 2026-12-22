@@ -353,6 +353,26 @@ def pipe(data: bytes = b"") -> asyncio.StreamReader:
     return reader
 
 
+class _FakeStdin:
+    def __init__(self) -> None:
+        self._closed = False
+
+    def write(self, _data: bytes) -> None:
+        pass
+
+    def is_closing(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        self._closed = True
+
+    async def drain(self) -> None:
+        pass
+
+    async def wait_closed(self) -> None:
+        pass
+
+
 class FakeProcess:
     """Minimal asyncio subprocess fake supporting piped output or blocking reads."""
 
@@ -362,6 +382,7 @@ class FakeProcess:
         block_on: asyncio.Event | None = None, on_wait: Hook | None = None,
     ) -> None:
         self.pid, self.returncode, self._on_wait = pid, returncode, on_wait
+        self.stdin: Any = _FakeStdin()
         if block_on is not None:
             async def _read(_size: int = -1) -> bytes:
                 # The initial read blocks until cancelled. Cleanup then drains to EOF.

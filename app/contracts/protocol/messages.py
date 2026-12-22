@@ -69,7 +69,7 @@ from app.contracts.protocol.workspace import (
     WorkspaceDiffResult,
 )
 from app.domain.inference_models import InferenceCapability
-from app.domain.models import CodingBackend, WorkspaceInventory
+from app.domain.models import CodingBackend, WorkspaceInventory, normalize_coding_backend
 
 # The two fixed packages, grouped by receiving endpoint. Each alias is
 # the only list of its members; directional parsing and _FIXED_METHODS derive from them.
@@ -241,6 +241,13 @@ class Register(Message[WorkerPayload], InventoryPage):
     # Absence identifies a legacy worker: dispatch only its default, without a task field.
     allowed_coding_agents: list[CodingBackend] | None = Field(default=None, exclude_if=lambda v: v is None)
     inference: InferenceCapability | None
+
+    @field_validator("allowed_coding_agents", mode="before")
+    @classmethod
+    def _normalize_allowed_agents(cls, value: object) -> object:
+        if isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value):
+            return list(dict.fromkeys(normalize_coding_backend(item) for item in value))
+        return value
 
     @model_validator(mode="after")
     def _recovery_payload(self) -> Self:
