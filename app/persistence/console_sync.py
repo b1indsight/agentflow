@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field
 from app.contracts.conversation import SessionHistory
 from app.github.console import ConsoleObservation, Observation
 from app.persistence.activity import ActivityStore
-from app.persistence.database import Database, Repository
+from app.persistence.database import LIVE_FLOW_SQL, Database, Repository
 
 _WORKER_AVAILABILITY = ("no_worker", "no_session", "not_found", "unsupported")
 
@@ -40,10 +40,45 @@ class SyncClaim(BaseModel):
     pr_number: int | None
     installation_id: int | None
     created_at: datetime
+    activity_version: int
 
 
 class ConsoleSyncStore(Repository):
     """A source page and its checkpoint commit together; a crashed claim can be reclaimed."""
+
+    def boundary(self, flow_id: int) -> int:
+        return self._db.scalar("SELECT activity_version FROM console_flows WHERE flow_id=%s", (flow_id,))
+
+    def publish_remote(
+        self, flow_id: int, attempt_id: int, pr_number: int | None, boundary: int, items: list[Observation],
+    ) -> None:
+        """Called in the publication transaction after checking the delivery or claim."""
+        if not items:
+            return
+        self._db.one("SELECT flow_id FROM console_flows WHERE flow_id=%s FOR UPDATE", (flow_id,))
+        changed = {row["key"] for row in self._db.all(
+            "SELECT key FROM console_activity WHERE flow_id=%s AND version>%s AND key=ANY(%s)",
+            (flow_id, boundary, [item.key for item in items]),
+        )}
+        archive = ActivityStore(self._db)
+        for item in items:
+            if item.key in changed:
+                continue
+            owned = pr_number is not None and item.source.startswith(
+                ("pr.", "inline.reactions:", "review.reactions:")
+            ) and item.kind not in {"commit", "check", "status"}
+            archive.append(flow_id, item.model_copy(update={"attempt_id": attempt_id if owned else None}))
+
+    def refresh_issues(self) -> None:
+        """Collect current Issue content and labels without granting a label actor or clearing backoff."""
+        self._db.exec(
+            "INSERT INTO console_sync(flow_id,source,next_at)"
+            " SELECT f.id,'issue.description',%s FROM flows f"
+            f" WHERE {LIVE_FLOW_SQL} AND f.issue_number IS NOT NULL AND f.installation_id IS NOT NULL"
+            " ORDER BY f.id ON CONFLICT(flow_id,source) DO UPDATE"
+            " SET pending=TRUE,status='pending',next_at=excluded.next_at,cursor=NULL"
+            " WHERE NOT console_sync.pending AND console_sync.failures=0", (self._db.now(),),
+        )
 
     def reset_attempt(self, flow_id: int) -> None:
         """Retire old remote claims, preserving append-only activity and worker coverage."""
@@ -63,8 +98,8 @@ class ConsoleSyncStore(Repository):
             row = tx.one(
                 "SELECT s.flow_id,s.source,CASE WHEN s.source='worker' AND s.limitations ?| %s"
                 " THEN NULL ELSE s.cursor END AS cursor,s.failures,f.repo,f.issue_number,"
-                "a.id AS attempt_id,a.delivery_pr_number AS pr_number,f.installation_id,f.created_at"
-                " FROM console_sync s JOIN flows f ON f.id=s.flow_id"
+                "a.id AS attempt_id,a.delivery_pr_number AS pr_number,f.installation_id,f.created_at,c.activity_version"
+                " FROM console_sync s JOIN flows f ON f.id=s.flow_id JOIN console_flows c ON c.flow_id=f.id"
                 " JOIN attempts a ON a.id=f.current_attempt_id"
                 " WHERE NOT f.history_only AND s.pending AND s.next_at<=%s"
                 " AND (s.source='worker' OR NOT EXISTS (SELECT 1 FROM console_installation_backoff b"
@@ -152,16 +187,13 @@ class ConsoleSyncStore(Repository):
                 }
                 if attempt_ids != owned:
                     raise ValueError("worker Attempt does not belong to Flow")
-            archive = ActivityStore(tx)
-            for item in items:
-                if claim.source != "worker":
-                    # Issue content and SHA/comment-ID child sources can be shared.
-                    # Only sources explicitly bound to this PR prove Attempt ownership.
-                    attempt_id = claim.attempt_id if claim.pr_number is not None and (
-                        claim.source.startswith(("pr.", "inline.reactions:", "review.reactions:"))
-                    ) and item.kind not in {"commit", "check", "status"} else None
-                    item = item.model_copy(update={"attempt_id": attempt_id})
-                archive.append(claim.flow_id, item)
+                archive = ActivityStore(tx)
+                for item in items:
+                    archive.append(claim.flow_id, item)
+            else:
+                ConsoleSyncStore(tx).publish_remote(
+                    claim.flow_id, claim.attempt_id, claim.pr_number, claim.activity_version, items,
+                )
             now = tx.now()
             # These child rows are current per-session coverage, never queued work.
             # Only a complete clean scan from that session's beginning repairs a gap.

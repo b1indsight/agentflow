@@ -187,7 +187,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 若要读的是**编码者当时说了什么**，则查原 worker 与会话 ID。[查询服务测试](../../tests/test_conversation_proxy.py#L311)用同一个 Flow 逐步补全线索：没有绑定时读到 `no_worker`；已分配位置、还没有会话 ID 时读到 `no_session`；补上会话 ID 后，即使取消任务、释放位置，查询服务仍把请求交给记录中的原 worker，并携带原会话 ID。这个例子验证了查询发往何处；原机器是否在线、是否仍保留相应文件，还要由实际读取来确认。释放写入位置和删除历史对话是两件不同的事。
 
-独立运行的[对账模块](../../app/controler/reconciliation)定期核对已知 PR、反馈及可选的 GitHub Projects 看板，远端看板写入失败不会倒过来改变 Flow。类似地，[生命周期插件](../../app/plugins/hookspecs.py)可观察业务事件，插件执行成功不能充当 PR 已创建的证据。
+[GitHub 执行器](../../app/controler/reconciliation/scheduler.py)接收收件提交后的来源通知和 TaskScheduler 的周期登记，按需调用[远端读取器](../../app/github/sync.py)核对已跟踪的 PR、CI 和讨论，同时登记 Issue 刷新。GitHub Projects 看板由独立任务维护，远端看板写入失败不会倒过来改变 Flow。类似地，[生命周期插件](../../app/plugins/hookspecs.py)可观察业务事件，插件执行成功不能充当 PR 已创建的证据。
 
 要跟踪续聊时的执行顺序，从[一次分配怎样装进消息](simplified-architecture-table.md#从-job-到-message谁负责哪一步)继续。只想知道另一项任务的进度时，优先使用[只读历史查询](../plan/early-session-and-cross-flow-history.md)。
 

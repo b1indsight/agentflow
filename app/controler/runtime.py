@@ -17,10 +17,11 @@ from app.controler.console.events import FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.events.notifications import NotificationConsumer
 from app.controler.events.webhooks import WebhookConsumer
-from app.controler.reconciliation.feedback import FeedbackReconciler
 from app.controler.reconciliation.labels import LabelSynchronizer
 from app.controler.reconciliation.projects import ProjectSync
 from app.controler.reconciliation.pull_requests import Reconciler
+from app.controler.reconciliation.resources import ResourceSync
+from app.controler.reconciliation.scheduler import GitHubSync
 from app.controler.review.judge import ReviewJudge
 from app.controler.scheduler import TaskScheduler
 from app.controler.tasks import database_work, periodic
@@ -102,14 +103,7 @@ class ServerRuntime:
         self.conversations = ConversationService(conversations, database=database)
         self.files = FileService(self.gateway, database=database, rules=settings.file_share_rules)
         self.console = ConsoleSynchronizer(github, self.conversations, database=database)
-        self.webhooks = WebhookConsumer(
-            self.settings,
-            github,
-            database=database,
-            plugins=plugins,
-            request_skill_sync=self.request_skill_sync,
-        )
-        self.reconciler = Reconciler(
+        pulls = Reconciler(
             github,
             self.service,
             interval=self.settings.reconcile_interval_seconds,
@@ -117,13 +111,22 @@ class ServerRuntime:
             concurrency=self.settings.reconcile_concurrency,
             database=database,
         )
-        self.feedback_reconciler = FeedbackReconciler(
+        resources = ResourceSync(
             github,
             settle_seconds=self.settings.settle_seconds,
             interval=self.settings.reconcile_interval_seconds,
             batch_size=self.settings.reconcile_batch_size,
             concurrency=self.settings.reconcile_concurrency,
             database=database,
+        )
+        self.reconciler = GitHubSync(pulls, resources)
+        self.webhooks = WebhookConsumer(
+            self.settings,
+            github,
+            database=database,
+            plugins=plugins,
+            notify_sync=self.reconciler.notify,
+            request_skill_sync=self.request_skill_sync,
         )
         self.project_sync = ProjectSync(
             self.settings.projects,
@@ -140,6 +143,9 @@ class ServerRuntime:
         self.scheduler = TaskScheduler(ScheduleStore(database))
         self.scheduler.register(
             "assignment-expiry", interval=settings.worker_sweep_interval, handler=self._recover_assignments,
+        )
+        self.scheduler.register(
+            "github-reconciliation", interval=settings.reconcile_interval_seconds, handler=self.reconciler.register_due,
         )
         self.reviews = ReviewStore(database)
         self.result_store = ResultStore(database)
@@ -227,7 +233,6 @@ class ServerRuntime:
             asyncio.create_task(self.console.run()),
             asyncio.create_task(self.project_sync.run()),
             asyncio.create_task(self.reconciler.run()),
-            asyncio.create_task(self.feedback_reconciler.run()),
             asyncio.create_task(self.label_sync.run()),
             asyncio.create_task(monitor_blocks(self.database, self.settings.worker_sweep_interval)),
             asyncio.create_task(self.flow_scheduler.run(self.settings.worker_sweep_interval)),

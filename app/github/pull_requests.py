@@ -29,7 +29,7 @@ _REVIEWS = """
 query($owner:String!,$name:String!,$number:Int!,$cursor:String,$limit:Int!){
   repository(owner:$owner,name:$name){pullRequest(number:$number){
     reviews(first:$limit,after:$cursor){
-      nodes { fullDatabaseId body updatedAt state author {login __typename} }
+      nodes { id url fullDatabaseId body createdAt updatedAt state author {login __typename} }
       pageInfo {hasNextPage endCursor}
     }
   }}

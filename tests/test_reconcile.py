@@ -71,8 +71,8 @@ def subject(store, github, **options):
 async def test_missing_merge_webhook_enters_the_existing_archive_path(store, merge_flow, polling_resources):
     github = GitHub(status(merge_flow))
     poller = subject(store, github)
-    await poller._sweep()
-    await poller._sweep()
+    await poller.sweep()
+    await poller.sweep()
     assert store.attempts.get_delivery(merge_flow.id).state is DeliveryState.MERGED
     assert store.attempts.get_delivery(merge_flow.id).merge_commit_sha == "a" * 40
     assert [j.kind for j in store.jobs.list_jobs(merge_flow.id)] == [JobKind.ARCHIVE]
@@ -121,11 +121,11 @@ async def test_persisted_merged_backlog_archives_without_new_webhook_or_binding(
     incomplete = store.flows.get_flow(incomplete.id)
     github = GitHub(status(merge_flow, state="open", merged=False))
     poller = subject(store, github, batch_size=1)
-    await poller._sweep()
+    await poller.sweep()
     assert store.flows.get_flow(released.id).state is FlowState.ARCHIVED
-    assert store.flows.get_flow(missing.id).state is FlowState.BLOCKED
-    await poller._sweep()
-    await poller._sweep()
+    assert store.flows.get_flow(missing.id).state is FlowState.ARCHIVED
+    await poller.sweep()
+    await poller.sweep()
     for flow in (released, missing):
         current = store.flows.get_flow(flow.id)
         assert (current.state, current.archive_reason) == (FlowState.ARCHIVED, ArchiveReason.SUCCEEDED)
@@ -152,13 +152,13 @@ async def test_merge_and_archive_roll_back_before_a_later_poll_can_retry(
 
     with monkeypatch.context() as patch:
         patch.setattr(JobStore, "enqueue_job", interrupted)
-        await poller._sweep()
+        await poller.sweep()
     assert store.attempts.get_delivery(merge_flow.id).state is DeliveryState.OPEN
     failed = store.reconcile.get(merge_flow.id)
     assert failed.last_success_at is None and failed.failures == 1
     assert "private operational details" not in failed.last_error
     monkeypatch.setattr(store._db, "_clock", lambda: failed.next_at + timedelta(seconds=1))
-    await poller._sweep()
+    await poller.sweep()
     assert [j.kind for j in store.jobs.list_jobs(merge_flow.id)] == [JobKind.ARCHIVE]
 
 
@@ -168,27 +168,27 @@ async def test_open_polling_resumes_its_success_and_retry_deadlines_after_restar
     monkeypatch.setattr(store._db, "_clock", lambda: clock.now)
     remote = status(merge_flow, state="open", merged=False)
     github = GitHub(remote)
-    await subject(store, github)._sweep()
+    await subject(store, github).sweep()
     first = store.reconcile.get(merge_flow.id)
     assert first.next_at == clock.now + timedelta(seconds=300)
     # Restart after an ordinary OPEN response, rather than only after a missed merge.
     with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
         clock.now = first.next_at - timedelta(seconds=1)
-        await subject(restarted, github)._sweep()
+        await subject(restarted, github).sweep()
         assert len(github.resource_calls) == 1
         clock.now = first.next_at
         github.remote = gh.GitHubError(gh.GitHubErrorKind.RATE_LIMITED, "status", retry_after="120")
-        await subject(restarted, github)._sweep()
+        await subject(restarted, github).sweep()
         failed = restarted.reconcile.get(merge_flow.id)
         assert failed.failures == 1 and failed.last_success_at == first.last_success_at
         assert failed.next_at == clock.now + timedelta(seconds=120)
     with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
         github.remote = remote
         clock.now = failed.next_at - timedelta(seconds=1)
-        await subject(restarted, github)._sweep()
+        await subject(restarted, github).sweep()
         assert len(github.resource_calls) == 2
         clock.now = failed.next_at
-        await subject(restarted, github)._sweep()
+        await subject(restarted, github).sweep()
         assert len(github.resource_calls) == 3
         recovered = restarted.reconcile.get(merge_flow.id)
         assert recovered.failures == 0 and recovered.last_error is None
@@ -198,7 +198,7 @@ async def test_open_polling_resumes_its_success_and_retry_deadlines_after_restar
 
 
 async def test_read_errors_do_not_invent_pr_lifecycle_facts(store, merge_flow, polling_resources):
-    await subject(store, GitHub(gh.GitHubError(gh.GitHubErrorKind.NOT_FOUND, "status")))._sweep()
+    await subject(store, GitHub(gh.GitHubError(gh.GitHubErrorKind.NOT_FOUND, "status"))).sweep()
     assert store.attempts.get_delivery(merge_flow.id).state is DeliveryState.OPEN
     assert store.jobs.list_jobs(merge_flow.id) == []
     assert gh.GitHubErrorKind.NOT_FOUND.value in store.reconcile.get(merge_flow.id).last_error
@@ -223,7 +223,7 @@ async def test_late_query_cannot_overwrite_a_changed_workflow(store, merge_flow,
             service.resume(merge_flow, expected_attempt_id=merge_flow.required_attempt_id)
 
     github.before_return = mutate
-    await subject(store, github)._sweep()
+    await subject(store, github).sweep()
     jobs = store.jobs.list_jobs(merge_flow.id)
     if change == "attempt":
         assert [j.kind for j in jobs] == [JobKind.INITIAL]
@@ -243,7 +243,7 @@ async def test_historical_archived_flow_corrects_prearchive_merge_without_reacti
     assert archived is not None and archived.metadata["archive_reason"] == "abandoned"
     delivery = store.attempts.get_delivery(merge_flow.id)
     remote = status(merge_flow, merged_at=archived.occurred_at - timedelta(seconds=5))
-    await subject(store, GitHub(remote))._sweep()
+    await subject(store, GitHub(remote)).sweep()
     assert store.flows.get_flow(merge_flow.id).state is FlowState.ARCHIVED
     assert store.flows.get_flow(merge_flow.id).archive_reason is ArchiveReason.SUCCEEDED
     corrected = store.attempts.get_attempt(delivery.attempt_id).delivery
@@ -265,9 +265,9 @@ async def test_polling_is_bounded_and_one_error_does_not_starve_later_flows(stor
         store.attempts.update_delivery(delivery)
     github = GitHub(gh.GitHubError(gh.GitHubErrorKind.TRANSIENT, "status"))
     poller = subject(store, github, batch_size=2)
-    await poller._sweep()
+    await poller.sweep()
     assert len(github.resource_calls) == 2
-    await poller._sweep()
+    await poller.sweep()
     assert len(github.resource_calls) == 4
     assert {(call["installation_id"], call["repo"], call["number"])
             for call in github.resource_calls} == {
@@ -323,7 +323,7 @@ async def test_reconcile_concurrency_and_shutdown_are_bounded(store, merge_flow,
     github = GitHub(status(merge_flow))
     monkeypatch.setattr(gh.PullRequest, "refetch", waiting_read)
     sweep = asyncio.create_task(subject(store, github,
-                                       concurrency=2)._sweep())
+                                       concurrency=2).sweep())
     try:
         await asyncio.wait_for(started.wait(), 1)
         assert active == {17, 20}
@@ -357,10 +357,10 @@ async def test_sdk_rate_limit_reaches_durable_poll_owner(store, merge_flow, tmp_
     ))
     # SDK sleep must not hold the failure outside PostgreSQL until cancellation.
     before = store.now()
-    await asyncio.wait_for(subject(store, app)._sweep(), 1)
+    await asyncio.wait_for(subject(store, app).sweep(), 1)
     deadline = store.reconcile.get(merge_flow.id).next_at
     assert deadline >= before + timedelta(seconds=600)
     assert len(calls) == 1
     with closing(Store(store.database_url, clock=store.now)) as restarted:
-        await subject(restarted, app)._sweep()
+        await subject(restarted, app).sweep()
         assert len(calls) == 1 and restarted.reconcile.get(merge_flow.id).next_at == deadline

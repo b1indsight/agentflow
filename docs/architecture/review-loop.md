@@ -46,13 +46,13 @@ worker 交回结构化结果后，control 仍会核验交付、保存摘要及�
 
 [检查读取器](../../app/github/checks.py)和实时提示共用失败判定。对账读取同仓同分支的打开 PR，跨页换头时丢弃本轮结果。成功汇总跳过修复。已完成检查的 `CANCELLED` 与 `TIMED_OUT` 都算失败，无法从结论区分手动取消和超时。[调度](../../app/controler/reconciliation/ci.py)在锁内按 Attempt、SHA 和检查 ID 排除已报告项。等待输入、评审批次或停止操作阻塞时由后续轮次重新判断。
 
-[Webhook](github-app.md)提供及时通知，[后台对账](../../app/controler/reconciliation/feedback.py)补读遗漏的评论、评审和线程。慢速读取到的旧页面不能覆盖后来收到的编辑或删除。线程下的评论有独立游标，扫描没有完成时要保留进度。
+[Webhook](github-app.md)提供及时通知，[资源同步](../../app/controler/reconciliation/resources.py)按提示或固定周期从 GitHub 补读遗漏的评论、评审和线程。慢速读取到的旧页面不能覆盖后来收到的编辑或删除。线程下的评论有独立游标，扫描没有完成时要保留进度。
 
 ### B.1 反馈版本与合批截止时间
 
 [事件路由](../../app/controler/events/router.py)识别三种来源：Issue/PR 讨论区评论、review 正文、diff 行上的 inline 评论。它按仓库与编号寻找对应 Flow，过滤本 App 和其他 bot 的反馈。[评审存储](../../app/persistence/reviews.py)以 `(kind, github_id)` 标识评论，对每次有效变化保存版本和所属 attempt（本次执行）。这样不同类别里的同号评论不会串在一起；同一 Issue 上旧 Flow 已见过、此后未改动的评论也不会变成新任务。
 
-审查者可能先发三条行内评论，再提交一份 review。Control 在 PostgreSQL 保存一个合批截止时间（settle），让相近的意见进入同一个 `ReviewBatch`；重启后按原截止时间继续扫描。重复投递、相同内容和过期事件不延长窗口；删除留下删除记录，旧正文不能复活。遇到同秒编辑，先用 GitHub 的 `changes.body.from` 核对前一版；无法排出先后就等[反馈对账](../../app/controler/reconciliation/feedback.py)重新读取，不按网络到达顺序猜。一个 Flow 同时最多一个待判定或正在处理的批次，之后到来的版本保留给下一轮。[合批与重放测试](../../tests/test_review_batches.py)
+审查者可能先发三条行内评论，再提交一份 review。Control 在 PostgreSQL 保存一个合批截止时间（settle），让相近的意见进入同一个 `ReviewBatch`；重启后按原截止时间继续扫描。重复投递、相同内容和过期事件不延长窗口；删除留下删除记录，旧正文不能复活。遇到同秒编辑，先用 GitHub 的 `changes.body.from` 核对前一版；无法排出先后就等[同步调度器](../../app/controler/reconciliation/scheduler.py)重新读取，不按网络到达顺序猜。一个 Flow 同时最多一个待判定或正在处理的批次，之后到来的版本保留给下一轮。[合批与重放测试](../../tests/test_review_batches.py)
 
 普通讨论进入 Judge，即使正文写了 `@bot` 或「马上改」。只有 allowlist 中的作者**本人提交** Request Changes，[批次策略](../../app/domain/review_policy.py)才允许跳过 Judge，在较短的提交窗口后直接进入修订。Control 为没有正文的 Request Changes 保留信号，等有可操作的正文或 inline 再派任务。编辑不会产生新的强信号，批准、撤销评审也不授权改码。
 

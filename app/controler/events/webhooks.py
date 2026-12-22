@@ -18,6 +18,7 @@ from app.github import GitHubApp, GitHubError, retry_delay
 from app.github.events import GitHubEvent, Push, normalize_webhook
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.database import Database
+from app.persistence.reconciliation import SyncSource
 from app.persistence.webhooks import Webhook, WebhookStore
 from app.persistence.workers import SettingsStore, TextSetting
 
@@ -38,6 +39,7 @@ class WebhookConsumer:
         database: Database,
         plugins: PluginManager,
         request_skill_sync: Callable[[], None],
+        notify_sync: Callable[[SyncSource], None] | None = None,
     ) -> None:
         self.database = database
         self.webhook_store = WebhookStore(database)
@@ -45,6 +47,7 @@ class WebhookConsumer:
         self.github = github
         self.plugins = plugins
         self.request_skill_sync = request_skill_sync
+        self.notify_sync = notify_sync
         self.wakeup = asyncio.Event()
 
     def sweep(self, loop: asyncio.AbstractEventLoop | None = None) -> int:
@@ -66,13 +69,11 @@ class WebhookConsumer:
             )
             router = EventRouter(service, self.settings, bot_login=bot_login, database=tx)
             event = normalize_webhook(item.event_type, item.delivery_id, item.payload)
-            consumers: tuple[Callable[[GitHubEvent], None], ...] = (
-                router.dispatch,
-                partial(_skill_sync, tx=tx, callbacks=callbacks, request=self.request_skill_sync),
-                lambda event: ConsoleSyncStore(tx).observe_webhook(event.console),
-            )
-            for consume_event in consumers:
-                consume_event(event)
+            source = router.dispatch(event)
+            if source is not None and self.notify_sync is not None:
+                callbacks.append(partial(self.notify_sync, source))
+            _skill_sync(event, tx, callbacks, self.request_skill_sync)
+            ConsoleSyncStore(tx).observe_webhook(event.console)
             if not leased.complete(item):
                 raise RuntimeError("webhook claim changed")
             callbacks.append(lambda: logger.bind(event="webhook_applied", reason_code="ok",

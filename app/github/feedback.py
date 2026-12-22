@@ -15,6 +15,8 @@ class RemoteFeedback(BaseModel):
 
     model_config = ConfigDict(frozen=True)
     github_id: int = Field(gt=0)
+    node_id: str | None = None
+    url: str | None = None
     author: str | None
     body: str
     updated_at: AwareDatetime
@@ -32,7 +34,7 @@ def decode_feedback(connection: dict[str, Any], cursor: str | None, limit: int) 
     if not rows and following:
         raise ValueError("empty feedback continuation")
     items = tuple(RemoteFeedback(
-        github_id=row["fullDatabaseId"],
+        github_id=row["fullDatabaseId"], node_id=row.get("id"), url=row.get("url"),
         author=row["author"]["login"] if row["author"] is not None else None,
         is_bot=row["author"]["__typename"] == "Bot" if row["author"] is not None else False,
         body=row["body"],

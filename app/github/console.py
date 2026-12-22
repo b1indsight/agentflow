@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
+from app.github.feedback import FeedbackSource, RemoteFeedback
 from app.github.pagination import next_cursor
 from app.github.repositories import Repository
 
@@ -213,6 +214,9 @@ def _object(
             metadata[field] = (
                 value.get("login") or value.get("name") or value.get("slug") or value.get("title")
             )
+    if kind == "description" and isinstance(node.get("labels"), list):
+        names = [label["name"] for label in node["labels"] if isinstance(label, dict) and "name" in label]
+        metadata["labels"] = json.dumps(sorted(names), ensure_ascii=False)
     hunk = node.get("diff_hunk")
     if isinstance(hunk, str):
         excerpt, truncated = _code_excerpt(
@@ -248,6 +252,19 @@ def _object(
         parent_key=parent,
         metadata=metadata,
     )
+
+
+def discussion_observation(repo: str, source: FeedbackSource, item: RemoteFeedback) -> Observation | None:
+    """Use the same node key and edit clock as the console's own paged reads."""
+    if not item.node_id or not item.created_at or item.state == "pending":
+        return None
+    review = source == "reviews"
+    origin = {"issue_comments": "issue.comments", "pr_comments": "pr.comments", "reviews": "pr.reviews"}[source]
+    return _object(repo, origin, "review" if review else "comment", {
+        "node_id": item.node_id, "html_url": item.url, "user": {"login": item.author},
+        "created_at": item.created_at, "updated_at": item.updated_at, "body": item.body,
+        "state": item.state.upper() if review else None,
+    })
 
 
 def _cursor(scope: list, position: str) -> str:

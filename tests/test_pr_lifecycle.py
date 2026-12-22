@@ -83,7 +83,7 @@ async def check(store, flow, github):
             database=store.database,
         ),
         database=store.database,
-    )._sweep()
+    ).sweep()
 
 
 @pytest.mark.parametrize("started", [False, True])
@@ -204,7 +204,7 @@ async def test_lifecycle_hint_during_query_schedules_a_fresh_observation(store, 
         github,
         service,
         database=store.database,
-    )._sweep()
+    ).sweep()
     assert (
         github.calls == 2 and store.attempts.get_delivery(flow.id).state is models.DeliveryState.CLOSED
     )
