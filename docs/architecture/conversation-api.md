@@ -11,6 +11,8 @@
 - **Broker 和 Worker 传输层**负责一次有期限的问答。Broker 在 control 的已注册连接中找到指定 Worker；Worker 收到请求后交给自己的历史读取逻辑。连接上还可能有其他请求或业务结果，所以仅仅收到一个看起来像历史页的回复，并不代表能把它交给这次 GET。[发起请求](../../app/controler/workers/conversation.py) · [回包关联测试](../../tests/test_conversation_proxy.py)
 - **源记录读取器**在 Worker 进程一侧工作。Codex 读取本机 rollout，Amp 读取 worker 采集的公开事件，agy 读取本机 transcript。三个驱动都返回 [`HistoryPage`](../../app/contracts/conversation.py)。消费者应原样使用 `next_cursor`；条目 ID 不是文件行号。
 
+三个读取器通过 [history_file](../../app/worker/agents/history_file.py) 校验换行边界、按条数和字节数构建页，并将各自确认的续读位置编码成游标。Codex 和 Agy 共享实时扫描状态，按裁剪后的公开条目计费。扫描到半行时保留行首，整行条目全部处理完才推进偏移。Codex 可将超出剩余扫描预算的行留给下一页。Agy 一行可产生多条记录，游标还绑定已返回的行内条数。Amp 按检查点读取公开缓存，计费包含换行，检查点内缺换行视为缓存损坏。各后端自行验证文件身份或缓存代次，并按源格式决定 `has_more`。
+
 ## 配置与请求
 
 请求经 Cloudflare Access 登录后到达 control。control 验证 `Cf-Access-Jwt-Assertion` 的签名和应用身份，并检查唯一 owner 邮箱；仅有邮箱请求头、Cookie 或普通 Bearer Token 不能直接通过后端验证。`AGENTFLOW_ACCESS_ISSUER`、`AGENTFLOW_ACCESS_AUDIENCE`、`AGENTFLOW_ACCESS_OWNER_EMAIL` 须一起配置；缺一部分会导致配置校验失败，全部未设时接口返回 503。API 响应标记 `Cache-Control: no-store`。[部署设置](../deployment/access.md) · [鉴权测试](../../tests/test_conversation_api.py)

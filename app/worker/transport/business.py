@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import base64
 import subprocess
 from collections.abc import Callable, Coroutine
@@ -11,6 +10,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.communication.dispatch import Dispatcher
 from app.communication.session import Session
+from app.communication.tasks import ConnectionTaskPool
 from app.contracts.conversation import ConversationFailure, HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.protocol.common import message_header, result_header
@@ -31,58 +31,7 @@ from app.worker.execution.lifecycle import PendingToolCall, WorkerExecution
 if TYPE_CHECKING:
     from app.worker.runtime import WorkerRuntime
 
-type _QueryResult = ConversationResult | CatalogResult | WorkspaceDiffResult | FileResult
-
-
-class _QueryPool[T: _QueryResult]:
-    """Run bounded background queries and publish completed replies from the session driver."""
-
-    def __init__(
-        self,
-        session: Session[ServerMessageUnion, WorkerMessageUnion],
-        *,
-        limit: int,
-        use_session_epoch: bool = False,
-    ) -> None:
-        self._session = session
-        self._limit = limit
-        self._use_session_epoch = use_session_epoch
-        self._pending: dict[asyncio.Task[T], str | None] = {}
-
-    async def start(
-        self,
-        work: Callable[[], Coroutine[Any, Any, T]],
-        *,
-        busy: T,
-        epoch: str | None = None,
-        allow: bool = True,
-    ) -> None:
-        if not allow or len(self._pending) >= self._limit:
-            await self._send(busy, self._session.epoch if self._use_session_epoch else epoch)
-            return
-        task: asyncio.Task[T] = asyncio.create_task(work())
-        self._pending[task] = epoch
-        task.add_done_callback(self._completed)
-
-    def _completed(self, task: asyncio.Task[T]) -> None:
-        if not task.cancelled():
-            task.exception()
-        self._session.wake()
-
-    async def flush(self) -> None:
-        for task in tuple(self._pending):
-            if task.done():
-                epoch = self._pending.pop(task)
-                await self._send(task.result(), self._session.epoch if self._use_session_epoch else epoch)
-
-    async def _send(self, result: T, epoch: str | None) -> None:
-        await self._session.send(WorkerMessage(**message_header(epoch), control=None, payload=[result]))
-
-    async def aclose(self) -> None:
-        for task in self._pending:
-            task.cancel()
-        await asyncio.gather(*self._pending, return_exceptions=True)
-        self._pending.clear()
+type _QueryResult = ConversationResult | CatalogResult | WorkspaceDiffResult
 
 
 class WorkerBusinessCallbacks:
@@ -98,10 +47,8 @@ class WorkerBusinessCallbacks:
         self.session, self.runtime = session, runtime
         self.ready = ready
         self.pending: dict[int, PendingToolCall] = {}
-        self._queries: _QueryPool[ConversationResult | CatalogResult | WorkspaceDiffResult] = _QueryPool(
-            session, limit=2,
-        )
-        self._file_reads: _QueryPool[FileResult] = _QueryPool(session, limit=4, use_session_epoch=True)
+        self._queries = ConnectionTaskPool[tuple[_QueryResult, str | None]](session.wake, limit=2)
+        self._file_reads = ConnectionTaskPool[FileResult](session.wake, limit=4)
 
     def bind(self, routes: Dispatcher[ServerMessageUnion]) -> None:
         self.routes = routes
@@ -111,16 +58,29 @@ class WorkerBusinessCallbacks:
         routes.register("worker.file_read", FileQuery, self.on_file_read)
         routes.before_wait(self.prepare)
 
+    async def _send_result(self, result: _QueryResult | FileResult, epoch: str | None) -> None:
+        await self.session.send(WorkerMessage(**message_header(epoch), control=None, payload=[result]))
+
+    async def _start_query(
+        self, work: Callable[[], Coroutine[Any, Any, _QueryResult]], *,
+        busy: _QueryResult, epoch: str | None, allow: bool = True,
+    ) -> None:
+        async def read() -> tuple[_QueryResult, str | None]:
+            return await work(), epoch
+
+        if not allow or self._queries.try_start(read) == "busy":
+            await self._send_result(busy, epoch)
+
     async def on_history(self, call: ConversationQuery, message: ServerMessageUnion) -> None:
         """Keep the driver free to receive registration replies while history is prepared."""
-        await self._queries.start(
+        await self._start_query(
             partial(self._read_history, call),
             busy=ConversationResult(**result_header(call.message_id), method=call.method, error="query_busy"),
             epoch=message.connection_epoch,
         )
 
     async def on_workspace_diff(self, call: WorkspaceDiffQuery, message: ServerMessageUnion) -> None:
-        await self._queries.start(
+        await self._start_query(
             partial(self._read_workspace_diff, call),
             busy=WorkspaceDiffResult(**result_header(call.message_id), method=call.method, error="query_busy"),
             epoch=message.connection_epoch,
@@ -139,7 +99,7 @@ class WorkerBusinessCallbacks:
         return WorkspaceDiffResult(**result_header(call.message_id), method=call.method, error="workspace_unavailable")
 
     async def on_catalog(self, call: CatalogQuery, message: ServerMessageUnion) -> None:
-        await self._queries.start(
+        await self._start_query(
             partial(self._read_catalog, call),
             busy=CatalogResult(**result_header(call.message_id), method=call.method, catalogs={}),
             epoch=message.connection_epoch,
@@ -151,10 +111,9 @@ class WorkerBusinessCallbacks:
                              catalogs=await self.runtime.discover_catalogs())
 
     async def on_file_read(self, call: FileQuery, message: ServerMessageUnion) -> None:
-        await self._file_reads.start(
-            partial(self._read_file, call),
-            busy=FileResult(**result_header(call.message_id), method=call.method, error="query_busy"),
-        )
+        if self._file_reads.try_start(partial(self._read_file, call)) == "busy":
+            busy = FileResult(**result_header(call.message_id), method=call.method, error="query_busy")
+            await self._send_result(busy, self.session.epoch)
 
     async def _read_file(self, call: FileQuery) -> FileResult:
         try:
@@ -192,8 +151,10 @@ class WorkerBusinessCallbacks:
         """
         if self.session.closed:
             return
-        await self._queries.flush()
-        await self._file_reads.flush()
+        for query, epoch in self._queries.completed():
+            await self._send_result(query, epoch)
+        for result in self._file_reads.completed():
+            await self._send_result(result, self.session.epoch)
         if not self.ready():
             return
         active_jobs = set()

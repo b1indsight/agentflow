@@ -210,7 +210,8 @@ def test_worker_agent_override_is_scoped_and_survives_reconnect(headers, client,
     register_worker(store, "b")
     body = {"worker_id": "a", "default_coding_agent": "amp", "expected_default_coding_agent": None}
     assert client.put(path, json=body).status_code == 401
-    assert client.put(path, json={**body, "worker_id": "b"}, headers=headers).status_code == 422
+    unsupported = client.put(path, json={**body, "worker_id": "b"}, headers=headers)
+    assert unsupported.status_code == 422 and unsupported.json() == {"detail": "unsupported_worker_agent"}
     assert client.put(path, json=body, headers=headers).status_code == 200
     assert client.put(path, json=body, headers=headers).status_code == 409
     # Re-registration can revoke a capability; it must not overwrite the operator's setting.
@@ -224,6 +225,13 @@ def test_worker_agent_override_is_scoped_and_survives_reconnect(headers, client,
 
 
 def test_skill_repository_can_be_selected_and_cleared_without_changing_models(console_runtime, client, headers, recording_resources, monkeypatch):
+    from app.persistence.workers import SettingsStore, TextSetting
+
+    # The sync consumer must see the committed value even if it runs immediately.
+    synced = []
+    console_runtime.request_skill_sync.side_effect = lambda: synced.append(
+        SettingsStore(console_runtime.database).get_value(TextSetting.SKILL_REPOSITORY)
+    )
     console_runtime.github = RecordingGitHub()
     sdk = Mock()
     sdk.rest.apps.async_get_repo_installation = AsyncMock(return_value=SimpleNamespace(
@@ -237,10 +245,15 @@ def test_skill_repository_can_be_selected_and_cleared_without_changing_models(co
     assert client.put(path, json=body, headers={**headers, "Origin": "https://other.test"}).status_code == 403
     wrong_grant = {**body, "target": {"repo": "owner/skills", "installation_id": 7}}
     assert client.put(path, json=wrong_grant, headers=headers).status_code == 403
+    assert synced == []
     assert client.put(path, json=body, headers=headers).json() == "owner/skills"
+    assert synced == ["owner/skills"]
     assert client.get(path, headers=headers).json() == "owner/skills"
-    assert client.put(path, json={**body, "target": None}, headers=headers).status_code == 409
+    conflict = client.put(path, json={**body, "target": None}, headers=headers)
+    assert conflict.status_code == 409 and conflict.json() == {"detail": "settings_conflict"}
+    assert synced == ["owner/skills"]
     assert client.put(path, json={"target": None, "expected_repository": "owner/skills"}, headers=headers).json() is None
+    assert synced == ["owner/skills", None]
     assert client.get(path, headers=headers).json() is None
     assert client.get("/api/settings/values/coding-models", headers=headers).json()["revision"] == 0
 
@@ -1105,6 +1118,37 @@ def test_append_agent_task_rolls_back_when_input_cannot_be_recorded(client, head
     assert client.post(path, json=body, headers=headers).status_code == 200
 
 
+@pytest.mark.parametrize("method,path", [
+    ("POST", "/api/flows"),
+    ("POST", "/api/flows/1/archive"),
+    ("POST", "/api/flows/1/archive/preview"),
+    ("POST", "/api/flows/1/resume"),
+    ("POST", "/api/flows/1/retry"),
+    ("POST", "/api/flows/1/agent-tasks"),
+    ("PUT", "/api/settings"),
+    ("PUT", "/api/settings/values/coding-models"),
+    ("PUT", "/api/settings/values/worker-agents"),
+    ("PUT", "/api/settings/values/skill-repository"),
+])
+def test_console_write_guards_precede_body_validation(client, headers, console_runtime, method, path):
+    # A cross-site form can send both the wrong media type and an invalid payload.
+    # Reject it before exposing model validation errors or starting a command.
+    foreign = headers | {"Origin": "https://evil.test"}
+    plain = {"Content-Type": "text/plain"}
+    invalid = {"force": True}
+    for response in (
+        client.request(method, path, json=invalid, headers=foreign),
+        client.request(method, path, content="{}", headers=foreign | plain),
+    ):
+        assert response.status_code == 403
+        assert response.json() == {"detail": "cross_origin_request"}
+    response = client.request(method, path, content="{}", headers=headers | plain)
+    assert response.status_code == 415
+    assert response.json() == {"detail": "json_required"}
+    assert client.request(method, path, json=invalid, headers=headers).status_code == 422
+    console_runtime.request_skill_sync.assert_not_called()
+
+
 @pytest.mark.parametrize("command,base_url,origin_headers", [
     ("archive", "http://testserver", {"Origin": "http://testserver"}),
     ("resume", "https://admin.example.com", {"Origin": "https://admin.example.com"}),
@@ -1147,13 +1191,6 @@ def test_console_commands_require_owner_json_and_same_origin(
             response = client.post(path, json=payload, headers=headers | extra)
             assert response.status_code == 403
             assert response.json()["detail"] == "cross_origin_request"
-        # FastAPI rejects the non-JSON body before calling the endpoint.
-        assert (
-            client.post(
-                path, content="{}", headers=headers | {"Content-Type": "text/plain"}
-            ).status_code
-            == 422
-        )
         assert client.post(path, json=payload | {"force": True}, headers=headers).status_code == 422
         assert console.detail(issue_flow.id) == before
         assert store.jobs.list_jobs(issue_flow.id) == []
@@ -1869,10 +1906,12 @@ def test_archive_tree_rechecks_scope(headers, client, store, service):
                     batch | {"include_descendants": 1}, batch | {"reason": "succeeded", "summary": "Done"}):
         assert client.post(path, headers=headers, json=invalid).status_code == 422
     store.flows.set_child_flow_ids(child.id, [new.id])
-    assert client.post(path, headers=headers, json=batch).status_code == 409
+    changed = client.post(path, headers=headers, json=batch)
+    assert changed.status_code == 409 and changed.json() == {"detail": "archive_scope_changed"}
     foreign = store.flows.create_flow("owner/repo", 4, 99)
     store.flows.set_child_flow_ids(child.id, [foreign.id])
-    assert client.post(path + "/preview", headers=headers, json=body).status_code == 409
+    unavailable = client.post(path + "/preview", headers=headers, json=body)
+    assert unavailable.status_code == 409 and unavailable.json() == {"detail": "archive_scope_unavailable"}
     assert all(store.flows.get_flow(f.id).archive_reason is None for f in (root, child, new, foreign))
 
 
@@ -1882,7 +1921,8 @@ def test_single_archive_does_not_require_a_valid_creation_tree(headers, client, 
     store.flows.set_child_flow_ids(root.id, [foreign.id])
     path = f"/api/flows/{root.id}/archive"
     body = {"expected_attempt_id": root.required_attempt_id}
-    assert client.post(path + "/preview", headers=headers, json=body).status_code == 409
+    unavailable = client.post(path + "/preview", headers=headers, json=body)
+    assert unavailable.status_code == 409 and unavailable.json() == {"detail": "archive_scope_unavailable"}
     result = client.post(path, headers=headers, json={
         **body, "include_descendants": False, "reason": "abandoned", "summary": "",
     })

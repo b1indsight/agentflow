@@ -371,14 +371,22 @@ def test_codex_limit_counts_public_utf8_after_filtering(tmp_path, monkeypatch):
         reader.read_history(HistoryQuery(session_id=SESSION))
 
 
-def test_history_scan_budget_returns_continuation(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(codex_history, "MAX_SCAN", 1)
-    rollout(tmp_path, [{"type": "turn_context", "payload": {}}, message("user", "later")])
+@pytest.mark.parametrize("partial_budget", [False, True])
+def test_history_scan_budget_returns_continuation(tmp_path: Path, monkeypatch, partial_budget) -> None:
+    # A private row can leave too few bytes for the next message even though it fits a fresh scan.
+    path = rollout(tmp_path, [{"type": "turn_context", "payload": {}}, message("user", "later")])
+    meta, hidden, message_row = path.read_bytes().splitlines(keepends=True)
+    if partial_budget:
+        monkeypatch.setattr(codex_history, "MAX_LINE", len(message_row))
+    monkeypatch.setattr(codex_history, "MAX_SCAN", len(message_row) if partial_budget else 1)
     reader = codex_agent(tmp_path, monkeypatch)
-    page = reader.read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))
+    page = reader.read_history(HistoryQuery(session_id=SESSION))
     assert page.items == [] and page.has_more
-    page = reader.read_history(HistoryQuery(session_id=SESSION, cursor=page.next_cursor, limit=100))
-    assert page.items[0].content.text == "later"
+    resume = HistoryQuery(session_id=SESSION, cursor=page.next_cursor)
+    assert resume.position[0] == len(meta) + len(hidden)
+    page = reader.read_history(resume)
+    assert [item.content.text for item in page.items] == ["later"] and not page.has_more
+    assert not reader.read_history(HistoryQuery(session_id=SESSION, cursor=page.next_cursor)).items
 
 
 def test_history_refuses_special_files_and_racing_directory_symlink(tmp_path: Path, monkeypatch) -> None:

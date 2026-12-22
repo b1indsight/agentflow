@@ -14,6 +14,7 @@ from app.communication.dispatch import Dispatcher
 from app.communication.gateway import Gateway
 from app.communication.requests import BoundedQueryBroker
 from app.communication.session import Session
+from app.communication.tasks import ConnectionTaskPool, send_guarded
 from app.contracts.files import FileFailure, decode_file
 from app.contracts.protocol.common import call_header, result_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
@@ -189,7 +190,7 @@ class ServerFileCallbacks:
         self.worker_id, self.session = worker_id, session
         self.files = files
         self.matches_current, self.is_stopping = matches_current, is_stopping
-        self._pending: dict[asyncio.Task[FileReply], FileCall] = {}
+        self._tasks = ConnectionTaskPool[tuple[FileCall, FileReply]](session.wake, limit=4)
 
     def bind(self, routes: Dispatcher[WorkerMessageUnion]) -> None:
         routes.register("server.file_register", FileRegister, self.on_file)
@@ -200,17 +201,11 @@ class ServerFileCallbacks:
 
     async def on_file(self, call: FileCall, message: WorkerMessageUnion) -> None:
         # ServerCallbacks authorizes the envelope before any file callback runs.
-        if len(self._pending) >= 4:
-            await self.session.send_payload(self._error(call, FileFailure("query_busy")))
-            return
-        task = asyncio.create_task(self._handle(call))
-        self._pending[task] = call
-        task.add_done_callback(self._completed)
+        async def run() -> tuple[FileCall, FileReply]:
+            return call, await self._handle(call)
 
-    def _completed(self, task: asyncio.Task[FileReply]) -> None:
-        if not task.cancelled():
-            task.exception()
-        self.session.wake()
+        if self._tasks.try_start(run) == "busy":
+            await self.session.send_payload(self._error(call, FileFailure("query_busy")))
 
     @staticmethod
     def _error(call: FileCall, exc: FileFailure) -> FileReply:
@@ -253,18 +248,14 @@ class ServerFileCallbacks:
 
     async def prepare(self) -> None:
         # Like worker file reads, this bounded burst does not consume Session watch slots.
-        for task in tuple(self._pending):
-            if task.done():
-                call = self._pending.pop(task)
-                result = task.result()
-                if isinstance(call, ReadFileCall) and not result.error:
-                    if await self.session.send_payload(result, is_current=partial(self._still_authorized, call)):
-                        continue
-                    result = self._error(call, FileFailure("file_not_found"))
+        for call, result in self._tasks.completed():
+            if isinstance(call, ReadFileCall) and not result.error:
+                await send_guarded(
+                    self.session, result, is_current=partial(self._still_authorized, call),
+                    rejected=self._error(call, FileFailure("file_not_found")),
+                )
+            else:
                 await self.session.send_payload(result)
 
     async def aclose(self) -> None:
-        for task in self._pending:
-            task.cancel()
-        await asyncio.gather(*self._pending, return_exceptions=True)
-        self._pending.clear()
+        await self._tasks.aclose()

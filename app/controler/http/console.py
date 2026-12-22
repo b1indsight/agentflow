@@ -1,7 +1,8 @@
 """Owner-only console HTTP; all blocking database units run outside the event loop."""
 
 import base64
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from functools import partial
 from typing import Annotated
 from uuid import uuid4
@@ -91,13 +92,17 @@ class _TargetCursor(BaseModel):
         return base64.urlsafe_b64encode(self.model_dump_json().encode()).decode()
 
 
-def _github_failure(error: GitHubError) -> ConsoleFailure:
-    statuses = {
-        GitHubErrorKind.AUTHENTICATION: 403, GitHubErrorKind.PERMISSION: 403,
-        GitHubErrorKind.NOT_FOUND: 404, GitHubErrorKind.VALIDATION: 422,
-        GitHubErrorKind.CONFLICT: 409, GitHubErrorKind.RATE_LIMITED: 429,
-    }
-    return ConsoleFailure(f"github_{error.kind.value}", statuses.get(error.kind, 503))
+@contextmanager
+def _github_errors() -> Iterator[None]:
+    try:
+        yield
+    except GitHubError as error:
+        statuses = {
+            GitHubErrorKind.AUTHENTICATION: 403, GitHubErrorKind.PERMISSION: 403,
+            GitHubErrorKind.NOT_FOUND: 404, GitHubErrorKind.VALIDATION: 422,
+            GitHubErrorKind.CONFLICT: 409, GitHubErrorKind.RATE_LIMITED: 429,
+        }
+        raise ConsoleFailure(f"github_{error.kind.value}", statuses.get(error.kind, 503)) from error
 
 
 @router.get("/flow-targets", response_model=FlowTargetPage)
@@ -111,7 +116,7 @@ async def flow_targets(runtime: Runtime, cursor: Cursor = None) -> FlowTargetPag
         raise ConsoleFailure("cursor_invalid") from error
     following: _TargetCursor | None = None
     items: list[FlowTarget] = []
-    try:
+    with _github_errors():
         installations = await runtime.github.fetch_installations(page=position.installation_page)
         identities = [item.installation_id for item in installations.items]
         if position.installation_id is not None and position.installation_id not in identities:
@@ -133,8 +138,6 @@ async def flow_targets(runtime: Runtime, cursor: Cursor = None) -> FlowTargetPag
                                           installation_id=identities[index + 1])
         if following is None and installations.next_cursor is not None:
             following = _TargetCursor(installation_page=int(installations.next_cursor))
-    except GitHubError as error:
-        raise _github_failure(error) from error
     return FlowTargetPage(items=items, next_cursor=following.encode() if following else None,
                           has_more=following is not None)
 
@@ -222,6 +225,29 @@ def _require_same_origin_json(request: Request) -> None:
         raise ConsoleFailure("json_required", 415)
 
 
+_write_dependencies = [Depends(_require_same_origin_json)]
+
+
+async def _run_command[T](runtime: ServerRuntime, command: Callable[[], T]) -> T:
+    """Run one database unit and translate only known console command refusals."""
+    try:
+        return await runtime.console.db(command)
+    except SettingsConflict as error:
+        raise ConsoleFailure("settings_conflict") from error
+    except (RetryRejected, AgentTaskRejected) as error:
+        code = error.code if isinstance(error, RetryRejected) else str(error)
+        raise ConsoleFailure(code, 404 if code == "flow_not_found" else 409) from error
+
+
+@contextmanager
+def _reject_invalid(code: str, status: int = 409) -> Iterator[None]:
+    # Only the service call uses ValueError for refusals, never the result projection.
+    try:
+        yield
+    except ValueError as error:
+        raise ConsoleFailure(code, status) from error
+
+
 @router.get("/settings", include_in_schema=False)
 async def settings(runtime: Runtime) -> CodingModelSettings:
     return await runtime.console.db(SettingsStore(runtime.database).get)
@@ -240,25 +266,20 @@ async def update_skill_repository(runtime: Runtime, body: UpdateSkillRepositoryR
     repo = None
     if body.target is not None:
         installation = runtime.github.installation(body.target.installation_id)
-        try:
+        with _github_errors():
             await Repository(installation, body.target.repo).verify_installation()
             repository = await repo_api.fetch_repository(installation, body.target.repo)
-        except GitHubError as error:
-            raise _github_failure(error) from error
         if repository.archived:
             raise ConsoleFailure("repository_archived", 422)
         repo = repository.full_name
-    try:
-        await runtime.console.db(partial(
-            SettingsStore(runtime.database).set_value, TextSetting.SKILL_REPOSITORY, repo, expected=body.expected_repository,
-        ))
-    except SettingsConflict as error:
-        raise ConsoleFailure("settings_conflict") from error
+    await _run_command(runtime, partial(
+        SettingsStore(runtime.database).set_value, TextSetting.SKILL_REPOSITORY, repo, expected=body.expected_repository,
+    ))
     runtime.request_skill_sync()
     return repo
 
 
-@router.put("/settings", include_in_schema=False, dependencies=[Depends(_require_same_origin_json)])
+@router.put("/settings", include_in_schema=False, dependencies=_write_dependencies)
 async def update_settings(runtime: Runtime, body: UpdateSettingsRequest) -> CodingModelSettings:
     store = SettingsStore(runtime.database)
     legacy = [
@@ -267,10 +288,11 @@ async def update_settings(runtime: Runtime, body: UpdateSettingsRequest) -> Codi
         for model_attr, effort_attr in (("model", "effort"), ("utility_model", "utility_effort"))
         if (effort := getattr(entry, effort_attr)) is not None and effort not in MODEL_EFFORTS
     ]
-    try:
+
+    def command() -> CodingModelSettings:
         if legacy:
             # A full-form save can echo an old effort when editing another backend or utility choice.
-            saved = await runtime.console.db(store.get)
+            saved = store.get()
             if saved.revision != body.expected_revision:
                 raise SettingsConflict
             if any(
@@ -279,11 +301,9 @@ async def update_settings(runtime: Runtime, body: UpdateSettingsRequest) -> Codi
                 for agent, model_attr, effort_attr, pair in legacy
             ):
                 raise ConsoleFailure("unsupported_model_effort", 422)
-        return await runtime.console.db(partial(
-            store.update, body.models, expected_revision=body.expected_revision,
-        ))
-    except SettingsConflict as error:
-        raise ConsoleFailure("settings_conflict") from error
+        return store.update(body.models, expected_revision=body.expected_revision)
+
+    return await _run_command(runtime, command)
 
 
 async def worker_agents(runtime: Runtime) -> WorkerAgentSettings:
@@ -297,14 +317,11 @@ async def worker_agents(runtime: Runtime) -> WorkerAgentSettings:
 
 
 async def update_worker_agent(runtime: Runtime, body: UpdateWorkerAgentRequest) -> WorkerAgentSettings:
-    try:
-        await runtime.console.db(partial(WorkerStore(runtime.database).set_default_coding_agent,
-                                        body.worker_id, body.default_coding_agent,
-                                        expected=body.expected_default_coding_agent))
-    except SettingsConflict as error:
-        raise ConsoleFailure("settings_conflict") from error
-    except ValueError as error:
-        raise ConsoleFailure("unsupported_worker_agent", 422) from error
+    with _reject_invalid("unsupported_worker_agent", 422):
+        await _run_command(runtime, partial(
+            WorkerStore(runtime.database).set_default_coding_agent, body.worker_id, body.default_coding_agent,
+            expected=body.expected_default_coding_agent,
+        ))
     return await worker_agents(runtime)
 
 
@@ -316,7 +333,7 @@ for key, read, write in (
     ("skill-repository", skill_repository, update_skill_repository),
 ):
     setting_values.add_api_route(f"/{key}", read, methods=["GET"])
-    setting_values.add_api_route(f"/{key}", write, methods=["PUT"], dependencies=[Depends(_require_same_origin_json)])
+    setting_values.add_api_route(f"/{key}", write, methods=["PUT"], dependencies=_write_dependencies)
 router.include_router(setting_values)
 
 
@@ -333,22 +350,19 @@ async def _run_flow_command(runtime: ServerRuntime, flow_id: int, action: Callab
         action(flow)
         return runtime.console_store.detail(flow_id)
 
-    return await runtime.console.db(command)
+    return await _run_command(runtime, command)
 
 
-@router.post("/flows", response_model=FlowDetail, status_code=201)
+@router.post("/flows", response_model=FlowDetail, status_code=201, dependencies=_write_dependencies)
 async def create_flow(request: Request, runtime: Runtime, body: CreateFlowRequest) -> FlowDetail:
     """Validate current GitHub access before atomically persisting input and INITIAL."""
-    _require_same_origin_json(request)
-    try:
+    with _github_errors():
         # Keep these read-only checks aligned with the admin CLI's flow create command.
         repository = await repo_api.fetch_repository(runtime.github.installation(body.installation_id), body.repo)
         if repository.archived:
             raise ConsoleFailure("repository_archived")
         if body.issue_number is not None:
             await Issue(repository, body.issue_number).refetch()
-    except GitHubError as error:
-        raise _github_failure(error) from error
 
     def command() -> FlowDetail:
         flow = FlowService(runtime.database).create_flow(
@@ -361,23 +375,20 @@ async def create_flow(request: Request, runtime: Runtime, body: CreateFlowReques
             raise ConsoleFailure("flow_conflict")
         return runtime.console_store.detail(flow.id)
 
-    return await runtime.console.db(command)
+    return await _run_command(runtime, command)
 
 
-@router.post("/flows/{flow_id}/archive")
-async def archive(request: Request, runtime: Runtime, flow_id: FlowId, body: ArchiveRequest) -> FlowDetail | ArchiveBatch:
+@router.post("/flows/{flow_id}/archive", dependencies=_write_dependencies)
+async def archive(runtime: Runtime, flow_id: FlowId, body: ArchiveRequest) -> FlowDetail | ArchiveBatch:
     """Keep the single-Flow response for callers that did not confirm a descendant scope."""
-    _require_same_origin_json(request)
 
     def command() -> FlowDetail | ArchiveBatch:
         flow = _require_flow(runtime, flow_id)
-        try:
+        with _reject_invalid("archive_scope_changed" if body.include_descendants else "archive_rejected"):
             batch = runtime.service.finish(
                 flow, reason=body.reason, summary=body.summary, expected_attempt_id=body.expected_attempt_id,
                 descendant_scope=body.scope,
             )
-        except ValueError as error:
-            raise ConsoleFailure("archive_scope_changed" if body.include_descendants else "archive_rejected") from error
         if batch is None:
             return runtime.console_store.detail(flow_id)
         return ArchiveBatch(results=[
@@ -385,7 +396,7 @@ async def archive(request: Request, runtime: Runtime, flow_id: FlowId, body: Arc
                           archive_reason=f.archive_reason) for f in batch
         ])
 
-    return await runtime.console.db(command)
+    return await _run_command(runtime, command)
 
 
 def _archive_preview(scope: ArchiveScope, titles: dict[int, str]) -> ArchivePreview:
@@ -418,71 +429,53 @@ def _archive_preview(scope: ArchiveScope, titles: dict[int, str]) -> ArchivePrev
     return ArchivePreview(scope=scope.fingerprint(), targets=targets, skipped=skipped, external_dependencies=warnings)
 
 
-@router.post("/flows/{flow_id}/archive/preview")
-async def preview_archive(request: Request, runtime: Runtime, flow_id: FlowId,
-                          body: ArchivePreviewRequest) -> ArchivePreview:
-    _require_same_origin_json(request)
-
+@router.post("/flows/{flow_id}/archive/preview", dependencies=_write_dependencies)
+async def preview_archive(runtime: Runtime, flow_id: FlowId, body: ArchivePreviewRequest) -> ArchivePreview:
     def preview() -> ArchivePreview:
-        try:
+        with _reject_invalid("archive_scope_unavailable"):
             scope = runtime.service.preview_archive_tree(flow_id, body.expected_attempt_id)
-        except ValueError as error:
-            raise ConsoleFailure("archive_scope_unavailable") from error
         return _archive_preview(scope, runtime.console_store.titles(list(scope.targets)))
 
-    return await runtime.console.db(preview)
+    return await _run_command(runtime, preview)
 
 
-@router.post("/flows/{flow_id}/resume", response_model=FlowDetail)
-async def resume(request: Request, runtime: Runtime, flow_id: FlowId, body: ResumeRequest) -> FlowDetail:
+@router.post("/flows/{flow_id}/resume", response_model=FlowDetail, dependencies=_write_dependencies)
+async def resume(runtime: Runtime, flow_id: FlowId, body: ResumeRequest) -> FlowDetail:
     """Explicit restoration is separate from retry and historical correction."""
-    _require_same_origin_json(request)
 
     def action(flow: Flow) -> None:
-        try:
+        with _reject_invalid("resume_rejected"):
             runtime.service.resume(
                 flow, expected_attempt_id=body.expected_attempt_id, coding_agent=body.coding_agent,
             )
-        except ValueError as error:
-            raise ConsoleFailure("resume_rejected") from error
 
     return await _run_flow_command(runtime, flow_id, action)
 
 
-@router.post("/flows/{flow_id}/retry", response_model=FlowDetail)
-async def retry(request: Request, runtime: Runtime, flow_id: FlowId, body: RetryRequest) -> FlowDetail:
+@router.post("/flows/{flow_id}/retry", response_model=FlowDetail, dependencies=_write_dependencies)
+async def retry(runtime: Runtime, flow_id: FlowId, body: RetryRequest) -> FlowDetail:
     """Request canonical retry, reporting refusal or no change without claiming execution."""
-    _require_same_origin_json(request)
 
     def action(flow: Flow) -> None:
-        try:
-            accepted = runtime.service.retry(flow)
-        except RetryRejected as error:
-            raise ConsoleFailure(error.code, 404 if error.code == "flow_not_found" else 409) from error
-        if not accepted:
+        if not runtime.service.retry(flow):
             raise ConsoleFailure("retry_no_change")
 
     return await _run_flow_command(runtime, flow_id, action)
 
 
-@router.post("/flows/{flow_id}/agent-tasks", response_model=FlowDetail)
+@router.post("/flows/{flow_id}/agent-tasks", response_model=FlowDetail, dependencies=_write_dependencies)
 async def append_agent_task(
     request: Request, runtime: Runtime, flow_id: FlowId, body: AppendAgentTaskRequest,
 ) -> FlowDetail:
     """Append one Agent task without creating a new Flow, branch, or PR."""
-    _require_same_origin_json(request)
 
     def command() -> FlowDetail:
-        try:
-            turn = TurnContext(source=f"user:{request.state.owner_sub}", request_id=str(body.request_id),
-                               notify=body.notify)
-            runtime.service.append_agent_task(flow_id, body.instruction, turn.request_id, body.images, turn=turn)
-        except AgentTaskRejected as error:
-            code = str(error)
-            raise ConsoleFailure(code, 404 if code == "flow_not_found" else 409) from error
+        turn = TurnContext(source=f"user:{request.state.owner_sub}", request_id=str(body.request_id),
+                           notify=body.notify)
+        runtime.service.append_agent_task(flow_id, body.instruction, turn.request_id, body.images, turn=turn)
         return runtime.console_store.detail(flow_id)
 
-    return await runtime.console.db(command)
+    return await _run_command(runtime, command)
 
 
 @router.get("/flows/{flow_id}/jobs", response_model=JobPage)
