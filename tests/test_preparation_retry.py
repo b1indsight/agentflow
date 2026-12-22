@@ -115,8 +115,14 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
 
     await callbacks.poll()
     assert [c.args[0] for c in callbacks._send.await_args_list] == [skills, following, requests[0]]
+    assert [flow for flow, _ in callbacks.dispatch.heads()] == [20, None, 10]
+    # A newly ready inference gets one turn before the next runnable workspace.
+    callbacks.inference_slot.try_dispatch = AsyncMock(return_value=True)
     await callbacks.poll()
+    assert callbacks._send.await_count == 3
     await callbacks.poll()
+    callbacks.inference_slot.try_dispatch.assert_awaited_once()
+    callbacks.inference_slot.try_dispatch.return_value = False
     assert [c.args[0] for c in callbacks._send.await_args_list] == [skills, following, requests[0], requests[2]]
     entry = callbacks.dispatch.get(1, "assignment-1")
     assert entry is not None

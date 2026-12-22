@@ -52,8 +52,8 @@ flowchart TD
 2. **把「用 CSV」记到当前 Attempt。** [append_agent_task](../../app/controler/workflow/service.py#L250) 在 Flow 锁内检查请求 ID。同一请求携带相同正文时直接返回，内容不同则拒绝。输入记录与带有 `awaiting_turn=true` 的 CODING Job 42 一起写入。此时即使 Worker 离线，要求也不会消失。
 3. **激活等待中的 Job。** [激活逻辑](../../app/controler/workflow/service.py#L285)检查已有作业、停止请求、交付和绑定。轮到这次请求才移除等待标记。尚无 PR 时按原会话准备编码任务。若接续的是暂停的评审，还要关联原反馈和已冻结的上下文。消息已记录与执行已授权之间可能隔着整个上一轮。
 4. **空通知唤醒控制端，控制端为连接选 Job。** 入队事务提交后，PostgreSQL 发出空载荷的 dispatch 通知，监听方唤醒 worker 会话。连接就绪且支持执行时，`before_wait` 通过 `_claim_executions` 调用 JobCoordinator。协调器生成分配 token，再调用 `assign_job(worker_id, token, epoch)`。即便被唤醒，只有上报了本 Flow 绑定目录、代次相同且该槽空闲的 worker 才能领取 Job 42；没有合格槽位就继续排队。周期轮询也会走同一入口。[通知触发器](../../app/persistence/schema.py) · [唤醒会话](../../app/controler/runtime.py) · [轮询领取](../../app/controler/workers/callbacks.py) · [工作区选择](../../app/persistence/assignments.py)
-5. **领取和允许发送分两次落库。** 领取事务把 Job 42 改为 `running`，写入 worker、token、目录、代次和租约；此时 `dispatch_authorized_at`、`started_at` 都为空。协调器加载任务快照，核对 Flow、Attempt 和工作区，加入本次模型设置和临时凭据，将 Job 和本次运行所需的参数排入 DispatchQueue。准备可能耗时，期间 Flow 可能已取消；发送前 `authorize_dispatch` 再检查当前 Attempt、交付和分配归属，成功才写 `dispatch_authorized_at`。这个时间表示从此必须考虑“可能已执行”：授权前租约到期且没有待处理停止请求可以重新排队，授权后缺少 Started 需要对账，直接重跑有重复执行风险。[领取写入](../../app/persistence/assignments.py) · [准备参数](../../app/controler/workflow/coordinator.py) · [发送授权](../../app/persistence/stops.py) · [恢复判定](../../app/domain/recovery_policy.py)
-6. **把一次分配装进一条消息。** 连接处理器从队首 Job 构造 ExecuteRequest 并登记预期回复，再交给 Session 封装成 ServerMessage 发出。下图只列与派发有关的字段。内层调用编号由 Job 和 token 推导，因此同一次分配跨连接仍可关联；外层编号在新建信封时生成，标识这次传输。[ExecuteRequest.from_job](../../app/contracts/protocol/execution.py#L294) · [封装发送](../../app/controler/workers/callbacks.py) · [调用编号](../../app/contracts/protocol/execution.py) · [信封编号](../../app/contracts/protocol/common.py)
+5. **领取和允许发送分两次落库。** 领取事务把 Job 42 改为 `running`，写入 worker、token、目录、代次和租约；此时 `dispatch_authorized_at`、`started_at` 都为空。协调器加载任务快照，核对 Flow、Attempt 和工作区，加入本次模型设置和临时凭据，将 Job 和本次运行所需的参数排入 DispatchQueue。准备可能耗时，期间 Flow 可能已取消；发送前 `authorize_dispatch` 再检查当前 Attempt、交付和分配归属，成功才写 `dispatch_authorized_at`。这个时间表示从此必须考虑“可能已执行”：授权前租约到期且没有待处理停止请求可以重新排队，授权后缺少 Started 需要对账，直接重跑有重复执行风险。[领取写入](../../app/persistence/assignments.py) · [准备参数](../../app/controler/workflow/coordinator.py) · [发送授权](../../app/persistence/assignments.py) · [恢复判定](../../app/domain/recovery_policy.py)
+6. **把一次分配装进一条消息。** ServerCallbacks 选出队首 Job，[AssignmentDispatch](../../app/controler/workers/assignment_dispatch.py) 在授权成功后轮转该 Flow，构造 ExecuteRequest 并标记等待启动。ServerCallbacks 登记预期回复，再交给 Session 封装成 ServerMessage 发出。下图只列与派发有关的字段。内层调用编号由 Job 和 token 推导，因此同一次分配跨连接仍可关联；外层编号在新建信封时生成，标识这次传输。[ExecuteRequest.from_job](../../app/contracts/protocol/execution.py#L294) · [封装发送](../../app/controler/workers/callbacks.py) · [调用编号](../../app/contracts/protocol/execution.py) · [信封编号](../../app/contracts/protocol/common.py)
 
    ```text
    ServerMessage   message_id=M，connection_epoch=本次连接
@@ -65,7 +65,7 @@ flowchart TD
          └─ secret，model，effort                本次的可选执行参数
    ```
 
-7. **worker 记录接单，再启动执行。** `on_execute` 用 42 和 T 核对 E，`runtime.receive` 再查本机目录、代次和已有执行记录。首次接单先在本机记录 `received`，成功发出 `server.execution_started(42, T)` 后记录 `started` 并调用执行器。控制端收到 Started，核对分配仍有效才更新 Job 的 `started_at`。普通执行消息 M 不触发控制消息 ACK。看到 Job 42 的 `started_at` 才知道控制端已处理 worker 的启动通知。重复收到已启动的同一次调用，worker 识别已有进度，不再启动第二个编码进程。[worker 接单](../../app/worker/transport/state.py) · [目录与重复调用检查](../../app/worker/runtime.py) · [本机持久化和启动顺序](../../app/worker/execution/lifecycle.py) · [控制端处理 Started](../../app/controler/workers/callbacks.py)
+7. **worker 记录接单，再启动执行。** `on_execute` 用 42 和 T 核对 E，`runtime.receive` 再查本机目录、代次和已有执行记录。首次接单先在本机记录 `received`，成功发出 `server.execution_started(42, T)` 后记录 `started` 并调用执行器。控制端收到 Started，核对分配仍有效才更新 Job 的 `started_at`。普通执行消息 M 不触发控制消息 ACK。看到 Job 42 的 `started_at` 才知道控制端已处理 worker 的启动通知。重复收到已启动的同一次调用，worker 识别已有进度，不再启动第二个编码进程。[worker 接单](../../app/worker/transport/state.py) · [目录与重复调用检查](../../app/worker/runtime.py) · [本机持久化和启动顺序](../../app/worker/execution/lifecycle.py) · [控制端处理 Started](../../app/controler/workers/assignment_dispatch.py)
 
 **职责判断。** 数据库决定“Job 42 现在归谁，可以派发吗”；调用 E 决定“这次分配要执行什么，结果回给哪次调用”；外层消息 M 标识本次写入。[Session 协议](../plan/session-event-architecture.md)说明哪些控制消息另有 ACK。两端都检查工作区也各有依据：控制端检查数据库里的授权，worker 检查即将写入的本地目录。能合并的是第 2 步中同一事务对同一批留言的重复领取。[分配归属](../../app/persistence/stops.py) · [执行回复关联](../../app/controler/workers/callbacks.py) · [协议收件语义](../../app/contracts/protocol/messages.py)
 
@@ -143,12 +143,12 @@ Gateway 将各处理器挂到同一个 Dispatcher。worker 调用 `flow.open_pr`
 | 需要回答的问题 | 状态归属与更新方式 |
 |---|---|
 | 现在该向哪条连接发消息？ | Gateway 按 worker ID 选当前已发布的 Session，Session 负责收发。ServerCallbacks 使用传入的 Session。[连接路由](../../app/communication/gateway.py) |
-| 这条连接下一步可以接受什么消息？ | WorkerRegistration 维护握手进度；ServerCallbacks 读取其就绪标志，管理按 Flow 排队的执行及其启动、停止状态。重连会创建新实例，再按 worker 上报的执行记录与数据库核对。[实例字段](../../app/controler/workers/callbacks.py) · [重连核对](../../app/controler/workers/callbacks.py) |
+| 这条连接下一步可以接受什么消息？ | WorkerRegistration 维护握手进度；ServerCallbacks 读取其就绪标志，按 Flow 选择队首。AssignmentDispatch 和 WorkerCompletion 通过同一条 Execution 维护启动和停止状态。重连会创建新实例，再按 worker 上报的执行记录与数据库核对。[实例字段](../../app/controler/workers/callbacks.py) · [重连核对](../../app/controler/workers/callbacks.py) |
 | 控制端记录的 worker 和 Job 状态是什么？ | WorkerRegistration 在发布、库存更新和断开时调用 WorkerStore，后者持久化连接代次、库存、能力与断开状态。Job 的归属、启动和结果由 AssignmentStore 按分配凭据写入数据库。[worker 登记](../../app/controler/workers/registration.py) · [库存与断开](../../app/persistence/workers.py) · [启动与结果](../../app/controler/workers/callbacks.py) |
 
-例如收到 `Started`，ServerCallbacks 先查本连接执行条目的启动、停止状态和 token，确认当前确实在等这个通知；再调用 `AssignmentStore.start_assignment` 核对数据库中的 Job、worker、连接代次和工作区绑定。成功后通知 JobCoordinator，并清除条目的等待启动标记。前者检查消息顺序，后者确保这次分配仍然有效。[回调](../../app/controler/workers/callbacks.py) · [事务检查](../../app/persistence/assignments.py)
+例如收到 `Started`，ServerCallbacks 将 Job ID 和 token 交给 AssignmentDispatch。它先查本连接执行条目的启动、停止状态和 token，确认当前确实在等这个通知；再调用 `AssignmentStore.start_assignment` 核对数据库中的 Job、worker、连接代次和工作区绑定。成功后通知 JobCoordinator，清除条目的等待启动标记，再更新 WorkerRecovery。[回调](../../app/controler/workers/callbacks.py) · [事务检查](../../app/persistence/assignments.py)
 
-因此通信与业务的分工可以定位到具体调用点。ServerCallbacks 内部的职责较宽：除维护连接状态外，它还安排领取与准备、推进推理槽、协调停止与恢复，并在收到结果后触发 ResultApplication。运行时也保留一组业务回调对象，用于通知 skill 设置变更；查询模型目录要同时检查回调的业务就绪状态和 Gateway 的当前 Session，以排除已被替换的连接。这是调用方需要同时了解两层状态的一处边界。[轮询](../../app/controler/workers/callbacks.py#L276) · [结果处理](../../app/controler/workers/callbacks.py) · [运行时通知](../../app/controler/runtime.py) · [目录查询](../../app/controler/workers/catalog.py)
+因此通信与业务的分工可以定位到具体调用点。ServerCallbacks 内部的职责较宽：除维护连接状态外，它还安排领取与准备、推进推理槽、协调停止与恢复，并将结果交给 WorkerCompletion 处理。运行时也保留一组业务回调对象，用于通知 skill 设置变更；查询模型目录要同时检查回调的业务就绪状态和 Gateway 的当前 Session，以排除已被替换的连接。这是调用方需要同时了解两层状态的一处边界。[轮询](../../app/controler/workers/callbacks.py#L276) · [结果处理](../../app/controler/workers/completion.py) · [运行时通知](../../app/controler/runtime.py) · [目录查询](../../app/controler/workers/catalog.py)
 
 ### 放大创建这一步：哪一层拿锁，哪一层开工？
 
