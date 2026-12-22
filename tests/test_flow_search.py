@@ -11,6 +11,7 @@ from app.contracts.catalog import CatalogGroup, CatalogModel
 from app.contracts.console import ConsoleFailure
 from app.contracts.protocol import tools
 from app.contracts.protocol.common import ExecutionIdentity, call_header
+from app.controler.workers.flow.service import FlowToolService
 from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
 from tests.flow_fixtures import enqueue_job, sql_exec
@@ -70,6 +71,23 @@ def flow_route(store, runtime, job_id, *, epoch="epoch", token="token"):
     return call
 
 
+@pytest.mark.parametrize("fault", ["missing", "duplicate", "special", "mismatched"])
+def test_flow_handler_contract_checked_before_dispatch(server_runtime, monkeypatch, fault):
+    # A helper with the same name must not be exposed if its marker disappears.
+    runtime = server_runtime()
+    callbacks = server_callbacks(runtime, "worker-a", "epoch")
+    if fault == "missing":
+        monkeypatch.delattr(FlowToolService.search, "__flow_call__")
+    elif fault == "duplicate":
+        monkeypatch.setattr(FlowToolService, "other", FlowToolService.search, raising=False)
+    elif fault == "special":
+        monkeypatch.setattr(FlowToolService.read_flow_history, "__flow_call__", tools.FlowHistoryCall, raising=False)
+    else:
+        monkeypatch.setitem(FlowToolService.search.__annotations__, "request", tools.FlowInfoCall)
+    with pytest.raises((ValueError, TypeError), match="Flow handler"):
+        runtime.create_flow_callbacks(callbacks).bind(Dispatcher())
+
+
 async def test_control_search_derives_scope_and_rejects_expired_authority(
     store, prepared_initial, server_runtime, monkeypatch,
 ):
@@ -95,6 +113,8 @@ async def test_control_search_derives_scope_and_rejects_expired_authority(
     # Even a matching local assignment cannot authorize a superseded database epoch.
     stale = await flow_route(store, runtime, job_id, epoch="superseded")()
     assert stale.error and stale.page is None
+    # Binding another connection must not replace the first connection's epoch.
+    assert (await call()).page == page
     with store.transaction() as tx:
         tx.lock_workflow(flow.id)
         tx.stops.request(flow.id)

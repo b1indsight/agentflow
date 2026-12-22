@@ -10,7 +10,7 @@ import pytest
 
 from app.contracts.conversation import HistoryQuery
 from app.contracts.protocol.execution import CodingResult, Succeeded
-from app.contracts.protocol.tools import FlowSearchPage, FlowSearchQuery
+from app.contracts.protocol.tools import FlowSearchPage, FlowSearchQuery, LiveQuery
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import JobState, ReviewItemKind, VcsKind, utcnow
 from app.domain.review_models import ReviewFeedback
@@ -46,7 +46,8 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     calls: list[tuple[str, str]] = []
 
     class Delivery(UnexpectedFlowTools):
-        async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage:
+        async def live_call(self, query: LiveQuery) -> FlowSearchPage:
+            assert isinstance(query, FlowSearchQuery)
             return FlowSearchPage(items=[], counts={}, next_cursor=None, has_more=False)
 
         async def call_tool(

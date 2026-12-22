@@ -22,23 +22,13 @@ from app.contracts.protocol.execution import (
     TerminalPayload,
 )
 from app.contracts.protocol.tools import (
-    FlowCommand,
-    FlowCommandOutcome,
-    FlowHistoryPage,
-    FlowHistoryQuery,
-    FlowInfo,
-    FlowSearchPage,
     FlowSearchQuery,
     FlowToolArguments,
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
-    GetFlowInfo,
-    MergeOutcome,
-    MergePR,
-    ReadFile,
-    RegisterFile,
-    ShareFile,
+    LiveOutcome,
+    LiveQuery,
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import JobState
@@ -83,23 +73,13 @@ class WorkerExecution:
     def __init__(
         self, *, worker_id: str, executor: WorkerExecutor, state: ExecutionState,
         on_change: Callable[[], None] | None = None,
-        info: Callable[[ExecutionIdentity, GetFlowInfo], Awaitable[FlowInfo]] | None = None,
-        merge: Callable[[ExecutionIdentity, MergePR], Awaitable[MergeOutcome]] | None = None,
-        command: Callable[[ExecutionIdentity, FlowCommand], Awaitable[FlowCommandOutcome]] | None = None,
-        transfer: Callable[[ExecutionIdentity, ReadFile | RegisterFile | ShareFile], Awaitable[dict[str, object]]] | None = None,
-        history: Callable[[ExecutionIdentity, FlowHistoryQuery], Awaitable[FlowHistoryPage]] | None = None,
-        search: Callable[[ExecutionIdentity, FlowSearchQuery], Awaitable[FlowSearchPage]] | None = None,
+        dispatch_live: Callable[[ExecutionIdentity, LiveQuery], Awaitable[LiveOutcome]] | None = None,
     ) -> None:
         self.worker_id = worker_id
         self.executor = executor
         self.state = state
         self._on_change = on_change
-        self._info = info
-        self._merge = merge
-        self._command = command
-        self._history = history
-        self._transfer = transfer
-        self._search = search
+        self._dispatch_live = dispatch_live
         self._execution: asyncio.Task[ExecutionResult] | None = None
         self._cancel_requested = False
         self._tool_calls: deque[PendingToolCall] = deque()
@@ -297,33 +277,14 @@ class WorkerExecution:
             raise WorkerProtocolError("result acknowledgement does not match terminal journal")
         self.state.acknowledge(accepted.job_id, JobState(accepted.state))
 
-    async def transfer_file(self, query: ReadFile | RegisterFile | ShareFile) -> dict[str, object]:
-        return await self._live_call(self._transfer, query)
-
-    async def read_flow_history(self, query: FlowHistoryQuery) -> FlowHistoryPage:
-        return await self._live_call(self._history, query)
-
-    async def search_flows(self, query: FlowSearchQuery) -> FlowSearchPage:
-        return await self._live_call(self._search, query)
-
-    async def get_flow_info(self, query: GetFlowInfo) -> FlowInfo:
-        return await self._live_call(self._info, query)
-
-    async def merge(self, query: MergePR) -> MergeOutcome:
-        return await self._live_call(self._merge, query)
-
-    async def flow_command(self, command: FlowCommand) -> FlowCommandOutcome:
-        return await self._live_call(self._command, command)
-
-    async def _live_call[Q, R](
-        self, handler: Callable[[ExecutionIdentity, Q], Awaitable[R]] | None, query: Q,
-    ) -> R:
+    async def live_call(self, query: LiveQuery) -> LiveOutcome:
         """Never replay repository calls across assignments or connections."""
         assignment = self.lease()
         if assignment is None or not isinstance(assignment.task, CodingTask) or assignment.task.purpose != "code":
             raise WorkerProtocolError("Flow tool requires an active coding assignment")
         if isinstance(query, FlowSearchQuery) and assignment.task.pr_number is not None:
             raise WorkerProtocolError("Flow search requires an active initial assignment")
+        handler = self._dispatch_live
         if handler is None:
             raise WorkerProtocolError("Flow tool unavailable")
         identity = ExecutionIdentity(job_id=assignment.job_id, assignment_token=assignment.assignment_token)
