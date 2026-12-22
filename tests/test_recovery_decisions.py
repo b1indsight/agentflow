@@ -64,7 +64,7 @@ def test_sweep_waiting_on_worker_reads_committed_receipt(store, service, monkeyp
                     == "pending"
                 )
             else:
-                stop = tx.stops.pending("w")
+                stop, = tx.stops.pending_for_worker("w")
                 assert tx.stops.confirm(
                     "w",
                     ExecutionStopped(

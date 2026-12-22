@@ -163,9 +163,12 @@ def server_callbacks(runtime, worker_id, epoch):
 
 def recovery_registration(store, job, recovery: RecoveryDescriptor | None) -> Register:
     """Report the same concrete locations and binding selected by the real repository."""
+    bindings = {
+        item.workspace: item for item in store.flows.get_worker_executions(job.assigned_worker_id)
+    }
     items = []
     for workspace in store.workers.list_workspaces(job.assigned_worker_id):
-        binding = store.flows.get_worker_execution(job.assigned_worker_id, workspace.workspace)
+        binding = bindings.get(workspace.workspace)
         items.append(
             WorkspaceInventory(
                 workspace=workspace.workspace,

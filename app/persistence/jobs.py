@@ -45,6 +45,14 @@ CLEAR_WORKER_SLOT_SQL = (
     " AND w.worker_id=j.assigned_worker_id AND w.workspace=j.workspace"
     " AND w.generation=j.generation AND w.current_job_id=j.id"
 )
+CLEAR_BOUND_WORKER_SLOT_SQL = (
+    "UPDATE workers SET current_job_id=NULL WHERE worker_id=%s AND workspace=%s"
+    " AND generation=%s AND current_job_id=%s"
+)
+_AWAITING_TURN_SQL = "state='queued' AND payload ? 'awaiting_turn'"
+_UNAPPLIED_RESULT_SQL = (
+    f"state=%s AND {WRITABLE_JOB_SQL} AND result_received_at IS NOT NULL AND result_applied_at IS NULL"
+)
 
 
 def _job_for_read(**row: Any) -> Job:
@@ -111,7 +119,7 @@ class JobStore(Repository):
 
     def has_queued_input(self, attempt_id: int) -> bool:
         return self._db.exists(
-            "SELECT FROM jobs WHERE attempt_id=%s AND state='queued' AND payload ? 'awaiting_turn'", (attempt_id,),
+            f"SELECT FROM jobs WHERE attempt_id=%s AND {_AWAITING_TURN_SQL}", (attempt_id,),
         )
 
     def has_active_job(self, flow_id: int) -> bool:
@@ -221,7 +229,7 @@ class JobStore(Repository):
     def enqueue_notification(self, flow: Flow, member: NotificationMember) -> None:
         """Under the target workflow lock, only the unactivated queue tail can grow."""
         tail = self._db.one(
-            "SELECT * FROM jobs WHERE attempt_id=%s AND state='queued' AND payload ? 'awaiting_turn'"
+            f"SELECT * FROM jobs WHERE attempt_id=%s AND {_AWAITING_TURN_SQL}"
             " ORDER BY id DESC LIMIT 1 FOR UPDATE", (flow.required_attempt_id,), model=Job,
         )
         instruction = member.instruction()
@@ -252,7 +260,7 @@ class JobStore(Repository):
 
     def next_pending_turn(self, attempt_id: int, *, owner_only: bool = False) -> Job | None:
         job = self._db.one(
-            "SELECT * FROM jobs WHERE attempt_id=%s AND state='queued' AND payload ? 'awaiting_turn'"
+            f"SELECT * FROM jobs WHERE attempt_id=%s AND {_AWAITING_TURN_SQL}"
             " AND (NOT %s OR starts_with(payload->'turn'->>'source','user:'))"
             " ORDER BY id LIMIT 1 FOR UPDATE", (attempt_id, owner_only), model=Job,
         )
@@ -266,7 +274,7 @@ class JobStore(Repository):
     def retire_input(self, job: Job) -> None:
         self._db.exec(
             "UPDATE jobs SET state='done',result_applied_at=now(),updated_at=now()"
-            " WHERE id=%s AND state='queued' AND payload ? 'awaiting_turn'", (job.id,),
+            f" WHERE id=%s AND {_AWAITING_TURN_SQL}", (job.id,),
         )
 
     def activate_turn(self, flow: Flow, job: Job, payload: dict) -> None:
@@ -320,8 +328,7 @@ class JobStore(Repository):
     def unapplied_result_ceiling(self) -> int:
         """Freeze a finite scan boundary so new results cannot postpone older retries forever."""
         return int(self._db.scalar(
-            "SELECT COALESCE(MAX(id),0) FROM jobs WHERE state=%s"
-            f" AND {WRITABLE_JOB_SQL} AND result_received_at IS NOT NULL AND result_applied_at IS NULL",
+            f"SELECT COALESCE(MAX(id),0) FROM jobs WHERE {_UNAPPLIED_RESULT_SQL}",
             (JobState.RUNNING,),
         ))
 
@@ -330,8 +337,7 @@ class JobStore(Repository):
     ) -> list[Job]:
         """Page interrupted terminal results by stable job ID; recovery wraps after the last page."""
         return self._db.all(
-            "SELECT * FROM jobs WHERE state=%s AND result_received_at IS NOT NULL"
-            f" AND {WRITABLE_JOB_SQL} AND result_applied_at IS NULL AND id>%s"
+            f"SELECT * FROM jobs WHERE {_UNAPPLIED_RESULT_SQL} AND id>%s"
             " AND (%s::bigint IS NULL OR id<=%s) ORDER BY id LIMIT %s",
             (JobState.RUNNING, after_id, through_id, through_id, limit), model=Job,
         )
@@ -372,13 +378,11 @@ class JobStore(Repository):
                 )
         return completed
 
-    def record_control_result(self, job_id: int, terminal: Failed, reason: str) -> None:
+    def record_control_result(self, job: Job, terminal: Failed, reason: str) -> None:
         """Record a control-generated terminal outcome while holding the workflow/job locks."""
-        job = self.get_job(job_id)
         if (
-            job is None
-            or job.kind is JobKind.INFERENCE
-            or terminal.job_id != job_id
+            job.kind is JobKind.INFERENCE
+            or terminal.job_id != job.id
             or terminal.assignment_token != (job.assignment_token if job.assignment_token is not None else "control")
         ):
             raise ValueError("control terminal does not match its assignment")
@@ -387,7 +391,7 @@ class JobStore(Repository):
             "UPDATE jobs SET result_payload=%s,result_digest=%s,result_received_at=%s,"
             " last_error=%s WHERE id=%s AND state=%s AND result_received_at IS NULL",
             (Jsonb(inbox.model_dump(mode="json")), terminal_digest(terminal),
-             self._db.now(), reason, job_id, JobState.RUNNING),
+             self._db.now(), reason, job.id, JobState.RUNNING),
         )
 
     def set_job_error(self, job_id: int, reason: str) -> None:

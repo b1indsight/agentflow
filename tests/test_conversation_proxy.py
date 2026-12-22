@@ -22,7 +22,6 @@ from app.controler.workers.conversation import (
 from app.controler.workers.transport import control_ack
 from app.controler.workflow.service import ControlService
 from app.domain.models import JobKind
-from app.persistence.database import required
 from tests.fakes import Socket
 from tests.flow_fixtures import enqueue_job
 from tests.test_conversation_history import OTHER, SESSION, codex_agent, message, rollout
@@ -344,7 +343,7 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
     flow, *_ = completed_open_initial
     service = ControlService(database=store.database)
     service.cancel(flow)
-    stop = required(store.stops.pending("worker-a"))
+    stop, = store.stops.pending_for_worker("worker-a")
     assert store.stops.confirm("worker-a", ExecutionStopped(
         **stop.fence().model_dump(), execution_nonce="first-execution",
     ), "epoch")

@@ -138,7 +138,7 @@ agentflow flow show 42
 
 若明确要结束正在执行的任务，才使用取消。取消会请求停止原进程，不能撤回已经推送的提交或已发送的评论。离线时，发出请求和确认停止之间可能相隔很久；[取消后仍保留位置的测试](../../tests/test_cancel_drain.py)覆盖了这段时间。值班处理可从[运维手册](../operations/runbook.md)查看分配与远端回写记录。
 
-取消走的是 [`ControlService.cancel` → `finish`](../../app/controler/workflow/service.py)：以当前 Attempt 请求放弃，在[保存结论时登记停止请求](../../app/controler/workflow/service.py)。worker 返回 `ExecutionStopped` 后，[`StopStore.confirm`](../../app/persistence/stops.py#L103)还要在锁内逐项核对请求 ID、当前连接、Job 和分配令牌，首次确认还要匹配工作区代次。[确认测试](../../tests/test_cancel_drain.py)先用旧连接提交回执，得到 `False`；换回当前连接才成功，重复提交同一回执也能得到确认。
+取消走的是 [`ControlService.cancel` → `finish`](../../app/controler/workflow/service.py)：以当前 Attempt 请求放弃，在[保存结论时登记停止请求](../../app/controler/workflow/service.py)。worker 返回 `ExecutionStopped` 后，[`StopStore.confirm`](../../app/persistence/stops.py#L98)还要在锁内逐项核对请求 ID、当前连接、Job 和分配令牌，首次确认还要匹配工作区代次。[确认测试](../../tests/test_cancel_drain.py)先用旧连接提交回执，得到 `False`；换回当前连接才成功，重复提交同一回执也能得到确认。
 
 若取消发生在授权派发与 Worker 接单之间，Worker 返回 `not_received`，包括首次回答前正常重启的情况。检查控制端只发一次 stop、同一连接可启动另一项任务，见[丢失派发的双端测试](../../tests/test_remote_e2e.py#L262)。
 

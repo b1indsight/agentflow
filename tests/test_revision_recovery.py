@@ -415,7 +415,7 @@ async def test_failed_revision_cannot_retry_coding_after_merge(store, service, p
     assert notice.kind is models.JobKind.ARCHIVE and notice.state is models.JobState.RUNNING
     assert notice.assigned_worker_id is None and notice.assignment_token is None
     assert notice.result_payload["terminal"]["type"] == "merge_archive"
-    stop = store.stops.pending("worker-a")
+    stop, = store.stops.pending_for_worker("worker-a")
     assert stop.job_id == job.id and binding.released_at is None
     with pytest.raises(ValueError, match="archived Flow"):
         service.retry(flow)
@@ -423,7 +423,7 @@ async def test_failed_revision_cannot_retry_coding_after_merge(store, service, p
     assert store.flows.get_active_flow(flow.repo, flow.issue_number) is None
     assert store.jobs.list_jobs(flow.id) == jobs
     assert store.flows.get_flow_execution(flow.id) == binding
-    assert store.stops.pending("worker-a") == stop
+    assert store.stops.pending_for_worker("worker-a") == [stop]
     assert store.assignments.assign_job("worker-a", "after-merge", "epoch") is None
     assert store.attempts.get_delivery(flow.id) == delivery
 
@@ -479,7 +479,7 @@ async def test_rejected_revision_notification_keeps_verified_result_recoverable(
         assert store.flows.get_flow(flow.id) == archived
         assert store.jobs.list_jobs(flow.id) == jobs
         assert store.flows.get_flow_execution(flow.id).released_at is None
-        assert store.stops.pending("worker-a").job_id == job.id
+        assert [s.job_id for s in store.stops.pending_for_worker("worker-a")] == [job.id]
         assert github.comments == comments and github.review_requests == []
         assert store.attempts.get_attempt(task.attempt_id).codex_session_id == "old-session"
         return

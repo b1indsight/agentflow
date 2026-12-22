@@ -388,5 +388,5 @@ class JobCoordinator:
                     assignment_token=current.assignment_token or "control",
                     error=reason,
                 )
-                JobStore(tx).record_control_result(job.id, message, reason)
+                JobStore(tx).record_control_result(current, message, reason)
         await self.results.apply(job.id)

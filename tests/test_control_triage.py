@@ -272,7 +272,7 @@ async def test_judge_failure_then_ignore_keeps_cleanup_owner(store, completed_op
     assert notice.assignment_token is None
     assert notice.result_payload["terminal"]["type"] == "merge_archive"
     assert store.assignments.assign_job("worker-a", "archive", "epoch") is None
-    stop = store.stops.pending("worker-a")
+    stop, = store.stops.pending_for_worker("worker-a")
     assert stop.job_id == initial.arguments.job_id
     assert store.stops.confirm(
         "worker-a", ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"), "epoch"

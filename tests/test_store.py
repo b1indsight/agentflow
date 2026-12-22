@@ -645,8 +645,8 @@ def test_epoch_fencing_and_started_recovery_grace(lease_store):
     assert store.assignments.sweep_expired_assignments() == (0, 1)
     assert store.assignments.sweep_expired_assignments() == (0, 0)
     assert store.jobs.get_job(queued.id).state is JobState.FAILED  # type: ignore[union-attr]
-    stop = store.stops.pending("worker-1")
-    assert stop is not None and stop.job_id == queued.id
+    stop, = store.stops.pending_for_worker("worker-1")
+    assert stop.job_id == queued.id
     assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED  # type: ignore[union-attr]
     assert store.flows.get_flow_execution(flow.id).released_at is None  # type: ignore[union-attr]
 
@@ -858,12 +858,13 @@ def test_control_inbox_validates_ownership_and_keeps_only_business_data(store, t
     )
     with store.transaction() as tx:
         tx.lock_workflow(flow.id)
-        tx.lock_job(job.id)
+        locked = tx.lock_job(job.id)
+        assert locked is not None
         with pytest.raises(ValueError, match="assignment"):
             tx.jobs.record_control_result(
-                job.id, terminal.model_copy(update={"assignment_token": "wrong"}), terminal.error
+                locked, terminal.model_copy(update={"assignment_token": "wrong"}), terminal.error
             )
-        tx.jobs.record_control_result(job.id, terminal, terminal.error)
+        tx.jobs.record_control_result(locked, terminal, terminal.error)
     persisted = store.jobs.get_job(job.id)
     inbox = decode_result_inbox(
         persisted.result_payload,
@@ -942,7 +943,7 @@ def test_stop_confirmation_replays_real_receipt_without_rewriting_known_digest(
     job = store.assignments.assign_job("worker", "token", "epoch-1")
     assert store.assignments.start_assignment(job.id, attempt.id, "worker", "token", "epoch-1")
     service.cancel(flow)
-    intent = store.stops.pending("worker")
+    intent, = store.stops.pending_for_worker("worker")
     receipt = execution_rpc.ExecutionStopped(**intent.fence().model_dump(), execution_nonce="real-cleanup")
     expected = stop_receipt_digest(receipt)
     if historical_version is not None:

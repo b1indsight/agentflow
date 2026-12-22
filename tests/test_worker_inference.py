@@ -633,3 +633,54 @@ async def test_utility_model_settings_apply_to_worker_inference_independently_of
         server.gateway.wake_all()
         await settled(store, fallback_job, JobState.DONE)
     assert seen == [("worker-a", "agy", "gemini-flash", None)]
+
+
+def test_assign_inference_locks_once_and_skips_cancelled_candidate(store, monkeypatch):
+    from app.persistence.database import Database
+    from app.persistence.jobs import JobStore
+    from tests.workspace_fixtures import register_worker
+
+    register_worker(store, "worker-a", epoch="epoch")
+    assert store.workers.worker_ready(
+        "worker-a", "epoch", inference_models.InferenceCapability(adapter_version="codex/v1"),
+    )
+    flow = store.flows.create_flow("owner/repo", 77, 42)
+    infer = store.inference.enqueue_inference(request(), flow_id=flow.id)
+
+    counts = {"lock_workflow": 0, "lock_job": 0, "get_job": 0, "worker_owner_reads": 0}
+    for cls, name in ((Database, "lock_workflow"), (Database, "lock_job"), (JobStore, "get_job")):
+        original = getattr(cls, name)
+
+        def counted(self, *args, _orig=original, _key=name, **kwargs):
+            counts[_key] += 1
+            return _orig(self, *args, **kwargs)
+
+        monkeypatch.setattr(cls, name, counted)
+
+    original_one = Database.one
+
+    def counted_one(self, query, *args, **kwargs):
+        if isinstance(query, str) and "FROM workers WHERE worker_id=%s AND repository IS NULL" in query:
+            counts["worker_owner_reads"] += 1
+        return original_one(self, query, *args, **kwargs)
+
+    monkeypatch.setattr(Database, "one", counted_one)
+
+    claimed = store.assignments.assign_job("worker-a", "token-infer", "epoch", slot="infer")
+    assert claimed is not None and claimed.id == infer.id and claimed.state is JobState.RUNNING
+    assert counts == {"lock_workflow": 1, "lock_job": 1, "get_job": 0, "worker_owner_reads": 0}
+
+    # Release the inference slot, expire a second job, and verify claim settles without occupying the slot.
+    with store.transaction() as tx:
+        locked = required(tx.lock_job(claimed.id))
+        tx.inference.settle_inference(locked, None)
+    expired = store.inference.enqueue_inference(request(), flow_id=flow.id)
+    sql_exec(
+        store,
+        "UPDATE jobs SET inference=jsonb_set(inference,'{deadline_at}',to_jsonb(%s::text)) WHERE id=%s",
+        ((store.now() - timedelta(seconds=1)).isoformat(), expired.id),
+    )
+    assert store.assignments.assign_job("worker-a", "token-expired", "epoch", slot="infer") is None
+    assert required(store.jobs.get_job(expired.id)).state is JobState.FAILED
+    owner = next(w for w in store.workers.list_workers() if w.worker_id == "worker-a")
+    assert owner.current_inference_job_id is None

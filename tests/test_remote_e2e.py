@@ -289,12 +289,12 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, service, r
     async with remote_connection(server, worker):
         await asyncio.wait_for(lost.wait(), 5)
     control.cancel(flow)
-    intent = required(store.stops.pending("worker-1"))
+    intent, = store.stops.pending_for_worker("worker-1")
     restarted = WorkerRuntime(worker.settings)
     monkeypatch.setattr("app.worker.execution.executor.WorkerExecutor.execute",
                         AsyncMock(side_effect=RuntimeError("scripted executor exit")))
     async with remote_connection(server, restarted):
-        await wait_until(lambda: store.stops.pending("worker-1") is None)
+        await wait_until(lambda: not store.stops.pending_for_worker("worker-1"))
         assert required(store.jobs.get_job(intent.job_id)).started_at is None
         assert required(store.flows.get_flow_execution(flow.id)).released_at is not None
         other = required(control.create_flow("owner/repo", 9, 42, base_branch="trunk"))

@@ -24,6 +24,8 @@ _CHECK_BY_SOURCE = (
     "SELECT s.*,f.current_attempt_id AS attempt_id FROM reconcile_checks s JOIN flows f ON f.id=s.flow_id"
     " WHERE s.flow_id=%s AND s.source=%s"
 )
+_FEEDBACK_SOURCES = "('issue_comments'),('pr_comments'),('reviews'),('threads'),('ci')"
+_PR_SOURCES = f"('{PR_SOURCE}')"
 _DUE_CHECKS = (
     "SELECT s.*,a.id AS attempt_id FROM reconcile_checks s JOIN flows f ON f.id=s.flow_id"
     " JOIN attempts a ON a.id=f.current_attempt_id"
@@ -71,24 +73,31 @@ class ReconcileStore(Repository):
             (self._db.now() + timedelta(seconds=delay), reason, flow_id, source),
         )
 
-    def feedback_seed(self, limit: int) -> None:
+    def _seed(self, sources_sql: str, eligible_sql: str, order_by: str, limit: int) -> None:
         self._db.exec(
             "INSERT INTO reconcile_checks(flow_id,source,next_at)"
             " SELECT f.id,s.source,%s FROM flows f JOIN attempts a ON a.id=f.current_attempt_id"
-            " CROSS JOIN (VALUES ('issue_comments'),('pr_comments'),('reviews'),('threads'),('ci')) s(source)"
-            f" WHERE {_FEEDBACK_RECONCILE_ELIGIBLE}"
+            f" CROSS JOIN (VALUES {sources_sql}) s(source) WHERE {eligible_sql}"
             " AND NOT EXISTS (SELECT 1 FROM reconcile_checks r"
-            " WHERE r.flow_id=f.id AND r.source=s.source) ORDER BY f.id,s.source"
+            f" WHERE r.flow_id=f.id AND r.source=s.source) ORDER BY {order_by}"
             " LIMIT %s ON CONFLICT DO NOTHING",
             (self._db.now(), limit),
         )
 
-    def feedback_due(self, limit: int) -> list[FeedbackCheck]:
+    def _due[T](
+        self, source_filter: str, eligible_sql: str, order_by: str, limit: int, model: type[T],
+    ) -> list[T]:
         return self._db.all(
-            f"{_DUE_CHECKS} WHERE s.next_at<=%s AND s.source<>%s AND {_FEEDBACK_RECONCILE_ELIGIBLE}"
-            " ORDER BY s.next_at,s.flow_id,s.source LIMIT %s",
-            (self._db.now(), PR_SOURCE, limit), model=FeedbackCheck,
+            f"{_DUE_CHECKS} WHERE {source_filter} AND s.next_at<=%s AND {eligible_sql}"
+            f" ORDER BY {order_by} LIMIT %s",
+            (PR_SOURCE, self._db.now(), limit), model=model,
         )
+
+    def feedback_seed(self, limit: int) -> None:
+        self._seed(_FEEDBACK_SOURCES, _FEEDBACK_RECONCILE_ELIGIBLE, "f.id,s.source", limit)
+
+    def feedback_due(self, limit: int) -> list[FeedbackCheck]:
+        return self._due("s.source<>%s", _FEEDBACK_RECONCILE_ELIGIBLE, "s.next_at,s.flow_id,s.source", limit, FeedbackCheck)
 
     def feedback_get(self, flow_id: int, source: ReconcileSource) -> FeedbackCheck | None:
         return self._db.one(_CHECK_BY_SOURCE, (flow_id, source), model=FeedbackCheck)
@@ -134,21 +143,10 @@ class ReconcileStore(Repository):
 
     def seed(self, limit: int) -> None:
         """Incrementally register existing tracked PRs; never infer new Flows from GitHub."""
-        self._db.exec(
-            "INSERT INTO reconcile_checks(flow_id,source,next_at)"
-            " SELECT f.id,%s,%s FROM flows f JOIN attempts a ON a.id=f.current_attempt_id"
-            f" WHERE {PR_RECONCILE_ELIGIBLE}"
-            " AND NOT EXISTS (SELECT 1 FROM reconcile_checks r WHERE r.flow_id=f.id AND r.source=%s)"
-            " ORDER BY f.id LIMIT %s ON CONFLICT DO NOTHING",
-            (PR_SOURCE, self._db.now(), PR_SOURCE, limit),
-        )
+        self._seed(_PR_SOURCES, PR_RECONCILE_ELIGIBLE, "f.id", limit)
 
     def due(self, limit: int) -> list[ReconcileState]:
-        return self._db.all(
-            f"{_DUE_CHECKS} WHERE s.source=%s AND s.next_at<=%s AND {PR_RECONCILE_ELIGIBLE}"
-            " ORDER BY s.next_at,s.flow_id LIMIT %s",
-            (PR_SOURCE, self._db.now(), limit), model=ReconcileState,
-        )
+        return self._due("s.source=%s", PR_RECONCILE_ELIGIBLE, "s.next_at,s.flow_id", limit, ReconcileState)
 
     def get(self, flow_id: int) -> ReconcileState | None:
         return self._db.one(_CHECK_BY_SOURCE, (flow_id, PR_SOURCE), model=ReconcileState)

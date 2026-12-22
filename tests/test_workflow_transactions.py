@@ -527,7 +527,7 @@ async def test_dispatch_notifications_follow_committed_queue_and_stop_transition
             assert store.assignments.authorize_dispatch(job.id, "w", "token", "epoch")
             service.cancel(flow)
             await wakes.get()
-            assert store.stops.pending("w").job_id == job.id
+            assert [s.job_id for s in store.stops.pending_for_worker("w")] == [job.id]
             with pytest.raises(TimeoutError):
                 await asyncio.wait_for(wakes.get(), 0.1)
     finally:

@@ -74,11 +74,12 @@ class WebhookStore(LeaseStore):
     def lock(self, item: Webhook) -> bool:
         return self._lock(item.delivery_id, item.claim_token) is not None
 
+    _PROCESSING_CLAIM = "WHERE delivery_id=%s AND state='processing' AND claim_token=%s"
+
     def complete(self, item: Webhook) -> bool:
         return self._db.exists(
             "UPDATE events SET state='done',processed_at=%s,error_code=NULL,"
-            "claim_token=NULL,claim_expires_at=NULL WHERE delivery_id=%s "
-            "AND state='processing' AND claim_token=%s RETURNING delivery_id",
+            f"claim_token=NULL,claim_expires_at=NULL {self._PROCESSING_CLAIM} RETURNING delivery_id",
             (self._db.now(), item.delivery_id, item.claim_token),
         )
 
@@ -88,20 +89,18 @@ class WebhookStore(LeaseStore):
         delay = min(60, uniform(0.8, 1.2) * 2 ** min(item.attempts - 1, 6))
         self._db.exec(
             "UPDATE events SET state=%s,next_at=%s,error_code=%s,"
-            "claim_token=NULL,claim_expires_at=NULL WHERE delivery_id=%s "
-            "AND state='processing' AND claim_token=%s",
+            f"claim_token=NULL,claim_expires_at=NULL {self._PROCESSING_CLAIM}",
             ("blocked" if blocked else "pending", self._db.now() + timedelta(seconds=delay),
              error_code, item.delivery_id, item.claim_token),
         )
 
     def list(self, limit: int = 50, *, blocked: bool = False) -> list[Webhook]:
-        if blocked:
-            return self._db.all(
-                "SELECT * FROM events WHERE inbox_position IS NOT NULL AND state='blocked'"
-                " ORDER BY inbox_position LIMIT %s", (limit,), model=Webhook,
-            )
+        clause = (
+            "AND state='blocked' ORDER BY inbox_position"
+            if blocked else "ORDER BY received_at DESC,delivery_id"
+        )
         return self._db.all(
-            "SELECT * FROM events WHERE inbox_position IS NOT NULL ORDER BY received_at DESC,delivery_id LIMIT %s",
+            f"SELECT * FROM events WHERE inbox_position IS NOT NULL {clause} LIMIT %s",
             (limit,), model=Webhook,
         )
 

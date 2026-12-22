@@ -38,7 +38,7 @@ def test_assignment_rejection_preserves_competing_evidence(store, service, race)
         store._db._clock = lambda: job.created_at + timedelta(days=1)
     elif race == "binding":
         service.cancel(flow)
-        stop = store.stops.pending("worker")
+        stop, = store.stops.pending_for_worker("worker")
         assert store.stops.confirm(
             "worker",
             ExecutionStopped(

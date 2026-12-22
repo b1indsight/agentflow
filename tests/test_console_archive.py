@@ -349,7 +349,7 @@ def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_th
     store.attempts.update_attempt(attempt)
     control = service
     control.cancel(flow)
-    stop = store.stops.pending("w")
+    stop, = store.stops.pending_for_worker("w")
     binding = store.flows.get_flow_execution(flow.id)
     job_before = store.jobs.get_job(job.id)
     console = ConsoleStore(store.database)
@@ -364,7 +364,7 @@ def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_th
     assert cleanup.payload == {"flow_id": flow.id, "attempt_id": attempt.id, "session_id": thread}
     control.cancel(store.flows.get_flow(flow.id))
     assert archives.pending("w") == [cleanup]
-    assert store.stops.pending("w") == stop
+    assert store.stops.pending_for_worker("w") == [stop]
     assert store.flows.get_flow_execution(flow.id) == binding
     assert store.jobs.get_job(job.id) == job_before
     with pytest.raises(ValueError, match="explicit resume"):

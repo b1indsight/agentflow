@@ -88,7 +88,7 @@ async def test_merged_initial_retry_keeps_execution_facts_without_reopening(
     assert merged is not None and merged.state is models.DeliveryState.MERGED
     archived = store.flows.get_flow(flow.id)
     assert (archived.state, archived.archive_reason) == (models.FlowState.ARCHIVED, models.ArchiveReason.SUCCEEDED)
-    stop = store.stops.pending("worker-b")
+    stop, = store.stops.pending_for_worker("worker-b")
     binding = store.flows.get_flow_execution(flow.id)
     if exit_code == 0:
         result = initial_result.model_copy(
@@ -114,7 +114,7 @@ async def test_merged_initial_retry_keeps_execution_facts_without_reopening(
     assert await subject.results.apply(job.id) is expected
     assert store.attempts.get_delivery(flow.id) == merged
     assert store.flows.get_flow(flow.id) == archived
-    assert store.stops.pending("worker-b") == stop and stop.job_id == job.id
+    assert store.stops.pending_for_worker("worker-b") == [stop] and stop.job_id == job.id
     assert store.flows.get_flow_execution(flow.id) == binding
     report_settled(store, job.id, epoch="epoch-b")
     assert store.flows.get_flow_execution(flow.id).released_at is None
