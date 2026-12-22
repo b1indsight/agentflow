@@ -9,7 +9,7 @@ import pytest
 
 from app import github as gh
 from app.controler.reconciliation.resources import FeedbackService
-from app.controler.tasks import drain_bounded
+from app.controler.reconciliation.scheduler import GitHubSync
 from app.domain import models
 from app.domain.flow_policy import FlowEvent
 from app.github import threads as thread_api
@@ -71,14 +71,15 @@ def page(clock, github_id=101, **changes):
 
 
 class FeedbackPass(FeedbackService):
-    def __init__(self, *args, concurrency=4, batch_size=64, **kwargs):
+    def __init__(self, *args, batch_size=64, **kwargs):
         super().__init__(*args, **kwargs)
-        self.concurrency, self.batch_size = concurrency, batch_size
+        self.batch_size = batch_size
 
     async def sweep(self):
         self.reconcile_store.discover(DISCUSSIONS, self.batch_size)
         checks = self.reconcile_store.feedback_due(self.batch_size, DISCUSSIONS)
-        await drain_bounded(checks, self.concurrency, self.handle, on_error=lambda _: pytest.fail("check failed"))
+        for check in checks:
+            await self.handle(check)
 
 
 def poller(store, github, **options):
@@ -387,7 +388,9 @@ async def test_source_pool_is_bounded_and_cancellation_joins_reads(store, review
     monkeypatch.setattr(gh.Issue, "fetch_comments", slow_page)
     monkeypatch.setattr(gh.PullRequest, "fetch_comments", slow_page)
     monkeypatch.setattr(gh.PullRequest, "fetch_reviews", slow_page)
-    task = asyncio.create_task(poller(store, github, concurrency=2).sweep())
+    sync = GitHubSync(store.database, capacity=2, batch_size=64)
+    sync.register(DISCUSSIONS, poller(store, github).handle)
+    task = asyncio.create_task(sync.run())
     await asyncio.wait_for(entered.wait(), 1)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -562,6 +565,7 @@ async def test_nested_scan_retries_and_resumes_after_restart(
     # A failed suffix request must leave the saved position intact across a process restart.
     first = github_fakes.thread_node(following="comments-20")
     first["comments"]["nodes"] = [github_fakes.thread_node(number=i)["comments"]["nodes"][0] for i in range(1, 21)]
+    first["comments"]["nodes"][0]["diffHunk"] = "@@ bound"
     responses = iter([
         github_fakes.thread_page(first, following="threads-next"),
         RuntimeError("interrupted"),
@@ -585,6 +589,7 @@ async def test_nested_scan_retries_and_resumes_after_restart(
     state = ThreadScanState.model_validate_json(check.cursor)
     assert state.cursor == "threads-next" and state.thread.comments.items == ()
     assert len(store.reviews.pending(review_flow.id)) == 20
+    assert store.reviews.pending(review_flow.id)[0].diff_hunk == "@@ bound"
     saved = check.cursor
     clock.now += timedelta(seconds=6)
     await poller(store, github).sweep()
@@ -598,3 +603,18 @@ async def test_nested_scan_retries_and_resumes_after_restart(
     assert len(store.reviews.pending(review_flow.id)) == 22
     assert [call["cursor"] for call in calls] == [None, "comments-20", "comments-20", "threads-next"]
     assert store.reconcile.feedback_get(review_flow.id, "threads").cursor is None
+
+
+async def test_confirmed_inline_preserves_submission_deadline_and_excerpt(
+    store, github, review_flow, clock, thread_page_resources,
+):
+    # The submission can be ingested before the remote thread becomes visible.
+    ingest(store, review_flow, feedback(clock, kind=models.ReviewItemKind.REVIEW_BODY,
+                                       signal="request_changes", submitted=True))
+    deadline = clock.now + timedelta(seconds=15)
+    clock.now += timedelta(seconds=4)
+    github.pages["threads", None] = thread_batch(clock, human(updated_at=clock.now, diff_hunk="@@ bound"))
+    await poller(store, github).sweep()
+    assert sql_one(store, "SELECT due_at FROM review_buffers")["due_at"] == deadline
+    inline = next(item for item in store.reviews.pending(review_flow.id) if item.github_id == 1)
+    assert inline.diff_hunk == "@@ bound"

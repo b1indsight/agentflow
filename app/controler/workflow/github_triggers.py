@@ -64,15 +64,25 @@ class IssueService:
     async def handle(self, target: IssueTarget) -> SourcePage:
         return await read_source(target.repo, target.number, None, "issue.description")
 
+    @staticmethod
+    def eligible(event: GitHubEvent, settings: ServerSettings, bot_login: str) -> bool:
+        fact = event.fact
+        if (not isinstance(fact, IssueChange) or event.action not in {"labeled", "unlabeled"}
+                or not fact.label or label_key(fact.label) != label_key(settings.trigger_label)
+                or event.sender.automated(bot_login)):
+            return False
+        if event.action == "labeled" and event.sender.login not in settings.allowlist:
+            logger.warning("trigger by non-allowlisted user {} ignored", event.sender.login)
+            return False
+        return True
+
     def prepare(
         self, github: GitHubApp, event: GitHubEvent, settings: ServerSettings, loop: asyncio.AbstractEventLoop | None,
     ) -> bool | None:
-        fact = event.fact
-        if (not isinstance(fact, IssueChange) or not fact.label
-                or label_key(fact.label) != label_key(settings.trigger_label)
-                or event.sender.automated(github.bot_login)
-                or (event.action == "labeled" and event.sender.login not in settings.allowlist)):
+        if not self.eligible(event, settings, github.bot_login):
             return None
+        fact = event.fact
+        assert isinstance(fact, IssueChange) and fact.label
         if event.installation_id is None:
             raise ValueError("missing installation")
         target = IssueTarget(Repository(github.installation(event.installation_id), event.repository), fact.number)
@@ -93,14 +103,9 @@ def issue_trigger(ctx: ReceiptContext, fact: IssueChange, event: GitHubEvent) ->
     if event.sender.automated(ctx.bot_login) or not ctx.webhook_store.reserve(event.audit, None):
         return
     repo = event.repository
-    if fact.label is None or label_key(fact.label) != label_key(ctx.settings.trigger_label):
-        return
     if ctx.label_present is None or ctx.label_present != (event.action == "labeled"):
         return
     if event.action == "labeled":
-        if event.sender.login not in ctx.settings.allowlist:
-            logger.warning("trigger by non-allowlisted user {} ignored", event.sender.login)
-            return
         ctx.service.create_flow(repo, fact.number, event.installation_id)
     elif event.action == "unlabeled":
         flow = ctx.flows.get_active_flow(repo, fact.number)

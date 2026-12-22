@@ -4,7 +4,7 @@ import pytest
 from app.controler.config import ServerSettings
 from app.controler.events.webhooks import WebhookConsumer
 from app.controler.workflow.creation import FlowService
-from app.controler.workflow.github_triggers import ReceiptContext
+from app.controler.workflow.github_triggers import IssueService, ReceiptContext
 from app.domain.models import ArchiveReason, DeliveryState, FlowState
 from app.github.events import normalize_webhook
 from app.persistence.activity import ActivityStore
@@ -16,7 +16,7 @@ from tests.workspace_fixtures import register_worker
 
 class DeliveryFixture(ReceiptContext):
     def dispatch(self, event):
-        self.label_present = event.action == "labeled"
+        self.label_present = event.action == "labeled" if IssueService.eligible(event, self.settings, self.bot_login) else None
         return WebhookConsumer.dispatch(self, event)
 
 

@@ -206,7 +206,7 @@ class ReviewStore(Repository):
             )
             changed |= appended and not (update.deleted or update.inert)
         if changed:
-            self._touch(flow_id, settle_seconds)
+            self._touch(flow_id, settle_seconds, preserve_deadline=self._has_unused_signal(flow_id))
 
     def _has_unused_signal(self, flow_id: int, selected: list[ReviewFeedback] | None = None) -> bool:
         ids = [item.item_id for item in selected] if selected is not None else None
@@ -219,11 +219,12 @@ class ReviewStore(Repository):
             (flow_id, ids, ids),
         )
 
-    def _touch(self, flow_id: int, delay: float) -> None:
+    def _touch(self, flow_id: int, delay: float, *, preserve_deadline: bool = False) -> None:
         self._db.exec(
             "INSERT INTO review_buffers(flow_id,due_at) VALUES(%s,%s)"
-            " ON CONFLICT(flow_id) DO UPDATE SET due_at=excluded.due_at",
-            (flow_id, self._db.now() + timedelta(seconds=delay)),
+            " ON CONFLICT(flow_id) DO UPDATE SET due_at=CASE WHEN %s THEN"
+            " LEAST(review_buffers.due_at, excluded.due_at) ELSE excluded.due_at END",
+            (flow_id, self._db.now() + timedelta(seconds=delay), preserve_deadline),
         )
 
     def pending(self, flow_id: int, *, for_batch: bool = False) -> list[ReviewFeedback]:
@@ -416,14 +417,14 @@ class ReviewStore(Repository):
                     kind=ReviewItemKind.INLINE, github_id=comment.github_id,
                     author=comment.author, body=comment.body, updated_at=comment.updated_at,
                     path=thread.path, original_commit_id=comment.original_commit_id,
-                    diff_hunk=old.diff_hunk if old else None,
+                    diff_hunk=comment.diff_hunk or (old.diff_hunk if old else None),
                     signal=old.signal if old else "discussion",
                 )
                 changed |= self._append_version(
                     flow.current_attempt_id, None, update, previous_body=old.body if old else None,
                 )
         if changed:
-            self._touch(flow_id, settle_seconds)
+            self._touch(flow_id, settle_seconds, preserve_deadline=self._has_unused_signal(flow_id))
 
     def started(self, job: Job) -> bool:
         """Record model relay once per job stage; return whether this is its first Started."""

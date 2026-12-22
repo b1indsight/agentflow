@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, datetime
 from functools import partial
 
@@ -11,7 +12,8 @@ from loguru import logger
 from pluggy import PluginManager
 
 from app.controler.config import ServerSettings
-from app.controler.events.consumer import Callbacks, cycle, fail_receipt, process_receipt
+from app.controler.events.consumer import Callbacks, fail_receipt, process_receipt
+from app.controler.tasks import database_work, periodic
 from app.controler.workflow.github_triggers import (
     IssueService,
     ReceiptContext,
@@ -74,12 +76,7 @@ class WebhookConsumer:
                     ctx.webhook_store.reserve(event.audit, None)
         return None
 
-    def _prepare(self, event: GitHubEvent, loop: asyncio.AbstractEventLoop | None) -> bool | None:
-        if not isinstance(event.fact, IssueChange) or event.action not in {"labeled", "unlabeled"}:
-            return None
-        return self.issues.prepare(self.github, event, self.settings, loop)
-
-    def sweep(self, loop: asyncio.AbstractEventLoop | None = None) -> int:
+    def sweep(self, loop: asyncio.AbstractEventLoop | None = None, *, limit: int = 50) -> int:
         """Create services per receipt and publish notifications after its transaction commits."""
         bot_login = self.github.bot_login
         inbox = self.webhook_store
@@ -110,7 +107,7 @@ class WebhookConsumer:
             inbox.fail(item, code, permanent=stop)
 
         handled = 0
-        for _ in range(50):
+        for _ in range(limit):
             item = inbox.claim()
             if item is None:
                 break
@@ -121,7 +118,11 @@ class WebhookConsumer:
                 if item.payload is None:
                     raise ValueError("pending webhook payload missing")
                 event = normalize_webhook(item.event_type, item.delivery_id, item.payload)
-                label_present = self._prepare(event, loop)
+                label_present = self.issues.prepare(self.github, event, self.settings, loop)
+            except GitHubError as error:
+                delay = retry_delay(item.attempts, self.database.now(), error)
+                inbox.fail(item, type(error).__name__, retry_after=delay)
+                continue
             except Exception as error:  # noqa: BLE001 -- never log untrusted payloads or credentials
                 fail_receipt(item, type(error).__name__, isinstance(error, (KeyError, TypeError, ValueError)),
                              limit=10, fail=fail)
@@ -129,19 +130,38 @@ class WebhookConsumer:
             handled += process_receipt(self.database, item, apply, fail, limit=10, loop=loop)
         return handled
 
-    def _cycle(self, loop: asyncio.AbstractEventLoop) -> None:
-        self.sweep(loop)
-        self.webhook_store.cleanup()
-
-    async def run(self) -> None:
+    async def _worker(self) -> None:
+        # A cancellation joins only the current claim. The store serializes each repository.
+        loop = asyncio.get_running_loop()
         while True:
             self.wakeup.clear()
             try:
+                if await database_work(self.sweep, loop, limit=1):
+                    continue
+            except Exception as error:  # noqa: BLE001 -- durable claims survive database outages
+                logger.warning("webhook sweep unavailable: reason={}", type(error).__name__)
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self.wakeup.wait(), timeout=1)
+
+    async def run(self) -> None:
+        while True:
+            try:
                 await self.github.resolve_bot_login()
-                await cycle(self.wakeup, partial(self._cycle, asyncio.get_running_loop()))
+                break
             except GitHubError as error:
                 logger.warning("webhook App lookup deferred: reason={}", error.kind.value)
                 await asyncio.sleep(retry_delay(1, datetime.now(UTC), error))
-                continue
-            except Exception as error:  # noqa: BLE001 -- DB outage leaves durable claims for the next sweep
-                logger.warning("webhook sweep unavailable: reason={}", type(error).__name__)
+            except Exception as error:  # noqa: BLE001 -- keep receipts pending until identity is available
+                logger.warning("webhook App lookup unavailable: reason={}", type(error).__name__)
+                await asyncio.sleep(1)
+        async with asyncio.TaskGroup() as group:
+            for _ in range(4):
+                group.create_task(self._worker())
+            group.create_task(self._cleanup())
+
+    async def _cleanup(self) -> None:
+        async for _ in periodic(1, immediate=True):
+            try:
+                await database_work(self.webhook_store.cleanup)
+            except Exception as error:  # noqa: BLE001 -- retry cleanup independently
+                logger.warning("webhook cleanup unavailable: reason={}", type(error).__name__)

@@ -84,14 +84,14 @@ class WebhookStore(LeaseStore):
             (self._db.now(), item.delivery_id, item.claim_token),
         )
 
-    def fail(self, item: Webhook, error_code: str, *, permanent: bool = False) -> None:
+    def fail(self, item: Webhook, error_code: str, *, permanent: bool = False, retry_after: float = 0) -> None:
         # Error codes are exception class names, never messages containing payload/secrets.
         blocked = permanent or item.attempts >= 10
         delay = min(60, uniform(0.8, 1.2) * 2 ** min(item.attempts - 1, 6))
         self._db.exec(
             "UPDATE events SET state=%s,next_at=%s,error_code=%s,"
             f"claim_token=NULL,claim_expires_at=NULL {self._PROCESSING_CLAIM}",
-            ("blocked" if blocked else "pending", self._db.now() + timedelta(seconds=delay),
+            ("blocked" if blocked else "pending", self._db.now() + timedelta(seconds=max(delay, retry_after)),
              error_code, item.delivery_id, item.claim_token),
         )
 

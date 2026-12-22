@@ -11,7 +11,7 @@ from githubkit import GitHub as SDK
 
 from app import github as gh
 from app.controler.reconciliation.pull_requests import PullRequestService
-from app.controler.tasks import drain_bounded
+from app.controler.reconciliation.scheduler import GitHubSync
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
@@ -59,15 +59,12 @@ def polling_resources(recording_resources, monkeypatch):
 
 
 class PullPass(PullRequestService):
-    def __init__(self, *args, concurrency=4, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.concurrency = concurrency
-
     async def sweep(self):
         await self.recover_merges()
         self.reconcile_store.seed(self.batch_size)
         checks = self.reconcile_store.due(self.batch_size)
-        await drain_bounded(checks, self.concurrency, self.handle, on_error=lambda _: pytest.fail("check failed"))
+        for check in checks:
+            await self.handle(check)
 
 
 def subject(store, github, **options):
@@ -335,8 +332,9 @@ async def test_reconcile_concurrency_and_shutdown_are_bounded(store, merge_flow,
 
     github = GitHub(status(merge_flow))
     monkeypatch.setattr(gh.PullRequest, "refetch", waiting_read)
-    sweep = asyncio.create_task(subject(store, github,
-                                       concurrency=2).sweep())
+    sync = GitHubSync(store.database, capacity=2, batch_size=64)
+    sync.register("pull_request", subject(store, github).handle)
+    sweep = asyncio.create_task(sync.run())
     try:
         await asyncio.wait_for(started.wait(), 1)
         assert active == {17, 20}

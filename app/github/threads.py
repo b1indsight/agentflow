@@ -27,6 +27,7 @@ class ReviewComment(BaseModel):
     author: str
     is_bot: bool
     body: str
+    diff_hunk: str | None = Field(default=None, exclude_if=lambda value: value is None)
     updated_at: AwareDatetime
     reply_to_id: int | None = None
     original_commit_id: str | None = None
@@ -219,7 +220,7 @@ id isResolved isOutdated path
 pullRequest { number repository { nameWithOwner } }
 """
 COMMENT_FIELDS = """
-  nodes { fullDatabaseId id body updatedAt author { login __typename }
+  nodes { fullDatabaseId id body diffHunk updatedAt author { login __typename }
           replyTo { fullDatabaseId } originalCommit { oid } }
   pageInfo { hasNextPage endCursor }
 """
@@ -257,7 +258,7 @@ def decode_comment_batch(
             continue
         author = raw["author"]
         comment = ReviewComment(
-            github_id=raw["fullDatabaseId"], node_id=raw["id"], body=raw["body"],
+            github_id=raw["fullDatabaseId"], node_id=raw["id"], body=raw["body"], diff_hunk=raw.get("diffHunk"),
             updated_at=raw["updatedAt"], author=author["login"] if author else "deleted-user",
             is_bot=bool(author and author["__typename"] == "Bot"),
             reply_to_id=raw["replyTo"]["fullDatabaseId"] if raw["replyTo"] else None,

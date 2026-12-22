@@ -515,11 +515,11 @@ async def test_consumer_shutdown_waits_for_db_transaction_without_blocking_loop(
     started, release = Event(), Event()
     worker = consumer(store)
 
-    def cycle(loop):
+    def cleanup():
         started.set()
         assert release.wait(5)
 
-    monkeypatch.setattr(worker, "_cycle", cycle)
+    monkeypatch.setattr(worker.webhook_store, "cleanup", cleanup)
     task = asyncio.create_task(worker.run())
     await asyncio.to_thread(started.wait, 5)
     task.cancel()
@@ -574,3 +574,69 @@ def test_late_label_event_cannot_start_flow_after_removal(store, current_issue_l
     assert consumer(store).sweep() == 1
     assert store.webhooks.event_seen("one")
     assert store.flows.get_active_flow("owner/repo", 7) is None
+
+
+def test_label_throttle_preserves_deadline_and_repository_order(store, clock, monkeypatch):
+    from app.github.console import SourcePage
+
+    async def read(*args):
+        if clock.now < deadline:
+            raise GitHubError(GitHubErrorKind.RATE_LIMITED, "issue", retry_after="600")
+        return SourcePage(issue_labels=("flow",))
+
+    deadline = clock.now + timedelta(seconds=600)
+    monkeypatch.setattr("app.controler.workflow.github_triggers.read_source", read)
+    receive(store.webhooks)
+    receive(store.webhooks, "two", payload(8))
+    assert consumer(store).sweep() == 0
+    clock.now = deadline - timedelta(seconds=1)
+    assert store.webhooks.claim() is None
+    clock.now = deadline
+    assert consumer(store).sweep() == 2
+
+
+async def test_slow_label_does_not_block_other_repository_or_drain_backlog_on_shutdown(store, monkeypatch):
+    from app.github.console import SourcePage
+
+    started, other, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    seen = []
+
+    async def read(repo, number, *args):
+        seen.append(number)
+        if number == 7:
+            started.set()
+            await release.wait()
+        elif number == 9:
+            other.set()
+        return SourcePage(issue_labels=())
+
+    monkeypatch.setattr("app.controler.workflow.github_triggers.read_source", read)
+    receive(store.webhooks)
+    receive(store.webhooks, "two", payload(8))
+    receive(store.webhooks, "other", payload(9) | {"repository": {"full_name": "owner/other"}})
+    task = asyncio.create_task(consumer(store).run())
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(other.wait(), 2)
+    finally:
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert 8 not in seen
+
+
+def test_rejected_label_is_audited_without_remote_lookup(store, monkeypatch):
+    warnings = []
+
+    async def unexpected(*args):
+        pytest.fail("unapproved label must not trigger a remote read")
+
+    monkeypatch.setattr("app.controler.workflow.github_triggers.read_source", unexpected)
+    monkeypatch.setattr("app.controler.workflow.github_triggers.logger.warning", lambda *args: warnings.append(args))
+    receive(store.webhooks, body=payload() | {"sender": {"login": "mallory"}})
+    assert consumer(store).sweep() == 1
+    assert store.webhooks.event_seen("one")
+    assert store.flows.get_active_flow("owner/repo", 7) is None
+    assert len(warnings) == 1 and warnings[0][-1] == "mallory"
