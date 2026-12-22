@@ -2,7 +2,7 @@
 
 **目标**　维护者在同一处声明工具的输入、展示信息和可见范围，Worker 从这份声明列举和调用工具。生命周期统一负责当前分配，控制端只共享条件相同的检查与响应路径。已有客户端、在途消息和持久回执均无需迁移。
 
-本次迁移现有十二个工具，不上线新工具。新增普通远程工具的生产改动应限于 `app/contracts/protocol/tools.py`、`app/worker/execution/mcp.py` 和对应的 `service.py`，最多再在 `routes.py` 注册。沿用默认执行策略时连 MCP 入口也无需修改。普通工具指使用现有分配身份、单次请求和响应、已有授权与超时策略的查询或命令。Flow #224 负责的连接任务池、文件和凭据路由、Worker transport/business 与 communication 保持原样。文件工具只调整 Worker 入口和绑定。
+本次迁移现有十二个工具，不上线新工具。新增普通远程工具只改 `app/contracts/protocol/tools.py` 和控制端对应的 `service.py`。需要定制 Worker 执行策略时才改 `app/worker/execution/mcp.py`。`routes.py` 自动注册普通工具。普通工具指使用现有分配身份、单次请求和响应、已有授权与超时策略的查询或命令。Flow #224 负责的连接任务池、文件和凭据路由、Worker transport/business 与 communication 保持原样。文件工具只调整 Worker 入口和绑定。
 
 ## 方案
 
@@ -51,7 +51,9 @@ reply = await rpc(client, "tools/call", name="get_flow_status", arguments={"flow
 assert reply["result"]["structuredContent"] == {"flow_id": 42, "status": "running"}
 ```
 
-走真实的双向消息编解码、请求关联和控制端分配校验。无效参数在入口被拒，跨仓库请求不得返回状态，响应类型错误或等待期间分配失效时不得交出数据。再用一个返回 flow_id 的普通命令验证命令分发也无需添加分支。对照迁移完成后的基线检查生产文件差异，超出以上四处、在 routes.py 添加业务分支或修改 Runtime、生命周期、消息解码器均视为失败。移除临时样例后，原有工具列表、输入 schema、线消息及历史回执必须与迁移前一致。
+走真实的双向消息编解码、请求关联和控制端分配校验。无效参数在入口被拒，跨仓库请求不得返回状态，响应类型错误或等待期间分配失效时不得交出数据。再用一个返回 flow_id 的普通命令验证命令分发也无需添加分支。这两个样例都使用默认 Worker 策略。对照迁移完成后的基线检查生产文件差异，只允许改 tools.py 和 service.py，手写一行 routes.py 注册也算失败。移除临时样例后，原有工具列表、输入 schema、线消息及历史回执必须与迁移前一致。
+
+再移除一个处理方法的标记、把同一请求绑定两次、尝试绑定非普通工具，三种情况均应在连接开始收消息前失败。未标记的同名辅助方法不能成为路由。分别在两个连接上调用样例，核对服务收到各自的 worker_id 和 epoch，避免复用旧连接的权限。
 
 ### 跨模块接口与行为
 
@@ -84,7 +86,20 @@ async def dispatch_live(self, identity: ExecutionIdentity, query: LiveQuery) -> 
 
 **消息解码**　一次性调整 messages.py，让 ServerCalls 和 ServerResults 直接组合 tools.py 的 FlowCall 与 FlowResult 类型联合，保留非 Flow 成员。构建固定方法集合时展开嵌套类型别名，包括 FlowCommandCall，读取全部 method 字面量。已知方法的错误参数或错误方向仍被拒绝，不能降级成未知工具。FlowToolRequest 与 FlowToolResponse 继续走原有独立路径。用全量方法清单对比和畸形消息测试验证。此后新增成员只更新 tools.py。
 
-**控制端**　保留显式方法注册。普通路由注册将具名请求类型、对应服务方法和既有执行策略绑定，路由从请求契约取得 method 和响应类型。服务负责业务授权与返回值，通用路径负责请求关联、执行前围栏、超时、预期错误封装与写出。命令也通过注册绑定服务，避免在 _dispatch_command 末尾为每种命令追加分支或默认转交最后一种命令。特殊路由仍显式保留各自语义。共享入口取 job_id 和 assignment_token，适用时在业务异常捕获外调用 validate_active。共享结果头继续关联 message_id 和 method。信息与合并共用限时执行、预期异常转换和写守卫。命令和历史共用 query_timeout 转换，按各自异常集合处理。发送时将检查函数交给 send_payload，避免提前求值。保留以下差异。
+**控制端自动注册**　普通查询和命令在服务方法旁声明请求类型。以下是 service.py 中示例方法的接口，业务实现仍须在授权范围内读取目标 Flow。
+
+```python
+@flow_handler(FlowStatusCall)
+def get_flow_status(
+    self, request: FlowStatusCall, *, worker_id: str, connection_epoch: str,
+) -> FlowStatus: ...
+```
+
+- `flow_handler` 由控制端服务层提供，只给方法附加静态标记。协议层不导入服务，服务不反向导入路由。标记不保存连接，也不在模块导入时修改全局路由表。
+- `ServerFlowCallbacks.bind` 在 Dispatcher 冻结前，读取已知服务类上带标记的方法，按请求类型与协议声明的普通工具逐一核对。两侧必须一一对应。由请求契约取得唯一 method、响应类型和已有执行策略，使用当前服务实例和连接上下文调用 Dispatcher.register。保留 Dispatcher 的重复注册及模型校验。禁止按入站字符串查找 Python 属性。
+- 服务负责授权和业务返回值。通用路径负责分配检查、调用、请求关联、超时、预期错误封装与写出。普通命令也按标记分发，删除默认转交最后一种命令的分支。保留需要独立交付、文件访问、历史写守卫或额外依赖的专用路径，专用请求不能被普通处理方法覆盖。
+
+**执行围栏**　共享入口取 job_id 和 assignment_token，适用时在业务异常捕获外调用 validate_active。共享结果头继续关联 message_id 和 method。信息与合并共用限时执行、预期异常转换和写守卫。命令和历史共用 query_timeout 转换，按各自异常集合处理。发送时将检查函数交给 send_payload，避免提前求值。保留以下差异。
 
 | 路由 | 执行和写出 |
 | --- | --- |
@@ -99,5 +114,7 @@ async def dispatch_live(self, identity: ExecutionIdentity, query: LiveQuery) -> 
 **线协议与回执**　可在 tools.py 内为同属 _ExecutionCall 且 arguments 恰为 ExecutionIdentity 的请求提取窄基类。直接删除字段会放宽到 StopFence。历史与文件仍继承 ToolCall，交付仍用 FlowToolArguments。保留具名具体类、method 字面量、字段顺序、默认值和现有联合解码。结果中的 FileError、普通字符串、命令互斥校验及交付分类各有不同，保留独立模型。用现有消息和历史回执样本核对编码、解码和非法组合，特别检查 error_kind、retryable、retry_after。若基类改变 schema 或校验行为，保留显式字段。遵守[包边界检查](../../tests/test_boundaries.py)，不增加协议子模块间依赖。
 
 ### 取舍
+
+在 routes.py 再列一份普通工具清单会引入漏注册风险。按服务方法名自动暴露会把内部辅助方法也纳入候选。选择显式标记并自动绑定，代价是每个处理方法多一行声明，绑定时需核对完整性。
 
 将类型联合保留在协议所有者处，允许工具在同一文件内显式声明请求与响应，避免运行时根据字符串寻找服务或生成模型。代价是本次需一次性调整消息组合和 Runtime，以后新增普通工具不再改这两处。继续分别维护列表和分支容易让隐藏工具仍可调用。共享定义消除这种漂移，代价是需要核对每项定义都有执行策略。跨层共享可执行注册表会把锁、租约和控制端授权混在一起，故只共享静态契约。统一套用六条路由的超时或停止异常会改变交付重试与历史保密行为，保留独立写出策略。动态生成全部协议类也会削弱静态类型和历史兼容性检查，收益有限。
