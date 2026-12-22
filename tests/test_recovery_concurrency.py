@@ -12,6 +12,7 @@ from app.controler.workflow.preparation import ExecutionInputs
 from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobState
 from app.persistence.database import required
+from tests.flow_fixtures import sql_exec
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
 from tests.workspace_fixtures import register_worker
@@ -259,7 +260,11 @@ async def test_shutdown_releases_resources_even_when_connection_cleanup_fails(fa
 
 
 async def test_store_pages_only_unapplied_results_in_stable_job_order(store):
-    processor, jobs = await pending_results(store, 5)
+    processor, jobs = await pending_results(store, 6)
+    # A frozen source can retain a result that recovery must never apply.
+    frozen = jobs.pop()
+    sql_exec(store, "UPDATE flows SET state='archived',archived_at=now(),archive_reason='abandoned',"
+                    "history_only=true WHERE id=%s", (frozen.flow_id,))
     first = store.jobs.list_unapplied_results(limit=2)
     assert store.jobs.unapplied_result_ceiling() == jobs[-1].id
     assert [j.id for j in store.jobs.list_unapplied_results(through_id=jobs[1].id)] == [
@@ -267,7 +272,7 @@ async def test_store_pages_only_unapplied_results_in_stable_job_order(store):
     ]
     assert [j.id for j in first] == [j.id for j in jobs[:2]]
     await processor.apply(jobs[2].id)
-    assert [j.id for j in store.jobs.list_unapplied_results(after_id=first[-1].id, limit=2)] == [
+    assert [j.id for j in store.jobs.list_unapplied_results(after_id=first[-1].id, limit=3)] == [
         jobs[3].id, jobs[4].id,
     ]
 

@@ -79,6 +79,8 @@ def test_demand_never_claims_without_registered_inventory(store: Store) -> None:
     assigned = claim(store)
     assert (assigned.workspace, assigned.generation) == (item.workspace, item.generation)
     assert required(store.flows.get_flow_execution(job.required_flow_id)).workspace == item.workspace
+    assert assigned.attempt == 1 and assigned.dispatch_authorized_at is None and assigned.started_at is None
+    assert store.flows.verify(job.required_flow_id) == {}
 
 
 def test_agent_capability_filters_provisioning_and_claims(store: Store) -> None:
@@ -550,6 +552,7 @@ def test_inference_is_one_default_lane_with_local_preference(store: Store) -> No
     remote = store.assignments.assign_job("a", "remote", "epoch", slot="infer")
     assert remote is not None
     assert remote.workspace == identity("a:default")
+    assert remote.attempt == 1 and remote.dispatch_authorized_at is not None
     store.inference.enqueue_inference(inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="three")]))
     assert store.assignments.assign_job("a", "extra", "epoch", slot="infer") is None
 
