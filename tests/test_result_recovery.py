@@ -3,12 +3,19 @@
 import asyncio
 from datetime import timedelta
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from app.contracts import result_models
 from app.contracts.protocol.common import call_header
-from app.contracts.protocol.execution import CodingResult, CodingTask, Succeeded, terminal_digest
+from app.contracts.protocol.execution import (
+    CodingResult,
+    CodingTask,
+    ResultAcceptance,
+    Succeeded,
+    terminal_digest,
+)
 from app.contracts.protocol.tools import FlowToolRequest
 from app.contracts.receipts import ResultInbox
 from app.controler.workflow.service import ControlService
@@ -17,11 +24,16 @@ from app.domain.flow_policy import FlowEvent
 from app.github import GitHubError, GitHubErrorKind, Issue, PullRequest
 from app.github import pull_requests as pr_api
 from app.persistence.jobs import JobStore
+from app.worker.execution.executor import WorkerExecutor
+from app.worker.execution.lifecycle import WorkerExecution
+from app.worker.state.execution import ExecutionState
+from tests.test_codex_app_server import server as server  # noqa: PLC0414
 from tests.test_coordinator import apply_result, coordinator
 from tests.test_merge import route_merge
 from tests.test_revision_delivery import revision_control as revision_control  # noqa: PLC0414
 from tests.test_revision_delivery import revision_feedback as revision_feedback  # noqa: PLC0414
 from tests.test_revision_delivery import verified_result
+from tests.wire import assignment_args
 from tests.workspace_fixtures import register_worker, report_settled
 
 
@@ -530,3 +542,40 @@ async def test_rate_limit_waits_then_retries_a_definitely_rejected_request(
     result_clock.now += timedelta(seconds=60)
     await apply_result(coordinator(store, github), job, result)
     assert len(attempts) == 2 and len(github.comments) == 1
+
+
+async def test_codex_restart_before_ack_replays_without_opening_twice(
+    store, prepared_initial, server, tmp_path, monkeypatch,
+):
+    # The controller committed the delivery, but the worker lost the acknowledgement.
+    flow, subject, github, request, prepared = prepared_initial
+    job = store.jobs.get_job(request.arguments.job_id)
+    assignment = assignment_args(
+        flow_id=flow.id, job_id=job.id, assignment_token=job.assignment_token,
+        task=subject.load_coding_task(job),
+    )
+    state = ExecutionState(tmp_path, flow.id)
+    state.record_received(assignment)
+    state.record_started()
+    monkeypatch.setenv("CASE", "success")
+    turn = await server.start("task", tmp_path)
+    assert turn.exit_code == 0 and turn.session_id
+    result = prepared.model_copy(update={"session_id": turn.session_id, "last_message": turn.last_message})
+    state.complete(result)
+    await apply_result(subject, job, result)
+    assert len(github.opened) == 1
+
+    executor = Mock(spec=WorkerExecutor)
+
+    def restart():
+        return WorkerExecution(worker_id="worker-a", executor=executor, state=ExecutionState(tmp_path, flow.id))
+
+    worker = restart()
+    replay = worker.result_for_registration()
+    assert isinstance(replay, Succeeded) and replay.result == result
+    await apply_result(coordinator(store, github), job, replay.result)
+    worker.on_result_accepted(ResultAcceptance(job_id=job.id, assignment_token=job.assignment_token, state="done"))
+    assert restart().result_for_registration() is None
+    executor.execute.assert_not_called()
+    assert len((tmp_path / "turns").read_text().splitlines()) == 1
+    assert len(github.opened) == 1

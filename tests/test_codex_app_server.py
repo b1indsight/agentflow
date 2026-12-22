@@ -2,17 +2,26 @@
 
 from __future__ import annotations
 
+import asyncio
+import os
 import shutil
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from pydantic import SecretStr
 
+from app.contracts.protocol import execution
+from app.contracts.protocol.common import StopFence
 from app.domain.models import CodingExecutionContext, SessionUnavailable
 from app.worker.agents.codex import CodexAgent
+from app.worker.execution.executor import WorkerExecutor
+from app.worker.execution.lifecycle import WorkerExecution
+from app.worker.state.execution import ExecutionState
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_conversation_history import SESSION
+from tests.wire import assignment_args
 
 
 @pytest.fixture
@@ -72,6 +81,13 @@ if case == "resume":
 send(id=2, result={"thread": {"id": SID}})
 
 turn = read("turn/start")
+with open("turns", "a") as ledger:
+    print(os.getpgrp(), file=ledger)
+if case == "disconnect_before_reply":
+    sys.exit(1)
+if case == "pending":
+    while not pathlib.Path("release").exists():
+        time.sleep(0.01)
 assert turn["threadId"] == SID and turn["input"][0]["text"] == "task"
 if case == "start":
     assert thread["model"] == "custom" and turn["effort"] == "high"
@@ -161,7 +177,7 @@ async def test_app_server_start_and_resume(server, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("case", [
-    "failed", "interrupted", "eof", "missing_answer", "timeout", "limit", "server_request", "nonzero_after_turn",
+    "disconnect_before_reply", "failed", "interrupted", "eof", "missing_answer", "timeout", "limit", "server_request", "nonzero_after_turn",
 ])
 async def test_app_server_rejects_post_submit_failures_without_retrying(server, tmp_path, monkeypatch, case):
     attempts = tmp_path / "attempts"
@@ -174,6 +190,7 @@ async def test_app_server_rejects_post_submit_failures_without_retrying(server, 
     assert result.exit_code != 0 and not result.last_message
     assert result.session_id == SESSION
     assert attempts.read_text() == "1"
+    assert len((tmp_path / "turns").read_text().splitlines()) == 1
     if case == "timeout":
         assert result.failure_kind == "timeout"
         assert "no new stdout/stderr for 1s" in (result.failure_detail or "")
@@ -206,6 +223,7 @@ async def test_app_server_retries_once_on_provably_unexecuted_startup_failure(se
     assert result.exit_code == 0 and result.last_message == '{"ok":true}'
     assert attempts.read_text() == "2"
     assert observed == [SESSION]
+    assert len((tmp_path / "turns").read_text().splitlines()) == 1
 
 
 async def test_app_server_permanent_startup_failure_preserves_redacted_stderr(server, tmp_path, monkeypatch):
@@ -218,6 +236,7 @@ async def test_app_server_permanent_startup_failure_preserves_redacted_stderr(se
 
     assert result.exit_code == 2 and result.session_id is None
     assert attempts.read_text() == "2"
+    assert not (tmp_path / "turns").exists()
     assert "startup failed" in (result.failure_detail or "")
     assert "CODEX_HOME missing" in (result.failure_detail or "")
     assert "startup-secret-key" not in (result.failure_detail or "")
@@ -252,3 +271,61 @@ async def test_real_codex_binary_missing_resume_raises_session_unavailable(tmp_p
     agent = CodexAgent(trusted_host=True, timeout=15)
     with pytest.raises(SessionUnavailable):
         await agent.resume("019a0000-0000-7000-8000-000000000001", "check", cwd=nongit)
+
+
+@pytest.mark.parametrize("stop", [False, True])
+async def test_worker_rebinds_live_codex_turn_without_resubmission(server, tmp_path, monkeypatch, stop):
+    # Lose the connection after submission. Recovery must keep ownership of the same process.
+    monkeypatch.setenv("CASE", "pending")
+    turns = tmp_path / "turns"
+    executor = Mock(spec=WorkerExecutor)
+
+    async def execute(*args, **kwargs):
+        result = await server.start("task", tmp_path)
+        return execution.CodingResult(
+            session_id=result.session_id, last_message=result.last_message, exit_code=result.exit_code,
+        )
+
+    executor.execute.side_effect = execute
+    owner = WorkerExecution(worker_id="worker", executor=executor, state=ExecutionState(tmp_path, 3))
+    owner.receive(assignment_args())
+    owner.start()
+    identity = {"job_id": 5, "assignment_token": "assignment-1"}
+    try:
+        async with asyncio.timeout(10):
+            while not turns.exists() or not turns.read_text():
+                await asyncio.sleep(0.01)
+            pgid = int(turns.read_text())
+            assert pgid != os.getpgrp()
+            evidence = owner.recovery()
+            assert evidence and evidence.executor_active
+            owner.resume(execution.RecoveryDecision(action="resume", **identity))
+            if stop:
+                fence = StopFence(request_id="stop", flow_id=3, **identity)
+                receipt = await owner.stop(fence)
+                assert isinstance(receipt, execution.ExecutionStopped)
+                assert receipt.request_id == fence.request_id and receipt.flow_id == fence.flow_id
+                assert receipt.job_id == fence.job_id and receipt.assignment_token == fence.assignment_token
+                with pytest.raises(ProcessLookupError):
+                    os.killpg(pgid, 0)
+            else:
+                (tmp_path / "release").touch()
+                while owner.result_for_registration() is None:
+                    await asyncio.sleep(0.01)
+    finally:
+        await owner.shutdown()
+
+    restarted = WorkerExecution(worker_id="worker", executor=executor, state=ExecutionState(tmp_path, 3))
+    terminal = restarted.result_for_registration()
+    if stop:
+        assert terminal is None
+        recovered = restarted.recovery()
+        assert recovered and recovered.stop_request_id == "stop"
+    else:
+        assert isinstance(terminal, execution.Succeeded)
+        assert isinstance(terminal.result, execution.CodingResult)
+        assert terminal.result.session_id == SESSION and terminal.result.exit_code == 0
+    executor.execute.assert_awaited_once()
+    assert turns.read_text().splitlines() == [str(pgid)]
+    with pytest.raises(ProcessLookupError):
+        os.killpg(pgid, 0)
