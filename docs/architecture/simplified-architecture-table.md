@@ -89,7 +89,7 @@ flowchart TD
 3. A 若有多个可领组合，按 Job 创建时间、Job ID、目录标识排序。事务按 worker ID、目录顺序锁定 workers 表中的行；对候选 Flow 使用 SKIP LOCKED，再以同一 Job 和目录重查。取得 Job 行锁后，首次 INITIAL 在此建立绑定；已有绑定的续跑沿用 A/X/3。需要时还把选定的编码后端写入 Attempt。[锁序](../../app/persistence/database.py) · [排序、复查和绑定](../../app/persistence/assignments.py)
 4. 事务将 Job 42 改为 running，写 A、token、X、3，更新租约并增加领取次数，同时写入槽位的 `current_job_id=42`。若无法恰好占用一个对应代次的空槽，事务报错回滚。成功返回后，JobCoordinator 才启动准备任务；此刻尚未发送 worker.execute，执行类 Job 的 `dispatch_authorized_at` 和 `started_at` 仍为空。[提交归属](../../app/persistence/assignments.py) · [领取后准备](../../app/controler/workers/callbacks.py)
 
-**哪里有重复？** 唤醒会话、核对候选资格、提交占槽分别解决等待、匹配和并发归属。值得单独检查的是执行分支对同一 Job 行的读取：`_assign_coding` 已调用 `Database.lock_job`，随后 `_claim_job` 又经 `JobStore.get_job` 读取一次，并再次调用 `Database.lock_job`。这些调用都在同一事务内。Flow 加锁后的候选复查另有作用，它会重新核对连接、目录、Flow 和 Job 的联合条件。进入下一阶段的 `JobCoordinator` 使用已选定的 worker 和目录准备执行参数。[首次锁 Job](../../app/persistence/assignments.py#L229) · [共享领取方法](../../app/persistence/assignments.py#L249) · [准备参数](../../app/controler/workflow/coordinator.py)
+**为什么加锁后还要复查？** 锁定 Flow 后，执行分支要重新核对连接、目录、Flow 和 Job 的联合条件。复查通过后只锁读一次 Job，建立或沿用绑定，再将锁定的 Job 和 Flow 交给共享领取逻辑。推理分支在选择 worker 前先检查取消状态，选定后按需锁定关联 Flow，再锁读最新 Job。两条路径都直接使用锁读结果提交占槽。[执行领取](../../app/persistence/assignments.py#L366) · [共享领取](../../app/persistence/assignments.py#L421) · [推理取消检查](../../app/persistence/inference.py#L170)
 
 ### 一条 worker 连接上的 ServerCallbacks.poll 怎样跑一轮？
 

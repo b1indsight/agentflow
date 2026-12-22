@@ -12,6 +12,11 @@ from pydantic import BaseModel
 
 from app.persistence.leases import LeaseStore
 
+_RELEASE_CLAIM = (
+    "claim_token=NULL,claim_expires_at=NULL"
+    " WHERE delivery_id=%s AND state='processing' AND claim_token=%s"
+)
+
 
 class DeliveryConflict(ValueError):
     """The sender reused a delivery identity for different bytes or an event type."""
@@ -77,8 +82,7 @@ class WebhookStore(LeaseStore):
     def complete(self, item: Webhook) -> bool:
         return self._db.exists(
             "UPDATE events SET state='done',processed_at=%s,error_code=NULL,"
-            "claim_token=NULL,claim_expires_at=NULL WHERE delivery_id=%s "
-            "AND state='processing' AND claim_token=%s RETURNING delivery_id",
+            f"{_RELEASE_CLAIM} RETURNING delivery_id",
             (self._db.now(), item.delivery_id, item.claim_token),
         )
 
@@ -87,9 +91,7 @@ class WebhookStore(LeaseStore):
         blocked = permanent or item.attempts >= 10
         delay = min(60, uniform(0.8, 1.2) * 2 ** min(item.attempts - 1, 6))
         self._db.exec(
-            "UPDATE events SET state=%s,next_at=%s,error_code=%s,"
-            "claim_token=NULL,claim_expires_at=NULL WHERE delivery_id=%s "
-            "AND state='processing' AND claim_token=%s",
+            f"UPDATE events SET state=%s,next_at=%s,error_code=%s,{_RELEASE_CLAIM}",
             ("blocked" if blocked else "pending", self._db.now() + timedelta(seconds=delay),
              error_code, item.delivery_id, item.claim_token),
         )

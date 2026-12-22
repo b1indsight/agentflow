@@ -354,8 +354,12 @@ class AssignmentStore(Repository):
             ]
             chosen = choose_inference_worker(call, attempt, candidates, preferred_agent=flow_agent)
             if chosen is not None and chosen.worker_id == worker_id:
+                # Measure expiry at selection time, before waiting for the Flow lock.
+                now = self._db.now()
+                flow = self._db.lock_workflow(job.flow_id) if job.flow_id is not None else None
+                current = required(self._db.lock_job(job.id))
                 return self._claim_job(
-                    job.id, worker_id, token, connection_epoch, attempt, flow_coding_agent=flow_agent,
+                    current, worker_id, token, connection_epoch, attempt, now, flow=flow, flow_coding_agent=flow_agent,
                 )
         return None
 
@@ -395,7 +399,7 @@ class AssignmentStore(Repository):
             )
             if row is None:
                 continue
-            self._db.lock_job(row["id"])
+            job = self._db.lock_job(row["id"])
             if row["bound_flow"] is None and not self._db.exists(
                 # Older databases require a value for the unused repo_identity column.
                 "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,repo_identity)"
@@ -411,18 +415,13 @@ class AssignmentStore(Repository):
                     "UPDATE attempts SET coding_agent=%s,updated_at=%s WHERE id=%s AND coding_agent IS NULL",
                     (row["pin_agent"], now, flow.required_attempt_id),
                 )
-            return self._claim_job(row["id"], worker_id, token, connection_epoch, None, flow=flow)
+            return self._claim_job(required(job), worker_id, token, connection_epoch, None, self._db.now(), flow=flow)
         return None
 
-    def _claim_job(self, job_id: int, worker_id: str, token: str, epoch: str,
-                   current_task: InferenceTask | None, *, flow: Flow | None = None,
+    def _claim_job(self, job: Job, worker_id: str, token: str, epoch: str,
+                   current_task: InferenceTask | None, now: datetime, *, flow: Flow | None,
                    flow_coding_agent: CodingBackend | None = None) -> Job | None:
-        """Commit ownership and the authorized-attempt count under the allocator's locks."""
-        now = self._db.now()
-        candidate = required(JobStore(self._db).get_job(job_id))
-        if candidate.flow_id is not None and flow is None:
-            flow = self._db.lock_workflow(candidate.flow_id)
-        job = required(self._db.lock_job(job_id))
+        """Commit ownership using the Job and optional Flow locked by the allocator."""
         inference = job.inference
         if inference is not None:
             if inference.deadline_at <= now:

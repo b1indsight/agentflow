@@ -388,6 +388,8 @@ def test_concurrent_claim_skips_locked_repository_not_just_locked_row(store):
     current = store.webhooks.claim()
     assert current.delivery_id == old.delivery_id and current.claim_token != old.claim_token
     assert not store.webhooks.lock(old) and not store.webhooks.complete(old)
+    # A late failure must not release the replacement consumer's claim either.
+    store.webhooks.fail(old, "TimeoutError")
     assert store.webhooks.complete(current) and store.webhooks.claim().delivery_id == "tail"
 
 
