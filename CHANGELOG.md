@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Flow MCP 共用工具定义和实时调用入口，控制端集中处理分配检查与写出守卫。工具可见性、消息格式和交付重试语义保持不变。
+
 - Controller 将分派授权、启动确认和启动前拒绝处理集中到每条连接的 AssignmentDispatch。保留并发停止请求，复核失败结果与执行身份后再释放队首。
 
 - F11（协议 v67）：控制台在[确认调度循环等待](docs/feature-walkthroughs/first-delivery.md#调度循环等待)时立即报警，恢复后自动解除。Controller 和 Worker 需同步升级。

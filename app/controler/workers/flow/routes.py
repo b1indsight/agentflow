@@ -7,7 +7,7 @@ from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
 from app.communication.session import Session
 from app.contracts.conversation import ConversationFailure
-from app.contracts.protocol.common import ToolCall, result_header
+from app.contracts.protocol.common import ExecutionIdentity, ToolCall, result_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.contracts.protocol.tools import (
     FORK_TIMEOUT_SECONDS,
@@ -40,6 +40,10 @@ from app.controler.workers.flow.service import FlowToolRejected, FlowToolService
 from app.domain.models import CodingBackend
 from app.github import GitHubError
 from app.persistence.jobs import JobStore
+
+
+def _query_error(exc: Exception) -> str:
+    return "query_timeout" if isinstance(exc, TimeoutError) else str(exc)
 
 
 class ServerFlowCallbacks:
@@ -82,23 +86,28 @@ class ServerFlowCallbacks:
         routes.register("flow.confirm_completion", ConfirmCompletionCall, self.on_command)
         routes.register("flow.create_flow", CreateFlowCall, self.on_command)
         routes.register("flow.send_coding_command", SendCodingCommandCall, self.on_command)
-        routes.register("flow.get_flow_info", FlowInfoCall, self.on_flow_info)
-        routes.register("flow.merge_pr", MergeCall, self.on_merge)
+        routes.register("flow.get_flow_info", FlowInfoCall, self.on_github)
+        routes.register("flow.merge_pr", MergeCall, self.on_github)
         routes.register("flow.read_flow_history", FlowHistoryCall, self.on_history)
         routes.register("flow.search_flows", FlowSearchCall, self.on_search)
 
     async def aclose(self) -> None:
         await self.renewals.aclose()
 
+    def _validate_active(self, args: ExecutionIdentity) -> None:
+        self.validate_active(args.job_id, args.assignment_token)
+
+    def _require_running(self, args: ExecutionIdentity) -> None:
+        if self.is_stopping(args.job_id):
+            raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "assignment stopping")
+
     async def on_command(self, item: FlowCommandCall, message: WorkerMessageUnion) -> None:
-        self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
+        self._validate_active(item.arguments)
         header = result_header(item.message_id)
         try:
             outcome = await self._dispatch_command(item)
-        except TimeoutError:
-            result = FlowCommandResult(**header, method=item.method, error="query_timeout")
-        except (FlowToolRejected, ForkRejected, ConversationFailure) as exc:
-            result = FlowCommandResult(**header, method=item.method, error=str(exc))
+        except (TimeoutError, FlowToolRejected, ForkRejected, ConversationFailure) as exc:
+            result = FlowCommandResult(**header, method=item.method, error=_query_error(exc))
         else:
             if isinstance(outcome, CompletionReceipt):
                 result = FlowCommandResult(**header, method=item.method, completion=outcome)
@@ -109,8 +118,7 @@ class ServerFlowCallbacks:
         await self.session.send_payload(result)
 
     async def _dispatch_command(self, item: FlowCommandCall) -> FlowCommandOutcome:
-        if self.is_stopping(item.arguments.job_id):
-            raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "assignment stopping")
+        self._require_running(item.arguments)
         if isinstance(item, ForkFlowCall):
             async with asyncio.timeout(FORK_TIMEOUT_SECONDS):
                 return await self.tools.fork_flow(item, self.conversations, self.worker_id, self.epoch)
@@ -127,34 +135,27 @@ class ServerFlowCallbacks:
             self.tools.send_coding_command, item, worker_id=self.worker_id, connection_epoch=self.epoch,
         )
 
-    async def on_flow_info(self, item: FlowInfoCall, message: WorkerMessageUnion) -> None:
-        self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
+    async def on_github(self, item: FlowInfoCall | MergeCall, message: WorkerMessageUnion) -> None:
+        args = item.arguments
+        self._validate_active(args)
         header = result_header(item.message_id)
+        result: FlowInfoResult | MergeResult
         try:
-            if self.is_stopping(item.arguments.job_id):
-                raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "assignment stopping")
-            async with asyncio.timeout(30):
-                info = await get_flow_info(self.tools, item, self.worker_id, self.epoch)
-            result = FlowInfoResult(**header, method=item.method, info=info)
+            self._require_running(args)
+            async with asyncio.timeout(30 if isinstance(item, FlowInfoCall) else 90):
+                if isinstance(item, FlowInfoCall):
+                    info = await get_flow_info(self.tools, item, self.worker_id, self.epoch)
+                    result = FlowInfoResult(**header, method=item.method, info=info)
+                else:
+                    service = MergeService(self.tools, item, self.worker_id, self.epoch, self.is_stopping)
+                    result = MergeResult(**header, method=item.method, result=await service.execute())
         except (FlowToolRejected, GitHubError, TimeoutError) as exc:
-            result = FlowInfoResult(**header, method=item.method, error=str(exc) or "Flow lookup timed out")
+            if isinstance(item, FlowInfoCall):
+                result = FlowInfoResult(**header, method=item.method, error=str(exc) or "Flow lookup timed out")
+            else:
+                result = MergeResult(**header, method=item.method, error=str(exc) or "timeout: merge outcome unknown")
         await self.session.send_payload(
-            result, is_current=lambda: result.error is not None or not self.is_stopping(item.arguments.job_id),
-        )
-
-    async def on_merge(self, item: MergeCall, message: WorkerMessageUnion) -> None:
-        self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
-        header = result_header(item.message_id)
-        try:
-            if self.is_stopping(item.arguments.job_id):
-                raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "assignment stopping")
-            async with asyncio.timeout(90):
-                reply = await MergeService(self.tools, item, self.worker_id, self.epoch, self.is_stopping).execute()
-            result = MergeResult(**header, method=item.method, result=reply)
-        except (FlowToolRejected, GitHubError, TimeoutError) as exc:
-            result = MergeResult(**header, method=item.method, error=str(exc) or "timeout: merge outcome unknown")
-        await self.session.send_payload(
-            result, is_current=lambda: result.error is not None or not self.is_stopping(item.arguments.job_id),
+            result, is_current=lambda: result.error is not None or not self.is_stopping(args.job_id),
         )
 
     async def on_history(self, item: FlowHistoryCall, message: WorkerMessageUnion) -> None:
@@ -168,10 +169,8 @@ class ServerFlowCallbacks:
         try:
             async with asyncio.timeout(35):
                 page = await self.tools.read_flow_history(item, self.conversations, self.worker_id, self.epoch)
-        except TimeoutError:
-            result = FlowHistoryResult(**header, method=item.method, error="query_timeout")
-        except (FlowToolRejected, ConversationFailure) as exc:
-            result = FlowHistoryResult(**header, method=item.method, error=str(exc))
+        except (TimeoutError, FlowToolRejected, ConversationFailure) as exc:
+            result = FlowHistoryResult(**header, method=item.method, error=_query_error(exc))
         else:
             result = FlowHistoryResult(**header, method=item.method, page=page)
             if await self.session.send_payload(result, is_current=caller_active):
@@ -180,7 +179,7 @@ class ServerFlowCallbacks:
         await self.session.send_payload(result)
 
     async def on_search(self, item: FlowSearchCall, message: WorkerMessageUnion) -> None:
-        self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
+        self._validate_active(item.arguments)
         if self.is_stopping(item.arguments.job_id):
             result = FlowSearchResult(**result_header(item.message_id), method=item.method, error="assignment stopping")
         else:
@@ -189,37 +188,33 @@ class ServerFlowCallbacks:
 
     def _validate_tool(self, item: FlowToolRequest) -> None:
         args = item.arguments
-        self.validate_active(args.job_id, args.assignment_token)
+        self._validate_active(args)
         job = self.jobs.get_job(args.job_id)
         if job is None or args.flow_id != job.flow_id:
             raise ProtocolViolation("Flow tool call belongs to another Flow")
 
     async def on_tool(self, item: FlowToolRequest, message: WorkerMessageUnion) -> None:
-        self._validate_tool(item)
-        if self.is_stopping(item.arguments.job_id):
-            return
-        result = await self.tools.execute(
-            item, worker_id=self.worker_id, connection_epoch=self.epoch
-        )
-        await self.session.send_payload(
-            result,
-            is_current=lambda: not self.is_stopping(item.arguments.job_id),
-        )
+        await self._reply_tool(item, registered=True)
 
     async def on_unrouted(self, item: ToolCall, message: WorkerMessageUnion) -> None:
         if not isinstance(item, FlowToolRequest):
             raise ProtocolViolation("unregistered message route")
+        await self._reply_tool(item, registered=False)
+
+    async def _reply_tool(self, item: FlowToolRequest, *, registered: bool) -> None:
         self._validate_tool(item)
         if self.is_stopping(item.arguments.job_id):
             return
-        result = FlowToolResponse(
-            **result_header(item.message_id),
-            method=item.method,
-            call_id=item.arguments.call_id,
-            error="unregistered Flow tool",
-            error_kind=FlowToolErrorKind.INVALID_REQUEST,
-        )
+        if registered:
+            result = await self.tools.execute(item, worker_id=self.worker_id, connection_epoch=self.epoch)
+        else:
+            result = FlowToolResponse(
+                **result_header(item.message_id),
+                method=item.method,
+                call_id=item.arguments.call_id,
+                error="unregistered Flow tool",
+                error_kind=FlowToolErrorKind.INVALID_REQUEST,
+            )
         await self.session.send_payload(
-            result,
-            is_current=lambda: not self.is_stopping(item.arguments.job_id),
+            result, is_current=lambda: not self.is_stopping(item.arguments.job_id),
         )

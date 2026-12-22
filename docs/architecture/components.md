@@ -116,6 +116,8 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ### 有损 fork 怎样复用推理和创建流程？
 
+[协议工具定义](../../app/contracts/protocol/tools.py)提供名称、输入模型、描述和可见范围。[Worker MCP](../../app/worker/execution/mcp.py)用同一张分配级工具表列举和调用工具，负责交付锁与完成状态检查。[执行生命周期](../../app/worker/execution/lifecycle.py)在实时调用前后核对分配，[Runtime](../../app/worker/runtime.py)根据输入模型构造消息并解包结果。只有交付请求通过原有等待队列跨连接重发。[控制端路由](../../app/controler/workers/flow/routes.py)共享信息查询与合并的超时和写出检查，历史页面写出前还要复核调用方权限与分配令牌。
+
 [Worker MCP](../../app/worker/execution/mcp.py) 将 `fork_flow` 作为普通 [Flow 命令](../../app/controler/workers/flow/routes.py)发送。[控制端](../../app/controler/workers/flow/service.py)校验调用方与来源属于同一仓库和安装，再用[会话服务](../../app/controler/workers/conversation.py)直接读取当前 Attempt 的单个会话，分页沿用 Worker 游标。多条消息命中时只返回裁剪后的 `HistoryItem`，MCP 将它们展示为[候选列表](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。
 
 截点唯一时，[历史整理](../../app/controler/workers/flow/fork_history.py)将脱敏后的 XML 交给推理 Job。[推理存储](../../app/persistence/inference.py)先登记等待者，再读取 Job 状态。[控制端共享监听器](../../app/persistence/database.py)按 Job ID 唤醒等待者，建立或恢复连接时唤醒所有等待者，防止漏掉已提交的结果。正文只从 Job 回执读取。

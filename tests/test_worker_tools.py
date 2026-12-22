@@ -6,10 +6,19 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from app.contracts.protocol.tools import CompletionReceipt
+from app.contracts.protocol.common import result_header
+from app.contracts.protocol.tools import (
+    CompletionReceipt,
+    FlowSearchQuery,
+    FlowToolErrorKind,
+    FlowToolResponse,
+    OpenPR,
+    ToolSpec,
+)
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import VcsKind
 from app.worker.execution import mcp
+from app.worker.execution.lifecycle import FlowToolCallError
 from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome
 from tests.worker_fixtures import UnexpectedFlowTools
 
@@ -24,13 +33,12 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
     commands = []
 
     class Caller(UnexpectedFlowTools):
-        async def flow_command(self, command):
-            commands.append(command.model_dump())
-            return 42
-
-        async def search_flows(self, query):
+        async def live_call(self, query):
             from app.contracts.protocol.tools import FlowSearchPage
 
+            if not isinstance(query, FlowSearchQuery):
+                commands.append(query.model_dump())
+                return 42
             assert query.q == "status:blocked 登录" and query.limit == 1
             return FlowSearchPage(items=[], counts={"blocked": 0}, has_more=False, next_cursor=None)
 
@@ -108,9 +116,35 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
             await client.post(server.url, json=request)
 
 
+async def test_open_pr_retries_classified_failure_and_rechecks_pushed_head(tmp_path, monkeypatch):
+    # A rate limit must not consume delivery, but a changed push cannot reuse a successful receipt.
+    pushed = VcsOutcome(backend=VcsKind.GIT, branch="flow/test", commit_sha="abc", remote_sha="abc")
+    changed = VcsOutcome(backend=VcsKind.GIT, branch="flow/test", commit_sha="def", remote_sha="def")
+    monkeypatch.setattr(mcp, "verify_pushed_outcome", AsyncMock(side_effect=[pushed, pushed, changed]))
+    receipt = PreparedDelivery(head_sha="abc", delivery_version=1)
+    error = FlowToolCallError(FlowToolResponse(
+        **result_header("a" * 32), method="flow.open_pr", call_id="first", error="busy",
+        error_kind=FlowToolErrorKind.RATE_LIMITED, retryable=True, retry_after="60",
+    ))
+    caller = SimpleNamespace(call_tool=AsyncMock(side_effect=[error, receipt]))
+    context = VcsExecutionContext(tmp_path, "flow/test", "origin", None, None, None, None, None)
+    server = mcp.WorkerMCP(caller, context)
+    request = {"method": "tools/call", "params": {
+        "name": "open_pr", "arguments": {"title": "Implement", "body": "Done"},
+    }}
+    first = await server._dispatch(request)
+    assert first["isError"] and first["content"][0]["text"] == "rate_limited: busy; retryable=true; retry_after=60"
+    assert server.last_result is None
+    assert (await server._dispatch(request))["structuredContent"] == receipt.model_dump(mode="json")
+    third = await server._dispatch(request)
+    assert third["isError"] and third["content"][0]["text"] == "VCS outcome changed after flow.open_pr"
+    initial, retry = caller.call_tool.await_args_list
+    assert initial.kwargs["call_id"] != retry.kwargs["call_id"]
+
+
 async def test_pr_revision_can_delegate_without_reopening_pr(tmp_path):
     # A PR already exists, but the agent may still need a backport or follow-up task.
-    caller = SimpleNamespace(flow_command=AsyncMock(return_value=42))
+    caller = SimpleNamespace(live_call=AsyncMock(return_value=42))
     context = VcsExecutionContext(tmp_path, "flow/test", "origin", None, None, None, None, None)
     server = mcp.WorkerMCP(caller, context, allow_open_pr=False)
     listed = await server._dispatch({"method": "tools/list"})
@@ -127,14 +161,15 @@ async def test_pr_revision_can_delegate_without_reopening_pr(tmp_path):
     ]:
         reply = await server._dispatch({"method": "tools/call", "params": {"name": name, "arguments": args}})
         assert reply["structuredContent"] == {"flow_id": 42}
-    with pytest.raises(ValueError, match="unknown MCP"):
-        await server._dispatch({"method": "tools/call", "params": {"name": "open_pr"}})
+    for hidden in ("open_pr", "search_flows"):
+        with pytest.raises(ValueError, match="unknown MCP"):
+            await server._dispatch({"method": "tools/call", "params": {"name": hidden}})
     with pytest.raises(ValueError, match="invalid base_branch"):
         await server._dispatch({"method": "tools/call", "params": {
             "name": "create_flow", "arguments": {"task_content": "Backport", "base_branch": "../bad"},
         }})
-    assert caller.flow_command.await_count == 2
-    caller.flow_command.return_value = CompletionReceipt(flow_id=42, status="waiting", remaining=1)
+    assert caller.live_call.await_count == 2
+    caller.live_call.return_value = CompletionReceipt(flow_id=42, status="waiting", remaining=1)
     reply = await server._dispatch({"method": "tools/call", "params": {
         "name": "confirm_completion", "arguments": {"flow_id": 42},
     }})
@@ -170,7 +205,7 @@ async def test_unhandled_tool_cannot_open_pr(tmp_path, monkeypatch):
     monkeypatch.setattr(mcp, "verify_pushed_outcome", verify)
     context = VcsExecutionContext(tmp_path, "flow/test", "origin", None, None, None, None, None)
     server = mcp.WorkerMCP(UnexpectedFlowTools(), context)
-    server.available_tools.append("new_tool")
+    server.available_tools["new_tool"] = ToolSpec("new_tool", OpenPR, "Unwired")
     with pytest.raises(ValueError, match="unknown MCP"):
         await server._dispatch({"method": "tools/call", "params": {
             "name": "new_tool", "arguments": {"title": "Example", "body": "Details"},
@@ -188,7 +223,7 @@ async def test_flow_info_does_not_hold_up_completion(tmp_path):
         return SimpleNamespace(model_dump=lambda **kwargs: {})
 
     context = VcsExecutionContext(tmp_path, "flow/test", "origin", None, None, None, None, None)
-    server = mcp.WorkerMCP(SimpleNamespace(get_flow_info=slow_read, merge=slow_read), context)
+    server = mcp.WorkerMCP(SimpleNamespace(live_call=slow_read), context)
     lookup = asyncio.create_task(server._dispatch({"method": "tools/call", "params": {
         "name": "get_flow_info", "arguments": {"flow_id": 2},
     }}))

@@ -50,24 +50,20 @@ from app.contracts.protocol.tools import (
     FORK_TIMEOUT_SECONDS,
     CreateFlowCall,
     FlowCall,
-    FlowCommand,
-    FlowCommandOutcome,
     FlowCommandResult,
     FlowHistoryCall,
-    FlowHistoryPage,
     FlowHistoryQuery,
     FlowHistoryResult,
-    FlowInfo,
     FlowInfoCall,
     FlowInfoResult,
     FlowSearchCall,
-    FlowSearchPage,
     FlowSearchQuery,
     FlowSearchResult,
     ForkFlowCall,
     GetFlowInfo,
+    LiveOutcome,
+    LiveQuery,
     MergeCall,
-    MergeOutcome,
     MergePR,
     MergeResult,
     ReadFile,
@@ -362,8 +358,7 @@ class WorkerRuntime:
         )
         return WorkerExecution(
             worker_id=self.worker_id, executor=executor, state=state,
-            on_change=self.notify, history=self._read_flow_history, search=self._search_flows, command=self._flow_command,
-            info=self._get_flow_info, merge=self._merge, transfer=self._transfer_file,
+            on_change=self.notify, dispatch_live=self._dispatch_live,
         )
 
     def lookup_execution(self, job_id: int, token: str | None = None) -> WorkerExecution | None:
@@ -543,45 +538,36 @@ class WorkerRuntime:
             raise VcsVerificationError("capability", "push credential renewal denied")
         return response.secret
 
-    async def _read_flow_history(
-        self, identity: ExecutionIdentity, query: FlowHistoryQuery,
-    ) -> FlowHistoryPage:
-        call = FlowHistoryCall(**call_header(), method="flow.read_flow_history", arguments=identity, query=query)
-        response = await self._flow_request(call, FlowHistoryResult)
-        assert response.page is not None
-        return response.page
-
-    async def _search_flows(
-        self, identity: ExecutionIdentity, query: FlowSearchQuery,
-    ) -> FlowSearchPage:
-        """Bind the read to one registered session, just like file registration; never replay it."""
-        call = FlowSearchCall(
-            **call_header(), method="flow.search_flows", arguments=identity, query=query,
-        )
-        response = await self._flow_request(call, FlowSearchResult)
-        assert response.page is not None
-        return response.page
-
-    async def _flow_command(self, identity: ExecutionIdentity, command: FlowCommand) -> FlowCommandOutcome:
-        response = await self._flow_request(command.to_call(identity), FlowCommandResult)
+    async def _dispatch_live(self, identity: ExecutionIdentity, query: LiveQuery) -> LiveOutcome:
+        if isinstance(query, (ReadFile, RegisterFile, ShareFile)):
+            return await self._transfer_file(identity, query)
+        if isinstance(query, FlowHistoryQuery):
+            history = FlowHistoryCall(**call_header(), method="flow.read_flow_history", arguments=identity, query=query)
+            history_reply = await self._flow_request(history, FlowHistoryResult)
+            assert history_reply.page is not None
+            return history_reply.page
+        if isinstance(query, FlowSearchQuery):
+            search = FlowSearchCall(**call_header(), method="flow.search_flows", arguments=identity, query=query)
+            search_reply = await self._flow_request(search, FlowSearchResult)
+            assert search_reply.page is not None
+            return search_reply.page
+        if isinstance(query, GetFlowInfo):
+            lookup = FlowInfoCall(**call_header(), method="flow.get_flow_info", arguments=identity, query=query)
+            info = await self._flow_request(lookup, FlowInfoResult)
+            assert info.info is not None
+            return info.info
+        if isinstance(query, MergePR):
+            merge = MergeCall(**call_header(), method="flow.merge_pr", arguments=identity, query=query)
+            merged = await self._flow_request(merge, MergeResult)
+            assert merged.result is not None
+            return merged.result
+        response = await self._flow_request(query.to_call(identity), FlowCommandResult)
         if response.completion is not None:
             return response.completion
         if response.flow_id is not None:
             return response.flow_id
         assert response.candidates is not None
         return response.candidates
-
-    async def _get_flow_info(self, identity: ExecutionIdentity, query: GetFlowInfo) -> FlowInfo:
-        call = FlowInfoCall(**call_header(), method="flow.get_flow_info", arguments=identity, query=query)
-        response = await self._flow_request(call, FlowInfoResult)
-        assert response.info is not None
-        return response.info
-
-    async def _merge(self, identity: ExecutionIdentity, query: MergePR) -> MergeOutcome:
-        call = MergeCall(**call_header(), method="flow.merge_pr", arguments=identity, query=query)
-        response = await self._flow_request(call, MergeResult)
-        assert response.result is not None
-        return response.result
 
     async def _flow_request[R: (
         ShareFileResult, ReadFileResult, FlowSearchResult, FlowHistoryResult, FlowInfoResult, FlowCommandResult, MergeResult,
