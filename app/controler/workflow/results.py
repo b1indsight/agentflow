@@ -68,6 +68,7 @@ from app.persistence.jobs import JobStore
 from app.persistence.notifications import NotificationStore
 from app.persistence.results import ResultStore, ToolCallStore
 from app.persistence.reviews import ReviewStore
+from app.persistence.scheduling import WaitStore
 from app.persistence.session_archives import SessionArchiveStore
 from app.plugins import emit_hook
 
@@ -482,6 +483,7 @@ class ResultApplication:
                 return failed_plan(base, "read-only assignments cannot delegate")
             base = base.model_copy(update={
                 "finish_summary": result.output.summary,
+                "wait_for": finish.wait_for,
                 "recipients": recipients,
             })
         if isinstance(result, CodingResult):
@@ -571,6 +573,8 @@ class ResultApplication:
             if current is None or current.version != plan.delivery.version:
                 raise ResultPending("delivery version changed before result commit")
             if plan.input_request is not None:
+                if plan.wait_for:
+                    WaitStore(tx).declare(flow, job.id, plan.wait_for)
                 if plan.recipients:
                     if plan.attempt_id is None:
                         raise ValueError("notification missing source Attempt")

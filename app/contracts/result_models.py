@@ -106,6 +106,7 @@ class ResultPlan(FrozenModel):
     delivery: FlowDelivery | None = None
     input_request: str | None = None
     finish_summary: str | None = None
+    wait_for: list[int] | None = Field(default=None, exclude_if=lambda value: value is None)
     recipients: dict[str, int | None] = Field(default_factory=dict)
     review_summary: str | None = None
     review_targets: dict[str, int | None] = Field(default_factory=dict)

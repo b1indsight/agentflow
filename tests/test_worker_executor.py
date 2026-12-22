@@ -535,7 +535,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
                         effort=None, max_output_bytes=None):
             self.started.append((task, cwd))
             schema = json.loads(output_schema.read_text())
-            assert set(schema["$defs"]["TurnFinish"]["required"]) == {"message", "notify"}
+            assert set(schema["$defs"]["TurnFinish"]["required"]) == {"message", "notify", "wait_for"}
             assert set(schema["required"]) == {"summary", "addressed", "deferred", "input_request", "finish"}
             assert schema["additionalProperties"] is False
             assert context.github.token == secret.token

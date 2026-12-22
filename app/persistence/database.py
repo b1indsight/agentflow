@@ -34,6 +34,8 @@ from app.persistence.schema import (
     NOTIFY_SCHEMA,
     NOTIFY_UPGRADE,
     REVIEW_BATCH_JOB_INDEX,
+    SCHEDULING_EDGE_UPGRADE,
+    SCHEDULING_SCHEMA,
     SCHEMAS,
     WORKER_IDENTITIES,
 )
@@ -169,6 +171,10 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         )
     require_worker_key(connection)
     updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
+    if "scheduling_edges" not in tables or ("scheduling_waits", "recheck_until") not in columns:
+        if "scheduling_edges" in tables:
+            updates.append(SCHEDULING_EDGE_UPGRADE)
+        updates.append(SCHEDULING_SCHEMA)
     if "notify" not in tables:
         updates.append(NOTIFY_SCHEMA)
     if "result_notifications" in tables:
@@ -482,8 +488,14 @@ class ControllerListener:
     def __init__(self, database_url: str) -> None:
         self.database_url = database_url
         self.first_listen = asyncio.Event()
+        self._scheduling_change = asyncio.Event()
         self._flow_change = asyncio.Event()
         self._inference: dict[asyncio.Event, int] = {}
+
+    def next_scheduling_change(self) -> asyncio.Event:
+        if self._scheduling_change.is_set():
+            self._scheduling_change = asyncio.Event()
+        return self._scheduling_change
 
     def next_flow_change(self) -> asyncio.Event:
         """Capture before reading a snapshot. Commits and reconnects invalidate it for all readers."""
@@ -506,6 +518,7 @@ class ControllerListener:
         """Establish LISTEN before the first snapshot, and invalidate snapshots after a lost session."""
         def notify_flow(flow_id: int | None = None) -> None:
             self._flow_change.set()
+            self._scheduling_change.set()
             if flow_id is not None:
                 notify_detail(flow_id)
             elif self.first_listen.is_set():
@@ -523,7 +536,8 @@ class ControllerListener:
                         raise psycopg.OperationalError("controller schema unavailable")
                     dispatch = f"dispatch_{schema[0]}"
                     inference = f"inference_{schema[0]}"
-                    for channel in (dispatch, inference, f"console_flow_{schema[0]}"):
+                    scheduling = f"scheduling_{schema[0]}"
+                    for channel in (dispatch, inference, scheduling, f"console_flow_{schema[0]}"):
                         await connection.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
                     wake_workers()
                     # First connect and reconnect can both race a completion.
@@ -532,6 +546,10 @@ class ControllerListener:
                     notify_flow()
                     delay = 1
                     async for notice in connection.notifies():
+                        if notice.channel in (scheduling, dispatch):
+                            self._scheduling_change.set()
+                        if notice.channel == scheduling:
+                            continue
                         if notice.channel == dispatch:
                             wake_workers()
                             continue

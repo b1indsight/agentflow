@@ -65,6 +65,7 @@ export type ModelCatalog = Record<
   { status: "ok" | "partial" | "unavailable"; models: CatalogModel[] }
 >;
 export interface FlowSummary {
+  scheduling_blocked?: boolean;
   depends_on?: number[];
   id: number;
   history_only: boolean;
@@ -98,6 +99,17 @@ export interface SourceStatus {
   limitations: string[];
 }
 export interface FlowDetail extends FlowSummary {
+  scheduling_alert?: {
+    waiting_seconds: number;
+    slots: {
+      worker_id: string;
+      workspace: string;
+      holder: number;
+      target: number;
+      occupied?: number | null;
+      limit: number;
+    }[];
+  } | null;
   current_attempt_coding_agent: CodingAgent | null;
   reason: string;
   next_condition: string;

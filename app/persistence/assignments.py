@@ -49,7 +49,14 @@ from app.domain.recovery_policy import (
     decide_job_recovery,
     decide_preparation_retry,
 )
-from app.persistence.database import LIVE_FLOW_SQL, Database, Repository, enum_values_sql, required
+from app.persistence.database import (
+    LIVE_FLOW_SQL,
+    Database,
+    Repository,
+    Row,
+    enum_values_sql,
+    required,
+)
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import (
@@ -62,6 +69,7 @@ from app.persistence.jobs import (
 from app.persistence.notifications import NotificationStore
 from app.persistence.results import RESOURCE_JOB_SQL
 from app.persistence.reviews import ReviewStore
+from app.persistence.scheduling import WaitStore
 from app.persistence.stops import StopStore
 from app.persistence.workers import CHARGED_SLOT_SQL
 
@@ -169,6 +177,10 @@ class WorkerCapacity:
     binding_matches: bool
 
     @property
+    def quota_bound(self) -> bool:
+        return not self.bound and self.bindings >= self.repo_limit
+
+    @property
     def reason(self) -> str | None:
         if not self.eligible:
             return "no_eligible_worker"
@@ -181,7 +193,7 @@ class WorkerCapacity:
                 return "binding_mismatch"
             if not self.available:
                 return "workspace_busy"
-        elif self.bindings >= self.repo_limit:
+        elif self.quota_bound:
             return "repo_full"
         elif not self.available:
             return "provisioning" if self.charged < self.repo_limit else "repo_full"
@@ -247,6 +259,30 @@ class AssignmentStore(Repository):
             if row["worker_id"] is not None:
                 status.candidates.append(WorkerCapacity(**row))
         return statuses
+
+    def idle_bindings(self, ids: list[int]) -> list[Row]:
+        """Only explicit, current waits with no other work can close a cycle."""
+        return self._db.all(
+            "SELECT f.id AS holder,t.id AS target,x.worker_id,x.workspace,x.generation,s.repository"
+            " FROM scheduling_edges e JOIN flows f ON f.current_attempt_id=e.source_attempt"
+            " JOIN jobs src ON src.id=e.source_job AND src.attempt_id=e.source_attempt"
+            " JOIN flows t ON t.current_attempt_id=e.target_attempt"
+            " JOIN attempts a ON a.id=t.current_attempt_id"
+            " JOIN flow_executions x ON x.flow_id=f.id AND x.released_at IS NULL"
+            " JOIN workers s ON (s.worker_id,s.workspace,s.generation)=(x.worker_id,x.workspace,x.generation)"
+            " JOIN workers w ON w.worker_id=s.worker_id AND w.repository IS NULL"
+            f" WHERE {LIVE_FLOW_SQL} AND src.state='done' AND src.result_applied_at IS NOT NULL"
+            " AND t.id=ANY(%s) AND t.id=ANY(f.child_flow_ids) AND coalesce(a.delivery_version,0)=0"
+            " AND s.current_job_id IS NULL AND s.inventory_epoch=w.connection_epoch"
+            " AND s.reported_generation=x.generation AND x.recovery_deadline IS NULL"
+            " AND NOT EXISTS (SELECT FROM execution_stops WHERE flow_id=f.id AND state<>'confirmed')"
+            " AND NOT EXISTS (SELECT FROM notify WHERE target_attempt=e.source_attempt"
+            " AND state IN ('pending','processing','queued'))"
+            " AND NOT EXISTS (SELECT FROM jobs j WHERE j.attempt_id=e.source_attempt AND"
+            " (j.state IN ('queued','running') OR"
+            " (j.result_received_at IS NOT NULL AND j.result_applied_at IS NULL)))"
+            " ORDER BY x.worker_id,x.workspace,t.id", (ids,),
+        )
 
     def workspace_demand(self, worker_id: str, epoch: str) -> dict[str, int]:
         """Return absolute local targets, reserving capacity for missing protected slots."""
@@ -442,6 +478,7 @@ class AssignmentStore(Repository):
                 "UPDATE workers SET last_assigned_at=%s WHERE worker_id=%s AND repository IS NULL",
                 (now, worker_id),
             )
+            WaitStore(self._db).resume(required(flow).required_attempt_id)
             FlowStore(self._db).transition(required(flow), FlowEvent.JOB_CLAIMED, now=now)
         if claimed != 1:
             raise ValueError("assignment lost its locked workspace generation")

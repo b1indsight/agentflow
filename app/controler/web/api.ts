@@ -304,6 +304,7 @@ export function flowSummary({
   workspace_diff,
   reason,
   next_condition,
+  scheduling_alert,
   sources,
   current_attempt_coding_agent,
   ...summary

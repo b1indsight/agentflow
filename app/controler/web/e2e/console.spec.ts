@@ -23,6 +23,7 @@ import {
   expectNoOverflow,
   flow,
   flowItem,
+  flowDetail,
   flowsPage,
   generatedActivityPage,
   mockActivity,
@@ -89,6 +90,41 @@ async function expectWindowLimit(list: Locator) {
 
 test.beforeEach(async ({ page }) => {
   await mockDefaultApi(page);
+});
+
+test("循环等待随工作区恢复解除", async ({ page }) => {
+  let blocked = true;
+  await mockJson(page, /\/api\/flows\/42(?:\?.*)?$/, () => ({
+    ...flowDetail,
+    scheduling_blocked: blocked,
+    scheduling_alert: blocked
+      ? {
+          waiting_seconds: 8,
+          slots: [
+            {
+              worker_id: "W1",
+              workspace: "api-1",
+              holder: 41,
+              target: 42,
+              occupied: 2,
+              limit: 1,
+            },
+          ],
+        }
+      : null,
+  }));
+  await page.goto("/#flow/42/overview");
+  const alert = page.getByRole("alert").filter({ hasText: "循环等待" });
+  await expect(alert).toContainText("已等待 8 秒");
+  await expect(alert).toContainText("W1 / api-1");
+  await expect(alert).toContainText("配额 2/1");
+  await expect(alert.getByRole("link")).toHaveAttribute(
+    "href",
+    "#flow/41/overview",
+  );
+  blocked = false;
+  await refreshWorkspace(page);
+  await expect(alert).toHaveCount(0);
 });
 
 /** Measure painted paths including strokes, independent of the SVG slot. */
