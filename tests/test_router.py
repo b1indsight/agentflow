@@ -2,9 +2,6 @@
 import pytest
 
 from app.controler.config import ServerSettings
-from app.controler.events.webhooks import WebhookConsumer
-from app.controler.github_sync.issues import IssueService
-from app.controler.github_sync.triggers import ReceiptContext
 from app.controler.workflow.creation import FlowService
 from app.domain.models import ArchiveReason, DeliveryState, FlowState
 from app.github.webhooks import normalize_webhook
@@ -12,13 +9,8 @@ from app.persistence.activity import ActivityStore
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.store import Store
 from tests.flow_fixtures import sql_exec
+from tests.webhook_fixtures import DeliveryFixture, issue_event
 from tests.workspace_fixtures import register_worker
-
-
-class DeliveryFixture(ReceiptContext):
-    def dispatch(self, event):
-        self.label_present = event.action == "labeled" if IssueService.eligible(event, self.settings, self.bot_login) else None
-        return WebhookConsumer.dispatch(self, event)
 
 
 @pytest.fixture
@@ -36,17 +28,6 @@ def router(store: Store, service) -> DeliveryFixture:
         bot_login="agentflow-bot[bot]",
         database=store.database,
     )
-
-
-def issue_event(*, action: str, sender: str = "alice") -> dict:
-    return {
-        "action": action,
-        "label": {"name": "flow"},
-        "repository": {"full_name": "owner/repo"},
-        "issue": {"number": 7},
-        "sender": {"login": sender},
-        "installation": {"id": 42},
-    }
 
 
 @pytest.mark.parametrize("label", ["flow", "Flow"])

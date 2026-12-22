@@ -15,7 +15,7 @@ from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.store import Store
 from tests.flow_fixtures import sql_all, sql_exec
-from tests.test_router import DeliveryFixture
+from tests.webhook_fixtures import DeliveryFixture
 from tests.workspace_fixtures import register_worker
 
 NOW = datetime(2026, 11, 9, 12, 0, 5, 500000, tzinfo=UTC)

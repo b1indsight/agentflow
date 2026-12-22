@@ -22,7 +22,7 @@ from tests.flow_fixtures import apply_flow_event, open_flow, sql_all, sql_exec
 from tests.github import RecordingGitHub
 from tests.review_memory import feedback_threads, judge_decision, review_context
 from tests.test_coordinator import coordinator
-from tests.test_router import DeliveryFixture
+from tests.webhook_fixtures import DeliveryFixture
 
 
 def feedback(clock, github_id=101, **changes):

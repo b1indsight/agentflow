@@ -19,8 +19,8 @@ from app.persistence.store import Store
 from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
-from tests.test_router import DeliveryFixture
 from tests.test_workflow_transactions import accepted_coding
+from tests.webhook_fixtures import DeliveryFixture
 from tests.workspace_fixtures import report_settled
 
 

@@ -10,6 +10,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.contracts.protocol.tools import CreateFlow, SendCodingCommand
+from app.controler.github_sync import pull_requests
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.scheduler import FlowSchedulingService
@@ -576,15 +577,16 @@ async def test_unmerged_close_does_not_cancel_existing_waiter(store, delegation,
     a = await create("source")
     b = await create("waiting", a.id)
     merge = make_pr(store, a, 51)
-    from tests.test_reconcile import status
+    from tests.sync_fixtures import status
 
     async def closed(repo, number):
         assert number == 51
         return status(a, number=number, merged=False, merged_at=None, merge_commit_sha=None)
 
-    monkeypatch.setattr("app.controler.github_sync.pull_requests.read_pull_request", closed)
+    monkeypatch.setattr(pull_requests, "read_pull_request", closed)
     store.reconcile.hint(a.id)
-    await runtime.reconciler.handlers["pull_request"](store.reconcile.get(a.id))
+    service = pull_requests.PullRequestService(runtime.github, runtime.service, database=runtime.database)
+    await service.handle(store.reconcile.get(a.id))
     detail = runtime.console_store.detail
     assert detail(a.id).archive_reason == "abandoned"
     assert detail(b.id).start_wait.blocked[0].flow_id == a.id

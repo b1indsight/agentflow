@@ -340,3 +340,17 @@ async def completed_open_initial(store: Store, prepared_initial):
     completed = store.flows.get_flow(flow.id)
     assert completed is not None
     return completed, subject, github, request, result
+
+
+@pytest.fixture
+def current_issue_labels(monkeypatch):
+    from app.controler.github_sync import issues
+    from app.github.console import SourcePage
+
+    labels = ["flow"]
+
+    async def current(*args):
+        return SourcePage(issue_labels=tuple(labels))
+
+    monkeypatch.setattr(issues, "read_source", current)
+    return labels

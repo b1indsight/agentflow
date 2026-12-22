@@ -9,6 +9,7 @@ import pytest
 from app import github as gh
 from app.contracts.protocol.execution import CodingResult, ExecutionStopped, Succeeded
 from app.contracts.result_models import ResultPending
+from app.controler.github_sync.pull_requests import PullRequestService
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.service import ControlService
 from app.domain import models
@@ -24,7 +25,6 @@ from app.persistence.store import Store
 from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_one
 from tests.github import RecordingGitHub, record_call
 from tests.test_coordinator import coordinator
-from tests.test_reconcile import PullPass
 from tests.test_review_batches import batch_for, feedback, ingest, settle
 from tests.test_revision_delivery import verified_result
 from tests.test_revision_recovery import accept
@@ -34,8 +34,8 @@ from tests.test_revision_recovery import (
 from tests.test_revision_recovery import (
     revision_resources as revision_resources,  # noqa: PLC0414 - fixture re-export
 )
-from tests.test_router import DeliveryFixture
 from tests.test_workflow_transactions import accepted_coding
+from tests.webhook_fixtures import DeliveryFixture
 from tests.worker_fixtures import server_callbacks
 from tests.workspace_fixtures import register_worker, report_settled
 
@@ -77,13 +77,13 @@ def lifecycle_resources(recording_resources, monkeypatch):
 
 async def check(store, flow, github):
     store.reconcile.hint(flow.id)
-    await PullPass(
+    await PullRequestService(
         github,
         ControlService(
             database=store.database,
         ),
         database=store.database,
-    ).sweep()
+    ).handle(store.reconcile.get(flow.id))
 
 
 @pytest.mark.parametrize("started", [False, True])
@@ -200,11 +200,11 @@ async def test_lifecycle_hint_during_query_schedules_a_fresh_observation(store, 
     assert store.reconcile.get(flow.id).next_at <= store.now()
     github.before_return = None
     github.remote = github.remote.model_copy(update={"state": "open"})
-    await PullPass(
+    await PullRequestService(
         github,
         service,
         database=store.database,
-    ).sweep()
+    ).handle(store.reconcile.get(flow.id))
     assert (
         github.calls == 2 and store.attempts.get_delivery(flow.id).state is models.DeliveryState.CLOSED
     )

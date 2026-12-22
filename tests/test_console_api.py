@@ -349,7 +349,7 @@ def test_creation_reports_incompatible_isolation_even_with_free_slots(
 
 
 def test_last_global_slot_across_creation_paths(
-    console_runtime, client, headers, prepared_initial, store, service, monkeypatch,
+    console_runtime, client, headers, prepared_initial, store, service, monkeypatch, current_issue_labels,
 ):
     from typer.testing import CliRunner
 
@@ -357,14 +357,8 @@ def test_last_global_slot_across_creation_paths(
     from app.contracts.protocol.common import ExecutionIdentity
     from app.contracts.protocol.tools import CreateFlow
     from app.controler.workers.flow.service import FlowToolRejected
-    from app.github.console import SourcePage
     from app.persistence.flows import FlowQuotaExceeded
-    from tests.test_webhook_inbox import consumer, receive
-
-    async def snapshot(*args):
-        return SourcePage(issue_labels=("flow",))
-
-    monkeypatch.setattr("app.controler.github_sync.issues.read_source", snapshot)
+    from tests.webhook_fixtures import consumer, receive
 
     parent, subject, _, request, _ = prepared_initial
     console_runtime.github = RecordingGitHub()

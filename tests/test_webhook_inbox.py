@@ -14,6 +14,7 @@ import pytest
 from psycopg import OperationalError
 
 from app.controler.events.webhooks import WebhookConsumer
+from app.controler.github_sync import issues
 from app.controler.workflow.service import ControlService
 from app.domain.models import DeliveryState, FlowState
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
@@ -27,47 +28,9 @@ from app.plugins.hookspecs import hookimpl
 from tests.flow_fixtures import sql_all, sql_exec, sql_one
 from tests.github import RecordingGitHub, app_client, response, rest_client
 from tests.github import github_settings as app_settings
+from tests.webhook_fixtures import consumer, payload, receive, settings
 
-
-@pytest.fixture(autouse=True)
-def current_issue_labels(monkeypatch):
-    from app.github.console import SourcePage
-
-    labels = ["flow"]
-
-    async def current(*args):
-        return SourcePage(issue_labels=tuple(labels))
-
-    monkeypatch.setattr("app.controler.github_sync.issues.read_source", current)
-    return labels
-
-
-def settings():
-    return SimpleNamespace(
-        allowlist=["alice"], trigger_label="flow",
-        settle_seconds=75, submit_grace_seconds=15,
-    )
-
-
-def payload(number=7):
-    return {"action": "labeled", "label": {"name": "flow"},
-            "repository": {"full_name": "owner/repo"}, "issue": {"number": number},
-            "sender": {"login": "alice"}, "installation": {"id": 42}}
-
-
-def receive(inbox, delivery="one", body=None):
-    body = payload() if body is None else body
-    return inbox.receive(delivery, "issues", body, hashlib.sha256(json.dumps(body).encode()).hexdigest())
-
-
-def consumer(store, request_skill_sync=lambda: None):
-    return WebhookConsumer(
-        settings(),
-        RecordingGitHub(),
-        database=store.database,
-        plugins=get_plugin_manager(),
-        request_skill_sync=request_skill_sync,
-    )
+pytestmark = pytest.mark.usefixtures("current_issue_labels")
 
 
 def test_pushes_that_do_not_change_skill_source_do_not_wake_workers(store):
@@ -585,7 +548,7 @@ def test_label_throttle_preserves_deadline_and_repository_order(store, clock, mo
         return SourcePage(issue_labels=("flow",))
 
     deadline = clock.now + timedelta(seconds=600)
-    monkeypatch.setattr("app.controler.github_sync.issues.read_source", read)
+    monkeypatch.setattr(issues, "read_source", read)
     receive(store.webhooks)
     receive(store.webhooks, "two", payload(8))
     assert consumer(store).sweep() == 0
@@ -610,7 +573,7 @@ async def test_slow_label_does_not_block_other_repository_or_drain_backlog_on_sh
             other.set()
         return SourcePage(issue_labels=())
 
-    monkeypatch.setattr("app.controler.github_sync.issues.read_source", read)
+    monkeypatch.setattr(issues, "read_source", read)
     receive(store.webhooks)
     receive(store.webhooks, "two", payload(8))
     receive(store.webhooks, "other", payload(9) | {"repository": {"full_name": "owner/other"}})
@@ -633,7 +596,7 @@ def test_rejected_label_is_audited_without_remote_lookup(store, monkeypatch):
     async def unexpected(*args):
         pytest.fail("unapproved label must not trigger a remote read")
 
-    monkeypatch.setattr("app.controler.github_sync.issues.read_source", unexpected)
+    monkeypatch.setattr(issues, "read_source", unexpected)
     monkeypatch.setattr("app.controler.github_sync.issues.logger.warning", lambda *args: warnings.append(args))
     receive(store.webhooks, body=payload() | {"sender": {"login": "mallory"}})
     assert consumer(store).sweep() == 1
