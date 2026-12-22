@@ -101,6 +101,8 @@ Content-Type: application/json
 
 [HTTP 入口](../../app/controler/http/api.py#L157)调用 `ConversationService.read(flow_id, cursor, limit)`。会话服务解析外层游标，选出本页的 Attempt，再调用绑定这一轮的 [HistoryWindows.read](../../app/controler/workers/history.py)。窗口找到原 Worker，向 [ConversationBroker](../../app/controler/workers/conversation.py) 提交本轮会话和原生游标。[Worker](../../app/worker/runtime.py) 返回一页后，[会话服务](../../app/controler/workers/conversation.py)标注归属。若本轮已读完且还有下一轮，下一次 GET 才切换 Attempt。
 
+可用 [Agy 续读用例](../../tests/test_agy_history.py#L32) 验证同一行内的分页。让 `finish` 工具调用携带答复摘要，以 `limit=1` 连读两页，依次收到工具调用和助手答复。随后追加一条尚未写入换行的用户消息，沿第二页游标轮询，确认空页保留原位置。补齐换行后沿空页游标再读，新消息只出现一次。
+
 对照[双 Worker 用例](../../tests/test_conversation_proxy.py#L339)和[接口错误表](../architecture/conversation-api.md#错误与边界)。查询繁忙时稍后重读原页，未分配 Worker 或尚无正式会话时等状态改变后再读首屏。只为取回消息时，无需重启编码。
 
 旧会话缺失而后续会话可读时，保留旧页的缺口并读下一轮。末尾 Worker 离线或查询超时时，保留当前位置，恢复后重试同页。遇到 `409 cursor_invalid`，丢弃这次分页状态，不带游标从头读。

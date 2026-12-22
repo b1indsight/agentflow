@@ -1,13 +1,20 @@
-"""Limits and no-follow file access for native JSONL conversation logs."""
+"""Bounded pagination and no-follow file access for conversation history."""
 
 import os
 import stat
+from collections.abc import Iterator
 from pathlib import Path
 from typing import BinaryIO
 
 from pydantic import Field
 
-from app.contracts.conversation import ConversationContent, ConversationFailure, HistoryItem
+from app.contracts.conversation import (
+    ConversationContent,
+    ConversationFailure,
+    HistoryItem,
+    HistoryPage,
+    HistoryQuery,
+)
 from app.worker.workspace.prompts import history_text
 
 MAX_LINE = 256 * 1024
@@ -15,6 +22,70 @@ MAX_SCAN = 8 * 1024 * 1024
 MAX_PAGE = 256 * 1024
 MAX_LOCAL_FILES = 16
 MASKED = "[masked]"
+
+
+def check_boundary(offset: int, preceding: bytes) -> None:
+    """Check the byte before a resume position, including an already-read anchor prefix."""
+    if offset and not preceding.endswith(b"\n"):
+        raise ConversationFailure("cursor_invalid")
+
+
+class HistoryPageBuilder:
+    """Count projected items or stored rows without consuming a rejected candidate."""
+
+    def __init__(self, query: HistoryQuery, max_page: int) -> None:
+        self._query = query
+        self._remaining = max_page
+        self._items: list[HistoryItem] = []
+
+    @property
+    def at_limit(self) -> bool:
+        return len(self._items) >= self._query.limit
+
+    def try_append(self, item: HistoryItem | bytes) -> bool:
+        """Charge a fitted item or an entire cached HistoryItem row, including its newline."""
+        size = len(item) if isinstance(item, bytes) else fit_history_item(item)
+        if self.at_limit or size > self._remaining:
+            return False
+        # Do not validate a cached row that belongs to the next page.
+        self._items.append(HistoryItem.model_validate_json(item) if isinstance(item, bytes) else item)
+        self._remaining -= size
+        return True
+
+    def finish(self, offset: int, identity: str, *, has_more: bool) -> HistoryPage:
+        return HistoryPage(session_id=self._query.session_id, items=self._items, has_more=has_more,
+                           next_cursor=self._query.cursor_at(offset, identity))
+
+
+class LiveScan:
+    """Iterate over complete rows, keeping the cursor on a row until the caller resumes."""
+
+    def __init__(self, file: BinaryIO, max_scan: int) -> None:
+        self._file = file
+        self.offset = file.tell()
+        self._stop = self.offset + max_scan
+        self.has_more = False
+
+    def rows(self, limit: int, *, limit_by_remaining: bool = False) -> Iterator[bytes]:
+        """Use a fixed per-row bound or deduct consumed bytes from a shared read budget."""
+        start = self.offset
+        while self.offset < self._stop:
+            bound = limit - (self.offset - start) if limit_by_remaining else limit
+            raw = self._file.readline(bound + 1)
+            if len(raw) > bound:
+                if limit_by_remaining and self.offset > start:
+                    # Retry this row with a fresh budget on the next page.
+                    self.has_more = True
+                    return
+                raise ConversationFailure("history_limit")
+            if not raw.endswith(b"\n"):
+                return
+            yield raw
+            self.offset += len(raw)
+
+        # A row beyond the full shared budget must surface as an error on the next page.
+        preview = self._file.readline(limit + 1)
+        self.has_more = preview.endswith(b"\n") or (limit_by_remaining and len(preview) > limit)
 
 
 def masked_message(item_id: str, timestamp: str | None = None) -> HistoryItem:
