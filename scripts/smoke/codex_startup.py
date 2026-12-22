@@ -24,6 +24,8 @@ INITIALIZE = {
     ]},
 }
 LOCK = re.compile(r"database (?:table |schema |file )?is locked|sqlite[_ ](?:busy|locked)|database is busy", re.IGNORECASE)
+# Mirror app.contracts.conversation without importing the project in the standalone probe.
+CODEX_THREAD_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 SQLITE = re.compile(r"sqlite|database|migration", re.IGNORECASE)
 
 
@@ -42,9 +44,13 @@ async def handshake(proc: asyncio.subprocess.Process, home: Path) -> None:
             return None
         while line := await reader.readline():
             reply = json.loads(line)
+            if not isinstance(reply, dict):
+                raise TypeError(f"{method}: invalid message")
             if "id" not in reply:
                 continue
-            if reply["id"] != seq or "error" in reply:
+            if "method" in reply:
+                raise ValueError(f"unexpected server request: {reply['method']}")
+            if reply["id"] != seq or "error" in reply or not isinstance(reply.get("result"), dict):
                 raise ValueError(f"{method}: {reply}")
             return reply["result"]
         raise EOFError(method)
@@ -54,8 +60,9 @@ async def handshake(proc: asyncio.subprocess.Process, home: Path) -> None:
     result = await request("thread/start", {
         "cwd": str(home.parent), "approvalPolicy": "never", "sandbox": "danger-full-access",
     }, 2)
-    if not isinstance(result["thread"]["id"], str) or not result["thread"]["id"]:
-        raise ValueError("missing thread id")
+    sid = result["thread"]["id"]
+    if not isinstance(sid, str) or not re.fullmatch(CODEX_THREAD_ID, sid):
+        raise ValueError("invalid thread id")
 
 
 def group_exists(pid: int) -> bool:
@@ -83,13 +90,19 @@ async def cleanup(proc: asyncio.subprocess.Process, stats: Counter[str]) -> None
     assert proc.stdin
     proc.stdin.close()
     try:
-        await asyncio.wait_for(proc.communicate(), 5)
+        # A wait() registered before exit can block until inherited stdout closes.
+        # The child watcher publishes returncode independently of pipe EOF.
+        async with asyncio.timeout(5):
+            while proc.returncode is None:
+                await asyncio.sleep(0.02)
+            await proc.wait()
     except TimeoutError:
         stats["shutdown_timeout"] += 1
     if proc.returncode:
         stats["nonzero_exit"] += 1
-    if not await group_gone(proc.pid):
-        stats["residual"] += 1
+    if proc.returncode is None or not await group_gone(proc.pid):
+        if proc.returncode is not None:
+            stats["residual"] += 1
         for sig in (signal.SIGTERM, signal.SIGKILL):
             try:
                 os.killpg(proc.pid, sig)
@@ -97,10 +110,13 @@ async def cleanup(proc: asyncio.subprocess.Process, stats: Counter[str]) -> None
                 break
             if await group_gone(proc.pid):
                 break
-        await asyncio.wait_for(proc.wait(), 5)
         if group_exists(proc.pid):
             stats["survivor"] += 1
             raise RuntimeError(f"process group {proc.pid} survived cleanup")
+    try:
+        await asyncio.wait_for(proc.communicate(), 5)
+    except TimeoutError:
+        stats["pipe_timeout"] += 1
 
 
 async def probe(home: Path, lane: int, stats: Counter[str]) -> None:
@@ -148,7 +164,8 @@ async def main() -> int:
     parser.add_argument("--prewarm", action="store_true", help="Run one handshake per home before concurrency")
     args = parser.parse_args()
     failed = False
-    with tempfile.TemporaryDirectory(dir=os.getenv("CODEX_PROBE_ROOT", Path.home())) as root:
+    base = Path(os.getenv("CODEX_PROBE_ROOT", Path.home())).resolve()
+    with tempfile.TemporaryDirectory(dir=base) as root:
         homes = [Path(root) / str(i) for i in range(10)]
         for home in homes:
             home.mkdir()

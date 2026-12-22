@@ -301,7 +301,13 @@ async def test_worker_rebinds_live_codex_turn_without_resubmission(server, tmp_p
             assert evidence and evidence.executor_active
             owner.resume(execution.RecoveryDecision(action="resume", **identity))
             if stop:
-                await owner.stop(StopFence(request_id="stop", flow_id=3, **identity))
+                fence = StopFence(request_id="stop", flow_id=3, **identity)
+                receipt = await owner.stop(fence)
+                assert isinstance(receipt, execution.ExecutionStopped)
+                assert receipt.request_id == fence.request_id and receipt.flow_id == fence.flow_id
+                assert receipt.job_id == fence.job_id and receipt.assignment_token == fence.assignment_token
+                with pytest.raises(ProcessLookupError):
+                    os.killpg(pgid, 0)
             else:
                 (tmp_path / "release").touch()
                 while owner.result_for_registration() is None:
@@ -313,6 +319,8 @@ async def test_worker_rebinds_live_codex_turn_without_resubmission(server, tmp_p
     terminal = restarted.result_for_registration()
     if stop:
         assert terminal is None
+        recovered = restarted.recovery()
+        assert recovered and recovered.stop_request_id == "stop"
     else:
         assert isinstance(terminal, execution.Succeeded)
         assert isinstance(terminal.result, execution.CodingResult)

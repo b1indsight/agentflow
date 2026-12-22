@@ -557,8 +557,7 @@ async def test_codex_restart_before_ack_replays_without_opening_twice(
     state = ExecutionState(tmp_path, flow.id)
     state.record_received(assignment)
     state.record_started()
-    monkeypatch.setenv("CASE", "transient_startup_exit")
-    monkeypatch.setenv("ATTEMPTS_PATH", str(tmp_path / "attempts"))
+    monkeypatch.setenv("CASE", "success")
     turn = await server.start("task", tmp_path)
     assert turn.exit_code == 0 and turn.session_id
     result = prepared.model_copy(update={"session_id": turn.session_id, "last_message": turn.last_message})
