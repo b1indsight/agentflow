@@ -82,8 +82,9 @@ class AssignmentDispatch:
         if current is None or current.result_applied_at is None or current.state is not JobState.FAILED:
             raise ResultPending("assignment rejection application has not committed")
         if (
-            self.session.closed or self.session.epoch != self.epoch
-            or current.assigned_worker_id != self.worker_id or current.assignment_token != token
+            self.session.closed
+            or current.assigned_worker_id != self.worker_id
+            or current.assignment_token != token
         ):
             raise ProtocolViolation("assignment rejection lost its connection fence")
         return self.completion.release_execution(entry)

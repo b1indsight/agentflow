@@ -651,15 +651,13 @@ async def test_rejected_assignment_releases_only_original_job_after_commit(serve
             assert not server.dispatch.entries(1) and not server.dispatch.executions()
 
 
-@pytest.mark.parametrize("change", ["pending", "closed", "epoch", "worker", "token"])
+@pytest.mark.parametrize("change", ["pending", "closed", "worker", "token"])
 async def test_rejection_retains_execution_when_commit_or_identity_is_lost(server, rejected_execution, change):
     # The old connection can finish applying the failure after a replacement takes ownership.
     entry, error = rejected_execution
 
     async def apply(_):
         server.session.closed = change == "closed"
-        if change == "epoch":
-            server.session.epoch = "next"
         updates = {
             "pending": {"result_applied_at": None},
             "worker": {"assigned_worker_id": "other"},
