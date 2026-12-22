@@ -179,3 +179,23 @@ uv run pytest -q -rs tests/test_cancel_drain.py tests/test_stop_protocol.py test
 ### 解除调度循环等待
 
 复现[循环等待](first-delivery.md#调度循环等待)后重启 Controller。启动时 Worker 暂时离线，恢复宽限期内保留原报警。跨两台 Worker 的闭环中，先接回其中一台，再接回另一台。确认两次扫描都保留原报警 ID，活动中没有额外的解除和重新报警。超过宽限期仍无法核实闭环则解除。提供另一台可用 Worker，或给占用者发送能继续执行的指令。确认报警消失、历史保留一次解除，原绑定未被强制释放。解除只表示闭环证据已消失，任务仍可能排队。见[数据库测试](../../tests/test_scheduling_blocks.py)和[控制台测试](../../app/controler/web/e2e/console.spec.ts)。
+
+## 定时回收与重启
+
+先按[部署流程](../deployment/kubernetes.md)更新数据库，再启动单个 serve。默认每次回收结束后等 5 秒。通过以下查询记录到期时间。
+
+```sql
+SELECT name, next_run_at FROM task_schedules WHERE name = 'assignment-expiry';
+```
+
+在测试环境停下 serve，等多个周期再启动。若有已过期分配，应看到一次合并回收，随后到期时间更新到本轮结束后 5 秒。若在到期前重启，仍按原时间触发。回收报错后下一周期重试。若业务已提交但调度进度尚未写入，重启可能再次扫描，已完成的状态转移不会重复计数。见[重启、停机和重放测试](../../tests/test_task_scheduler.py)与[并发恢复测试](../../tests/test_recovery_concurrency.py)。
+
+新增固定间隔任务时，在 Runtime 启动调度器之前注册无参异步函数。例如现有回收任务使用以下注册方式。
+
+```python
+self.scheduler.register(
+    "assignment-expiry", interval=settings.worker_sweep_interval, handler=self._recover_assignments,
+)
+```
+
+名称应长期稳定且唯一。间隔单位为秒，变更在已保存的到期点执行后生效。移除注册会停止执行，保留历史行。不要把名称改用于其他业务。Handler 自行保证业务幂等，用 `await database_work(...)` 执行同步数据库操作，避免阻塞其他任务。停机取消异步等待，已开始的线程工作会延长停机时间。若 Webhook 也要处理相同业务，让两个入口调用相同的业务方法，由业务层处理目标、事务和并发冲突，Webhook 无需修改周期进度。

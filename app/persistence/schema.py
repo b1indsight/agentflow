@@ -566,8 +566,16 @@ CREATE OR REPLACE TRIGGER scheduling_declaration AFTER INSERT ON scheduling_edge
 
 """
 
+TASK_SCHEDULES = """
+CREATE TABLE IF NOT EXISTS task_schedules (
+    name text PRIMARY KEY,
+    next_run_at timestamptz NOT NULL
+);
+"""
+
 SCHEMAS = (
     SCHEMA,
+    TASK_SCHEDULES,
     NOTIFY_SCHEMA,
     FILE_GRANTS,
     MERGE_SCHEMA,

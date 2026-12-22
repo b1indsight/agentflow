@@ -189,14 +189,16 @@ async def test_runtime_sweeps_continue_while_result_recovery_waits(store, monkey
         settled.set()
         return result
 
+    loop = asyncio.get_running_loop()
+
     def sweep_expired():
         result = sweep()
-        lease.set()
+        loop.call_soon_threadsafe(lease.set)
         return result
 
     monkeypatch.setattr(runtime.reviews, "claim_due", claim_due)
     monkeypatch.setattr(runtime.assignments, "sweep_expired_assignments", sweep_expired)
-    loops = [runtime._sweep_results, runtime._sweep_assignments, runtime._sweep_reviews]
+    loops = [runtime._sweep_results, runtime.scheduler.run, runtime._sweep_reviews]
     runtime._tasks = [asyncio.create_task(loop()) for loop in loops]
     try:
         # Give each loop its first turn. Lease and review sweeps wait for the first interval.

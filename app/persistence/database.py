@@ -37,6 +37,7 @@ from app.persistence.schema import (
     SCHEDULING_EDGE_UPGRADE,
     SCHEDULING_SCHEMA,
     SCHEMAS,
+    TASK_SCHEDULES,
     WORKER_IDENTITIES,
 )
 
@@ -194,6 +195,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         if "scheduling_edges" in tables:
             updates.append(SCHEDULING_EDGE_UPGRADE)
         updates.append(SCHEDULING_SCHEMA)
+    if "task_schedules" not in tables:
+        updates.append(TASK_SCHEDULES)
     if "notify" not in tables:
         updates.append(NOTIFY_SCHEMA)
     if "result_notifications" in tables:
