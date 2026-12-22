@@ -111,6 +111,10 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
         assert all(response.json()["result"] == called["result"] for response in repeats)
         assert len(deliveries) == 1 and server.last_call_id == deliveries[0]
         assert server.last_vcs_outcome == outcome
+        # After delivery the guard must win even when the arguments are invalid.
+        for name in ("get_flow_info", "register_file", "share_file", "read_file", "merge_pr"):
+            with pytest.raises(ValueError, match="a completion tool already succeeded"):
+                await server._dispatch({"method": "tools/call", "params": {"name": name, "arguments": {}}})
     async with httpx.AsyncClient(trust_env=False) as client:
         with pytest.raises(httpx.ConnectError):
             await client.post(server.url, json=request)

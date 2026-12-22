@@ -56,7 +56,7 @@ WorkerMCP 将定义与本地执行策略绑定，按分配过滤一次。列表�
 | register_file、share_file、read_file | 校验前检查一次未交付状态。 |
 | read_flow_history、search_flows、四个命令 | 不新增交付检查。搜索另受实时分配限制。 |
 
-**执行接口草案**　用一个按输入类型重载的实时调用接口替换 FlowToolCaller 和生命周期的六个同名转发。以下展示接口形状，LiveQuery 和 LiveOutcome 指现有输入与对应返回类型的联合。
+**执行接口草案**　用一个使用联合类型的实时调用接口替换 FlowToolCaller 和生命周期的六个同名转发。以下展示接口形状，LiveQuery 和 LiveOutcome 指现有输入与对应返回类型的联合。
 
 ```python
 # WorkerMCP -> execution lifecycle
@@ -65,7 +65,7 @@ async def live_call(self, query: LiveQuery) -> LiveOutcome: ...
 async def dispatch_live(self, identity: ExecutionIdentity, query: LiveQuery) -> LiveOutcome: ...
 ```
 
-生命周期在调用前取 lease，要求 CodingTask 且 purpose 为 code，搜索还要求 pr_number 为空。保留缺失处理器错误。由该分配构造身份，返回后按对象身份复核 lease。Runtime 一次绑定回调，根据已校验的输入类型选择现有消息构造、响应类型与解包逻辑，保留文件本地操作和命令 to_call。实时调用不跨连接重放。open_pr 仍走 call_tool，断线沿用原 future 和 call_id。execution 不导入 transport 或编码后端。
+生命周期在调用前取 lease，要求 CodingTask 且 purpose 为 code，搜索还要求 pr_number 为空。保留缺失处理器错误。由该分配构造身份，返回后按对象身份复核 lease。Runtime 一次绑定回调，文件操作保留本地处理。其余查询与命令用 to_call 构造请求，Runtime 根据请求类型选择响应模型和解包逻辑。实时调用不跨连接重放。open_pr 仍走 call_tool，断线沿用原 future 和 call_id。execution 不导入 transport 或编码后端。
 
 验收时让搜索发出后挂起，替换为字段相同的新 lease，再释放原响应。入口应返回 isError 和 `Flow tool assignment ended`，不返回页面。另从生命周期直接以已有 PR 的编码分配发起搜索，预期在进入 Runtime 前拒绝。这样可独立验证入口隐藏和租约检查。
 

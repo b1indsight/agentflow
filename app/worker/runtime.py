@@ -52,19 +52,15 @@ from app.contracts.protocol.tools import (
     FlowCall,
     FlowCommandResult,
     FlowHistoryCall,
-    FlowHistoryQuery,
     FlowHistoryResult,
     FlowInfoCall,
     FlowInfoResult,
     FlowSearchCall,
-    FlowSearchQuery,
     FlowSearchResult,
     ForkFlowCall,
-    GetFlowInfo,
     LiveOutcome,
     LiveQuery,
     MergeCall,
-    MergePR,
     MergeResult,
     ReadFile,
     ReadFileCall,
@@ -541,33 +537,25 @@ class WorkerRuntime:
     async def _dispatch_live(self, identity: ExecutionIdentity, query: LiveQuery) -> LiveOutcome:
         if isinstance(query, (ReadFile, RegisterFile, ShareFile)):
             return await self._transfer_file(identity, query)
-        if isinstance(query, FlowHistoryQuery):
-            history = FlowHistoryCall(**call_header(), method="flow.read_flow_history", arguments=identity, query=query)
-            history_reply = await self._flow_request(history, FlowHistoryResult)
-            assert history_reply.page is not None
-            return history_reply.page
-        if isinstance(query, FlowSearchQuery):
-            search = FlowSearchCall(**call_header(), method="flow.search_flows", arguments=identity, query=query)
-            search_reply = await self._flow_request(search, FlowSearchResult)
-            assert search_reply.page is not None
-            return search_reply.page
-        if isinstance(query, GetFlowInfo):
-            lookup = FlowInfoCall(**call_header(), method="flow.get_flow_info", arguments=identity, query=query)
-            info = await self._flow_request(lookup, FlowInfoResult)
-            assert info.info is not None
-            return info.info
-        if isinstance(query, MergePR):
-            merge = MergeCall(**call_header(), method="flow.merge_pr", arguments=identity, query=query)
-            merged = await self._flow_request(merge, MergeResult)
-            assert merged.result is not None
-            return merged.result
-        response = await self._flow_request(query.to_call(identity), FlowCommandResult)
-        if response.completion is not None:
-            return response.completion
-        if response.flow_id is not None:
-            return response.flow_id
-        assert response.candidates is not None
-        return response.candidates
+        call = query.to_call(identity)
+        outcome: LiveOutcome | None
+        if isinstance(call, FlowHistoryCall):
+            outcome = (await self._flow_request(call, FlowHistoryResult)).page
+        elif isinstance(call, FlowSearchCall):
+            outcome = (await self._flow_request(call, FlowSearchResult)).page
+        elif isinstance(call, FlowInfoCall):
+            outcome = (await self._flow_request(call, FlowInfoResult)).info
+        elif isinstance(call, MergeCall):
+            outcome = (await self._flow_request(call, MergeResult)).result
+        else:
+            response = await self._flow_request(call, FlowCommandResult)
+            if response.completion is not None:
+                return response.completion
+            if response.flow_id is not None:
+                return response.flow_id
+            outcome = response.candidates
+        assert outcome is not None
+        return outcome
 
     async def _flow_request[R: (
         ShareFileResult, ReadFileResult, FlowSearchResult, FlowHistoryResult, FlowInfoResult, FlowCommandResult, MergeResult,

@@ -6,7 +6,6 @@ import asyncio
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import overload
 from uuid import uuid4
 
 from loguru import logger
@@ -23,25 +22,13 @@ from app.contracts.protocol.execution import (
     TerminalPayload,
 )
 from app.contracts.protocol.tools import (
-    FlowCommand,
-    FlowCommandOutcome,
-    FlowHistoryPage,
-    FlowHistoryQuery,
-    FlowInfo,
-    FlowSearchPage,
     FlowSearchQuery,
     FlowToolArguments,
     FlowToolErrorKind,
     FlowToolRequest,
     FlowToolResponse,
-    GetFlowInfo,
     LiveOutcome,
     LiveQuery,
-    MergeOutcome,
-    MergePR,
-    ReadFile,
-    RegisterFile,
-    ShareFile,
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import JobState
@@ -289,27 +276,6 @@ class WorkerExecution:
         ):
             raise WorkerProtocolError("result acknowledgement does not match terminal journal")
         self.state.acknowledge(accepted.job_id, JobState(accepted.state))
-
-    @overload
-    async def live_call(self, query: FlowCommand) -> FlowCommandOutcome: ...
-
-    @overload
-    async def live_call(self, query: FlowSearchQuery) -> FlowSearchPage: ...
-
-    @overload
-    async def live_call(self, query: FlowHistoryQuery) -> FlowHistoryPage: ...
-
-    @overload
-    async def live_call(self, query: GetFlowInfo) -> FlowInfo: ...
-
-    @overload
-    async def live_call(self, query: MergePR) -> MergeOutcome: ...
-
-    @overload
-    async def live_call(self, query: ReadFile | RegisterFile | ShareFile) -> dict[str, object]: ...
-
-    @overload
-    async def live_call(self, query: LiveQuery) -> LiveOutcome: ...
 
     async def live_call(self, query: LiveQuery) -> LiveOutcome:
         """Never replay repository calls across assignments or connections."""

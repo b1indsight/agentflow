@@ -7,7 +7,7 @@ import hmac
 import json
 import socket
 from collections.abc import Generator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Protocol, Self
 from uuid import uuid4
 
@@ -16,14 +16,10 @@ from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
 from app.contracts.protocol.tools import (
-    GetFlowInfo,
     LiveOutcome,
     LiveQuery,
-    MergePR,
     OpenPR,
-    ReadFile,
-    RegisterFile,
-    ShareFile,
+    ToolSpec,
     flow_tools,
 )
 from app.domain.delivery_models import DeliveryReceipt
@@ -157,30 +153,26 @@ class WorkerMCP:
         name = params.get("name")
         if not isinstance(name, str) or name not in self.available_tools:
             raise ValueError("unknown MCP method or tool")
-        model = self.available_tools[name].model
-        if model is OpenPR:
+        tool = self.available_tools[name]
+        if tool.model is OpenPR:
             if name != "open_pr":
                 raise ValueError("unknown MCP method or tool")
             return await self._complete(arguments)
         try:
-            if model is MergePR:
-                async with self._delivery_lock:
-                    self._require_unfinished()
-                    data = await self._live(MergePR.model_validate(arguments))
-            else:
-                if model in (GetFlowInfo, ShareFile, ReadFile, RegisterFile):
-                    self._require_unfinished()
-                query = model.model_validate(arguments)
-                assert not isinstance(query, OpenPR)
-                data = await self._live(query)
+            async with self._delivery_lock if tool.guard == "exclusive" else nullcontext():
+                data = await self._live(tool, arguments)
         except (RuntimeError, OSError) as exc:
             return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
         return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False)}],
                 "structuredContent": data}
 
-    async def _live(self, query: LiveQuery) -> dict[str, object]:
+    async def _live(self, tool: ToolSpec, arguments: object) -> dict[str, object]:
+        if tool.guard is not None:
+            self._require_unfinished()
+        query = tool.model.model_validate(arguments)
+        assert not isinstance(query, OpenPR)
         result = await self.caller.live_call(query)
-        if isinstance(query, GetFlowInfo):
+        if tool.guard == "recheck":
             self._require_unfinished()
         if isinstance(result, dict):
             return result

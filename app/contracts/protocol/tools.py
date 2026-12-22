@@ -145,31 +145,6 @@ type FlowCommandOutcome = int | list[HistoryItem] | CompletionReceipt
 type FlowCommand = CreateFlow | SendCodingCommand | ConfirmCompletion | ForkFlow
 
 
-FLOW_COMMANDS: dict[str, tuple[type[FlowCommand], str]] = {
-    "create_flow": (CreateFlow, "Create a child Flow. Returns flow_id immediately even when waiting for depends_on."),
-    "fork_flow": (
-        ForkFlow,
-        (
-            "Summarize requirements and start a child of the calling Flow on the source's original base branch. "
-            "The child starts without waiting for either Flow to finish. "
-            "Use the recorded starting commit when available. "
-            "Only the source Flow's current Attempt is available. Defaults to its latest message. "
-            "Use through for an inclusive literal excerpt. If ambiguous, ask the user "
-            "to choose, then replace through with through_item_id. A unique selection waits for creation and returns flow_id."
-        ),
-    ),
-    "confirm_completion": (
-        ConfirmCompletion,
-        ("Accept all no-PR results activated for this creator from a direct child. "
-         "Only archived means complete. waiting preserves outstanding results and work."),
-    ),
-    "send_coding_command": (
-        SendCodingCommand,
-        "Queue a coding instruction by Flow ID, including across repositories and installations. Returns flow_id.",
-    ),
-}
-
-
 class CreateFlowCall(_LiveCall):
     method: Literal["flow.create_flow"]
     command: CreateFlow
@@ -270,6 +245,9 @@ class FlowHistoryQuery(ProtocolModel):
     limit: int = Field(default=20, strict=True, ge=1, le=100)
     cursor: str | None = Field(default=None, min_length=1, max_length=128)
 
+    def to_call(self, identity: ExecutionIdentity) -> FlowHistoryCall:
+        return FlowHistoryCall(**call_header(), method="flow.read_flow_history", arguments=identity, query=self)
+
 
 class FlowHistoryCall(ToolCall):
     """Separately scheduled read. The service fences the caller before and after worker I/O."""
@@ -314,6 +292,9 @@ class FlowSearchQuery(ProtocolModel):
     limit: int = Field(default=50, strict=True, ge=1, le=50)
     cursor: str | None = Field(default=None, min_length=1, max_length=1024)
 
+    def to_call(self, identity: ExecutionIdentity) -> FlowSearchCall:
+        return FlowSearchCall(**call_header(), method="flow.search_flows", arguments=identity, query=self)
+
 
 class FlowSearchCall(_LiveCall):
     method: Literal["flow.search_flows"]
@@ -350,6 +331,9 @@ class FlowSearchResult(ToolResult):
 
 class GetFlowInfo(ProtocolModel):
     flow_id: int = Field(strict=True, gt=0, le=2**63 - 1)
+
+    def to_call(self, identity: ExecutionIdentity) -> FlowInfoCall:
+        return FlowInfoCall(**call_header(), method="flow.get_flow_info", arguments=identity, query=self)
 
 
 class FlowInfoCall(_LiveCall):
@@ -423,6 +407,9 @@ class MergePR(ProtocolModel):
     pr_number: int = Field(strict=True, gt=0, le=2**31-1)
     expected_head_sha: CommitSha
 
+    def to_call(self, identity: ExecutionIdentity) -> MergeCall:
+        return MergeCall(**call_header(), method="flow.merge_pr", arguments=identity, query=self)
+
 
 class MergeCall(_LiveCall):
     method: Literal["flow.merge_pr"]
@@ -456,10 +443,13 @@ type LiveOutcome = FlowCommandOutcome | FlowInfo | MergeOutcome | dict[str, obje
 
 
 class ToolSpec(NamedTuple):
+    """Every live guard checks before validation. Exclusive holds the delivery lock through serialization."""
+
     name: str
     model: type[OpenPR | LiveQuery]
     description: str
     read_only: bool = False
+    guard: Literal["unfinished", "recheck", "exclusive"] | None = None
 
 
 _INITIAL_TOOLS = (
@@ -481,16 +471,19 @@ _CODING_TOOLS = (
         "register_file", RegisterFile,
         "Register a non-code workspace file (relative path, up to 2 MiB). Pass file_ref to "
         "same-repo Flows or use share_file for cross-repo access. Use PRs for code.",
+        guard="unfinished",
     ),
     ToolSpec(
         "read_file", ReadFile,
         "Fetch a non-code file_ref into a new received/ file. Returns path and size_bytes. Do not "
         "commit the received file. Does not wake the source Flow.",
+        guard="unfinished",
     ),
     ToolSpec(
         "share_file", ShareFile,
         "Authorize one other repository's current target Flow attempt to read your file_ref if "
         "allowed by policy. Set revoke=true to withdraw access. Send the reference separately.",
+        guard="unfinished",
     ),
     ToolSpec(
         "read_flow_history", FlowHistoryQuery,
@@ -503,13 +496,36 @@ _CODING_TOOLS = (
         "get_flow_info", GetFlowInfo,
         "Get a same-repository Flow's branch, PR, commit IDs and whether you can merge it.",
         read_only=True,
+        guard="recheck",
     ),
     ToolSpec(
         "merge_pr", MergePR,
         "Merge a reviewed PR head into your own work branch. Check the returned state. Local files "
         "are unchanged. Preserve local work when syncing. This does not complete the turn.",
+        guard="exclusive",
     ),
-    *(ToolSpec(name, model, description) for name, (model, description) in FLOW_COMMANDS.items()),
+    ToolSpec(
+        "create_flow", CreateFlow,
+        "Create a child Flow. Returns flow_id immediately even when waiting for depends_on.",
+    ),
+    ToolSpec(
+        "fork_flow", ForkFlow,
+        "Summarize requirements and start a child of the calling Flow on the source's original base branch. "
+        "The child starts without waiting for either Flow to finish. "
+        "Use the recorded starting commit when available. "
+        "Only the source Flow's current Attempt is available. Defaults to its latest message. "
+        "Use through for an inclusive literal excerpt. If ambiguous, ask the user "
+        "to choose, then replace through with through_item_id. A unique selection waits for creation and returns flow_id.",
+    ),
+    ToolSpec(
+        "confirm_completion", ConfirmCompletion,
+        "Accept all no-PR results activated for this creator from a direct child. "
+        "Only archived means complete. waiting preserves outstanding results and work.",
+    ),
+    ToolSpec(
+        "send_coding_command", SendCodingCommand,
+        "Queue a coding instruction by Flow ID, including across repositories and installations. Returns flow_id.",
+    ),
 )
 
 

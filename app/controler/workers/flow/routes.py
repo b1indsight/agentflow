@@ -135,25 +135,33 @@ class ServerFlowCallbacks:
             self.tools.send_coding_command, item, worker_id=self.worker_id, connection_epoch=self.epoch,
         )
 
+    async def _github_outcome[T](
+        self, args: ExecutionIdentity, seconds: int, fallback: str, execute: Callable[[], Awaitable[T]],
+    ) -> tuple[T | None, str | None]:
+        try:
+            self._require_running(args)
+            async with asyncio.timeout(seconds):
+                return await execute(), None
+        except (FlowToolRejected, GitHubError, TimeoutError) as exc:
+            return None, str(exc) or fallback
+
     async def on_github(self, item: FlowInfoCall | MergeCall, message: WorkerMessageUnion) -> None:
         args = item.arguments
         self._validate_active(args)
         header = result_header(item.message_id)
         result: FlowInfoResult | MergeResult
-        try:
-            self._require_running(args)
-            async with asyncio.timeout(30 if isinstance(item, FlowInfoCall) else 90):
-                if isinstance(item, FlowInfoCall):
-                    info = await get_flow_info(self.tools, item, self.worker_id, self.epoch)
-                    result = FlowInfoResult(**header, method=item.method, info=info)
-                else:
-                    service = MergeService(self.tools, item, self.worker_id, self.epoch, self.is_stopping)
-                    result = MergeResult(**header, method=item.method, result=await service.execute())
-        except (FlowToolRejected, GitHubError, TimeoutError) as exc:
-            if isinstance(item, FlowInfoCall):
-                result = FlowInfoResult(**header, method=item.method, error=str(exc) or "Flow lookup timed out")
-            else:
-                result = MergeResult(**header, method=item.method, error=str(exc) or "timeout: merge outcome unknown")
+        if isinstance(item, FlowInfoCall):
+            info, error = await self._github_outcome(
+                args, 30, "Flow lookup timed out",
+                lambda: get_flow_info(self.tools, item, self.worker_id, self.epoch),
+            )
+            result = FlowInfoResult(**header, method=item.method, info=info, error=error)
+        else:
+            reply, error = await self._github_outcome(
+                args, 90, "timeout: merge outcome unknown",
+                lambda: MergeService(self.tools, item, self.worker_id, self.epoch, self.is_stopping).execute(),
+            )
+            result = MergeResult(**header, method=item.method, result=reply, error=error)
         await self.session.send_payload(
             result, is_current=lambda: result.error is not None or not self.is_stopping(args.job_id),
         )
