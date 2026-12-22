@@ -108,6 +108,7 @@ def test_worker_settings_do_not_require_control_plane_secrets(monkeypatch, tmp_p
     monkeypatch.delenv("AGENTFLOW_GITHUB_WEBHOOK_SECRET", raising=False)
     monkeypatch.delenv("AGENTFLOW_WORKER_ROOT", raising=False)
     monkeypatch.delenv("AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT", raising=False)
+    monkeypatch.delenv("AGENTFLOW_WORKER_EXECUTION_LIMIT", raising=False)
     monkeypatch.delenv("AGENTFLOW_ALLOW_INSECURE_WORKER_WS", raising=False)
 
     settings = WorkerSettings(
@@ -117,7 +118,16 @@ def test_worker_settings_do_not_require_control_plane_secrets(monkeypatch, tmp_p
     )
 
     assert settings.worker_repo_workspace_limit == 2
+    assert settings.worker_execution_limit == 10
     assert not hasattr(settings, "database_url")
+
+    config = settings.model_dump(exclude={"worker_execution_limit"})
+    monkeypatch.setenv("AGENTFLOW_WORKER_EXECUTION_LIMIT", "3")
+    assert WorkerSettings(**config).worker_execution_limit == 3
+    for value in ("0", "-1", "1.5", "invalid"):
+        monkeypatch.setenv("AGENTFLOW_WORKER_EXECUTION_LIMIT", value)
+        with pytest.raises(ValidationError, match="worker_execution_limit"):
+            WorkerSettings(**config)
 
     monkeypatch.setenv("AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT", "4")
     assert WorkerSettings(**settings.model_dump(exclude={"worker_repo_workspace_limit"})).worker_repo_workspace_limit == 4

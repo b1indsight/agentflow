@@ -8,7 +8,11 @@
 
 ## Unreleased
 
+- Controller 将分派授权、启动确认和启动前拒绝处理集中到每条连接的 AssignmentDispatch。保留并发停止请求，复核失败结果与执行身份后再释放队首。
+
 - F11（协议 v66）：控制台在[确认调度循环等待](docs/feature-walkthroughs/first-delivery.md#调度循环等待)时立即报警，恢复后自动解除。Controller 和 Worker 需同步升级。
+
+- F10（协议 v66）：每台 Worker 的工作区 Job 跨仓库共享执行上限，默认 10，可用 `AGENTFLOW_WORKER_EXECUTION_LIMIT` 调整。整机满额时显示 [worker_full](docs/feature-walkthroughs/first-delivery.md#判断首次启动卡在哪里)。Controller 和 Worker 需同步升级。
 
 - F06：PR 进入待审后自动唤醒目标分支唯一所属的活跃 Flow。可在 [open_pr 指定评审对象](docs/feature-walkthroughs/first-delivery.md#唤醒目标分支的评审-flow)，评审请求不改变合并权限。
 

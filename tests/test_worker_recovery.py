@@ -5,7 +5,13 @@ import pytest
 
 from app.communication.server_protocol import ProtocolViolation
 from app.contracts.protocol import execution
-from app.contracts.protocol.common import StopFence, call_header, result_header
+from app.contracts.protocol.common import (
+    MAX_PAYLOAD_ITEMS,
+    StopFence,
+    ValidationErrorResult,
+    call_header,
+    result_header,
+)
 from app.contracts.protocol.execution import (
     Failed,
     RecoveryDescriptor,
@@ -14,10 +20,14 @@ from app.contracts.protocol.execution import (
 )
 from app.contracts.protocol.messages import InventoryPage
 from app.contracts.receipts import ResultInbox
+from app.contracts.result_models import ResultPending
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.recovery import RecoveryAction, RecoveryResult, RecoveryUpdate, decide
+from app.controler.workflow.preparation import ExecutionInputs
 from app.domain.models import Job, JobKind, JobState, WorkerStatus, WorkspaceInventory
+from app.persistence.stops import StopIntent
 from tests import wire
+from tests.worker_fixtures import bind_recovered_job
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 JOB = Job(id=7, flow_id=1, attempt_id=1, kind=JobKind.CODING, state=JobState.RUNNING,
@@ -68,8 +78,8 @@ def server(monkeypatch):
     monkeypatch.setattr(ServerCallbacks, "_send_recovery_rejection", AsyncMock())
     callbacks = ServerCallbacks(
         Mock(), worker_id="worker", register=Mock(workspace="a" * 32, inference=None, execute=False),
-        session=Mock(epoch="epoch", send=AsyncMock()), database=Mock(), results=Mock(apply=AsyncMock()),
-        metrics=Mock(), poll_interval=2,
+        session=Mock(epoch="epoch", closed=False, send=AsyncMock(), send_payload=AsyncMock(return_value=True)),
+        database=Mock(), results=Mock(apply=AsyncMock()), metrics=Mock(), poll_interval=2,
     )
     callbacks.bind(Mock())
     callbacks.database.now.return_value = NOW
@@ -117,7 +127,7 @@ async def test_slow_inventory_delays_missing_job_requeue_until_after_ready(serve
     due = server.recovery.reconcile_due(DUE + server.recovery.interval)
     assert {e.job_id: e.result for e in due.entries} == {7: RecoveryResult.REQUEUED, 8: RecoveryResult.RETAINED}
     server.assignments.resume_assignment.assert_not_called()
-    assert not server.dispatch.executions
+    assert not server.dispatch.executions()
     server.assignments.requeue_assignment.assert_called_once_with(7, "worker", "t7", "epoch")
     server._send_recovery_rejection.assert_not_awaited()
 
@@ -230,7 +240,7 @@ async def test_replay_requires_durable_verification(server, outcome):
 async def test_applied_result_waits_for_successful_ack_without_resuming(server):
     server.jobs.get_job.return_value = APPLIED
     server.assignments.record_assignment_result.return_value = "applied"
-    server._send = AsyncMock(side_effect=[False, True])
+    server.session.send_payload.side_effect = [False, True]
     server.registration.ready = True
     await server.recovery.reconcile([REPLAY], final=False)
     result, accept = wire.terminal_items(FAILED)
@@ -241,6 +251,7 @@ async def test_applied_result_waits_for_successful_ack_without_resuming(server):
     server.routes.expect_reply.assert_not_called()
     server.results.apply.assert_not_awaited()
     await server.on_accept_result(accept, message)
+    assert server.matches_current(7, "t7")
     assert server.recovery.pending()[0].result is RecoveryResult.AWAITING_RESULT_ACK
     await server.on_accept_result(accept, message)
     assert not server.recovery.pending()
@@ -310,7 +321,7 @@ async def test_late_heartbeat_rechecks_stops_before_binding(server, stopping):
     if stopping:
         intent = Mock(job_id=7, assignment_token="t7", request_id="stop", flow_id=1)
         server.stops.pending_for_worker.return_value = [intent]
-        server._begin_stop.side_effect = server.dispatch.stopping
+        server._begin_stop.side_effect = lambda stop: server.dispatch.ensure(1, 7, "t7").stopping(stop)
     async with server.message_scope(wire.heartbeat_message("epoch", 7, "t7")):
         pass
     calls = [] if stopping else [call(7, "worker", "t7", "epoch")]
@@ -329,7 +340,7 @@ async def test_stop_settles_after_the_last_required_confirmation(server, missing
     stop.fence.return_value = fence
     server.stops.pending_for_worker.return_value = [stop]
     server.stops.confirm = Mock(return_value=True)
-    server._send = AsyncMock(side_effect=[False, True])
+    server.session.send_payload.side_effect = [False, True]
     server.jobs.get_job.return_value = JOB.model_copy(update={"state": JobState.FAILED, "started_at": None})
     assert recovery.build_ledger().entries[0].result is RecoveryResult.AWAITING_STOP_ACK
     await recovery.reconcile([STARTED], final=True)
@@ -337,7 +348,7 @@ async def test_stop_settles_after_the_last_required_confirmation(server, missing
     assert not recovery.update(RecoveryUpdate("epoch", 7, "t7", "stop_confirmed", "other")).entries
     assert not recovery.update(RecoveryUpdate("epoch", 7, "t7", "result_confirmed")).entries
     assert recovery.reconcile_due(DUE).entries[0].result is RecoveryResult.AWAITING_STOP_ACK
-    server.dispatch.stopping(stop)
+    server.dispatch.ensure(1, 7, "t7").stopping(stop)
     if missing:
         receipt = execution.MissingExecution(**fence.model_dump(), outcome="not_received")
     else:
@@ -357,6 +368,33 @@ async def test_stop_settles_after_the_last_required_confirmation(server, missing
         assert recovery.pending()[0].result is RecoveryResult.AWAITING_STOP_ACK
         await server.on_accept_stop(accept, message)
     assert not recovery.pending()
+    assert not server.dispatch.executions() and not server.dispatch.entries(1)
+    # The old confirmed receipt can arrive again after the same key has been rebound.
+    if not missing:
+        # Force the retry through durable receipt validation instead of cached StopAccepted.
+        server.session.send_payload.side_effect = None
+        for i in range(MAX_PAYLOAD_ITEMS * 2):
+            await server._send(execution.AcceptResultResponse(
+                **result_header(call_header()["message_id"]), method="server.accept_result",
+                result=execution.ResultAcceptance(job_id=i + 8, assignment_token="other", state="done"),
+            ))
+        assert not server.replies.confirmed_stop(7, "t7")
+    replacement = bind_recovered_job(server, JOB)
+    stop.state = "confirmed"
+    server.stops.receipt_request = Mock(return_value=stop)
+    server.routes.forget_reply.reset_mock()
+    await server.on_stopped(result, wire.worker_message(result, epoch="epoch"))
+    if not missing:
+        wrong = accept.model_copy(update={"arguments": accept.arguments.model_copy(update={"flow_id": 2})})
+        with pytest.raises(ProtocolViolation, match="conflicts with persisted facts"):
+            await server.on_accept_stop(wrong, wire.worker_message(wrong, epoch="epoch"))
+        server.session.send_payload.side_effect = [False, True]
+        await server.on_accept_stop(accept, message)
+        await server.on_accept_stop(accept, message)
+        assert server.session.send_payload.await_args.args[0].result == fence
+    assert server.dispatch.entries(1) == (replacement,)
+    assert server.dispatch.get(7, "t7") is replacement and replacement.stop is None
+    server.routes.forget_reply.assert_not_called()
 
 
 @pytest.mark.parametrize("closed", [False, True])
@@ -434,3 +472,233 @@ async def test_terminal_state_without_exit_proof_remains_pending(server, job, ex
     recovery.workers.list_workspaces.return_value[0].current_job_id = None
     recovery.reconcile_due(DUE)
     assert recovery.pending()[0].result is expected
+
+
+@pytest.mark.parametrize("during", ["apply", "send"])
+@pytest.mark.parametrize("change", ["stop", "replace"])
+async def test_result_confirmation_rechecks_execution_after_wait(server, during, change):
+    # Poll can register a stop or replace a route while application or the socket write waits.
+    server.jobs.get_job.return_value = APPLIED if during == "send" else APPLIED.model_copy(
+        update={"result_applied_at": None, "state": JobState.RUNNING}
+    )
+    server.registration.ready = True
+    await server.recovery.reconcile([REPLAY], final=False)
+    entry = bind_recovered_job(server, JOB)
+    stop = Mock(job_id=7, flow_id=1, assignment_token="t7", request_id="stop")
+    _, accept = wire.terminal_items(FAILED)
+
+    async def interrupt(_):
+        server.jobs.get_job.return_value = APPLIED
+        if change == "stop":
+            entry.stopping(stop)
+            server.recovery.update(RecoveryUpdate("epoch", 7, "t7", "stopping", "stop"))
+        else:
+            assert server.dispatch.remove(1, entry)
+            bind_recovered_job(server, JOB)
+        return True
+
+    server.session.send_payload.side_effect = interrupt if during == "send" else None
+    if during == "apply":
+        server.results.apply.side_effect = interrupt
+    await server.on_accept_result(accept, wire.worker_message(accept, epoch="epoch"))
+    assert server.session.send_payload.await_count == int(during == "send")
+    assert server.recovery.pending()
+    current, = server.dispatch.entries(1)
+    assert server.dispatch.get(7, "t7") is current
+    if change == "stop":
+        assert current is entry and entry.stop is stop
+        assert entry.job is (None if during == "send" else JOB)
+    else:
+        assert current is not entry and current.job is JOB
+        assert not server.dispatch.remove(1, entry)
+        assert server.dispatch.get(7, "t7") is current
+    if during == "send" and change == "stop":
+        server.routes.forget_reply.assert_called_once_with(execution_call_id(7, "t7"))
+    else:
+        server.routes.forget_reply.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["replace", "new_stop", "disconnect", "exception"])
+async def test_stop_confirmation_does_not_release_changed_execution(server, change):
+    # A late write completion must not consume another request or its reply route.
+    fence = StopFence(job_id=7, assignment_token="t7", request_id="stop", flow_id=1)
+    stop = Mock(**fence.model_dump())
+    stop.fence.return_value = fence
+    entry = bind_recovered_job(server, JOB)
+    entry.stopping(stop)
+    server.stops.confirm = Mock(return_value=True)
+    receipt = execution.ExecutionStopped(**fence.model_dump(), execution_nonce="owned")
+    result = execution.StopResult(
+        **result_header(execution.stop_call_id(fence), execution.stop_receipt_id(receipt)),
+        method="worker.stop", result=receipt,
+    )
+    await server.on_stopped(result, wire.worker_message(result, epoch="epoch"))
+    accept = execution.AcceptStop(
+        **call_header(execution.accept_stop_id(result.message_id)), method="server.accept_stop",
+        arguments=execution.AcceptStopArguments(**fence.model_dump(), receipt_id=result.message_id),
+    )
+    message = wire.worker_message(accept, epoch="epoch")
+
+    async def write(_):
+        if change == "replace":
+            assert server.dispatch.remove(1, entry)
+            bind_recovered_job(server, JOB)
+        elif change == "new_stop":
+            entry.stopping(Mock(job_id=7, flow_id=1, assignment_token="t7", request_id="new"))
+        elif change == "disconnect":
+            server.session.closed = True
+        else:
+            raise ConnectionError("response lost")
+        return True
+
+    server.session.send_payload.side_effect = write
+    if change == "exception":
+        with pytest.raises(ConnectionError):
+            await server.on_accept_stop(accept, message)
+    else:
+        await server.on_accept_stop(accept, message)
+    server.routes.forget_reply.assert_not_called()
+    current, = server.dispatch.entries(1)
+    assert server.dispatch.get(7, "t7") is current
+    if change == "new_stop":
+        assert current.stop.request_id == "new" and current.receipt is None
+    if change == "exception":
+        assert current.receipt is result
+        server.session.send_payload.side_effect = None
+        await server.on_accept_stop(accept, message)
+        assert not server.dispatch.entries(1) and not server.dispatch.executions()
+
+
+@pytest.mark.parametrize("retired", [True, False])
+async def test_expired_dispatch_only_discards_retired_claim(server, retired):
+    # Authorization can expire while prepared inputs wait behind another Flow head.
+    args = wire.assignment_args(job_id=7, flow_id=1, attempt_id=1, assignment_token="t7")
+    server.enqueue_job(JOB, ExecutionInputs(args.task, args.secret, args.model, args.effort))
+    server.assignments.authorize_dispatch = Mock(return_value=False)
+    server.coordinator.claim_retired.return_value = retired
+    server.inference_slot.try_dispatch = AsyncMock(return_value=False)
+    if retired:
+        assert not await server._dispatch_one()
+        server.session.wake.assert_called_once()
+        assert not server.dispatch.entries(1)
+    else:
+        with pytest.raises(ProtocolViolation, match="before dispatch authorization"):
+            await server._dispatch_one()
+        assert server.waiting_jobs() == (JOB,)
+    server.assignments.authorize_dispatch.assert_called_once_with(7, "worker", "t7", "epoch")
+    server.routes.expect_reply.assert_not_called()
+    server.session.send_payload.assert_not_awaited()
+
+
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_started_notifies_workflow_only_after_committing_once(server, accepted):
+    # A stale or duplicate Started must never generate a second Workflow transition.
+    entry = bind_recovered_job(server, JOB)
+    entry.dispatched()
+    server.assignments.start_assignment = Mock(return_value=accepted)
+    item = wire.started_item(7, "t7")
+    message = wire.worker_message(item, epoch="epoch")
+    if accepted:
+        await server.on_started(item, message)
+        server.coordinator.mark_started.assert_called_once_with(JOB, "worker")
+        assert not entry.awaiting_start
+    with pytest.raises(ProtocolViolation):
+        await server.on_started(item, message)
+    server.assignments.start_assignment.assert_called_once_with(7, 1, "worker", "t7", "epoch")
+    if not accepted:
+        server.coordinator.mark_started.assert_not_called()
+        assert entry.awaiting_start
+
+
+@pytest.fixture
+def rejected_execution(server):
+    entry = bind_recovered_job(server, JOB)
+    entry.dispatched()
+    server.assignments.reject_assignment = Mock(return_value=True)
+    error = ValidationErrorResult(
+        **result_header(execution_call_id(7, "t7")), method="worker.execute",
+        error={"code": "validation_error", "message": "message payload failed validation"},
+    )
+    return entry, error
+
+
+@pytest.mark.parametrize("change", ["stop", "replace", "none"])
+async def test_rejected_assignment_releases_only_original_job_after_commit(server, rejected_execution, change):
+    # Result application yields while the connection can acquire a stop or a replacement.
+    entry, error = rejected_execution
+
+    async def commit(_):
+        assert server.dispatch.get(7, "t7") is entry
+        server.routes.forget_reply.assert_not_called()
+        if change == "stop":
+            entry.stopping(Mock(job_id=7, flow_id=1, assignment_token="t7", request_id="stop"))
+        elif change == "replace":
+            assert server.dispatch.remove(1, entry)
+            bind_recovered_job(server, JOB)
+        server.jobs.get_job.return_value = APPLIED
+
+    server.results.apply.side_effect = commit
+    await server.on_error(error, wire.worker_message(error, epoch="epoch"))
+    if change == "replace":
+        server.routes.forget_reply.assert_not_called()
+        assert server.matches_current(7, "t7") and server.dispatch.get(7, "t7") is not entry
+    else:
+        server.routes.forget_reply.assert_called_once_with(error.reply_to)
+        if change == "stop":
+            assert server.dispatch.entries(1) == (entry,) and entry.stop is not None
+            assert entry.job is None and not entry.awaiting_start
+        else:
+            assert not server.dispatch.entries(1) and not server.dispatch.executions()
+
+
+@pytest.mark.parametrize("change", ["pending", "closed", "worker", "token"])
+async def test_rejection_retains_execution_when_commit_or_identity_is_lost(server, rejected_execution, change):
+    # The old connection can finish applying the failure after a replacement takes ownership.
+    entry, error = rejected_execution
+
+    async def apply(_):
+        server.session.closed = change == "closed"
+        updates = {
+            "pending": {"result_applied_at": None},
+            "worker": {"assigned_worker_id": "other"},
+            "token": {"assignment_token": "next"},
+        }
+        server.jobs.get_job.return_value = APPLIED.model_copy(update=updates.get(change, {}))
+
+    server.results.apply.side_effect = apply
+    with pytest.raises(ResultPending if change == "pending" else ProtocolViolation):
+        await server.on_error(error, wire.worker_message(error, epoch="epoch"))
+    assert server.dispatch.get(7, "t7") is entry and entry.awaiting_start
+    server.routes.forget_reply.assert_not_called()
+
+
+async def test_rejection_keeps_existing_stop_blocked(server, rejected_execution):
+    # Even a worker that rejected the payload must supply separate stop evidence.
+    entry, error = rejected_execution
+    intent = Mock(job_id=7, flow_id=1, assignment_token="t7", request_id="stop")
+    entry.stopping(intent)
+    await server.on_error(error, wire.worker_message(error, epoch="epoch"))
+    server.assignments.reject_assignment.assert_not_called()
+    server._begin_stop.assert_not_awaited()
+    server.routes.forget_reply.assert_not_called()
+    assert server.dispatch.get(7, "t7") is entry and entry.stop is intent
+
+
+@pytest.mark.parametrize("cancelled", [True, False])
+async def test_rejection_rechecks_pending_stop_on_failed_write(server, rejected_execution, cancelled):
+    # Cancellation can win the database lock before its stop reaches this connection.
+    entry, error = rejected_execution
+    server.assignments.reject_assignment.return_value = False
+    message = wire.worker_message(error, epoch="epoch")
+    if cancelled:
+        intent = Mock(spec=StopIntent, job_id=7)
+        server.stops.pending_for_worker.return_value = [Mock(job_id=8), intent]
+        await server.on_error(error, message)
+        server._begin_stop.assert_awaited_once_with(intent)
+    else:
+        with pytest.raises(ProtocolViolation, match="rejection fence expired"):
+            await server.on_error(error, message)
+        server._begin_stop.assert_not_awaited()
+    server.results.apply.assert_not_awaited()
+    server.routes.forget_reply.assert_not_called()
+    assert server.dispatch.get(7, "t7") is entry

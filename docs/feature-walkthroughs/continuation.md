@@ -6,6 +6,8 @@
 
 让同一仓库的工作区都绑定 Flow，再让其中一个等待输入。新任务仍会显示 `repo_full`，原任务收到新指令时仍可复用绑定。另一台合格 Worker 可领取新任务。见[绑定与执行计数测试](../../tests/test_workspace_claims.py)。
 
+等待输入或评审时，本轮结束即归还整机名额。让其他仓库用满名额，再给原 Flow 发指令，详情应显示 `worker_full`。释放一个名额后，确认它仍在原 Worker 和原目录续办。见[续办竞争测试](../../tests/test_workspace_claims.py)。
+
 ## 先选动作，再决定往哪里写
 
 按[示例](../plan/unify-user-and-flow-identities.md)让 C 委派 A 的子任务 B，再从控制台追加指令。B 的两条活动应依次显示 C 和已登录用户。核对两次编码输入的 Controller turn metadata，第一条保留 C 当时的 Attempt 和混合 notify，第二条只带用户身份、请求号和自己的接收方列表。重发相同请求只排一次，修改接收方后重用请求号会冲突。这里不会触发通知。见[多来源排队测试](../../tests/test_lossy_flow_fork.py)、[重复请求测试](../../tests/test_console_api.py)和[重试测试](../../tests/test_revision_recovery.py)。

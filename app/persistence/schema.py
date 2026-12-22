@@ -146,6 +146,7 @@ CREATE TABLE IF NOT EXISTS workers (
   generation BIGINT NOT NULL DEFAULT 1 CHECK (generation>0),
   inventory_epoch TEXT,
   repo_workspace_limit INTEGER NOT NULL DEFAULT 2 CHECK (repo_workspace_limit>0),
+  execution_limit INTEGER NOT NULL DEFAULT 10 CHECK (execution_limit>0),
   protocol_version INTEGER NOT NULL,
   status TEXT NOT NULL,
   connection_epoch TEXT,
@@ -375,6 +376,8 @@ COLUMN_ADDITIONS = {
         " CHECK (coding_agent IN ('codex','amp','agy','codex-app-server'))",
     ("attempts", "coding_model"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS coding_model TEXT"
         " CHECK (coding_model IS NULL OR coding_agent IS NOT NULL)",
+    ("workers", "execution_limit"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS execution_limit"
+        " INTEGER NOT NULL DEFAULT 10 CHECK (execution_limit>0)",
     ("workers", "reported_generation"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS reported_generation BIGINT",
     ("workers", "allowed_coding_agents"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS allowed_coding_agents TEXT[]"
         " CHECK (allowed_coding_agents <@ ARRAY['codex','amp','agy','codex-app-server'])",

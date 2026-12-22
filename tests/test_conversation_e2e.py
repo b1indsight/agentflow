@@ -26,7 +26,7 @@ async def resume_with_history(store, service, worker, flow, session, backend):
     await worker.workspaces.provision(flow.repo)
     slots = worker.workspaces.inventory()
     store.workers.worker_connected("worker-1", PROTOCOL_VERSION, "prior", workspace=slots[0].workspace,
-                                   repo_workspace_limit=2, coding_agent=backend)
+                                   repo_workspace_limit=2, execution_limit=10, coding_agent=backend)
     for slot in slots:
         assert store.workers.report_workspace("worker-1", "prior", slot)
     assert store.assignments.assign_job("worker-1", "prior", "prior")

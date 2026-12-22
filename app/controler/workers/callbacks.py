@@ -1,7 +1,6 @@
 """Server business callbacks for one authenticated Session and its original epoch."""
 
 import asyncio
-import hmac
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
@@ -18,33 +17,19 @@ from app.contracts.protocol.common import (
     ValidationErrorResult,
     call_header,
     message_header,
-    result_header,
 )
 from app.contracts.protocol.execution import (
     AcceptResultRequest,
-    AcceptResultResponse,
     AcceptStop,
-    ExecuteRequest,
     ExecuteResult,
-    Failed,
-    MissingExecution,
     RecoveryRejected,
     RecoveryRejectedArguments,
-    ResultAcceptance,
     SessionStarted,
     Started,
-    StopAccepted,
     StopExecution,
     StopResult,
-    Succeeded,
-    TerminalPayload,
-    accept_result_id,
-    accept_stop_id,
     execution_call_id,
     stop_call_id,
-    stop_receipt_id,
-    terminal_digest,
-    terminal_id,
 )
 from app.contracts.protocol.inference import InferenceRequest, InferenceResult
 from app.contracts.protocol.messages import (
@@ -59,10 +44,16 @@ from app.contracts.protocol.messages import (
     WorkerMessageUnion,
 )
 from app.contracts.protocol.workspace import RenewPushCredential, SyncSkills
-from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
-from app.controler.workers.dispatch_queue import DispatchQueue, Execution, SessionArchiveCall
+from app.controler.workers.assignment_dispatch import AssignmentDispatch
+from app.controler.workers.completion import PreparedResult, PreparedStop, WorkerCompletion
+from app.controler.workers.dispatch_queue import (
+    DispatchQueue,
+    Execution,
+    SessionArchiveCall,
+    stop_for,
+)
 from app.controler.workers.inference import WorkerInferenceSlot
 from app.controler.workers.provisioning import WorkspaceProvisioning
 from app.controler.workers.recovery import (
@@ -75,16 +66,15 @@ from app.controler.workers.registration import WorkerRegistration
 from app.controler.workers.replies import CriticalReplies
 from app.controler.workers.session_archives import SessionArchives
 from app.controler.workflow.coordinator import JobCoordinator
-from app.controler.workflow.preparation import PreparationStale
+from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
 from app.controler.workflow.results import ResultApplication
-from app.domain.models import Job, JobKind, JobState
+from app.domain.models import Job, JobState
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
 from app.persistence.jobs import JobStore
 from app.persistence.session_archives import SessionArchiveStore
 from app.persistence.stops import StopIntent, StopStore
 from app.persistence.workers import WorkerStore
-from app.plugins import emit_hook
 from app.telemetry.metrics import Metrics
 
 
@@ -124,7 +114,6 @@ class ServerCallbacks:
         self.recovery = WorkerRecovery(
             worker_id, self.epoch, self.jobs, self.stops, self.assignments, self.dispatch, metrics,
             workers=workers, now=database.now, interval=timedelta(seconds=poll_interval),
-            verify_stored_result=self._verify_stored_result,
             transport=RecoveryTransport(
                 begin_stop=self._begin_stop,
                 reject=self._send_recovery_rejection,
@@ -132,13 +121,22 @@ class ServerCallbacks:
             ),
         )
         self.registration = WorkerRegistration(worker_id, register, self.epoch, workers)
+        self.completion = WorkerCompletion(
+            worker_id, self.epoch, self.jobs, self.stops, self.assignments, self.dispatch,
+            self.recovery, self.registration, results, coordinator.plugins,
+        )
+        self.assignment_dispatch = AssignmentDispatch(
+            worker_id=worker_id, epoch=self.epoch, session=session, dispatch=self.dispatch,
+            assignments=self.assignments, jobs=self.jobs, stops=self.stops, coordinator=coordinator,
+            results=results, recovery=self.recovery, completion=self.completion,
+        )
         self.protocol = ServerProtocol(session, worker_id, retryable=ResultPending)
         self.replies = CriticalReplies(session.send_payload)
         self._unmatched_error_logged = False
         self._recovery_required = False
 
     def occupied_flows(self) -> set[tuple[str, str, int]]:
-        return {(self.worker_id, self.epoch, flow) for flow in self.dispatch.flows if flow is not None}
+        return {(self.worker_id, self.epoch, flow) for flow, _ in self.dispatch.heads() if flow is not None}
 
     @property
     def epoch(self) -> str:
@@ -234,47 +232,49 @@ class ServerCallbacks:
         if self.registered and self.register.execute:
             try:
                 self.coordinator.claim_executions(
-                    self.worker_id, self.epoch, self.heartbeat_interval, self.dispatch.waiting_jobs, self.dispatch.add,
+                    self.worker_id, self.epoch, self.heartbeat_interval, self.waiting_jobs, self.enqueue_job,
                     self.session.wake,
                 )
             except PreparationStale as error:
                 raise ProtocolViolation(str(error)) from error
 
-    def matches_current(self, job_id: int, token: str) -> bool:
-        entry = self.dispatch.executions.get((job_id, token))
-        return entry is not None and entry.job is not None and entry.inputs is None
+    def waiting_jobs(self) -> tuple[Job, ...]:
+        """Renew workspace reservations until the execution is dispatched."""
+        return tuple(e.job for e in self.dispatch.executions() if e.job is not None and e.inputs is not None)
 
-    def _stop_for(self, job_id: int) -> StopIntent | None:
-        return next((e.stop for e in self.dispatch.executions.values()
-                     if e.job_id == job_id and e.stop is not None), None)
+    def enqueue_job(self, job: Job, inputs: ExecutionInputs) -> None:
+        assert job.assignment_token is not None
+        entry = self.dispatch.ensure(job.required_flow_id, job.id, job.assignment_token)
+        entry.bind(job, inputs)
+
+    def matches_current(self, job_id: int, token: str) -> bool:
+        return self.completion.matches_current(job_id, token)
 
     def is_stopping(self, job_id: int) -> bool:
-        return self._stop_for(job_id) is not None
-
-    def _awaiting_start(self, job_id: int, token: str) -> bool:
-        entry = self.dispatch.executions.get((job_id, token))
-        return entry is not None and entry.awaiting_start
+        return stop_for(self.dispatch, job_id) is not None
 
     def validate_active(self, job_id: int, token: str) -> None:
-        stop = self._stop_for(job_id)
-        if stop is not None:
-            if not hmac.compare_digest(token, stop.assignment_token):
-                raise ProtocolViolation("stop reply has stale assignment credentials")
-        elif not self.matches_current(job_id, token):
-            raise ProtocolViolation("message does not match the active assignment")
+        self.completion.validate_active(job_id, token)
+
+    def _awaiting_start(self, job_id: int, token: str) -> bool:
+        entry = self.dispatch.get(job_id, token)
+        return entry is not None and entry.awaiting_start
 
     async def _begin_stop(self, intent: StopIntent) -> None:
         if self.is_stopping(intent.job_id):
             return
-        for entry in list(self.dispatch.flows.get(intent.flow_id, ())):
+        for entry in self.dispatch.entries(intent.flow_id):
             if isinstance(entry, Execution) and entry.inputs is not None:
-                self.dispatch.remove(entry)
+                self.dispatch.remove(entry.flow_id, entry)
                 self.assignments.requeue_assignment(entry.job_id, self.worker_id, entry.token, self.epoch)
-        self.dispatch.stopping(intent)
+        current = self.dispatch.ensure(intent.flow_id, intent.job_id, intent.assignment_token)
+        current.stopping(intent)
         self.recovery.update(RecoveryUpdate(
             self.epoch, intent.job_id, intent.assignment_token, "stopping", intent.request_id,
         ))
         await self.coordinator.close_claims(self.worker_id, self.epoch, flow_id=intent.flow_id)
+        if self.dispatch.get(intent.job_id, intent.assignment_token) is not current or current.stop is not intent:
+            return
         fence = intent.fence()
         stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
         self.routes.expect_reply(stop, StopResult, self.on_stopped)
@@ -282,7 +282,10 @@ class ServerCallbacks:
 
     def enqueue_message(self, message: SyncSkills) -> None:
         """Queue a completed payload for delivery on this connection."""
-        self.dispatch.skills(message)
+        queue = self.dispatch.entries(None)
+        # Skills pass a running worker-wide inference, preserving their arrival order.
+        index = next((i for i, item in enumerate(queue) if not isinstance(item, SyncSkills)), len(queue))
+        self.dispatch.enqueue(None, message, index=index)
         self.session.wake()
 
     async def poll(self) -> float | None:
@@ -294,7 +297,8 @@ class ServerCallbacks:
             if (entry.result in (RecoveryResult.REQUEUED, RecoveryResult.RETIRED)
                     and entry.report is not None and entry.report.state == "received"):
                 await self._send_recovery_rejection(entry.job_id, "unstarted assignment abandoned")
-        for message in self.dispatch.pending_skills():
+        while (queue := self.dispatch.entries(None)) and isinstance(message := queue[0], SyncSkills):
+            self.dispatch.remove(None, message)
             await self._send(message)
 
         await self._check_stops()
@@ -307,7 +311,7 @@ class ServerCallbacks:
         until = now + self.poll_interval
         if self.session_archives.reply_deadline is not None:
             until = min(until, self.session_archives.reply_deadline)
-        active = self.inference_slot.current or any(e.inputs is None for e in self.dispatch.executions.values())
+        active = self.inference_slot.current or any(e.inputs is None for e in self.dispatch.executions())
         self.session.set_receive_timeout(self.heartbeat_timeout if active else None)
         return until
 
@@ -315,29 +319,20 @@ class ServerCallbacks:
         if not self._last_dispatch_was_inference and await self.inference_slot.try_dispatch():
             self._last_dispatch_was_inference = True
             return True
-        for flow_id, head in self.dispatch.heads():
+        for _, head in self.dispatch.heads():
             if isinstance(head, SessionArchiveCall):
                 if await self.session_archives.dispatch(head):
                     self._last_dispatch_was_inference = False
                     return True
                 continue
-            if isinstance(head, InferenceRequest):
-                continue  # Its running slot handles replies and cancellation.
+            if isinstance(head, (InferenceRequest, SyncSkills)):
+                continue  # These have separate send paths.
             if head.inputs is None or head.stop is not None:
                 continue
-            assert head.job is not None
-            inputs = head.inputs
-            if not self.assignments.authorize_dispatch(head.job_id, self.worker_id, head.token, self.epoch):
-                if not self.coordinator.claim_retired(head.job):
-                    raise ProtocolViolation("assignment changed before dispatch authorization")
-                self.dispatch.remove(head)
+            request = self.assignment_dispatch.prepare_dispatch(head)
+            if request is None:
                 self.session.wake()
                 continue
-            self.dispatch.rotate(flow_id)
-            request = ExecuteRequest.from_job(head.job, inputs.task, secret=inputs.secret,
-                                              model=inputs.model, effort=inputs.effort)
-            head.inputs = None
-            head.awaiting_start = True
             self.routes.expect_reply(request, ExecuteResult, self.on_result)
             await self._send(request)
             self._last_dispatch_was_inference = False
@@ -409,7 +404,7 @@ class ServerCallbacks:
             )
             if renewed or self.inference_slot.matches_heartbeat(message):
                 return
-            applied, _ = self._verify_stored_result(message.job_id, message.assignment_token)
+            applied, _ = self.recovery.verify_stored_result(message.job_id, message.assignment_token)
             if applied.result_applied_at is None or applied.state not in {
                 JobState.DONE,
                 JobState.FAILED,
@@ -443,151 +438,42 @@ class ServerCallbacks:
             )
 
     async def on_started(self, item: Started, message: WorkerMessageUnion) -> None:
-        job_id = item.arguments.job_id
-        entry = self.dispatch.executions.get((job_id, item.arguments.assignment_token))
-        if entry is None or not entry.awaiting_start or entry.job is None or entry.stop is not None:
-            raise ProtocolViolation("unexpected Started")
-        self.validate_active(item.arguments.job_id, item.arguments.assignment_token)
-        job = entry.job
-        assert job.attempt_id is not None
-        if not self.assignments.start_assignment(
-            job.id, job.attempt_id, self.worker_id, item.arguments.assignment_token, self.epoch
-        ):
-            raise ProtocolViolation("assignment is no longer active")
-        self.coordinator.mark_started(job, self.worker_id)
-        entry.awaiting_start = False
-        self.recovery.update(RecoveryUpdate(self.epoch, job_id, item.arguments.assignment_token, "started"))
+        self.assignment_dispatch.started(item.arguments.job_id, item.arguments.assignment_token)
 
     async def on_result(self, item: ExecuteResult, message: WorkerMessageUnion) -> None:
-        if self.is_stopping(item.job_id):
-            self.validate_active(item.job_id, item.assignment_token)
-        terminal = item.terminal()
-        if item.reply_to != execution_call_id(
-            item.job_id, item.assignment_token
-        ) or item.message_id != terminal_id(terminal):
-            raise ProtocolViolation("terminal has invalid execution/result identity")
-        if self.registered and not self.is_stopping(item.job_id):
-            self.recovery.synchronize(item.job_id, item.assignment_token, digest=terminal_digest(terminal))
-        job = self.jobs.get_job(item.job_id)
-        if (
-            job is None
-            or job.assigned_worker_id != self.worker_id
-            or job.assignment_token != item.assignment_token
-            or (
-                not self.is_stopping(job.id)
-                and not self.matches_current(job.id, item.assignment_token)
-                and job.result_payload is None
-            )
-        ):
-            raise ProtocolViolation("result belongs to another assignment")
-        receipt = self.assignments.record_assignment_result(
-            job.id, self.worker_id, item.assignment_token, self.epoch, terminal
-        )
-        if receipt in {"conflict", "rejected"}:
-            raise ProtocolViolation("result conflicts with persisted assignment facts")
-        self.recovery.update(RecoveryUpdate(self.epoch, job.id, item.assignment_token, "result_received"))
-        if receipt != "applied":
-            if job.kind is JobKind.CODING and item.agent_usage and job.result_digest is None:
-                assert job.attempt_id is not None
-                emit_hook(self.coordinator.plugins, "on_agent_usage",
-                          worker_id=self.worker_id, attempt_id=job.attempt_id, usage=item.agent_usage)
-            await self.results.apply(job.id)
+        await self.completion.receive_result(item)
 
     async def on_accept_result(self, item: AcceptResultRequest, message: WorkerMessageUnion) -> None:
-        if (item.execution() not in self.dispatch.executions and not self.is_stopping(item.arguments.job_id)
-                and await self.replies.replay(item)):
+        args = item.arguments
+        if (self.dispatch.get(args.job_id, args.assignment_token) is None
+                and not self.is_stopping(args.job_id) and await self.replies.replay(item)):
             return
-        job = self._validate_result_call(item)
-        if self.is_stopping(job.id):
-            self.validate_active(job.id, item.arguments.assignment_token)
-            return
-        if job.result_applied_at is None:
-            if job.result_digest is not None and self.registered:
-                self.recovery.synchronize(job.id, item.arguments.assignment_token, digest=job.result_digest)
-            if not self.matches_current(job.id, item.arguments.assignment_token):
-                raise ProtocolViolation("unapplied result is not the current assignment")
-            await self.results.apply(job.id)
-            if self.is_stopping(job.id):
-                return
-        if not await self._accept_result(item):
-            return
-        self.recovery.update(RecoveryUpdate(
-            self.epoch, job.id, item.arguments.assignment_token, "result_confirmed",
-        ))
-        entry = self.dispatch.executions.get((job.id, item.arguments.assignment_token))
-        if entry is not None and entry.inputs is None:
-            self.routes.forget_reply(execution_call_id(job.id, item.arguments.assignment_token))
-            if entry.stop is None:
-                self.dispatch.remove(entry)
-            else:
-                entry.job = None  # A stop registered during the write still owns its receipt.
+        pending = await self.completion.prepare_result(item)
+        if pending is not None:
+            await self._acknowledge(pending)
 
     async def on_stopped(self, item: StopResult, message: WorkerMessageUnion) -> None:
-        receipt = item.result
-        stop = self._stop_for(receipt.job_id)
-        if stop is None:
-            stop = self.stops.receipt_request(self.worker_id, receipt.request_id)
-            if stop is None or stop.state != "confirmed":
-                raise ProtocolViolation("unexpected stop receipt")
-        fence = stop.fence()
-        if (
-            item.reply_to != stop_call_id(fence)
-            or item.message_id != stop_receipt_id(receipt)
-            or (receipt.request_id, receipt.flow_id, receipt.job_id, receipt.assignment_token)
-            != (fence.request_id, fence.flow_id, fence.job_id, fence.assignment_token)
-            or (isinstance(receipt, MissingExecution) and not self.registration.reported_at_registration(stop.workspace)
-                and not self.matches_current(receipt.job_id, receipt.assignment_token))
-            or not self.stops.confirm(self.worker_id, receipt, self.epoch)
-        ):
-            raise ProtocolViolation("stop blocked: receipt or external effects not converged")
-        if isinstance(receipt, MissingExecution):
-            self.recovery.update(RecoveryUpdate(
-                self.epoch, receipt.job_id, receipt.assignment_token, "stop_confirmed", receipt.request_id,
-            ))
-            # No writer journal exists to acknowledge in a second exchange.
-            self.routes.forget_reply(item.reply_to)
-            if self.matches_current(receipt.job_id, receipt.assignment_token):
-                self.routes.forget_reply(execution_call_id(receipt.job_id, receipt.assignment_token))
-            entry = self.dispatch.executions.get((receipt.job_id, receipt.assignment_token))
-            if entry is not None:
-                self.dispatch.remove(entry)
-            return
-        self.dispatch.stopping(stop).receipt = item
+        for route in self.completion.receive_stop(item):
+            self.routes.forget_reply(route)
 
     async def on_accept_stop(self, item: AcceptStop, message: WorkerMessageUnion) -> None:
-        args = item.arguments
-        entry = self.dispatch.executions.get((args.job_id, args.assignment_token))
-        if entry is None or entry.stop is None or entry.receipt is None:
-            if await self.replies.replay(item):
-                return
+        pending = self.completion.prepare_stop(item)
+        if pending is not None:
+            await self._acknowledge(pending)
+        elif not await self.replies.replay(item):
             raise ProtocolViolation("stop acceptance requires an actual validated receipt")
-        stop, stopped = entry.stop, entry.receipt
-        fence = stop.fence()
-        if (
-            args.receipt_id != stopped.message_id
-            or item.message_id != accept_stop_id(stopped.message_id)
-            or (args.request_id, args.flow_id, args.job_id, args.assignment_token)
-            != (fence.request_id, fence.flow_id, fence.job_id, fence.assignment_token)
-            or not self.stops.confirm(self.worker_id, stopped.result, self.epoch)
-        ):
-            raise ProtocolViolation("stop acceptance conflicts with persisted facts")
-        if await self._send(
-            StopAccepted(
-                **result_header(item.message_id), method="server.accept_stop", result=fence
-            )
-        ):
-            self.recovery.update(RecoveryUpdate(
-                self.epoch, fence.job_id, fence.assignment_token, "stop_confirmed", fence.request_id,
-            ))
-            if self.matches_current(fence.job_id, fence.assignment_token):
-                self.routes.forget_reply(execution_call_id(fence.job_id, fence.assignment_token))
-            self.routes.forget_reply(stop_call_id(fence))
-            self.dispatch.remove(entry)
+
+    async def _acknowledge(self, pending: PreparedResult | PreparedStop) -> None:
+        if self.session.closed or self.epoch != self.completion.epoch:
+            return
+        if await self._send(pending.reply) and not self.session.closed and self.epoch == self.completion.epoch:
+            for route in self.completion.sent(pending):
+                self.routes.forget_reply(route)
 
     async def on_error(self, error: ValidationErrorResult,
                        message: WorkerMessageUnion | RejectedMessage) -> None:
         if message.connection_epoch == self.epoch:
-            for entry in list(self.dispatch.executions.values()):
+            for entry in self.dispatch.executions():
                 job, token = entry.job, entry.token
                 if job is None or not entry.awaiting_start:
                     continue
@@ -595,43 +481,16 @@ class ServerCallbacks:
                     error.reply_to == execution_call_id(job.id, token)
                     and error.method == "worker.execute"
                 ):
-                    if self.is_stopping(job.id):
-                        return  # No journal exists to supply R; preserve the safe blocked stop.
-                    if not self.assignments.reject_assignment(
-                        job.id, self.worker_id, token, self.epoch
-                    ):
-                        stop = next((intent for intent in self.stops.pending_for_worker(self.worker_id)
-                                     if intent.job_id == job.id), None)
-                        if stop is not None:
-                            await self._begin_stop(stop)
-                            return
-                        raise ProtocolViolation(
-                            "assignment rejection fence expired; recovery required"
-                        )
-                    await self.results.apply(job.id)
-                    current = self.jobs.get_job(job.id)
-                    if (
-                        current is None
-                        or current.result_applied_at is None
-                        or current.state is not JobState.FAILED
-                    ):
-                        raise ResultPending("assignment rejection application has not committed")
-                    if (
-                        self.session.closed
-                        or current.assigned_worker_id != self.worker_id
-                        or current.assignment_token != token
-                    ):
-                        raise ProtocolViolation("assignment rejection lost its connection fence")
-                    self.routes.forget_reply(execution_call_id(job.id, token))
-                    if entry.stop is None:
-                        self.dispatch.remove(entry)
+                    outcome = await self.assignment_dispatch.rejected(entry)
+                    if isinstance(outcome, StopIntent):
+                        await self._begin_stop(outcome)
                     else:
-                        entry.job = None
-                        entry.awaiting_start = False
+                        for route in outcome:
+                            self.routes.forget_reply(route)
                     return
             if self.replies.was_rejected(error) or (
                 error.method == "worker.stop"
-                and any(error.reply_to == stop_call_id(stop.fence()) for e in self.dispatch.executions.values() if (stop := e.stop) is not None)
+                and any(error.reply_to == stop_call_id(stop.fence()) for e in self.dispatch.executions() if (stop := e.stop) is not None)
             ):
                 self._recovery_required = True
                 return
@@ -662,65 +521,6 @@ class ServerCallbacks:
             if isinstance(item, ToolCall):
                 self.routes.forget_reply(item.message_id)
             raise
-
-    def _verify_stored_result(self, job_id: int, token: str) -> tuple[Job, TerminalPayload]:
-        job = self.jobs.get_job(job_id)
-        if (
-            job is None
-            or job.assigned_worker_id != self.worker_id
-            or job.assignment_token != token
-            or job.result_payload is None
-            or job.result_digest is None
-        ):
-            raise ProtocolViolation("result acceptance has no matching durable result")
-        try:
-            inbox = decode_result_inbox(
-                job.result_payload,
-                job_id=job.id,
-                assignment_token=token,
-                result_digest=job.result_digest,
-            )
-        except ValueError as error:
-            raise ProtocolViolation("result acceptance conflicts with durable inbox") from error
-        if inbox.source != "worker" or not isinstance(inbox.terminal, (Succeeded, Failed)):
-            raise ProtocolViolation("result acceptance requires a remote execution result")
-        if self.assignments.record_assignment_result(
-            job.id,
-            self.worker_id,
-            token,
-            self.epoch,
-            inbox.terminal,
-        ) in {"conflict", "rejected"}:
-            raise ProtocolViolation("result acceptance has invalid assignment/result identity")
-        return job, inbox.terminal
-
-    def _validate_result_call(self, call: AcceptResultRequest) -> Job:
-        args = call.arguments
-        job, terminal = self._verify_stored_result(args.job_id, args.assignment_token)
-        identity = terminal_id(terminal)
-        if args.result_id != identity or call.message_id != accept_result_id(identity):
-            raise ProtocolViolation("result acceptance has invalid result identity")
-        return job
-
-    async def _accept_result(self, call: AcceptResultRequest) -> bool:
-        job = self.jobs.get_job(call.arguments.job_id)
-        if (
-            job is None
-            or job.result_applied_at is None
-            or job.state not in {JobState.DONE, JobState.FAILED}
-        ):
-            raise ProtocolViolation("result application has not committed")
-        return await self._send(
-            AcceptResultResponse(
-                **result_header(call.message_id),
-                method="server.accept_result",
-                result=ResultAcceptance(
-                    job_id=job.id,
-                    assignment_token=call.arguments.assignment_token,
-                    state="done" if job.state is JobState.DONE else "failed",
-                ),
-            )
-        )
 
     async def _send_recovery_rejection(self, job_id: int, reason: str) -> None:
         await self._send(RecoveryRejected(

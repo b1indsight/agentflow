@@ -15,7 +15,7 @@ from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.wire import worker_message
-from tests.worker_fixtures import server_callbacks
+from tests.worker_fixtures import bind_recovered_job, server_callbacks
 
 
 def test_repository_scope_covers_rows_counts_watermark_and_cursor(store):
@@ -46,7 +46,7 @@ def test_repository_scope_covers_rows_counts_watermark_and_cursor(store):
 
 def flow_route(store, runtime, job_id, *, epoch="epoch", token="token"):
     callbacks = server_callbacks(runtime, "worker-a", epoch)
-    callbacks.dispatch.add(store.jobs.get_job(job_id))
+    bind_recovered_job(callbacks, store.jobs.get_job(job_id))
     routes = Dispatcher()
     runtime.create_flow_callbacks(callbacks).bind(routes)
     callbacks.bind(routes)

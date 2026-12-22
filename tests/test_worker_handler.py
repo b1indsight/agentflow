@@ -162,13 +162,13 @@ async def test_queue_head_drops_a_superseded_claim_without_sending_or_closing(
         await callbacks.routes.prepare()
         (token, (job, initializing)), = runtime.coordinator.claims["worker-1", "epoch"].pending.items()
         await initializing
-        assert callbacks.dispatch.waiting_jobs() == (job,)
+        assert callbacks.waiting_jobs() == (job,)
         # The initialized job reaches its head after another scheduler reclaimed it.
         assert store.assignments.requeue_assignment(job.id, "worker-1", token, "epoch")
         replacement = required(store.assignments.assign_job("worker-1", "reassigned-token", "epoch"))
         assert replacement.id == job.id
         await callbacks.poll()
-        assert not callbacks.dispatch.waiting_jobs()
+        assert not callbacks.waiting_jobs()
         assert not any(
             isinstance(item, execution.ExecuteRequest)
             for call in callbacks.session.send.call_args_list
@@ -610,7 +610,7 @@ async def test_terminal_waits_for_actual_acceptance_write_before_retiring_assign
         )
         yield wire.worker_message(terminal, epoch=epoch)
         await applied.wait()
-        assert set(callbacks[0].dispatch.executions) == {(args.job_id, args.assignment_token)}
+        assert {(e.job_id, e.token) for e in callbacks[0].dispatch.executions()} == {(args.job_id, args.assignment_token)}
         assert required(store.jobs.get_job(args.job_id)).result_applied_at is not None
         assert not any(isinstance(item, execution.AcceptResultResponse) for item in sock.sent_items())
         if acceptance == "heartbeat":
@@ -631,7 +631,7 @@ async def test_terminal_waits_for_actual_acceptance_write_before_retiring_assign
     await worker_fixtures.serve_socket(handler, socket, worker_id="worker-1")
     job = required(store.jobs.get_job(queued_coding[1].id))
     assert job.result_applied_at is not None
-    assert ((job.id, job.assignment_token) not in callbacks[0].dispatch.executions) == (
+    assert (callbacks[0].dispatch.get(job.id, required(job.assignment_token)) is None) == (
         acceptance in {"later", "heartbeat"}
     )
 
@@ -813,7 +813,7 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(
         await callbacks.poll()
         assert (
             following_token not in callbacks.coordinator.claims[callbacks.worker_id, callbacks.epoch].pending
-            and callbacks.dispatch.executions[following.id, following_token].inputs is not None
+            and required(callbacks.dispatch.get(following.id, following_token)).inputs is not None
         )
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is None
         assert built == [job.id]  # The initialized successor is queued without a wire call.
@@ -824,7 +824,7 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(
         assert [type(item) for item in sent] == [execution.ExecuteRequest, execution.AcceptResultResponse, execution.ExecuteRequest]
         assert built == [job.id, following.id]
         assert (
-            set(callbacks.dispatch.executions) == {(following.id, following_token)}
+            {(e.job_id, e.token) for e in callbacks.dispatch.executions()} == {(following.id, following_token)}
             and not callbacks.coordinator.claims[callbacks.worker_id, callbacks.epoch].pending
         )
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is not None
