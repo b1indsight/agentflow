@@ -9,9 +9,11 @@ import pytest
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.tools import (
     CompletionReceipt,
+    FlowHistoryQuery,
     FlowSearchQuery,
     FlowToolErrorKind,
     FlowToolResponse,
+    MergePR,
     OpenPR,
     ToolSpec,
 )
@@ -203,18 +205,41 @@ async def test_cancelled_invocation_closes_mcp_without_replacing_worker_signal_h
             await client.get(server.url)
 
 
-async def test_unhandled_tool_cannot_open_pr(tmp_path, monkeypatch):
-    # Enabling a new tool before wiring its handler must never trigger delivery.
-    verify = AsyncMock(side_effect=AssertionError("unexpected PR delivery"))
-    monkeypatch.setattr(mcp, "verify_pushed_outcome", verify)
+@pytest.mark.parametrize("fault", ["alias", "duplicate", "misplaced", "missing"])
+def test_invalid_binding_rejected_before_serving(tmp_path, monkeypatch, fault):
+    # An invalid declaration must never give delivery a second name or silently unlock merge.
+    if fault == "alias":
+        tools = mcp.flow_tools(allow_open_pr=True, allow_commands=True)
+        monkeypatch.setattr(mcp, "flow_tools", lambda **kwargs: (*tools, ToolSpec("new", OpenPR, "Unwired")))
+    else:
+        live = vars(mcp.WorkerMCP._live)["__guards__"]
+        delivery = vars(mcp.WorkerMCP._complete)["__guards__"]
+        if fault == "missing":
+            monkeypatch.delitem(delivery, OpenPR)
+        else:
+            monkeypatch.setitem(delivery, MergePR, live[MergePR])
+            if fault == "misplaced":
+                monkeypatch.delitem(live, MergePR)
     context = VcsExecutionContext(tmp_path, "flow/test", "origin", None, None, None, None, None)
+    with pytest.raises(ValueError, match="MCP binding"):
+        mcp.WorkerMCP(UnexpectedFlowTools(), context)
+
+
+async def test_worker_binding_uses_decorated_handler_and_guards(tmp_path, monkeypatch):
+    # An override must take its policy with it and stay scoped to the assignment's allowlist.
+    @mcp.tool(FlowHistoryQuery, delivery_lock=True)
+    async def history(self, query):
+        assert self._delivery_lock.locked()
+        return {"flow_id": query.flow_id}
+
+    monkeypatch.setattr(mcp.WorkerMCP, "history", history, raising=False)
+    context = VcsExecutionContext(tmp_path, "flow/test", "origin", None, None, None, None, None)
+    request = {"method": "tools/call", "params": {"name": "read_flow_history", "arguments": {"flow_id": 1}}}
     server = mcp.WorkerMCP(UnexpectedFlowTools(), context)
-    server.available_tools["new_tool"] = ToolSpec("new_tool", OpenPR, "Unwired")
+    assert (await server._dispatch(request))["structuredContent"] == {"flow_id": 1}
+    restricted = mcp.WorkerMCP(UnexpectedFlowTools(), context, allow_commands=False)
     with pytest.raises(ValueError, match="unknown MCP"):
-        await server._dispatch({"method": "tools/call", "params": {
-            "name": "new_tool", "arguments": {"title": "Example", "body": "Details"},
-        }})
-    verify.assert_not_awaited()
+        await restricted._dispatch(request)
 
 
 async def test_delivery_and_merge_validate_on_opposite_sides_of_lock(tmp_path):

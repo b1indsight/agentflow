@@ -116,7 +116,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ### 有损 fork 怎样复用推理和创建流程？
 
-[协议工具定义](../../app/contracts/protocol/tools.py)提供名称、输入模型、描述和可见范围。[Worker MCP](../../app/worker/execution/mcp.py)用同一张分配级工具表列举和调用工具，通过 `@tool` 声明哪些调用需要独占交付锁、检查或复查完成状态。[执行生命周期](../../app/worker/execution/lifecycle.py)在实时调用前后核对分配，[Runtime](../../app/worker/runtime.py)用请求声明的响应类型匹配回包，由响应模型解包。只有交付请求通过原有等待队列跨连接重发。[控制端路由](../../app/controler/workers/flow/routes.py)共享信息查询与合并的超时和写出检查，历史页面写出前还要复核调用方权限与分配令牌。
+[协议工具定义](../../app/contracts/protocol/tools.py)提供名称、输入模型、描述和可见范围。[Worker MCP](../../app/worker/execution/mcp.py)用同一张分配级工具表列举和调用工具，初始化时将 `@tool` 标记的处理方法及其交付锁、完成检查策略一起绑定到可见工具。普通工具默认使用实时调用。重复绑定或交付模型与处理方法不匹配时拒绝启动。[执行生命周期](../../app/worker/execution/lifecycle.py)在实时调用前后核对分配，[Runtime](../../app/worker/runtime.py)用请求声明的响应类型匹配回包，由响应模型解包。只有交付请求通过原有等待队列跨连接重发。[控制端路由](../../app/controler/workers/flow/routes.py)共享信息查询与合并的超时和写出检查，历史页面写出前还要复核调用方权限与分配令牌。
 
 新增普通工具只涉及两个生产文件。在 [tools.py](../../app/contracts/protocol/tools.py) 声明输入、请求、结果和工具元数据，将普通查询或命令纳入 `ServiceQuery` 或 `ServiceCommand`，同步补齐输入与结果联合。在 [service.py](../../app/controler/workers/flow/service.py) 用 `@flow_handler(请求类型)` 标记同步服务方法。方法接收 `request`、`worker_id` 和 `connection_epoch`，在业务事务内检查调用权限。每条连接在接收消息前核对标记与协议声明并自动绑定。未标记的方法不会暴露。需要后端发现、历史读取或交付等专用流程的工具保留独立路由。见[绑定检查与连接隔离测试](../../tests/test_flow_search.py)。
 

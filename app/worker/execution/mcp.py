@@ -6,9 +6,10 @@ import asyncio
 import hmac
 import json
 import socket
-from collections.abc import AsyncIterator, Callable, Generator
+from collections.abc import AsyncIterator, Awaitable, Callable, Generator
 from contextlib import asynccontextmanager, contextmanager, nullcontext
-from typing import NamedTuple, Protocol, Self
+from functools import partial
+from typing import NamedTuple, Protocol, Self, TypeVar
 from uuid import uuid4
 
 import uvicorn
@@ -47,12 +48,21 @@ class _Guard(NamedTuple):
     recheck: bool = False
 
 
+type _Invoke = Callable[[object], Awaitable[dict]]
+_Method = TypeVar("_Method", bound=Callable[..., Awaitable[LiveOutcome | DeliveryReceipt]])
+
+
+class _Binding(NamedTuple):
+    spec: ToolSpec
+    invoke: _Invoke
+
+
 def tool(
     *models: type[LiveQuery | OpenPR], delivery_lock: bool = False,
     require_unfinished: bool = False, recheck: bool = False,
-):
-    """Declare per-model guards on a Worker handler. Visibility still comes from flow_tools."""
-    def decorate[F: Callable](handler: F) -> F:
+) -> Callable[[_Method], _Method]:
+    """Bind input models to this handler and its guards. Visibility still comes from flow_tools."""
+    def decorate(handler: _Method) -> _Method:
         guards = vars(handler).setdefault("__guards__", {})
         for model in models:
             if model in guards:
@@ -78,8 +88,8 @@ class WorkerMCP:
         allow_open_pr: bool = True, allow_commands: bool = True,
     ) -> None:
         tools = flow_tools(allow_open_pr=allow_open_pr, allow_commands=allow_commands)
-        self.available_tools = {tool.name: tool for tool in sorted(tools, key=lambda tool: tool.name)}
         self.caller = caller
+        self.available_tools = self._bind_tools(tools)
         self.vcs_context = vcs_context
         self.token = new_mcp_token()
         self.url = ""
@@ -95,6 +105,33 @@ class WorkerMCP:
         ))
         self._task: asyncio.Task[None] | None = None
         self._socket: socket.socket | None = None
+
+    def _bind_tools(self, tools: tuple[ToolSpec, ...]) -> dict[str, _Binding]:
+        """Resolve each handler and its guards together before accepting requests."""
+        handlers: dict[type[OpenPR | LiveQuery], _Invoke] = {}
+        for name, method in vars(WorkerMCP).items():
+            for model, guard in getattr(method, "__guards__", {}).items():
+                if model in handlers:
+                    raise ValueError(f"duplicate MCP binding for {model.__name__}")
+                if (model is OpenPR) != (method is WorkerMCP._complete):
+                    raise ValueError(f"incompatible MCP binding for {model.__name__}")
+                handler = getattr(self, name)
+                if model is OpenPR:
+                    handlers[model] = partial(self._deliver, guard, handler)
+                else:
+                    handlers[model] = partial(self._invoke_live, model, guard, handler)
+
+        bindings: dict[str, _Binding] = {}
+        for spec in sorted(tools, key=lambda spec: spec.name):
+            if spec.name in bindings or (spec.name == "open_pr") != (spec.model is OpenPR):
+                raise ValueError(f"invalid MCP binding for {spec.name}")
+            invoke = handlers.get(spec.model)
+            if invoke is None:
+                if spec.model is OpenPR:
+                    raise ValueError("missing MCP binding for open_pr")
+                invoke = partial(self._invoke_live, spec.model, _Guard(), self._live)
+            bindings[spec.name] = _Binding(spec, invoke)
+        return bindings
 
     async def __aenter__(self) -> Self:
         self._socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -172,39 +209,39 @@ class WorkerMCP:
                 "description": tool.description,
                 **({"annotations": {"readOnlyHint": True}} if tool.read_only else {}),
                 "inputSchema": tool.model.model_json_schema(),
-            } for tool in self.available_tools.values()]}
+            } for tool, _ in self.available_tools.values()]}
         params = request.get("params")
         if method != "tools/call" or not isinstance(params, dict):
             raise ValueError("unknown MCP method or tool")
         arguments = params.get("arguments")
         name = params.get("name")
-        if not isinstance(name, str) or name not in self.available_tools:
+        binding = self.available_tools.get(name) if isinstance(name, str) else None
+        if binding is None:
             raise ValueError("unknown MCP method or tool")
-        spec = self.available_tools[name]
-        if spec.model is OpenPR:
-            if name != "open_pr":
-                raise ValueError("unknown MCP method or tool")
-            return await self._complete(arguments)
-        return await self._live(spec, arguments)
+        return await binding.invoke(arguments)
 
     @asynccontextmanager
-    async def _guard(self, handler: Callable, model: type[OpenPR | LiveQuery]) -> AsyncIterator[_Guard]:
-        guards: dict[type[OpenPR | LiveQuery], _Guard] = vars(handler)["__guards__"]
-        guard = guards.get(model, _Guard())
+    async def _guard(self, guard: _Guard) -> AsyncIterator[None]:
         async with self._delivery_lock if guard.delivery_lock else nullcontext():
             if guard.require_unfinished:
                 self._require_unfinished()
-            yield guard
+            yield
 
     @tool(MergePR, delivery_lock=True, require_unfinished=True)
     @tool(GetFlowInfo, require_unfinished=True, recheck=True)
     @tool(ReadFile, RegisterFile, ShareFile, require_unfinished=True)
-    async def _live(self, spec: ToolSpec, arguments: object) -> dict:
+    async def _live(self, query: LiveQuery) -> LiveOutcome:
+        return await self.caller.live_call(query)
+
+    async def _invoke_live(
+        self, model: type[LiveQuery | OpenPR], guard: _Guard,
+        handler: Callable[[LiveQuery], Awaitable[LiveOutcome]], arguments: object,
+    ) -> dict:
         try:
-            async with self._guard(self._live, spec.model) as guard:
-                query = spec.model.model_validate(arguments)
+            async with self._guard(guard):
+                query = model.model_validate(arguments)
                 assert not isinstance(query, OpenPR)
-                result = await self.caller.live_call(query)
+                result = await handler(query)
                 if guard.recheck:
                     self._require_unfinished()
                 data = _payload(result)
@@ -214,19 +251,23 @@ class WorkerMCP:
                 "structuredContent": data}
 
     @tool(OpenPR, delivery_lock=True)
-    async def _complete(self, arguments: object) -> dict:
+    async def _complete(self, arguments: dict[str, object]) -> DeliveryReceipt:
+        outcome = await verify_pushed_outcome(self.vcs_context)
+        if self.last_result is None:
+            call_id = uuid4().hex
+            result = await self.caller.call_tool("flow.open_pr", arguments, call_id=call_id, vcs_outcome=outcome)
+            self.last_call_id, self.last_result, self.last_vcs_outcome = call_id, result, outcome
+        elif outcome != self.last_vcs_outcome:
+            raise ValueError("VCS outcome changed after flow.open_pr")
+        return self.last_result
+
+    async def _deliver(
+        self, guard: _Guard, handler: Callable[[dict[str, object]], Awaitable[DeliveryReceipt]], arguments: object,
+    ) -> dict:
         arguments = OpenPR.model_validate(arguments).model_dump(exclude_unset=True)
         try:
-            async with self._guard(self._complete, OpenPR):
-                outcome = await verify_pushed_outcome(self.vcs_context)
-                if self.last_result is None:
-                    call_id = uuid4().hex
-                    result = await self.caller.call_tool("flow.open_pr", arguments, call_id=call_id, vcs_outcome=outcome)
-                    self.last_call_id, self.last_result, self.last_vcs_outcome = call_id, result, outcome
-                elif outcome != self.last_vcs_outcome:
-                    raise ValueError("VCS outcome changed after flow.open_pr")
-                else:
-                    result = self.last_result
+            async with self._guard(guard):
+                result = await handler(arguments)
             payload = result.model_dump(mode="json")
             return {"content": [{"type": "text", "text": json.dumps(payload)}], "structuredContent": payload}
         except (RuntimeError, ValueError) as exc:

@@ -61,7 +61,7 @@ assert reply["result"]["structuredContent"] == {"flow_id": 42, "status": "runnin
 
 **协议与入口**　协议层在 tools.py 内以只读定义汇集 name、description、可选 annotations、输入模型和能力分组。保留 flow_tool_names 的签名和顺序，命令集合从同一来源取得。执行器继续从 pr_number 和 purpose 提供两个开关。allow_open_pr 控制交付和搜索，allow_commands 控制其余十项。Codex 配置仍使用共享名称接口。仅搜索和信息查询带 readOnlyHint，其余省略 annotations。
 
-WorkerMCP 用 `@tool` 按输入模型声明执行约束。`delivery_lock` 表示独占当前实例的交付锁，`require_unfinished` 表示执行前检查，`recheck` 表示实时调用返回后、序列化前复查。三者默认关闭，普通工具无需添加装饰器。工具表按分配过滤一次。列表从过滤后的表生成 schema，调用先在同表查名再进入对应策略，删除两份手写分支。执行策略决定校验时机，协议层不引用 Worker。四种命令共用转换，保留 flow_id、完成回执以及 ambiguous 候选的 item_id、role、timestamp、excerpt。文件字典原样返回。保留文本编码和 structuredContent，普通调用的 RuntimeError、OSError 返回 isError，参数错误仍由 HTTP 入口映射到 -32602。
+WorkerMCP 用 `@tool` 按输入模型声明执行约束。`delivery_lock` 表示独占当前实例的交付锁，`require_unfinished` 表示执行前检查，`recheck` 表示实时调用返回后、序列化前复查。三者默认关闭，普通工具无需添加装饰器。初始化时按分配过滤工具表，将处理方法及其约束一起绑定到工具名。重复绑定、交付别名、交付模型错配或缺少交付处理器时拒绝启动。列表从绑定表生成 schema，调用只按名称查表一次。执行策略决定校验时机，协议层不引用 Worker。四种命令共用转换，保留 flow_id、完成回执以及 ambiguous 候选的 item_id、role、timestamp、excerpt。文件字典原样返回。保留文本编码和 structuredContent，普通调用的 RuntimeError、OSError 返回 isError，参数错误仍由 HTTP 入口映射到 -32602。
 
 | 工具 | Worker 执行顺序 |
 | --- | --- |
