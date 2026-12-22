@@ -34,7 +34,11 @@ from app.worker.agents.history_file import (
     MAX_LOCAL_FILES,
     MAX_PAGE,
     MAX_SCAN,
+    HistoryPageBuilder,
+    LineTooLong,
+    LiveScan,
     LocalFileItem,
+    check_boundary,
     fit_history_item,
     masked_message,
     open_history_file,
@@ -324,31 +328,28 @@ class CodexHistory:
         if identity != previous_identity or offset < len(meta_line):
             raise ConversationFailure("cursor_invalid")
         file.seek(offset - 1)
-        if file.read(1) != b"\n":
-            raise ConversationFailure("cursor_invalid")
+        check_boundary(offset, file.read(1))
         return identity
 
     def _read_page(self, file: BinaryIO, query: HistoryQuery, identity: str) -> HistoryPage:
         """Scan complete records, retaining the offset of any unconsumed record."""
-        page = HistoryPage(session_id=query.session_id)
-        offset = file.tell()
-        scanned = size = 0
+        page = HistoryPageBuilder(query, MAX_PAGE)
+        scan = LiveScan(file.tell())
+        limit = max(MAX_LINE, MAX_SCAN)
         while True:
-            budget = max(MAX_LINE, MAX_SCAN) - scanned
-            raw = file.readline(budget + 1)
-            if len(raw) > budget:
-                if scanned:
-                    page.has_more = True
-                    break
-                raise ConversationFailure("history_limit")
-            if not raw.endswith(b"\n"):
-                # Leave a partially written final record for the next poll.
-                break
+            try:
+                raw = scan.read_complete(file, limit - scan.scanned)
+            except LineTooLong:
+                if not scan.scanned:
+                    raise
+                # Retry with the full byte budget on the next page.
+                return page.finish(scan.offset, identity, has_more=True)
+            if raw is None:
+                return page.finish(scan.offset, identity, has_more=False)
             # Raw bytes bound I/O. Only the public projection below counts toward the line limit.
             row = _large_record(raw) if len(raw) > MAX_LINE else json.loads(raw)
-            scanned += len(raw)
             try:
-                item = self._item(row, query.session_id, offset, file)
+                item = self._item(row, query.session_id, scan.offset, file)
                 if item is not None:
                     content = item.content
                     if sum(len(field.encode()) for field in (content.text, content.name, content.arguments)
@@ -357,27 +358,16 @@ class CodexHistory:
                     item_size = fit_history_item(item)
             except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
                 # The JSONL boundary and JSON are valid, but this record has an unfamiliar shape.
-                item = masked_message(f"{query.session_id}:{offset}")
+                item = masked_message(f"{query.session_id}:{scan.offset}")
                 item_size = fit_history_item(item)
             if item is not None:
-                if len(page.items) >= query.limit or size + item_size > MAX_PAGE:
-                    # Keep offset before this record: it belongs to the next page.
-                    page.has_more = True
-                    break
-                page.items.append(item)
-                size += item_size
-            offset = file.tell()
-            if scanned >= MAX_SCAN:
-                page.has_more = self._has_complete_line(file)
-                break
-        page.next_cursor = query.cursor_at(offset, identity)
-        return page
-
-    @staticmethod
-    def _has_complete_line(file: BinaryIO) -> bool:
-        limit = max(MAX_LINE, MAX_SCAN)
-        preview = file.readline(limit + 1)
-        return len(preview) > limit or preview.endswith(b"\n")
+                if not page.fits(item_size):
+                    return page.finish(scan.offset, identity, has_more=True)
+                page.append(item, item_size)
+            scan.advance(raw)
+            if scan.exhausted(MAX_SCAN):
+                preview = scan.preview(file, limit)
+                return page.finish(scan.offset, identity, has_more=len(preview) > limit or preview.endswith(b"\n"))
 
     def _media_blocks(self, blocks: list, redact: Callable[[str], str], *,
                       images: bool = True) -> tuple[str, dict[tuple[int, int], Path]]:

@@ -39,8 +39,25 @@ def test_finish_summary_is_also_an_assistant_message(transcript, compact):
     path.write_text(json.dumps(row) + "\n")
     first = page(limit=1)
     assert first.items[0].content.name == "finish" and first.has_more
-    reply, = page(first.next_cursor).items
+    offset, anchor = HistoryQuery(session_id=SESSION, cursor=first.next_cursor).position
+    assert offset == 0 and anchor.endswith(":1")
+    second = page(first.next_cursor, limit=1)
+    assert not second.has_more
+    reply, = second.items
     assert (reply.role, reply.kind, reply.content.text) == ("assistant", "message", summary)
+    offset, anchor = HistoryQuery(session_id=SESSION, cursor=second.next_cursor).position
+    assert offset == path.stat().st_size and anchor.endswith(":0")
+
+    # The next turn can start writing after we consumed the final part of the planner step.
+    with path.open("ab") as writer:
+        writer.write(b'{"type":"USER_INPUT","content":"next"}')
+        writer.flush()
+        waiting = page(second.next_cursor)
+        assert not waiting.items and not waiting.has_more and waiting.next_cursor == second.next_cursor
+        writer.write(b"\n")
+    resumed = page(waiting.next_cursor)
+    assert [item.content.text for item in resumed.items] == ["next"]
+    assert not resumed.has_more and not page(resumed.next_cursor).items
 
 
 @pytest.mark.parametrize("compact", [False, True])

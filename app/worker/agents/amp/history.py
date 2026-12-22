@@ -26,7 +26,12 @@ from app.contracts.conversation import (
     HistoryPage,
     HistoryQuery,
 )
-from app.worker.agents.history_file import MAX_PAGE, fit_history_item
+from app.worker.agents.history_file import (
+    MAX_PAGE,
+    HistoryPageBuilder,
+    check_boundary,
+    fit_history_item,
+)
 from app.worker.state.database import write_private_record
 
 MAX_RECOVERY = 64 * 1024 * 1024
@@ -266,27 +271,23 @@ class AmpTranscript:
         offset, generation = query.position
         if generation is not None and (generation != state.generation or offset > state.size):
             raise ConversationFailure("cursor_invalid")
-        page = HistoryPage(
-            session_id=query.session_id, status="unsupported" if state.unsupported else "available"
-        )
+        page = HistoryPageBuilder(query, MAX_PAGE)
         with path.open("rb") as data:
             if offset:
                 data.seek(offset - 1)
-                if data.read(1) != b"\n":
-                    raise ConversationFailure("cursor_invalid")
-            size = 0
-            while offset < state.size and len(page.items) < query.limit:
+                check_boundary(offset, data.read(1))
+            while offset < state.size and not page.at_limit:
                 row = data.readline(MAX_PAGE + 1)
                 if not row.endswith(b"\n") or len(row) > MAX_PAGE:
                     raise ConversationFailure("history_unreadable")
-                if size + len(row) > MAX_PAGE:
+                if not page.fits(len(row)):
                     break
-                page.items.append(HistoryItem.model_validate_json(row))
+                page.append(HistoryItem.model_validate_json(row), len(row))
                 offset += len(row)
-                size += len(row)
-        page.has_more = offset < state.size
-        page.next_cursor = query.cursor_at(offset, state.generation)
-        return page
+        result = page.finish(offset, state.generation, has_more=offset < state.size)
+        if state.unsupported:
+            result.status = "unsupported"
+        return result
 
 
 def read_export(session: str, export: Export, message: Callable[[dict], None]) -> bool:

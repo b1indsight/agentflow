@@ -18,6 +18,9 @@ from app.worker.agents.history_file import (
     MAX_LINE,
     MAX_PAGE,
     MAX_SCAN,
+    HistoryPageBuilder,
+    LiveScan,
+    check_boundary,
     fit_history_item,
     masked_message,
 )
@@ -108,8 +111,7 @@ def _anchor(file: BinaryIO, offset: int, part: int) -> str:
     start = max(0, offset - 4096)
     file.seek(start)
     prefix = file.read(offset - start)
-    if offset and not prefix.endswith(b"\n"):
-        raise ConversationFailure("cursor_invalid")
+    check_boundary(offset, prefix)
     digest = hashlib.sha256(prefix)
     if part:
         digest.update(file.readline(MAX_LINE + 1))
@@ -128,37 +130,30 @@ def _page(file: BinaryIO, query: HistoryQuery, *, compact: bool) -> HistoryPage:
             raise ConversationFailure("cursor_invalid") from None
         if part < 0 or identity != _anchor(file, offset, part):
             raise ConversationFailure("cursor_invalid")
-    size = scanned = 0
+    scan = LiveScan(offset)
     secrets = credential_values(os.environ)
-    page = HistoryPage(session_id=query.session_id)
-    while scanned < MAX_SCAN:
-        raw = file.readline(MAX_LINE + 1)
-        if len(raw) > MAX_LINE:
-            raise ConversationFailure("history_limit")
-        if not raw.endswith(b"\n"):
+    page = HistoryPageBuilder(query, MAX_PAGE)
+    while not scan.exhausted(MAX_SCAN):
+        raw = scan.read_complete(file, MAX_LINE)
+        if raw is None:
             if part:
                 raise ConversationFailure("cursor_invalid")
-            break  # A live writer can finish this row after we return the EOF cursor.
-        scanned += len(raw)
+            return page.finish(scan.offset, _anchor(file, scan.offset, 0), has_more=False)
         row = json.loads(raw)
         count = 0
-        for count, item in enumerate(_items(row, query.session_id, offset, secrets, compact=compact), start=1):
+        for count, item in enumerate(_items(row, query.session_id, scan.offset, secrets, compact=compact), start=1):
             if count <= part:
                 continue
             item_size = fit_history_item(item)
-            if len(page.items) == query.limit or size + item_size > MAX_PAGE:
-                page.has_more = True
-                page.next_cursor = query.cursor_at(offset, _anchor(file, offset, count - 1))
-                return page
-            page.items.append(item)
-            size += item_size
+            if not page.fits(item_size):
+                return page.finish(scan.offset, _anchor(file, scan.offset, count - 1), has_more=True)
+            page.append(item, item_size)
         if part > count:
             raise ConversationFailure("cursor_invalid")
-        offset, part = file.tell(), 0
-    else:
-        page.has_more = file.readline(MAX_LINE + 1).endswith(b"\n")
-    page.next_cursor = query.cursor_at(offset, _anchor(file, offset, 0))
-    return page
+        scan.advance(raw)
+        part = 0
+    more = scan.preview(file, MAX_LINE).endswith(b"\n")
+    return page.finish(scan.offset, _anchor(file, scan.offset, 0), has_more=more)
 
 
 def agy_working_directory(session_id: str) -> Path:
