@@ -208,6 +208,7 @@ class BlockingSlot(ConsoleModel):
     workspace: str
     generation: int
     repository: str
+    occupied: int | None = None
     limit: int
 
 

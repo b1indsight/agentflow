@@ -106,6 +106,7 @@ export interface FlowDetail extends FlowSummary {
       workspace: string;
       holder: number;
       target: number;
+      occupied?: number | null;
       limit: number;
     }[];
   } | null;

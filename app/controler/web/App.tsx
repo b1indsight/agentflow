@@ -1272,8 +1272,8 @@ function DetailPanel({
               秒，全部工作区因循环等待被占用。
               {freshFlow.scheduling_alert.slots.map((slot) => (
                 <div key={slot.holder}>
-                  {slot.worker_id} / {slot.workspace}（配额 {slot.limit}/
-                  {slot.limit}）由{" "}
+                  {slot.worker_id} / {slot.workspace}（配额{" "}
+                  {slot.occupied ?? slot.limit}/{slot.limit}）由{" "}
                   <a href={`#flow/${slot.holder}/overview`}>
                     Flow {slot.holder}
                   </a>{" "}

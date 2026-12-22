@@ -522,6 +522,23 @@ END $$;
 DROP TABLE result_notifications;
 """
 
+# v66 kept declarations after later workspace claims. Activity versions are ordered
+# within a Flow even when input was queued before the declaring job was created.
+SCHEDULING_EDGE_UPGRADE = """
+DELETE FROM scheduling_edges e
+WHERE NOT EXISTS (
+    SELECT FROM jobs source_job JOIN console_activity declaration ON declaration.flow_id=source_job.flow_id
+    WHERE source_job.id=e.source_job AND source_job.attempt_id=e.source_attempt
+      AND declaration.attempt_id=e.source_attempt AND declaration.source='workflow_result'
+      AND declaration.key='workflow_result:' || e.source_job::text
+      AND NOT EXISTS (
+          SELECT FROM console_activity claim
+          WHERE claim.flow_id=declaration.flow_id AND claim.attempt_id=e.source_attempt
+            AND claim.source='flow' AND claim.kind='job_claimed' AND claim.version>declaration.version
+      )
+);
+"""
+
 SCHEDULING_SCHEMA = """
 CREATE TABLE IF NOT EXISTS scheduling_edges (
   source_attempt BIGINT REFERENCES attempts(id), source_job BIGINT REFERENCES jobs(id),
@@ -531,6 +548,7 @@ CREATE TABLE IF NOT EXISTS scheduling_waits (
   flow_id BIGINT PRIMARY KEY REFERENCES flows(id), job_id BIGINT NOT NULL REFERENCES jobs(id),
   dispatch_attempt INTEGER NOT NULL, since TIMESTAMPTZ NOT NULL, alert_id UUID, evidence JSONB
 );
+ALTER TABLE scheduling_waits ADD COLUMN IF NOT EXISTS recheck_until TIMESTAMPTZ;
 CREATE OR REPLACE FUNCTION scheduling_changed() RETURNS TRIGGER AS $$
 BEGIN
  -- Ignore heartbeat-only changes without making column drops depend on this trigger.

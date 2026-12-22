@@ -178,4 +178,4 @@ uv run pytest -q -rs tests/test_cancel_drain.py tests/test_stop_protocol.py test
 
 ### 解除调度循环等待
 
-复现[循环等待](first-delivery.md#调度循环等待)后重启 Controller。同一闭环仍成立时保留原报警，扫描不重复发布。提供另一台可用 Worker，或给占用者发送能继续执行的指令。确认报警消失、历史保留一次解除，原绑定未被强制释放。解除只表示闭环证据已消失，任务仍可能排队。见[数据库测试](../../tests/test_scheduling_blocks.py)和[控制台测试](../../app/controler/web/e2e/console.spec.ts)。
+复现[循环等待](first-delivery.md#调度循环等待)后重启 Controller。启动时 Worker 暂时离线，恢复宽限期内保留原报警。跨两台 Worker 的闭环中，先接回其中一台，再接回另一台。确认两次扫描都保留原报警 ID，活动中没有额外的解除和重新报警。超过宽限期仍无法核实闭环则解除。提供另一台可用 Worker，或给占用者发送能继续执行的指令。确认报警消失、历史保留一次解除，原绑定未被强制释放。解除只表示闭环证据已消失，任务仍可能排队。见[数据库测试](../../tests/test_scheduling_blocks.py)和[控制台测试](../../app/controler/web/e2e/console.spec.ts)。

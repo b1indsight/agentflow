@@ -228,6 +228,8 @@ Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.
 
 ### 调度循环等待报警
 
-[结果应用](../../app/controler/workflow/results.py)在成功暂停时把可选的 `finish.wait_for` 交给 [WaitStore](../../app/persistence/scheduling.py)，仅记录直接子 Flow 的当前 Attempt 和来源 Job。旧回执缺失该字段时保留原摘要。协议 v66 需要 Controller 和 Worker 同步升级。
+[结果应用](../../app/controler/workflow/results.py)在成功暂停时把可选的 `finish.wait_for` 交给 [WaitStore](../../app/persistence/scheduling.py)，仅记录直接子 Flow 的当前 Attempt 和来源 Job。旧回执缺失该字段时保留原摘要。协议 v67 需要 Controller 和 Worker 同步升级。
 
-[Controller 扫描](../../app/controler/workflow/blocks.py)在启动、调度变更和周期补扫时读取 [AssignmentStore](../../app/persistence/assignments.py) 的资格和空闲绑定证据。只有未绑定的首次任务才会因其他 Flow 的绑定丧失全部分配路径。剔除有出路的任务后，剩余占用者必须各自显式等待集合内的结果。等待时间只用于展示。WaitStore 在同一事务更新报警、活动和控制台版本，资源明细仅随所有者详情返回。检测不提交执行指令。
+[Controller 扫描](../../app/controler/workflow/blocks.py)在启动、调度变更和周期补扫时读取 [AssignmentStore](../../app/persistence/assignments.py) 的资格和空闲绑定证据。只有未绑定的首次任务才会因其他 Flow 的绑定丧失全部分配路径。剔除有出路的任务后，剩余占用者必须各自显式等待集合内的结果。等待时间只用于展示。Controller 只传递受阻任务、闭环证据和容量未知的任务集合。WaitStore 统一判断派发身份、报警延续与解除，在同一事务应用锁后复核的变更，更新报警、活动和控制台版本，资源明细仅随所有者详情返回。检测不提交执行指令。
+
+工作区 Job 领取时清除该 Attempt 的旧等待声明，声明顺序以执行为准。每轮剔除任务时按 Worker 和仓库索引目录，缩容后仍检查全部保留绑定。先无锁探测，只有可能发生变化才按 Worker、Flow、Job 顺序加锁复核。启动时沿用 Worker 恢复宽限期，沿仍有效的原等待链传递清单未齐的影响，相关 Worker 分批恢复时保留报警身份。清单就绪或宽限到期后重新判断。升级旧库时对照同一 Flow 的活动版本，清除缺少结果证据或结果之后又领取工作区任务的声明。

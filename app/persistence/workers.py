@@ -24,6 +24,7 @@ from app.domain.models import (
 from app.persistence.database import Database, Repository, Row, required
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import WORKSPACE_KINDS_SQL
+from app.persistence.scheduling import WaitStore
 from app.persistence.session_archives import SessionArchiveStore
 
 
@@ -288,6 +289,7 @@ class WorkerStore(Repository):
         with self._db.transaction() as tx:
             tx.lock_workers()
             tx.exec("UPDATE workers SET status=%s,inference=NULL WHERE repository IS NULL", (WorkerStatus.OFFLINE,))
+            WaitStore(tx).begin_recovery()
             _fence_recovery(tx, now + self._db.recovery_grace, now)
 
     def list_workers(self) -> list[ListedWorker]:

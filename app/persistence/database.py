@@ -34,6 +34,7 @@ from app.persistence.schema import (
     NOTIFY_SCHEMA,
     NOTIFY_UPGRADE,
     REVIEW_BATCH_JOB_INDEX,
+    SCHEDULING_EDGE_UPGRADE,
     SCHEDULING_SCHEMA,
     SCHEMAS,
     WORKER_IDENTITIES,
@@ -170,7 +171,9 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         )
     require_worker_key(connection)
     updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
-    if not {"scheduling_edges", "scheduling_waits"} <= tables:
+    if "scheduling_edges" not in tables or ("scheduling_waits", "recheck_until") not in columns:
+        if "scheduling_edges" in tables:
+            updates.append(SCHEDULING_EDGE_UPGRADE)
         updates.append(SCHEDULING_SCHEMA)
     if "notify" not in tables:
         updates.append(NOTIFY_SCHEMA)

@@ -106,6 +106,7 @@ test("循环等待随工作区恢复解除", async ({ page }) => {
               workspace: "api-1",
               holder: 41,
               target: 42,
+              occupied: 2,
               limit: 1,
             },
           ],
@@ -116,6 +117,7 @@ test("循环等待随工作区恢复解除", async ({ page }) => {
   const alert = page.getByRole("alert").filter({ hasText: "循环等待" });
   await expect(alert).toContainText("已等待 8 秒");
   await expect(alert).toContainText("W1 / api-1");
+  await expect(alert).toContainText("配额 2/1");
   await expect(alert.getByRole("link")).toHaveAttribute(
     "href",
     "#flow/41/overview",

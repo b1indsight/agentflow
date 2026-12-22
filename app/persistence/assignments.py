@@ -69,6 +69,7 @@ from app.persistence.jobs import (
 from app.persistence.notifications import NotificationStore
 from app.persistence.results import RESOURCE_JOB_SQL
 from app.persistence.reviews import ReviewStore
+from app.persistence.scheduling import WaitStore
 from app.persistence.stops import StopStore
 from app.persistence.workers import CHARGED_SLOT_SQL
 
@@ -176,6 +177,10 @@ class WorkerCapacity:
     binding_matches: bool
 
     @property
+    def quota_bound(self) -> bool:
+        return not self.bound and self.bindings >= self.repo_limit
+
+    @property
     def reason(self) -> str | None:
         if not self.eligible:
             return "no_eligible_worker"
@@ -188,7 +193,7 @@ class WorkerCapacity:
                 return "binding_mismatch"
             if not self.available:
                 return "workspace_busy"
-        elif self.bindings >= self.repo_limit:
+        elif self.quota_bound:
             return "repo_full"
         elif not self.available:
             return "provisioning" if self.charged < self.repo_limit else "repo_full"
@@ -274,7 +279,7 @@ class AssignmentStore(Repository):
             " AND NOT EXISTS (SELECT FROM notify WHERE target_attempt=e.source_attempt"
             " AND state IN ('pending','processing','queued'))"
             " AND NOT EXISTS (SELECT FROM jobs j WHERE j.attempt_id=e.source_attempt AND"
-            " (j.state IN ('queued','running') OR j.id>src.id OR"
+            " (j.state IN ('queued','running') OR"
             " (j.result_received_at IS NOT NULL AND j.result_applied_at IS NULL)))"
             " ORDER BY x.worker_id,x.workspace,t.id", (ids,),
         )
@@ -473,6 +478,7 @@ class AssignmentStore(Repository):
                 "UPDATE workers SET last_assigned_at=%s WHERE worker_id=%s AND repository IS NULL",
                 (now, worker_id),
             )
+            WaitStore(self._db).resume(required(flow).required_attempt_id)
             FlowStore(self._db).transition(required(flow), FlowEvent.JOB_CLAIMED, now=now)
         if claimed != 1:
             raise ValueError("assignment lost its locked workspace generation")
