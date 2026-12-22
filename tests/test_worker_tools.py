@@ -205,23 +205,34 @@ async def test_cancelled_invocation_closes_mcp_without_replacing_worker_signal_h
             await client.get(server.url)
 
 
-@pytest.mark.parametrize("fault", ["alias", "duplicate", "misplaced", "missing"])
-def test_invalid_binding_rejected_before_serving(tmp_path, monkeypatch, fault):
+@pytest.mark.parametrize(("fault", "error"), [
+    ("alias", "invalid MCP binding for new"),
+    ("duplicate", "duplicate MCP binding for MergePR"),
+    ("misplaced", "incompatible MCP binding for MergePR"),
+    ("missing", "missing MCP binding for open_pr"),
+])
+def test_invalid_binding_rejected_before_serving(tmp_path, monkeypatch, fault, error):
     # An invalid declaration must never give delivery a second name or silently unlock merge.
     if fault == "alias":
         tools = mcp.flow_tools(allow_open_pr=True, allow_commands=True)
         monkeypatch.setattr(mcp, "flow_tools", lambda **kwargs: (*tools, ToolSpec("new", OpenPR, "Unwired")))
+    elif fault == "duplicate":
+        # Both live handlers are valid alone. Only duplicate detection prevents an unlocked override.
+        @mcp.tool(MergePR)
+        async def second_merge(self, query):
+            return await self.caller.live_call(query)
+
+        monkeypatch.setattr(mcp.WorkerMCP, "second_merge", second_merge, raising=False)
     else:
-        live = vars(mcp.WorkerMCP._live)["__guards__"]
         delivery = vars(mcp.WorkerMCP._complete)["__guards__"]
         if fault == "missing":
             monkeypatch.delitem(delivery, OpenPR)
         else:
+            live = vars(mcp.WorkerMCP._live)["__guards__"]
             monkeypatch.setitem(delivery, MergePR, live[MergePR])
-            if fault == "misplaced":
-                monkeypatch.delitem(live, MergePR)
+            monkeypatch.delitem(live, MergePR)
     context = VcsExecutionContext(tmp_path, "flow/test", "origin", None, None, None, None, None)
-    with pytest.raises(ValueError, match="MCP binding"):
+    with pytest.raises(ValueError, match=f"^{error}$"):
         mcp.WorkerMCP(UnexpectedFlowTools(), context)
 
 
