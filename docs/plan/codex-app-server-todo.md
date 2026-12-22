@@ -4,7 +4,7 @@
 
 ## 已完成的基础能力
 
-- [x] 直接以 `codex app-server` 取代旧 `codex exec` 作为 `codex` 后端实现，自动迁移并兼容旧 `codex-app-server` 记录、配置、模型设置与滚动升级消息。
+- [x] 直接以 `codex app-server` 取代旧 `codex exec` 作为 `codex` 后端实现，自动迁移并兼容旧 `codex-app-server` 记录、配置、模型设置与滚动升级消息；收拢为单一 `codex` 后端后，[创建子任务](../../app/controler/workers/flow/service.py)继续按模型亲和自动路由对应后端。
 - [x] 对齐原 CLI 执行与诊断能力（[app_server.py](../../app/worker/agents/codex/app_server.py)、[codex/__init__.py](../../app/worker/agents/codex/__init__.py)）：支持新建、恢复（含沿用首轮模型/推理强度）、图片、模型、推理强度、输出 Schema、按次授权 MCP、进程组取消回收、管道溢出保会话、敏感信息脱敏、错误 `stderr` 回传，以及在 `initialize` 屏蔽冗余流式 delta 通知。
 - [x] 区分启动失败、轮次已提交后断线和最终结果丢失；仅在 `turn/start` 发送前可证明未执行时有限重试一次，已提交后断线保留会话 ID 且不盲目重跑。
 - [x] 将 [Worker 镜像](../../Dockerfile)的 Codex 默认版本从 0.153.4 升至 0.178.0。
@@ -14,7 +14,6 @@
 - [ ] 在 Linux amd64 构建 Worker 镜像，确认实际版本。用 10 个全新 `CODEX_HOME` 各跑 8 路并发，再用同一目录复跑，检查 SQLite 初始化错误和残留进程。
 - [ ] 验证是否需要单进程预热。若仍有初始化竞争，在接收并发任务前完成一次握手，验证失败时能明确报告原因。
 - [ ] 补做数小时运行和 Worker 重启回归，核对每次交付只执行一次。
-- [ ] 允许[创建子任务](../../app/controler/workers/flow/service.py)时明确指定后端，未指定且匹配不同厂商的同名模型时给出可操作的提示。
 
 ## P1 · 支持执行中交互和工具扩展
 
