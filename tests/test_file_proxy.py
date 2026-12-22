@@ -1,6 +1,7 @@
 import asyncio
 import base64
 import json
+from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
@@ -17,11 +18,12 @@ from app.contracts.protocol.common import (
 )
 from app.contracts.protocol.queries import FileRegister, FileResult
 from app.contracts.protocol.tools import ReadFileCall, RegisterFileCall, ShareFile, ShareFileCall
-from app.controler.workers.files import FileCaller, FileService
+from app.controler.workers.files import FileCaller, FileService, ServerFileCallbacks
 from app.persistence.database import Database
 from scripts.migrate_flow_attempts import migrate
 from tests.test_conversation_proxy import history_connection as history_connection  # noqa: PLC0414
 from tests.test_flow_attempt_migration import legacy as legacy  # noqa: PLC0414
+from tests.worker_fixtures import server_callbacks
 
 
 @pytest.fixture
@@ -118,9 +120,15 @@ async def test_pending_file_reads_release_slots(files, peers, history_connection
     reading = asyncio.create_task(files.read(link.link_id))
     request = await request_from(socket)
     if ending == "cancel":
+        # A late response to a cancelled read must not satisfy its sibling on the same connection.
+        sibling = asyncio.create_task(files.read(link.link_id))
+        other = await request_from(socket)
         reading.cancel()
         with pytest.raises(asyncio.CancelledError):
             await reading
+        await answer(socket, request, content=b"late")
+        await answer(socket, other, content=b"current")
+        assert await asyncio.wait_for(sibling, 1) == b"current"
     else:
         if ending == "replace":
             await history_connection(peers, epoch="new-epoch")
@@ -171,3 +179,49 @@ def test_file_protocol_rejects_paths_and_old_versions():
     for version in (15, 16, 17, 24):
         with pytest.raises(ValidationError):
             messages.parse_worker_message(json.dumps({**message.model_dump(), "protocol_version": version}))
+
+
+async def test_read_rechecks_access_after_waiting_for_busy_write(server_runtime, files, monkeypatch):
+    # Four finished reads still occupy slots. Access changes while their replies wait behind the busy reply.
+    session = server_callbacks(server_runtime(), "worker", "epoch").session
+    socket = session._transport
+    socket.release_write.clear()
+    allowed = AsyncMock(return_value=True)
+    read = AsyncMock(return_value=b"private")
+    monkeypatch.setattr(files, "read", read)
+    monkeypatch.setattr(files, "still_authorized", allowed)
+    callbacks = ServerFileCallbacks(
+        worker_id="worker", session=session, files=files,
+        matches_current=lambda *_: True, is_stopping=lambda _: False,
+    )
+    identity = ExecutionIdentity(job_id=1, assignment_token="active")
+    calls = [ReadFileCall(**call_header(), method="flow.read_file", arguments=identity, file_ref=uuid4().hex)
+             for _ in range(5)]
+
+    async def submit(call):
+        await callbacks.on_file(call, messages.WorkerMessage(**message_header("epoch"), control=None, payload=[call]))
+
+    def revoke():
+        allowed.return_value = False
+        socket.release_write.set()
+
+    session.start()
+    try:
+        async with asyncio.timeout(2):
+            for call in calls[:4]:
+                await submit(call)
+            await session.next_event()
+            busy = asyncio.create_task(submit(calls[4]))
+            await socket.write_started.wait()
+            asyncio.get_running_loop().call_soon(revoke)
+            await callbacks.prepare()
+            await busy
+            replies = [messages.parse_server_message(socket.sent.get_nowait()).payload[0] for _ in calls]
+            assert read.await_count == 4 and socket.sent.empty()
+            assert replies[0].reply_to == calls[4].message_id and replies[0].error == "query_busy"
+            for call, reply in zip(calls[:4], replies[1:], strict=True):
+                assert reply.reply_to == call.message_id and reply.error == "file_not_found"
+                assert reply.content_base64 is None
+    finally:
+        await callbacks.aclose()
+        await session.close()

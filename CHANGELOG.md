@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Worker 查询、文件请求和推送凭据续签共用连接级后台任务池实现，保留各自的并发上限、写前权限复核和断连回收行为。
+
 - Controller 将分派授权、启动确认和启动前拒绝处理集中到每条连接的 AssignmentDispatch。保留并发停止请求，复核失败结果与执行身份后再释放队首。
 
 - F10（协议 v66）：每台 Worker 的工作区 Job 跨仓库共享执行上限，默认 10，可用 `AGENTFLOW_WORKER_EXECUTION_LIMIT` 调整。整机满额时显示 [worker_full](docs/feature-walkthroughs/first-delivery.md#判断首次启动卡在哪里)。Controller 和 Worker 需同步升级。

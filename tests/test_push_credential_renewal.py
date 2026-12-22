@@ -3,17 +3,18 @@
 import asyncio
 import json
 from datetime import timedelta
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import ValidationError
 
 from app.communication.dispatch import Dispatcher
-from app.contracts.protocol.common import call_header, message_header
+from app.contracts.protocol.common import MAX_PAYLOAD_ITEMS, call_header, message_header
 from app.contracts.protocol.execution import Failed
 from app.contracts.protocol.messages import Heartbeat, parse_server_message, parse_worker_message
 from app.domain.models import JobKind, WorkspaceInventory
 from app.github import Installation
+from app.persistence.assignments import PushCredentialScope
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.github import record_create_push_capability
 from tests.worker_fixtures import bind_recovered_job, server_callbacks
@@ -214,7 +215,8 @@ async def test_slow_signer_does_not_block_sibling_heartbeat_renewal_or_stop(
             duplicate = renewal_message(first.id, first.assignment_token)
             await socket.incoming.put(json.dumps(duplicate))
             busy = await receive_item()
-            assert busy.reply_to == duplicate["payload"][0]["message_id"] and busy.error
+            assert busy.reply_to == duplicate["payload"][0]["message_id"]
+            assert busy.error == "push credential renewal busy"
             with store.transaction() as tx:
                 tx.lock_workflow(flow.id)
                 tx.stops.request(flow.id)
@@ -224,7 +226,81 @@ async def test_slow_signer_does_not_block_sibling_heartbeat_renewal_or_stop(
             release.set()
             denied = await receive_item()
             assert denied.reply_to == slow["payload"][0]["message_id"] and denied.secret is None
+            assert denied.error == "inactive coding assignment"
     finally:
         driver.cancel()
         await asyncio.gather(driver, return_exceptions=True)
         await asyncio.gather(callbacks.aclose(), flow_callbacks.aclose())
+
+
+async def test_disconnect_joins_signer_before_same_job_retries(store, prepared_initial, server_runtime, monkeypatch):
+    # A replacement connection can renew even if the previous signer was interrupted.
+    flow, _, _, request, _ = prepared_initial
+    job = store.jobs.get_job(request.arguments.job_id)
+    runtime = server_runtime()
+    entered, closed = asyncio.Event(), asyncio.Event()
+
+    async def interrupted(installation, repo):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            closed.set()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Installation, "create_push_capability", interrupted)
+        pending = asyncio.create_task(renew(runtime, job))
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+        finally:
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+        assert pending.cancelled() and closed.is_set()
+    reply = await renew(runtime, job)
+    assert reply.secret.repository == flow.repo
+
+
+async def test_full_renewal_pool_checks_scope_only_for_admitted_jobs(server_runtime, monkeypatch):
+    # A burst of distinct jobs can fill the pool even without a duplicate job ID.
+    runtime = server_runtime()
+    callbacks = server_callbacks(runtime, "worker-a", "epoch")
+    renewals = runtime.create_flow_callbacks(callbacks).renewals
+    session = callbacks.session
+    scope = PushCredentialScope(installation_id=1, repo="owner/repo", workspace="a" * 32, generation=1)
+    lookup = Mock(return_value=scope)
+    monkeypatch.setattr(Installation, "create_push_capability", record_create_push_capability)
+    monkeypatch.setattr(renewals.assignments, "push_credential_scope", lookup)
+    monkeypatch.setattr(renewals, "validate_active", Mock())
+    monkeypatch.setattr(renewals, "is_stopping", lambda _: False)
+    monkeypatch.setattr(renewals, "matches_current", lambda *_: True)
+    socket = session._transport
+    socket.release_write.clear()
+
+    async def submit(job_id):
+        message = parse_worker_message(json.dumps(renewal_message(job_id, "token")))
+        await renewals.on_request(message.payload[0], message)
+
+    def invalidate():
+        lookup.return_value = None
+        socket.release_write.set()
+
+    session.start()
+    try:
+        async with asyncio.timeout(3):
+            for job_id in range(1, MAX_PAYLOAD_ITEMS + 1):
+                await submit(job_id)
+            await session.next_event()
+            busy = asyncio.create_task(submit(MAX_PAYLOAD_ITEMS + 1))
+            await socket.write_started.wait()
+            assert lookup.call_count == MAX_PAYLOAD_ITEMS
+            # The scope changes while the first grant is waiting behind the busy response.
+            asyncio.get_running_loop().call_soon(invalidate)
+            await renewals.deliver()
+            await busy
+            replies = [parse_server_message(socket.sent.get_nowait()).payload[0] for _ in range(MAX_PAYLOAD_ITEMS + 1)]
+            assert replies[0].error == "push credential renewal busy"
+            assert all(r.secret is None and r.error == "inactive coding assignment" for r in replies[1:])
+            assert socket.sent.empty()
+    finally:
+        await renewals.aclose()
+        await session.close()
