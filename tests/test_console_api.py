@@ -357,8 +357,14 @@ def test_last_global_slot_across_creation_paths(
     from app.contracts.protocol.common import ExecutionIdentity
     from app.contracts.protocol.tools import CreateFlow
     from app.controler.workers.flow.service import FlowToolRejected
+    from app.github.console import SourcePage
     from app.persistence.flows import FlowQuotaExceeded
     from tests.test_webhook_inbox import consumer, receive
+
+    async def snapshot(*args):
+        return SourcePage(issue_labels=("flow",))
+
+    monkeypatch.setattr("app.controler.workflow.github_triggers.read_source", snapshot)
 
     parent, subject, _, request, _ = prepared_initial
     console_runtime.github = RecordingGitHub()
@@ -1752,13 +1758,13 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     only_worker_due(clear_dirty=True)
     first_claim = sync.store.claim()
     assert first_claim is not None and first_claim.source == "worker" and first_claim.cursor is None
-    await sync.sync(first_claim)
+    await sync.handle(first_claim)
 
     only_worker_due()
     second_claim = sync.store.claim()
     assert second_claim is not None and second_claim.source == "worker"
     assert second_claim.cursor is not None
-    await sync.sync(second_claim)
+    await sync.handle(second_claim)
     assert sync.store.claim() is None
     assert len(seen_cursors) == 2 and seen_cursors[0] is None and seen_cursors[1] is not None
     eof_source = next(s for s in ConsoleStore(store._db).sources(issue_flow.id) if s.source == "worker")
@@ -1780,7 +1786,7 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     third_claim = sync.store.claim()
     assert third_claim is not None and third_claim.source == "worker"
     assert third_claim.cursor == eof_cursor
-    await sync.sync(third_claim)
+    await sync.handle(third_claim)
     assert len(seen_cursors) == 3 and seen_cursors[2] is not None
 
     with TestClient(create_app(console_runtime)) as client:

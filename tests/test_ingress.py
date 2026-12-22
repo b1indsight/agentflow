@@ -12,7 +12,6 @@ from psycopg import OperationalError
 
 from app.communication.gateway import Gateway
 from app.controler.config import ServerSettings
-from app.controler.events.router import EventRouter
 from app.controler.events.webhooks import WebhookConsumer
 from app.controler.http.api import create_app
 from app.controler.runtime import ServerRuntime
@@ -22,13 +21,13 @@ from app.persistence.store import Store
 from app.plugins import get_plugin_manager
 from app.telemetry.metrics import Metrics
 from tests.github import RecordingGitHub
-from tests.test_router import issue_event
+from tests.test_router import DeliveryFixture, issue_event
 from tests.test_router import router as router  # noqa: PLC0414
 from tests.workspace_fixtures import register_worker
 
 
 class WebhookRuntime(ServerRuntime):
-    def __init__(self, router: EventRouter | None = None, settings: ServerSettings | None = None, store: Store | None = None) -> None:
+    def __init__(self, router: DeliveryFixture | None = None, settings: ServerSettings | None = None, store: Store | None = None) -> None:
         self.settings = settings or ServerSettings.model_construct(
             database_url="postgresql://localhost/test",
             github_webhook_secret="webhook-secret",
@@ -52,11 +51,11 @@ class WebhookRuntime(ServerRuntime):
             )
 
     async def receive_webhook(self, event_type: str, delivery_id: str, payload: dict, digest: str) -> None:
-        assert isinstance(self.router, EventRouter)
+        assert isinstance(self.router, DeliveryFixture)
         self.webhooks.webhook_store.receive(delivery_id, event_type, payload, digest)
 
         async def consume() -> None:
-            self.webhooks.sweep()
+            await asyncio.to_thread(self.webhooks.sweep, asyncio.get_running_loop())
 
         self.tasks.append(asyncio.create_task(consume()))
 
@@ -96,8 +95,14 @@ async def test_health_and_invalid_signature(client: httpx.AsyncClient) -> None:
 
 
 async def test_valid_signature_dispatches_webhook(
-    store: Store, router
+    store: Store, router, monkeypatch
 ) -> None:
+    from app.github.console import SourcePage
+
+    async def snapshot(*args):
+        return SourcePage(issue_labels=("flow",))
+
+    monkeypatch.setattr("app.controler.workflow.github_triggers.read_source", snapshot)
     runtime = WebhookRuntime(router, router.settings, store)
     application = create_app(runtime)
     transport = httpx.ASGITransport(app=application)

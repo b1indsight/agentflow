@@ -25,7 +25,6 @@ from app.controler.workflow.archive_tree import (
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.lifecycle import (
-    close_delivery,
     finalize_flow,
     merge_observation,
     record_merge,
@@ -254,31 +253,6 @@ class ControlService:
                     resumed.required_attempt_id, reopened_branch(stem, resumed.required_attempt_id),
                 )
         return resumed
-
-    def on_closed(self, flow: Flow, event: GitHubEvent) -> None:
-        """An authenticated unmerged close retires current work in the event transaction."""
-        with self.flows.locked(flow.id) as context:
-            tx, fresh = context.database, context.flow
-            delivery = AttemptStore(tx).get_delivery(flow.id)
-            remote = event.fact
-            if (
-                fresh is None
-                or fresh.history_only
-                or fresh.current_attempt_id != flow.current_attempt_id
-                or delivery is None
-                or not isinstance(remote, PullChange)
-                or delivery.pr_number != remote.number
-                or fresh.installation_id is None
-                or event.installation_id != fresh.installation_id
-                or event.repo != fresh.repo
-                or event.action != "closed"
-                or remote.merged is not False
-            ):
-                return
-            if not WebhookStore(tx).reserve(event.audit, flow.id):
-                return
-            fresh = close_delivery(tx, fresh, delivery)
-        self.notify_flow_state(fresh)
 
     def on_merged(self, flow: Flow, event: GitHubEvent) -> None:
         """Commit the webhook reservation, merge fact and retirement of old work together."""

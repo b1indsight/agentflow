@@ -9,7 +9,6 @@ from pydantic import ValidationError
 
 from app.contracts.protocol.execution import ExecutionStopped
 from app.controler.config import ServerSettings
-from app.controler.events.router import EventRouter
 from app.controler.workflow.service import ControlService
 from app.domain.models import ArchiveReason, DeliveryState, Flow, FlowState, JobKind, JobState
 from app.domain.review_models import BatchState
@@ -20,6 +19,7 @@ from app.persistence.store import Store
 from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
+from tests.test_router import DeliveryFixture
 from tests.test_workflow_transactions import accepted_coding
 from tests.workspace_fixtures import report_settled
 
@@ -41,7 +41,7 @@ async def route_merge(store: Store, flow: Flow, event: str = "merge-1", payload=
     settings = ServerSettings.model_construct(database_url="postgresql://localhost/test",
                              allowlist=["alice"], trigger_label="flow",
                                settle_seconds=75.0, submit_grace_seconds=15.0)
-    EventRouter(
+    DeliveryFixture(
         ControlService(
             database=store.database,
         ),

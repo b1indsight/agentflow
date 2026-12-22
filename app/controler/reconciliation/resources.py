@@ -1,11 +1,11 @@
 """Collect tracked repository resources and deliver typed snapshots behind an Attempt fence."""
 
-from loguru import logger
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
 from app.controler.reconciliation.ci import queue_ci_revision
 from app.controler.reconciliation.feedback import apply_discussion, apply_threads
-from app.controler.tasks import drain_bounded
-from app.domain.models import DeliveryState, JobKind
+from app.domain.models import DeliveryState, Flow, JobKind
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Repository, retry_delay
 from app.github.console import discussion_observation
 from app.github.sync import CheckSnapshot, DiscussionPage, ThreadPage, read_source
@@ -13,41 +13,44 @@ from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore
 from app.persistence.reconciliation import (
-    CI,
-    DISCUSSIONS,
     FeedbackCheck,
-    ReconcileSource,
     ReconcileStore,
 )
 from app.persistence.reviews import ReviewStore
 
+type Snapshot = CheckSnapshot | DiscussionPage | ThreadPage | None
 
-class ResourceSync:
+
+@dataclass(frozen=True)
+class ObservationContext:
+    flow: Flow
+    pr_number: int
+    bot_login: str
+    review_boundary: int
+    activity_version: int
+
+
+class ResourceService(ABC):
+    """Fence each read by delivery identity and commit its cursor with the business update."""
+
     def __init__(
         self,
         github: GitHubApp,
         *,
-        settle_seconds: float,
-        interval: float = 300,
-        batch_size: int = 64,
-        concurrency: int = 4,
+        settle_seconds: float = 0,
         database: Database,
     ) -> None:
         self.database = database
         self.reconcile_store = ReconcileStore(database)
         self.github = github
         self.settle_seconds = settle_seconds
-        self.interval, self.batch_size, self.concurrency = interval, batch_size, concurrency
 
-    async def sweep(self, sources: tuple[ReconcileSource, ...] = DISCUSSIONS + CI) -> None:
-        self.reconcile_store.discover(sources, self.batch_size)
-        checks = self.reconcile_store.feedback_due(self.batch_size, sources)
-        await drain_bounded(
-            checks, self.concurrency, self.check,
-            on_error=lambda check: logger.exception("resource synchronization failed for flow {}", check.flow_id),
-        )
+    @abstractmethod
+    def _apply(
+        self, tx: Database, context: ObservationContext, observation: Snapshot,
+    ) -> tuple[str | None, str | None, bool]: ...
 
-    async def check(self, check: FeedbackCheck) -> None:
+    async def handle(self, check: FeedbackCheck) -> None:
         try:
             with self.database.transaction() as tx:
                 reviews_tx = ReviewStore(tx)
@@ -78,7 +81,6 @@ class ResourceSync:
             )
             with self.database.transaction() as tx:
                 reconcile_store_tx = ReconcileStore(tx)
-                reviews_tx = ReviewStore(tx)
                 fresh = tx.lock_workflow(flow.id)
                 current = AttemptStore(tx).get_delivery(flow.id)
                 if fresh is None or fresh.current_attempt_id != check.attempt_id:
@@ -91,23 +93,10 @@ class ResourceSync:
                 ):
                     reconcile_store_tx.feedback_failed(check, 5, "Flow changed during observation")
                     return
-                following, diagnostic, complete = None, None, True
-                if isinstance(observation, CheckSnapshot):
-                    queue_ci_revision(tx, fresh, observation.head, observation.failures)
-                elif isinstance(observation, DiscussionPage):
-                    following = observation.comments.next_cursor
-                    diagnostic = apply_discussion(reviews_tx, fresh, observation, bot_login, boundary, self.settle_seconds)
-                    items = [
-                        item for comment in observation.comments.items
-                        if (item := discussion_observation(fresh.repo, observation.source, comment)) is not None
-                    ]
-                    ConsoleSyncStore(tx).publish_remote(fresh.id, check.attempt_id, current.pr_number, version, items)
-                elif isinstance(observation, ThreadPage):
-                    following = observation.cursor
-                    complete = not observation.snapshot.limitations
-                    diagnostic = apply_threads(reviews_tx, fresh, observation, bot_login, boundary, self.settle_seconds)
+                context = ObservationContext(fresh, delivery.pr_number, bot_login, boundary, version)
+                following, diagnostic, complete = self._apply(tx, context, observation)
                 reconcile_store_tx.feedback_finish(
-                    check, following, 5 if following else self.interval,
+                    check, following, 5 if following else 0,
                     diagnostic or ("scan incomplete; continuation saved" if following else None), complete=complete,
                 )
         except GitHubError as error:
@@ -124,3 +113,36 @@ class ResourceSync:
             fresh = tx.lock_workflow(check.flow_id)
             if fresh is not None and fresh.current_attempt_id == check.attempt_id:
                 ReconcileStore(tx).feedback_failed(check, delay, diagnostic)
+
+
+class CIService(ResourceService):
+    def _apply(
+        self, tx: Database, context: ObservationContext, observation: Snapshot,
+    ) -> tuple[None, None, bool]:
+        if observation is not None:
+            assert isinstance(observation, CheckSnapshot)
+            queue_ci_revision(tx, context.flow, observation.head, observation.failures)
+        return None, None, True
+
+
+class FeedbackService(ResourceService):
+    def _apply(
+        self, tx: Database, context: ObservationContext, observation: Snapshot,
+    ) -> tuple[str | None, str | None, bool]:
+        flow = context.flow
+        reviews = ReviewStore(tx)
+        if observation is None:
+            return None, None, True
+        if isinstance(observation, ThreadPage):
+            diagnostic = apply_threads(reviews, flow, observation, context.bot_login, context.review_boundary, self.settle_seconds)
+            return observation.cursor, diagnostic, not observation.snapshot.limitations
+        assert isinstance(observation, DiscussionPage)
+        diagnostic = apply_discussion(reviews, flow, observation, context.bot_login, context.review_boundary, self.settle_seconds)
+        items = [
+            item for comment in observation.comments.items
+            if (item := discussion_observation(flow.repo, observation.source, comment)) is not None
+        ]
+        ConsoleSyncStore(tx).publish_remote(
+            flow.id, flow.required_attempt_id, context.pr_number, context.activity_version, items,
+        )
+        return observation.comments.next_cursor, diagnostic, True

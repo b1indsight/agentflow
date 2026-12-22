@@ -338,7 +338,7 @@ def test_retry_rolls_back_with_real_database(store: Store, service, monkeypatch,
             for table in (
                 "flows",
                 "console_activity",
-                "reconcile_checks",
+                "github_sync_state",
                 "console_sync",
                 "console_flows",
                 "jobs",

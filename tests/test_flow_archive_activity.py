@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import pytest
 from psycopg.errors import CheckViolation, LockNotAvailable
 
-from app.controler.events.router import EventRouter
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind
@@ -16,6 +15,7 @@ from app.github.events import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.store import Store
 from tests.flow_fixtures import sql_all, sql_exec
+from tests.test_router import DeliveryFixture
 from tests.workspace_fixtures import register_worker
 
 NOW = datetime(2026, 11, 9, 12, 0, 5, 500000, tzinfo=UTC)
@@ -70,7 +70,7 @@ def test_delayed_merge_automatically_corrects_without_resuming(store, activity, 
     # GitHub merged before local archive, but its delivery arrives after abandonment.
     original = activity.archived(archived.id, archived.required_attempt_id)
     before = authority(store, archived.id, corrected_attempt_id=archived.required_attempt_id)
-    router = EventRouter(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
+    router = DeliveryFixture(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
     router.dispatch(normalize_webhook("pull_request", "delayed", merge_payload(archived)))
     assert store.webhooks.event_seen("delayed")
     current = store.flows.get_flow(archived.id)
@@ -108,7 +108,7 @@ def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, activity,
     current_delivery.pr_number, current_delivery.state = 29, DeliveryState.OPEN
     store.attempts.update_delivery(current_delivery)
     before = authority(store, archived.id, corrected_attempt_id=archived.required_attempt_id)
-    router = EventRouter(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
+    router = DeliveryFixture(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
     payload = merge_payload(resumed)
     payload["installation"]["id"] = 99
     router.dispatch(normalize_webhook("pull_request", "late-merge", payload))

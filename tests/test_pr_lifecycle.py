@@ -9,8 +9,6 @@ import pytest
 from app import github as gh
 from app.contracts.protocol.execution import CodingResult, ExecutionStopped, Succeeded
 from app.contracts.result_models import ResultPending
-from app.controler.events.router import EventRouter
-from app.controler.reconciliation.pull_requests import Reconciler
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.service import ControlService
 from app.domain import models
@@ -26,6 +24,7 @@ from app.persistence.store import Store
 from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_one
 from tests.github import RecordingGitHub, record_call
 from tests.test_coordinator import coordinator
+from tests.test_reconcile import PullPass
 from tests.test_review_batches import batch_for, feedback, ingest, settle
 from tests.test_revision_delivery import verified_result
 from tests.test_revision_recovery import accept
@@ -35,6 +34,7 @@ from tests.test_revision_recovery import (
 from tests.test_revision_recovery import (
     revision_resources as revision_resources,  # noqa: PLC0414 - fixture re-export
 )
+from tests.test_router import DeliveryFixture
 from tests.test_workflow_transactions import accepted_coding
 from tests.worker_fixtures import server_callbacks
 from tests.workspace_fixtures import register_worker, report_settled
@@ -77,7 +77,7 @@ def lifecycle_resources(recording_resources, monkeypatch):
 
 async def check(store, flow, github):
     store.reconcile.hint(flow.id)
-    await Reconciler(
+    await PullPass(
         github,
         ControlService(
             database=store.database,
@@ -200,7 +200,7 @@ async def test_lifecycle_hint_during_query_schedules_a_fresh_observation(store, 
     assert store.reconcile.get(flow.id).next_at <= store.now()
     github.before_return = None
     github.remote = github.remote.model_copy(update={"state": "open"})
-    await Reconciler(
+    await PullPass(
         github,
         service,
         database=store.database,
@@ -350,11 +350,11 @@ async def test_reopen_never_reactivates_blocked_or_archived_flow(
 
 
 @pytest.mark.parametrize("action", ["closed", "reopened", "synchronize"])
-async def test_close_webhook_archives_flow_while_other_lifecycle_events_are_hints(
+async def test_pr_lifecycle_webhooks_request_remote_confirmation(
     store, service, lifecycle_flow, action
 ):
     flow, _ = lifecycle_flow
-    router = EventRouter(
+    router = DeliveryFixture(
         service,
         SimpleNamespace(),
         bot_login="agentflow[bot]",
@@ -369,13 +369,9 @@ async def test_close_webhook_archives_flow_while_other_lifecycle_events_are_hint
     router.dispatch(normalize_webhook("pull_request", "hint", payload))
     router.dispatch(normalize_webhook("pull_request", "hint", payload))
     assert store.webhooks.event_seen("hint")
-    assert (store.reconcile.get(flow.id) is not None) is (action != "closed")
-    assert store.attempts.get_delivery(flow.id).state is (
-        models.DeliveryState.CLOSED if action == "closed" else models.DeliveryState.OPEN
-    )
-    assert store.flows.get_flow(flow.id).state is (
-        models.FlowState.ARCHIVED if action == "closed" else models.FlowState.REVIEW
-    )
+    assert store.reconcile.get(flow.id).pending
+    assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.OPEN
+    assert store.flows.get_flow(flow.id).state is models.FlowState.REVIEW
 
 
 def test_late_pr_merge_records_only_its_original_attempt(store, service, lifecycle_flow):
@@ -393,7 +389,7 @@ def test_late_pr_merge_records_only_its_original_attempt(store, service, lifecyc
         "pull_request": {"number": 17, "merged": True, "merged_at": (clock.now - timedelta(seconds=3)).isoformat(),
                          "merge_commit_sha": "a" * 40},
     }
-    router = EventRouter(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
+    router = DeliveryFixture(service, SimpleNamespace(), bot_login="agentflow[bot]", database=store.database)
     jobs = store.jobs.list_jobs(flow.id)
     for receipt in ("merge", "redelivered"):
         router.dispatch(normalize_webhook("pull_request", receipt, payload))

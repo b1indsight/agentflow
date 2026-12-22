@@ -15,7 +15,7 @@
 
 Control 使用 `AGENTFLOW_GITHUB_APP_ID` 和 `AGENTFLOW_GITHUB_PRIVATE_KEY_PATH` 初始化 [GitHubApp](../../app/github/apps.py)，要求 ID 为正数、私钥可读且非空。SDK 用私钥签短期 [App JWT](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app)。Control 以 App 身份读取自身的 slug，得到 `slug[bot]`，并可换取[安装令牌](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/authenticating-as-a-github-app-installation)。安装令牌通常一小时过期，权限不能超过该 installation 已获授权的仓库与操作。
 
-对于标签触发的 Flow，[路由器](../../app/controler/events/router.py)从事件取 `installation.id`，和仓库、Issue 一起交给 control。Control 用安装 ID 选择请求身份，用仓库名和编号绑定操作对象。绑定资源时还没联网；持有一个 PR 编号也不等于知道它是否仍开放。[PR 资源](../../app/github/pull_requests.py)将已读取的事实与未读取的字段区分开；交付前仍需复读 PR 和分支。
+对于标签触发的 Flow，[投递处理模块](../../app/controler/workflow/github_triggers.py)从事件取 `installation.id`，和仓库、Issue 一起交给 control。Control 用安装 ID 选择请求身份，用仓库名和编号绑定操作对象。绑定资源时还没联网；持有一个 PR 编号也不等于知道它是否仍开放。[PR 资源](../../app/github/pull_requests.py)将已读取的事实与未读取的字段区分开；交付前仍需复读 PR 和分支。
 
 调用方用 `Repository(installation, full_name)` 或 `Project(installation, config)` 本地绑定资源。需要最新默认分支或归档状态时，调用 [`await fetch_repository(installation, full_name)`](../../app/github/repositories.py) 取得新的 `Repository`。只查分支的 SHA 时，直接调用 [`await fetch_ref(installation, full_name, branch)`](../../app/github/repositories.py)，无需先读取仓库信息。两个函数均位于 `app.github.repositories`。
 
@@ -66,7 +66,7 @@ Control 默认每五分钟复查评审中 PR 的当前提交。安装时可额�
 
 `AGENTFLOW_TRIGGER_LABEL`、`AGENTFLOW_IN_REVIEW_LABEL`、`AGENTFLOW_DONE_LABEL` 默认分别是 `flow`、`flow:in-review`、`flow:done`；三个名字不能为空，也不能忽略大小写后重名。[后台扫描器](../../app/controler/reconciliation/labels.py)约每 300 秒枚举有效安装及非归档仓库，完整读取标签后补缺，不改已有颜色、描述，也不代人给 Issue 加标签。确认齐全后每 24 小时复查，重启后重新确认。限流会延后扫描；`/readyz` 正常不保证标签已建好。[标签核对测试](../../tests/test_github_client.py)
 
-真正启动任务的是白名单用户的 `labeled` 事件；移除触发标签会取消该 Issue 上活动的 Flow。系统回写评审、完成状态时只增删对应标签，保留用户的其他标签。[事件路由](../../app/controler/events/router.py) · [标签操作](../../app/github/issues.py)
+真正启动任务的是白名单用户的 `labeled` 事件；移除触发标签会取消该 Issue 上活动的 Flow。系统回写评审、完成状态时只增删对应标签，保留用户的其他标签。[事件映射与授权](../../app/controler/workflow/github_triggers.py) · [标签操作](../../app/github/issues.py)
 
 **一个容易误判的空结果。** [标签分页用例](../../tests/test_repository_labels.py)构造了 100 个用户标签，再放入已有的 `Flow`，颜色是白色、描述是 `user text`。扫描器要保证 `flow` 和 `custom:review` 存在。虽然第一页里没有 `flow`，扫描器会读下一页，按忽略大小写的名字认出 `Flow`。`await repo.ensure_labels(definitions)` 首次返回 `("custom:review",)`，表示只创建了这个定义；远端列表包含两个定义后，再调用返回 `()`。两次共发送一次创建请求，已有标签保留原貌。
 
@@ -86,9 +86,9 @@ Control 默认每五分钟复查评审中 PR 的当前提交。安装时可额�
 例如，给 `owner/repo#7` 加标签后，若 GitHub 再次投递同一事件，可以沿两个调用点判断该由谁重试：
 
 1. [HTTP 入口](../../app/controler/http/api.py)经 [ServerRuntime.receive_webhook](../../app/controler/runtime.py) 调用 [WebhookStore.receive](../../app/persistence/webhooks.py)，传的是 **delivery ID**、事件类型、解析后的对象和**原始字节**的 SHA-256。正常返回没有 Flow ID：新收件已提交，或同一投递早已收下。重复请求不会重置处理进度。
-2. [WebhookConsumer.sweep](../../app/controler/events/webhooks.py) 调用 [WebhookStore.claim](../../app/persistence/webhooks.py)，拿到带领取凭据的 `Webhook`；`None` 表示此刻没有可领的投递。消费者在业务事务中用 `lock(item)` 核验领取权，调用 [normalize_webhook](../../app/github/events.py) 一次，再按顺序分发给业务路由、Skill 同步和控制台；`complete(item)` 成功才能连同业务修改提交。处理失败由消费者调用 [WebhookStore.fail](../../app/persistence/webhooks.py) 安排退避或标记 `blocked`。已提交后即使唤醒失败，也由周期扫描接手，无须重新加标签。
+2. [WebhookConsumer.sweep](../../app/controler/events/webhooks.py) 调用 [WebhookStore.claim](../../app/persistence/webhooks.py)，拿到带领取凭据的 `Webhook`；`None` 表示此刻没有可领的投递。消费者调用 [normalize_webhook](../../app/github/events.py) 一次。Issue 标签命令先由 IssueService 在事务外核对远端标签，再用 `lock(item)` 复核领取权，事务内登记目标、动作证据和控制台观测；`complete(item)` 成功才能连同业务修改提交。处理失败由消费者调用 [WebhookStore.fail](../../app/persistence/webhooks.py) 安排退避或标记 `blocked`。已提交后即使唤醒失败，也由周期扫描接手，无须重新加标签。
 
-[业务路由](../../app/controler/events/router.py)按事实类型注册处理器。PR 关闭与反馈在工作流锁内保留投递身份。失败检查只写对账提示。机器人过滤仅作用于需要用户行为的分支，不能挡住合并、CI 和控制台观测。默认分支更新只为配置的 Skill 仓库登记提交后回调。
+[业务触发模块](../../app/controler/workflow/github_triggers.py)保存投递身份和必要的操作证据。普通评论、未合并关闭、重开、同步及失败检查只触发目标读取。合并、编辑、删除、评审提交和授权命令保留不可由当前快照还原的证据。机器人过滤仅作用于需要用户行为的分支，不能挡住合并、CI 和控制台观测。默认分支更新只为配置的 Skill 仓库登记提交后回调。
 
 [TaskScheduler](../../app/controler/scheduler.py) 以 `github-reconciliation` 登记定时任务，默认每次登记完成后等待 300 秒。启动时另行发现缺失目标并恢复到期工作，已持久化的期限不重置。[执行器](../../app/controler/reconciliation/scheduler.py)按可用并发槽领取单个目标，同一 Flow 的同一来源串行读取，其他目标无需等整批完成。PR、CI 和讨论各有并发上限。提交后的提示能提前唤醒对应来源，不能提前结束限流退避。分页中到达的提示会在末页后触发一次完整复查。实时唤醒不改变下一周期的时间。
 

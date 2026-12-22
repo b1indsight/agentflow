@@ -4,7 +4,7 @@
 
 让 Webhook 和周期任务用相同的目标调用同一个业务 Service。Webhook 提供变化线索和必要的操作证据，Service 从 GitHub 确认当前状态并执行一次业务判定。保留快速收件、同仓顺序、安装凭据隔离、幂等、分页和故障恢复。范围限定在 Controller 的 GitHub 输入和观测，不改变 Worker 权限、CI 超时配置、Projects 写入策略或通知协议。
 
-## 现有链路与职责
+## 重构前的链路与职责
 
 [收件入口](../operations/webhook-inbox.md)已在原文验签、限长、校验和数据库提交后唤醒后台并返回 202。相同 delivery 重投不重置进度，内容冲突返回 409，数据库不可用返回 503。后台 WebhookConsumer 规范化后交给 EventRouter。路由器直接处理标签、评论和 PR 关闭，CI 等来源则通过 reconcile_checks 提示 GitHubSync。周期任务也登记检查。ResourceSync 集中读取并按结果类型分发，控制台另有补读队列。业务规则因此分布在路由、远端读取和业务处理三处。
 
@@ -111,3 +111,17 @@ Runtime 显式绑定事件类型、目标类型、可选的周期发现函数和
 - 直接从取消事件派发修复无法排除已被取代的旧 head。接受一次远端补读的延迟。
 - 把快照伪装成实时事件会重放命令并混淆审计身份。保留两个输入适配器和显式证据差异。
 - 全局过滤 bot 或并行广播会漏掉合并、CI、控制台记录，或破坏事务锁序。采用静态、有序的进程内注册。
+
+### 架构验收清单
+
+逐项核对生产调用链和测试证据。任何核心项未通过时，保留未勾选状态并说明缺口。
+
+- [x] WebhookConsumer 吸收事件映射，删除 EventRouter。消费者负责领取、规范化、映射、可靠提交和唤醒。权限和 Flow 操作归业务层。[入口测试](../../tests/test_ingress.py)和[事务测试](../../tests/test_webhook_inbox.py)覆盖收件及回滚。
+- [x] PR、CI 和反馈分别通过 handle(target) 同步，删除 ResourceSync 的集中业务分支。[双触发测试](../../tests/test_github_sync.py)核对同一反馈 Service 实例和 Attempt。[生命周期测试](../../tests/test_pr_lifecycle.py)核对远端关闭状态。
+- [x] GitHub 包封装查询、分页、错误和外部模型。[依赖检查](../../tests/test_github_architecture.py)禁止引入 Controller、持久层和领域模型。
+- [x] [Runtime](../../app/controler/runtime.py) 显式注册同步来源和处理方法。[TaskScheduler](../../tests/test_task_scheduler.py) 负责常规对账周期，[执行器测试](../../tests/test_github_sync.py)覆盖定向唤醒和并发空槽。
+- [x] github_sync_state 替代 reconcile_checks。[升级测试](../../tests/test_store.py)、[待办与退避测试](../../tests/test_reconcile.py)和[分页恢复测试](../../tests/test_reconcile_feedback.py)验证健康行停止自行调度及异常进度保留。
+- [x] [收件测试](../../tests/test_webhook_inbox.py)、[操作证据测试](../../tests/test_router.py)和[控制台测试](../../tests/test_console_sync.py)覆盖同仓顺序、历史版本、权限、租约、幂等、事务及安装隔离。
+- [x] [架构测试](../../tests/test_github_architecture.py)检查模块依赖、禁止调用、旧入口和同步 Service 的轮询方法。集成测试验证两种触发共用执行路径。
+
+验收范围包括受管的 GitHub 状态同步。首次授权标签操作在收件后台通过 IssueService.handle 确认标签，控制台补读 Issue 时复用该入口。操作身份、删除证据、历史合并和 Skill 推送随收件处理，定时任务不重放命令。控制台详情队列保留独立领取和重试。发布前对候选提交执行独立审查，逐项复核并报告缺口。

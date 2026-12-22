@@ -10,7 +10,8 @@ import pytest
 from githubkit import GitHub as SDK
 
 from app import github as gh
-from app.controler.reconciliation.pull_requests import Reconciler
+from app.controler.reconciliation.pull_requests import PullRequestService
+from app.controler.tasks import drain_bounded
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
@@ -57,8 +58,20 @@ def polling_resources(recording_resources, monkeypatch):
     monkeypatch.setattr(gh.PullRequest, "refetch", refetch)
 
 
+class PullPass(PullRequestService):
+    def __init__(self, *args, concurrency=4, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.concurrency = concurrency
+
+    async def sweep(self):
+        await self.recover_merges()
+        self.reconcile_store.seed(self.batch_size)
+        checks = self.reconcile_store.due(self.batch_size)
+        await drain_bounded(checks, self.concurrency, self.handle, on_error=lambda _: pytest.fail("check failed"))
+
+
 def subject(store, github, **options):
-    return Reconciler(
+    return PullPass(
         github,
         ControlService(
             database=store.database,
@@ -170,13 +183,13 @@ async def test_open_polling_resumes_its_success_and_retry_deadlines_after_restar
     github = GitHub(remote)
     await subject(store, github).sweep()
     first = store.reconcile.get(merge_flow.id)
-    assert first.next_at == clock.now + timedelta(seconds=300)
+    assert not first.pending
     # Restart after an ordinary OPEN response, rather than only after a missed merge.
     with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
-        clock.now = first.next_at - timedelta(seconds=1)
+        clock.now += timedelta(seconds=301)
         await subject(restarted, github).sweep()
         assert len(github.resource_calls) == 1
-        clock.now = first.next_at
+        restarted.reconcile.start_cycle("pull_request")
         github.remote = gh.GitHubError(gh.GitHubErrorKind.RATE_LIMITED, "status", retry_after="120")
         await subject(restarted, github).sweep()
         failed = restarted.reconcile.get(merge_flow.id)
@@ -192,7 +205,7 @@ async def test_open_polling_resumes_its_success_and_retry_deadlines_after_restar
         assert len(github.resource_calls) == 3
         recovered = restarted.reconcile.get(merge_flow.id)
         assert recovered.failures == 0 and recovered.last_error is None
-        assert recovered.next_at == clock.now + timedelta(seconds=300)
+        assert not recovered.pending
         assert restarted.attempts.get_delivery(merge_flow.id).state is DeliveryState.OPEN
         assert restarted.jobs.list_jobs(merge_flow.id) == []
 

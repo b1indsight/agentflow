@@ -29,6 +29,19 @@ from tests.github import RecordingGitHub, app_client, response, rest_client
 from tests.github import github_settings as app_settings
 
 
+@pytest.fixture(autouse=True)
+def current_issue_labels(monkeypatch):
+    from app.github.console import SourcePage
+
+    labels = ["flow"]
+
+    async def current(*args):
+        return SourcePage(issue_labels=tuple(labels))
+
+    monkeypatch.setattr("app.controler.workflow.github_triggers.read_source", current)
+    return labels
+
+
 def settings():
     return SimpleNamespace(
         allowlist=["alice"], trigger_label="flow",
@@ -439,7 +452,8 @@ def test_distinct_receipt_waits_for_older_repository_transaction(store: Store) -
     ("pull_request", "closed"), ("issues", "unlabeled"),
     ("pull_request_review_comment", "created"),
 ])
-def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, action):
+def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, action, current_issue_labels):
+    current_issue_labels.clear()
     flow = store.flows.create_flow("owner/repo", 7, 42)
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
     delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
@@ -516,7 +530,7 @@ async def test_consumer_shutdown_waits_for_db_transaction_without_blocking_loop(
         await task
 
 
-def test_retry_cannot_be_overtaken_by_cancellation(store, monkeypatch):
+def test_retry_cannot_be_overtaken_by_cancellation(store, monkeypatch, current_issue_labels):
     trigger = ControlService.create_flow
     receive(store.webhooks, 'trigger')
     def fail(*args, **kwargs):
@@ -526,6 +540,7 @@ def test_retry_cannot_be_overtaken_by_cancellation(store, monkeypatch):
     cancelled = payload()
     cancelled['action'] = 'unlabeled'
     receive(store.webhooks, 'cancel', cancelled)
+    current_issue_labels.clear()
     # Cancellation must wait for the older accepted trigger, including its backoff.
     assert consumer(store).sweep() == 0
     monkeypatch.setattr(ControlService, 'create_flow', trigger)
@@ -551,3 +566,11 @@ def test_bot_comment_still_reaches_console_without_changing_workflow(store, revi
     assert store.reviews.pending(review_flow.id) == []
     versions = ActivityStore(store.database).page(review_flow.id).items
     assert any(item.key.endswith(":comment:971") and item.source == "pr.comments" for item in versions)
+
+
+def test_late_label_event_cannot_start_flow_after_removal(store, current_issue_labels):
+    receive(store.webhooks)
+    current_issue_labels.clear()
+    assert consumer(store).sweep() == 1
+    assert store.webhooks.event_seen("one")
+    assert store.flows.get_active_flow("owner/repo", 7) is None

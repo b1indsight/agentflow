@@ -11,6 +11,7 @@ from psycopg_pool import PoolTimeout
 
 from app.contracts.conversation import ConversationFailure, ConversationItem
 from app.controler.workers.conversation import ConversationService
+from app.controler.workflow.github_triggers import IssueService, IssueTarget
 from app.github import GitHubApp, GitHubError, Repository, retry_delay
 from app.github.console import Observation, read_source, sources
 from app.persistence.console_sync import ConsoleSyncStore, SyncClaim
@@ -64,7 +65,7 @@ class ConsoleSynchronizer:
                         break
                     claims.append(claim)
                 if claims:
-                    tasks = [asyncio.create_task(self.sync(claim)) for claim in claims]
+                    tasks = [asyncio.create_task(self.handle(claim)) for claim in claims]
                     try:
                         await asyncio.gather(*tasks)
                     finally:
@@ -81,7 +82,7 @@ class ConsoleSynchronizer:
                 )
             await asyncio.sleep(1)
 
-    async def sync(self, claim: SyncClaim) -> None:
+    async def handle(self, claim: SyncClaim) -> None:
         """A source failure never discards other sources or already archived contents."""
         try:
             async with asyncio.timeout(30):
@@ -125,9 +126,12 @@ class ConsoleSynchronizer:
                     if not await self.db(lambda: self.store.remote_read_allowed(claim)):
                         return
                     repo = Repository(self.github.installation(claim.installation_id), claim.repo)
-                    page_remote = await read_source(
-                        repo, claim.issue_number, claim.pr_number, claim.source, claim.cursor, 20
-                    )
+                    if claim.source == "issue.description" and claim.issue_number is not None:
+                        page_remote = await IssueService().handle(IssueTarget(repo, claim.issue_number))
+                    else:
+                        page_remote = await read_source(
+                            repo, claim.issue_number, claim.pr_number, claim.source, claim.cursor, 20
+                        )
                     await self.db(
                         lambda: self.store.finish(
                             claim,

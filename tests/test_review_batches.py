@@ -8,7 +8,6 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.controler.events.router import EventRouter
 from app.domain import models
 from app.domain.context_models import ReviewContext
 from app.domain.flow_policy import FlowEvent
@@ -23,6 +22,7 @@ from tests.flow_fixtures import apply_flow_event, open_flow, sql_all, sql_exec
 from tests.github import RecordingGitHub
 from tests.review_memory import feedback_threads, judge_decision, review_context
 from tests.test_coordinator import coordinator
+from tests.test_router import DeliveryFixture
 
 
 def feedback(clock, github_id=101, **changes):
@@ -283,7 +283,7 @@ def test_cancel_retires_buffer_and_batch_atomically(store, service, review_flow,
 @pytest.fixture
 def review_router(service, store):
     settings = SimpleNamespace(allowlist=["alice"], trigger_label="flow", settle_seconds=75, submit_grace_seconds=15)
-    return EventRouter(service, settings, bot_login="agentflow[bot]", database=store.database)
+    return DeliveryFixture(service, settings, bot_login="agentflow[bot]", database=store.database)
 
 
 @pytest.mark.parametrize("event,state,action,sender,expected", [
@@ -310,6 +310,11 @@ def test_review_dispatch(store, review_flow, clock, review_router, event, state,
             "user": {"login": sender}, "updated_at": clock.now.isoformat(),
         },
     }))
+    if action == "created":
+        source = "pr_comments" if event == "issue_comment" else "threads"
+        assert store.reconcile.feedback_get(review_flow.id, source).pending
+        assert not claim(store, clock)
+        return
     jobs = claim(store, clock)
     assert [j.trigger if isinstance(j, ReviewBatch) else j.kind for j in jobs] == ([] if expected is None else [expected])
     if state == "commented":

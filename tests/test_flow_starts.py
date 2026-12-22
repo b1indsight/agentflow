@@ -571,14 +571,20 @@ async def test_cancel_diamond_is_atomic_across_parents(store, delegation, monkey
     assert instruction.state == "failed" and not store.flows.get_flow_execution(d.id)
 
 
-async def test_unmerged_close_does_not_cancel_existing_waiter(store, delegation):
+async def test_unmerged_close_does_not_cancel_existing_waiter(store, delegation, monkeypatch):
     _, create, _, runtime, _ = delegation
     a = await create("source")
     b = await create("waiting", a.id)
     merge = make_pr(store, a, 51)
-    payload = merge_payload(a, merge)
-    payload["pull_request"]["merged"] = False
-    runtime.service.on_closed(a, normalize_webhook("pull_request", "unmerged", payload))
+    from tests.test_reconcile import status
+
+    async def closed(repo, number):
+        assert number == 51
+        return status(a, number=number, merged=False, merged_at=None, merge_commit_sha=None)
+
+    monkeypatch.setattr("app.controler.reconciliation.pull_requests.read_pull_request", closed)
+    store.reconcile.hint(a.id)
+    await runtime.reconciler.handlers["pull_request"](store.reconcile.get(a.id))
     detail = runtime.console_store.detail
     assert detail(a.id).archive_reason == "abandoned"
     assert detail(b.id).start_wait.blocked[0].flow_id == a.id

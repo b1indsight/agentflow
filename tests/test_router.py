@@ -2,8 +2,9 @@
 import pytest
 
 from app.controler.config import ServerSettings
-from app.controler.events.router import EventRouter
+from app.controler.events.webhooks import WebhookConsumer
 from app.controler.workflow.creation import FlowService
+from app.controler.workflow.github_triggers import ReceiptContext
 from app.domain.models import ArchiveReason, DeliveryState, FlowState
 from app.github.events import normalize_webhook
 from app.persistence.activity import ActivityStore
@@ -13,8 +14,14 @@ from tests.flow_fixtures import sql_exec
 from tests.workspace_fixtures import register_worker
 
 
+class DeliveryFixture(ReceiptContext):
+    def dispatch(self, event):
+        self.label_present = event.action == "labeled"
+        return WebhookConsumer.dispatch(self, event)
+
+
 @pytest.fixture
-def router(store: Store, service) -> EventRouter:
+def router(store: Store, service) -> DeliveryFixture:
     settings = ServerSettings.model_construct(
         database_url="postgresql://localhost/test",
         allowlist=["alice"], github_webhook_secret="webhook-secret", host="test", port=0,
@@ -22,7 +29,7 @@ def router(store: Store, service) -> EventRouter:
         settle_seconds=75.0,
         submit_grace_seconds=15.0,
     )
-    return EventRouter(
+    return DeliveryFixture(
         service,
         settings,
         bot_login="agentflow-bot[bot]",
@@ -43,7 +50,7 @@ def issue_event(*, action: str, sender: str = "alice") -> dict:
 
 @pytest.mark.parametrize("label", ["flow", "Flow"])
 async def test_allowed_label_creates_one_flow_and_job(
-    router: EventRouter, store: Store, label: str,
+    router: DeliveryFixture, store: Store, label: str,
 ) -> None:
     payload = issue_event(action="labeled")
     payload["label"]["name"] = label
@@ -60,7 +67,7 @@ async def test_allowed_label_creates_one_flow_and_job(
 
 
 async def test_bot_and_non_allowlisted_users_do_not_trigger(
-    router: EventRouter, store: Store,
+    router: DeliveryFixture, store: Store,
 ) -> None:
     router.dispatch(normalize_webhook("issues", "bot-delivery", issue_event(action="labeled", sender="AgentFlow-bot[bot]")))
     router.dispatch(normalize_webhook("issues", "outsider-delivery", issue_event(action="labeled", sender="mallory")))
@@ -72,7 +79,7 @@ async def test_bot_and_non_allowlisted_users_do_not_trigger(
 
 @pytest.mark.parametrize("label", ["flow", "Flow"])
 async def test_unlabel_and_stop_comment_cancel_active_flow(
-    router: EventRouter, store: Store, label: str,
+    router: DeliveryFixture, store: Store, label: str,
 ) -> None:
     router.dispatch(normalize_webhook("issues", "create-1", issue_event(action="labeled")))
     source = store.flows.list_flows()[0]
@@ -158,8 +165,8 @@ def test_late_pr_events_cannot_reach_history_or_replacement(router, store, servi
 
 
 @pytest.mark.parametrize("author", ["reviewer", "AgentFlow-bot[bot]"])
-async def test_review_comment_is_stored_for_current_attempt(
-    router: EventRouter, store: Store, monkeypatch, author: str,
+async def test_review_comment_targets_current_attempt(
+    router: DeliveryFixture, store: Store, monkeypatch, author: str,
 ) -> None:
     flow = store.flows.create_flow("owner/repo", 7, installation_id=42)
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
@@ -187,10 +194,6 @@ async def test_review_comment_is_stored_for_current_attempt(
 
     items = store.reviews.pending(flow.id)
     assert store.webhooks.event_seen("review-1")
-    if author != "reviewer":
-        assert items == []
-        return
-    assert len(items) == 1
-    assert items[0].github_id == 101
-    assert items[0].path == "app/worker/runtime.py"
+    assert items == []
+    assert (store.reconcile.feedback_get(flow.id, "threads") is not None) == (author == "reviewer")
     assert not store.reviews.claim_due()

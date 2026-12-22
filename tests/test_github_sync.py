@@ -12,7 +12,7 @@ from app.controler.http.api import create_app
 from app.github import Batch, RemoteFeedback
 from app.github.sync import CheckSnapshot, DiscussionPage
 from app.persistence.activity import ActivityStore
-from app.persistence.reconciliation import CI
+from app.persistence.reconciliation import CI, DISCUSSIONS
 from tests.flow_fixtures import open_flow, sql_exec, sql_one
 from tests.test_ingress import signed_headers
 from tests.test_reconcile import status
@@ -137,7 +137,7 @@ def test_hint_during_pagination_forces_one_complete_pass(store, review_flow):
     followup = checks.feedback_get(review_flow.id, "reviews")
     assert followup.cursor is None and followup.next_at <= store.now()
     checks.feedback_finish(followup, None, 300)
-    assert checks.feedback_get(review_flow.id, "reviews").next_at > store.now()
+    assert not checks.feedback_get(review_flow.id, "reviews").pending
 
 
 def test_periodic_sync_respects_ci_backoff(store, completed_open_initial):
@@ -210,6 +210,46 @@ async def test_delayed_page_cannot_replace_same_second_edit(store, review_flow, 
         return DiscussionPage("pr_comments", Batch(items=[stale]))
 
     monkeypatch.setattr("app.controler.reconciliation.resources.read_source", read)
-    await sync.resources.check(store.reconcile.feedback_get(flow.id, "pr_comments"))
+    await sync.handlers[DISCUSSIONS](store.reconcile.feedback_get(flow.id, "pr_comments"))
     assert store.reconcile.feedback_get(flow.id, "pr_comments").failures == 0
     assert [item.body for item in archive.versions(flow.id, edit.key).items] == ["new"]
+
+
+async def test_receipt_and_timer_call_same_registered_service(store, review_flow, server_runtime, monkeypatch):
+    from app.controler.reconciliation.resources import FeedbackService
+
+    calls = []
+    observed = asyncio.Event()
+    original = FeedbackService.handle
+
+    async def handle(self, target):
+        await original(self, target)
+        if target.source == "pr_comments":
+            calls.append((self, target.flow_id, target.attempt_id))
+            observed.set()
+
+    async def read(*args, **kwargs):
+        return DiscussionPage("pr_comments", Batch(items=[]))
+
+    monkeypatch.setattr(FeedbackService, "handle", handle)
+    monkeypatch.setattr("app.controler.reconciliation.resources.read_source", read)
+    runtime = server_runtime()
+    sync = runtime.reconciler
+    store.webhooks.receive("comment", "issue_comment", {
+        "repository": {"full_name": review_flow.repo}, "action": "created",
+        "issue": {"number": 17, "pull_request": {}}, "sender": {"login": "alice"},
+        "comment": {"id": 55, "user": {"login": "alice"}, "body": "old"},
+    }, "digest")
+    assert runtime.webhooks.sweep() == 1
+    assert not store.reviews.pending(review_flow.id)
+    task = asyncio.create_task(sync._run_sources(DISCUSSIONS, sync.wakeups[DISCUSSIONS]))
+    try:
+        await asyncio.wait_for(observed.wait(), 2)
+        observed.clear()
+        await sync.register_due()
+        await asyncio.wait_for(observed.wait(), 2)
+        assert len(calls) == 2 and calls[0] == calls[1]
+        assert not store.reconcile.feedback_get(review_flow.id, "pr_comments").pending
+    finally:
+        sync.stop()
+        await asyncio.wait_for(task, 2)

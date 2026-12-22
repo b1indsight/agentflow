@@ -6,7 +6,6 @@ import asyncio
 
 from loguru import logger
 
-from app.controler.tasks import drain_bounded
 from app.controler.workflow.lifecycle import (
     close_delivery,
     merge_observation,
@@ -17,7 +16,7 @@ from app.controler.workflow.lifecycle import (
 )
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
-from app.domain.models import TERMINAL_STATES, DeliveryState, FlowState
+from app.domain.models import DeliveryState, FlowState
 from app.github import (
     GitHubApp,
     GitHubError,
@@ -35,7 +34,7 @@ from app.persistence.reconciliation import ReconcileState, ReconcileStore
 from app.persistence.results import ToolCallStore
 
 
-class Reconciler:
+class PullRequestService:
     """Read tracked PRs outside transactions and apply only still-current observations."""
 
     def __init__(
@@ -43,9 +42,7 @@ class Reconciler:
         github: GitHubApp,
         service: ControlService,
         *,
-        interval: float = 300.0,
         batch_size: int = 64,
-        concurrency: int = 4,
         database: Database,
     ) -> None:
         self.database = database
@@ -53,18 +50,7 @@ class Reconciler:
         self.reconcile_store = ReconcileStore(database)
         self.github = github
         self.service = service
-        self.interval, self.batch_size, self.concurrency = interval, batch_size, concurrency
-        self._sweep_lock = asyncio.Lock()
-
-    async def sweep(self) -> None:
-        async with self._sweep_lock:
-            await self.recover_merges()
-            self.reconcile_store.seed(self.batch_size)
-            checks = self.reconcile_store.due(self.batch_size)
-            await drain_bounded(
-                checks, self.concurrency, self.check,
-                on_error=lambda check: logger.exception("reconcile failed for flow {}", check.flow_id),
-            )
+        self.batch_size = batch_size
 
     async def recover_merges(self) -> None:
         after = 0
@@ -93,7 +79,7 @@ class Reconciler:
             after = batch[-1]
             await asyncio.sleep(0)
 
-    async def check(self, check: ReconcileState) -> None:
+    async def handle(self, check: ReconcileState) -> None:
         try:
             with self.flows.locked(check.flow_id) as context:
                 tx = context.database
@@ -183,8 +169,7 @@ class Reconciler:
                                 current, attempts=attempts_tx, assignments=AssignmentStore(tx))
                             FlowStore(tx).transition(fresh, FlowEvent.DELIVERY_BASELINE_REJECTED)
                             diagnostic = "PR source branch changed; verified delivery is unchanged"
-                delay = max(1800.0, self.interval) if fresh.state in TERMINAL_STATES else self.interval
-                reconcile_store_tx.succeeded(flow.id, delay, diagnostic, hint_version=check.hint_version)
+                reconcile_store_tx.succeeded(flow.id, diagnostic, hint_version=check.hint_version)
             if merged:
                 self.service.notify_merge(fresh)
             elif fresh.state != flow.state or current.version != delivery.version:

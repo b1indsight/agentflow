@@ -5,7 +5,9 @@
 相同 delivery/type/body 重投不重置进度；同 ID 不同内容返回 409，数据库写失败返回 503。
 413 表示超过读取上限，400 表示缺少身份或非法 JSON。隧道配置仍只公开 `/webhook`。
 
-收件提交后唤醒消费者即可返回。消费者提交后才定向唤醒 PR、CI 或讨论同步。若已显示 done 但业务结果尚未出现，可检查对应 reconcile_checks 行的 next_at、cursor 和 failures。启动及固定周期会主动读取 GitHub，丢失唤醒无需重投。
+收件提交后唤醒消费者即可返回。消费者提交后才定向唤醒 PR、CI 或讨论同步。若已显示 done 但业务结果尚未出现，可检查对应 `github_sync_state` 行的 `pending`、`next_at`、`cursor` 和 `failures`。只有 pending 为真时 next_at 才代表执行期限。启动及固定周期会主动读取 GitHub，丢失唤醒无需重投。
+
+升级前停止旧版 Controller 和其他写入进程。数据库初始化会在事务内将 `reconcile_checks` 改名为 `github_sync_state`，保留游标、失败退避和提示版本。旧记录保守复查一次。两个表同时存在时初始化会拒绝继续，需先离线核对。旧版进程不能继续访问改名后的表。
 
 消费者按批公平领取，业务转换、events 去重和 inbox done 同事务；失败回滚后退避，
 最多尝试 10 次，缺失/非法业务字段直接 blocked。消费者通过线程运行数据库工作，

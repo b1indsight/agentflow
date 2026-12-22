@@ -45,7 +45,7 @@
 
 - **项目不在列表里。** 检查安装授权和当前筛选条件。列表可继续读取时点「读取更多项目」，读取失败时先重试列表请求，保留已写的正文。
 - **提交后网络中断。** 先回看板按仓库与创建时间找任务。两次直接提交即使正文相同也可能建立两个 Flow。若走 Issue 入口，已有活动任务会使重复创建返回 `flow_conflict`。[浏览器断线用例](../../app/controler/web/e2e/console.spec.ts#L6385)
-- **从 Issue 触发却没有卡片。** 查标签、加标签的人和对应的 GitHub 投递。确认[事件路由](../../app/controler/events/router.py#L77)接受该操作后，再查[收件箱](../operations/webhook-inbox.md)。给 App 写权限不会替用户取得触发资格。
+- **从 Issue 触发却没有卡片。** 查标签、加标签的人和对应的 GitHub 投递。确认[事件映射与授权](../../app/controler/workflow/github_triggers.py)接受该操作后，再查[收件箱](../operations/webhook-inbox.md)。给 App 写权限不会替用户取得触发资格。
 
 ### 联调时直接检查创建请求
 

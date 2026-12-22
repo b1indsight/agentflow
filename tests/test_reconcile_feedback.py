@@ -8,13 +8,14 @@ from types import SimpleNamespace
 import pytest
 
 from app import github as gh
-from app.controler.reconciliation.resources import ResourceSync
+from app.controler.reconciliation.resources import FeedbackService
+from app.controler.tasks import drain_bounded
 from app.domain import models
 from app.domain.flow_policy import FlowEvent
 from app.github import threads as thread_api
 from app.github.events import normalize_webhook
 from app.github.sync import ThreadScanState
-from app.persistence.reconciliation import ReconcileStore
+from app.persistence.reconciliation import DISCUSSIONS, ReconcileStore
 from app.persistence.store import Store
 from tests import github as github_fakes
 from tests.flow_fixtures import apply_flow_event, sql_exec, sql_one
@@ -69,8 +70,19 @@ def page(clock, github_id=101, **changes):
     )])
 
 
+class FeedbackPass(FeedbackService):
+    def __init__(self, *args, concurrency=4, batch_size=64, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.concurrency, self.batch_size = concurrency, batch_size
+
+    async def sweep(self):
+        self.reconcile_store.discover(DISCUSSIONS, self.batch_size)
+        checks = self.reconcile_store.feedback_due(self.batch_size, DISCUSSIONS)
+        await drain_bounded(checks, self.concurrency, self.handle, on_error=lambda _: pytest.fail("check failed"))
+
+
 def poller(store, github, **options):
-    return ResourceSync(
+    return FeedbackPass(
         github,
         settle_seconds=75,
         **options,
@@ -86,6 +98,7 @@ async def test_missing_sources_are_ingested_once_without_webhook_or_strong_signa
         github.pages[source, None] = page(clock, 101 + i, state="changes_requested")
     await poller(store, github).sweep()
     clock.now += timedelta(seconds=301)
+    store.reconcile.start_cycle(DISCUSSIONS)
     await poller(store, github).sweep()
     items = store.reviews.pending(review_flow.id)
     assert len(items) == 4
@@ -111,15 +124,15 @@ async def test_direct_feedback_skips_issue_seed_and_stale_issue_check_but_keeps_
         github.pages[source, None] = page(clock, 101 + i)
     reconciler = poller(store, github)
     reconciler.reconcile_store.feedback_seed(64)
-    # The due PR check shares reconcile_checks and must stay with the PR reconciler.
+    # The due PR check shares github_sync_state and must stay with the PR reconciler.
     reconciler.reconcile_store.hint(flow.id)
     checks = reconciler.reconcile_store.feedback_due(64)
     assert {check.source for check in checks} == {"pr_comments", "reviews", "threads"}
     assert [check.flow_id for check in reconciler.reconcile_store.due(64)] == [flow.id]
-    sql_exec(store, "INSERT INTO reconcile_checks(flow_id,source,next_at) VALUES(%s,'issue_comments',%s)",
+    sql_exec(store, "INSERT INTO github_sync_state(flow_id,source,next_at) VALUES(%s,'issue_comments',%s)",
                        (flow.id, store.now()))
     stale = reconciler.reconcile_store.feedback_get(flow.id, "issue_comments")
-    await reconciler.check(stale)
+    await reconciler.handle(stale)
     assert github.calls == []
     assert "issue_comments" not in {check.source for check in reconciler.reconcile_store.feedback_due(64)}
     await reconciler.sweep()
@@ -196,6 +209,7 @@ async def test_review_edits_and_invalidation_preserve_versions(store, github, re
     github.pages["reviews", None] = page(clock)
     await poller(store, github).sweep()
     clock.now += timedelta(seconds=301)
+    store.reconcile.start_cycle(DISCUSSIONS)
     github.pages["reviews", None] = gh.Batch(items=[gh.RemoteFeedback(
         github_id=101, author="alice", body="Edited after submission", updated_at=clock.now,
     )])
@@ -204,6 +218,7 @@ async def test_review_edits_and_invalidation_preserve_versions(store, github, re
     due = "SELECT due_at FROM review_buffers"
     edited_due = sql_one(store, due)["due_at"]
     clock.now += timedelta(seconds=301)
+    store.reconcile.start_cycle(DISCUSSIONS)
     github.pages["reviews", None] = page(clock, state="approved")
     await poller(store, github).sweep()
     assert store.reviews.pending(review_flow.id) == []
@@ -279,6 +294,7 @@ async def test_poll_marks_command_inert_and_later_edit_recovers(store, github, r
     assert store.reviews.pending(review_flow.id) == []
     assert store.flows.get_flow(review_flow.id).state is models.FlowState.REVIEW
     clock.now += timedelta(seconds=301)
+    store.reconcile.start_cycle(DISCUSSIONS)
     github.pages["issue_comments", None] = page(clock)
     await poller(store, github).sweep()
     assert store.reviews.pending(review_flow.id)[0].body == "Please add a bound."
@@ -342,6 +358,7 @@ async def test_rate_limit_preserves_cursor_and_deadline(store, github, review_fl
     assert check.next_at >= clock.now + timedelta(seconds=600)
     assert check.cursor is None and check.last_success_at is None
     clock.now += timedelta(seconds=301)
+    store.reconcile.start_cycle(DISCUSSIONS)
     await poller(store, github).sweep()
     assert sum(source == "reviews" for _, source, _ in github.calls) == 1
 
@@ -385,7 +402,7 @@ async def test_resumed_attempt_rejects_old_issue_comments_even_if_first_seen_or_
     # Cursor reset must not attach unseen historical Issue comments to the new Attempt.
     from types import SimpleNamespace
 
-    from app.controler.events.router import EventRouter
+    from tests.test_router import DeliveryFixture
 
     service.cancel(review_flow)
     clock.now += timedelta(seconds=10, microseconds=500_000)
@@ -415,7 +432,7 @@ async def test_resumed_attempt_rejects_old_issue_comments_even_if_first_seen_or_
         await poller(store, github).sweep()
         assert store.reconcile.feedback_get(review_flow.id, "issue_comments").last_success_at is not None
     else:
-        router = EventRouter(service, SimpleNamespace(
+        router = DeliveryFixture(service, SimpleNamespace(
             allowlist={"alice"}, settle_seconds=75, submit_grace_seconds=15,
         ), bot_login="agentflow[bot]", database=store.database)
         for i, timestamp in enumerate(created):
@@ -465,6 +482,7 @@ async def test_resolved_thread_still_collects_missed_human_input(store, github, 
     await poller(store, github).sweep()
     assert len(store.reviews.pending(review_flow.id)) == 1
     clock.now += timedelta(seconds=301)
+    store.reconcile.start_cycle(DISCUSSIONS)
     github.pages["threads", None] = thread_batch(clock, human(updated_at=clock.now), human(3, updated_at=clock.now),
                               resolved=False, outdated=True)
     await poller(store, github).sweep()
@@ -511,7 +529,7 @@ async def test_late_page_neither_advances_nor_delays_new_attempt(store, service,
     store.reconcile.feedback_seed(64)
     check = store.reconcile.feedback_get(review_flow.id, "threads")
     reconciler = poller(store, github)
-    await reconciler.check(check)
+    await reconciler.handle(check)
     fresh = store.reconcile.feedback_get(review_flow.id, "threads")
     assert fresh.attempt_id != check.attempt_id
     assert fresh.cursor is None and fresh.last_success_at is None and fresh.failures == 0
@@ -533,6 +551,7 @@ async def test_later_pages_cannot_erase_an_incomplete_scan(store, github, review
     assert "incomplete" in check.last_error
     github.pages["threads", None] = thread_batch(clock)
     clock.now += timedelta(seconds=301)
+    store.reconcile.start_cycle(DISCUSSIONS)
     await poller(store, github).sweep()
     assert store.reconcile.feedback_get(review_flow.id, "threads").last_success_at is not None
 

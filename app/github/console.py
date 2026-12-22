@@ -51,6 +51,7 @@ class SourcePage(BaseModel):
     next_cursor: str | None = None
     limitations: list[str] = Field(default_factory=list)
     child_sources: list[str] = Field(default_factory=list)
+    issue_labels: tuple[str, ...] | None = None
 
 
 def sources(issue_number: int | None, pr_number: int | None) -> list[str]:
@@ -518,6 +519,7 @@ async def read_source(
     size = min(limit, 2)
     limitations: list[str] = []
     children: list[str] = []
+    issue_labels = None
     with translate_errors("console_source"):
         if source == "pr.review_threads" or source.startswith("pr.review_thread_replies:"):
             if pr_number is None:
@@ -550,6 +552,14 @@ async def read_source(
             if source.endswith("description"):
                 response = await client.rest.issues.async_get(owner, name, number)
                 nodes = [response.parsed_data.model_dump(mode="json")]
+                if source == "issue.description":
+                    node = nodes[0]
+                    if node.get("number", number) != number or node.get("pull_request") is not None:
+                        raise GitHubError(GitHubErrorKind.VALIDATION, "issue_identity")
+                    if isinstance(node.get("labels"), list):
+                        issue_labels = tuple(
+                            label if isinstance(label, str) else label["name"] for label in node["labels"]
+                        )
                 kind = "description"
                 following = None
                 limitations = ["pre_ingestion_edits_and_deleted_bodies_unrecoverable"]
@@ -646,6 +656,7 @@ async def read_source(
         next_cursor=_cursor(scope, following) if following else None,
         limitations=sorted(set(limitations)),
         child_sources=children,
+        issue_labels=issue_labels,
     )
     if len(result.model_dump_json().encode()) > 1_048_576:
         raise GitHubError(GitHubErrorKind.UNEXPECTED_RESPONSE, "console_source_bytes")
