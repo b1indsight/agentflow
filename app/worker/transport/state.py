@@ -6,6 +6,7 @@ import asyncio
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
+from time import monotonic
 from typing import TYPE_CHECKING
 
 from loguru import logger
@@ -82,6 +83,7 @@ if TYPE_CHECKING:
 
 
 RESOURCE_REPORT_INTERVAL = 15.0
+CLEANUP_INTERVAL = 300.0
 
 
 def control_ack(ack_id: str) -> WorkerMessageUnion:
@@ -124,6 +126,7 @@ class WorkerStateCallbacks:
         self.inference_callbacks = inference_callbacks
         self._released: list[WorkspaceBinding] = []
         self._cleaned: list[WorkspaceBinding] = []
+        self._last_cleanup = 0.0
         self._cleanup: asyncio.Task[None] | None = None
         self._reporter: asyncio.Task[None] | None = None
         self.register: Register | None = None
@@ -274,7 +277,8 @@ class WorkerStateCallbacks:
                 raise WorkerProtocolError("workspace release outside registered session")
             self._released.extend(message.bindings)
             if message.complete:
-                if self._released != self._cleaned and (self._cleanup is None or self._cleanup.done()):
+                due = self._released != self._cleaned or monotonic() - self._last_cleanup >= CLEANUP_INTERVAL
+                if due and (self._cleanup is None or self._cleanup.done()):
                     self._cleanup = asyncio.create_task(self._reclaim(self._released))
                 self._released = []
         if isinstance(message, CancelJob):
@@ -607,6 +611,7 @@ class WorkerStateCallbacks:
             )
             if all(self.runtime.workspace_idle(binding.workspace) for binding in bindings):
                 self._cleaned = bindings
+                self._last_cleanup = monotonic()
             if excess:
                 logger.warning("Workspace budget exceeded by {} bytes after artifact cleanup", excess)
         except (OSError, VcsVerificationError):

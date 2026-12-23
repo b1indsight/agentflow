@@ -60,7 +60,7 @@ flow.share_file(file_ref=ref, target_flow_id=42, revoke=True)
 | 边界 | 契约 |
 | --- | --- |
 | [WorkerMCP](../../app/worker/execution/mcp.py) 与 Agent | 在 [allow_commands](../../app/contracts/protocol/tools.py) 下提供三个非完成工具。上例展示全部参数，拒绝额外字段。注册接受本工作区相对路径或本轮已接收文件的绝对路径，读取只接受符合 `FileId` 的 32 位小写十六进制引用。 |
-| Worker → Controller | `flow.register_file(ExecutionIdentity, file_id, snapshot=True) → file_ref` 和 `flow.read_file(ExecutionIdentity, file_ref) → content_base64`。身份由执行上下文注入。路径留在各自 Worker，正文仅在成功的读取回复中传输，失败仅返回安全错误码。 |
+| Worker → Controller | `flow.register_file(ExecutionIdentity, file_id) → file_ref` 和 `flow.read_file(ExecutionIdentity, file_ref) → content_base64`。身份由执行上下文注入。路径留在各自 Worker，正文仅在成功的读取回复中传输，失败仅返回安全错误码。 |
 | Worker → Controller（跨仓授权） | `flow.share_file(ExecutionIdentity, file_ref, target_flow_id, revoke=False)`。目标 ID 为正整数。返回目标 Flow ID、授权状态，授予时同时返回实际绑定的 Attempt ID。Agent 不能指定安装、仓库或 Attempt。 |
 | Controller → 源 Worker | 复用 [FileService](../../app/controler/workers/files.py) 的有界请求与 `worker.file_read`，为 Agent 查询携带预期的 `WorkspaceBinding`。源端必须匹配本地登记的绑定。沿用 `FileResult` 互斥的内容或错误、请求关联和超时处理。 |
 
@@ -68,7 +68,7 @@ flow.share_file(file_ref=ref, target_flow_id=42, revoke=True)
 
 1. 三个工具都沿用任务专属 Bearer 和当前 Session。Controller 扩展[现有编码工作区校验](../../app/controler/workers/flow/service.py)到所有文件工具请求，核对已启动的当前 Attempt、Job、assignment token、连接 epoch、租约、停止状态及未释放的 Worker、工作区和代次。拒绝恢复中或已失效的调用。Agent 无权指定源 Worker、所属 Flow 或代次。
 2. A 从当前绑定取得工作区根目录。登记时在防止工作区释放或复用的锁内重新验证目录身份、Flow、仓库、槽位和 generation，拒绝准备中的槽位。拒绝本轮接收件以外的绝对路径、上跳、VCS 元数据、外部 URL 和附件后端。以根目录描述符逐级打开，禁止跟随任何一级符号链接，拒绝多硬链接文件。复用[本地文件检查](../../app/worker/transfer.py)，对实际打开的描述符检查普通文件、设备、inode 和大小，避免校验后重新按路径打开。
-3. 复用 SQLite 的 `file_links` 表，把 Agent 用途、绑定和文件身份一起纳入来源及去重键。每次登记在 files/shared 下保存独立快照并产生新句柄。Controller 复用 `FileLinkStore` 的随机 link_id 作为 file_ref，在 `worker_file_links` 上增加可空的 Agent 归属信息（安装、仓库、Flow、Attempt、工作区、代次），与已认证的 worker_id 和 file_id 一起原子登记。归属从服务端当前分配推导，重复登记不得改绑旧记录。
+3. 复用 SQLite 的 `file_links` 表，把 Agent 用途、绑定和文件身份一起纳入来源及去重键。每次登记在 files/shared 下保存独立快照并产生新句柄。Controller 为新记录写入快照标记，旧记录默认按原绑定校验。Controller 复用 `FileLinkStore` 的随机 link_id 作为 file_ref，在 `worker_file_links` 上增加可空的 Agent 归属信息（安装、仓库、Flow、Attempt、工作区、代次），与已认证的 worker_id 和 file_id 一起原子登记。归属从服务端当前分配推导，重复登记不得改绑旧记录。
 
 ### 跨仓授权与撤销
 

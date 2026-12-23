@@ -347,3 +347,19 @@ async def test_creator_reviews_revised_file_before_archive(store, remote_flow, t
         assert Path(received["path"]).read_text() == "6"
         again = await call_mcp(client, creator, "read_file", file_ref=ref)
         assert Path(again["path"]).read_text() == "6"
+
+
+async def test_console_rejects_case_aliases_of_private_files(workspace_report):
+    files, _, workspace, path, _ = workspace_report
+    root = files._root
+    alias = root / "FILES" / Path(path).relative_to(root / "files")
+    checkout = root / "WORKSPACES" / workspace.relative_to(root / "workspaces")
+    assert files.requires_session(checkout / "report")
+    with pytest.raises(FileFailure, match="file_not_found"):
+        await files.register(alias, "codex")
+    if alias.exists():
+        identity = alias.stat()
+        handle = files._register_source("codex", {"path": str(alias), "device": identity.st_dev,
+                                                   "inode": identity.st_ino})
+        with pytest.raises(FileFailure, match="file_not_found"):
+            await files.read(handle)

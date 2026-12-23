@@ -48,8 +48,13 @@ class Artifact:
     used: int
     whole: bool = False
 
+    @property
+    def target(self) -> Path:
+        """Revalidate only the candidate, never its mixed parent directory."""
+        return self.directory if self.whole else self.directory / next(iter(self.files))
+
     def order(self) -> tuple[int, int, str, Path]:
-        return self.priority, self.used, self.binding.workspace, self.directory / next(iter(self.files))
+        return self.priority, self.used, self.binding.workspace, self.target
 
 
 def scan(root: Path, directory: Path, binding: WorkspaceBinding | None,

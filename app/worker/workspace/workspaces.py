@@ -16,6 +16,7 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from uuid import uuid4
 
+from loguru import logger
 from pydantic import TypeAdapter
 
 from app.contracts.protocol.workspace import ProvisionError
@@ -333,13 +334,17 @@ class RepositoryWorkspaces:
             if not workspace.registered:
                 continue
             async with self._repository_locks[workspace.repository]:
-                directory = self._directory(workspace)
-                binding = workspace.binding if workspace.flow_id and not workspace.preparing else None
-                ignored: set[Path] = set()
-                if binding and binding in allowed and idle(binding.workspace):
-                    self._ready(binding)
-                    ignored = await ignored_files(directory)
-                size, found = await filesystem_operation(artifacts.scan, self.root, directory, binding, ignored)
+                try:
+                    directory = self._directory(workspace)
+                    binding = workspace.binding if workspace.flow_id and not workspace.preparing else None
+                    ignored: set[Path] = set()
+                    if binding and binding in allowed and idle(binding.workspace):
+                        self._ready(binding)
+                        ignored = await ignored_files(directory)
+                    size, found = await filesystem_operation(artifacts.scan, self.root, directory, binding, ignored)
+                except (OSError, VcsVerificationError):
+                    logger.warning("Skipping unavailable workspace {}. Disk usage is incomplete", workspace.id)
+                    continue
                 used += size
                 candidates.extend(found)
 
@@ -349,13 +354,16 @@ class RepositoryWorkspaces:
             async with self._repository_locks[item.binding.repository]:
                 try:
                     _, directory = self._ready(item.binding)
-                    ignored = await ignored_files(directory, item.directory)
+                    ignored = await ignored_files(directory, item.target)
                     if not idle(item.binding.workspace) or any(item.directory / name not in ignored for name in item.files):
                         continue
                     used -= await filesystem_operation(
                         artifacts.remove, directory, self._opened_directories[directory], item,
                     )
                 except (FileNotFoundError, WorkspaceOwnershipError):
+                    continue
+                except (OSError, VcsVerificationError):
+                    logger.warning("Skipping unverifiable artifact in workspace {}", item.binding.workspace)
                     continue
         return max(0, used - budget)
 

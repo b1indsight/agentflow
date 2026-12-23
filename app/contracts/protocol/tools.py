@@ -201,7 +201,6 @@ class ShareFileResult(ToolResult):
 
 
 class RegisterFileCall(ToolCall):
-    snapshot: Literal[True] = True
     method: Literal["flow.register_file"]
     arguments: ExecutionIdentity
     file_id: FileId

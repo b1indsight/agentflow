@@ -38,7 +38,7 @@ assert second != first and second.read_text() == first.read_text() == "v1"
 [Worker 存储](../architecture/worker-storage.md)在 worker root 下新增与 workspaces 平级的 files/shared 和 files/received，按 Flow、Attempt 和随机文件 ID 隔离。目录权限 0700，文件权限 0600。Worker 文件服务负责文件和本地 SQLite 索引，保留原归属、类型、大小和文件身份。写入完整后才发布句柄，失败或中断只清理由本次操作创建且确定未发布的临时件。持久目录不计入工作区回收预算，需另行关注磁盘增长。
 
 - `register_file(path) -> {file_ref}` 在有效绑定下读取最多 2 MiB 的普通文件并保存独立快照。同仓读取无需调用 share_file，因此注册时就保存。相同路径重新注册产生新引用。允许重新登记当前 Attempt 自己的接收件，不能借绝对路径登记任意本地文件。
-- `share_file(file_ref, target_flow_id, revoke=False)` 仍由 Controller 管理授权。新增引用在注册协议和 FileOwner 中标记为快照，旧记录默认沿用绑定校验。源 Worker 按句柄及原归属读取快照，不再打开旧工作区。
+- `share_file(file_ref, target_flow_id, revoke=False)` 仍由 Controller 管理授权。Controller 在新引用的 FileOwner 中标记快照，旧记录默认沿用绑定校验。源 Worker 按句柄及原归属读取快照，不再打开旧工作区。
 - `read_file(file_ref) -> {path, size_bytes}` 返回接收方专属绝对路径。Controller 在取件前和返回前复核目标分配、安装、仓库规则、跨仓授权及目标 Attempt。新快照允许源正常归档和绑定释放，仍核对原仓库、安装及源 Attempt，拒绝已替换轮次或缺失归属。撤销阻止后续读取，无法收回已交付的字节。接收端发布前复核活动分配。
 - 更新协议版本、MCP 提示和[跨 Worker 交付说明](cross-worker-file-delivery.md)。旧引用不追溯复制，已有 received 目录无法仅凭名称判断归属，升级时保护该目录及其内容，同一槽位的其他产物仍可参与回收。控制台私有句柄不转为共享引用。
 

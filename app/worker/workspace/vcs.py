@@ -652,10 +652,22 @@ async def ignored_files(directory: Path, relative: Path = Path(".")) -> set[Path
     """Only ignored untracked paths in the local Git index can be generated artifacts."""
     if not (directory / ".git").exists():
         return set()
+    # A linked worktree has its own index outside .git. Git treats absence as
+    # an empty index, which would classify tracked outputs as untracked.
+    code, location, _ = await _run(
+        *_git_args("rev-parse", "--path-format=absolute", "--git-path", "index"), cwd=directory,
+    )
+    index = Path(location.removesuffix("\n"))
+    if code or not index.is_absolute() or not index.is_file() or index.is_symlink():
+        return set()
+    before = index.stat()
     code, output, _ = await _run(
         *_git_args("--literal-pathspecs", "ls-files", "--others", "--ignored", "--exclude-standard",
                    "-z", "--", str(relative)), cwd=directory,
     )
     if code or "\ufffd" in output:
         raise VcsVerificationError("workspace", "cannot verify ignored files")
+    after = index.stat()
+    if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
+        return set()
     return {Path(name) for name in output.split("\0") if name}

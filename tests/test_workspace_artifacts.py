@@ -1,11 +1,17 @@
 """Selective reclamation after release, across Worker restarts and slot reuse."""
 
 import os
+from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.worker.workspace import artifacts
+from app.contracts.protocol.common import message_header
+from app.contracts.protocol.messages import ReleasedWorkspaces
+from app.worker.transport.state import WorkerStateCallbacks
+from app.worker.workspace import artifacts, workspaces
 from app.worker.workspace.workspaces import RepositoryWorkspaces
+from tests.test_vcs import _git
 from tests.test_worker_workspaces import acquire, seeded_pool
 
 
@@ -54,3 +60,72 @@ async def test_reclaim_released_artifacts_by_priority_and_last_use(tmp_path, old
     (build / "new.o").write_bytes(b"current")
     await restarted.reclaim(bindings[:2], 0, lambda _: True)
     assert (build / "new.o").exists()
+
+
+async def test_missing_worktree_index_protects_tracked_outputs(tmp_path):
+    # Without its index Git reports even tracked outputs as ignored and untracked.
+    _, _, _, pool = seeded_pool(tmp_path)
+    binding = await acquire(pool, 1)
+    directory = (await pool.get(binding)).path
+    report = directory / ".coverage"
+    report.write_text("tracked")
+    _git("add", ".coverage", cwd=directory)
+    _git("commit", "-m", "track report", cwd=directory)
+    report.write_text("local edits")
+    (directory / ".gitignore").write_text(".coverage\n")
+    index = _git("rev-parse", "--path-format=absolute", "--git-path", "index", cwd=directory)
+    Path(index).unlink()
+    await pool.reclaim([binding], 0, lambda _: True)
+    assert report.read_text() == "local edits"
+
+
+async def test_missing_slot_does_not_block_mixed_directory(tmp_path, monkeypatch):
+    _, _, _, pool = seeded_pool(tmp_path)
+    first, second = await acquire(pool, 1), await acquire(pool, 2)
+    missing = (await pool.get(first)).path
+    directory = (await pool.get(second)).path
+    missing.rename(missing.with_suffix(".detached"))
+    (directory / ".gitignore").write_text("build/\n")
+    build = directory / "build"
+    build.mkdir()
+    for name in ("one.o", "two.o", "source.c"):
+        (build / name).touch()
+    queries = AsyncMock(wraps=workspaces.ignored_files)
+    monkeypatch.setattr(workspaces, "ignored_files", queries)
+    await pool.reclaim([first, second], 0, lambda _: True)
+    assert list(build.iterdir()) == [build / "source.c"]
+    assert {call.args[1] for call in queries.await_args_list if len(call.args) == 2} == {
+        Path("build/one.o"), Path("build/two.o"),
+    }
+
+
+async def test_rescan_after_active_checkout_grows(tmp_path, monkeypatch):
+    root, _, _, pool = seeded_pool(tmp_path)
+    released, active = await acquire(pool, 1), await acquire(pool, 2)
+    directory = (await pool.get(released)).path
+    other = (await pool.get(active)).path
+    (directory / ".gitignore").write_text(".coverage\n")
+    output = directory / ".coverage"
+    output.write_bytes(b"cached")
+    budget = sum(artifacts.scan(root, path, None, set())[0] for path in (directory, other)) + 1024
+    runtime = Mock(workspaces=pool, settings=Mock(execute=True, worker_workspace_budget_bytes=budget))
+    runtime.workspace_idle.return_value = True
+    callbacks = WorkerStateCallbacks(worker_id="worker", session=Mock(epoch="epoch"), runtime=runtime,
+                                     on_ready=Mock(), inference=None, inference_callbacks=Mock())
+    callbacks.ready = True
+    frame = ReleasedWorkspaces(**message_header("epoch"), control="released", payload=[],
+                               bindings=[released], complete=True)
+    clock = Mock(return_value=1000.0)
+    monkeypatch.setattr("app.worker.transport.state.monotonic", clock)
+    await callbacks.on_message(frame)
+    first = callbacks._cleanup
+    await first
+    assert output.exists()
+    (other / "large").write_bytes(bytes(4096))
+    clock.return_value += 299
+    await callbacks.on_message(frame)
+    assert callbacks._cleanup is first
+    clock.return_value += 1
+    await callbacks.on_message(frame)
+    await callbacks._cleanup
+    assert not output.exists()

@@ -258,26 +258,36 @@ class WorkerFileService:
             record_access(self._root, access.binding, path, identity.device, identity.inode)
         return self._publish(access, "shared", content)[0]
 
-    def requires_session(self, path: Path) -> bool:
-        """Bind history links into managed checkouts to the original session directory."""
-        if not path.is_absolute():
-            return True
+    def _worker_entries(self, path: Path) -> set[str]:
+        """Identify top-level entries even when resolve() retains alternate casing."""
+        entries = set()
         try:
-            workspaces = (self._root / "workspaces").resolve()
-            return path.is_relative_to(workspaces) or path.resolve().is_relative_to(workspaces)
+            for candidate in (path.absolute(), path.resolve()):
+                for part in (candidate, *candidate.parents):
+                    try:
+                        if part.parent == self._root or part.parent.samefile(self._root):
+                            entries.add(part.name.casefold())
+                            break
+                    except FileNotFoundError:
+                        continue
         except (OSError, ValueError, RuntimeError):
             raise FileFailure("file_not_found") from None
+        return entries
+
+    def requires_session(self, path: Path) -> bool:
+        """Bind history links into managed checkouts to the original session directory."""
+        return not path.is_absolute() or "workspaces" in self._worker_entries(path)
 
     def _check_console(self, path: Path) -> None:
+        private = {"files", "worker.sqlite3", "worker.sqlite3-wal", "worker.sqlite3-shm",
+                   "worker.sqlite3-journal", "repos", "inference"}
+        if ".." in path.parts or private.intersection(self._worker_entries(path)):
+            raise FileFailure("file_not_found")
         policy = RestrictedFileSystem((
             PathRule("absolute", PurePosixPath("/"), "read"),
-            *(PathRule("workspace", PurePosixPath(name), "deny") for name in (
-                "files", "worker.sqlite3", "worker.sqlite3-wal", "worker.sqlite3-shm", "worker.sqlite3-journal",
-                "repos", "inference",
-            )),
+            *(PathRule("workspace", PurePosixPath(name), "deny") for name in private),
         ))
-        absolute = PurePosixPath(path.absolute())
-        if ".." in absolute.parts or resolve_file_access(policy, absolute, workspace=PurePosixPath(self._root)) == "deny":
+        if resolve_file_access(policy, PurePosixPath(path.absolute()), workspace=PurePosixPath(self._root)) == "deny":
             raise FileFailure("file_not_found")
 
     def _register_console(self, source: Path | dict[str, JsonValue], backend: str) -> str:

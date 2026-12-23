@@ -76,6 +76,7 @@ async def test_file_service_rejects_missing_agent_identity_and_crossed_scopes(fi
     identity = ExecutionIdentity(job_id=1, assignment_token="stale")
     registration = RegisterFileCall(**call_header(), method="flow.register_file",
                                     arguments=identity, file_id=link.file_id)
+    assert "snapshot" not in registration.model_dump()
     read = ReadFileCall(**call_header(), method="flow.read_file", arguments=identity, file_ref=link.link_id)
     share = ShareFileCall(**call_header(), method="flow.share_file", arguments=identity,
                           query=ShareFile(file_ref=link.link_id, target_flow_id=2))

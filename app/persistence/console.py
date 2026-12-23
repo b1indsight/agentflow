@@ -467,6 +467,11 @@ class FileOwner(BaseModel):
     attempt_id: int
     binding: WorkspaceBinding
 
+    def same_assignment(self, other: "FileOwner") -> bool:
+        """Storage format does not change who may grant or revoke a reference."""
+        return (self.binding == other.binding and self.installation_id == other.installation_id
+                and self.attempt_id == other.attempt_id)
+
 
 class FileLink(BaseModel):
     owner: FileOwner | None = None

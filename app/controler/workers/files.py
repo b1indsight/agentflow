@@ -72,11 +72,11 @@ class FileService(BoundedQueryBroker[FileFailure]):
             raise FileFailure("file_not_found") from None
 
     @staticmethod
-    def _owner(flow: Flow, job: Job, installation: int, *, snapshot: bool) -> FileOwner:
+    def _owner(flow: Flow, job: Job, installation: int) -> FileOwner:
         assert job.workspace and job.generation
         binding = WorkspaceBinding(workspace=job.workspace, generation=job.generation,
                                    repository=flow.repo, flow_id=flow.id)
-        return FileOwner(snapshot=snapshot, binding=binding, installation_id=installation,
+        return FileOwner(snapshot=True, binding=binding, installation_id=installation,
                          attempt_id=flow.required_attempt_id)
 
     async def register(self, peer: FileCaller, call: FileRegister | RegisterFileCall) -> FileLink:
@@ -87,7 +87,7 @@ class FileService(BoundedQueryBroker[FileFailure]):
         owner = None
         if isinstance(call, RegisterFileCall):
             with self._database.transaction() as tx:
-                owner = self._owner(*self._workspace(tx, peer, call), snapshot=call.snapshot)
+                owner = self._owner(*self._workspace(tx, peer, call))
                 link = FileLinkStore(tx).register(peer.worker_id, call.file_id, owner)
         else:
             link = FileLinkStore(self._database).register(peer.worker_id, call.file_id)
@@ -109,7 +109,7 @@ class FileService(BoundedQueryBroker[FileFailure]):
             store = FileLinkStore(tx)
             link = store.get(query.file_ref)
             if (not link or link.worker_id != peer.worker_id or link.owner is None
-                    or link.owner != self._owner(source, job, installation, snapshot=link.owner.snapshot)):
+                    or not link.owner.same_assignment(self._owner(source, job, installation))):
                 raise FileFailure("file_not_found")
             if query.revoke:
                 store.revoke(link.link_id, target_id)
