@@ -8,7 +8,7 @@
 
 ## 判断首次启动卡在哪里
 
-有启动依赖时，先等上游成功并通过基线验证。提交“在 Linux x86_64 上使用 CUDA 训练，至少需要 12 GiB 显存”。当集群具备推理和资源上报能力时，`assessing_resources` 表示还在评估。等待期间重启调度服务，同一个 INITIAL 应只关联一个需求推理任务，结果落库后自动继续选机。查看 `scheduling.tier`、`degraded` 和 `scores`。若只有 macOS 和无 GPU 的 Linux 机器，Flow 应等待。接入一台符合平台要求且只剩 4 GiB 显存的 CUDA 机器，它也可领取。任务中的资源数值仅供估计等级，不保证下限。再提交一个同等级 Flow。若预留后余量不足，应看到 `resources_pending`。收到覆盖前一次执行且有可用资源的快照后，第二个 Flow 可领取。若任务来自 Issue，评估开始后编辑正文，确认 ASK 和编码仍使用评估时的内容。见[多机调度测试](../../tests/test_resource_placement.py)。
+有启动依赖时，先等上游成功并通过基线验证。提交“在 Linux x86_64 上使用 CUDA 训练，至少需要 12 GiB 显存”。当集群具备推理和资源上报能力时，`assessing_resources` 表示还在评估。等待期间重启调度服务，同一个 INITIAL 应只关联一个需求推理任务，结果落库后自动继续选机。查看 `scheduling.tier`、`degraded` 和 `scores`。若只有 macOS 和无 GPU 的 Linux 机器，Flow 应等待。接入一台符合平台要求且只剩 4 GiB 显存的 CUDA 机器，它也可领取。任务中的资源数值仅供估计等级，不保证下限。再提交一个同等级 Flow。若预留后余量不足，应看到 `resources_pending`。收到覆盖前一次执行且有可用资源的快照后，第二个 Flow 可领取。若推理误判导致排队，可在首次绑定前点击「重试」，确认重新读取任务并生成新评估，评估期间不能重复提交。若任务来自 Issue，在不手动重试的情况下，评估开始后编辑正文，确认 ASK 和编码仍使用评估时的内容。见[多机调度测试](../../tests/test_resource_placement.py)。
 
 创建后查看 Flow 详情或 `search_flows`。有 `start_wait` 时先核对上游和基线。放行后，`scheduling.state` 为 `ready` 表示有可领取的工作区，`waiting` 表示暂时等待，`unschedulable` 表示需要恢复或修改配置。没有待调度作业时该字段为空。按[双仓库示例](../plan/worker-concurrency-and-workspace-quotas.md)验证一个仓库满额时另一个仍可执行。见[领取测试](../../tests/test_workspace_claims.py)。
 

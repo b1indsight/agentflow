@@ -1357,7 +1357,9 @@ function DetailPanel({
                                   <p>{freshFlow.next_condition}</p>
                                 </div>
                                 <div className="round-actions">
-                                  {flow.lifecycle === "blocked" && (
+                                  {(flow.lifecycle === "blocked" ||
+                                    (flow.lifecycle === "queued" &&
+                                      freshFlow.scheduling?.can_reassess)) && (
                                     <Button
                                       className="btn"
                                       disabled={pending !== null}

@@ -242,12 +242,12 @@ def test_gpu_choice_and_tier_scoring(gpu, reason):
         }
     )
     cpu = machine(0).model_copy(update={"gpus": []})
-    assert resource_fit(demand, cpu, now, now, [])[1] == reason
+    assert resource_fit(demand, cpu, now, now)[1] == reason
     metal = cpu.model_copy(update={"gpus": [GPU(backend="metal")]})
-    assert resource_fit(demand, metal, now, now, [])[1] == (
+    assert resource_fit(demand, metal, now, now)[1] == (
         "gpu_unavailable" if gpu == "cuda" else None
     )
-    assert resource_fit(demand, machine(4), now, now, []) == (100 if gpu == "any" else 81.25, None)
+    assert resource_fit(demand, machine(4), now, now) == (100 if gpu == "any" else 81.25, None)
 
 
 def test_numeric_minima_are_not_inference_options():
@@ -342,3 +342,88 @@ def test_cuda_mask_uses_driver_order_and_only_visible_memory(monkeypatch):
 
     monkeypatch.setattr(resources, "_query", query)
     assert resources._devices() == [GPU(backend="cuda", vram_bytes=8 * GiB, free_vram_bytes=4 * GiB)]
+
+
+def test_zero_headroom_waits_but_partial_capacity_scores():
+    from app.domain.resources import DEFAULT_DEMAND
+
+    now = datetime.now(UTC)
+    for field in ("available_cores", "available_ram_bytes", "free_disk_bytes"):
+        empty = machine(4).model_copy(update={field: 0})
+        assert resource_fit(DEFAULT_DEMAND, empty, now, now)[1] == "resources_pending"
+    assert resource_fit(DEFAULT_DEMAND, machine(4, 2), now, now) == (83.333, None)
+
+
+async def test_retry_unbound_flow_reassesses_once(store, service, monkeypatch):
+    flow = service.create_flow("owner/repo", None, 42, task_content="CUDA documentation")
+    connect(store, "a")
+    provision(store, "a")
+    store.workers.report_resources("a", "epoch", machine(0).model_copy(update={"gpus": []}))
+    store.workers.worker_ready("a", "epoch", InferenceCapability(adapter_version="mock"))
+    placement = PlacementService(store.database, RecordingGitHub(), ServerSettings(database_url="test"))
+    calls = []
+
+    async def infer(self, task):
+        calls.append(task.request_id)
+        gpu = "cuda" if len(calls) == 1 else "any"
+        return InferenceOutput(
+            request_id=task.request_id, request_digest=task.digest, adapter_version="mock",
+            text='{"tier":"small","evidence":["CUDA"],"hard_constraints":{"gpu_backend":"' + gpu + '"}}',
+        )
+
+    monkeypatch.setattr(JobInference, "infer", infer)
+    await placement.scan()
+    assert store.assignments.assign_job("a", "early", "epoch") is None
+    assert store.assignments.scheduling_status([flow.id])[flow.id].summary.can_reassess
+    assert service.retry(flow)
+    assert not service.retry(flow)
+    await placement.scan()
+    assert len(set(calls)) == 2
+    assert store.assignments.assign_job("a", "placed", "epoch").flow_id == flow.id
+    assert not service.retry(flow)
+
+
+def test_container_uses_quota_and_cgroup_usage(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from app.worker import resources
+
+    (tmp_path / "cpu.max").write_text("400000 100000")
+    (tmp_path / "memory.max").write_text(str(8 * GiB))
+    (tmp_path / "memory.current").write_text(str(3 * GiB))
+    stat = tmp_path / "cpu.stat"
+    stat.write_text("usage_usec 100000")
+    monkeypatch.setattr(resources, "CGROUP", tmp_path, raising=False)
+    monkeypatch.setattr(resources.psutil, "cpu_count", lambda: 64)
+    monkeypatch.setattr(resources.os, "sched_getaffinity", lambda _: set(range(64)), raising=False)
+    monkeypatch.setattr(resources, "_devices", list)
+    monkeypatch.setattr(resources.psutil, "cpu_percent", lambda interval: 0)
+    monkeypatch.setattr(resources.psutil, "virtual_memory", lambda: SimpleNamespace(total=64 * GiB, available=32 * GiB))
+    with monkeypatch.context() as clock:
+        ticks = iter([0.0, 0.1])
+        clock.setattr(resources, "monotonic", lambda: next(ticks), raising=False)
+        clock.setattr(resources, "sleep", lambda _: stat.write_text("usage_usec 400000"), raising=False)
+        snapshot = resources.sample(tmp_path)
+    assert snapshot.cpu_cores == 4 and snapshot.available_cores == pytest.approx(1)
+    assert snapshot.ram_bytes == 8 * GiB and snapshot.available_ram_bytes == 5 * GiB
+
+
+def test_one_reservation_calculation_per_worker_per_scan(store, service, monkeypatch):
+    from unittest.mock import Mock
+
+    from app.persistence import assignments
+
+    connect(store, "a", limit=3)
+    for index in range(3):
+        provision(store, "a", index)
+        service.create_flow("owner/repo", None, index + 1, task_content="build")
+    store.workers.report_resources("a", "epoch", machine(0))
+    assert store.assignments.assign_job("a", "first", "epoch")
+    identify = Mock(wraps=assignments.execution_call_id)
+    monkeypatch.setattr(assignments, "execution_call_id", identify)
+    ids = store.database.all("SELECT flow_id FROM jobs WHERE state='queued'")
+    for count in (1, 2):
+        statuses = store.assignments.scheduling_status([row["flow_id"] for row in ids])
+        assert len(statuses) == 2
+        assert all(status.summary.scores == [100] for status in statuses.values())
+        assert identify.call_count == count

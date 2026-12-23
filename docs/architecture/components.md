@@ -252,4 +252,4 @@ Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.
 
 没有在线 JSON 推理能力时使用中档，纯旧版集群沿用原领取顺序。推理失败也按中档降级，无法保证识别自然语言中的约束。已绑定的 ASK、编码和续跑不重新选机。
 
-[采集器](../../app/worker/resources.py) 通过 Register 和空闲期也会发送的 Inventory 上报执行环境。先升级控制端，再升级 Worker。WorkerStore 按连接代次更新快照。[领域策略](../../app/domain/resources.py) 按系统、架构和 GPU 枚举过滤候选，用 45 秒内的余量按等级目标打分。要求 GPU 时需有新鲜的设备信息。数值低于目标仍可领取。AssignmentStore 复用调度状态查询筛选当前能领取的机器，在 Worker、Flow 和 Job 锁内复查排名并记录分数。Worker 在采样前记录活跃执行调用 ID。仍在执行且快照未覆盖的任务按等级预留，扣除后不足则等待下次同步。CUDA 设置可见范围时由独立进程查询驱动，按 UUID 匹配显存。该预算不限制进程实际使用量。
+[采集器](../../app/worker/resources.py) 通过 Register 和空闲期也会发送的 Inventory 上报执行环境。先升级控制端，再升级 Worker。WorkerStore 按连接代次更新快照。[领域策略](../../app/domain/resources.py) 按系统、架构和 GPU 枚举过滤候选，用 45 秒内的余量按等级目标打分。要求 GPU 时需有新鲜的设备信息。所需资源实测为零时等待，正余量低于目标按比例降分。每次调度查询只解析一次各 Worker 快照并汇总预留，领取复查重新计算。Linux cgroup v2 下按 CPU 配额和使用量增量计算可用核数，按内存限额和当前用量计算余量。AssignmentStore 复用调度状态查询筛选当前能领取的机器，在 Worker、Flow 和 Job 锁内复查排名并记录分数。Worker 在采样前记录活跃执行调用 ID。仍在执行且快照未覆盖的任务按等级预留，扣除后不足则等待下次同步。CUDA 设置可见范围时由独立进程查询驱动，按 UUID 匹配显存。该预算不限制进程实际使用量。

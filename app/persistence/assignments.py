@@ -148,13 +148,17 @@ WITH pending AS (
 ), next_job AS (
     SELECT DISTINCT ON (flow_id) * FROM pending
     ORDER BY flow_id,(job_wait IS NOT NULL),created_at,job_id
-)
-SELECT a.flow_id,a.job_id,a.job_wait,a.demand,a.degraded,a.assessing,owner.resources,owner.resources_at,
+), owners AS MATERIALIZED (
+    SELECT owner.*,
        ARRAY(SELECT jsonb_build_array(active.id,active.assignment_token,initial.demand)
              FROM workers busy JOIN jobs active ON active.id=busy.current_job_id
              JOIN jobs initial ON initial.attempt_id=active.attempt_id AND initial.kind='initial'
              WHERE busy.worker_id=owner.worker_id AND initial.assigned_worker_id=owner.worker_id
-               AND initial.placed_at IS NOT NULL) AS reservations,
+               AND initial.placed_at IS NOT NULL) AS reservations
+    FROM workers owner WHERE owner.repository IS NULL
+)
+SELECT a.flow_id,a.job_id,a.job_wait,a.demand,a.degraded,a.assessing,owner.resources,owner.resources_at,
+       owner.reservations,
        owner.worker_id,owner.status AS connection,
        owner.inventory_epoch IS NOT DISTINCT FROM owner.connection_epoch AS inventory_ready,
        owner.repo_workspace_limit AS repo_limit, bound.flow_id IS NOT NULL AS bound,
@@ -163,8 +167,7 @@ SELECT a.flow_id,a.job_id,a.job_wait,a.demand,a.degraded,a.assessing,owner.resou
        owner.execution_limit, {_EXECUTION_USED} AS execution_used, counts.*
 FROM next_job a
 LEFT JOIN flow_executions bound ON bound.flow_id=a.flow_id AND bound.released_at IS NULL
-LEFT JOIN workers owner ON owner.repository IS NULL
-    AND (bound.flow_id IS NULL OR bound.worker_id=owner.worker_id)
+LEFT JOIN owners owner ON bound.flow_id IS NULL OR bound.worker_id=owner.worker_id
 CROSS JOIN LATERAL (
     SELECT count(*) FILTER (WHERE slot.inventory_epoch=owner.connection_epoch) AS inventory,
            count(*) FILTER (WHERE {CHARGED_SLOT_SQL}) AS charged,
@@ -234,6 +237,7 @@ class SchedulingStatus:
     candidates: list[WorkerCapacity]
     tier: str | None = None
     degraded: bool = False
+    can_reassess: bool = False
 
     def permits(self, worker_id: str) -> WorkerCapacity | None:
         if self.job_wait:
@@ -255,7 +259,7 @@ class SchedulingStatus:
         if self.tier:
             scores = [w.score for w in self.candidates if w.score is not None and w.reason is None]
             return result.model_copy(update={
-                "tier": self.tier, "degraded": self.degraded, "scores": sorted(scores, reverse=True),
+                "tier": self.tier, "degraded": self.degraded, "can_reassess": self.can_reassess, "scores": sorted(scores, reverse=True),
             })
         return result
 
@@ -340,6 +344,17 @@ class AssignmentStore(Repository):
                 terminal = Failed(job_id=current.id, assignment_token="control", error=retry.reason)
                 JobStore(tx).record_control_result(current, terminal, retry.reason)
 
+    def retire_assessed_initial(self, flow: Flow) -> Job | None:
+        """Supersede only a completed placement decision under the workflow lock."""
+        return self._db.one(
+            "UPDATE jobs SET state='failed',last_error='Placement reassessment requested',updated_at=%s"
+            " WHERE flow_id=%s AND attempt_id=%s AND kind='initial' AND state='queued'"
+            " AND demand IS NOT NULL AND placed_at IS NULL"
+            " AND NOT EXISTS (SELECT FROM flow_executions b WHERE b.flow_id=jobs.flow_id"
+            " AND b.released_at IS NULL) RETURNING *",
+            (self._db.now(), flow.id, flow.required_attempt_id), model=Job,
+        )
+
     def freeze_assessment(self, initial: Job, content: str) -> bool:
         return self._db.exec(
             "UPDATE jobs SET assessment=%s,prepare_failures=0,prepare_first_failed_at=NULL,"
@@ -378,6 +393,7 @@ class AssignmentStore(Repository):
             return {}
         now = self._db.now()
         rows = self._db.all(_SCHEDULING_SQL, (now, flow_ids))
+        budgets: dict[str, tuple[ResourceSnapshot, tuple[int, ...]]] = {}
         statuses: dict[int, SchedulingStatus] = {}
         for row in rows:
             flow_id, job_id = row.pop("flow_id"), row.pop("job_id")
@@ -395,15 +411,21 @@ class AssignmentStore(Repository):
                 elif demand or snapshot:
                     requirement = _stored_demand(demand)
                     tier = requirement.tier
-                    observation = ResourceSnapshot.model_validate(snapshot) if snapshot else None
-                    observed = set(observation.observed_executions) if observation else set()
-                    pending = [
-                        _stored_demand(budget) for active_id, token, budget in reservations
-                        if not token or execution_call_id(active_id, token) not in observed
-                    ]
-                    score, reason = resource_fit(requirement, observation, received, now, pending)
+                    worker = row["worker_id"]
+                    if snapshot and worker not in budgets:
+                        observation = ResourceSnapshot.model_validate(snapshot)
+                        observed = set(observation.observed_executions)
+                        pending = [
+                            _stored_demand(budget).targets() for active_id, token, budget in reservations
+                            if not token or execution_call_id(active_id, token) not in observed
+                        ]
+                        budgets[worker] = observation, tuple(map(sum, zip(*pending, strict=True)))
+                    sample, reserved = budgets.get(worker, (None, ()))
+                    score, reason = resource_fit(requirement, sample, received, now, reserved)
                     row.update(score=score if snapshot else None, resource_reason=reason)
-            status = statuses.setdefault(flow_id, SchedulingStatus(flow_id, job_id, now, wait, [], tier, degraded))
+            status = statuses.setdefault(flow_id, SchedulingStatus(
+                flow_id, job_id, now, wait, [], tier, degraded, bool(demand and not row["bound"]),
+            ))
             if tier and status.tier is None:
                 status = statuses[flow_id] = replace(status, tier=tier)
             if row["worker_id"] is not None:

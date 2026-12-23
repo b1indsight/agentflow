@@ -197,6 +197,7 @@ class StartWait(ConsoleModel):
 
 
 class Scheduling(ConsoleModel):
+    can_reassess: bool = Field(default=False, exclude_if=lambda v: not v)
     degraded: bool | None = Field(default=None, exclude_if=lambda v: v is None)
     tier: str | None = Field(default=None, exclude_if=lambda v: v is None)
     scores: list[float] | None = Field(default=None, exclude_if=lambda v: v is None)

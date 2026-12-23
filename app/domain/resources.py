@@ -82,7 +82,7 @@ def resource_fit(
     snapshot: ResourceSnapshot | None,
     received: datetime | None,
     now: datetime,
-    reservations: list[SchedulingDemand],
+    reserved: tuple[int, ...] = (),
 ) -> tuple[float, str | None]:
     """Filter explicit constraints before scoring headroom since the last sample."""
     h = demand.hard_constraints
@@ -108,10 +108,10 @@ def resource_fit(
         if not target:
             continue
         value = free[i] if fresh else None
-        remaining = max(0, (value or 0) - sum(r.targets()[i] for r in reservations))
-        if snapshot.observed_executions and (not fresh or value == 0):
+        remaining = max(0, (value or 0) - (reserved[i] if reserved else 0))
+        if value == 0 or (snapshot.observed_executions and not fresh):
             return 0, "resources_pending"
-        if reservations and remaining < target:
+        if reserved and remaining < target:
             return 0, "resources_pending"
         scores.append(min(1.0, remaining / target))
     return round(100 * sum(scores) / len(scores), 3), None
