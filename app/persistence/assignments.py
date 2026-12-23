@@ -474,12 +474,15 @@ class AssignmentStore(Repository):
         generation: int,
         *,
         flow: Flow | None = None,
-    ) -> Job:
-        """Commit ownership and the authorized-attempt count under the allocator's locks."""
+    ) -> Job | None:
+        """Commit the locked claim, returning None only for an expired inference."""
         if self._db._bound_connection is None:
             raise ValueError("claim requires a locked scheduling transaction")
         now = self._db.now()
         inference = job.inference
+        # Check the exact timestamp persisted as dispatch_authorized_at.
+        if inference is not None and now >= inference.deadline_at:
+            return None
         assigned = self._db.one(
             "UPDATE jobs SET state='running',assigned_worker_id=%s,assignment_token=%s,"
             " workspace=%s,generation=%s,"

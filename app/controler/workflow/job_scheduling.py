@@ -102,11 +102,6 @@ class JobSchedulingService:
             )
             chosen = choose_inference_worker(call, attempt, candidates, preferred_agent=flow_agent)
             if chosen is not None and chosen.worker_id == worker_id:
-                if call.deadline_at <= tx.now():
-                    inference.settle_inference(
-                        job, InferenceFailure(code="execution_timeout"), flow=flow
-                    )
-                    return None
                 assert job.attempt < MAX_INFERENCE_ATTEMPTS and chosen.inference is not None
                 agent = resolve_inference_backend(
                     chosen.coding_agent, chosen.allowed_coding_agents, flow_agent
@@ -125,7 +120,7 @@ class JobSchedulingService:
                         "next_attempt_at": None,
                     }
                 )
-                return assignments.claim_job(
+                claimed = assignments.claim_job(
                     job.model_copy(update={"inference": prepared}),
                     worker_id,
                     token,
@@ -134,6 +129,11 @@ class JobSchedulingService:
                     chosen.generation,
                     flow=flow,
                 )
+                if claimed is None:
+                    inference.settle_inference(
+                        job, InferenceFailure(code="execution_timeout"), flow=flow
+                    )
+                return claimed
         return None
 
     @staticmethod
