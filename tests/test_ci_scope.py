@@ -19,12 +19,17 @@ from tests.test_vcs import _git, _git_fixture
     (["app/contracts/console.py"], ""),
     (["app/controler/http/console.py"], ""),
     ([".github/workflows/ci.yml"], ""),
+    # Documentation alone skips builds, but must not hide changes to test inputs.
+    (["README.md", "CHANGELOG.md", "docs/guide/intro.md"], "docs"),
+    (["README.md", "tests/test_ci_scope.py"], "backend"),
+    (["docs/guide.md", "app/controler/web/App.tsx"], "frontend"),
+    (["tests/fixtures/live_flow/README.md"], "backend"),
     (["unknown"], ""),
     ([], ""),
     (None, ""),
 ])
 def test_ci_scope(tmp_path, paths, expected):
-    workflow = Path(__file__).parents[1] / ".github/workflows/ci.yml"
+    workflow = Path(__file__).parents[1] / ".github/workflows/scope.yml"
     jobs = yaml.safe_load(workflow.read_text())["jobs"]
     selector = next(step for step in jobs["scope"]["steps"] if step.get("id") == "paths")
     repo, _ = _git_fixture(tmp_path)
@@ -36,10 +41,18 @@ def test_ci_scope(tmp_path, paths, expected):
     _git("add", ".", cwd=repo)
     _git("commit", "--allow-empty", "-m", "test PR", cwd=repo)
     output = tmp_path / "output"
-    output.touch()
-    subprocess.run(
-        ["bash", "-e", "-c", selector["run"]], cwd=repo, check=True,
-        env={**os.environ, "BASE": base, "HEAD_SHA": "HEAD" if paths is not None else "missing",
-             "RUNNER_TEMP": str(tmp_path), "GITHUB_OUTPUT": str(output)},
-    )
-    assert output.read_text().strip().removeprefix("only=") == expected
+    for event in ("pull_request", "push"):
+        output.write_text("")
+        subprocess.run(
+            ["bash", "-e", "-c", selector["run"]], cwd=repo, check=True,
+            env={
+                **os.environ,
+                "GITHUB_EVENT_NAME": event,
+                "BASE": base,
+                "HEAD_SHA": "HEAD" if paths is not None else "missing",
+                "RUNNER_TEMP": str(tmp_path),
+                "GITHUB_OUTPUT": str(output),
+            },
+        )
+        result = expected if event == "pull_request" or expected == "docs" else ""
+        assert output.read_text().strip().removeprefix("only=") == result

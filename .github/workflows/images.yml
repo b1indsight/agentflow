@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+    # A successful main run must always have images for the update checker.
+    paths-ignore: ['docs/**', 'README.md', 'CHANGELOG.md']
   workflow_dispatch:
     inputs:
       publish:
@@ -16,8 +18,16 @@ concurrency:
   group: images-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  scope:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/scope.yml
+
   build:
-    if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && !inputs.publish)
+    needs: scope
+    if: >-
+      !cancelled() &&
+      ((github.event_name == 'pull_request' && (needs.scope.result != 'success' || needs.scope.outputs.only != 'docs')) ||
+       (github.event_name == 'workflow_dispatch' && !inputs.publish))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:

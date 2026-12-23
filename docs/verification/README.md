@@ -10,7 +10,9 @@ docker compose up -d postgres
 AGENTFLOW_TEST_DATABASE_URL=postgresql://agentflow:agentflow@127.0.0.1:5432/agentflow uv run pytest
 ```
 
-未设置 `AGENTFLOW_TEST_DATABASE_URL` 时，数据库用例会跳过。本地 pytest 默认运行全量；[CI](../../.github/workflows/ci.yml) 分片运行 pytest，用 testmon 缓存选择受影响的测试。缓存失效或手动触发时运行全量；包边界和已安装 Worker CLI 的检查不依赖 testmon 选例。
+未设置 `AGENTFLOW_TEST_DATABASE_URL` 时，数据库用例会跳过。本地 pytest 默认运行全量；[CI](../../.github/workflows/ci.yml) 将 pytest 按模块分成四片并行运行，用 testmon 缓存选择受影响的测试。缓存失效或手动触发时运行全量；路径判断、包边界、已安装 Worker CLI 和进程重连检查在独立任务中运行，不依赖 testmon 选例。
+
+[路径判断](../../.github/workflows/scope.yml)只把 `docs/**`、根目录 `README.md` 和 `CHANGELOG.md` 视作文档。纯文档 PR 只做路径判断，合入 main 后跳过测试、打包和镜像发布。混合 PR 按非文档路径选择前后端检查，main 上的混合推送保留全部检查。路径不可用时运行全部检查。可用 [路径测试](../../tests/test_ci_scope.py) 验证两类事件。手动运行和版本标签不受文档过滤影响。
 
 ## 构建带控制台的发行包
 

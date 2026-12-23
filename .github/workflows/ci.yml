@@ -19,50 +19,11 @@ env:
 
 jobs:
   scope:
-    name: Detect changed paths
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      only: ${{ steps.paths.outputs.only }}
-    steps:
-      - name: Check out PR history
-        if: github.event_name == 'pull_request'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 3
-        continue-on-error: true
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      # Only skip a suite when every path belongs to the other side.
-      # Empty output (including unavailable history) keeps all checks enabled.
-      - id: paths
-        if: github.event_name == 'pull_request'
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          paths="$RUNNER_TEMP/changed-paths"
-          if ! git diff --no-renames --name-only -z "$BASE...$HEAD_SHA" -- > "$paths"; then
-            echo "::warning::Cannot determine changed paths, running all checks"
-            exit 0
-          fi
-          only=""
-          while IFS= read -r -d '' path; do
-            case "$path" in
-              app/controler/web/*.py|app/controler/web/*.pyi) exit 0 ;;
-              app/controler/web/*) side=frontend ;;
-              app/worker/*|app/persistence/*|app/github/*|app/telemetry/*|tests/*) side=backend ;;
-              *) exit 0 ;;
-            esac
-            if [[ -n "$only" && "$only" != "$side" ]]; then exit 0; fi
-            only=$side
-          done < "$paths"
-          echo "only=$only" >> "$GITHUB_OUTPUT"
+    uses: ./.github/workflows/scope.yml
 
   frontend:
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.only != 'backend') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || (needs.scope.outputs.only != 'docs' && needs.scope.outputs.only != 'backend')) }}
     name: Frontend
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -93,7 +54,7 @@ jobs:
 
   checks:
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.only != 'frontend') }}
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || (needs.scope.outputs.only != 'docs' && needs.scope.outputs.only != 'frontend')) }}
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -133,6 +94,8 @@ jobs:
         run: uv run mypy app tests
 
   build:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.only != 'docs') }}
     name: Build
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -157,14 +120,14 @@ jobs:
 
   pytest:
     needs: scope
-    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.only != 'frontend') }}
-    name: pytest (${{ matrix.shard }}/2)
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || (needs.scope.outputs.only != 'docs' && needs.scope.outputs.only != 'frontend')) }}
+    name: ${{ matrix.shard == 'smoke' && 'Integration smoke' || format('pytest ({0}/4)', matrix.shard) }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4, smoke]
     services:
       postgres:
         image: postgres:17-alpine
@@ -194,15 +157,17 @@ jobs:
         run: uv sync --locked --dev
 
       - name: Cache pytest dependency data
+        if: matrix.shard != 'smoke'
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: .testmondata*
           # Do not reuse dependency data across changes to shared setup or external test inputs.
-          key: pytest-testmon-v1-${{ runner.os }}-py312-shard-${{ matrix.shard }}-of-2-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/workflows/ci.yml', '**/conftest.py', 'tests/fixtures/**', 'scripts/**', 'deploy/**', 'compose.yaml', 'Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: pytest-testmon-v1-${{ runner.os }}-py312-shard-${{ matrix.shard }}-of-4-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/workflows/ci.yml', '**/conftest.py', 'tests/fixtures/**', 'scripts/**', 'deploy/**', 'compose.yaml', 'Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            pytest-testmon-v1-${{ runner.os }}-py312-shard-${{ matrix.shard }}-of-2-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/workflows/ci.yml', '**/conftest.py', 'tests/fixtures/**', 'scripts/**', 'deploy/**', 'compose.yaml', 'Dockerfile') }}-
+            pytest-testmon-v1-${{ runner.os }}-py312-shard-${{ matrix.shard }}-of-4-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/workflows/ci.yml', '**/conftest.py', 'tests/fixtures/**', 'scripts/**', 'deploy/**', 'compose.yaml', 'Dockerfile') }}-
 
       - name: Run affected pytest tests
+        if: matrix.shard != 'smoke'
         run: |
           # Keep each test module and its fixtures together on one shard.
           test_files=()
@@ -210,7 +175,7 @@ jobs:
             test_files+=("$test_file")
           done < <(
             find tests -name 'test_*.py' ! -path tests/test_ci_scope.py ! -path tests/test_boundaries.py ! -path tests/test_worker_cli.py \
-              | LC_ALL=C sort | awk 'NR % 2 == ${{ matrix.shard }} % 2'
+              | LC_ALL=C sort | awk 'NR % 4 == ${{ matrix.shard }} % 4'
           )
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             uv run pytest --testmon --testmon-noselect "${test_files[@]}"
@@ -220,11 +185,11 @@ jobs:
 
       # Source inspection and isolated installed copies are invisible to runtime coverage.
       - name: Check CI scope, package boundaries and installed worker CLI
-        if: matrix.shard == 1
+        if: matrix.shard == 'smoke'
         run: uv run pytest --no-testmon tests/test_ci_scope.py tests/test_boundaries.py tests/test_worker_cli.py
 
       - name: Smoke control plane and remote worker processes
-        if: matrix.shard == 1
+        if: matrix.shard == 'smoke'
         env:
           AGENTFLOW_DATABASE_URL: postgresql://agentflow:agentflow@127.0.0.1:5432/agentflow_test
           # The process smoke makes no GitHub requests; these values exercise startup shape checks only.

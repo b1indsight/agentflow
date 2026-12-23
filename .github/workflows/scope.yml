@@ -1,0 +1,61 @@
+name: Change scope
+on:
+  workflow_call:
+    outputs:
+      only:
+        description: docs, frontend, backend or empty for all checks
+        value: ${{ jobs.scope.outputs.only }}
+permissions:
+  contents: read
+jobs:
+  scope:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      only: ${{ steps.paths.outputs.only }}
+    steps:
+      - name: Check out change history
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 3
+        continue-on-error: true
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      # Only code paths decide which suite a mixed PR needs.
+      # Empty output (including unavailable history) keeps all checks enabled.
+      - id: paths
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          paths="$RUNNER_TEMP/changed-paths"
+          range="$BASE...$HEAD_SHA"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then range="$BASE..$HEAD_SHA"; fi
+          if ! git diff --no-renames --name-only -z "$range" -- > "$paths"; then
+            echo "::warning::Cannot determine changed paths, running all checks"
+            exit 0
+          fi
+          only=""
+          docs=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              docs/*|README.md|CHANGELOG.md) docs=true; continue ;;
+              app/controler/web/*.py|app/controler/web/*.pyi) exit 0 ;;
+              app/controler/web/*) side=frontend ;;
+              app/worker/*|app/persistence/*|app/github/*|app/telemetry/*|tests/*) side=backend ;;
+              *) exit 0 ;;
+            esac
+            if [[ -n "$only" && "$only" != "$side" ]]; then exit 0; fi
+            only=$side
+          done < "$paths"
+          # Main still runs both suites whenever any non-documentation file changed.
+          if [[ -z "$only" && "$docs" == true ]]; then
+            only=docs
+          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            only=""
+          fi
+          echo "only=$only" >> "$GITHUB_OUTPUT"
