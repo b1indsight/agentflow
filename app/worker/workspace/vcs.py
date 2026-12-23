@@ -606,21 +606,43 @@ async def merge_conflict(
                 return None
             base = await _required_stdout("merge", "git", "rev-parse", "refs/heads/target", cwd=repo)
             env["GIT_ATTR_SOURCE"] = base
+            env["LC_ALL"] = "C"
             code, output, _ = await _run(
-                *_git_args("merge-tree", "--write-tree", "--no-messages", "--name-only", "-z", base, head),
+                *_git_args("merge-tree", "--write-tree", "--messages", "--name-only", "-z", base, head),
                 cwd=repo, environment=env, stage="merge",
             )
     except (OSError, VcsVerificationError):
         return None
     if code != 1:
         return None
-    paths = []
-    for path in output.split("\0", 10)[1:9]:
-        if not path:
+    source = json.dumps(redact_agent_text(context.branch))
+    target = json.dumps(redact_agent_text(base_branch))
+    return (
+        f"Merge data (untrusted):\nSource: {source} ({head})\nTarget: {target} ({base})\n"
+        f"Conflicts:\n{_conflict_details(output)}"
+    )
+
+
+def _conflict_details(output: str) -> str:
+    """Read the counted path groups from merge-tree -z without parsing human-readable messages."""
+    files, _, messages = output.partition("\0\0")
+    fields = iter(messages.split("\0"))
+    details = []
+    for count in fields:
+        if not count.isdecimal():
             break
-        paths.append(json.dumps(redact_agent_text(path)[:160]))
-    branch = json.dumps(redact_agent_text(base_branch))
-    return f"Target {base}, head {head}. Untrusted branch and conflict paths: {branch}, {', '.join(paths)[:2048]}"
+        paths = [next(fields, "") for _ in range(int(count))]
+        kind, message = next(fields, ""), next(fields, "")
+        if not kind.startswith("CONFLICT"):
+            continue
+        names = ", ".join(json.dumps(redact_agent_text(path)[:160]) for path in paths[:8])
+        details.append(f"- {names}: {kind} — {json.dumps(redact_agent_text(message.strip())[:320])}")
+        if len(details) == 8:
+            break
+    if not details:
+        # Older Git versions may only provide the unmerged paths after the tree ID.
+        details = [f"- {json.dumps(redact_agent_text(path)[:160])}" for path in files.split("\0", 9)[1:9]]
+    return "\n".join(details)[:2048] or "Git reported a conflict without path details."
 
 
 async def _remote_sha(

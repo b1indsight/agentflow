@@ -226,3 +226,16 @@ async def test_git_outcome_rejects_remote_reconfiguration(tmp_path: Path) -> Non
         await vcs.verify_vcs_outcome(context, VcsKind.GIT)
 
     assert error.value.stage == "push"
+
+
+def test_conflict_details_preserve_rename_groups_without_unmerged_files():
+    # Directory renames can report a conflict solely in the message section.
+    fields = [
+        "tree", "", "1", "clean.txt", "Auto-merging", "Auto-merging clean.txt",
+        "2", "old\nname", "new name", "CONFLICT (rename/delete)", "renamed on one side",
+        "1", "next", "CONFLICT (contents)", "both modified", "",
+    ]
+    assert vcs._conflict_details("\0".join(fields)).splitlines() == [
+        r'- "old\nname", "new name": CONFLICT (rename/delete) — "renamed on one side"',
+        '- "next": CONFLICT (contents) — "both modified"',
+    ]

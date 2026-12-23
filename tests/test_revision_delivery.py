@@ -195,8 +195,12 @@ async def test_revision_merge_conflict_resumes_once(revision_workspace, revision
         assert len(agent.calls) == 1
         return
     assert len(agent.calls) == 2
-    assert _git("rev-parse", "HEAD", cwd=target) in agent.calls[1][2]
-    assert "change.txt" in agent.calls[1][2]
+    prompt = agent.calls[1][2]
+    target_sha = _git("rev-parse", "HEAD", cwd=target)
+    assert f'Source: "flow/1" ({result.commit_sha})' in prompt
+    assert f'Target: "release" ({target_sha})' in prompt
+    assert '"change.txt": CONFLICT' in prompt and "add/add" in prompt
+    assert "Auto-merging" not in prompt
     assert (repo / "change.txt").read_text() == "revision\n"
 
 
