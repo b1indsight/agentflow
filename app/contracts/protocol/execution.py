@@ -148,20 +148,8 @@ class InitialTaskResult(CodingTaskResult):
     kind: Literal["initial"] = "initial"
 
 
-class MergeCheck(ProtocolModel):
-    """Local merge snapshot before any agent repair."""
-
-    head_sha: CommitSha
-    base_branch: str = Field(min_length=1, max_length=1024)
-    base_sha: CommitSha | None = None
-    status: Literal["clean", "conflict", "unavailable"]
-    detail: str = Field(default="", max_length=2048)
-
-
 class CodingResult(CodingTaskResult):
     """One worker-verified coding turn, identified by the enclosing assignment."""
-
-    merge_check: MergeCheck | None = Field(default=None, exclude_if=lambda value: value is None)
     session_id: str | None
     last_message: str
     exit_code: int

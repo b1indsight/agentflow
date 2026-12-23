@@ -173,7 +173,7 @@ async def test_missing_merge_target_preserves_delivery(revision_workspace):
     agent = RevisionAgent(repo, "push")
     result = await execute_revision(revision_workspace, task, agent)
     assert result.exit_code == 0 and len(agent.calls) == 1
-    assert result.merge_check.status == "unavailable" and result.merge_check.base_sha is None
+    assert "merge_check" not in result.model_dump()
 
 
 async def test_revision_merge_conflict_resumes_once(revision_workspace, revision_collaborator):
@@ -187,9 +187,16 @@ async def test_revision_merge_conflict_resumes_once(revision_workspace, revision
     task.base_branch = "release"
     agent = RevisionAgent(repo, "push")
     result = await execute_revision(revision_workspace, task, agent)
-    assert result.exit_code == 0 and result.merge_check.status == "conflict"
-    assert result.merge_check.base_sha == _git("rev-parse", "HEAD", cwd=target)
-    assert len(agent.calls) == 2 and "change.txt" in agent.calls[1][2]
+    assert result.exit_code == 0 and "merge_check" not in result.model_dump()
+    help_text = await asyncio.to_thread(
+        subprocess.run, ["git", "merge-tree", "-h"], capture_output=True, text=True, check=False,
+    )
+    if "--write-tree" not in help_text.stdout:
+        assert len(agent.calls) == 1
+        return
+    assert len(agent.calls) == 2
+    assert _git("rev-parse", "HEAD", cwd=target) in agent.calls[1][2]
+    assert "change.txt" in agent.calls[1][2]
     assert (repo / "change.txt").read_text() == "revision\n"
 
 
@@ -433,8 +440,11 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, behavior,
     binding = ExecutionState(root, task.flow_id).load().workspace
     assert (await pool.get(binding)).path == repo
     before = manifest_json(pool)
+    probe = AsyncMock(wraps=vcs.merge_conflict)
+    monkeypatch.setattr(vcs, "merge_conflict", probe)
     agent = RevisionAgent(repo, behavior)
     result = await execute_revision(revision_workspace, task, agent)
+    assert probe.await_count == int(behavior == "push")
     assert (result.exit_code == 0) is success
     assert manifest_json(pool) == before
     assert ExecutionState(root, 1).load().workspace == binding
@@ -447,7 +457,6 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, behavior,
     if success:
         assert result.commit_sha == result.remote_sha
         assert (result.commit_sha == task.previous_head_sha) is (behavior == "noop")
-        assert (result.merge_check.status if result.merge_check else None) == ("clean" if behavior == "push" else None)
         if behavior == "push":
             commit = _git("log", "-1", "--format=%an <%ae>%n%cn <%ce>%n%B", cwd=repo)
             assert commit.splitlines()[:2] == [
@@ -753,16 +762,10 @@ async def test_verified_partial_delivery_waits_without_rereview(revision_control
         deferred=[models.DeferredComment(**identity, reason="Need a decision")] if pending == "deferred" else [],
         input_request="What timeout?" if pending == "clarification" else None,
     )
-    result = verified_result(task, commit_sha="new", remote_sha="new", output=output, merge_check={
-        "head_sha": "a" * 40, "base_branch": "main", "base_sha": "b" * 40,
-        "status": "conflict", "detail": "change.txt",
-    })
+    result = verified_result(task, commit_sha="new", remote_sha="new", output=output)
     await apply_result(subject, job, result)
     await subject.results.apply(job.id)
     assert store.attempts.get_delivery(job.flow_id).head_sha == "new"
-    [check] = [item for item in ActivityStore(store.database).page(job.flow_id).items
-               if item.title == "本地合并检查"]
-    assert "change.txt" in check.body and "new 未重复检查" in check.body
     assert bool(github.review_requests) is (pending == "none")
     assert store.reviews.for_job(job).state.value == ("completed" if pending == "none" else "waiting")
     assert [(f.item_id, f.version) for f in store.reviews.pending(job.flow_id)] == (
@@ -817,8 +820,7 @@ async def test_revision_checks_real_jj_repository(revision_workspace, behavior):
         assert outcome.commit_sha == outcome.remote_sha
         assert (outcome.commit_sha == task.previous_head_sha) is (behavior == "noop")
         if behavior == "push":
-            check = await vcs.check_merge(context, outcome.commit_sha, task.base_branch)
-            assert check.status == "clean" and check.head_sha == outcome.commit_sha
+            assert await vcs.merge_conflict(context, outcome.commit_sha, task.base_branch, outcome.backend) is None
     else:
         with pytest.raises(VcsVerificationError):
             await verify_revision_outcome(context, models.VcsKind.JJ)

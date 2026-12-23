@@ -40,6 +40,7 @@ from app.domain.models import (
 )
 from app.worker.agents.base import CodingAgent
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
+from app.worker.execution.merge_check import JobMergeCheck
 from app.worker.state.execution import ExecutionState
 from app.worker.state.record import AgentInvocationRecord
 from app.worker.workspace.credentials import push_redactions, require_gh
@@ -401,8 +402,9 @@ class WorkerExecutor:
         schema_path = _write_output_schema(CodingOutput)
         run: CodingExecutionResult | None = None
         try:
+            merge_check = JobMergeCheck(task.base_branch)
             async with WorkerMCP(
-                tool_caller, vcs_context, base_branch=task.base_branch,
+                tool_caller, vcs_context, merge_check=merge_check if task.pr_number is None else None,
                 allow_open_pr=task.pr_number is None, allow_commands=task.purpose == "code",
             ) as mcp:
                 context = CodingExecutionContext(
@@ -448,8 +450,8 @@ class WorkerExecutor:
                     conflict = None
                     if (task.pr_number and task.purpose == "code" and result.exit_code == 0
                             and result.commit_sha and self.state.assignment is assignment):
-                        conflict = await mcp.merge_prompt(result.commit_sha, initial=False)
-                    result.merge_check = mcp.merge_check
+                        # prepare_pr_context verifies that Git and colocated jj share this remote.
+                        conflict = await merge_check.prompt(vcs_context, result.commit_sha, VcsKind.GIT)
                     # Verification awaits subprocesses; check authority before accepting or resuming.
                     if self.state.assignment is not assignment:
                         raise VcsVerificationError("binding", "assignment changed during completion checks")

@@ -153,13 +153,11 @@ async def test_open_pr_conflict_precedes_receipt_and_retry_checks_only_push(tmp_
     old, new = "a" * 40, "b" * 40
     outcomes = [VcsOutcome(VcsKind.GIT, "topic", sha, sha) for sha in (old, new)]
     monkeypatch.setattr(mcp, "verify_pushed_outcome", AsyncMock(side_effect=outcomes))
-    probe = AsyncMock(return_value=mcp.MergeCheck(
-        head_sha=old, base_sha="c" * 40, base_branch="main", status="conflict", detail="file.txt",
-    ))
-    monkeypatch.setattr(mcp, "check_merge", probe)
+    probe = AsyncMock(return_value="file.txt")
+    monkeypatch.setattr("app.worker.workspace.vcs.merge_conflict", probe)
     caller = SimpleNamespace(call_tool=AsyncMock(return_value=PreparedDelivery(head_sha=new, delivery_version=1)))
     context = VcsExecutionContext(tmp_path, "topic", "origin", None, None, None, None, None)
-    server = mcp.WorkerMCP(caller, context, base_branch="main")
+    server = mcp.WorkerMCP(caller, context, merge_check=mcp.JobMergeCheck("main"))
     request = {"method": "tools/call", "params": {
         "name": "open_pr", "arguments": {"title": "Implement", "body": "Done"},
     }}

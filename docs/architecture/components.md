@@ -175,7 +175,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 ## 本地合并检查
 
-编码执行器为每个任务创建一个 [WorkerMCP](../../app/worker/execution/mcp.py)，同一实例保留一次检查结果。首次交付在工具锁内、发送开 PR 请求前检查。已有 PR 在执行器验证推送后检查。[VCS 层](../../app/worker/workspace/vcs.py)在临时裸仓库中取目标分支并试合并。控制端冻结有效编码结果时，将可选的 `CodingResult.merge_check` 按任务写入 Flow 活动，保留代理原始输出。详见[验收过程](../feature-walkthroughs/first-delivery.md#查看本地合并检查)。
+[编码执行器](../../app/worker/execution/executor.py)为每个任务创建一次性[合并检查](../../app/worker/execution/merge_check.py)。首次交付在 open_pr 固定提交前调用，已有 PR 在执行器核验推送后调用。检查状态和冲突提示只留在 Worker 内，控制端沿用原交付协议。
 
 ## 4.7 Store（PostgreSQL）
 

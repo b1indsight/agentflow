@@ -442,22 +442,19 @@ async def test_uploaded_history_and_refresh_use_real_registered_files(
                     assert claim.cursor is None
                 await runtime.console.handle(claim)
             current = archive.page(flow.id, limit=50)
-            assert current.total == 54
-            next_page = archive.page(flow.id, snapshot=current.snapshot, cursor=current.next_cursor, limit=50)
-            items = current.items + next_page.items
-            assert sum(item.title == "本地合并检查" for item in items) == 1
-            history = [item.body for item in items if item.title != "本地合并检查"]
-            assert len(history) == 53
+            assert current.total == 53
             assert not runtime.console.store.claim()
             if not available:
-                assert history == [text] * 53
+                assert current.items[0].body == text
                 continue
-            rewritten = history[0]
+            rewritten = current.items[0].body
             assert rewritten.startswith("[报告](</api/files/")
             link_id = rewritten.removeprefix("[报告](</api/files/").removesuffix(">)").split("#")[0]
             assert rewritten.endswith("#name=%E6%8A%A5%E5%91%8A.md>)")
             assert len(link_id) == 32
             assert await runtime.files.read(link_id) == path.read_bytes()
-            assert history == [rewritten] * 53
+            assert all(item.body == rewritten for item in current.items)
+            assert archive.page(flow.id, snapshot=current.snapshot, cursor=current.next_cursor,
+                                limit=50).items[-1].body == rewritten
         assert store.jobs.list_jobs(flow.id) == jobs_before
         assert len(agent.started) == 1
