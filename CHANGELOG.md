@@ -8,7 +8,7 @@
 
 ## Unreleased
 
-- 控制台统一四类 Job 活动键，保留旧键读取和重放，新增覆盖全部来源的 Flow、Attempt、键组合索引。升级时先排空旧控制器。
+- 控制台统一四类 Job 活动键，保留旧键读取和重放，新增覆盖全部来源的 Flow、Attempt、键组合索引。移除待处理、父键和对象索引，将每轮开始事件并入证据唯一索引。升级时先排空旧控制器。
 
 - GitHub 同步服务迁入 `app.controler.github_sync`，资源模型迁入 `app.github.models`。公共资源仍从 `app.github` 导入，调度任务名与数据库结构保持不变。
 

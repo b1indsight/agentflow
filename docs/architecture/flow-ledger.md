@@ -22,7 +22,7 @@
 | 哪个 PR 属于这轮执行？作业失败的原始结果是什么？ | 交付字段归 `attempts`，派发和终态结果归 `jobs`。心跳、租约、同步游标用于协调工作，不参与 Flow 重放。 |
 | 用户和 Agent 说了什么？ | 控制台读已采集的活动正文，实时编码记录从 [Worker 会话 API](conversation-api.md) 读取。待交付的追加任务也保存在活动表中，但由[追加任务存储](../../app/persistence/agent_inputs.py)负责交付。 |
 
-表名中的 `console_` 容易让人误以为整张表都能重建。实际上，`console_flows` 是看板投影；`console_activity` 混存不可变事实、展示快照和从外部采集的记录。应按 `source` 和 `kind` 判断一行的用途。[事实筛选与历史读取](../../app/persistence/activity.py#L150-L186) · [数据库约束](../../app/persistence/console_schema.py#L72-L92)
+表名中的 `console_` 容易让人误以为整张表都能重建。实际上，`console_flows` 是看板投影；`console_activity` 混存不可变事实、展示快照和从外部采集的记录。应按 `source` 和 `kind` 判断一行的用途。[事实筛选与历史读取](../../app/persistence/activity.py#L150-L186) · [数据库约束](../../app/persistence/console_schema.py#L178-L242)
 
 <a id="5-状态表-flows"></a>
 
@@ -58,7 +58,7 @@
 
 每行有 `flow_id`、`attempt_id`、`kind` 和该 Flow 的活动 `version`。**重放按版本，不按时间**：`occurred_at` 是业务发生时间，迟到的合并证据可以比已写入的归档更早；`observed_at` 是观察时间。`author` 固定为 `AgentFlow`，`title` 用于展示，`body` 不存任务原文，`digest` 是活动内容摘要，重放读取结构化的 `metadata`。[事实的构造与排序](../../app/persistence/activity.py#L105-L160)
 
-`key` 有三种形状：起点为 `flow:<id>:<kind>`，`attempt_started` / `archive` / `merge` / `archive_correction` 为 `flow:<id>:attempt:<id>:<kind>`，可重复的转换为 `flow:<id>:fact:<version>`。同一 Flow 至多一个起点；上述四种按 Attempt 标识的事实每轮每种至多一条。数据库拒绝修改、删除事实；同一轮同种事实重复追加时，时间和元数据相同则不再写，不同则报冲突。[写入去重](../../app/persistence/activity.py#L116-L149) · [索引与触发器](../../app/persistence/console_schema.py#L72-L92)
+`key` 有三种形状：起点为 `flow:<id>:<kind>`，`attempt_started` / `archive` / `merge` / `archive_correction` 为 `flow:<id>:attempt:<id>:<kind>`，可重复的转换为 `flow:<id>:fact:<version>`。同一 Flow 至多一个起点；上述四种事实共用唯一索引 `ux_console_flow_evidence`，每轮每种至多一条。数据库拒绝修改、删除事实；同一轮同种事实重复追加时，时间和元数据相同则不再写，不同则报冲突。[写入去重](../../app/persistence/activity.py#L116-L149) · [索引与触发器](../../app/persistence/console_schema.py#L178-L242)
 
 ### 按同一轮的先后顺序读状态
 

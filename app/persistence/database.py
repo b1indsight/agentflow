@@ -18,12 +18,13 @@ from psycopg_pool import ConnectionPool
 
 from app.domain.models import WORKING_STATES, Flow, Job, utcnow
 from app.persistence.console_schema import (
-    ACTIVITY_ATTEMPT_KEY_INDEX,
+    ACTIVITY_INDEXES,
     CONSOLE_ENQUEUE,
     CONSOLE_FACTS_VIEW,
     CONSOLE_NOTIFY,
     CONSOLE_REFRESH,
     CONSOLE_WORKER_CHANGED,
+    OBSOLETE_ACTIVITY_INDEXES,
 )
 from app.persistence.schema import (
     BASE_BRANCH_UPGRADE,
@@ -228,8 +229,9 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
                 "base_ref,base_sha,head_sha,response_sha FROM pr_merges"
                 " WHERE state IN ('sending','unknown','verified')"
             )
-    if "ix_console_activity_attempt_key" not in relations:
-        updates.append(ACTIVITY_ATTEMPT_KEY_INDEX)
+    if (not {"ix_console_activity_attempt_key", "ux_console_flow_evidence"} <= relations.keys()
+            or connection.execute(OBSOLETE_ACTIVITY_INDEXES).fetchone()):
+        updates.append(ACTIVITY_INDEXES)
     if "ix_jobs_flow_kind" not in relations:
         updates.append(JOB_FLOW_KIND_INDEX)
     if ("flows", "depends_on") not in columns:

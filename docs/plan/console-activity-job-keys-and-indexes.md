@@ -56,11 +56,11 @@ ON console_activity (flow_id, attempt_id, key text_pattern_ops);
 
 所有来源都能按 Flow、Attempt 和键共用此索引，查询无需指定 source 即可使用。代价是每条活动都要维护索引，且枚举结果时仍需过滤其他来源。仅覆盖 workflow_result 的部分索引无法服务其他来源，因此不再单独创建。
 
-省略 Attempt 的前缀搜索无法保证限定键范围，当前四类业务路径无需新增这种搜索。保留主键、四个业务唯一索引、按 Attempt 读取版本的索引、全表组合键索引和摘要索引。不新增 job_id 索引，也不按键施加唯一约束。
+省略 Attempt 的前缀搜索无法保证限定键范围，当前四类业务路径无需新增这种搜索。保留主键、三个业务唯一索引、按 Attempt 读取版本的索引、全表组合键索引和摘要索引。不新增 job_id 索引，也不按键施加唯一约束。
 
 ### 移除三个普通索引
 
-新库不再创建下列索引。已有库在增量升级中仅删除当前 schema 下 console_activity 的这三个索引，兼容只存在其中一部分的情况。保留列和历史数据，重复启动无需再次执行 DDL。升级前排空写入，避免建索引和删除索引时阻塞活动发布。
+新库不再创建下列索引。已有库在增量升级中清理当前 schema 下 console_activity 的这三个索引，兼容只存在其中一部分的情况。保留列和历史数据，重复启动无需再次执行 DDL。升级前排空写入，避免建索引和删除索引时阻塞活动发布。
 
 |移除项|保留的行为|
 |---|---|
@@ -68,7 +68,11 @@ ON console_activity (flow_id, attempt_id, key text_pattern_ops);
 | `ix_console_parent` | 先按对象选择快照内的最新版本，再按 parent_key 过滤，保留回复归属和分页顺序。|
 | `ix_console_object` | 快照按兼容新旧键的对象标识和来源相关的更新时间排序。完整键的历史版本查询仍可使用摘要索引的前两列。|
 
-在仅有仓库定义的索引时，新库和升级库都应返回八行。再次初始化后名称集合不变。
+### 合并每轮唯一的 Flow 事件索引
+
+将 `ux_console_flow_attempt_start` 并入 `ux_console_flow_evidence`。同一事务中替换旧的同名索引，按 `(flow_id, attempt_id, kind)` 约束来源为 flow 的 attempt_started、archive、merge 和 archive_correction。每轮四种事件可以共存，每种只能写入一次。Flow 起点与归档 PR 各自的唯一性约束保持独立。
+
+在仅有仓库定义的索引时，新库和升级库都应返回七行。再次初始化后名称集合不变。
 
 ```sql
 SELECT indexname FROM pg_indexes

@@ -1,6 +1,6 @@
 """Complete PostgreSQL schema in dependency order; no historical migrations."""
 
-from app.persistence.console_schema import ACTIVITY_ATTEMPT_KEY_INDEX, CONSOLE_SCHEMA
+from app.persistence.console_schema import ACTIVITY_INDEXES, CONSOLE_SCHEMA
 from app.persistence.job_activity import job_keys_sql
 
 SCHEMA = """
@@ -603,7 +603,7 @@ SCHEMAS = (
     RECONCILE_SCHEMA,
     PROJECT_SCHEMA,
     CONSOLE_SCHEMA,
-    ACTIVITY_ATTEMPT_KEY_INDEX,
+    ACTIVITY_INDEXES,
     """
     CREATE TABLE IF NOT EXISTS flowtool_schema_version(version integer PRIMARY KEY CHECK(version=3));
     INSERT INTO flowtool_schema_version(version) VALUES(3) ON CONFLICT DO NOTHING;
