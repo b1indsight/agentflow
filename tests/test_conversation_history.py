@@ -8,6 +8,8 @@ import pytest
 
 from app.contracts.conversation import ConversationFailure, HistoryQuery
 from app.contracts.turn_content import render_turn_message
+from app.worker.agents.agy import AgyAgent
+from app.worker.agents.agy import history as agy_history
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.codex import history as codex_history
@@ -585,3 +587,29 @@ def test_byte_budget_does_not_skip_record(tmp_path, monkeypatch):
     first = reader.read_history(HistoryQuery(session_id=SESSION))
     second = reader.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
     assert first.has_more and first.items + second.items == all_items
+
+
+@pytest.mark.parametrize("backend", ["codex", "agy"])
+def test_history_cursor_when_query_slots_full(tmp_path, monkeypatch, backend):
+    if backend == "codex":
+        agent = codex_agent(tmp_path, monkeypatch)
+        session = SESSION
+        path = rollout(tmp_path, [message("user", "hello")])
+        slots = agent._rollouts._reads
+    else:
+        monkeypatch.setenv("ANTIGRAVITY_APP_DATA_DIR", str(tmp_path))
+        agent = AgyAgent()
+        session = f"agy-{SESSION}"
+        path = tmp_path / "brain" / SESSION / ".system_generated/logs/transcript_full.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b'{}\n')
+        slots = agy_history._READS
+
+    end = path.stat().st_size
+    with path.open("ab") as file:
+        file.write(b'{"unfinished":')
+    with slots, slots:
+        with pytest.raises(ConversationFailure, match="query_busy"):
+            agent.read_history(HistoryQuery(session_id=session))
+        cursor = agent.history_cursor(session)
+    assert HistoryQuery(session_id=session, cursor=cursor).position[0] == end

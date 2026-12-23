@@ -38,6 +38,7 @@ from app.worker.agents.history_file import (
     LiveScan,
     LocalFileItem,
     check_boundary,
+    complete_offset,
     masked_message,
     open_history_file,
 )
@@ -264,6 +265,16 @@ class CodexHistory:
                 return self._read(query)
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 raise ConversationFailure("history_unreadable") from exc
+
+    def history_cursor(self, session_id: str) -> str:
+        """Pin the last complete boundary to the verified rollout."""
+        query = HistoryQuery(session_id=session_id)
+        path = self._rollouts.path(session_id)
+        if path is None:
+            raise ConversationFailure("history_unavailable")
+        with open_history_file(self._rollouts.root, path) as file:
+            identity = self._seek_history(file, query)
+            return query.cursor_at(complete_offset(file), identity)
 
     def working_directory(self, session_id: str) -> Path:
         path = self._rollouts.path(session_id)

@@ -57,6 +57,25 @@ class HistoryPageBuilder:
                            next_cursor=self._query.cursor_at(offset, identity))
 
 
+def complete_offset(file: BinaryIO) -> int:
+    """Find the last complete record without decoding the history prefix."""
+    size = os.fstat(file.fileno()).st_size
+    if size == 0:
+        return 0
+    file.seek(size - 1)
+    if file.read(1) == b"\n":
+        return size
+    start = max(0, size - MAX_SCAN - 1)
+    file.seek(start)
+    data = file.read(size - start)
+    if len(data) != size - start:
+        raise ConversationFailure("history_unreadable")
+    boundary = data.rfind(b"\n") + 1
+    if not boundary and start:
+        raise ConversationFailure("history_limit")
+    return start + boundary
+
+
 class LiveScan:
     """Iterate over complete rows, keeping the cursor on a row until the caller resumes."""
 

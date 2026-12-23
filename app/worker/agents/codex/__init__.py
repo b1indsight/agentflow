@@ -101,6 +101,9 @@ class CodexAgent(CliCodingAgent):
         async with asyncio.timeout(1):
             return await asyncio.to_thread(read_usage, self._rollouts, session_id)
 
+    def history_cursor(self, session_id: str) -> str:
+        return self._history.history_cursor(session_id)
+
     def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Read native rollout history independently of coding authorization."""
         return self._history.query(query)

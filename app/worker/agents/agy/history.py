@@ -21,6 +21,7 @@ from app.worker.agents.history_file import (
     HistoryPageBuilder,
     LiveScan,
     check_boundary,
+    complete_offset,
     masked_message,
 )
 from app.worker.workspace.credentials import credential_values, redact_agent_text
@@ -116,6 +117,15 @@ def _anchor(file: BinaryIO, offset: int, part: int) -> str:
         digest.update(file.readline(MAX_LINE + 1))
     file.seek(offset)
     return f"{info.st_dev}:{info.st_ino}:{digest.hexdigest()}:{part}"
+
+
+def history_cursor(session_id: str) -> str:
+    """Execution boundaries always fall between complete planner steps."""
+    query = HistoryQuery(session_id=session_id)
+    file, _ = open_transcript(session_id[4:], prefer_compact=False)
+    with file:
+        end = complete_offset(file)
+        return query.cursor_at(end, _anchor(file, end, 0))
 
 
 def _page(file: BinaryIO, query: HistoryQuery, *, compact: bool) -> HistoryPage:
