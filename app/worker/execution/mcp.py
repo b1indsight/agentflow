@@ -29,6 +29,7 @@ from app.contracts.protocol.tools import (
     flow_tools,
 )
 from app.domain.delivery_models import DeliveryReceipt
+from app.worker.execution.merge_check import JobMergeCheck
 from app.worker.workspace.credentials import new_mcp_token
 from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, verify_pushed_outcome
 
@@ -85,9 +86,10 @@ class WorkerMCP:
 
     def __init__(
         self, caller: FlowToolCaller, vcs_context: VcsExecutionContext, *,
-        allow_open_pr: bool = True, allow_commands: bool = True,
+        allow_open_pr: bool = True, allow_commands: bool = True, merge_check: JobMergeCheck | None = None,
     ) -> None:
         tools = flow_tools(allow_open_pr=allow_open_pr, allow_commands=allow_commands)
+        self.merge_check = merge_check
         self.caller = caller
         self.available_tools = self._bind_tools(tools)
         self.vcs_context = vcs_context
@@ -254,6 +256,11 @@ class WorkerMCP:
     async def _complete(self, arguments: dict[str, object]) -> DeliveryReceipt:
         outcome = await verify_pushed_outcome(self.vcs_context)
         if self.last_result is None:
+            # A repair must precede the receipt which pins the pushed head.
+            if self.merge_check:
+                prompt = await self.merge_check.prompt(self.vcs_context, outcome.commit_sha, outcome.backend)
+                if prompt:
+                    raise ValueError(f"Retry flow.open_pr after resolving and pushing. {prompt}")
             call_id = uuid4().hex
             result = await self.caller.call_tool("flow.open_pr", arguments, call_id=call_id, vcs_outcome=outcome)
             self.last_call_id, self.last_result, self.last_vcs_outcome = call_id, result, outcome

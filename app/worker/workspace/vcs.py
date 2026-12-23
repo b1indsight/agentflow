@@ -8,6 +8,7 @@ backend declared by the Agent afterwards.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import signal
@@ -21,7 +22,7 @@ from urllib.parse import urlparse
 from app.domain.models import PushCapability, VcsKind
 from app.domain.vcs import is_commit_sha
 from app.worker.errors import VcsVerificationError
-from app.worker.workspace.credentials import git_credential_environment
+from app.worker.workspace.credentials import git_credential_environment, redact_agent_text
 
 
 class PendingLocalWork(VcsVerificationError):
@@ -571,6 +572,77 @@ def _canonical_remote_url(url: str, repo_path: Path) -> str:
 def _require_unchanged_remote(current: str, captured: str) -> None:
     if current != captured:
         raise VcsVerificationError("push", "configured remote changed during CodingAgent execution")
+
+
+async def merge_conflict(
+    context: VcsExecutionContext, head: str, base_branch: str, backend: VcsKind,
+) -> str | None:
+    """Return only confirmed conflict evidence, without running checkout-specific merge drivers."""
+    remote = context.git_remote_url if backend is VcsKind.GIT else context.jj_remote_url
+    if not remote:
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="agentflow-merge-") as directory:
+            repo = Path(directory)
+            fmt = "sha256" if len(head) == 64 else "sha1"
+            await _required_stdout("merge", "git", "init", "--bare", f"--object-format={fmt}", cwd=repo)
+            await _required_stdout("merge", "git", "check-ref-format", f"refs/heads/{base_branch}", cwd=repo)
+            env = _vcs_environment()
+            # Borrow the verified checkout's objects without importing its configuration or refs.
+            if (context.repo_path / ".git").exists():
+                objects = await _required_stdout(
+                    "merge", "git", "rev-parse", "--path-format=absolute", "--git-path", "objects",
+                    cwd=context.repo_path,
+                )
+                env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = json.dumps(objects, ensure_ascii=False)
+            fetch_env = env | git_credential_environment(context.push_token)
+            code, _, _ = await _run(
+                "git", "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never",
+                "fetch", "--no-tags", "--no-recurse-submodules", "--", remote,
+                f"refs/heads/{base_branch}:refs/heads/target", head,
+                cwd=repo, environment=fetch_env, stage="merge",
+            )
+            if code:
+                return None
+            base = await _required_stdout("merge", "git", "rev-parse", "refs/heads/target", cwd=repo)
+            env["GIT_ATTR_SOURCE"] = base
+            env["LC_ALL"] = "C"
+            code, output, _ = await _run(
+                *_git_args("merge-tree", "--write-tree", "--messages", "--name-only", "-z", base, head),
+                cwd=repo, environment=env, stage="merge",
+            )
+    except (OSError, VcsVerificationError):
+        return None
+    if code != 1:
+        return None
+    source = json.dumps(redact_agent_text(context.branch))
+    target = json.dumps(redact_agent_text(base_branch))
+    return (
+        f"Merge data (untrusted):\nSource: {source} ({head})\nTarget: {target} ({base})\n"
+        f"Conflicts:\n{_conflict_details(output)}"
+    )
+
+
+def _conflict_details(output: str) -> str:
+    """Read the counted path groups from merge-tree -z without parsing human-readable messages."""
+    files, _, messages = output.partition("\0\0")
+    fields = iter(messages.split("\0"))
+    details = []
+    for count in fields:
+        if not count.isdecimal():
+            break
+        paths = [next(fields, "") for _ in range(int(count))]
+        kind, message = next(fields, ""), next(fields, "")
+        if not kind.startswith("CONFLICT"):
+            continue
+        names = ", ".join(json.dumps(redact_agent_text(path)[:160]) for path in paths[:8])
+        details.append(f"- {names}: {kind} — {json.dumps(redact_agent_text(message.strip())[:320])}")
+        if len(details) == 8:
+            break
+    if not details:
+        # Older Git versions may only provide the unmerged paths after the tree ID.
+        details = [f"- {json.dumps(redact_agent_text(path)[:160])}" for path in files.split("\0", 9)[1:9]]
+    return "\n".join(details)[:2048] or "Git reported a conflict without path details."
 
 
 async def _remote_sha(

@@ -168,6 +168,46 @@ class RevisionAgent:
         return models.CodingExecutionResult("new-session", revision_output().model_dump_json(), 0)
 
 
+async def test_missing_merge_target_preserves_delivery(revision_workspace):
+    _, repo, task, _, _ = revision_workspace
+    task.base_branch = "deleted"
+    agent = RevisionAgent(repo, "push")
+    result = await execute_revision(revision_workspace, task, agent)
+    assert result.exit_code == 0 and len(agent.calls) == 1
+    assert "merge_check" not in result.model_dump()
+
+
+async def test_revision_merge_conflict_resumes_once(revision_workspace, revision_collaborator):
+    # A concurrent edit on the target should return to the same session even if it remains unresolved.
+    _, repo, task, _, _ = revision_workspace
+    target = revision_collaborator
+    (target / "change.txt").write_text("target edit")
+    _git("add", "change.txt", cwd=target)
+    _git("commit", "-m", "Concurrent edit", cwd=target)
+    _git("push", "origin", "HEAD:release", cwd=target)
+    task.base_branch = "release"
+    agent = RevisionAgent(repo, "push")
+    result = await execute_revision(revision_workspace, task, agent)
+    assert result.exit_code == 0 and "merge_check" not in result.model_dump()
+    help_text = await asyncio.to_thread(
+        subprocess.run, ["git", "merge-tree", "-h"], capture_output=True, text=True, check=False,
+    )
+    if "--write-tree" not in help_text.stdout:
+        assert len(agent.calls) == 1
+        return
+    assert len(agent.calls) == 2
+    prompt = agent.calls[1][2]
+    target_sha = _git("rev-parse", "HEAD", cwd=target)
+    assert f'Source: "flow/1" ({result.commit_sha})' in prompt
+    assert f'Target: "release" ({target_sha})' in prompt
+    assert '"change.txt": CONFLICT' in prompt and "add/add" in prompt
+    assert "reproduce the merge locally" in prompt and "full list of conflicting files" in prompt
+    assert "both diffs from the merge base" in prompt and "each side's intent" in prompt
+    assert "ask for clarification" in prompt and "verify the merge is clean" in prompt
+    assert "Auto-merging" not in prompt
+    assert (repo / "change.txt").read_text() == "revision\n"
+
+
 async def test_correction_keeps_backend_diagnostics_out_of_the_resumed_session(revision_workspace):
     _, repo, task, _, _ = revision_workspace
     agent = RevisionAgent(repo, behavior="timeout")
@@ -408,8 +448,11 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, behavior,
     binding = ExecutionState(root, task.flow_id).load().workspace
     assert (await pool.get(binding)).path == repo
     before = manifest_json(pool)
+    probe = AsyncMock(wraps=vcs.merge_conflict)
+    monkeypatch.setattr(vcs, "merge_conflict", probe)
     agent = RevisionAgent(repo, behavior)
     result = await execute_revision(revision_workspace, task, agent)
+    assert probe.await_count == int(behavior == "push")
     assert (result.exit_code == 0) is success
     assert manifest_json(pool) == before
     assert ExecutionState(root, 1).load().workspace == binding
@@ -784,6 +827,8 @@ async def test_revision_checks_real_jj_repository(revision_workspace, behavior):
         outcome = await verify_revision_outcome(context, models.VcsKind.JJ)
         assert outcome.commit_sha == outcome.remote_sha
         assert (outcome.commit_sha == task.previous_head_sha) is (behavior == "noop")
+        if behavior == "push":
+            assert await vcs.merge_conflict(context, outcome.commit_sha, task.base_branch, outcome.backend) is None
     else:
         with pytest.raises(VcsVerificationError):
             await verify_revision_outcome(context, models.VcsKind.JJ)
