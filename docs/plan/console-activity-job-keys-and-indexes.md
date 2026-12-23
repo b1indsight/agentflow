@@ -52,11 +52,31 @@ ON console_activity (flow_id, attempt_id, key text_pattern_ops);
 |当前 Attempt 枚举结果|按 flow_id 和 attempt_id 定位，过滤来源、类型和完整键，按版本排序。规划器也可选用已有的 (flow_id,attempt_id,version) 索引。逐行从 metadata 取 Job ID 无法等同于常量点查。|
 |已知 Attempt 和 Job|保留业务所需的来源校验。已知类型用新旧完整键等值匹配，包括 settled 关联。|
 |指定 Attempt 的新键前缀|前缀含最后的冒号。通用预编译计划可能只将 LIKE 参数用作过滤器。需要范围定位时用 text_pattern_ops 的下界 `key ~>=~ 'job:42:'` 和上界 `key ~<~ 'job:42;'`，旧键另行匹配。|
-|未指定 Attempt 的回执、对象和去重|复用 ix_console_object、ix_console_digest 的 (flow_id,key) 前导列，按完整键查找。去重按各自键和摘要配对。|
+|未指定 Attempt 的回执、对象和去重|复用 ix_console_digest 的 (flow_id,key) 前导列，按完整键查找。去重按各自键和摘要配对。|
 
 所有来源都能按 Flow、Attempt 和键共用此索引，查询无需指定 source 即可使用。代价是每条活动都要维护索引，且枚举结果时仍需过滤其他来源。仅覆盖 workflow_result 的部分索引无法服务其他来源，因此不再单独创建。
 
-省略 Attempt 的前缀搜索无法保证限定键范围，当前四类业务路径无需新增这种搜索。保留主键、业务唯一约束、版本分页、待处理、对象、摘要和父键索引。不新增 job_id 索引，也不按键施加唯一约束。
+省略 Attempt 的前缀搜索无法保证限定键范围，当前四类业务路径无需新增这种搜索。保留主键、四个业务唯一索引、按 Attempt 读取版本的索引、全表组合键索引和摘要索引。不新增 job_id 索引，也不按键施加唯一约束。
+
+### 移除三个普通索引
+
+新库不再创建下列索引。已有库在增量升级中仅删除当前 schema 下 console_activity 的这三个索引，兼容只存在其中一部分的情况。保留列和历史数据，重复启动无需再次执行 DDL。升级前排空写入，避免建索引和删除索引时阻塞活动发布。
+
+|移除项|保留的行为|
+|---|---|
+| `ix_console_pending_agent` | 运行时没有按 awaiting_agent 过滤的路径。保留旧版离线迁移对该列的清理。|
+| `ix_console_parent` | 先按对象选择快照内的最新版本，再按 parent_key 过滤，保留回复归属和分页顺序。|
+| `ix_console_object` | 快照按兼容新旧键的对象标识和来源相关的更新时间排序。完整键的历史版本查询仍可使用摘要索引的前两列。|
+
+在仅有仓库定义的索引时，新库和升级库都应返回八行。再次初始化后名称集合不变。
+
+```sql
+SELECT indexname FROM pg_indexes
+WHERE schemaname = current_schema() AND tablename = 'console_activity'
+ORDER BY indexname;
+```
+
+对同一 Flow 中有多个版本的对象，比较升级前后的最新版本、版本分页、旧快照、回复列表和重复写入结果。保留原来的活动版本号和所有业务唯一性检查。
 
 ## 升级与取舍
 
