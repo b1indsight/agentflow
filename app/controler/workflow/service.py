@@ -497,6 +497,12 @@ class ControlService:
                         "retry_flow_conflict",
                         f"flow {active.id} is already active for {fresh.repo}#{fresh.issue_number}",
                     )
+                if fresh.state is FlowState.QUEUED and fresh.archive_reason is None:
+                    previous = AssignmentStore(tx).retire_assessed_initial(fresh)
+                    if previous is None:
+                        return False
+                    AttemptService(tx).enqueue_initial(fresh, previous.payload)
+                    return True
                 if fresh.state in WORKING_STATES or fresh.state is FlowState.FINALIZING:
                     return False
                 if any(job.attempt_id == fresh.current_attempt_id and job.state is JobState.RUNNING

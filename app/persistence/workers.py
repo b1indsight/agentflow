@@ -21,6 +21,7 @@ from app.domain.models import (
     WorkerStatus,
     WorkspaceInventory,
 )
+from app.domain.scheduling.resources import ResourceSnapshot
 from app.persistence.database import Database, Repository, Row, required
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import WORKSPACE_KINDS_SQL
@@ -149,6 +150,7 @@ class WorkerStore(Repository):
         *, workspace: str, repo_workspace_limit: int, execution_limit: int, execute: bool = True,
         coding_agent: CodingBackend | None,
         allowed_coding_agents: list[CodingBackend] | None = None,
+        resources: ResourceSnapshot | None = None,
     ) -> WorkerRecord:
         WorkspaceInventory(workspace=workspace, repository=None, generation=1, flow_id=None)
         if repo_workspace_limit <= 0:
@@ -187,7 +189,16 @@ class WorkerStore(Repository):
                 model=WorkerRecord,
             )
             tx.exec("UPDATE workers SET inventory_epoch=NULL WHERE worker_id=%s", (worker_id,))
+            WorkerStore(tx).report_resources(worker_id, connection_epoch, resources)
         return required(row)
+
+    def report_resources(self, worker_id: str, epoch: str, resources: ResourceSnapshot | None) -> None:
+        self._db.exec(
+            "UPDATE workers SET resources=%s, resources_at=%s"
+            " WHERE worker_id=%s AND repository IS NULL AND connection_epoch=%s",
+            (Jsonb(resources.model_dump()) if resources else None,
+             self._db.now() if resources else None, worker_id, epoch),
+        )
 
     def report_inventory(self, worker_id: str, epoch: str, items: list[WorkspaceInventory]) -> None:
         """Publish all pages together, accounting for retained identities before additions."""

@@ -588,7 +588,7 @@ class ControllerListener:
                     notify_flow()
                     delay = 1
                     async for notice in connection.notifies():
-                        if notice.channel in (scheduling, dispatch):
+                        if notice.channel in (scheduling, dispatch, inference):
                             self._scheduling_change.set()
                         if notice.channel == scheduling:
                             continue

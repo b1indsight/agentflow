@@ -12,6 +12,7 @@ from app.contracts.protocol.messages import CancelJob, Heartbeat, Register, Work
 from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
 from app.controler.workers.dispatch_queue import DispatchQueue
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.results import ResultApplication
 from app.domain.inference_models import InferenceFailure
 from app.domain.models import Job, JobState
@@ -33,6 +34,7 @@ class WorkerInferenceSlot:
     ) -> None:
         self.register, self.epoch = register, epoch
         self.jobs, self.assignments = JobStore(database), AssignmentStore(database)
+        self.scheduler = JobSchedulingService(database)
         self.inference, self.settings = InferenceStore(database), SettingsStore(database)
         self.results, self.routes = results, routes
         self.send, self.send_cancel = send, send_cancel
@@ -71,7 +73,7 @@ class WorkerInferenceSlot:
         if self.current is not None or self.register.inference is None:
             return False
         token = uuid4().hex
-        job = self.assignments.assign_job(
+        job = self.scheduler.assign_job(
             self.register.worker_id, token, self.epoch, slot="infer", blocked_flows=self.blocked_flows(),
         )
         if job is None:

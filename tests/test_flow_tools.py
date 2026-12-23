@@ -9,6 +9,7 @@ from githubkit import GitHub as SDK
 
 from app.contracts.protocol.tools import FlowToolErrorKind
 from app.controler.workers.flow import FlowToolService
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind
 from app.github import GitHubApp, GitHubError, GitHubErrorKind, Installation, RemoteRef
@@ -83,7 +84,7 @@ async def test_open_pr_after_merge_cannot_restore_opening_delivery(store, comple
     # A still-running execution can emit a tool call after the merge webhook retires coding.
     flow, subject, github, request, _ = completed_open_initial
     job = enqueue_job(store, flow.id, JobKind.CODING)
-    replacement = store.assignments.assign_job("worker-a", "later-token", "epoch")
+    replacement = JobSchedulingService(store.database).assign_job("worker-a", "later-token", "epoch")
     assert replacement is not None and replacement.id == job.id
     assert store.assignments.start_assignment(
         job.id, request.arguments.attempt_id, "worker-a", "later-token", "epoch",
@@ -316,7 +317,7 @@ async def test_tool_ledger_keeps_business_arguments_and_rejects_call_id_reuse_by
     assert call.arguments == invocation.arguments.arguments
     assert call.response == result.delivery_receipt
     job = enqueue_job(store, flow.id, JobKind.CODING)
-    replacement = store.assignments.assign_job("worker-a", "token-b", "epoch")
+    replacement = JobSchedulingService(store.database).assign_job("worker-a", "token-b", "epoch")
     assert replacement is not None and replacement.id == job.id
     # A later execution cannot claim an old call_id, even with identical business arguments.
     conflicting = invocation.model_copy(update={

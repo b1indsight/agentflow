@@ -275,6 +275,12 @@ class Job(BaseModel):
         return self
 
     @property
+    def placement_content(self) -> str | None:
+        """Read the input frozen for this INITIAL and its derived tasks."""
+        placement = (self.payload or {}).get("placement")
+        return placement.get("content") if placement else None
+
+    @property
     def coding_purpose(self) -> CodingPurpose | None:
         """Use the frozen assignment after dispatch and the queued intent before it."""
         if self.kind is not JobKind.CODING:

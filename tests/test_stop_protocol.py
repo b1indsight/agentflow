@@ -18,6 +18,7 @@ from app.contracts.protocol.messages import Registered, parse_server_message, pa
 from app.contracts.protocol.tools import FlowToolArguments, FlowToolRequest
 from app.contracts.receipts import stop_receipt_digest
 from app.contracts.result_models import ResultPending
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import FlowState, JobKind, JobState, VcsKind, WorkspaceBinding
 from app.github import GitHubError, GitHubErrorKind
 from app.github.models import pull_requests as pr_api
@@ -456,7 +457,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
             assert store.workers.report_workspace("worker-1", "setup", item)
         other = store.flows.create_flow("owner/repo", 999, 1)
         other_job = enqueue_job(store, other.id, JobKind.INITIAL)
-        claimed = store.assignments.assign_job("worker-1", "unrelated", "setup")
+        claimed = JobSchedulingService(store.database).assign_job("worker-1", "unrelated", "setup")
         assert claimed.id == other_job.id
         unrelated = WorkspaceBinding(repository="owner/repo", flow_id=other.id, workspace=claimed.workspace,
                                      generation=claimed.generation)

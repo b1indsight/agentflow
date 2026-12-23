@@ -9,6 +9,7 @@ import pytest
 
 from app.contracts.protocol.execution import CodingTask, Succeeded
 from app.controler.workflow.creation import FlowService
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.service import ControlService
 from app.domain import models
 from app.domain.flow_policy import FlowEvent
@@ -147,14 +148,14 @@ def test_coding_waits_while_workspace_initialization_is_requeued(store, service)
     # A retrying checkout has a worker binding and no running job, but still cannot host coding.
     flow = service.create_flow("owner/repo", 8, 42)
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
-    initial = store.assignments.assign_job("worker-1", "init", "epoch")
+    initial = JobSchedulingService(store.database).assign_job("worker-1", "init", "epoch")
     assert initial.kind is models.JobKind.INITIAL
     state = store.assignments.defer_preparation(
         initial.id, "worker-1", "init", "epoch", GitHubError(GitHubErrorKind.TRANSIENT, "read", status_code=503),
         max_failures=3, window_seconds=900,
     )
     assert state is models.JobState.QUEUED
-    assert store.assignments.assign_job("worker-1", "early", "epoch") is None
+    assert JobSchedulingService(store.database).assign_job("worker-1", "early", "epoch") is None
     assert [j.kind for j in store.jobs.list_jobs(flow.id)] == [models.JobKind.INITIAL]
 
 
@@ -310,7 +311,7 @@ def test_assignment_skips_a_flow_locked_for_cancellation(store: Store, service):
     assert flow is not None
     with store.transaction() as tx:
         assert tx.lock_workflow(flow.id) is not None
-        assert store.assignments.assign_job("worker-a", "token-a", "epoch-a") is None
+        assert JobSchedulingService(store.database).assign_job("worker-a", "token-a", "epoch-a") is None
         ControlService(
             database=tx.database,
         ).cancel(flow)
@@ -409,7 +410,7 @@ def bound_review_flow(store: Store):
     delivery.head_sha = "abc123"
     store.attempts.update_delivery(delivery)
     initial = enqueue_job(store, flow.id, models.JobKind.INITIAL)
-    assert store.assignments.assign_job("worker-a", "initial-token", "epoch-a") is not None
+    assert JobSchedulingService(store.database).assign_job("worker-a", "initial-token", "epoch-a") is not None
     # The fixture supplies the delivery directly; no INITIAL process was dispatched.
     # Starting this job would require a real terminal receipt before any later archive.
     assert store.assignments.finish_assignment(
@@ -429,7 +430,7 @@ def accepted_coding(store: Store, *, receive: bool = True, started: bool = True)
     ), settle_seconds=0, submit_grace_seconds=0)
     batch, = store.reviews.claim_due()
     assert batch.job_id is not None
-    job = store.assignments.assign_job("worker-a", "triage-token", "epoch-a")
+    job = JobSchedulingService(store.database).assign_job("worker-a", "triage-token", "epoch-a")
     assert job is not None and job.assignment_token is not None and job.payload is not None
     binding = store.flows.get_flow_execution(flow.id)
     assert flow.current_attempt_id is not None and binding is not None
@@ -523,7 +524,7 @@ async def test_dispatch_notifications_follow_committed_queue_and_stop_transition
                 conn.execute("UPDATE jobs SET state='queued' WHERE id=%s", (job.id,))
             await wakes.get()
             register_worker(store, "w", repo=flow.repo, epoch="epoch")
-            assigned = store.assignments.assign_job("w", "token", "epoch")
+            assigned = JobSchedulingService(store.database).assign_job("w", "token", "epoch")
             assert assigned.id == job.id
             assert store.assignments.authorize_dispatch(job.id, "w", "token", "epoch")
             service.cancel(flow)

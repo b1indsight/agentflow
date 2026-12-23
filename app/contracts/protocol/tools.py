@@ -8,7 +8,7 @@ from typing import Annotated, Literal, NamedTuple, Self, TypeAliasType, get_args
 from pydantic import Field, field_validator, model_validator
 
 from app.contracts.catalog import ModelId
-from app.contracts.console import Phase, Scheduling, StartWait
+from app.contracts.console import Phase, StartWait
 from app.contracts.conversation import HistoryItem
 from app.contracts.files import MAX_FILE_BASE64, FileError, FileId
 from app.contracts.protocol.common import (
@@ -24,6 +24,7 @@ from app.contracts.turn import IdentityRef
 from app.domain.branches import validate_base_branch
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import VcsKind
+from app.domain.scheduling.models import Scheduling
 from app.domain.vcs import CommitSha
 
 

@@ -1,7 +1,7 @@
 """Worker inventory and readiness for one authenticated connection."""
 
 from app.communication.server_protocol import ProtocolViolation
-from app.contracts.protocol.messages import InventoryPage, Register
+from app.contracts.protocol.messages import Inventory, InventoryPage, Register
 from app.domain.models import WorkspaceInventory
 from app.persistence.workers import InventoryConflict, WorkerStore
 
@@ -22,7 +22,7 @@ class WorkerRegistration:
             self.worker_id, self.register.protocol_version, self.epoch, execute=self.register.execute,
             workspace=self.register.workspace, repo_workspace_limit=self.register.repo_workspace_limit,
             execution_limit=self.register.execution_limit,
-            coding_agent=self.register.coding_agent,
+            coding_agent=self.register.coding_agent, resources=self.register.resources,
             allowed_coding_agents=self.register.allowed_coding_agents,
         )
 
@@ -31,6 +31,8 @@ class WorkerRegistration:
         if self.ready:
             if page.recoveries:
                 raise ProtocolViolation("recovery is only allowed during registration")
+            if isinstance(page, Inventory) and page.resources is not None:
+                self.workers.report_resources(self.worker_id, self.epoch, page.resources)
             for item in page.inventory:
                 self._report_workspace(item)
             return

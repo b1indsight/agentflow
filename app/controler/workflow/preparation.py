@@ -59,6 +59,10 @@ class PreparationReads:
         self._database = database
         self._settings = settings
 
+    def expired(self, job: Job) -> bool:
+        return (job.prepare_first_failed_at is not None and self._database.now()
+                >= job.prepare_first_failed_at + timedelta(seconds=self._settings.prepare_retry_window_seconds))
+
     async def read[T](self, job: Job, operation: Callable[[], Awaitable[T]]) -> T:
         """Bound only GitHub reads, never failure effects or capability signing."""
         remaining = None if job.prepare_first_failed_at is None else max(0, (

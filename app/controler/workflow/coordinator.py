@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import timedelta
 from uuid import uuid4
 
 from pluggy import PluginManager
@@ -21,6 +20,7 @@ from app.contracts.protocol.execution import (
 from app.controler.config import ServerSettings
 from app.controler.review.triage import triage_review
 from app.controler.workflow.attempts import AttemptService
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.preparation import (
     AttemptTaskUnavailable,
     ExecutionInputs,
@@ -77,6 +77,7 @@ class JobCoordinator:
         self.jobs = JobStore(database)
         self.workers = WorkerStore(database)
         self.assignments = AssignmentStore(database)
+        self.scheduler = JobSchedulingService(database)
         self.stops = StopStore(database)
         self.reads = PreparationReads(database, settings)
         self.github = github
@@ -107,7 +108,7 @@ class JobCoordinator:
 
         for _ in range(MAX_PAYLOAD_ITEMS):
             token = uuid4().hex
-            claimed = self.assignments.assign_job(worker, token, epoch)
+            claimed = self.scheduler.assign_job(worker, token, epoch)
             if claimed is None:
                 break
             task = asyncio.create_task(self._initialize_and_enqueue(
@@ -259,9 +260,7 @@ class JobCoordinator:
     ) -> ExecutionTask | PreparationState:
         """Bound read preparation for remote assignments."""
         error = None
-        expired = (job.prepare_first_failed_at is not None and self.database.now()
-                   >= job.prepare_first_failed_at + timedelta(seconds=self.settings.prepare_retry_window_seconds))
-        if not expired:
+        if not self.reads.expired(job):
             try:
                 prepared = await self.prepare(job)
             except PreparationReadFailure as failure:

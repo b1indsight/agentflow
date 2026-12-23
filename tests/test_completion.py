@@ -9,6 +9,7 @@ from app.contracts.protocol.execution import ExecutionStopped
 from app.contracts.protocol.tools import ConfirmCompletion, CreateFlow, SendCodingCommand
 from app.controler.events.notifications import NotificationConsumer
 from app.controler.workers.flow.service import FlowToolRejected
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.scheduler import FlowSchedulingService
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.github.console import Observation
@@ -51,7 +52,7 @@ class TestCompletion:
         else:
             self.store.database.exec("UPDATE jobs SET payload=payload-'activate_after' WHERE payload ? 'activate_after'")
             self.service.dispatch_pending_inputs()
-            job = self.store.assignments.assign_job(worker, "token", "epoch")
+            job = JobSchedulingService(self.store.database).assign_job(worker, "token", "epoch")
         assert self.store.assignments.start_assignment(job.id, job.attempt_id, worker, "token", "epoch")
         self.subject.mark_started(job, worker)
         return job

@@ -11,6 +11,7 @@ from app.controler.config import ServerSettings
 from app.controler.workers.flow import FlowToolService
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.service import ControlService
 from app.domain.branches import is_valid_branch_slug
@@ -81,7 +82,7 @@ async def finish_initial(store, subject, *, worker="worker-a", epoch="epoch"):
     from app.contracts.protocol.execution import WorkspaceInitResult, WorkspaceInitTask
     from tests.workspace_fixtures import report_settled
 
-    initial = store.assignments.assign_job(worker, "init-token", epoch)
+    initial = JobSchedulingService(store.database).assign_job(worker, "init-token", epoch)
     task = WorkspaceInitTask.model_validate(initial.payload["workspace_init"])
     assert isinstance(task, WorkspaceInitTask)
     assert store.assignments.start_assignment(initial.id, task.attempt_id, worker, "init-token", epoch)
@@ -101,7 +102,7 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch,
 
     flow = subject.flows.get_flow(initial.flow_id)
     has_delivery = subject.attempts.get_delivery(flow.id) is not None
-    ask = subject.assignments.assign_job(worker, "ask", epoch)
+    ask = subject.scheduler.assign_job(worker, "ask", epoch)
     assert ask is not None and ask.kind is JobKind.ASK
     task = execution.AskTask.model_validate(ask.payload["ask"])
     if not has_delivery:
@@ -112,7 +113,7 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch,
     result = execution.AskResult() if has_delivery else execution.AskResult(title="Task title", branch_slug=branch)
     assert await apply_result(subject, ask, result) is JobState.DONE
     report_settled(store, ask.id, epoch=epoch)
-    coding = store.assignments.assign_job(worker, token, epoch)
+    coding = JobSchedulingService(store.database).assign_job(worker, token, epoch)
     assert coding.kind is JobKind.CODING and coding.source_job_id == initial.id
     return coding
 
@@ -130,7 +131,7 @@ async def test_initial_freezes_flow_base_and_fetches_full_issue_for_naming_and_c
     github = RecordingGitHub()
     github.refs = {}
     subject = coordinator(store, github)
-    initial = store.assignments.assign_job("worker-a", "init-token", "epoch")
+    initial = JobSchedulingService(store.database).assign_job("worker-a", "init-token", "epoch")
     assignment = await subject.initialize_execution(initial, "worker-a", "init-token", "epoch")
     assert isinstance(assignment, ExecutionInputs)
     assert assignment.task.model_dump() == initial.payload["workspace_init"]
@@ -222,7 +223,7 @@ async def test_initial_waits_for_title_and_branch_from_one_ask(store, service, t
     assert all(j.kind is not JobKind.CODING for j in store.jobs.list_jobs(flow.id))
     github.resource_calls.clear()
     assert store.attempts.get_delivery(flow.id) is None
-    ask = store.assignments.assign_job("worker-a", "ask", "epoch")
+    ask = JobSchedulingService(store.database).assign_job("worker-a", "ask", "epoch")
     assert ask is not None and ask.kind is JobKind.ASK and ask.id == store.flows.get_flow(flow.id).title_job_id
     inputs = await subject.initialize_execution(ask, "worker-a", "ask", "epoch")
     assert isinstance(inputs.task, execution.AskTask) and inputs.task.task_content == task_content
@@ -234,7 +235,7 @@ async def test_initial_waits_for_title_and_branch_from_one_ask(store, service, t
     assert store.assignments.start_assignment(ask.id, inputs.task.attempt_id, "worker-a", "ask", "epoch")
     assert await apply_result(subject, ask, execution.AskResult(title="移除登录功能", branch_slug=branch_slug)) is JobState.DONE
     report_settled(store, ask.id, epoch="epoch")
-    coding = store.assignments.assign_job("worker-a", "token", "epoch")
+    coding = JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch")
     task = subject.load_coding_task(coding)
     assert isinstance(task, execution.CodingTask) and task.branch == branch_slug
     assert task.base_branch == "main"
@@ -342,7 +343,7 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, service, pe
     assert title_job.payload["ask"]["task_content"] == "Real issue\n\nReal body"
     assert store.flows.get_flow(flow.id).title_job_id == title_job.id
     assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.ASK]) == 1
-    assigned = store.assignments.assign_job("worker-a", "title-token", "epoch")
+    assigned = JobSchedulingService(store.database).assign_job("worker-a", "title-token", "epoch")
     assert assigned is not None and assigned.id == title_job.id
     assert store.assignments.start_assignment(assigned.id, flow.required_attempt_id, "worker-a", "title-token", "epoch")
     terminal = (
@@ -376,7 +377,7 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, service, pe
     report_settled(store, assigned.id, epoch="epoch")
     assert store.flows.get_flow(flow.id).title == expected
     if expected is not None:
-        coding = store.assignments.assign_job("worker-a", "token", "epoch")
+        coding = JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch")
         task = coordinator(store, subject.github).load_coding_task(coding)
         assert isinstance(task, execution.CodingTask) and task.branch == reply.branch_slug
         assert store.attempts.get_delivery(flow.id).branch == task.branch
@@ -400,7 +401,7 @@ async def test_title_enqueue_failure_blocks_coding_without_an_id_fallback(store,
     subject = coordinator(store, RecordingGitHub())
     from app.contracts.protocol.execution import WorkspaceInitResult, WorkspaceInitTask
 
-    initial = store.assignments.assign_job("worker-a", "init-token", "epoch")
+    initial = JobSchedulingService(store.database).assign_job("worker-a", "init-token", "epoch")
     task = WorkspaceInitTask.model_validate(initial.payload["workspace_init"])
     assert store.assignments.start_assignment(initial.id, task.attempt_id, "worker-a", "init-token", "epoch")
     assert await apply_result(subject, initial, WorkspaceInitResult()) is JobState.FAILED
@@ -413,7 +414,7 @@ async def test_failed_ask_blocks_flow_and_retry_reuses_workspace_without_reiniti
     from tests.workspace_fixtures import report_settled
 
     flow, subject, ask = pending_naming
-    assigned = store.assignments.assign_job("worker-a", "ask-fail", "epoch")
+    assigned = JobSchedulingService(store.database).assign_job("worker-a", "ask-fail", "epoch")
     assert assigned is not None and assigned.id == ask.id
     assert store.assignments.start_assignment(assigned.id, flow.required_attempt_id, "worker-a", "ask-fail", "epoch")
     failed = execution.Failed(job_id=assigned.id, assignment_token="ask-fail", error="ask timed out")
@@ -540,7 +541,7 @@ async def test_ask_job_uses_utility_model_without_push_secret(store, service, ov
     subject = coordinator(store, github)
     await finish_initial(store, subject)
 
-    ask = store.assignments.assign_job("worker-a", "ask-1", "epoch")
+    ask = JobSchedulingService(store.database).assign_job("worker-a", "ask-1", "epoch")
     assert ask is not None and ask.kind is JobKind.ASK
     ask_inputs = await subject.initialize_execution(ask, "worker-a", "ask-1", "epoch")
     assert isinstance(ask_inputs, ExecutionInputs) and isinstance(ask_inputs.task, execution.AskTask)
@@ -551,7 +552,7 @@ async def test_ask_job_uses_utility_model_without_push_secret(store, service, ov
     assert await apply_result(subject, ask, execution.AskResult(title="Migrate orders", branch_slug="feat/migrate-orders")) is JobState.DONE
     report_settled(store, ask.id, epoch="epoch")
 
-    coding = store.assignments.assign_job("worker-a", "coding-1", "epoch")
+    coding = JobSchedulingService(store.database).assign_job("worker-a", "coding-1", "epoch")
     coding_inputs = await subject.initialize_execution(coding, "worker-a", "coding-1", "epoch")
     assert isinstance(coding_inputs, ExecutionInputs) and isinstance(coding_inputs.task, execution.CodingTask)
     assert coding_inputs.secret is not None
@@ -573,7 +574,7 @@ async def test_existing_branch_ask_ignores_naming_result_and_preserves_title_and
     subject = coordinator(store, github)
     await finish_initial(store, subject)
 
-    ask = store.assignments.assign_job("worker-a", "ask-1", "epoch")
+    ask = JobSchedulingService(store.database).assign_job("worker-a", "ask-1", "epoch")
     assert ask is not None and ask.kind is JobKind.ASK
     task = subject.attempt_service.load_ask_task(ask, store.flows.get_flow(flow.id))
     assert not task.need_naming
@@ -584,6 +585,6 @@ async def test_existing_branch_ask_ignores_naming_result_and_preserves_title_and
     ) is JobState.DONE
     report_settled(store, ask.id, epoch="epoch")
     assert store.flows.get_flow(flow.id).title == "Original title"
-    coding = store.assignments.assign_job("worker-a", "coding-1", "epoch")
+    coding = JobSchedulingService(store.database).assign_job("worker-a", "coding-1", "epoch")
     assert coding is not None and coding.kind is JobKind.CODING
     assert store.jobs.frozen_coding(coding).branch == "fix/original-attempt-2"

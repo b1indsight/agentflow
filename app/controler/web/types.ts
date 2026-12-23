@@ -60,6 +60,7 @@ export type ModelCatalog = Record<
 >;
 export interface FlowSummary {
   scheduling_blocked?: boolean;
+  scheduling?: { can_reassess?: boolean } | null;
   depends_on?: number[];
   id: number;
   history_only: boolean;

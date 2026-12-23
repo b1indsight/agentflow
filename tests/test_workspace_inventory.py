@@ -10,6 +10,7 @@ from pydantic import SecretStr
 
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopFence
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain import models
 from app.domain.flow_policy import FlowEvent
 from app.persistence.flows import FlowStore
@@ -468,7 +469,7 @@ def test_archived_stop_settlement_reuses_only_exact_cleaned_generation(store, mo
             conn.execute("UPDATE jobs SET result_applied_at=%s WHERE id=%s", (store.now(), job.id))
             conn.execute("UPDATE result_effects SET receipt='{}' WHERE job_id=%s", (job.id,))
     successor = queued(store, 3)
-    assert store.assignments.assign_job("a", "too-soon", "epoch") is None
+    assert JobSchedulingService(store.database).assign_job("a", "too-soon", "epoch") is None
     if blocker == "release-failure":
         with monkeypatch.context() as patch:
             patch.setattr(FlowStore, "release_flow_execution", lambda *args: False)

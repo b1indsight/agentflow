@@ -10,7 +10,7 @@
 
 **重新开工：同一个 Flow，新的 Attempt。** 修订沿用本次交付的分支和 PR，见[评审循环](../feature-walkthroughs/review.md)。重新开工则由[控制台命令](../../app/controler/http/console.py#L299)调用 [`ControlService.resume`](../../app/controler/workflow/service.py#L189-L227)，传入 Flow 和用户所见的 `expected_attempt_id`。锁内要求该 Attempt 仍是当前轮次、已归档且有归档记录、原绑定已释放，同一 Issue 也不能已被另一 Flow 占用。通过后重置本轮同步和对账进度，以 [`transition(ATTEMPT_STARTED)` 创建新 Attempt](../../app/persistence/flows.py#L143-L155)，有旧交付时为新轮次预留不同分支，然后排新的 INITIAL Job。过期或重复的开工请求不能再开一轮。加入新编码后端也必须维持[首轮交付核验](decisions.md)。见[归档后开新 Attempt 的测试](../../tests/test_console_api.py#L765)。
 
-**控制端分配哪个位置？** [`AssignmentStore.assign_job`](../../app/persistence/assignments.py#L127-L145) 在当前连接上为 Job 选择工作区。[`_assign_coding`](../../app/persistence/assignments.py#L185-L238) 在锁内复查仓库、库存、占用和已有绑定。只有 INITIAL 能首次占用未绑定的目录，并受排空状态和容量上限约束。不同 Flow 可以在同一 Worker 的不同位置并行。见[并发分配与停止测试](../../tests/test_workspace_dispatch.py#L116-L178)。
+**控制端分配哪个位置？** [`JobSchedulingService.assign_job`](../../app/controler/workflow/job_scheduling.py) 在当前连接上为 Job 选择工作区。[`_assign_coding`](../../app/controler/workflow/job_scheduling.py) 在锁内复查仓库、库存、占用和已有绑定。只有 INITIAL 能首次占用未绑定的目录，并受排空状态和容量上限约束。不同 Flow 可以在同一 Worker 的不同位置并行。见[并发分配与停止测试](../../tests/test_workspace_dispatch.py#L116-L178)。
 
 **Worker 如何接单和打开目录？** [派发消息的 `binding`](../../app/contracts/protocol/execution.py#L239-L259) 提供仓库、Flow、位置和代次。[Runtime](../../app/worker/runtime.py#L335-L367) 接收新任务时，从 [`RepositoryWorkspaces.for_assignment`](../../app/worker/workspace/workspaces.py#L278-L293) 取得已登记的工作区。管理类负责匹配分配，只有 INITIAL 能申请更高代次。Runtime 确认没有其他执行器仍能写入该位置后才记录接单。此时目录和本地绑定保持原样。
 

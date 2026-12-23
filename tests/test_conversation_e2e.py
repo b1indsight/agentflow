@@ -6,6 +6,7 @@ import pytest
 
 from app.contracts.protocol.common import PROTOCOL_VERSION
 from app.controler.http.api import create_app
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.persistence.database import required
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
 from tests.access import AccessIssuer
@@ -29,7 +30,7 @@ async def resume_with_history(store, service, worker, flow, session, backend):
                                    repo_workspace_limit=2, execution_limit=10, coding_agent=backend)
     for slot in slots:
         assert store.workers.report_workspace("worker-1", "prior", slot)
-    assert store.assignments.assign_job("worker-1", "prior", "prior")
+    assert JobSchedulingService(store.database).assign_job("worker-1", "prior", "prior")
     service.cancel(flow)
     return service.resume(flow, expected_attempt_id=attempt.id)
 

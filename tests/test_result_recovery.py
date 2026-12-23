@@ -18,6 +18,7 @@ from app.contracts.protocol.execution import (
 )
 from app.contracts.protocol.tools import FlowToolRequest
 from app.contracts.receipts import ResultInbox
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.service import ControlService
 from app.domain import models
 from app.domain.flow_policy import FlowEvent
@@ -130,7 +131,7 @@ async def test_merged_initial_retry_keeps_execution_facts_without_reopening(
     assert store.flows.get_flow_execution(flow.id) == binding
     report_settled(store, job.id, epoch="epoch-b")
     assert store.flows.get_flow_execution(flow.id).released_at is None
-    assert store.assignments.assign_job("worker-b", "late-coding", "epoch-b") is None
+    assert JobSchedulingService(store.database).assign_job("worker-b", "late-coding", "epoch-b") is None
     assert store.attempts.get_attempt(task.attempt_id).codex_session_id == "initial-session"
     accepted = store.jobs.get_job(job.id)
     assert accepted.result_digest == digest and accepted.result_applied_at is not None

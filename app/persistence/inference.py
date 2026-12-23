@@ -38,7 +38,7 @@ class InferenceStore(Repository):
 
     def enqueue_inference(
         self, task: InferenceTask, *, flow_id: int | None = None,
-        batch_id: int | None = None, validation: Literal["text", "review"] = "text",
+        batch_id: int | None = None, initial_id: int | None = None, validation: Literal["text", "review"] = "text",
     ) -> Job:
         """Freeze a logical call once; a batch's consumed recoverable failure allows another call.
 
@@ -58,6 +58,23 @@ class InferenceStore(Repository):
             if flow is not None and flow.history_only:
                 raise ValueError("history-only Flow cannot enqueue inference")
             attempt_id = flow.required_attempt_id if flow else None
+            if initial_id is not None:
+                if flow is None or batch_id is not None:
+                    raise ValueError("placement requires a source Flow without a review batch")
+                # Serialize competing scans with cancellation and assignment. Once linked,
+                # recover the original call even if the prompt has since changed.
+                initial = tx.lock_job(initial_id)
+                if (initial is None or initial.flow_id != flow_id or initial.attempt_id != attempt_id
+                        or initial.kind is not JobKind.INITIAL or initial.state is not JobState.QUEUED
+                        or initial.placement_content is None
+                        or not flow.accepts(JobKind.INFERENCE)):
+                    raise InferenceError(InferenceFailure(code="cancelled"))
+                linked = tx.one(
+                    "SELECT * FROM jobs WHERE source_job_id=%s AND source_key='placement'",
+                    (initial_id,), model=Job,
+                )
+                if linked is not None:
+                    return linked
             previous = None
             batch = None
             if batch_id is not None:
@@ -97,6 +114,8 @@ class InferenceStore(Repository):
                         raise ValueError("logical inference request belongs to another caller")
                     if existing.inference.task != task or existing.inference.validation != validation:
                         raise ValueError("logical inference request does not match its frozen call")
+                    if initial_id is not None or existing.source_job_id is not None:
+                        raise ValueError("logical inference request belongs to another source")
                     return existing
             frozen = InferenceTask.model_validate_json(task.model_dump_json())
             if previous is not None:
@@ -108,9 +127,10 @@ class InferenceStore(Repository):
                 context_digest=batch.context.digest if batch and batch.context else None,
             )
             job = required(tx.one(
-                "INSERT INTO jobs(flow_id,attempt_id,kind,state,inference,created_at,updated_at)"
-                " VALUES (%s,%s,'inference','queued',%s,%s,%s) RETURNING *",
-                (flow_id, attempt_id, Jsonb(inference.model_dump(mode="json")), now, now),
+                "INSERT INTO jobs(flow_id,attempt_id,kind,state,inference,created_at,updated_at,source_job_id,source_key)"
+                " VALUES (%s,%s,'inference','queued',%s,%s,%s,%s,%s) RETURNING *",
+                (flow_id, attempt_id, Jsonb(inference.model_dump(mode="json")), now, now,
+                 initial_id, "placement" if initial_id is not None else None),
                 model=Job,
             ))
             if batch is not None:

@@ -13,6 +13,7 @@ from app.contracts.protocol.inference import InferenceResult
 from app.controler.http.api import create_app
 from app.controler.review.judge import ReviewJudge
 from app.controler.workflow.inference import InferencePending, JobInference
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain import models
 from app.domain.inference_models import InferenceCapability, InferenceFailure, InferenceOutput
 from app.domain.models import JobKind, JobState, TriageVerdict, Verdict
@@ -121,7 +122,8 @@ async def test_slow_judge_keeps_settle_available_without_a_second_execution(tria
 
 
 async def finish_inference(store, subject, reply: str | InferenceFailure):
-    job = store.assignments.assign_job("plain", "token", "epoch", slot="infer")
+    job = JobSchedulingService(store.database).assign_job("plain", "token", "epoch", slot="infer")
+    assert job and job.assignment_token and job.inference and job.inference.current_task
     task = job.inference.current_task
     response = InferenceResult(
         **result_header(task.request_id), method="worker.infer",
@@ -272,7 +274,7 @@ async def test_judge_failure_then_ignore_keeps_cleanup_owner(store, completed_op
     assert notice.kind is JobKind.ARCHIVE and notice.assigned_worker_id is None
     assert notice.assignment_token is None
     assert notice.result_payload["terminal"]["type"] == "merge_archive"
-    assert store.assignments.assign_job("worker-a", "archive", "epoch") is None
+    assert JobSchedulingService(store.database).assign_job("worker-a", "archive", "epoch") is None
     stop, = store.stops.pending_for_worker("worker-a")
     assert stop.job_id == initial.arguments.job_id
     assert store.stops.confirm(

@@ -4,6 +4,7 @@ from datetime import timedelta
 
 import pytest
 
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import DeliveryState, FlowState, ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
 from app.github.webhooks import normalize_webhook
@@ -266,7 +267,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
     from app.contracts.protocol.execution import WorkspaceInitTask
 
-    next_job = store.assignments.assign_job("worker-a", "second", "epoch")
+    next_job = JobSchedulingService(store.database).assign_job("worker-a", "second", "epoch")
     next_task = WorkspaceInitTask.model_validate(next_job.payload["workspace_init"])
     assert isinstance(next_task, WorkspaceInitTask)
     next_branch = store.attempts.get_delivery(flow.id).branch

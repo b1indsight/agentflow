@@ -20,6 +20,7 @@ from app.contracts.result_models import EffectState, ResultPending
 from app.contracts.turn import TurnContext
 from app.controler.events.notifications import NotificationConsumer
 from app.controler.review.context import build_review_context
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.lifecycle import prove_reopen
 from app.controler.workflow.revisions import verify_revision_result
 from app.domain import models
@@ -99,7 +100,7 @@ async def pending_revision(store, revision_resources, request, delivered_revisio
                          settle_seconds=0, submit_grace_seconds=0)
     queued = settle(store)[0]
     assert queued.kind is models.JobKind.CODING
-    job = store.assignments.assign_job("worker-a", "token", "epoch")
+    job = JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch")
     github = RevisionGitHub()
     updates = getattr(request, "param", {})
     github.sha = updates.get("head", github.sha)
@@ -245,7 +246,7 @@ async def test_changed_pr_rebuilds_judge_context_before_unstarted_revision(store
     register_worker(store, "worker-a", repo=flow.repo, epoch="restarted")
     judge = SimpleNamespace(triage=AsyncMock(side_effect=lambda new: judge_decision(verdict, new)))
     await subject.triage(store.reviews.pending_triage()[0], judge)
-    replacement = store.assignments.assign_job("worker-a", "replacement", "restarted")
+    replacement = JobSchedulingService(store.database).assign_job("worker-a", "replacement", "restarted")
     assert replacement is not None and replacement.id != job.id
     prepared = await subject.prepare(replacement)
     assert isinstance(prepared, CodingTask) and prepared.previous_head_sha == "baseline"
@@ -387,7 +388,7 @@ async def test_failed_revision_retry_retains_repo_and_consumes_a_new_cycle(store
     assert binding.released_at is None
     github.sha = "collaborator"
     service.retry(store.flows.get_flow(flow.id))
-    replacement = store.assignments.assign_job("worker-a", "new-token", "epoch")
+    replacement = JobSchedulingService(store.database).assign_job("worker-a", "new-token", "epoch")
     assert replacement.id != job.id
     prepared = await subject.prepare(replacement)
     assert "alice: Fix the bound" in prepared.task_content
@@ -425,7 +426,7 @@ async def test_failed_revision_cannot_retry_coding_after_merge(store, service, p
     assert store.jobs.list_jobs(flow.id) == jobs
     assert store.flows.get_flow_execution(flow.id) == binding
     assert store.stops.pending_for_worker("worker-a") == [stop]
-    assert store.assignments.assign_job("worker-a", "after-merge", "epoch") is None
+    assert JobSchedulingService(store.database).assign_job("worker-a", "after-merge", "epoch") is None
     assert store.attempts.get_delivery(flow.id) == delivery
 
 
@@ -504,7 +505,7 @@ async def test_rejected_revision_notification_keeps_verified_result_recoverable(
     assert store.attempts.get_attempt(task.attempt_id).codex_session_id == "old-session"
     assert store.attempts.get_attempt(task.attempt_id).session_generation == 0
     assert store.reviews.pending(flow.id) == []
-    assert store.assignments.assign_job("worker-a", "next-token", "epoch") is None
+    assert JobSchedulingService(store.database).assign_job("worker-a", "next-token", "epoch") is None
 
 
 @pytest.mark.parametrize("merge_at", ["verification", "commit"])
@@ -557,7 +558,7 @@ async def test_revision_preparation_failure_is_persisted_and_explicitly_retryabl
     assert store.flows.get_flow(flow.id).state is models.FlowState.BLOCKED
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 0
     service.retry(flow)
-    replacement = store.assignments.assign_job("worker-a", "retry-token", "epoch")
+    replacement = JobSchedulingService(store.database).assign_job("worker-a", "retry-token", "epoch")
     assert isinstance(await subject.prepare(replacement), CodingTask)
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 0
 
@@ -701,7 +702,7 @@ async def test_console_continuation_only_sends_current_input(store, service, bro
     AgentInputStore(store.database).save_images(flow.id, [PNG_IMAGE])
     monkeypatch.setattr(subject.reads, "task_content", AsyncMock(side_effect=AssertionError("unexpected task read")))
     service.append_agent_task(flow.id, "Only this follow-up", str(uuid4()))
-    task = await subject.prepare(store.assignments.assign_job("worker-a", "next", "epoch"))
+    task = await subject.prepare(JobSchedulingService(store.database).assign_job("worker-a", "next", "epoch"))
     assert task.resume_session_id == "initial-session"
     assert task.task_content.endswith("# Current request\nOnly this follow-up")
     assert "# Original task" not in task.task_content and "Original requirements" not in task.task_content
@@ -714,7 +715,7 @@ async def test_retry_delivers_owner_input_that_failed_before_agent_invocation(
     # The failed job was Started by a worker, but the original conversation never saw the question.
     flow, subject, _ = browser_recovery
     service.append_agent_task(flow.id, "Keep the existing tests", str(uuid4()))
-    job = store.assignments.assign_job("worker-a", "first", "epoch")
+    job = JobSchedulingService(store.database).assign_job("worker-a", "first", "epoch")
     task = await subject.prepare(job)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "first", "epoch")
     subject.mark_started(job, "worker-a")
@@ -723,7 +724,7 @@ async def test_retry_delivers_owner_input_that_failed_before_agent_invocation(
     assert await apply_result(subject, job, failed) is models.JobState.FAILED
     report_settled(store, job.id, epoch="epoch")
     assert service.retry(flow)
-    followup = await subject.prepare(store.assignments.assign_job("worker-a", "retry", "epoch"))
+    followup = await subject.prepare(JobSchedulingService(store.database).assign_job("worker-a", "retry", "epoch"))
     assert followup.resume_session_id == task.resume_session_id
     assert "Keep the existing tests" in followup.task_content
     assert "coding workspace changed" in followup.task_content
@@ -733,11 +734,11 @@ async def test_retry_keeps_undispatched_instruction_current(store, service, brow
     # Signing can fail after the task is frozen but before the worker receives it.
     flow, subject, _ = browser_recovery
     service.append_agent_task(flow.id, "Increment exactly once", str(uuid4()))
-    original = store.assignments.assign_job("worker-a", "first", "epoch")
+    original = JobSchedulingService(store.database).assign_job("worker-a", "first", "epoch")
     await subject.prepare(original)
     await subject.fail(original, "assignment capability failed")
     assert service.retry(flow)
-    replacement = store.assignments.assign_job("worker-a", "second", "epoch")
+    replacement = JobSchedulingService(store.database).assign_job("worker-a", "second", "epoch")
     task = await subject.prepare(replacement)
     assert replacement.id != original.id
     assert task.task_content.endswith("# Current request\nIncrement exactly once")
@@ -752,7 +753,7 @@ async def test_console_retries_reconcile_previous_work_without_repeating_request
     turn = TurnContext(source="flow:123", source_attempt_id=17, request_id=str(uuid4()), notify=["user:alice"])
     service.append_agent_task(flow.id, original, turn.request_id, turn=turn)
     for index in range(3):
-        job = store.assignments.assign_job("worker-a", str(index), "epoch")
+        job = JobSchedulingService(store.database).assign_job("worker-a", str(index), "epoch")
         task = await subject.prepare(job)
         assert task.turn == turn
         assert task.task_content.count(original) == 1
@@ -776,7 +777,7 @@ async def test_console_retries_reconcile_previous_work_without_repeating_request
 async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(store, service, browser_recovery):
     flow, subject, github = browser_recovery
     service.append_agent_task(flow.id, "Change the retry limit", str(uuid4()))
-    job = store.assignments.assign_job("worker-a", "question", "epoch")
+    job = JobSchedulingService(store.database).assign_job("worker-a", "question", "epoch")
     task = await subject.prepare(job)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "question", "epoch")
     subject.mark_started(job, "worker-a")
@@ -786,7 +787,7 @@ async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(stor
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt.awaiting_input and attempt.delivery.pr_number == task.pr_number and attempt.delivery.head_sha == task.previous_head_sha
     service.append_agent_task(flow.id, "Use five", str(uuid4()))
-    next_job = store.assignments.assign_job("worker-a", "reply", "epoch")
+    next_job = JobSchedulingService(store.database).assign_job("worker-a", "reply", "epoch")
     next_task = await subject.prepare(next_job)
     assert next_job.id != job.id and next_task.attempt_id == task.attempt_id
     assert next_task.pr_number == task.pr_number and next_task.resume_session_id == task.resume_session_id
@@ -888,7 +889,7 @@ async def _commit_finish(store, service, browser_recovery, mode="mixed", *, issu
     turn = TurnContext(source=source, source_attempt_id=target.required_attempt_id + int(mode == "late"),
                        request_id=str(uuid4()), notify=[source, "user:alice"])
     service.append_agent_task(flow.id, "Check row count", turn.request_id, turn=turn)
-    job = store.assignments.assign_job("worker-a", "check", "epoch")
+    job = JobSchedulingService(store.database).assign_job("worker-a", "check", "epoch")
     task = await subject.prepare(job)
     assert task.turn == turn
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "check", "epoch")
@@ -1014,7 +1015,7 @@ async def test_finish_delivers_only_committed_results_once(store, service, brows
         }
     register_worker(store, "worker-c", repo=flow.repo, epoch="epoch")
     initial = enqueue_job(store, target.id, models.JobKind.INITIAL)
-    assert store.assignments.assign_job("worker-c", "start", "epoch").id == initial.id
+    assert JobSchedulingService(store.database).assign_job("worker-c", "start", "epoch").id == initial.id
     if mode == "retry":
         with monkeypatch.context() as patch:
             patch.setattr(ControlService, "enqueue_locked_input", Mock(side_effect=OperationalError))
@@ -1043,7 +1044,7 @@ async def test_finish_delivers_only_committed_results_once(store, service, brows
         assert not queued
         return
     reply, = queued
-    assert store.assignments.assign_job("worker-c", "read", "epoch").id == reply.id
+    assert JobSchedulingService(store.database).assign_job("worker-c", "read", "epoch").id == reply.id
     assert "7 rows" in reply.payload["instruction"] and turn.request_id in reply.payload["instruction"]
     sender = TurnContext.model_validate(reply.payload["turn"])
     assert sender.source == f"flow:{flow.id}" and sender.source_attempt_id == job.attempt_id
@@ -1053,7 +1054,7 @@ async def test_finish_delivers_only_committed_results_once(store, service, brows
 async def test_queued_delegate_cannot_restart_a_failed_turn(store, service, browser_recovery):
     flow, subject, _ = browser_recovery
     service.append_agent_task(flow.id, "Start", str(uuid4()))
-    job = store.assignments.assign_job("worker-a", "check", "epoch")
+    job = JobSchedulingService(store.database).assign_job("worker-a", "check", "epoch")
     task = await subject.prepare(job)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "check", "epoch")
     subject.mark_started(job, "worker-a")
@@ -1066,7 +1067,7 @@ async def test_queued_delegate_cannot_restart_a_failed_turn(store, service, brow
     assert store.flows.get_flow(flow.id).state is models.FlowState.BLOCKED
     owner = TurnContext(source="user:alice", request_id=str(uuid4()))
     service.append_agent_task(flow.id, "Recover", owner.request_id, turn=owner)
-    resumed = store.assignments.assign_job("worker-a", "recover", "epoch")
+    resumed = JobSchedulingService(store.database).assign_job("worker-a", "recover", "epoch")
     assert resumed.payload["instruction"] == "Recover"
 
 
@@ -1114,7 +1115,7 @@ async def test_concurrent_notifications_one_turn_and_pinned_replies(store, servi
     _notice(store, target, senders[0], 3)
     consumers[0].sweep()
     service.dispatch_pending_inputs()
-    job = store.assignments.assign_job("worker-a", "batch", "epoch")
+    job = JobSchedulingService(store.database).assign_job("worker-a", "batch", "epoch")
     assert job.id == queued.id
     task = await subject.prepare(job)
     assert task.turn is None

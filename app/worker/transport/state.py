@@ -70,12 +70,17 @@ from app.contracts.protocol.workspace import ProvisionResult, RepositoryDemand, 
 from app.contracts.validation import RejectedMessage
 from app.domain.inference_models import InferenceCapability
 from app.domain.models import WorkspaceInventory
+from app.domain.scheduling.resources import MAX_OBSERVED_EXECUTIONS
 from app.worker.errors import WorkerProtocolError
+from app.worker.resources import sample
 from app.worker.transport.inference import WorkerInferenceCallbacks
 from app.worker.workspace.workspaces import RepositoryProvisionError
 
 if TYPE_CHECKING:
     from app.worker.runtime import WorkerRuntime
+
+
+RESOURCE_REPORT_INTERVAL = 15.0
 
 
 def control_ack(ack_id: str) -> WorkerMessageUnion:
@@ -116,6 +121,7 @@ class WorkerStateCallbacks:
         self.on_ready = on_ready
         self.inference = inference
         self.inference_callbacks = inference_callbacks
+        self._reporter: asyncio.Task[None] | None = None
         self.register: Register | None = None
         self.ready = False
         self.expected_result: dict[int, AcceptResultRequest] = {}
@@ -220,6 +226,10 @@ class WorkerStateCallbacks:
         self.register = Register(
             **message_header(None),
             control="register",
+            resources=(
+                await asyncio.to_thread(sample, self.runtime.settings.worker_root)
+                if self.runtime.settings.execute else None
+            ),
             worker_id=self.worker_id,
             workspace=default.workspace,
             repo_workspace_limit=repo_limit,
@@ -286,6 +296,8 @@ class WorkerStateCallbacks:
                 # Executor requests must follow every reconnect heartbeat on this connection.
                 self.ready = True
                 self.on_ready(True)
+                if self.runtime.settings.execute and self._reporter is None:
+                    self._reporter = asyncio.create_task(self._report_resources())
                 if self._inventory_dirty:
                     await self.report_inventory()
                 logger.bind(event="worker_connected", reason_code="ok", worker_id=self.worker_id).info("")
@@ -576,7 +588,28 @@ class WorkerStateCallbacks:
         if messages:
             await self.session.send(*messages)
 
+    async def _report_resources(self) -> None:
+        while self.ready:
+            await asyncio.sleep(RESOURCE_REPORT_INTERVAL)
+            # Capture before sampling so a concurrent dispatch cannot release its own budget.
+            observed = [
+                execution_call_id(lease.job_id, lease.assignment_token)
+                for execution in self.runtime.executions.values()
+                if (lease := execution.lease()) is not None and lease.job_id in self._authorized
+            ]
+            resources = await asyncio.to_thread(sample, self.runtime.settings.worker_root)
+            if resources is None or not self.ready:
+                continue
+            await self.session.send(Inventory(
+                **message_header(self.session.epoch), control="inventory", payload=[],
+                inventory=[], recoveries=[], inventory_complete=True,
+                resources=resources.model_copy(update={"observed_executions": observed[:MAX_OBSERVED_EXECUTIONS]}),
+            ))
+
     async def aclose(self) -> None:
+        if self._reporter:
+            self._reporter.cancel()
+            await asyncio.gather(self._reporter, return_exceptions=True)
         observers = [task for _, task in self._stops.values()]
         for task in observers:
             task.cancel()

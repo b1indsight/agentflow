@@ -26,6 +26,7 @@ from app.controler.console.events import REPLAY_LIMIT, FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.http.api import create_app
 from app.controler.workers.conversation import ConversationService
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import InferenceMessage, InferenceTask
@@ -860,7 +861,7 @@ def flow_ready_for_agent_task(store):
     store.attempts.update_attempt(attempt)
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
     initial = enqueue_job(store, flow.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("worker-1", "token", "epoch") is not None
+    assert JobSchedulingService(store.database).assign_job("worker-1", "token", "epoch") is not None
     assert store.assignments.finish_assignment(initial.id, "worker-1", "token", JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
@@ -905,7 +906,7 @@ async def test_append_agent_task_delivers_to_existing_pr_and_records_input_once(
     assert job.kind is JobKind.CODING
     assert job.payload["agent_task_request_id"] == body["request_id"]
     assert store.reviews.batch_for_job(job) is None
-    assigned = store.assignments.assign_job("worker-1", "next-token", "epoch")
+    assigned = JobSchedulingService(store.database).assign_job("worker-1", "next-token", "epoch")
     assert assigned.id == job.id
     github = RecordingGitHub()
     github.pull_request = PullRequest(
@@ -994,7 +995,7 @@ def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime,
         receipt = ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned")
         assert store.stops.confirm("worker-1", receipt, "epoch")
         console_runtime.service.dispatch_pending_inputs()
-        claimed = store.assignments.assign_job("worker-1", "followup", "epoch")
+        claimed = JobSchedulingService(store.database).assign_job("worker-1", "followup", "epoch")
         assert claimed is not None and claimed.id == queued[0].id
 
 
@@ -1453,7 +1454,7 @@ def test_detail_explains_execution_facts_without_exposing_internal_errors(
     job = enqueue_job(store, issue_flow.id, JobKind.INITIAL)
     if scenario != "queued":
         register_worker(store, "worker-safe", repo=issue_flow.repo, epoch="epoch-safe")
-        assert store.assignments.assign_job("worker-safe", "private-assignment", "epoch-safe")
+        assert JobSchedulingService(store.database).assign_job("worker-safe", "private-assignment", "epoch-safe")
     delivery = store.attempts.bind_delivery(issue_flow.required_attempt_id, "flow/7")
     delivery.pr_number = 17
     delivery.state = DeliveryState.MERGED if kind is JobKind.ARCHIVE else DeliveryState.OPEN
@@ -1679,7 +1680,7 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
 ):
     register_worker(store, "worker-a", repo=issue_flow.repo, epoch="epoch-1")
     enqueue_job(store, issue_flow.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("worker-a", "assignment-1", "epoch-1")
+    assert JobSchedulingService(store.database).assign_job("worker-a", "assignment-1", "epoch-1")
     attempt = store.attempts.get_current_attempt(issue_flow)
     assert attempt is not None
     attempt.codex_session_id = SESSION

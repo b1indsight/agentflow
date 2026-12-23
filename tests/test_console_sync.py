@@ -16,6 +16,7 @@ from psycopg.types.json import Jsonb
 from app.contracts import conversation
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.workers.conversation import ConversationService
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.service import FlowReadOnly
 from app.domain.models import DeliveryState, JobKind
 from app.github import GitHubApp
@@ -57,7 +58,7 @@ async def test_history_only_reconnect_preserves_publication_and_cannot_read_work
     # Released bindings remain historical facts; reconnect must not wake their old source scans.
     register_worker(store, "w", repo=issue_flow.repo, epoch="old")
     enqueue_job(store, issue_flow.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("w", "token", "old")
+    assert JobSchedulingService(store.database).assign_job("w", "token", "old")
     service.cancel(issue_flow)
     assert store.flows.get_flow_execution(issue_flow.id).released_at is not None
     only_worker(store.database)
@@ -210,7 +211,7 @@ def test_reconnect_only_enqueues_worker_history(store, issue_flow, pending):
     # A connection epoch change used to restart completed GitHub scans and dirty active ones.
     register_worker(store, "w", repo=issue_flow.repo, epoch="old")
     enqueue_job(store, issue_flow.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("w", "token", "old")
+    assert JobSchedulingService(store.database).assign_job("w", "token", "old")
     sql_exec(store, 
         "UPDATE console_sync SET pending=(source='github' AND %s),dirty=false,cursor='checkpoint'",
         (pending,),
@@ -227,7 +228,7 @@ def test_reconnect_skips_released_binding(store, issue_flow, service):
     # Cancelling leaves a historical execution row pointing at the reconnecting worker.
     register_worker(store, "w", repo=issue_flow.repo, epoch="old")
     enqueue_job(store, issue_flow.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("w", "token", "old")
+    assert JobSchedulingService(store.database).assign_job("w", "token", "old")
     service.cancel(issue_flow)
     assert store.flows.get_flow_execution(issue_flow.id).released_at is not None
     sql_exec(store, "UPDATE console_sync SET pending=false,dirty=false")
@@ -240,7 +241,7 @@ def test_reconnect_and_publication_use_the_same_lock_order(store, issue_flow):
     # Hold publication first, then finish while the reconnect waits on that lock.
     register_worker(store, "w", repo=issue_flow.repo, epoch="old")
     enqueue_job(store, issue_flow.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("w", "token", "old") is not None
+    assert JobSchedulingService(store.database).assign_job("w", "token", "old") is not None
     only_worker(store._db)
     sync = ConsoleSyncStore(store._db)
     claim = sync.claim()
@@ -371,12 +372,12 @@ async def test_missing_session_recovers_only_after_that_session_is_reread(
     # A clean later session must not hide an earlier missing one, including after restart.
     register_worker(store, "old", repo=issue_flow.repo, epoch="first")
     enqueue_job(store, issue_flow.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("old", "first-job", "first")
+    assert JobSchedulingService(store.database).assign_job("old", "first-job", "first")
     control = service
     control.cancel(issue_flow)
     reopened = control.resume(issue_flow, expected_attempt_id=issue_flow.required_attempt_id)
     register_worker(store, "new", repo=issue_flow.repo, epoch="second")
-    assert store.assignments.assign_job("new", "second-job", "second")
+    assert JobSchedulingService(store.database).assign_job("new", "second-job", "second")
     only_worker(store._db)
     sql_exec(store, "UPDATE console_sync SET dirty=FALSE")
     first = session_history(issue_flow, status, reached_end=status != "worker_unavailable")
