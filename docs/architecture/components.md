@@ -246,10 +246,10 @@ Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.
 
 ## 首次工作区选择
 
-启动依赖放行、INITIAL 入队后，[PlacementService](../../app/controler/workflow/placement.py) 在推理前读取 Issue 标题和正文，冻结输入并复用 JobInference。读取失败由准备阶段的重试策略判定，永久错误或预算耗尽时通过控制端结果收件箱结算。初始化后 ASK 和首次编码使用同一份快照。推理走独立槽，等待结果时不占编码工作区。
+启动依赖放行、INITIAL 入队后，[PlacementService](../../app/controler/workflow/placement.py) 在推理前读取 Issue 标题和正文，把输入冻结到 INITIAL 的 `payload.placement.content` 并复用 JobInference。评估完成后在同一对象保存 `demand` 和 `degraded`。新建 INITIAL 时去掉旧评估，避免手动重试沿用旧结果。读取失败由准备阶段的重试策略判定，永久错误或预算耗尽时通过控制端结果收件箱结算。初始化后 ASK 和首次编码使用同一份快照。推理走独立槽，等待结果时不占编码工作区。
 
 与 ASK 一样，需求推理以 `source_job_id` 关联 INITIAL，以 `source_key=placement` 去重。排队和运行中的推理不再进入待评估列表。控制端监听调度和推理结算通知，读取已保存的结果并校验，写入需求的事务同时通知 Worker 重新尝试领取。定期扫描负责补偿遗漏的通知与到期的重试。评估流程通过 `database_work` 在事件循环外执行同步数据库操作。
 
 没有在线 JSON 推理能力时使用中档，纯旧版集群沿用原领取顺序。推理失败也按中档降级，无法保证识别自然语言中的约束。已绑定的 ASK、编码和续跑不重新选机。
 
-[采集器](../../app/worker/resources.py) 通过 Register 和空闲期也会发送的 Inventory 上报执行环境。先升级控制端，再升级 Worker。WorkerStore 按连接代次更新快照。[领域策略](../../app/domain/scheduling/resources.py) 按系统、架构和 GPU 枚举过滤候选，用 45 秒内的余量按等级目标打分。要求 GPU 时需有新鲜的设备信息。所需资源实测为零时等待，正余量低于目标按比例降分。每次调度查询只解析一次各 Worker 快照并汇总预留，领取复查重新计算。Linux cgroup v2 下按 CPU 配额和使用量增量计算可用核数，按内存限额和当前用量计算余量。[JobSchedulingService](../../app/controler/workflow/job_scheduling.py) 在事务内调用 AssignmentStore 获取候选和快照，按队列顺序尝试领取，在 Worker、Flow 和 Job 锁内重新取快照复查。控制台、循环等待检测和领取共用[调度算法](../../app/domain/scheduling/policy.py)。算法只读取快照，计算预留、资格、排名和等待原因。AssignmentStore 负责查询、加锁和持久化绑定及分数。Worker 在采样前记录活跃执行调用 ID。仍在执行且快照未覆盖的任务按等级预留，扣除后不足则等待下次同步。CUDA 设置可见范围时由独立进程查询驱动，按 UUID 匹配显存。该预算不限制进程实际使用量。
+[采集器](../../app/worker/resources.py) 通过 Register 和空闲期也会发送的 Inventory 上报执行环境。先升级控制端，再升级 Worker。WorkerStore 按连接代次更新快照。[领域策略](../../app/domain/scheduling/resources.py) 按系统、架构和 GPU 枚举过滤候选，用 45 秒内的余量按等级目标打分。要求 GPU 时需有新鲜的设备信息。所需资源实测为零时等待，正余量低于目标按比例降分。每次调度查询只解析一次各 Worker 快照并汇总预留，领取复查重新计算。Linux cgroup v2 下按 CPU 配额和使用量增量计算可用核数，按内存限额和当前用量计算余量。[JobSchedulingService](../../app/controler/workflow/job_scheduling.py) 在事务内调用 AssignmentStore 获取候选和快照，按队列顺序尝试领取，在 Worker、Flow 和 Job 锁内重新取快照复查。控制台、循环等待检测和领取共用[调度算法](../../app/domain/scheduling/policy.py)。算法只读取快照，计算预留、资格、排名和等待原因。AssignmentStore 负责查询、加锁和持久化绑定。分数只在本次查询内有效，绑定时间取 `flow_executions.bound_at`。Worker 在采样前记录活跃执行调用 ID。快照未覆盖的活跃执行按同一 Flow、Attempt、Worker、工作区和代次下最近一条已分配 INITIAL 的等级预留，扣除后不足则等待下次同步。CUDA 设置可见范围时由独立进程查询驱动，按 UUID 匹配显存。该预算不限制进程实际使用量。

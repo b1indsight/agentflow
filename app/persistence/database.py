@@ -204,6 +204,22 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         raise ValueError(f"incomplete {sync_table}; inspect offline")
     require_worker_key(connection)
     updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
+    # Pre-release installations may already have placement columns. Preserve
+    # them and only copy decisions that have not moved to the INITIAL payload.
+    if ("jobs", "demand") in columns or ("jobs", "assessment") in columns:
+        demand = "demand" if ("jobs", "demand") in columns else "NULL::jsonb"
+        assessment = "assessment" if ("jobs", "assessment") in columns else "NULL::jsonb"
+        pending = (
+            " WHERE kind='initial' AND payload->'placement' IS NULL"
+            f" AND ({demand} IS NOT NULL OR {assessment} IS NOT NULL)"
+        )
+        if connection.execute("SELECT 1 FROM jobs" + pending + " LIMIT 1").fetchone():
+            updates.append(
+                "UPDATE jobs SET payload=COALESCE(payload,'{}'::jsonb) || jsonb_build_object("
+                f"'placement', COALESCE({assessment},'{{}}'::jsonb) ||"
+                f" CASE WHEN {demand} IS NULL THEN '{{}}'::jsonb ELSE jsonb_build_object('demand',{demand}) END)"
+                + pending
+            )
     if upgrade_sync:
         updates.append(GITHUB_SYNC_UPGRADE)
     if "scheduling_edges" not in tables or ("scheduling_waits", "recheck_until") not in columns:

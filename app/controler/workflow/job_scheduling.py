@@ -160,18 +160,16 @@ class JobSchedulingService:
             if locked is None:
                 continue
             flow, job, row = locked
-            score = None
             if row.bound_flow is None:
                 status = evaluate(assignments.scheduling_snapshot([flow.id])).get(flow.id)
                 if (
                     status is None
                     or status.job_id != job.id
-                    or not (current := status.permits(worker_id))
+                    or not status.permits(worker_id)
                 ):
                     continue
-                score = current.score
             claimed = assignments.claim_workspace(
-                flow, job, row, worker_id, token, connection_epoch, now, score
+                flow, job, row, worker_id, token, connection_epoch, now
             )
             if claimed is not None:
                 return claimed

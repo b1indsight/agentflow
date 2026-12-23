@@ -155,7 +155,7 @@ async def test_wire_assessment_before_workspace_binding(store, remote_flow, monk
             await wait_until(lambda: store.flows.get_flow_execution(flow.id) is not None)
             scanning.cancel()
             watching.cancel()
-        assert store.database.scalar("SELECT demand->>'tier' FROM jobs WHERE kind='initial'") == (
+        assert store.database.scalar("SELECT payload #>> '{placement,demand,tier}' FROM jobs WHERE kind='initial'") == (
             "small" if valid else "medium"
         )
 
@@ -270,12 +270,21 @@ def test_queued_v1_demand_keeps_backend_but_drops_minima(store, service):
     connect(store, "a")
     provision(store, "a")
     store.workers.report_resources("a", "epoch", machine(4))
+    # Simulate an installation of the earlier PR build.
+    store.database.exec("ALTER TABLE jobs ADD COLUMN assessment JSONB, ADD COLUMN demand JSONB")
     store.database.exec(
-        """UPDATE jobs SET demand='{"tier":"large","evidence":["CUDA 12 GiB"],
+        """UPDATE jobs SET assessment='{"content":"CUDA 12 GiB","degraded":false}', demand='{"tier":"large","evidence":["CUDA 12 GiB"],
            "hard_constraints":{"os":null,"arch":null,"gpu_backend":"cuda",
            "min_cores":32,"min_vram_bytes":12884901888}}' WHERE flow_id=%s AND kind='initial'""",
         (flow.id,),
     )
+    store.init_db()
+    store.database.exec("UPDATE jobs SET assessment=NULL,demand=NULL WHERE kind='initial'")
+    store.init_db()
+    saved = store.jobs.latest_initial(flow.required_attempt_id).payload
+    assert saved["workspace_init"]["flow_id"] == flow.id
+    assert saved["placement"]["content"] == "CUDA 12 GiB"
+    assert saved["placement"]["demand"]["tier"] == "large"
     status = evaluate(store.assignments.scheduling_snapshot([flow.id]))[flow.id]
     assert status.summary.scores == [81.25]
     assert JobSchedulingService(store.database).assign_job("a", "token", "epoch").flow_id == flow.id
@@ -435,3 +444,11 @@ def test_one_reservation_calculation_per_worker_per_scan(store, service, monkeyp
         assert len(statuses) == 2
         assert all(status.summary.scores == [100] for status in statuses.values())
         assert identify.call_count == count
+
+
+def test_placement_does_not_extend_jobs_schema(store):
+    store.init_db()
+    assert not store.database.exists(
+        "SELECT FROM pg_attribute WHERE attrelid='jobs'::regclass AND NOT attisdropped"
+        " AND attname IN ('assessment', 'demand', 'placed_at', 'resource_score')"
+    )

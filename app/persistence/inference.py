@@ -66,7 +66,7 @@ class InferenceStore(Repository):
                 initial = tx.lock_job(initial_id)
                 if (initial is None or initial.flow_id != flow_id or initial.attempt_id != attempt_id
                         or initial.kind is not JobKind.INITIAL or initial.state is not JobState.QUEUED
-                        or initial.assessment is None or initial.assessment.content is None
+                        or initial.placement_content is None
                         or not flow.accepts(JobKind.INFERENCE)):
                     raise InferenceError(InferenceFailure(code="cancelled"))
                 linked = tx.one(

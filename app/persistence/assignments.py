@@ -131,7 +131,7 @@ _EXECUTION_USED = """(
 
 # Legacy fleets and installations without a JSON inference lane can claim immediately.
 _NEEDS_ASSESSMENT = """
-j.kind='initial' AND j.demand IS NULL AND (j.assessment IS NOT NULL OR (
+j.kind='initial' AND j.payload->'placement'->'demand' IS NULL AND (j.payload->'placement' IS NOT NULL OR (
     EXISTS (SELECT FROM workers WHERE repository IS NULL AND execute
             AND resources IS NOT NULL AND status IN ('online','busy'))
     AND EXISTS (SELECT FROM workers WHERE repository IS NULL AND NOT draining
@@ -161,7 +161,8 @@ _CODING_SQL = (
 # Keep one row per queued Flow and candidate Worker, including the no-worker case.
 _SCHEDULING_SQL = f"""
 WITH pending AS (
-    SELECT j.flow_id,j.id AS job_id,j.kind,j.demand,j.assessment->>'degraded' AS degraded,
+    SELECT j.flow_id,j.id AS job_id,j.kind,j.payload->'placement'->'demand' AS demand,
+           j.payload->'placement'->>'degraded' AS degraded,
            ({_NEEDS_ASSESSMENT}) AS assessing,j.created_at,f.repo,a.coding_agent, {_JOB_WAIT} AS job_wait
     FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id
     WHERE j.flow_id=ANY(%s) AND j.state='queued' AND {_PENDING_JOB}
@@ -172,9 +173,14 @@ WITH pending AS (
     SELECT owner.*,
        ARRAY(SELECT jsonb_build_array(active.id,active.assignment_token,initial.demand)
              FROM workers busy JOIN jobs active ON active.id=busy.current_job_id
-             JOIN jobs initial ON initial.attempt_id=active.attempt_id AND initial.kind='initial'
-             WHERE busy.worker_id=owner.worker_id AND initial.assigned_worker_id=owner.worker_id
-               AND initial.placed_at IS NOT NULL) AS reservations
+             JOIN LATERAL (
+                 SELECT j.payload->'placement'->'demand' AS demand FROM jobs j
+                 WHERE j.flow_id=active.flow_id AND j.attempt_id=active.attempt_id AND j.kind='initial'
+                   AND j.assigned_worker_id=busy.worker_id AND j.workspace=busy.workspace
+                   AND j.generation=busy.generation
+                 ORDER BY j.id DESC LIMIT 1
+             ) initial ON TRUE
+             WHERE busy.worker_id=owner.worker_id) AS reservations
     FROM workers owner WHERE owner.repository IS NULL
 )
 SELECT a.flow_id,a.job_id,a.job_wait,a.demand,a.degraded,a.assessing,owner.resources,owner.resources_at,
@@ -274,7 +280,7 @@ class AssignmentStore(Repository):
             current = tx.lock_job(initial.id)
             assignments = AssignmentStore(tx)
             if (current is None or current.kind is not JobKind.INITIAL
-                    or current.state is not JobState.QUEUED or current.assessment is not None
+                    or current.state is not JobState.QUEUED or current.placement_content is not None
                     or current.prepare_failures != initial.prepare_failures
                     or not assignments._accepts_assignment(current, flow)):
                 return
@@ -290,7 +296,7 @@ class AssignmentStore(Repository):
         return self._db.one(
             "UPDATE jobs SET state='failed',last_error='Placement reassessment requested',updated_at=%s"
             " WHERE flow_id=%s AND attempt_id=%s AND kind='initial' AND state='queued'"
-            " AND demand IS NOT NULL AND placed_at IS NULL"
+            " AND payload->'placement'->'demand' IS NOT NULL AND attempt=0"
             " AND NOT EXISTS (SELECT FROM flow_executions b WHERE b.flow_id=jobs.flow_id"
             " AND b.released_at IS NULL) RETURNING *",
             (self._db.now(), flow.id, flow.required_attempt_id), model=Job,
@@ -298,20 +304,21 @@ class AssignmentStore(Repository):
 
     def freeze_assessment(self, initial: Job, content: str) -> bool:
         return self._db.exec(
-            "UPDATE jobs SET assessment=%s,prepare_failures=0,prepare_first_failed_at=NULL,"
+            "UPDATE jobs SET payload=COALESCE(payload,'{}'::jsonb) || %s,"
+            " prepare_failures=0,prepare_first_failed_at=NULL,"
             " prepare_next_at=NULL,prepare_last_error=NULL,last_error=NULL"
             " WHERE id=%s AND prepare_failures=%s AND state='queued' AND kind='initial'"
-            " AND assessment IS NULL AND demand IS NULL AND " + _ASSIGNMENT_FLOW,
-            (Jsonb({"content": content}), initial.id, initial.prepare_failures),
+            " AND payload->'placement' IS NULL AND " + _ASSIGNMENT_FLOW,
+            (Jsonb({"placement": {"content": content}}), initial.id, initial.prepare_failures),
         ) == 1
 
     def finish_assessment(self, job_id: int, demand: SchedulingDemand, *, degraded: bool) -> None:
         with self._db.transaction() as tx:
             changed = tx.exec(
-                "UPDATE jobs SET demand=%s, assessment=assessment || %s"
-                " WHERE id=%s AND state='queued' AND kind='initial' AND demand IS NULL"
-                " AND assessment->>'content' IS NOT NULL AND " + _ASSIGNMENT_FLOW,
-                (Jsonb(demand.model_dump()), Jsonb({"degraded": degraded}), job_id),
+                "UPDATE jobs SET payload=jsonb_set(payload,'{placement}',(payload->'placement') || %s)"
+                " WHERE id=%s AND state='queued' AND kind='initial' AND payload->'placement'->'demand' IS NULL"
+                " AND payload->'placement'->>'content' IS NOT NULL AND " + _ASSIGNMENT_FLOW,
+                (Jsonb({"demand": demand.model_dump(), "degraded": degraded}), job_id),
             )
             if changed:
                 # INITIAL is already queued, so the normal enqueue trigger will not fire.
@@ -435,26 +442,21 @@ class AssignmentStore(Repository):
 
     def claim_workspace(
         self, flow: Flow, job: Job, row: WorkspaceCandidate, worker_id: str, token: str,
-        connection_epoch: str, now: datetime, score: float | None,
+        connection_epoch: str, now: datetime,
     ) -> Job | None:
         """Bind the selected workspace and persist the claim in the caller's transaction."""
         if self._db._bound_connection is None:
             raise ValueError("binding requires a locked scheduling transaction")
-        if row.bound_flow is None:
-            if not self._db.exists(
-                # Older databases require a value for the unused repo_identity column.
-                "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,repo_identity)"
-                " VALUES (%s,%s,%s,%s,%s,'') ON CONFLICT(flow_id) DO UPDATE SET"
-                " worker_id=EXCLUDED.worker_id,workspace=EXCLUDED.workspace,generation=EXCLUDED.generation,"
-                " bound_at=EXCLUDED.bound_at,released_at=NULL"
-                " WHERE flow_executions.released_at IS NOT NULL RETURNING flow_id",
-                (row.flow_id, worker_id, row.workspace, row.generation, now),
-            ):
-                return None
-            self._db.exec(
-                "UPDATE jobs SET resource_score=%s,placed_at=%s WHERE id=%s",
-                (score, now, job.id),
-            )
+        if row.bound_flow is None and not self._db.exists(
+            # Older databases require a value for the unused repo_identity column.
+            "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,repo_identity)"
+            " VALUES (%s,%s,%s,%s,%s,'') ON CONFLICT(flow_id) DO UPDATE SET"
+            " worker_id=EXCLUDED.worker_id,workspace=EXCLUDED.workspace,generation=EXCLUDED.generation,"
+            " bound_at=EXCLUDED.bound_at,released_at=NULL"
+            " WHERE flow_executions.released_at IS NOT NULL RETURNING flow_id",
+            (row.flow_id, worker_id, row.workspace, row.generation, now),
+        ):
+            return None
         if row.pin_agent is not None:
             self._db.exec(
                 "UPDATE attempts SET coding_agent=%s,updated_at=%s WHERE id=%s AND coding_agent IS NULL",

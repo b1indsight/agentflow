@@ -67,7 +67,7 @@ class PlacementService:
 
     async def _assess(self, initial: Job) -> None:
         job_id, flow_id = initial.id, initial.required_flow_id
-        content = initial.assessment.content if initial.assessment else None
+        content = initial.placement_content
         if content is None:
             flow = await database_work(FlowStore(self.database).get_flow, flow_id)
             if not flow or initial.attempt_id != flow.current_attempt_id:

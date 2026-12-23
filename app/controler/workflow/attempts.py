@@ -46,6 +46,8 @@ class AttemptService:
 
     def enqueue_initial(self, flow: Flow, payload: dict | None = None, *, base_sha: str | None = None) -> Job:
         details = dict(payload or {})
+        # A retry inherits task inputs, never the previous INITIAL's decision.
+        details.pop("placement", None)
         if ("turn" not in details and "notification_batch" not in details
                 and (turn := AgentInputStore(self._database).first_turn(flow.id))):
             details["turn"] = turn.model_dump(mode="json")
@@ -63,8 +65,8 @@ class AttemptService:
         delivery = self._attempts.get_delivery(flow.id)
         if delivery and delivery.base_branch is None:
             await reads.require_available_branch(initial, reads.repository(flow, github), delivery.branch)
-        if initial.assessment and initial.assessment.content is not None:
-            return initial.assessment.content
+        if (content := initial.placement_content) is not None:
+            return content
         # Existing jobs and fleets without placement inference have no snapshot.
         if flow.issue_number is None:
             return flow.task_content

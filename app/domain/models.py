@@ -223,13 +223,7 @@ class FlowToolCall(BaseModel):
 WORKSPACE_KINDS = (JobKind.INITIAL, JobKind.ASK, JobKind.CODING)
 
 
-class PlacementAssessment(BaseModel):
-    content: str | None = None
-    degraded: bool | None = None
-
-
 class Job(BaseModel):
-    assessment: PlacementAssessment | None = None
     id: int
     flow_id: int | None
     attempt_id: int | None = Field(frozen=True)
@@ -279,6 +273,12 @@ class Job(BaseModel):
         elif self.flow_id is None or self.inference is not None:
             raise ValueError("coding jobs require a Flow and cannot contain inference")
         return self
+
+    @property
+    def placement_content(self) -> str | None:
+        """Read the input frozen for this INITIAL and its derived tasks."""
+        placement = (self.payload or {}).get("placement")
+        return placement.get("content") if placement else None
 
     @property
     def coding_purpose(self) -> CodingPurpose | None:
