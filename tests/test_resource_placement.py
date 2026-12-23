@@ -1,6 +1,6 @@
 """First-start scheduling across independent polling connections."""
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -10,7 +10,7 @@ from app.controler.workflow.inference import JobInference
 from app.controler.workflow.placement import PlacementService
 from app.domain.inference_models import InferenceCapability, InferenceOutput
 from app.domain.models import JobState
-from app.domain.resources import GPU, GiB, ResourceSnapshot
+from app.domain.resources import GPU, GiB, ResourceSnapshot, SchedulingDemand, resource_fit
 from app.github import GitHubError, GitHubErrorKind, Issue
 from tests.github import RecordingGitHub
 from tests.test_coordinator import apply_result, coordinator, finish_naming_and_claim
@@ -60,13 +60,13 @@ async def test_first_start_waits_for_inference_and_matching_device(
             request_digest=task.digest,
             adapter_version="mock",
             text='{"tier":"large","evidence":["Linux x86_64 CUDA 12 GiB"],"hard_constraints":'
-            '{"os":"linux","arch":"x86_64","gpu_backend":"cuda","min_vram_bytes":12884901888}}',
+            '{"os":"linux","arch":"x86_64","gpu_backend":"cuda"}}',
         )
 
     monkeypatch.setattr(JobInference, "infer", infer)
     await placement.scan()
     assert claim("a", "wrong-platform", "epoch") is None
-    assert claim("c", "too-small", "epoch") is None
+    assert claim("c", "lower-score", "epoch") is None
     if recover:
         now = store.database.now()
         monkeypatch.setattr(store.database, "_clock", lambda: now + timedelta(seconds=46))
@@ -79,11 +79,9 @@ async def test_first_start_waits_for_inference_and_matching_device(
         store.workers.report_resources("c", "epoch", machine(4))
         store.workers.report_resources("c", "old", machine(24))
         assert claim("c", "stale", "epoch") is None
-        assert (
-            store.assignments.scheduling_status([flow.id])[flow.id].summary.reason
-            == "vram_insufficient"
-        )
-        store.workers.report_resources("c", "epoch", machine(16))
+        summary = store.assignments.scheduling_status([flow.id])[flow.id].summary
+        assert summary.state == "ready" and summary.scores == [81.25, 81.25]
+        store.workers.report_resources("b", "epoch", machine(2))
     assert claim("c" if recover else "b", "token", "epoch").flow_id == flow.id
 
 
@@ -199,3 +197,47 @@ async def test_issue_failure_settles_before_placement(store, service, monkeypatc
     assert store.jobs.get_job(job.id).state is JobState.FAILED
     assert store.flows.get_flow_execution(flow.id) is None
     assert not store.assignments.pending_assessments()
+
+
+@pytest.mark.parametrize(
+    "gpu,reason", [("any", None), ("required", "gpu_unavailable"), ("cuda", "gpu_unavailable")]
+)
+def test_gpu_choice_and_tier_scoring(gpu, reason):
+    now = datetime.now(UTC)
+    demand = SchedulingDemand.model_validate(
+        {
+            "hard_constraints": {"os": "any", "arch": "any", "gpu_backend": gpu},
+            "tier": "large",
+            "evidence": [],
+        }
+    )
+    cpu = machine(0).model_copy(update={"gpus": []})
+    assert resource_fit(demand, cpu, now, now, [])[1] == reason
+    metal = cpu.model_copy(update={"gpus": [GPU(backend="metal")]})
+    assert resource_fit(demand, metal, now, now, [])[1] == (
+        "gpu_unavailable" if gpu == "cuda" else None
+    )
+    assert resource_fit(demand, machine(4), now, now, []) == (100 if gpu == "any" else 81.25, None)
+
+
+def test_numeric_minima_are_not_inference_options():
+    with pytest.raises(ValueError, match="min_vram_bytes"):
+        SchedulingDemand.model_validate(
+            {"tier": "large", "evidence": [], "hard_constraints": {"min_vram_bytes": 12 * GiB}}
+        )
+
+
+def test_queued_v1_demand_keeps_backend_but_drops_minima(store, service):
+    flow = service.create_flow("owner/repo", None, 42, task_content="CUDA 12 GiB")
+    connect(store, "a")
+    provision(store, "a")
+    store.workers.report_resources("a", "epoch", machine(4))
+    store.database.exec(
+        """UPDATE jobs SET demand='{"tier":"large","evidence":["CUDA 12 GiB"],
+           "hard_constraints":{"os":null,"arch":null,"gpu_backend":"cuda",
+           "min_cores":32,"min_vram_bytes":12884901888}}' WHERE flow_id=%s AND kind='initial'""",
+        (flow.id,),
+    )
+    status = store.assignments.scheduling_status([flow.id])[flow.id]
+    assert status.summary.scores == [81.25]
+    assert store.assignments.assign_job("a", "token", "epoch").flow_id == flow.id

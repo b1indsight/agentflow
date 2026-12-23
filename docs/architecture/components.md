@@ -248,4 +248,4 @@ Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.
 
 启动依赖放行、INITIAL 入队后，[PlacementService](../../app/controler/workflow/placement.py) 在推理前读取 Issue 标题和正文，冻结输入并复用 JobInference。读取失败由准备阶段的重试策略判定，永久错误或预算耗尽时通过控制端结果收件箱结算。初始化后 ASK 和首次编码使用同一份快照。推理走独立槽，等待结果时不占编码工作区。没有在线 JSON 推理能力时使用中档，纯旧版集群沿用原领取顺序。推理失败也按中档降级，无法保证识别自然语言中的约束。已绑定的 ASK、编码和续跑不重新选机。
 
-[采集器](../../app/worker/resources.py) 通过 Register 和空闲期也会发送的 Inventory 上报执行环境。先升级控制端，再升级 Worker。WorkerStore 按连接代次更新快照。[领域策略](../../app/domain/resources.py) 用 45 秒内的余量过滤显式最低值，再按等级目标打分。AssignmentStore 复用调度状态查询筛选当前能领取的机器，在 Worker、Flow 和 Job 锁内复查排名并记录分数。采样间隔内扣除首次绑定后仍在执行的任务预算。该预算不限制进程实际使用量。
+[采集器](../../app/worker/resources.py) 通过 Register 和空闲期也会发送的 Inventory 上报执行环境。先升级控制端，再升级 Worker。WorkerStore 按连接代次更新快照。[领域策略](../../app/domain/resources.py) 按系统、架构和 GPU 枚举过滤候选，用 45 秒内的余量按等级目标打分。要求 GPU 时需有新鲜的设备信息。数值低于目标仍可领取。AssignmentStore 复用调度状态查询筛选当前能领取的机器，在 Worker、Flow 和 Job 锁内复查排名并记录分数。采样间隔内扣除首次绑定后仍在执行的任务预算。该预算不限制进程实际使用量。

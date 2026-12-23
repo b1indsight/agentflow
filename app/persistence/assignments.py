@@ -265,7 +265,6 @@ class SchedulingStatus:
         if None in reasons:
             return Scheduling(state="ready")
         for reason in ("worker_full", "workspace_busy", "provisioning", "repo_full", "inventory_pending", "worker_offline",
-                       "cpu_insufficient", "ram_insufficient", "disk_insufficient", "vram_insufficient",
                        "resources_unknown", "gpu_unavailable", "platform_mismatch"):
             if reason in reasons:
                 return Scheduling(state="waiting", reason=reason)
@@ -286,6 +285,17 @@ class PushCredentialScope:
     repo: str
     workspace: str
     generation: int
+
+
+def _stored_demand(value: Row | None) -> SchedulingDemand:
+    """Read v1 queued jobs and reservations without restoring numeric admission limits."""
+    if not value:
+        return DEFAULT_DEMAND
+    constraints = value["hard_constraints"]
+    choices = {key: constraints[key] for key in ("os", "arch", "gpu_backend") if constraints.get(key)}
+    if constraints.get("min_vram_bytes"):
+        choices.setdefault("gpu_backend", "required")
+    return SchedulingDemand.model_validate({**value, "hard_constraints": choices})
 
 
 class AssignmentStore(Repository):
@@ -374,11 +384,11 @@ class AssignmentStore(Repository):
                 if assessing:
                     wait = wait or "assessing_resources"
                 elif demand or snapshot:
-                    requirement = SchedulingDemand.model_validate(demand) if demand else DEFAULT_DEMAND
+                    requirement = _stored_demand(demand)
                     tier = requirement.tier
                     score, reason = resource_fit(
                         requirement, ResourceSnapshot.model_validate(snapshot) if snapshot else None,
-                        received, now, [SchedulingDemand.model_validate(r) if r else DEFAULT_DEMAND for r in reservations],
+                        received, now, [_stored_demand(r) for r in reservations],
                     )
                     row.update(score=score if snapshot else None, resource_reason=reason)
             status = statuses.setdefault(flow_id, SchedulingStatus(flow_id, job_id, now, wait, [], tier, degraded))
