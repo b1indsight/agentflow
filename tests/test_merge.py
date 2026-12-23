@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 from app.contracts.protocol.execution import ExecutionStopped
 from app.controler.config import ServerSettings
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.service import ControlService
 from app.domain.models import ArchiveReason, DeliveryState, Flow, FlowState, JobKind, JobState
 from app.domain.review_models import BatchState
@@ -173,7 +174,7 @@ async def test_merge_retires_review_but_keeps_resources_until_stop_cleanup(store
     flow = store.flows.get_flow(job.flow_id)
     await route_merge(store, flow)
     assert store.reviews.for_job(job).state is BatchState.CANCELLED
-    assert store.assignments.assign_job("worker-a", "archive-token", "epoch-a") is None
+    assert JobSchedulingService(store.database).assign_job("worker-a", "archive-token", "epoch-a") is None
     github = RecordingGitHub()
     subject = coordinator(store, github)
     assert await subject.results.apply(job.id) is JobState.DONE
@@ -181,9 +182,9 @@ async def test_merge_retires_review_but_keeps_resources_until_stop_cleanup(store
     assert github.comments == []
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     assert store.attempts.get_delivery(flow.id).state is DeliveryState.MERGED
-    assert store.assignments.assign_job("worker-a", "before-ack", "epoch-a") is None
+    assert JobSchedulingService(store.database).assign_job("worker-a", "before-ack", "epoch-a") is None
     report_settled(store, job.id, epoch="epoch-a")
-    assert store.assignments.assign_job("worker-a", "after-coding-ack", "epoch-a") is None
+    assert JobSchedulingService(store.database).assign_job("worker-a", "after-coding-ack", "epoch-a") is None
     assert [j.id for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING] == [job.id]
     assert store.flows.get_flow_execution(flow.id).released_at is None
     stop, = store.stops.pending_for_worker("worker-a")

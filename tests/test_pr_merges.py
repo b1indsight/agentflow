@@ -17,6 +17,7 @@ from app.contracts.protocol.tools import (
 from app.controler.workers.flow.info import get_flow_info
 from app.controler.workers.flow.merges import MergeService
 from app.controler.workers.flow.service import FlowToolRejected
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import DeliveryState
 from app.github import GitHubError, GitHubErrorKind, Installation, Repository
 from app.persistence.flows import AttemptStore
@@ -223,7 +224,7 @@ async def test_existing_pr_assignment_scope(store, completed_open_initial, purpo
     flow, subject, _, _, _ = completed_open_initial
     d = store.attempts.get_delivery(flow.id)
     job = enqueue_job(store, flow.id, JobKind.CODING, {"pr_number": 17, "purpose": purpose})
-    assert store.assignments.assign_job("worker-a", "revision", "epoch").id == job.id
+    assert JobSchedulingService(store.database).assign_job("worker-a", "revision", "epoch").id == job.id
     store.jobs.freeze_coding(job, CodingTask(
         flow_id=flow.id, repo=flow.repo, attempt_id=d.attempt_id, branch=d.branch, pr_number=17,
         issue_number=None, purpose=purpose, task_content="Review incoming PR",

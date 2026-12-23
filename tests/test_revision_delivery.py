@@ -19,6 +19,7 @@ from app import github as gh
 from app.contracts.protocol.execution import AssignmentArguments, CodingResult, CodingTask
 from app.contracts.result_models import ResolveEffect
 from app.controler.review.resolution import plan_resolution
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.revisions import revision_mismatch
 from app.domain import models
 from app.domain.review_models import FeedbackUpdate
@@ -508,7 +509,7 @@ async def revision_control(store, completed_open_initial, revision_feedback, req
         await subject.triage(batch, judge)
         batch = store.reviews.get_batch(batch.id)
     assert batch.job_id is not None
-    job = store.assignments.assign_job("worker-a", "revision-token", "epoch")
+    job = JobSchedulingService(store.database).assign_job("worker-a", "revision-token", "epoch")
     assert job is not None and job.id == batch.job_id and job.kind is models.JobKind.CODING
     task = await subject.prepare(job)
     assert isinstance(task, CodingTask)
@@ -882,7 +883,7 @@ async def test_review_question_keeps_its_feedback_versions_after_user_reply(revi
     assert store.jobs.get_job(job.id).coding_purpose == task.purpose
     report_settled(store, job.id, epoch="epoch")
     ControlService(database=store.database).append_agent_task(job.flow_id, "Use five", "reply")
-    replacement = store.assignments.assign_job("worker-a", "reply-token", "epoch")
+    replacement = JobSchedulingService(store.database).assign_job("worker-a", "reply-token", "epoch")
     assert replacement.id != job.id and store.reviews.for_job(replacement).feedback == feedback
     continued = await subject.prepare(replacement)
     assert continued.purpose == task.purpose

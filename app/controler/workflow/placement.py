@@ -16,7 +16,7 @@ from app.controler.workflow.preparation import (
 )
 from app.domain.inference_models import InferenceError, InferenceMessage, InferenceTask
 from app.domain.models import Job
-from app.domain.resources import DEFAULT_DEMAND, HardConstraints, SchedulingDemand
+from app.domain.scheduling.resources import DEFAULT_DEMAND, HardConstraints, SchedulingDemand
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database

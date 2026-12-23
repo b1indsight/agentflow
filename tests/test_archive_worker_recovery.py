@@ -6,8 +6,9 @@ from uuid import UUID, uuid4
 
 from app.contracts.protocol import execution
 from app.contracts.protocol.messages import Registered, parse_server_message
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import ArchiveReason, FlowState, JobKind, JobState, WorkspaceBinding
-from app.domain.resources import DEFAULT_DEMAND
+from app.domain.scheduling.resources import DEFAULT_DEMAND
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.execution import ExecutionState
@@ -40,7 +41,7 @@ async def matching_pool(store, root, flow, monkeypatch):
         assert store.workers.report_workspace("worker-a", "epoch-a", item)
     other = store.flows.create_flow(flow.repo, 9000, 42)
     queued = enqueue_job(store, other.id, JobKind.INITIAL)
-    claimed = store.assignments.assign_job("worker-a", "other-token", "epoch-a")
+    claimed = JobSchedulingService(store.database).assign_job("worker-a", "other-token", "epoch-a")
     assert claimed.id == queued.id and claimed.workspace == other_id
     other_binding = WorkspaceBinding(repository=flow.repo, flow_id=other.id, workspace=claimed.workspace,
                                      generation=claimed.generation)
@@ -175,7 +176,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
             assert store.assignments.freeze_assessment(queued, "Reuse workspace")
             store.assignments.finish_assessment(queued.id, DEFAULT_DEMAND, degraded=False)
             epoch = store.workers.list_workers()[0].connection_epoch
-            replacement = store.assignments.assign_job("worker-a", "next-generation", epoch)
+            replacement = JobSchedulingService(store.database).assign_job("worker-a", "next-generation", epoch)
             assert replacement.id == queued.id and replacement.workspace == binding.workspace
             assert replacement.generation == binding.generation + 1
             reused = WorkspaceBinding(repository=flow.repo, flow_id=successor.id, workspace=replacement.workspace,

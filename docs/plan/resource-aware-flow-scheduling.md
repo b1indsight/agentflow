@@ -27,10 +27,10 @@
 若输入仅为“修改 README 中的错别字”，预期返回 `{"hard_constraints": {}, "tier": "small", "evidence": []}`，无需限定平台。对上面的训练任务，结果通过校验后再调用现有领取接口。
 
 ```python
-assignments = store.assignments
-assert assignments.assign_job("A", "token-a", "epoch-a") is None
-assert assignments.assign_job("C", "token-c", "epoch-c") is None
-job = assignments.assign_job("B", "token-b", "epoch-b")
+scheduler = JobSchedulingService(store.database)
+assert scheduler.assign_job("A", "token-a", "epoch-a") is None
+assert scheduler.assign_job("C", "token-c", "epoch-c") is None
+job = scheduler.assign_job("B", "token-b", "epoch-b")
 assert job is not None and job.flow_id == flow_id
 ```
 
@@ -63,7 +63,7 @@ HardConstraints(os: any | linux | macos | windows,
 
 系统、架构和 GPU 各自独立选取，缺省为 `any`，表示不限制。`required` 表示必须有 GPU，后端不限。模型仅对明确要求提供限制并引用原文。控制器校验枚举与引文是否存在，无法保证模型理解正确。资源数值只由等级决定。读取历史评估时忽略旧数值门槛，旧显存要求仍表示需要 GPU。等待评估时跳过此任务，其他任务可继续。无推理能力、输出不合法或等待超过 30 秒时，按无平台限制的中档评分并标记降级。未能识别的自然语言约束无法保证执行，状态中展示实际采用的条件。
 
-**领取与评分。** 保留 JobCoordinator 按连接调用 AssignmentStore.assign_job 的接口。持久层在现有 worker 锁内对同一 Flow 比较所有可立即领取的工作区，沿用仓库、连接、排空、配额、执行上限和后端检查。要求的平台与 GPU 必须匹配，显存按单个兼容设备的最大余量评分。工作区供给继续支持尚未准备好仓库的机器。已绑定任务沿用原路径。
+**领取与评分。** JobCoordinator 与独立推理槽按连接调用 JobSchedulingService.assign_job。服务管理事务及领取顺序，先锁 Worker，再锁 Flow 和 Job。AssignmentStore 负责 SQL、快照解码、行锁和绑定写入。领域包 app/domain/scheduling 根据快照汇总预留、判断资格和比较候选，控制台与等待检测也复用同一算法。首次领取与锁内复查分别读取快照，沿用仓库、连接、排空、配额、执行上限和后端检查。要求的平台与 GPU 必须匹配，显存按单个兼容设备的最大余量评分。工作区供给继续支持尚未准备好仓库的机器。已绑定任务沿用原路径。
 
 领域策略以当前可用核数、RAM、磁盘及需要时的显存计算 0 到 100 的匹配分。小、中、大档的初始目标分别为 2/4/8 核、4/8/16 GiB RAM、10/20/40 GiB 磁盘，GPU 任务另计 4/8/16 GiB 显存。各项达到等级目标即得满分，按余量占比封顶后等权平均，未知项计零。正余量无需达到等级目标，所需资源中任意一项新鲜实测值为零则等待。每次查询按 Worker 汇总一次预留并复用已验证的快照，锁内复查独立计算。相同分数优先执行槽占用率较低者，再按 worker ID 稳定排序。小任务达到目标后无需追逐更大容量。全部缺少快照且没有硬条件时保留旧领取顺序。
 

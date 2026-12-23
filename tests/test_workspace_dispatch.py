@@ -19,7 +19,7 @@ from app.contracts.validation import parse_worker_input
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.transport import control_ack
 from app.domain.models import ArchiveReason, JobKind, JobState
-from app.domain.resources import GiB, ResourceSnapshot
+from app.domain.scheduling.resources import GiB, ResourceSnapshot
 from app.persistence.database import required
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution

@@ -10,6 +10,7 @@ from app.contracts.protocol.common import ExecutionIdentity, call_header
 from app.contracts.protocol.tools import CreateFlow, FlowToolArguments, FlowToolRequest, OpenPR
 from app.contracts.result_models import ResultPending
 from app.controler.events.notifications import NotificationConsumer
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import FlowState, JobState, VcsKind
 from app.github import GitHubError, GitHubErrorKind, merges
 from tests.github import RecordingGitHub
@@ -170,7 +171,7 @@ async def test_pr_review(store, service, delegated, monkeypatch, mode):
     report_settled(store, a.id, epoch="epoch")
     db.exec("UPDATE jobs SET payload=payload-'activate_after' WHERE payload ? 'activate_after'")
     service.dispatch_pending_inputs()
-    review = store.assignments.assign_job("worker-a", "review", "epoch")
+    review = JobSchedulingService(store.database).assign_job("worker-a", "review", "epoch")
     if mode == "expired":
         assert review is None and db.scalar("SELECT state FROM notify") == "failed"
         return

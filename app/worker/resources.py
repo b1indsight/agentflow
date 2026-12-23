@@ -11,7 +11,7 @@ from time import monotonic, sleep
 import psutil
 from loguru import logger
 
-from app.domain.resources import GPU, ResourceSnapshot
+from app.domain.scheduling.resources import GPU, ResourceSnapshot
 
 CGROUP = Path("/sys/fs/cgroup")
 

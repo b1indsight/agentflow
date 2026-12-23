@@ -20,6 +20,7 @@ from app.controler.workers.conversation import (
     ConversationService,
 )
 from app.controler.workers.transport import control_ack
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.service import ControlService
 from app.domain.models import JobKind
 from tests.fakes import Socket
@@ -321,7 +322,7 @@ async def test_service_resolves_existing_database_metadata_and_released_binding(
     assert attempt is not None
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
     enqueue_job(store, flow.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("worker-1", "assignment", "epoch") is not None
+    assert JobSchedulingService(store.database).assign_job("worker-1", "assignment", "epoch") is not None
     assert (await service.read(flow.id, None, 100)).unavailable_reason == "no_session"
     attempt.codex_session_id = SESSION
     store.attempts.update_attempt(attempt)
@@ -349,7 +350,7 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
     ), "epoch")
     reopened = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
     register_worker(store, "worker-b", repo=flow.repo, epoch="next")
-    assert store.assignments.assign_job("worker-b", "new-assignment", "next")
+    assert JobSchedulingService(store.database).assign_job("worker-b", "new-assignment", "next")
     attempts = [store.attempts.get_current_attempt(f) for f in (flow, reopened)]
     for attempt, session, generation in zip(attempts, (SESSION, OTHER), (0, 1), strict=True):
         attempt.codex_session_id, attempt.session_generation = session, generation

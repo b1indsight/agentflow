@@ -6,6 +6,7 @@ from app.contracts.protocol.execution import ExecutionStopped, Failed
 from app.contracts.result_models import EffectState, PullRequestEffect, ResultPlan
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.effects import ResultEffects
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.github import PullRequest
 from app.plugins import get_plugin_manager
@@ -28,7 +29,7 @@ def running(store):
     flow, job = queued_initial(store)
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
-    assert store.assignments.assign_job("w", "token", "epoch")
+    assert JobSchedulingService(store.database).assign_job("w", "token", "epoch")
     assert store.assignments.start_assignment(job.id, attempt.id, "w", "token", "epoch")
     return flow, store.jobs.get_job(job.id)
 
@@ -71,7 +72,7 @@ def test_cancel_during_followup_preparation_stops_last_dispatched_job(store, ser
     assert store.assignments.finish_assignment(job.id, "w", "token", JobState.DONE, "epoch")
     sql_exec(store, "UPDATE jobs SET result_received_at=now() WHERE id=%s", (job.id,))
     followup = enqueue_job(store, flow.id, JobKind.CODING)
-    assert store.assignments.assign_job("w", "preparing", "epoch").id == followup.id
+    assert JobSchedulingService(store.database).assign_job("w", "preparing", "epoch").id == followup.id
     service.cancel(flow)
     stop, = store.stops.pending_for_worker("w")
     assert stop is not None and stop.job_id == job.id
@@ -86,7 +87,7 @@ def test_drain_survives_reconnect_and_allows_bound_followup(store, service):
     # The existing flow still owns the worker; only new Flow allocation is disabled.
     assert store.assignments.finish_assignment(job.id, "w", "token", JobState.DONE, "next")
     next_job = enqueue_job(store, flow.id, JobKind.CODING)
-    assert store.assignments.assign_job("w", "revision", "next").id == next_job.id
+    assert JobSchedulingService(store.database).assign_job("w", "revision", "next").id == next_job.id
     assert store.assignments.finish_assignment(next_job.id, "w", "revision", JobState.DONE, "next")
     service.cancel(flow)
     stop, = store.stops.pending_for_worker("w")
@@ -97,9 +98,9 @@ def test_drain_survives_reconnect_and_allows_bound_followup(store, service):
     another = store.flows.create_flow("owner/another", 2, 1)
     register_worker(store, "w", repo=another.repo, epoch="next")
     enqueue_job(store, another.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("w", "new", "next") is None
+    assert JobSchedulingService(store.database).assign_job("w", "new", "next") is None
     store.workers.drain("w", False)
-    assert store.assignments.assign_job("w", "new", "next") is not None
+    assert JobSchedulingService(store.database).assign_job("w", "new", "next") is not None
 
 
 def test_never_dispatched_cancel_needs_no_stop(store, service):
@@ -127,7 +128,7 @@ async def test_merge_during_cancel_retains_binding_until_original_stop_settles(s
     assert store.jobs.list_jobs(flow.id)[-1].id == job.id
     successor = store.flows.create_flow(flow.repo, 2, 1)
     queued = enqueue_job(store, successor.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("w", "before-stop", "epoch") is None
+    assert JobSchedulingService(store.database).assign_job("w", "before-stop", "epoch") is None
     assert store.stops.confirm(
         "w", ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"), "epoch"
     )
@@ -135,7 +136,7 @@ async def test_merge_during_cancel_retains_binding_until_original_stop_settles(s
     epoch = "reconnected" if reconnect else "epoch"
     if reconnect:
         register_worker(store, "w", repo=flow.repo, epoch=epoch)
-    replacement = store.assignments.assign_job("w", "replacement", epoch)
+    replacement = JobSchedulingService(store.database).assign_job("w", "replacement", epoch)
     assert replacement is not None and replacement.id == queued.id
     job = store.jobs.get_job(job.id)
     assert replacement.workspace == job.workspace and replacement.generation == job.generation + 1
@@ -210,7 +211,7 @@ async def test_finished_flow_releases_issue_while_workspace_waits_for_stop(store
 
 def test_lost_started_ack_cannot_requeue_then_cancel_as_unsent(store, service):
     flow, job = queued_initial(store)
-    assert store.assignments.assign_job("w", "token", "epoch")
+    assert JobSchedulingService(store.database).assign_job("w", "token", "epoch")
     assert store.assignments.authorize_dispatch(job.id, "w", "token", "epoch")
     assert not store.assignments.requeue_assignment(job.id, "w", "token", "epoch")
     store.workers.worker_disconnected("w", "lost ACK", "epoch")
@@ -224,7 +225,7 @@ def test_lost_started_ack_cannot_requeue_then_cancel_as_unsent(store, service):
 
 def test_cancel_during_preparation_releases_slot_without_nonexistent_journal(store, service):
     flow, job = queued_initial(store)
-    assert store.assignments.assign_job("w", "preparing", "epoch")
+    assert JobSchedulingService(store.database).assign_job("w", "preparing", "epoch")
     service.cancel(flow)
     assert store.stops.pending_for_worker("w") == []
     assert store.flows.get_flow_execution(flow.id).released_at is not None
@@ -233,7 +234,7 @@ def test_cancel_during_preparation_releases_slot_without_nonexistent_journal(sto
     assert not store.assignments.authorize_dispatch(job.id, "w", "preparing", "epoch")
     replacement = store.flows.create_flow("owner/repo", 2, 1)
     next_job = enqueue_job(store, replacement.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("w", "replacement", "epoch").id == next_job.id
+    assert JobSchedulingService(store.database).assign_job("w", "replacement", "epoch").id == next_job.id
     assert not store.assignments.clear_preparation(job.id, "w", "preparing", "epoch")
     assert any(w.current_job_id == next_job.id for w in store.workers.list_workspaces("w"))
 
@@ -246,7 +247,7 @@ def test_confirmed_stop_can_be_reacknowledged_after_flow_rebind(store, service):
     assert store.stops.confirm("w", receipt, "epoch")
     service.resume(store.flows.get_flow(flow.id), expected_attempt_id=flow.required_attempt_id)
     register_worker(store, "new-worker", repo=flow.repo, epoch="new-epoch")
-    replacement = store.assignments.assign_job("new-worker", "new-token", "new-epoch")
+    replacement = JobSchedulingService(store.database).assign_job("new-worker", "new-token", "new-epoch")
     assert replacement is not None
     before = store.flows.get_flow_execution(flow.id)
     register_worker(store, "w", epoch="reconnect")
@@ -364,14 +365,14 @@ async def test_cancelled_creation_persists_pr_identity_and_merge_before_stop(
         assert notice.assignment_token is None
         assert notice.result_payload["terminal"]["type"] == "merge_archive"
     assert store.flows.get_flow_execution(flow.id).released_at is not None
-    assert store.assignments.assign_job("w", "archive", "epoch") is None
+    assert JobSchedulingService(store.database).assign_job("w", "archive", "epoch") is None
 
 
 async def test_preparation_result_releases_cancelled_binding_after_application(
     store, service, recording_resources
 ):
     flow, job = queued_initial(store)
-    assigned = store.assignments.assign_job("w", "preparing", "epoch")
+    assigned = JobSchedulingService(store.database).assign_job("w", "preparing", "epoch")
     assert assigned is not None
     message = Failed(job_id=job.id, assignment_token="preparing", error="prepare failed")
     store.jobs.record_control_result(assigned, message, "prepare failed")

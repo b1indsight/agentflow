@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from app.contracts.protocol.execution import Failed
 from app.contracts.result_models import ResultPending
 from app.controler.config import ServerSettings
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.preparation import ExecutionInputs
 from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobState
@@ -30,7 +31,7 @@ async def pending_results(store, count):
         flow = required(ControlService(database=store.database).create_flow("owner/repo", issue, 42))
         worker = f"worker-{flow.id}"
         register_worker(store, worker, repo=flow.repo, epoch="epoch")
-        job = required(store.assignments.assign_job(worker, f"token-{flow.id}", "epoch"))
+        job = required(JobSchedulingService(store.database).assign_job(worker, f"token-{flow.id}", "epoch"))
         assignment = await subject.initialize_execution(job, worker, job.assignment_token, "epoch")
         assert isinstance(assignment, ExecutionInputs)
         task = assignment.task

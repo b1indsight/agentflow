@@ -70,7 +70,7 @@ from app.contracts.protocol.workspace import ProvisionResult, RepositoryDemand, 
 from app.contracts.validation import RejectedMessage
 from app.domain.inference_models import InferenceCapability
 from app.domain.models import WorkspaceInventory
-from app.domain.resources import MAX_OBSERVED_EXECUTIONS
+from app.domain.scheduling.resources import MAX_OBSERVED_EXECUTIONS
 from app.worker.errors import WorkerProtocolError
 from app.worker.resources import sample
 from app.worker.transport.inference import WorkerInferenceCallbacks

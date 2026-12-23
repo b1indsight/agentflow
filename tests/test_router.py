@@ -3,6 +3,7 @@ import pytest
 
 from app.controler.config import ServerSettings
 from app.controler.workflow.creation import FlowService
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import ArchiveReason, DeliveryState, FlowState
 from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
@@ -44,8 +45,8 @@ async def test_allowed_label_creates_one_flow_and_job(
     assert flow is not None
     assert flow.state is FlowState.QUEUED
     register_worker(store, "worker-1", repo=flow.repo)
-    assert store.assignments.assign_job("worker-1", "assignment-1") is not None
-    assert store.assignments.assign_job("worker-1", "assignment-2") is None
+    assert JobSchedulingService(store.database).assign_job("worker-1", "assignment-1") is not None
+    assert JobSchedulingService(store.database).assign_job("worker-1", "assignment-2") is None
 
 
 async def test_bot_and_non_allowlisted_users_do_not_trigger(

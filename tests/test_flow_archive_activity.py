@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 from psycopg.errors import CheckViolation, LockNotAvailable
 
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind
@@ -191,7 +192,7 @@ def test_archive_requires_activity_in_the_same_transaction(store, service):
 def test_archive_activity_failure_rolls_back_release_and_cancellation(store, service, monkeypatch):
     flow = service.create_flow("owner/repo", 8, 42)
     register_worker(store, "worker", repo=flow.repo)
-    store.assignments.assign_job("worker", "undispatched")
+    JobSchedulingService(store.database).assign_job("worker", "undispatched")
     before = authority(store, flow.id)
     original_flow = store.flows.get_flow(flow.id)
     original_append = ActivityStore.append_flow

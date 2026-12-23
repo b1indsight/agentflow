@@ -30,6 +30,7 @@ from app.domain.models import (
     shared_model_settings,
 )
 from app.domain.prerequisites import BlockReason
+from app.domain.scheduling.models import Scheduling
 
 Phase = Literal["queued", "running", "review", "blocked", "archived"]
 
@@ -194,15 +195,6 @@ class StartWait(ConsoleModel):
     pending: list[int] = Field(default_factory=list)
     blocked: list[DependencyBlock] = Field(default_factory=list)
     baseline: BaselineWait | None = None
-
-
-class Scheduling(ConsoleModel):
-    can_reassess: bool = Field(default=False, exclude_if=lambda v: not v)
-    degraded: bool | None = Field(default=None, exclude_if=lambda v: v is None)
-    tier: str | None = Field(default=None, exclude_if=lambda v: v is None)
-    scores: list[float] | None = Field(default=None, exclude_if=lambda v: v is None)
-    state: Literal["ready", "waiting", "unschedulable"]
-    reason: str | None = None
 
 
 class BlockingSlot(ConsoleModel):

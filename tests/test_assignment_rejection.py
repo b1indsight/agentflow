@@ -6,6 +6,7 @@ import pytest
 
 from app.contracts.protocol.execution import ExecutionStopped, Failed
 from app.contracts.receipts import decode_result_inbox
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import FlowState, JobKind, JobState
 from tests.flow_fixtures import enqueue_job
 from tests.workspace_fixtures import register_worker, report_settled
@@ -18,7 +19,7 @@ def test_assignment_rejection_preserves_competing_evidence(store, service, race)
     assert attempt is not None
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("worker", "token", "epoch")
+    assert JobSchedulingService(store.database).assign_job("worker", "token", "epoch")
     assert store.assignments.authorize_dispatch(job.id, "worker", "token", "epoch")
     if race == "started":
         assert store.assignments.start_assignment(job.id, attempt.id, "worker", "token", "epoch")

@@ -8,6 +8,7 @@ import pytest
 from app import github as gh
 from app.contracts.protocol.execution import CodingTask
 from app.contracts.result_models import EffectState, LabelEffect, ResolveEffect, ResultPending
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain import models
 from app.domain.review_models import FeedbackUpdate
 from app.github.models import threads as thread_api
@@ -110,7 +111,7 @@ async def thread_revision(store, request, thread_resources, delivered_revision_f
     if mode == "incomplete":
         github.thread = github.thread.model_copy(update={"complete": False})
     settle(store)
-    job = store.assignments.assign_job("worker-a", "token", "epoch")
+    job = JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch")
     subject = coordinator(store, github)
     task = await subject.prepare(job)
     assert isinstance(task, CodingTask)
@@ -421,7 +422,7 @@ async def test_next_revision_combines_valid_historical_coverage_on_the_same_pr(
         updated_at=new.updated_at, signal="request_changes", submitted=True,
     ), settle_seconds=0, submit_grace_seconds=0)
     settle(store)
-    job = store.assignments.assign_job("worker-a", "token", "epoch")
+    job = JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch")
     task = await subject.prepare(job)
     assert isinstance(task, CodingTask)
     assert task.previous_head_sha == "revision" and task.resume_session_id == "old-session"

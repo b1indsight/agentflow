@@ -63,12 +63,15 @@ class HardConstraints(ResourceModel):
     gpu_backend: Literal["any", "required", "cuda", "rocm", "metal"] = "any"
 
 
+Budget = tuple[int, int, int, int]
+
+
 class SchedulingDemand(ResourceModel):
     hard_constraints: HardConstraints
     tier: Tier
     evidence: list[str] = Field(max_length=16)
 
-    def targets(self) -> tuple[int, int, int, int]:
+    def targets(self) -> Budget:
         scale = {"small": 1, "medium": 2, "large": 4}[self.tier]
         vram = 0 if self.hard_constraints.gpu_backend == "any" else scale * 4 * GiB
         return scale * 2, scale * 4 * GiB, scale * 10 * GiB, vram
@@ -77,12 +80,23 @@ class SchedulingDemand(ResourceModel):
 DEFAULT_DEMAND = SchedulingDemand(hard_constraints=HardConstraints(), tier="medium", evidence=[])
 
 
+def reservation_total(
+    observed: set[str], active: list[tuple[str | None, SchedulingDemand]]
+) -> Budget | None:
+    """Only executions absent from this sample need a provisional budget."""
+    pending = [d.targets() for identity, d in active if identity not in observed]
+    if not pending:
+        return None
+    cpu, ram, disk, vram = zip(*pending, strict=True)
+    return sum(cpu), sum(ram), sum(disk), sum(vram)
+
+
 def resource_fit(
     demand: SchedulingDemand,
     snapshot: ResourceSnapshot | None,
     received: datetime | None,
     now: datetime,
-    reserved: tuple[int, ...] = (),
+    reserved: Budget | None = None,
 ) -> tuple[float, str | None]:
     """Filter explicit constraints before scoring headroom since the last sample."""
     h = demand.hard_constraints

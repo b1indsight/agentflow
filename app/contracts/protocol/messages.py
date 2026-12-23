@@ -70,7 +70,7 @@ from app.contracts.protocol.workspace import (
 )
 from app.domain.inference_models import InferenceCapability
 from app.domain.models import CodingBackend, WorkspaceInventory, normalize_coding_backend
-from app.domain.resources import ResourceSnapshot
+from app.domain.scheduling.resources import ResourceSnapshot
 
 # The two fixed packages, grouped by receiving endpoint. Each alias is
 # the only list of its members; directional parsing and _FIXED_METHODS derive from them.

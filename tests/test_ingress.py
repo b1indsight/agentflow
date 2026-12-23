@@ -8,6 +8,7 @@ import pytest_asyncio
 from psycopg import OperationalError
 
 from app.controler.runtime import ServerRuntime
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import FlowState
 from app.persistence.store import Store
 from tests.webhook_fixtures import issue_event, signed_headers, webhook_client
@@ -47,7 +48,7 @@ async def test_valid_signature_dispatches_webhook(
     assert flow is not None
     assert flow.state is FlowState.QUEUED
     register_worker(store, "worker-1", repo=flow.repo)
-    assert store.assignments.assign_job("worker-1", "assignment-1") is not None
+    assert JobSchedulingService(store.database).assign_job("worker-1", "assignment-1") is not None
 
 
 async def test_receipt_commit_failure_is_not_acknowledged(client, runtime, monkeypatch):

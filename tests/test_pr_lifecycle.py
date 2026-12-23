@@ -10,6 +10,7 @@ from app import github as gh
 from app.contracts.protocol.execution import CodingResult, ExecutionStopped, Succeeded
 from app.contracts.result_models import ResultPending
 from app.controler.github_sync.pull_requests import PullRequestService
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.service import ControlService
 from app.domain import models
@@ -93,7 +94,7 @@ async def test_closed_binding_waits_for_started_executor_stop_before_reuse(
     flow, clock = lifecycle_flow
     register_worker(store, "worker", repo=flow.repo, epoch="old-epoch")
     enqueue_job(store, flow.id, models.JobKind.INITIAL)
-    job = store.assignments.assign_job("worker", "token", "old-epoch")
+    job = JobSchedulingService(store.database).assign_job("worker", "token", "old-epoch")
     if started:
         assert store.assignments.start_assignment(job.id, flow.current_attempt_id, "worker", "token", "old-epoch")
     else:
@@ -165,14 +166,14 @@ async def test_reopen_retires_unstarted_jobs_requeued_after_pause(store, lifecyc
     flow, clock = lifecycle_flow
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
     initial = enqueue_job(store, flow.id, models.JobKind.INITIAL)
-    assert store.assignments.assign_job("worker", "initial", "epoch") is not None
+    assert JobSchedulingService(store.database).assign_job("worker", "initial", "epoch") is not None
     assert store.assignments.finish_assignment(initial.id, "worker", "initial", models.JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
     ingest(store, flow, feedback(clock, signal="request_changes"))
     clock.now += timedelta(seconds=76)
     old = settle(store)[0]
     # This regression concerns a remote coding preparation surviving a PR pause.
-    assert store.assignments.assign_job("worker", "token", "epoch").id == old.id
+    assert JobSchedulingService(store.database).assign_job("worker", "token", "epoch").id == old.id
     await check(store, flow, GitHub(flow, "closed"))
     if recovery == "explicit":
         store.assignments.requeue_assignment(old.id, "worker", "token", "epoch")
@@ -215,7 +216,7 @@ async def test_close_retires_queued_work_and_keeps_running_executor_slot(store, 
     flow, _ = lifecycle_flow
     enqueue_job(store, flow.id, models.JobKind.INITIAL)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
-    running = store.assignments.assign_job("worker", "token", "epoch")
+    running = JobSchedulingService(store.database).assign_job("worker", "token", "epoch")
     assert store.assignments.start_assignment(
         running.id, flow.current_attempt_id, "worker", "token", "epoch"
     )
@@ -294,7 +295,7 @@ async def test_reopen_waits_for_old_executor_and_pending_result(store, lifecycle
     flow, _ = lifecycle_flow
     enqueue_job(store, flow.id, models.JobKind.INITIAL)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
-    job = store.assignments.assign_job("worker", "token", "epoch")
+    job = JobSchedulingService(store.database).assign_job("worker", "token", "epoch")
     assert store.assignments.start_assignment(
         job.id, flow.current_attempt_id, "worker", "token", "epoch"
     )
@@ -536,7 +537,7 @@ async def test_close_retires_unstarted_assignment_once(store, lifecycle_flow, li
     flow, _ = lifecycle_flow
     enqueue_job(store, flow.id, models.JobKind.INITIAL)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
-    assigned = store.assignments.assign_job("worker", "token", "epoch")
+    assigned = JobSchedulingService(store.database).assign_job("worker", "token", "epoch")
     retired = []
     original = AssignmentStore.retire_queued_work
 

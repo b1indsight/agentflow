@@ -9,10 +9,18 @@ import pytest
 from app.contracts.protocol.execution import WorkspaceInitResult
 from app.controler.config import ServerSettings
 from app.controler.workflow.inference import JobInference
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.placement import PlacementService
 from app.domain.inference_models import InferenceCapability, InferenceOutput
 from app.domain.models import JobState
-from app.domain.resources import GPU, GiB, ResourceSnapshot, SchedulingDemand, resource_fit
+from app.domain.scheduling.policy import evaluate
+from app.domain.scheduling.resources import (
+    GPU,
+    GiB,
+    ResourceSnapshot,
+    SchedulingDemand,
+    resource_fit,
+)
 from app.github import GitHubError, GitHubErrorKind, Issue
 from tests.github import RecordingGitHub
 from tests.test_coordinator import apply_result, coordinator, finish_naming_and_claim
@@ -48,7 +56,7 @@ async def test_first_start_waits_for_inference_and_matching_device(
     placement = PlacementService(
         store.database, RecordingGitHub(), ServerSettings(database_url="test")
     )
-    claim = store.assignments.assign_job
+    claim = JobSchedulingService(store.database).assign_job
     assert claim("a", "early", "epoch") is None
 
     async def infer(self, task):
@@ -69,14 +77,14 @@ async def test_first_start_waits_for_inference_and_matching_device(
         monkeypatch.setattr(store.database, "_clock", lambda: now + timedelta(seconds=46))
         assert claim("b", "expired", "epoch") is None
         assert (
-            store.assignments.scheduling_status([flow.id])[flow.id].summary.reason
+            evaluate(store.assignments.scheduling_snapshot([flow.id]))[flow.id].summary.reason
             == "resources_unknown"
         )
         store.workers.report_resources("b", "epoch", machine(4))
         store.workers.report_resources("c", "epoch", machine(4))
         store.workers.report_resources("c", "old", machine(24))
         assert claim("c", "stale", "epoch") is None
-        summary = store.assignments.scheduling_status([flow.id])[flow.id].summary
+        summary = evaluate(store.assignments.scheduling_snapshot([flow.id]))[flow.id].summary
         assert summary.state == "ready" and summary.scores == [81.25, 81.25]
         store.workers.report_resources("b", "epoch", machine(2))
     assert claim("c" if recover else "b", "token", "epoch").flow_id == flow.id
@@ -90,8 +98,8 @@ def test_available_capacity_beats_poll_order(store, service, first):
         connect(store, worker)
         provision(store, worker)
         store.workers.report_resources(worker, "epoch", machine(0, cores))
-    assert store.assignments.assign_job(first, "early", "epoch") is None
-    assert store.assignments.assign_job(second, "token", "epoch").flow_id == flow.id
+    assert JobSchedulingService(store.database).assign_job(first, "early", "epoch") is None
+    assert JobSchedulingService(store.database).assign_job(second, "token", "epoch").flow_id == flow.id
 
 
 @pytest.mark.parametrize("valid", [True, False])
@@ -123,7 +131,7 @@ async def test_wire_assessment_before_workspace_binding(store, remote_flow, monk
         )
         assert not store.assignments.pending_assessments()
         epoch = store.workers.list_workers()[0].connection_epoch
-        assert store.assignments.assign_job(worker.worker_id, "pending", epoch) is None
+        assert JobSchedulingService(store.database).assign_job(worker.worker_id, "pending", epoch) is None
         assert store.flows.get_flow_execution(flow.id) is None
 
         # Recreate the service while the job runs. Only the result notification
@@ -184,7 +192,7 @@ async def test_issue_input_frozen_before_inference_reaches_coding(store, service
     monkeypatch.setattr(Issue, "refetch", edited)
     monkeypatch.setattr(JobInference, "infer", infer)
     await placement.scan()
-    initial = store.assignments.assign_job("worker-a", "init-token", "epoch")
+    initial = JobSchedulingService(store.database).assign_job("worker-a", "init-token", "epoch")
     await subject.initialize_execution(initial, "worker-a", "init-token", "epoch")
     assert store.assignments.start_assignment(
         initial.id, flow.required_attempt_id, "worker-a", "init-token", "epoch"
@@ -268,9 +276,9 @@ def test_queued_v1_demand_keeps_backend_but_drops_minima(store, service):
            "min_cores":32,"min_vram_bytes":12884901888}}' WHERE flow_id=%s AND kind='initial'""",
         (flow.id,),
     )
-    status = store.assignments.scheduling_status([flow.id])[flow.id]
+    status = evaluate(store.assignments.scheduling_snapshot([flow.id]))[flow.id]
     assert status.summary.scores == [81.25]
-    assert store.assignments.assign_job("a", "token", "epoch").flow_id == flow.id
+    assert JobSchedulingService(store.database).assign_job("a", "token", "epoch").flow_id == flow.id
 
 
 async def test_placement_queries_leave_the_controller_loop_free(store, monkeypatch):
@@ -299,7 +307,7 @@ def test_delayed_sample_cannot_release_unobserved_claim(store, service):
         service.create_flow("owner/repo", None, issue, task_content="build")
     sample = machine(0, cores=4)
     report = store.workers.report_resources
-    claim = store.assignments.assign_job
+    claim = JobSchedulingService(store.database).assign_job
     report("a", "epoch", sample)
     first = claim("a", "first", "epoch")
     assert first
@@ -345,7 +353,7 @@ def test_cuda_mask_uses_driver_order_and_only_visible_memory(monkeypatch):
 
 
 def test_zero_headroom_waits_but_partial_capacity_scores():
-    from app.domain.resources import DEFAULT_DEMAND
+    from app.domain.scheduling.resources import DEFAULT_DEMAND
 
     now = datetime.now(UTC)
     for field in ("available_cores", "available_ram_bytes", "free_disk_bytes"):
@@ -373,13 +381,13 @@ async def test_retry_unbound_flow_reassesses_once(store, service, monkeypatch):
 
     monkeypatch.setattr(JobInference, "infer", infer)
     await placement.scan()
-    assert store.assignments.assign_job("a", "early", "epoch") is None
-    assert store.assignments.scheduling_status([flow.id])[flow.id].summary.can_reassess
+    assert JobSchedulingService(store.database).assign_job("a", "early", "epoch") is None
+    assert evaluate(store.assignments.scheduling_snapshot([flow.id]))[flow.id].summary.can_reassess
     assert service.retry(flow)
     assert not service.retry(flow)
     await placement.scan()
     assert len(set(calls)) == 2
-    assert store.assignments.assign_job("a", "placed", "epoch").flow_id == flow.id
+    assert JobSchedulingService(store.database).assign_job("a", "placed", "epoch").flow_id == flow.id
     assert not service.retry(flow)
 
 
@@ -418,12 +426,12 @@ def test_one_reservation_calculation_per_worker_per_scan(store, service, monkeyp
         provision(store, "a", index)
         service.create_flow("owner/repo", None, index + 1, task_content="build")
     store.workers.report_resources("a", "epoch", machine(0))
-    assert store.assignments.assign_job("a", "first", "epoch")
+    assert JobSchedulingService(store.database).assign_job("a", "first", "epoch")
     identify = Mock(wraps=assignments.execution_call_id)
     monkeypatch.setattr(assignments, "execution_call_id", identify)
     ids = store.database.all("SELECT flow_id FROM jobs WHERE state='queued'")
     for count in (1, 2):
-        statuses = store.assignments.scheduling_status([row["flow_id"] for row in ids])
+        statuses = evaluate(store.assignments.scheduling_snapshot([row["flow_id"] for row in ids]))
         assert len(statuses) == 2
         assert all(status.summary.scores == [100] for status in statuses.values())
         assert identify.call_count == count

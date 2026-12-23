@@ -21,7 +21,7 @@ from app.domain.models import (
     WorkerStatus,
     WorkspaceInventory,
 )
-from app.domain.resources import ResourceSnapshot
+from app.domain.scheduling.resources import ResourceSnapshot
 from app.persistence.database import Database, Repository, Row, required
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import WORKSPACE_KINDS_SQL

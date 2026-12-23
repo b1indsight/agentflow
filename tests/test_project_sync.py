@@ -16,6 +16,7 @@ from app import cli, github
 from app.contracts.protocol.execution import ExecutionStopped
 from app.contracts.result_models import ResultPending
 from app.controler.github_sync.projects import ProjectSync
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain import models
 from app.domain.flow_policy import FlowEvent
 from app.github.projects import ProjectStatus
@@ -240,7 +241,7 @@ async def test_unbound_initial_is_todo_then_bound_work_is_in_progress(store, pro
     await converge(sync)
     assert state(store).desired_status is ProjectStatus.TODO
     register_worker(store, "project-worker", repo=flow.repo, epoch="epoch")
-    assert store.assignments.assign_job("project-worker", "token", "epoch") is not None
+    assert JobSchedulingService(store.database).assign_job("project-worker", "token", "epoch") is not None
     clock.now += timedelta(seconds=31)
     await sync.sweep()
     assert state(store).desired_status is ProjectStatus.IN_PROGRESS

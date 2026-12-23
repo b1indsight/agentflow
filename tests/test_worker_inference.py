@@ -14,6 +14,7 @@ from app.contracts.protocol.execution import ExecuteRequest
 from app.contracts.protocol.inference import InferenceRequest, InferenceResult
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.inference import InferencePending, JobInference
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain import inference_models
 from app.domain.models import CodingExecutionResult, JobKind, JobState, utcnow
 from app.github import Batch, GitHubError, GitHubErrorKind
@@ -661,7 +662,7 @@ def test_assign_inference_locks_once_and_skips_cancelled_candidate(store, monkey
 
     monkeypatch.setattr(Database, "one", counted_one)
 
-    claimed = store.assignments.assign_job("worker-a", "token-infer", "epoch", slot="infer")
+    claimed = JobSchedulingService(store.database).assign_job("worker-a", "token-infer", "epoch", slot="infer")
     assert claimed is not None and claimed.id == infer.id and claimed.state is JobState.RUNNING
     assert counts == {"lock_workflow": 1, "lock_job": 1, "get_job": 0, "worker_owner_reads": 0}
 
@@ -675,7 +676,7 @@ def test_assign_inference_locks_once_and_skips_cancelled_candidate(store, monkey
         "UPDATE jobs SET inference=jsonb_set(inference,'{deadline_at}',to_jsonb(%s::text)) WHERE id=%s",
         ((store.now() - timedelta(seconds=1)).isoformat(), expired.id),
     )
-    assert store.assignments.assign_job("worker-a", "token-expired", "epoch", slot="infer") is None
+    assert JobSchedulingService(store.database).assign_job("worker-a", "token-expired", "epoch", slot="infer") is None
     assert required(store.jobs.get_job(expired.id)).state is JobState.FAILED
     owner = next(w for w in store.workers.list_workers() if w.worker_id == "worker-a")
     assert owner.current_inference_job_id is None

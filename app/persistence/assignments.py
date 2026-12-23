@@ -4,17 +4,15 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Iterator
-from collections.abc import Set as AbstractSet
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Literal
-from uuid import uuid4
+from typing import TYPE_CHECKING
 
 from loguru import logger
+from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
-from app.contracts.console import Scheduling
 from app.contracts.protocol.execution import (
     CodingResult,
     Failed,
@@ -28,13 +26,6 @@ from app.contracts.protocol.inference import InferenceResult
 from app.contracts.receipts import ResultInbox
 from app.domain.attempts import SUPERSEDING_DELIVERY_STATES
 from app.domain.flow_policy import FlowEvent
-from app.domain.inference_models import InferenceFailure, InferenceTask
-from app.domain.inference_policy import (
-    MAX_INFERENCE_ATTEMPTS,
-    choose_inference_worker,
-    plan_inference_attempt,
-    resolve_inference_backend,
-)
 from app.domain.models import (
     CodingBackend,
     Flow,
@@ -51,7 +42,17 @@ from app.domain.recovery_policy import (
     decide_job_recovery,
     decide_preparation_retry,
 )
-from app.domain.resources import DEFAULT_DEMAND, ResourceSnapshot, SchedulingDemand, resource_fit
+from app.domain.scheduling.models import (
+    Placement,
+    SchedulingSnapshot,
+    WorkerCapacity,
+    WorkerObservation,
+)
+from app.domain.scheduling.resources import (
+    DEFAULT_DEMAND,
+    ResourceSnapshot,
+    SchedulingDemand,
+)
 from app.persistence.database import (
     LIVE_FLOW_SQL,
     Database,
@@ -138,6 +139,25 @@ j.kind='initial' AND j.demand IS NULL AND (j.assessment IS NOT NULL OR (
 ))
 """
 
+_CODING_SQL = (
+    "SELECT j.id,j.flow_id,slot.workspace,slot.generation,bound.flow_id AS bound_flow"
+    f", CASE WHEN a.coding_agent IS NULL THEN {_SELECTED_AGENT} END AS pin_agent"
+    " FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id"
+    " JOIN workers owner ON owner.worker_id=%s AND owner.repository IS NULL"
+    " JOIN workers slot ON slot.worker_id=owner.worker_id AND slot.repository=f.repo"
+    " LEFT JOIN flow_executions bound ON bound.flow_id=f.id AND bound.released_at IS NULL"
+    " LEFT JOIN flow_executions occupied ON occupied.worker_id=slot.worker_id"
+    " AND occupied.workspace=slot.workspace AND occupied.released_at IS NULL"
+    " WHERE owner.connection_epoch=%s AND owner.execute AND owner.status IN ('online','busy')"
+    f" AND {_EXECUTION_USED} < owner.execution_limit"
+    f" AND {_FREE_SLOT} AND j.state='queued' AND (({_BOUND_SLOT})"
+    " OR (bound.flow_id IS NULL AND occupied.flow_id IS NULL AND j.kind='initial'"
+    " AND NOT owner.draining"
+    " AND (SELECT count(*) FROM flow_executions active JOIN flows owned ON owned.id=active.flow_id"
+    " WHERE active.worker_id=owner.worker_id AND active.released_at IS NULL"
+    " AND owned.repo=f.repo)<owner.repo_workspace_limit))" + _ELIGIBLE_JOB
+)
+
 # Keep one row per queued Flow and candidate Worker, including the no-worker case.
 _SCHEDULING_SQL = f"""
 WITH pending AS (
@@ -183,101 +203,6 @@ ORDER BY a.flow_id,owner.worker_id
 """
 
 
-@dataclass(frozen=True)
-class WorkerCapacity:
-    worker_id: str
-    connection: str
-    inventory_ready: bool
-    repo_limit: int
-    execution_limit: int
-    execution_used: int
-    bound: bool
-    eligible: bool
-    inventory: int
-    charged: int
-    bindings: int
-    executing: int
-    available: int
-    binding_matches: bool
-    resource_reason: str | None = None
-    score: float | None = None
-
-    @property
-    def quota_bound(self) -> bool:
-        return not self.bound and self.bindings >= self.repo_limit
-
-    @property
-    def reason(self) -> str | None:
-        if not self.eligible:
-            return "no_eligible_worker"
-        if self.connection not in ("online", "busy"):
-            return "worker_offline"
-        if not self.inventory_ready:
-            return "inventory_pending"
-        if self.bound:
-            if not self.binding_matches:
-                return "binding_mismatch"
-            if not self.available:
-                return "workspace_busy"
-        elif self.resource_reason:
-            return self.resource_reason
-        elif self.quota_bound:
-            return "repo_full"
-        elif not self.available:
-            return "provisioning" if self.charged < self.repo_limit else "repo_full"
-        return "worker_full" if self.execution_used >= self.execution_limit else None
-
-
-@dataclass(frozen=True)
-class SchedulingStatus:
-    flow_id: int
-    job_id: int
-    observed_at: datetime
-    job_wait: str | None
-    candidates: list[WorkerCapacity]
-    tier: str | None = None
-    degraded: bool = False
-    can_reassess: bool = False
-
-    def permits(self, worker_id: str) -> WorkerCapacity | None:
-        if self.job_wait:
-            return None
-        winner = self.winner()
-        if winner:
-            return winner if winner.worker_id == worker_id else None
-        return next((w for w in self.candidates if w.worker_id == worker_id and not w.reason), None)
-
-    def winner(self) -> WorkerCapacity | None:
-        ready = [w for w in self.candidates if w.reason is None]
-        if not any(w.score is not None for w in ready):
-            return None
-        return min(ready, key=lambda w: (-(w.score or 0), w.execution_used / w.execution_limit, w.worker_id))
-
-    @property
-    def summary(self) -> Scheduling:
-        result = self._summary()
-        if self.tier:
-            scores = [w.score for w in self.candidates if w.score is not None and w.reason is None]
-            return result.model_copy(update={
-                "tier": self.tier, "degraded": self.degraded, "can_reassess": self.can_reassess, "scores": sorted(scores, reverse=True),
-            })
-        return result
-
-    def _summary(self) -> Scheduling:
-        """Select the closest path to readiness without exposing worker identities."""
-        if self.job_wait:
-            return Scheduling(state="waiting", reason=self.job_wait)
-        reasons = {worker.reason for worker in self.candidates}
-        if None in reasons:
-            return Scheduling(state="ready")
-        for reason in ("worker_full", "workspace_busy", "provisioning", "repo_full", "inventory_pending", "worker_offline",
-                       "resources_pending", "resources_unknown", "gpu_unavailable", "platform_mismatch"):
-            if reason in reasons:
-                return Scheduling(state="waiting", reason=reason)
-        reason = "binding_mismatch" if "binding_mismatch" in reasons else "no_eligible_worker"
-        return Scheduling(state="unschedulable", reason=reason)
-
-
 _TOUCH_WORKER_SEEN = (
     "UPDATE workers SET last_seen_at=%s WHERE repository IS NULL AND worker_id=%s AND connection_epoch=%s"
 )
@@ -302,6 +227,22 @@ def _stored_demand(value: Row | None) -> SchedulingDemand:
     if constraints.get("min_vram_bytes"):
         choices.setdefault("gpu_backend", "required")
     return SchedulingDemand.model_validate({**value, "hard_constraints": choices})
+
+
+@dataclass(frozen=True)
+class WorkspaceCandidate:
+    id: int
+    flow_id: int
+    workspace: str
+    generation: int
+    bound_flow: int | None
+    pin_agent: CodingBackend | None
+
+
+@dataclass(frozen=True)
+class InferenceCandidate:
+    id: int
+    flow_id: int | None
 
 
 class AssignmentStore(Repository):
@@ -387,50 +328,31 @@ class AssignmentStore(Repository):
               AND {_NEEDS_ASSESSMENT} AND ({_JOB_WAIT}) IS NULL ORDER BY j.id
         """, (self._db.now(),), model=Job)
 
-    def scheduling_status(self, flow_ids: list[int]) -> dict[int, SchedulingStatus]:
-        """Diagnose queued work in one statement without acquiring dispatch locks."""
-        if not flow_ids:
-            return {}
+    def scheduling_snapshot(self, flow_ids: list[int]) -> SchedulingSnapshot:
+        """Decode one SQL snapshot without ranking workers or taking dispatch locks."""
         now = self._db.now()
-        rows = self._db.all(_SCHEDULING_SQL, (now, flow_ids))
-        budgets: dict[str, tuple[ResourceSnapshot, tuple[int, ...]]] = {}
-        statuses: dict[int, SchedulingStatus] = {}
+        workers: dict[str, WorkerObservation] = {}
+        placements: list[Placement] = []
+        rows = self._db.all(_SCHEDULING_SQL, (now, flow_ids)) if flow_ids else []
         for row in rows:
-            flow_id, job_id = row.pop("flow_id"), row.pop("job_id")
-            wait = row.pop("job_wait")
-            snapshot = row.pop("resources")
+            worker = row["worker_id"]
+            resources = row.pop("resources")
             received = row.pop("resources_at")
             reservations = row.pop("reservations")
+            if resources and worker not in workers:
+                workers[worker] = WorkerObservation(
+                    ResourceSnapshot.model_validate(resources), received, [
+                        (execution_call_id(job_id, token) if token else None, _stored_demand(budget))
+                        for job_id, token, budget in reservations
+                    ],
+                )
             demand = row.pop("demand")
-            assessing = row.pop("assessing")
-            degraded = row.pop("degraded") == "true" or demand is None
-            tier = None
-            if not row["bound"]:
-                if assessing:
-                    wait = wait or "assessing_resources"
-                elif demand or snapshot:
-                    requirement = _stored_demand(demand)
-                    tier = requirement.tier
-                    worker = row["worker_id"]
-                    if snapshot and worker not in budgets:
-                        observation = ResourceSnapshot.model_validate(snapshot)
-                        observed = set(observation.observed_executions)
-                        pending = [
-                            _stored_demand(budget).targets() for active_id, token, budget in reservations
-                            if not token or execution_call_id(active_id, token) not in observed
-                        ]
-                        budgets[worker] = observation, tuple(map(sum, zip(*pending, strict=True)))
-                    sample, reserved = budgets.get(worker, (None, ()))
-                    score, reason = resource_fit(requirement, sample, received, now, reserved)
-                    row.update(score=score if snapshot else None, resource_reason=reason)
-            status = statuses.setdefault(flow_id, SchedulingStatus(
-                flow_id, job_id, now, wait, [], tier, degraded, bool(demand and not row["bound"]),
+            placements.append(Placement(
+                row.pop("flow_id"), row.pop("job_id"), row.pop("job_wait"),
+                _stored_demand(demand) if demand else None, row.pop("degraded") == "true",
+                row.pop("assessing"), WorkerCapacity(**row) if worker is not None else None,
             ))
-            if tier and status.tier is None:
-                status = statuses[flow_id] = replace(status, tier=tier)
-            if row["worker_id"] is not None:
-                status.candidates.append(WorkerCapacity(**row))
-        return statuses
+        return SchedulingSnapshot(now, placements, workers)
 
     def idle_bindings(self, ids: list[int]) -> list[Row]:
         """Only explicit, current waits with no other work can close a cycle."""
@@ -473,144 +395,76 @@ class AssignmentStore(Repository):
             + _ELIGIBLE_JOB + " ORDER BY f.repo", (worker_id, epoch, self._db.now()),
         )}
 
-    def assign_job(self, worker_id: str, token: str, connection_epoch: str = "", *,
-                   slot: Literal["execute", "infer"] = "execute", blocked_flows: AbstractSet[tuple[str, str, int]] = frozenset()) -> Job | None:
-        """Claim a concrete workspace, retaining Flow affinity and the single inference lane.
-
-        Execute retains Flow affinity; infer compares ready capabilities without claiming
-        a repository. Worker-first locks make local preference independent of poll order.
-        """
-        if slot not in {"execute", "infer"}:
-            raise ValueError("unknown worker slot")
-        now = self._db.now()
-        with self._db.transaction() as tx:
-            # A Flow may also own an inference lane on another worker. Fence all
-            # owners in deterministic order before locking any Flow or job.
-            tx.lock_workers()
-            assignments = AssignmentStore(tx)
-            if slot == "infer":
-                return assignments._assign_inference(worker_id, token, connection_epoch, blocked_flows)
-            return assignments._assign_coding(worker_id, token, connection_epoch, now)
-
-    def _assign_inference(self, worker_id: str, token: str, connection_epoch: str, blocked_flows: AbstractSet[tuple[str, str, int]]) -> Job | None:
-        """Offer each due call to its preferred ready worker; claim when that is the caller."""
-        available = self._db.all(
+    def inference_workers(self) -> list[WorkerRecord]:
+        return self._db.all(
             "SELECT * FROM workers WHERE repository IS NULL AND status IN ('online','busy') AND NOT draining"
             " AND inventory_epoch=connection_epoch"
             " AND inference IS NOT NULL AND current_inference_job_id IS NULL"
             " ORDER BY last_inference_assigned_at NULLS FIRST,worker_id",
             model=WorkerRecord,
         )
-        if not any(w.worker_id == worker_id and w.connection_epoch == connection_epoch for w in available):
-            return None
-        pending = self._db.all(
+
+    def pending_inference(self) -> list[InferenceCandidate]:
+        return self._db.all(
             f"SELECT id,flow_id FROM jobs WHERE state='queued' AND kind='inference' AND {WRITABLE_JOB_SQL} ORDER BY created_at,id",
+            row_factory=class_row(InferenceCandidate),
         )
-        inference = InferenceStore(self._db)
-        attempts = AttemptStore(self._db)
-        for row in pending:
-            # Lock Flow then job once in worker -> Flow -> job order before deciding.
-            flow = self._db.lock_workflow(row["flow_id"]) if row["flow_id"] is not None else None
-            job = self._db.lock_job(row["id"])
-            if job is None or job.state is not JobState.QUEUED:
-                continue
-            if inference.cancel_locked_inference(job, flow=flow) is not None:
-                continue
-            call = required(job.inference)
-            attempt = plan_inference_attempt(call, request_id=uuid4().hex, now=self._db.now())
-            if attempt is None:
-                continue
-            if isinstance(attempt, InferenceFailure):
-                inference.settle_inference(job, attempt, flow=flow)
-                continue
-            source_attempt = attempts.get_attempt(job.attempt_id) if job.attempt_id is not None else None
-            flow_agent = source_attempt.coding_agent if source_attempt is not None else None
-            candidates = available if job.flow_id is None else [
-                w for w in available if (w.worker_id, w.connection_epoch, job.flow_id) not in blocked_flows
-            ]
-            chosen = choose_inference_worker(call, attempt, candidates, preferred_agent=flow_agent)
-            if chosen is not None and chosen.worker_id == worker_id:
-                return self._claim_job(
-                    job, worker_id, token, connection_epoch, chosen.workspace, chosen.generation,
-                    flow=flow, worker=chosen, current_task=attempt, flow_coding_agent=flow_agent,
-                )
-        return None
 
-    def _assign_coding(self, worker_id: str, token: str, connection_epoch: str, now: datetime) -> Job | None:
-        """Claim the oldest eligible job for a workspace this worker holds or may bind."""
-        selection = (
-            "SELECT j.id,j.flow_id,slot.workspace,slot.generation,bound.flow_id AS bound_flow"
-            f", CASE WHEN a.coding_agent IS NULL THEN {_SELECTED_AGENT} END AS pin_agent"
-            " FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id"
-            " JOIN workers owner ON owner.worker_id=%s AND owner.repository IS NULL"
-            " JOIN workers slot ON slot.worker_id=owner.worker_id AND slot.repository=f.repo"
-            " LEFT JOIN flow_executions bound ON bound.flow_id=f.id AND bound.released_at IS NULL"
-            " LEFT JOIN flow_executions occupied ON occupied.worker_id=slot.worker_id"
-            " AND occupied.workspace=slot.workspace AND occupied.released_at IS NULL"
-            " WHERE owner.connection_epoch=%s AND owner.execute AND owner.status IN ('online','busy')"
-            f" AND {_EXECUTION_USED} < owner.execution_limit"
-            f" AND {_FREE_SLOT} AND j.state='queued' AND (({_BOUND_SLOT})"
-            " OR (bound.flow_id IS NULL AND occupied.flow_id IS NULL AND j.kind='initial'"
-            " AND NOT owner.draining"
-            " AND (SELECT count(*) FROM flow_executions active JOIN flows owned ON owned.id=active.flow_id"
-            " WHERE active.worker_id=owner.worker_id AND active.released_at IS NULL"
-            " AND owned.repo=f.repo)<owner.repo_workspace_limit))" + _ELIGIBLE_JOB
+    def coding_candidates(self, worker_id: str, epoch: str, now: datetime) -> list[WorkspaceCandidate]:
+        return self._db.all(
+            _CODING_SQL + " ORDER BY j.created_at,j.id,slot.workspace", (worker_id, epoch, now),
+            row_factory=class_row(WorkspaceCandidate),
         )
-        candidates = self._db.all(
-            selection + " ORDER BY j.created_at,j.id,slot.workspace", (worker_id, connection_epoch, now),
-        )
-        # A losing poll must not lock every Flow and every slot in the queue.
-        unbound = {c["flow_id"] for c in candidates if c["bound_flow"] is None}
-        eligible = {
-            flow_id for flow_id, status in self.scheduling_status(list(unbound)).items()
-            if status.permits(worker_id)
-        }
-        for candidate in candidates:
-            if candidate["bound_flow"] is None and candidate["flow_id"] not in eligible:
-                continue
-            # Lock Flow explicitly before job, and re-evaluate after any competing claim.
-            flow = self._db.one(
-                "SELECT * FROM flows WHERE id=%s FOR NO KEY UPDATE SKIP LOCKED",
-                (candidate["flow_id"],), model=Flow,
-            )
-            if flow is None:
-                continue
-            row = self._db.one(
-                selection + " AND j.id=%s AND slot.workspace=%s",
-                (worker_id, connection_epoch, now, candidate["id"], candidate["workspace"]),
-            )
-            if row is None:
-                continue
-            job = required(self._db.lock_job(row["id"]))
-            if row["bound_flow"] is None:
-                status = self.scheduling_status([flow.id]).get(flow.id)
-                if status is None or status.job_id != job.id or not (current := status.permits(worker_id)):
-                    continue
-                if not self._db.exists(
-                    # Older databases require a value for the unused repo_identity column.
-                    "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,repo_identity)"
-                    " VALUES (%s,%s,%s,%s,%s,'') ON CONFLICT(flow_id) DO UPDATE SET"
-                    " worker_id=EXCLUDED.worker_id,workspace=EXCLUDED.workspace,generation=EXCLUDED.generation,"
-                    " bound_at=EXCLUDED.bound_at,released_at=NULL"
-                    " WHERE flow_executions.released_at IS NOT NULL RETURNING flow_id",
-                    (row["flow_id"], worker_id, row["workspace"], row["generation"], now),
-                ):
-                    continue
-                self._db.exec(
-                    "UPDATE jobs SET resource_score=%s,placed_at=%s WHERE id=%s",
-                    (current.score, now, job.id),
-                )
-            if row["pin_agent"] is not None:
-                self._db.exec(
-                    "UPDATE attempts SET coding_agent=%s,updated_at=%s WHERE id=%s AND coding_agent IS NULL",
-                    (row["pin_agent"], now, flow.required_attempt_id),
-                )
-            return self._claim_job(
-                job, worker_id, token, connection_epoch, row["workspace"], row["generation"], flow=flow,
-            )
-        return None
 
-    def _claim_job(
+    def lock_candidate(self, worker_id: str, epoch: str, now: datetime, candidate: WorkspaceCandidate) -> tuple[Flow, Job, WorkspaceCandidate] | None:
+        """Lock the Flow before the job and verify the slot still matches the queued job."""
+        flow = self._db.one(
+            "SELECT * FROM flows WHERE id=%s FOR NO KEY UPDATE SKIP LOCKED",
+            (candidate.flow_id,), model=Flow,
+        )
+        if flow is None:
+            return None
+        row = self._db.one(
+            _CODING_SQL + " AND j.id=%s AND slot.workspace=%s",
+            (worker_id, epoch, now, candidate.id, candidate.workspace),
+            row_factory=class_row(WorkspaceCandidate),
+        )
+        if row is None:
+            return None
+        return flow, required(self._db.lock_job(row.id)), row
+
+    def claim_workspace(
+        self, flow: Flow, job: Job, row: WorkspaceCandidate, worker_id: str, token: str,
+        connection_epoch: str, now: datetime, score: float | None,
+    ) -> Job | None:
+        """Bind the selected workspace and persist the claim in the caller's transaction."""
+        if self._db._bound_connection is None:
+            raise ValueError("binding requires a locked scheduling transaction")
+        if row.bound_flow is None:
+            if not self._db.exists(
+                # Older databases require a value for the unused repo_identity column.
+                "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,repo_identity)"
+                " VALUES (%s,%s,%s,%s,%s,'') ON CONFLICT(flow_id) DO UPDATE SET"
+                " worker_id=EXCLUDED.worker_id,workspace=EXCLUDED.workspace,generation=EXCLUDED.generation,"
+                " bound_at=EXCLUDED.bound_at,released_at=NULL"
+                " WHERE flow_executions.released_at IS NOT NULL RETURNING flow_id",
+                (row.flow_id, worker_id, row.workspace, row.generation, now),
+            ):
+                return None
+            self._db.exec(
+                "UPDATE jobs SET resource_score=%s,placed_at=%s WHERE id=%s",
+                (score, now, job.id),
+            )
+        if row.pin_agent is not None:
+            self._db.exec(
+                "UPDATE attempts SET coding_agent=%s,updated_at=%s WHERE id=%s AND coding_agent IS NULL",
+                (row.pin_agent, now, flow.required_attempt_id),
+            )
+        return self.claim_job(
+            job, worker_id, token, connection_epoch, row.workspace, row.generation, flow=flow,
+        )
+
+    def claim_job(
         self,
         job: Job,
         worker_id: str,
@@ -620,33 +474,12 @@ class AssignmentStore(Repository):
         generation: int,
         *,
         flow: Flow | None = None,
-        worker: WorkerRecord | None = None,
-        current_task: InferenceTask | None = None,
-        flow_coding_agent: CodingBackend | None = None,
-    ) -> Job | None:
+    ) -> Job:
         """Commit ownership and the authorized-attempt count under the allocator's locks."""
+        if self._db._bound_connection is None:
+            raise ValueError("claim requires a locked scheduling transaction")
         now = self._db.now()
         inference = job.inference
-        if inference is not None:
-            if inference.deadline_at <= now:
-                InferenceStore(self._db).settle_inference(
-                    job, InferenceFailure(code="execution_timeout"), flow=flow,
-                )
-                return None
-            assert current_task is not None and job.attempt < MAX_INFERENCE_ATTEMPTS
-            assert worker is not None and worker.inference is not None
-            selected_agent = resolve_inference_backend(
-                worker.coding_agent, worker.allowed_coding_agents, flow_coding_agent,
-            )
-            backend = (
-                worker.inference.adapter_version
-                if selected_agent is None or selected_agent == worker.coding_agent
-                else f"{selected_agent}/v1"
-            )
-            inference = inference.model_copy(update={
-                "current_task": current_task, "assignment_epoch": epoch,
-                "coding_agent": selected_agent, "backend": backend, "next_attempt_at": None,
-            })
         assigned = self._db.one(
             "UPDATE jobs SET state='running',assigned_worker_id=%s,assignment_token=%s,"
             " workspace=%s,generation=%s,"
