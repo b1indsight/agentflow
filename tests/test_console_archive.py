@@ -309,6 +309,7 @@ def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(s
     assert second_archive is not None and second_archive.metadata["archive_reason"] == "abandoned"
 
 
+@pytest.mark.isolated_schema
 def test_pending_archive_notifications_survive_queue_upgrade(store):
     # Pre-upgrade queues only recorded the original worker and session.
     with store.connection() as conn:

@@ -4,7 +4,7 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
@@ -175,28 +175,59 @@ def _assert_flow_ledgers(database: Database) -> None:
     assert not mismatches, f"Flow rows diverge from their ledger: {mismatches}"
 
 
-@pytest.fixture
-def postgresql_url(request: pytest.FixtureRequest, schema_admin: Database) -> Iterator[str]:
+@contextmanager
+def _schema(admin: Database) -> Iterator[Database]:
     schema = f"test_{uuid4().hex}"
     name = sql.Identifier(schema)
-    with schema_admin.connection() as connection:
+    with admin.connection() as connection:
         connection.execute(sql.SQL("CREATE SCHEMA {}").format(name))
     try:
-        yield make_conninfo(schema_admin.database_url, options=f"-c search_path={schema}")
-        if request.node.get_closest_marker("ledger_unverified") is None:
-            # Only the admin pool is shared. The search path expires with this transaction.
-            with schema_admin.transaction() as tx, tx.connection() as connection:
-                connection.execute(sql.SQL("SET LOCAL search_path TO {}").format(name))
-                _assert_flow_ledgers(tx)
+        # Prepared ledger queries must never cross schemas with different row types.
+        url = make_conninfo(admin.database_url, options=f"-c search_path={schema}")
+        with closing(Database(url)) as db:
+            yield db
     finally:
-        with schema_admin.connection() as connection:
+        with admin.connection() as connection:
             connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(name))
 
 
+@pytest.fixture(scope="session")
+def shared_schema(schema_admin: Database) -> Iterator[tuple[Database, sql.Composed]]:
+    """Bootstrap once per pytest process and capture only its own application tables."""
+    with _schema(schema_admin) as db:
+        db.init_db()
+        tables = db.all(
+            "SELECT schemaname, tablename FROM pg_tables WHERE schemaname = current_schema() "
+            "AND tablename <> 'flowtool_schema_version'"
+        )
+        names = sql.SQL(", ").join(sql.Identifier(row["schemaname"], row["tablename"]) for row in tables)
+        yield db, sql.SQL("TRUNCATE {} RESTART IDENTITY").format(names)
+
+
 @pytest.fixture
-def store(postgresql_url: str) -> Iterator[Store]:
+def postgresql_url(
+    request: pytest.FixtureRequest, schema_admin: Database, shared_schema: tuple[Database, sql.Composed],
+) -> Iterator[str]:
+    """Reset before handing out a schema so even failed tests cannot leak committed rows."""
+    shared, truncate = shared_schema
+    isolated = request.node.get_closest_marker("isolated_schema")
+    with _schema(schema_admin) if isolated else nullcontext(shared) as db:
+        if not isolated:
+            with db.connection() as connection:
+                connection.execute("SET LOCAL lock_timeout = '5s'")
+                connection.execute(truncate)
+                connection.execute("INSERT INTO runtime_settings(id) VALUES (1)")
+        yield db.database_url
+        if request.node.get_closest_marker("ledger_unverified") is None:
+            with db.transaction() as tx:
+                _assert_flow_ledgers(tx)
+
+
+@pytest.fixture
+def store(postgresql_url: str, request: pytest.FixtureRequest) -> Iterator[Store]:
     with closing(Store(postgresql_url)) as instance:
-        instance.init_db()
+        if request.node.get_closest_marker("isolated_schema"):
+            instance.init_db()
         yield instance
 
 

@@ -23,6 +23,7 @@ from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec, sql_one
 from tests.workspace_fixtures import register_worker, report_settled
 
 
+@pytest.mark.isolated_schema
 def test_startup_leaves_pre185_receipts_for_manual_upgrade(postgresql_url):
     # Even a partial old schema may contain unprocessed receipts; don't initialize around them.
     with closing(Store(postgresql_url)) as store:
@@ -34,6 +35,7 @@ def test_startup_leaves_pre185_receipts_for_manual_upgrade(postgresql_url):
             assert connection.execute("SELECT to_regclass('events') AS name").fetchone() == {"name": None}
 
 
+@pytest.mark.isolated_schema
 def test_startup_does_not_repair_an_incomplete_current_schema(store):
     sql_exec(store, "DROP TABLE github_sync_state")
     with pytest.raises(ValueError, match="offline"):
@@ -41,6 +43,7 @@ def test_startup_does_not_repair_an_incomplete_current_schema(store):
     assert sql_one(store, "SELECT to_regclass('github_sync_state') AS name") == {"name": None}
 
 
+@pytest.mark.isolated_schema
 def test_activity_indexes_on_bootstrap_and_upgrade(store):
     def indexes():
         return {row["indexname"] for row in store.database.all(
@@ -99,6 +102,7 @@ def test_activity_indexes_on_bootstrap_and_upgrade(store):
             assert error.value.diag.constraint_name == "ux_console_flow_evidence"
 
 
+@pytest.mark.isolated_schema
 def test_child_flow_ids_survive_upgrade_and_restart(store):
     flow_kind_index = (
         "SELECT NOT indisunique AND indpred IS NULL AND indnkeyatts=2"
@@ -142,6 +146,7 @@ def test_historical_flow_rejects_child_changes(store, service):
     assert store.flows.get_flow(parent.id).child_flow_ids == [parent.id]
 
 
+@pytest.mark.isolated_schema
 def test_startup_preserves_legacy_binding_identity(store, service):
     flow = store.flows.create_flow("owner/repo", 18, installation_id=42)
     snapshot = {"coding": {"repo_identity": "w:owner/repo"}}
@@ -176,6 +181,7 @@ def test_startup_preserves_legacy_binding_identity(store, service):
         ).fetchone()["attnotnull"]
 
 
+@pytest.mark.isolated_schema
 def test_upgrade_preserves_attempts_without_model_overrides(store, service):
     flow = service.create_flow("owner/repo", 7, 42, coding_agent="amp")
     with store.connection() as conn:
@@ -185,6 +191,7 @@ def test_upgrade_preserves_attempts_without_model_overrides(store, service):
     assert (attempt.coding_agent, attempt.coding_model) == ("amp", None)
 
 
+@pytest.mark.isolated_schema
 def test_upgrade_fills_missing_flow_base(store, service):
     flow = service.create_flow("owner/repo", 7, 42)
     with store.connection() as conn:
@@ -195,6 +202,7 @@ def test_upgrade_fills_missing_flow_base(store, service):
     assert store.flows.get_flow(flow.id).base_branch == "main"
 
 
+@pytest.mark.isolated_schema
 def test_startup_adds_missing_columns_to_existing_v3_settings(store):
     from app.domain.models import AgentModelSettings
     from app.persistence.workers import SettingsStore
@@ -230,6 +238,7 @@ def test_startup_adds_missing_columns_to_existing_v3_settings(store):
     }
 
 
+@pytest.mark.isolated_schema
 def test_startup_repairs_waiting_actions_on_existing_v3(store):
     # An older view keeps publishing unknown after the worker starts supporting pauses.
     with store.connection() as connection:
@@ -253,6 +262,7 @@ def test_current_schema_restarts_in_a_read_only_transaction(store):
         db.init_db()
 
 
+@pytest.mark.isolated_schema
 def test_v3_upgrade_backfills_diagnostics_without_creating_activity(store):
     flow = store.flows.create_flow("owner/repo", 1, None)
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
@@ -284,6 +294,7 @@ def test_v3_upgrade_backfills_diagnostics_without_creating_activity(store):
         tx.init_db()
 
 
+@pytest.mark.isolated_schema
 def test_unknown_version_rejected_even_when_all_tables_are_current(store):
     with store.connection() as connection:
         connection.execute("DROP TABLE flowtool_schema_version; CREATE TABLE flowtool_schema_version(version integer);")
@@ -296,7 +307,6 @@ def test_persisted_timestamps_follow_the_injected_clock(postgresql_url):
     # Recovery simulations inject a clock; newly created work must share their timeline.
     now = datetime(2026, 9, 1, tzinfo=UTC)
     with closing(Store(postgresql_url, clock=lambda: now)) as store:
-        store.init_db()
         flow = store.flows.create_flow("owner/clock", 1, None)
         attempt = store.attempts.get_current_attempt(flow)
         job = enqueue_job(store, flow.id, JobKind.INITIAL)
@@ -656,7 +666,6 @@ def lease_store(postgresql_url):
         postgresql_url, clock=lambda: clock.now,
         lease_duration=timedelta(seconds=30), recovery_grace=timedelta(seconds=90),
     )) as store:
-        store.init_db()
         yield store, clock
 
 
@@ -1049,6 +1058,7 @@ def test_stop_confirmation_replays_real_receipt_without_rewriting_known_digest(
     assert store.stops.receipt_request("worker", intent.request_id).receipt_digest == expected
 
 
+@pytest.mark.isolated_schema
 def test_upgrade_github_state_preserves_backoff_and_continuation(store, review_flow):
     flow_id = review_flow.id
     state = store.reconcile

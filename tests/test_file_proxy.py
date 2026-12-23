@@ -53,6 +53,7 @@ async def answer(socket, request, *, epoch="epoch", content=b"", payload=None):
                                             payload=[response]).model_dump_json())
 
 
+@pytest.mark.isolated_schema
 async def test_cutover_retires_old_file_links_without_reusing_them(legacy, peers):
     # Public file links have no Flow ID. Even the same worker/file pair must get a
     # new capability when a writable Flow registers it after the offline cutover.

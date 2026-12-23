@@ -1072,6 +1072,7 @@ async def test_queued_delegate_cannot_restart_a_failed_turn(store, service, brow
 
 
 @pytest.mark.parametrize("digest", [True, False])
+@pytest.mark.isolated_schema
 async def test_notification_key_upgrade_preserves_pending_delivery(store, service, browser_recovery, digest):
     _, _, turn, job = await _commit_finish(store, service, browser_recovery)
     NotificationConsumer(store.database, lambda: None).sweep()
@@ -1187,6 +1188,7 @@ def test_notification_reclaim_and_unknown_event_isolation(store, browser_recover
     assert store.database.scalar("SELECT state FROM notify WHERE event_type='other'") == "pending"
 
 
+@pytest.mark.isolated_schema
 def test_missing_legacy_result_rolls_back_upgrade(store):
     from psycopg.errors import RaiseException
 

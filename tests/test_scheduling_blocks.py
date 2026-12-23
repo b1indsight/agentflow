@@ -168,6 +168,7 @@ async def _waiting_owner(store, service, subject, worker, backend):
 
 
 @pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.isolated_schema
 async def test_upgrade_discards_only_superseded_declarations(store, service, recording_resources, legacy):
     # A v66 database retained the first declaration even after a later turn ran.
     github = RecordingGitHub()

@@ -11,6 +11,8 @@ from app.persistence.database import Database
 from app.persistence.flows import FlowStore
 from scripts.migrate_flow_attempts import migrate
 
+pytestmark = pytest.mark.isolated_schema
+
 
 @pytest.fixture
 def legacy(postgresql_url):

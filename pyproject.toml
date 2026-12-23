@@ -60,6 +60,7 @@ line-length = 100
 testpaths = ["tests"]
 asyncio_mode = "auto"
 markers = [
+    "isolated_schema: the test needs an empty schema or changes the database structure",
     "ledger_unverified: the test deliberately writes Flow rows its ledger cannot replay",
 ]
 

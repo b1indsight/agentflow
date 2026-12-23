@@ -56,6 +56,7 @@ def test_worker_token_signs_in_without_an_id(store: Store, server_runtime, monke
         ) == identity
 
 
+@pytest.mark.isolated_schema
 def test_worker_import_upgrades_existing_database_atomically(store: Store, monkeypatch) -> None:
     store.database.exec("DROP TABLE worker_identities")
     monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database.database_url)
