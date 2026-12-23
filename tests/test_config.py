@@ -8,6 +8,7 @@ from app.controler.config import ServerSettings, WorkerImportSettings
 from app.worker.agents.codex import _codex_environment
 from app.worker.config import WorkerSettings
 from app.worker.runtime import validate_worker_environment
+from app.worker.workspace.credentials import agent_environment, credential_values
 
 
 @pytest.mark.parametrize("changes", [
@@ -273,3 +274,17 @@ def test_worker_root_is_unique_unless_configured(monkeypatch, tmp_path):
     assert first != second
     monkeypatch.setenv("AGENTFLOW_WORKER_ROOT", "~/second")
     assert WorkerSettings().worker_root == tmp_path / "second"
+
+
+@pytest.mark.parametrize(("backend", "allowed"), [
+    ("codex", {"OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN"}),
+    ("amp", {"Amp_Api_Key"}),
+    ("agy", {"GEMINI_API_KEY", "GOOGLE_API_KEY"}),
+])
+def test_agent_credentials_are_backend_specific(backend, allowed):
+    # One worker can launch several CLIs with different logins from the same parent environment.
+    source = dict.fromkeys(("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "Amp_Api_Key",
+                            "GEMINI_API_KEY", "GOOGLE_API_KEY", "CUSTOM_MCP_TOKEN"), "test")
+    environment = agent_environment(source, backend=backend)
+    assert environment.keys() == allowed | {"CUSTOM_MCP_TOKEN"}
+    assert credential_values(environment) == ("test",)

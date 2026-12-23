@@ -61,7 +61,7 @@ def _session(session_id: str) -> tuple[TokenUsage | None, str]:
 
 
 async def _windows(group: str) -> list[UsageWindow]:
-    result = await run_cli_process(["agy", "usage", "--json"], cwd=None, env=agent_environment(),
+    result = await run_cli_process(["agy", "usage", "--json"], cwd=None, env=agent_environment(backend="agy"),
                                    timeout=5, max_stdout=256 * 1024, max_stderr=16384)
     if result.exit_code or result.timed_out or result.overflow:
         return []

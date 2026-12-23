@@ -146,6 +146,7 @@ AGENTFLOW_SERVE_WS_URL=ws://127.0.0.1:8000/internal/workers/connect
 AGENTFLOW_ALLOW_INSECURE_WORKER_WS=true
 AGENTFLOW_WORKER_ROOT=~/.agentflow/workers/worker-1
 AGENTFLOW_WORKER_REPO_WORKSPACE_LIMIT=2
+AGENTFLOW_WORKER_WORKSPACE_BUDGET_BYTES=21474836480
 AGENTFLOW_WORKER_EXECUTION_LIMIT=10
 # Worker 按后端 ID 的字符串升序取首项作为启动默认值；下面的配置默认用 amp。未配置时默认只允许 codex（旧配置里的 codex-app-server 会自动归并到 codex）。
 AGENTFLOW_ALLOWED_CODING_AGENTS='["codex","amp"]'
@@ -300,6 +301,7 @@ Codex 全局审批策略。配置损坏、缺凭据或必要工具被禁止时�
   worktree、准备/清理中和隔离位置共同计数，seed 不计入，各仓库独立计数。降低上限不会删除
   既有位置；原 Flow 可继续，数量回落前不扩容。完整副本归档返回 `released` 并保留目录和
   ignored 依赖/构建缓存；worktree 返回 `removed`，经 Git 注销后删除。`flow show` 会注明目录保留。
+- `AGENTFLOW_WORKER_WORKSPACE_BUDGET_BYTES` 默认 20 GiB，按所有受管仓库工作区普通文件的逻辑字节数计算。新代次初始化已有槽位时检查预算，超额时仅回收该槽位中可识别且被 Git 忽略的编译和测试产物。设为 0 时尽量清除该槽位的全部候选产物。归档和后台资源上报不触发清理。共享快照与接收件独立留存，需要单独监控磁盘占用。
 - `AGENTFLOW_WORKER_EXECUTION_LIMIT` 为正整数，默认 10。每个 Worker ID 下所有仓库共享执行名额。
   Worker 启动时读取，注册时上报。调低后保留已有执行，等占用低于新值再领取。等待输入或评审
   的 Flow 只保留工作区。独立推理不占执行名额。升级至协议 v66 时请同步升级控制端与 Worker。

@@ -41,7 +41,7 @@ from app.worker.agents.cli_process import ProcessResult as AmpProcessResult
 from app.worker.agents.cli_process import run_cli_process
 from app.worker.agents.history_file import masked_message
 from app.worker.agents.model_catalog import read_model_catalog
-from app.worker.agents.permissions import FULL_ACCESS, PermissionProfile
+from app.worker.permissions import FULL_ACCESS, PermissionProfile
 from app.worker.transfer import WorkerFileService
 from app.worker.workspace.credentials import (
     agent_environment,
@@ -79,7 +79,7 @@ def amp_environment(
     context: CodingExecutionContext | None = None,
 ) -> dict[str, str]:
     """Inherit native CLI/MCP configuration, then inject only current task capabilities."""
-    return agent_environment(source, context, extra={"AMP_SKIP_UPDATE_CHECK": "1"})
+    return agent_environment(source, context, backend="amp", extra={"AMP_SKIP_UPDATE_CHECK": "1"})
 
 
 def _outcome(process: AmpProcessResult, expected: str | None, timeout: float) -> CodingExecutionResult:
@@ -192,6 +192,9 @@ class AmpCodingAgent(CliCodingAgent):
     ) -> str:
         """Register native attachments lazily; local paths use the common identity checks."""
         if isinstance(source, Path):
+            if session_id is not None:
+                # Native attachments have an owner, but Amp cannot verify a local checkout.
+                raise FileFailure("file_not_found")
             return await super().register_file(source, files, session_id=session_id)
         try:
             attachment = AmpAttachment(url=source)

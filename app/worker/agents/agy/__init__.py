@@ -120,7 +120,7 @@ class AgyAgent(CliCodingAgent):
     async def register_file(
         self, source: Path | str, files: WorkerFileService, *, session_id: str | None = None,
     ) -> str:
-        if session_id and isinstance(source, Path) and not source.is_absolute():
+        if session_id and isinstance(source, Path):
             root = await asyncio.to_thread(agy_working_directory, session_id)
             source = await asyncio.to_thread(resolve_session_file, root, source)
         return await super().register_file(source, files, session_id=session_id)
@@ -129,7 +129,7 @@ class AgyAgent(CliCodingAgent):
         """Group the tiered slugs from `agy models` into base models for --model and --effort."""
         models: dict[str, CatalogModel] = {}
         try:
-            output = await read_catalog_output(["agy", "models"], agent_environment())
+            output = await read_catalog_output(["agy", "models"], agent_environment(backend="agy"))
             for row in output.decode().splitlines():
                 if not row.strip():
                     continue
@@ -170,7 +170,7 @@ class AgyAgent(CliCodingAgent):
         if session_id is None and effort is not None:
             args.extend(["--effort", effort])
 
-        environment = agent_environment(context=context, include_mcp_token=False)
+        environment = agent_environment(backend="agy", context=context, include_mcp_token=False)
         text = cli_prompt(prompt)
         with tempfile.TemporaryDirectory(prefix="agentflow-agy-") as directory:
             run = Path(directory)

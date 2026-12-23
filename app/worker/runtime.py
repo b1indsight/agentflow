@@ -86,11 +86,11 @@ from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.history_links import link_history
 from app.worker.agents.model_catalog import CatalogUnavailable
-from app.worker.agents.permissions import FULL_ACCESS
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.health import HealthFile
+from app.worker.permissions import FULL_ACCESS
 from app.worker.state.database import WORKER_ID, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.transfer import WorkerFileService, WorkspaceAccess
@@ -254,6 +254,7 @@ class WorkerRuntime:
         return RepositoryWorkspaces(
             self.settings.worker_root, self.worker_id,
             limit=self.settings.worker_repo_workspace_limit,
+            budget_bytes=self.settings.worker_workspace_budget_bytes,
         )
 
     @cached_property
@@ -584,7 +585,7 @@ class WorkerRuntime:
 
     async def _publish_history(self, page: HistoryPage, backend: str, session_id: str, deadline: float) -> HistoryPage:
         async def register(path: Path | str, owner: str) -> str:
-            if isinstance(path, Path) and not path.is_absolute():
+            if isinstance(path, Path) and await asyncio.to_thread(self.files.requires_session, path):
                 return await self.register_file(path, owner, session_id=session_id)
             return await self.register_file(path, owner)
 

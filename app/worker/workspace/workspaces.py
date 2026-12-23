@@ -16,11 +16,13 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from uuid import uuid4
 
+from loguru import logger
 from pydantic import TypeAdapter
 
 from app.contracts.protocol.workspace import ProvisionError
 from app.domain.branches import validate_base_branch
 from app.domain.models import PushCapability, WorkspaceBinding, WorkspaceInventory
+from app.worker.config import DEFAULT_WORKSPACE_BUDGET_BYTES
 from app.worker.state.database import (
     INFERENCE,
     POOL_ROOT,
@@ -30,12 +32,14 @@ from app.worker.state.database import (
     sync_directory,
     transaction,
 )
+from app.worker.workspace import artifacts
 from app.worker.workspace.credentials import validate_repository
 from app.worker.workspace.skill import SkillService
 from app.worker.workspace.vcs import (
     VcsVerificationError,
     ensure_seed,
     filesystem_operation,
+    ignored_files,
     require_repository,
     verify_checkout,
 )
@@ -61,12 +65,15 @@ class RepositoryWorkspaces:
     asynchronous checkout operations. Acknowledgements never change directory ownership.
     """
 
-    def __init__(self, root: Path, worker_id: str, *, limit: int = 2):
+    def __init__(self, root: Path, worker_id: str, *, limit: int = 2,
+                 budget_bytes: int = DEFAULT_WORKSPACE_BUDGET_BYTES):
         if limit < 1:
             raise ValueError("workspace limit must be positive")
         self.root = root.absolute()
         self.worker_id = worker_id
         self.limit = limit
+        self.budget_bytes = budget_bytes
+        self._reclaim_lock = asyncio.Lock()
         self._repository_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._opened_directories: dict[Path, tuple[int, int]] = {}
 
@@ -321,7 +328,51 @@ class RepositoryWorkspaces:
         await filesystem_operation(shutil.rmtree, path)
         self._save(self._owned(binding).model_copy(update={"directory_identity": None}))
 
-    async def file_operation[T](self, binding: WorkspaceBinding, operation: Callable[[int], T],
+    async def _reclaim(self, target: WorkspaceBinding, previous: int,
+                       authorize: Callable[[], None]) -> None:
+        """Count all slots but reclaim only the checkout locked for this handover."""
+        candidates: list[artifacts.Artifact] = []
+        used = 0
+        for workspace in self._load()[1].values():
+            if not workspace.registered:
+                continue
+            try:
+                directory = self._directory(workspace)
+                generation = previous if workspace.id == target.workspace else None
+                if generation:
+                    require_repository(directory)
+                ignored = await ignored_files(directory) if generation else set()
+                size, found = await filesystem_operation(artifacts.scan, self.root, directory, generation, ignored)
+            except (OSError, VcsVerificationError):
+                logger.warning("Skipping unavailable workspace {}. Disk usage is incomplete", workspace.id)
+                continue
+            used += size
+            candidates.extend(found)
+
+        for item in sorted(candidates, key=artifacts.Artifact.order):
+            if used <= self.budget_bytes:
+                break
+            directory = self._directory(self._owned(target))
+            try:
+                require_repository(directory)
+                ignored = await ignored_files(directory, item.target)
+                if any(item.directory / name not in ignored for name in item.files):
+                    continue
+            except (OSError, VcsVerificationError):
+                logger.warning("Skipping unverifiable artifact in workspace {}", target.workspace)
+                continue
+            authorize()
+            directory = self._directory(self._owned(target))
+            try:
+                used -= await filesystem_operation(
+                    artifacts.remove, directory, self._opened_directories[directory], item,
+                )
+            except OSError:
+                logger.warning("Could not remove artifact in workspace {}", target.workspace)
+        if used > self.budget_bytes:
+            logger.warning("Workspace budget exceeded by {} bytes after artifact cleanup", used - self.budget_bytes)
+
+    async def file_operation[T](self, binding: WorkspaceBinding, operation: Callable[[int, Path], T],
                                 *, active: Callable[[], bool] | None = None) -> T:
         """Fence checkout reuse until even a cancelled filesystem operation has finished."""
         async with self._repository_locks[binding.repository]:
@@ -333,7 +384,7 @@ class RepositoryWorkspaces:
                 stat = os.fstat(fd)
                 if (stat.st_dev, stat.st_ino) != self._opened_directories[path]:
                     raise WorkspaceOwnershipError("workspace", "workspace directory changed")
-                return await filesystem_operation(operation, fd)
+                return await filesystem_operation(operation, fd, path)
             finally:
                 os.close(fd)
 
@@ -400,9 +451,17 @@ class RepositoryWorkspaces:
                 await workspace._prepare(path, seed, revision, lambda: self._discard_partial_copy(target))
                 authorize()
                 workspace = self._owned(target)
+                if workspace.previous_generation is not None:
+                    # Concurrent initializations must not spend the same excess twice.
+                    async with self._reclaim_lock:
+                        authorize()
+                        await self._reclaim(target, workspace.previous_generation, authorize)
+                    authorize()
+                    workspace = self._owned(target)
                 require_repository(self._directory(workspace))
                 self._save(workspace.model_copy(update={
-                    "revision": revision, "target_ref": f"refs/remotes/{remote}/{base_branch}",
+                    "previous_generation": None, "revision": revision,
+                    "target_ref": f"refs/remotes/{remote}/{base_branch}",
                 }))
 
         # First sync can take minutes. Keep sibling checkouts usable while waiting for it.
@@ -423,12 +482,17 @@ class RepositoryWorkspaces:
         """Transfer the binding atomically before touching the repository directory."""
         # Other repositories may have updated the shared manifest while fetching.
         _, workspaces = self._load()
-        workspace = workspaces[target.workspace].model_copy(update={
+        current = workspaces[target.workspace]
+        previous_generation = current.previous_generation
+        if target.generation > current.generation and current.revision is not None:
+            previous_generation = current.generation
+        workspace = current.model_copy(update={
+            "previous_generation": previous_generation,
             "generation": target.generation, "flow_id": target.flow_id, "preparing": True,
             "revision": None, "release_job_id": None, "release_assignment_token": None,
         })
         # A Flow can move to a different location. Persist both sides in the same transaction.
-        previous = [w.model_copy(update={"flow_id": None, "preparing": False})
+        previous = [w.model_copy(update={"flow_id": None, "preparing": False, "previous_generation": None})
                     for w in workspaces.values() if w.id != target.workspace and w.flow_id == target.flow_id]
         self._save(workspace, *previous)
         if workspace.directory_identity is None:

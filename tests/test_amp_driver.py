@@ -382,7 +382,7 @@ def test_environment_keeps_amp_login_but_excludes_ambient_credentials():
                                    "AMP_CURRENT_THREAD_ID": "parent-thread"})
     assert environment["HOME"] == "/worker" and environment["AMP_API_KEY"] == "amp-secret"
     assert "GIT_AUTHOR_NAME" not in environment  # Workspace Git config owns commit identity.
-    assert environment["OPENAI_API_KEY"] == "other" and environment["AMP_URL"] == "https://amp.example"
+    assert "OPENAI_API_KEY" not in environment and environment["AMP_URL"] == "https://amp.example"
     assert not {"GH_TOKEN", "AGENTFLOW_WORKER_TOKEN", "GIT_CONFIG_PARAMETERS",
                 "SSH_AUTH_SOCK", "AMP_CURRENT_THREAD_ID"} & environment.keys()
 

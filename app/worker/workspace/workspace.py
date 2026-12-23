@@ -44,6 +44,8 @@ class Workspace(BaseModel):
     target_ref: str = "refs/remotes/origin/main"
     # Only an explicit interrupted preparation allows a destructive same-generation retry.
     preparing: bool = Field(default=False, strict=True, exclude_if=lambda value: not value)
+    # Retain the previous access-log key across interrupted generation changes.
+    previous_generation: int | None = Field(default=None, gt=0, exclude_if=lambda value: value is None)
     relative_path: str
     kind: Literal["copy", "worktree"]
     directory_identity: tuple[int, int] | None = None
@@ -101,6 +103,10 @@ class Workspace(BaseModel):
             raise VcsVerificationError("workspace", "invalid workspace manifest path")
         if self.preparing and (self.flow_id is None or self.release_job_id is not None):
             raise ValueError("preparation requires an active binding")
+        if self.previous_generation is not None and (
+            not self.preparing or self.previous_generation >= self.generation
+        ):
+            raise ValueError("previous generation requires a newer preparation")
         if (self.release_job_id is None) != (self.release_assignment_token is None):
             raise ValueError("incomplete release receipt fence")
         return self

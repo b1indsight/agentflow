@@ -7,10 +7,10 @@ import json
 import os
 import sqlite3
 import stat
-from collections.abc import Awaitable, Callable
-from contextlib import ExitStack
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
@@ -19,7 +19,9 @@ from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.contracts.protocol.tools import ShareFile, ShareOutcome
 from app.domain.models import WorkspaceBinding
 from app.worker.errors import VcsVerificationError
+from app.worker.permissions import PathRule, RestrictedFileSystem, resolve_file_access
 from app.worker.state.database import transaction
+from app.worker.workspace.artifacts import record_access
 from app.worker.workspace.workspaces import RepositoryWorkspaces
 
 _FILE_SOURCE = TypeAdapter(dict[str, JsonValue])
@@ -31,6 +33,7 @@ def resolve_session_file(directory: Path, relative: Path) -> Path:
         root = directory.resolve(strict=True)
         target = (root / relative).resolve(strict=True)
         if target.is_relative_to(root):
+            _require_access(root, root / relative)
             return target
     except FileNotFoundError:
         raise FileFailure("file_not_found") from None
@@ -56,11 +59,11 @@ def _read(path: Path, expected: LocalFile | None = None) -> tuple[LocalFile, byt
 
 
 def _read_descriptor(
-    descriptor: int, path: Path, expected: LocalFile | None, *, single_link: bool = False,
+    descriptor: int, path: Path, expected: LocalFile | None,
 ) -> tuple[LocalFile, bytes]:
     with os.fdopen(descriptor, "rb") as stream:
         metadata = os.fstat(stream.fileno())
-        if not stat.S_ISREG(metadata.st_mode) or (single_link and metadata.st_nlink != 1):
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
             raise FileFailure("file_unreadable")
         identity = LocalFile(path=path, device=metadata.st_dev, inode=metadata.st_ino)
         if expected is not None and identity != expected:
@@ -80,6 +83,7 @@ class RegisteredFile(BaseModel):
     binding: WorkspaceBinding
     attempt_id: int
     file: LocalFile
+    size_bytes: int | None = None
 
 
 def _read_workspace(root: int, path: Path, expected: LocalFile | None = None) -> tuple[LocalFile, bytes]:
@@ -92,29 +96,35 @@ def _read_workspace(root: int, path: Path, expected: LocalFile | None = None) ->
             directory = os.open(part, _DIRECTORY, dir_fd=directory)
             stack.callback(os.close, directory)
         fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
-        return _read_descriptor(fd, path, expected, single_link=True)
+        return _read_descriptor(fd, path, expected)
 
 
-def _receive(root: int, content: bytes) -> dict[str, object]:
-    name = uuid4().hex
+@contextmanager
+def _directory(root: Path, path: Path, *, create: bool = False) -> Iterator[int]:
+    """Anchor each private directory lookup to the previous open descriptor."""
     with ExitStack() as stack:
-        try:
-            os.mkdir("received", 0o700, dir_fd=root)
-        except FileExistsError:
-            pass
-        directory = os.open("received", _DIRECTORY, dir_fd=root)
-        stack.callback(os.close, directory)
-        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                stream.write(content)
-        except OSError:
-            os.unlink(name, dir_fd=directory)
-            raise
-    return {"path": f"received/{name}", "size_bytes": len(content)}
+        fd = os.open(root, _DIRECTORY)
+        stack.callback(os.close, fd)
+        for name in path.relative_to(root).parts:
+            if create:
+                try:
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+            fd = os.open(name, _DIRECTORY, dir_fd=fd)
+            stack.callback(os.close, fd)
+        yield fd
 
 
-async def _operate[T](pool: RepositoryWorkspaces, binding: WorkspaceBinding, operation: Callable[[int], T],
+def _require_access(directory: Path, path: Path, *, write: bool = False) -> None:
+    rule = PathRule("workspace", PurePosixPath("."), "write" if write else "read")
+    policy = RestrictedFileSystem((rule,))
+    if (".." in path.parts or not path.is_absolute()
+            or resolve_file_access(policy, PurePosixPath(path), workspace=PurePosixPath(directory)) != rule.access):
+        raise FileFailure("file_not_found")
+
+
+async def _operate[T](pool: RepositoryWorkspaces, binding: WorkspaceBinding, operation: Callable[[int, Path], T],
                      *, active: Callable[[], bool] | None = None) -> T:
     try:
         return await pool.file_operation(binding, operation, active=active)
@@ -147,9 +157,9 @@ class WorkerFileService:
 
     def __init__(self, root: Path, workspaces: Callable[[], RepositoryWorkspaces]) -> None:
         self._workspaces = workspaces
-        self._root = root
+        self._root = root.absolute()
 
-    def _register_source(self, backend: str, source: dict[str, JsonValue]) -> str:
+    def _register_source(self, backend: str, source: dict[str, JsonValue], *, handle: str | None = None) -> str:
         """Reuse the original handle across backends, including imported registrations."""
         key = json.dumps(source, sort_keys=True)
         try:
@@ -157,7 +167,7 @@ class WorkerFileService:
                 row = db.execute("SELECT handle FROM file_links WHERE source=? LIMIT 1", (key,)).fetchone()
                 if row:
                     return row[0]
-                handle = uuid4().hex
+                handle = handle or uuid4().hex
                 db.execute("INSERT INTO file_links VALUES (?, ?, ?)", (handle, backend, key))
                 return handle
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
@@ -185,23 +195,105 @@ class WorkerFileService:
                 raise FileFailure("file_unreadable")
             return await _operate(
                 self._workspaces(), owner.binding,
-                lambda root: self._register_workspace(root, owner, source),
+                lambda root, directory: self._register_workspace(root, directory, owner, source),
                 active=owner.active,
             )
         if isinstance(source, str):
             raise FileFailure("file_unreadable")
         return await asyncio.to_thread(self._register_console, source, owner)
 
-    def _register_workspace(self, root: int, access: WorkspaceAccess, path: str) -> str:
-        if "://" in path:
+    def _folder(self, kind: str, binding: WorkspaceBinding, attempt: int) -> Path:
+        return self._root / "files" / kind / str(binding.flow_id) / str(attempt)
+
+    def _publish(self, access: WorkspaceAccess, kind: str, content: bytes) -> tuple[str, Path]:
+        directory = self._folder(kind, access.binding, access.attempt_id)
+        path = directory / uuid4().hex
+        with _directory(self._root, directory, create=True) as fd:
+            _require_access(directory, path, write=True)
+            output = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
+            try:
+                with os.fdopen(output, "wb") as stream:
+                    stream.write(content)
+                    stream.flush()
+                    metadata = os.fstat(stream.fileno())
+                if not access.active():
+                    raise FileFailure("file_not_found")
+                identity = LocalFile(path=path, device=metadata.st_dev, inode=metadata.st_ino)
+                record = RegisteredFile(binding=access.binding, attempt_id=access.attempt_id,
+                                        file=identity, size_bytes=len(content))
+                return self._register_source(kind, record.model_dump(mode="json"), handle=path.name), path
+            except (OSError, FileFailure):
+                os.unlink(path.name, dir_fd=fd)
+                raise
+
+    def _stored(self, kind: str, record: RegisteredFile) -> bytes:
+        directory = self._folder(kind, record.binding, record.attempt_id)
+        path = record.file.path
+        if path.parent != directory:
+            raise FileFailure("file_not_found")
+        _require_access(directory, path)
+        with _directory(self._root, directory) as fd:
+            expected = record.file.model_copy(update={"path": Path(path.name)})
+            return _read_workspace(fd, expected.path, expected)[1]
+
+    def _register_workspace(self, root: int, directory: Path, access: WorkspaceAccess, source: str) -> str:
+        path = Path(source)
+        if "://" in source:
             raise FileFailure("file_unreadable")
-        identity, _ = _read_workspace(root, Path(path))
-        record = RegisteredFile(binding=access.binding, attempt_id=access.attempt_id, file=identity)
-        return self._register_source("workspace", record.model_dump(mode="json"))
+        if path.is_absolute():
+            folder = self._folder("received", access.binding, access.attempt_id)
+            _require_access(folder, path)
+            if path.parent != folder:
+                raise FileFailure("file_not_found")
+            backend, data = self._lookup(path.name)
+            if backend != "received":
+                raise FileFailure("file_not_found")
+            record = RegisteredFile.model_validate(data)
+            if record.binding != access.binding or record.attempt_id != access.attempt_id or record.file.path != path:
+                raise FileFailure("file_not_found")
+            content = self._stored(backend, record)
+        else:
+            _require_access(directory, directory / path)
+            identity, content = _read_workspace(root, path)
+            record_access(self._root, access.binding, path, identity.device, identity.inode)
+        return self._publish(access, "shared", content)[0]
+
+    def _worker_entries(self, path: Path) -> set[str]:
+        """Identify top-level entries even when resolve() retains alternate casing."""
+        entries = set()
+        try:
+            for candidate in (path.absolute(), path.resolve()):
+                for part in (candidate, *candidate.parents):
+                    try:
+                        if part.parent == self._root or part.parent.samefile(self._root):
+                            entries.add(part.name.casefold())
+                            break
+                    except FileNotFoundError:
+                        continue
+        except (OSError, ValueError, RuntimeError):
+            raise FileFailure("file_not_found") from None
+        return entries
+
+    def requires_session(self, path: Path) -> bool:
+        """Bind history links into managed checkouts to the original session directory."""
+        return not path.is_absolute() or "workspaces" in self._worker_entries(path)
+
+    def _check_console(self, path: Path) -> None:
+        private = {"files", "worker.sqlite3", "worker.sqlite3-wal", "worker.sqlite3-shm",
+                   "worker.sqlite3-journal", "repos", "inference"}
+        if ".." in path.parts or private.intersection(self._worker_entries(path)):
+            raise FileFailure("file_not_found")
+        policy = RestrictedFileSystem((
+            PathRule("absolute", PurePosixPath("/"), "read"),
+            *(PathRule("workspace", PurePosixPath(name), "deny") for name in private),
+        ))
+        if resolve_file_access(policy, PurePosixPath(path.absolute()), workspace=PurePosixPath(self._root)) == "deny":
+            raise FileFailure("file_not_found")
 
     def _register_console(self, source: Path | dict[str, JsonValue], backend: str) -> str:
         try:
             if isinstance(source, Path):
+                self._check_console(source)
                 identity, _ = _read(source.resolve(strict=True))
                 record = identity.model_dump(mode="json")
             else:
@@ -220,17 +312,21 @@ class WorkerFileService:
         backend, source = await asyncio.to_thread(self._lookup, handle)
         try:
             if binding is not None:
-                if backend != "workspace":
+                if backend not in {"workspace", "shared"}:
                     raise FileFailure("file_not_found")
                 workspace = RegisteredFile.model_validate(source)
                 if workspace.binding != binding:
                     raise FileFailure("file_not_found")
+                if backend == "shared":
+                    return await asyncio.to_thread(self._stored, backend, workspace)
                 return await _operate(
                     self._workspaces(), binding,
-                    lambda root: _read_workspace(root, workspace.file.path, workspace.file)[1],
+                    lambda root, directory: _read_workspace(root, workspace.file.path, workspace.file)[1],
                 )
-            if backend == "workspace":
+            if backend in {"workspace", "shared", "received"}:
                 raise FileFailure("file_not_found")
+            if isinstance(source.get("path"), str):
+                await asyncio.to_thread(self._check_console, Path(str(source["path"])))
             if read_console is not None:
                 return await read_console(backend, source)
             return await read_local_file(source)
@@ -243,9 +339,11 @@ class WorkerFileService:
         """Write a delivery only while the destination assignment still owns the workspace."""
         if len(content) > MAX_FILE_BYTES:
             raise FileFailure("file_too_large")
-        return await _operate(
-            self._workspaces(), access.binding, lambda root: _receive(root, content), active=access.active,
+        _, path = await _operate(
+            self._workspaces(), access.binding,
+            lambda root, directory: self._publish(access, "received", content), active=access.active,
         )
+        return {"path": str(path), "size_bytes": len(content)}
 
     async def share(
         self, access: WorkspaceAccess, query: ShareFile, authorize: Callable[[ShareFile], Awaitable[ShareOutcome]],

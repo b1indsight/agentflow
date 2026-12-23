@@ -30,7 +30,7 @@ from app.contracts.protocol.tools import (
 )
 from app.controler.config import FileShareRule
 from app.controler.workers.flow.service import FlowToolRejected, FlowToolService
-from app.domain.models import Flow, FlowState, Job, WorkspaceBinding
+from app.domain.models import ArchiveReason, Flow, FlowState, Job, WorkspaceBinding
 from app.persistence.console import FileLink, FileLinkStore, FileOwner
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore
@@ -76,7 +76,8 @@ class FileService(BoundedQueryBroker[FileFailure]):
         assert job.workspace and job.generation
         binding = WorkspaceBinding(workspace=job.workspace, generation=job.generation,
                                    repository=flow.repo, flow_id=flow.id)
-        return FileOwner(binding=binding, installation_id=installation, attempt_id=flow.required_attempt_id)
+        return FileOwner(snapshot=True, binding=binding, installation_id=installation,
+                         attempt_id=flow.required_attempt_id)
 
     async def register(self, peer: FileCaller, call: FileRegister | RegisterFileCall) -> FileLink:
         return await asyncio.to_thread(self._register, peer, call)
@@ -107,7 +108,8 @@ class FileService(BoundedQueryBroker[FileFailure]):
             source, job, installation = self._workspace(tx, peer, call)
             store = FileLinkStore(tx)
             link = store.get(query.file_ref)
-            if not link or link.worker_id != peer.worker_id or link.owner != self._owner(source, job, installation):
+            if (not link or link.worker_id != peer.worker_id or link.owner is None
+                    or not link.owner.same_assignment(self._owner(source, job, installation))):
                 raise FileFailure("file_not_found")
             if query.revoke:
                 store.revoke(link.link_id, target_id)
@@ -140,9 +142,11 @@ class FileService(BoundedQueryBroker[FileFailure]):
             flows = FlowStore(tx)
             source = flows.get_flow(binding.flow_id)
             execution = flows.get_flow_execution(binding.flow_id)
-            if (not source or source.history_only or source.archive_reason is not None
+            if (not source or source.history_only or (source.archive_reason is not None
+                    and not (owner.snapshot and source.archive_reason == ArchiveReason.SUCCEEDED))
                     or source.current_attempt_id != owner.attempt_id or source.repo != binding.repository
-                    or source.installation_id != installation or not execution or execution.released_at
+                    or source.installation_id != installation or not execution
+                    or (execution.released_at and not owner.snapshot)
                     or (execution.worker_id, execution.workspace, execution.generation)
                     != (record.worker_id, binding.workspace, binding.generation)):
                 raise FileFailure("file_not_found")

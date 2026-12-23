@@ -537,12 +537,12 @@ _INITIAL_TOOLS = (
 _CODING_TOOLS = (
     ToolSpec(
         "register_file", RegisterFile,
-        "Register a non-code workspace file (relative path, up to 2 MiB). Pass file_ref to "
+        "Snapshot a non-code workspace file (relative path) or your received file (absolute path), up to 2 MiB. Pass file_ref to "
         "same-repo Flows or use share_file for cross-repo access. Use PRs for code.",
     ),
     ToolSpec(
         "read_file", ReadFile,
-        "Fetch a non-code file_ref into a new received/ file. Returns path and size_bytes. Do not "
+        "Fetch a non-code file_ref outside the workspace. Returns absolute path and size_bytes. Do not "
         "commit the received file. Does not wake the source Flow.",
     ),
     ToolSpec(
