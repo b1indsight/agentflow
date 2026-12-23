@@ -1,6 +1,7 @@
 """Complete PostgreSQL schema in dependency order; no historical migrations."""
 
 from app.persistence.console_schema import ACTIVITY_ATTEMPT_KEY_INDEX, CONSOLE_SCHEMA
+from app.persistence.job_activity import job_keys_sql
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runtime_settings (
@@ -535,13 +536,13 @@ DROP TABLE result_notifications;
 
 # v66 kept declarations after later workspace claims. Activity versions are ordered
 # within a Flow even when input was queued before the declaring job was created.
-SCHEDULING_EDGE_UPGRADE = """
+SCHEDULING_EDGE_UPGRADE = f"""
 DELETE FROM scheduling_edges e
 WHERE NOT EXISTS (
     SELECT FROM jobs source_job JOIN console_activity declaration ON declaration.flow_id=source_job.flow_id
     WHERE source_job.id=e.source_job AND source_job.attempt_id=e.source_attempt
       AND declaration.attempt_id=e.source_attempt AND declaration.source='workflow_result'
-      AND declaration.key IN ('job:' || e.source_job::text || ':result', 'workflow_result:' || e.source_job::text)
+      AND declaration.key IN {job_keys_sql('e.source_job::text', 'result')}
       AND NOT EXISTS (
           SELECT FROM console_activity claim
           WHERE claim.flow_id=declaration.flow_id AND claim.attempt_id=e.source_attempt

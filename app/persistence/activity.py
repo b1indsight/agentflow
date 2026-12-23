@@ -26,7 +26,7 @@ from app.domain.models import Flow
 from app.github.console import Observation
 from app.persistence.console_page import Cursor, resolve_snapshot, slice_page, source_statuses
 from app.persistence.database import LIVE_FLOW_SQL, Repository, Row, required
-from app.persistence.job_activity import activity_keys, object_key_sql
+from app.persistence.job_activity import activity_alias, activity_keys, object_key_sql
 
 _FLOW_FACT_TITLES = {
     "created": "Flow 创建",
@@ -228,8 +228,10 @@ class ActivityStore(Repository):
         # PostgreSQL TEXT/JSONB cannot store NUL. Keep its visible escape and disclose
         # the encoding; hash the original so a literal escape is a different version.
         content = item.model_dump(mode="json", exclude={"source"})
+        alias = activity_alias(item.key) if item.source == "workflow_result" else None
         item = _escape_nul(item)
-        keys = activity_keys(item.key) if item.source == "workflow_result" else [item.key]
+        stored_alias = alias.replace("\0", "\\u0000") if alias else None
+        keys = [item.key, stored_alias] if stored_alias else [item.key]
         with self._db.transaction() as tx:
             row = tx.one(
                 "SELECT c.activity_version,f.history_only FROM console_flows c"
@@ -257,20 +259,20 @@ class ActivityStore(Repository):
             digest = _digest(content)
             # Worker slots, thread resolution and check enrichment have no remote revision clock.
             # Keep A→B→A transitions; repeated reads of the current A are still idempotent.
-            duplicate = (
-                bool(previous and previous["digest"] == digest)
-                if item.source == "worker" or item.kind in ("thread", "check")
-                else tx.exists(
-                    "SELECT 1 FROM console_activity WHERE flow_id=%s AND key=%s AND digest=%s",
-                    (flow_id, item.key, digest),
+            if item.source == "worker" or item.kind in ("thread", "check"):
+                duplicate = bool(previous and previous["digest"] == digest)
+            elif alias:
+                # Each stored spelling must match its own digest of the pre-escape content.
+                alias_digest = _digest({**content, "key": alias})
+                duplicate = tx.exists(
+                    "SELECT 1 FROM console_activity WHERE flow_id=%s"
+                    " AND (key,digest) IN ((%s,%s),(%s,%s))",
+                    (flow_id, item.key, digest, stored_alias, alias_digest),
                 )
-            )
-            # Historical digests include the original key and pre-escape content.
-            if not duplicate and len(keys) == 2:
-                alias = activity_keys(content["key"])[1]
+            else:
                 duplicate = tx.exists(
                     "SELECT 1 FROM console_activity WHERE flow_id=%s AND key=%s AND digest=%s",
-                    (flow_id, keys[1], _digest({**content, "key": alias})),
+                    (flow_id, item.key, digest),
                 )
             if duplicate:
                 return False

@@ -7,8 +7,10 @@ from app.domain.models import Flow
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Repository, Row
-from app.persistence.job_activity import activity_keys
+from app.persistence.job_activity import activity_keys, job_keys_sql, result_prefix_sql
 from app.persistence.results import UNCONFIRMED_EFFECT_SQL, ResultStore
+
+_RESULT_JOB = "r.metadata->>'job_id'"
 
 
 @dataclass(frozen=True)
@@ -35,16 +37,13 @@ class CompletionStore(Repository):
         rows = self._db.all(
             "SELECT r.metadata, r.version, n.state='active' AS delivered,"
             " EXISTS (SELECT FROM console_activity s WHERE s.flow_id=r.flow_id AND s.attempt_id=r.attempt_id"
-            " AND s.source='workflow_result' AND s.key IN ('job:'||(r.metadata->>'job_id')||':settled',"
-            " 'settled:'||(r.metadata->>'job_id'))) AS settled"
+            f" AND s.source='workflow_result' AND s.key IN {job_keys_sql(_RESULT_JOB, 'settled')}) AS settled"
             " FROM console_activity r LEFT JOIN notify n ON n.event_type='coding_result'"
             " AND n.event_id=r.metadata->>'job_id' AND n.recipient=%s AND n.target_attempt=%s"
             " AND n.payload->>'flow_id'=r.flow_id::text AND n.payload->>'attempt_id'=r.attempt_id::text"
             " WHERE r.flow_id=%s AND r.attempt_id=%s AND r.source='workflow_result' AND r.kind='message'"
-            # Constant prefixes give the index bounds that per-row metadata cannot provide.
-            " AND (starts_with(r.key,'job:') OR starts_with(r.key,'workflow_result:'))"
-            " AND r.key IN ('job:'||(r.metadata->>'job_id')||':result',"
-            " 'workflow_result:'||(r.metadata->>'job_id')) ORDER BY r.version",
+            f" AND {result_prefix_sql('r.key')}"
+            f" AND r.key IN {job_keys_sql(_RESULT_JOB, 'result')} ORDER BY r.version",
             (f"flow:{caller.id}", caller.required_attempt_id, child.id, child.required_attempt_id),
         )
 

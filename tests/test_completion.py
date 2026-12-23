@@ -164,6 +164,32 @@ class TestCompletion:
         assert db.scalar("SELECT count(*) FROM console_activity WHERE flow_id=%s AND key=ANY(%s)",
                          (self.child_id, [f"settled:{self.child_job.id}", f"job:{self.child_job.id}:settled"])) == 1
 
+    @pytest.mark.parametrize("conflict", [False, True])
+    async def test_confirmation_with_both_receipt_keys(self, store, conflict):
+        # A mixed deployment may have persisted both spellings for one request.
+        review = await self.request_revision()
+        call = self.command.to_call(identity(review))
+        first = self.tools.confirm_completion(call, "worker-a", "epoch")
+        db = store.database
+        receipt = db.one("SELECT metadata FROM console_activity WHERE flow_id=%s AND key=%s",
+                         (self.child_id, f"job:{review.id}:confirmation:{call.message_id}"))
+        if conflict:
+            receipt["metadata"]["remaining"] += 1
+        now = db.now()
+        assert ActivityStore(db).append(self.child_id, Observation(
+            key=f"confirmation:{review.id}:{call.message_id}", source="workflow_result", kind="message",
+            author=f"flow:{self.parent.id}", occurred_at=now, updated_at=now, metadata=receipt["metadata"],
+        ))
+        child = store.flows.get_flow(self.child_id)
+        version = db.scalar("SELECT activity_version FROM console_flows WHERE flow_id=%s", (self.child_id,))
+        if conflict:
+            with pytest.raises(FlowToolRejected, match="conflicting_receipts"):
+                self.tools.confirm_completion(call, "worker-a", "epoch")
+        else:
+            assert self.tools.confirm_completion(call, "worker-a", "epoch") == first
+        assert store.flows.get_flow(self.child_id) == child
+        assert db.scalar("SELECT activity_version FROM console_flows WHERE flow_id=%s", (self.child_id,)) == version
+
     async def test_legacy_receipt_cannot_be_reused_in_a_new_attempt(self, store):
         review = await self.request_revision()
         call = self.command.to_call(identity(review))

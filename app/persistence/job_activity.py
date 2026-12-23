@@ -1,7 +1,7 @@
 """Job activity identities shared by workflow writers and ledger readers."""
 
 import re
-from typing import Literal
+from typing import Literal, LiteralString
 
 type JobActivityKind = Literal["result", "review-routing", "settled"]
 
@@ -14,6 +14,17 @@ def confirmation_key(job_id: int, request_id: str) -> str:
     return f"job:{job_id}:confirmation:{request_id}"
 
 
+def job_keys_sql(job_id: LiteralString, kind: Literal["result", "settled"]) -> str:
+    """Build both spellings for an IN predicate, leaving the indexed key column bare."""
+    legacy = "workflow_result" if kind == "result" else "settled"
+    return f"('job:' || ({job_id}) || ':{kind}', '{legacy}:' || ({job_id}))"
+
+
+def result_prefix_sql(column: LiteralString) -> str:
+    """Supply index bounds even when the Job ID comes from the same row."""
+    return f"(starts_with({column},'job:') OR starts_with({column},'workflow_result:'))"
+
+
 # Keep the entire request suffix, including any embedded delimiters.
 _FORMATS = (
     (r"^workflow_result:([0-9]+)$", r"job:\1:result", r"^job:([0-9]+):result$", r"workflow_result:\1"),
@@ -24,12 +35,17 @@ _FORMATS = (
 
 def activity_keys(key: str) -> list[str]:
     """Return the requested spelling first, followed by its historical or current alias."""
+    alias = activity_alias(key)
+    return [key, alias] if alias else [key]
+
+
+def activity_alias(key: str) -> str | None:
     for old, new_key, new, old_key in _FORMATS:
         if match := re.fullmatch(old, key, re.DOTALL):
-            return [key, match.expand(new_key)]
+            return match.expand(new_key)
         if match := re.fullmatch(new, key, re.DOTALL):
-            return [key, match.expand(old_key)]
-    return [key]
+            return match.expand(old_key)
+    return None
 
 
 def object_key_sql(column: str, *, alternate: bool = False) -> str:
