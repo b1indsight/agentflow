@@ -11,6 +11,7 @@ from app.contracts.protocol.execution import CodingTask, ExecuteRequest, Failed
 from app.contracts.protocol.inference import InferenceRequest
 from app.contracts.protocol.workspace import SyncSkills
 from app.contracts.receipts import decode_result_inbox
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
 from app.domain.models import JobKind, JobState
@@ -29,7 +30,7 @@ from tests.workspace_fixtures import register_worker
 async def test_initialization_does_not_block_other_flows(server_runtime):
     coordinator = server_runtime().coordinator
     jobs = [Mock(id=i, flow_id=flow) for i, flow in ((1, 10), (2, 20))]
-    coordinator.assignments.assign_job = Mock(side_effect=[*jobs, None])
+    coordinator.scheduler.assign_job = Mock(side_effect=[*jobs, None])
     release = asyncio.Event()
 
     async def initialize(job, worker, token, epoch):
@@ -53,7 +54,7 @@ async def test_initialization_does_not_block_other_flows(server_runtime):
 async def test_reservations_renew_during_initialization_and_queue_wait_without_another_poll(server_runtime):
     coordinator = server_runtime().coordinator
     job = Mock(id=42, flow_id=7, assignment_token="claim")
-    coordinator.assignments.assign_job = Mock(side_effect=[job, None])
+    coordinator.scheduler.assign_job = Mock(side_effect=[job, None])
     renewed, release, enqueued = asyncio.Event(), asyncio.Event(), asyncio.Event()
     waiting = []
 
@@ -178,7 +179,7 @@ async def test_coordinator_rechecks_after_capability_io(store, pending_revision,
 async def test_retired_initializer_cannot_fail_replacement(store, pending_revision):
     _, old_claim, _, _, coordinator = pending_revision
     assert store.assignments.requeue_assignment(old_claim.id, "worker-a", "token", "epoch")
-    replacement = store.assignments.assign_job("worker-a", "replacement", "epoch")
+    replacement = JobSchedulingService(store.database).assign_job("worker-a", "replacement", "epoch")
     assert replacement.id == old_claim.id
 
     await coordinator.fail(old_claim, "obsolete revision snapshot")
@@ -245,10 +246,10 @@ async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(sto
     assert pending.state is JobState.QUEUED and pending.result_received_at is None
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 0
     assert store.flows.get_flow_execution(flow.id).released_at is None
-    assert store.assignments.assign_job("worker-a", "too-early", "epoch") is None
+    assert JobSchedulingService(store.database).assign_job("worker-a", "too-early", "epoch") is None
     future = pending.prepare_next_at + timedelta(seconds=1)
     monkeypatch.setattr(store._db, "_clock", lambda: future)
-    retry = store.assignments.assign_job("worker-a", "retry", "epoch")
+    retry = JobSchedulingService(store.database).assign_job("worker-a", "retry", "epoch")
     prepared = await preparation.initialize_execution(retry, "worker-a", "retry", "epoch")
     assert (
         isinstance(prepared, ExecutionInputs)
@@ -269,7 +270,7 @@ async def test_retry_after_and_count_survive_restart(store, pending_revision, pr
     restarted = server_runtime(
         github=github, clock=lambda: pending.prepare_next_at + timedelta(seconds=1),
     )
-    retry = restarted.assignments.assign_job("worker-a", "retry", "epoch")
+    retry = restarted.coordinator.scheduler.assign_job("worker-a", "retry", "epoch")
     github.fail_next_read(GitHubErrorKind.RATE_LIMITED, retry_after="120")
     await restarted.coordinator.initialize_execution(retry, "worker-a", "retry", "epoch")
     again = store.jobs.get_job(job.id)
@@ -308,7 +309,7 @@ def test_defer_requires_the_exact_unstarted_assignment(store, pending_revision, 
         register_worker(store, "worker-a", repo=flow.repo, epoch="new-epoch")
     else:
         assert store.assignments.requeue_assignment(job.id, "worker-a", "token", "epoch")
-        assert store.assignments.assign_job("worker-a", "new-token", "epoch") is not None
+        assert JobSchedulingService(store.database).assign_job("worker-a", "new-token", "epoch") is not None
     result = store.assignments.defer_preparation(job.id, "worker-a", "token", "epoch",
         GitHubError(GitHubErrorKind.TRANSIENT, "get_ref"), max_failures=5, window_seconds=900)
     assert result is None
@@ -354,7 +355,7 @@ async def test_expired_window_stops_before_another_github_request(store, pending
     await preparation.initialize_execution(job, "worker-a", "token", "epoch")
     first = store.jobs.get_job(job.id).prepare_first_failed_at
     monkeypatch.setattr(store._db, "_clock", lambda: first + timedelta(seconds=901))
-    retry = store.assignments.assign_job("worker-a", "expired", "epoch")
+    retry = JobSchedulingService(store.database).assign_job("worker-a", "expired", "epoch")
     prepared = await preparation.initialize_execution(retry, "worker-a", "expired", "epoch")
     assert prepared is JobState.FAILED and github.reads == reads + 1
     assert store.jobs.get_job(job.id).prepare_failures == 1
@@ -370,7 +371,7 @@ def test_another_worker_can_progress_while_original_binding_waits(store, pending
     other = store.flows.create_flow("owner/other", 8, 42)
     enqueue_job(store, other.id, JobKind.INITIAL)
     register_worker(store, "worker-b", repo=other.repo, epoch="other-epoch")
-    assigned = store.assignments.assign_job("worker-b", "other-token", "other-epoch")
+    assigned = JobSchedulingService(store.database).assign_job("worker-b", "other-token", "other-epoch")
     assert assigned.flow_id == other.id
     assert store.flows.get_flow_execution(flow.id).worker_id == "worker-a"
 
@@ -398,7 +399,7 @@ async def test_a_slow_retry_read_cannot_run_beyond_the_window(store, pending_rev
     first = store.jobs.get_job(job.id).prepare_first_failed_at
     monkeypatch.setattr(store._db, "_clock", lambda: first + timedelta(seconds=10))
     preparation.settings.prepare_retry_window_seconds = 10.01
-    retry = store.assignments.assign_job("worker-a", "slow", "epoch")
+    retry = JobSchedulingService(store.database).assign_job("worker-a", "slow", "epoch")
 
     async def slow(pr):
         await asyncio.Event().wait()

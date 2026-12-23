@@ -10,6 +10,7 @@ from app.contracts.protocol.execution import (
     ExecutionStopped,
     RecoveryDescriptor,
 )
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import ArchiveReason, FlowState, JobKind, JobState
 from app.persistence.activity import ActivityStore
 from app.persistence.flows import FlowStore
@@ -43,7 +44,7 @@ async def test_archive_release_rolls_back_and_replays_atomically(store, service,
     current = next(w for w in store.workers.list_workspaces("worker-a") if w.workspace == job.workspace)
     assert (current.current_job_id, current.generation) == (job.id, job.generation)
     other = service.create_flow("owner/repo", 999, 42)
-    assert store.assignments.assign_job("worker-a", "next", "epoch-a") is None
+    assert JobSchedulingService(store.database).assign_job("worker-a", "next", "epoch-a") is None
 
     assert store.stops.confirm("worker-a", receipt, "epoch-a")
     assert store.stops.confirm("worker-a", receipt, "epoch-a")
@@ -51,7 +52,7 @@ async def test_archive_release_rolls_back_and_replays_atomically(store, service,
     assert ActivityStore(store.database).archived(flow.id, flow.required_attempt_id) == activity
     assert store.flows.get_flow_execution(flow.id).released_at is not None
     assert flow.id not in [item.id for item in store.flows.list_flows(active_only=True)]
-    assert store.assignments.assign_job("worker-a", "next", "epoch-a").flow_id == other.id
+    assert JobSchedulingService(store.database).assign_job("worker-a", "next", "epoch-a").flow_id == other.id
 
 
 async def test_archive_fences_do_not_release_binding(store):
@@ -102,8 +103,8 @@ async def test_merge_after_abandonment_cannot_adopt_a_released_binding(
     assert store.flows.get_flow_execution(flow.id).released_at is not None
     assert [job for job in store.jobs.list_jobs(flow.id) if job.kind is JobKind.ARCHIVE] == []
     register_worker(store, "worker-b", repo=flow.repo, epoch="epoch-b")
-    assert store.assignments.assign_job("worker-b", "adopt", "epoch-b") is None
-    assert store.assignments.assign_job("worker-a", "archive", "epoch") is None
+    assert JobSchedulingService(store.database).assign_job("worker-b", "adopt", "epoch-b") is None
+    assert JobSchedulingService(store.database).assign_job("worker-a", "archive", "epoch") is None
 
 
 async def test_expired_merged_executor_is_pinned_until_original_worker_returns(store, service):
@@ -122,7 +123,7 @@ async def test_expired_merged_executor_is_pinned_until_original_worker_returns(s
     with pytest.raises(ValueError, match="archived"):
         service.retry(flow)
     register_worker(store, "worker-b", repo=flow.repo, epoch="epoch-b")
-    assert store.assignments.assign_job("worker-b", "other", "epoch-b") is None
+    assert JobSchedulingService(store.database).assign_job("worker-b", "other", "epoch-b") is None
     register_worker(store, "worker-a", repo=flow.repo, epoch="new-epoch")
     assert not store.assignments.resume_assignment(old.id, "worker-a", "triage-token", "new-epoch")
 

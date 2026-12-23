@@ -12,6 +12,7 @@ from app.contracts.console import ConsoleFailure
 from app.contracts.protocol import tools
 from app.contracts.protocol.common import ExecutionIdentity, call_header
 from app.controler.workers.flow.service import FlowToolService
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
 from tests.flow_fixtures import enqueue_job, sql_exec
@@ -146,7 +147,7 @@ async def test_authorization_and_page_share_a_database_snapshot(store, prepared_
 async def test_revision_delegation_respects_turn_purpose(store, completed_open_initial, server_runtime, purpose):
     flow, _, _, _, _ = completed_open_initial
     job = enqueue_job(store, flow.id, JobKind.CODING, {"pr_number": 17, "purpose": purpose})
-    assert store.assignments.assign_job("worker-a", "revision", "epoch").id == job.id
+    assert JobSchedulingService(store.database).assign_job("worker-a", "revision", "epoch").id == job.id
     assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-a", "revision", "epoch")
     call = flow_route(store, server_runtime(), job.id, token="revision")
     denied = await call()

@@ -8,6 +8,7 @@ import psycopg
 import pytest
 
 from app.contracts.protocol.execution import ExecutionStopped, Failed
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import FlowState, Job, JobKind, JobState
 from app.domain.recovery_policy import decide_preparation_retry
 from app.github import GitHubError, GitHubErrorKind
@@ -24,7 +25,7 @@ def expiring(store, *, started=False):
     assert attempt is not None
     register_worker(store, "w", repo=flow.repo, epoch="epoch")
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("w", "token", "epoch").id == job.id
+    assert JobSchedulingService(store.database).assign_job("w", "token", "epoch").id == job.id
     if started:
         assert store.assignments.start_assignment(job.id, attempt.id, "w", "token", "epoch")
     with store.connection() as connection:

@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.contracts.protocol.execution import ExecutionStopped
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState, utcnow
 from app.live_smoke import GitHubProbe, Pull, SmokeError, SmokeSession
 from app.persistence.activity import ActivityStore
@@ -154,7 +155,7 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
     store.attempts.update_delivery(delivery)
     register_worker(store, "worker-1", repo=flow.repo)
     initial = enqueue_job(store, flow.id, JobKind.INITIAL)
-    assert store.assignments.assign_job("worker-1", "initial").id == initial.id
+    assert JobSchedulingService(store.database).assign_job("worker-1", "initial").id == initial.id
     assert store.assignments.start_assignment(initial.id, attempt.id, "worker-1", "initial")
     assert store.assignments.finish_assignment(initial.id, "worker-1", "initial", JobState.DONE)
     report_settled(store, initial.id)

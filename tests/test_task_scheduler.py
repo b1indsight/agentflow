@@ -8,6 +8,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from app.controler.scheduler import TaskScheduler
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.persistence.database import Database, require_current_schema, schema_relations
 from app.persistence.schedules import ScheduleStore
 from tests.test_cancel_drain import queued_initial
@@ -123,7 +124,7 @@ async def test_shutdown_joins_blocked_sweep_while_other_tasks_run(server_runtime
 
 async def test_replay_after_assignment_commit_does_not_double_count(store, server_runtime):
     _, job = queued_initial(store)
-    assert store.assignments.assign_job("w", "token", "epoch")
+    assert JobSchedulingService(store.database).assign_job("w", "token", "epoch")
     assert store.assignments.authorize_dispatch(job.id, "w", "token", "epoch")
     store.workers.worker_disconnected("w", "lost ACK", "epoch")
     runtime = server_runtime(clock=lambda: job.created_at + timedelta(days=1))

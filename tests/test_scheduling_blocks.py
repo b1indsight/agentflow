@@ -9,6 +9,7 @@ import pytest
 
 from app.contracts.protocol.tools import CreateFlow
 from app.controler.workflow.blocks import scan_blocks
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import JobKind, JobState, utcnow
 from app.persistence.console import ConsoleStore
 from app.persistence.store import Store
@@ -63,7 +64,7 @@ async def test_waiting_parent(store, service, recording_resources, monkeypatch, 
     report_settled(store, job.id, epoch="epoch")
     if mode in ("prequeued", "replace"):
         service.dispatch_pending_inputs()
-        followup = store.assignments.assign_job("worker-a", "token", "epoch")
+        followup = JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch")
         assert followup.id < job.id
         assert store.assignments.start_assignment(followup.id, followup.attempt_id, "worker-a", "token", "epoch")
         subject.mark_started(followup, "worker-a")
@@ -127,12 +128,13 @@ async def test_waiting_parent(store, service, recording_resources, monkeypatch, 
     assert console.detail(child).scheduling_alert is None
     assert db.scalar("SELECT count(*) FROM console_activity WHERE key LIKE 'scheduling:%%'") == 2
     assert store.flows.get_flow_execution(parent.id).released_at is None
-    assert store.assignments.assign_job("worker-b", "token", "epoch").flow_id == child
+    assert JobSchedulingService(store.database).assign_job("worker-b", "token", "epoch").flow_id == child
 
 
 def test_partial_cycle_opens_when_one_waiter_has_an_escape():
     from app.controler.workflow.blocks import closed_waits
-    from app.persistence.assignments import SchedulingStatus, WorkerCapacity
+    from app.domain.scheduling.models import WorkerCapacity
+    from app.domain.scheduling.policy import SchedulingStatus
 
     # Each occupied directory is required to prove the shared quota cannot free up.
     full = WorkerCapacity("w", "online", True, 1, 10, 0, False, True, 2, 2, 2, 0, 0, False)
@@ -177,7 +179,7 @@ async def test_upgrade_discards_only_superseded_declarations(store, service, rec
     assert db.exists("SELECT FROM scheduling_edges")
     service.append_agent_task(parent.id, "Continue", str(uuid4()))
     service.dispatch_pending_inputs()
-    followup = store.assignments.assign_job("worker-a", "token", "epoch")
+    followup = JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch")
     assert followup.flow_id == parent.id
     db.exec("INSERT INTO scheduling_edges VALUES (%s,%s,%s)", (job.attempt_id, job.id, child.current_attempt_id))
     db.exec("ALTER TABLE scheduling_waits DROP COLUMN recheck_until")

@@ -27,6 +27,7 @@ from pydantic import SecretStr
 from app.contracts.protocol.common import PROTOCOL_VERSION
 from app.contracts.protocol.execution import AssignmentArguments, WorkspaceInitTask
 from app.controler.workflow.creation import FlowService
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import FlowState, PushCapability
 from app.persistence.database import required
 from app.persistence.store import Store
@@ -156,7 +157,7 @@ def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
         for item in inventory:
             if not store.workers.report_workspace('fixture-worker', 'fixture-epoch', item):
                 raise RuntimeError('fixture inventory rejected')
-        job = store.assignments.assign_job('fixture-worker', 'fixture-token', 'fixture-epoch')
+        job = JobSchedulingService(store.database).assign_job('fixture-worker', 'fixture-token', 'fixture-epoch')
         if job is None or job.workspace is None or job.generation is None:
             raise RuntimeError('fixture assignment failed')
         if not store.assignments.start_assignment(job.id, attempt_id, 'fixture-worker', 'fixture-token', 'fixture-epoch'):

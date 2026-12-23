@@ -37,6 +37,7 @@ from app.controler.workflow.blocks import monitor_blocks
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.inference import InferencePending, JobInference
+from app.controler.workflow.placement import PlacementService
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.scheduler import FlowSchedulingService
 from app.controler.workflow.service import ControlService
@@ -236,6 +237,7 @@ class ServerRuntime:
             asyncio.create_task(self.reconciler.run()),
             asyncio.create_task(self.label_sync.run()),
             asyncio.create_task(monitor_blocks(self.database, self.settings.worker_sweep_interval)),
+            asyncio.create_task(PlacementService(self.database, self.github, self.settings).run()),
             asyncio.create_task(self.flow_scheduler.run(self.settings.worker_sweep_interval)),
             asyncio.create_task(self.scheduler.run()),
             asyncio.create_task(self._sweep_results()),

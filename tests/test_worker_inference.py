@@ -14,6 +14,7 @@ from app.contracts.protocol.execution import ExecuteRequest
 from app.contracts.protocol.inference import InferenceRequest, InferenceResult
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.inference import InferencePending, JobInference
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain import inference_models
 from app.domain.models import CodingExecutionResult, JobKind, JobState, utcnow
 from app.github import Batch, GitHubError, GitHubErrorKind
@@ -661,7 +662,7 @@ def test_assign_inference_locks_once_and_skips_cancelled_candidate(store, monkey
 
     monkeypatch.setattr(Database, "one", counted_one)
 
-    claimed = store.assignments.assign_job("worker-a", "token-infer", "epoch", slot="infer")
+    claimed = JobSchedulingService(store.database).assign_job("worker-a", "token-infer", "epoch", slot="infer")
     assert claimed is not None and claimed.id == infer.id and claimed.state is JobState.RUNNING
     assert counts == {"lock_workflow": 1, "lock_job": 1, "get_job": 0, "worker_owner_reads": 0}
 
@@ -675,7 +676,37 @@ def test_assign_inference_locks_once_and_skips_cancelled_candidate(store, monkey
         "UPDATE jobs SET inference=jsonb_set(inference,'{deadline_at}',to_jsonb(%s::text)) WHERE id=%s",
         ((store.now() - timedelta(seconds=1)).isoformat(), expired.id),
     )
-    assert store.assignments.assign_job("worker-a", "token-expired", "epoch", slot="infer") is None
+    assert JobSchedulingService(store.database).assign_job("worker-a", "token-expired", "epoch", slot="infer") is None
     assert required(store.jobs.get_job(expired.id)).state is JobState.FAILED
     owner = next(w for w in store.workers.list_workers() if w.worker_id == "worker-a")
     assert owner.current_inference_job_id is None
+
+
+@pytest.mark.parametrize("late_us", [0, 1])
+def test_inference_deadline_reached_during_dispatch_preparation(store, monkeypatch, late_us):
+    from app.persistence.assignments import AssignmentStore
+    from tests.workspace_fixtures import register_worker
+
+    register_worker(store, "worker-a", epoch="epoch")
+    assert store.workers.worker_ready(
+        "worker-a", "epoch", inference_models.InferenceCapability(adapter_version="codex/v1"),
+    )
+    job = store.inference.enqueue_inference(request())
+    deadline = required(job.inference).deadline_at
+    now = store.now()
+    monkeypatch.setattr(store.database, "_clock", lambda: now)
+    original = AssignmentStore.claim_job
+
+    def delayed_claim(self, *args, **kwargs):
+        nonlocal now
+        now = deadline + timedelta(microseconds=late_us)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(AssignmentStore, "claim_job", delayed_claim)
+    scheduler = JobSchedulingService(store.database)
+    assert scheduler.assign_job("worker-a", "late", "epoch", slot="infer") is None
+    expired = required(store.jobs.get_job(job.id))
+    assert expired.state is JobState.FAILED and expired.last_error == "execution_timeout"
+    assert expired.attempt == job.attempt and expired.dispatch_authorized_at is None
+    assert expired.assignment_token is None and expired.lease_expires_at is None
+    assert store.workers.list_workers()[0].current_inference_job_id is None

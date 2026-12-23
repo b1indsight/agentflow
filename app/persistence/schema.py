@@ -140,6 +140,8 @@ CREATE OR REPLACE TRIGGER preserve_job_owner BEFORE UPDATE OF flow_id,attempt_id
   FOR EACH ROW EXECUTE FUNCTION preserve_job_owner();
 
 CREATE TABLE IF NOT EXISTS workers (
+  resources_at TIMESTAMPTZ,
+  resources JSONB,
   worker_id TEXT NOT NULL,
   workspace TEXT NOT NULL CHECK (workspace ~ '^[0-9a-f]{32}$'),
   repository TEXT,
@@ -372,6 +374,8 @@ BASE_BRANCH_UPGRADE = (
 
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
+    ("workers", "resources_at"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS resources_at TIMESTAMPTZ",
+    ("workers", "resources"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS resources JSONB",
     ("attempts", "delivery_review_recipients"):
         "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS delivery_review_recipients TEXT[]",
     ("worker_file_links", "owner"): "ALTER TABLE worker_file_links ADD COLUMN IF NOT EXISTS owner JSONB",

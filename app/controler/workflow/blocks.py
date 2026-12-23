@@ -6,7 +6,8 @@ from collections import defaultdict
 from loguru import logger
 
 from app.controler.tasks import periodic
-from app.persistence.assignments import AssignmentStore, SchedulingStatus
+from app.domain.scheduling.policy import SchedulingStatus, evaluate
+from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database, Row
 from app.persistence.scheduling import WaitStore, WaitTransition
 
@@ -43,7 +44,7 @@ def _changes(tx: Database, ids: list[int], *, lock: bool) -> list[WaitTransition
     waits = WaitStore(tx)
     assignments = AssignmentStore(tx)
     jobs = waits.pending(ids, lock=lock)
-    statuses = assignments.scheduling_status(ids)
+    statuses = evaluate(assignments.scheduling_snapshot(ids))
     blocked = {i: job for i, job in jobs.items() if i in statuses and statuses[i].job_id == job["id"]
                and not statuses[i].job_wait and statuses[i].summary.state != "ready"}
     evidence = closed_waits(statuses, blocked, assignments.idle_bindings(list(blocked)))

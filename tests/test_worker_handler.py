@@ -14,6 +14,7 @@ from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.conversation import ConversationBroker
 from app.controler.workers.recovery import RecoveryResult, WorkerRecovery
 from app.controler.workers.transport import serve_worker
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import JobKind, JobState, WorkerStatus
 from app.persistence.console import ConsoleStore
 from app.persistence.database import required
@@ -165,7 +166,7 @@ async def test_queue_head_drops_a_superseded_claim_without_sending_or_closing(
         assert callbacks.waiting_jobs() == (job,)
         # The initialized job reaches its head after another scheduler reclaimed it.
         assert store.assignments.requeue_assignment(job.id, "worker-1", token, "epoch")
-        replacement = required(store.assignments.assign_job("worker-1", "reassigned-token", "epoch"))
+        replacement = required(JobSchedulingService(store.database).assign_job("worker-1", "reassigned-token", "epoch"))
         assert replacement.id == job.id
         await callbacks.poll()
         assert not callbacks.waiting_jobs()
@@ -322,7 +323,7 @@ async def test_reconnect_retires_unstarted_job_without_worker_ack(store, server_
     flow = store.flows.create_flow("owner/repo", 1, None)
     enqueue_job(store, flow.id, JobKind.INITIAL)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
-    job = required(store.assignments.assign_job("worker", "token", "epoch"))
+    job = required(JobSchedulingService(store.database).assign_job("worker", "token", "epoch"))
     runtime = server_runtime()
     recovery = worker_fixtures.server_callbacks(runtime, "worker", "epoch").recovery
     if cause == "control":

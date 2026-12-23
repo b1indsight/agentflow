@@ -11,7 +11,7 @@
 | 分支已经推送 | [Flow 工具](../../app/controler/workers/flow/service.py)与[结果应用](../../app/controler/workflow/results.py) | 远端 SHA、调用回执、交付版本 |
 | GitHub 已有 PR | [交付生命周期](../../app/controler/workflow/lifecycle.py)与[评审循环](review-loop.md) | PR 号、当前提交、反馈版本 |
 
-[AssignmentStore.scheduling_status](../../app/persistence/assignments.py) 按一批 Flow ID 查询当前排队 Job、观测时间和各候选 Worker 的工作区容量。Controller 内部可用它区分目录不足、已有绑定、执行占用与后端不匹配。ConsoleStore 只向详情和搜索返回 `scheduling.state` 和 `scheduling.reason`。该查询不预留目录，领取时仍在锁内检查。
+[AssignmentStore.scheduling_snapshot](../../app/persistence/assignments.py) 按一批 Flow ID 查询当前排队 Job、观测时间和各候选 Worker 的工作区容量。Controller 内部可用它区分目录不足、已有绑定、执行占用与后端不匹配。ConsoleStore 向详情和搜索返回 `scheduling.state` 和 `scheduling.reason`，有资源评估时还返回等级、降级标记和匿名候选分数。该查询不预留目录，领取时仍在锁内检查。
 
 [WorkerRegistration](../../app/controler/workers/registration.py) 将注册消息中的 `execution_limit` 交给 WorkerStore 按连接更新。AssignmentStore 在同一领取事务内锁定 Worker，检查所有仓库的执行占用，再为新任务或续办占用目录。诊断用相同口径提供整机 `execution_used` 和 `execution_limit`，保留目标仓库的 `executing`。只有其他领取条件都满足时才报告 `worker_full`。有其他合格 Worker 可领时仍为 ready。
 
@@ -132,7 +132,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 ### 分到一个位置，不等于已经启动进程
 
-1. **领取。** 控制端轮询时调用 [`AssignmentStore.assign_job(worker_id, token, connection_epoch, slot=…)`](../../app/persistence/assignments.py)。三个身份参数分别表示哪台机器、哪次分配、哪条连接。`execute` 选一份可写工作区并沿用原 Flow 的绑定（依次承接 `INITIAL`、`ASK` 和 `CODING`）；`infer` 选推理位置，不占仓库。返回 `None` 表示本次没有领到匹配的工作；返回 `Job` 只意味着分配已记录。
+1. **领取。** 控制端轮询时调用 [`JobSchedulingService.assign_job(worker_id, token, connection_epoch, slot=…)`](../../app/controler/workflow/job_scheduling.py)。三个身份参数分别表示哪台机器、哪次分配、哪条连接。`execute` 选一份可写工作区并沿用原 Flow 的绑定（依次承接 `INITIAL`、`ASK` 和 `CODING`）；`infer` 选推理位置，不占仓库。返回 `None` 表示本次没有领到匹配的工作；返回 `Job` 只意味着分配已记录。
 2. **准备与授权。** [`JobCoordinator.initialize_execution`](../../app/controler/workflow/coordinator.py)用该 Job 和同一组身份准备任务、模型设置和临时授权：`ASK` 读取工具模型设置且不签发 GitHub 推送令牌，`CODING` 读取编码模型设置并签发推送令牌。成功返回 `ExecutionInputs`，与 Job 一起入队；也可能返回 `JobState`，此时连接处理器应重新排队或结束这次准备，不能把状态值发给编码器。即便准备成功，发送前仍须经过 [`AssignmentStore.authorize_dispatch` 的调用点](../../app/controler/workers/assignment_dispatch.py)：准备期间收到的取消，不能因为参数已经组装好就被忽略。
 3. **执行。** [`WorkerStateCallbacks.on_execute`](../../app/worker/transport/state.py)核对连接已就绪、调用编号与分配凭据匹配，再交给本机执行对象。重复送达且已越过接收阶段的分配不会再启动编码器。执行器按日志里的完整绑定调用 [`RepositoryWorkspaces.get`](../../app/worker/workspace/workspaces.py)。只有 INITIAL 可以准备目录，仓库对齐并完成常驻 Skill 安装后才会返回 [`Workspace`](../../app/worker/workspace/workspace.py)。ASK 和 CODING 直接使用已准备好的目录。旧对象在位置换代后无法再读取或修改该目录。
 4. **调用编码后端。** [`WorkerExecutor.execute`](../../app/worker/execution/executor.py)接收有类型的任务、可选临时授权和工具调用接口，返回对应的 `ExecutionResult`。`ASK` 在工作区只读运行并核验仓库洁净与 HEAD 未移动；首轮编码与修订分别走自己的核验路径。合并后由[停止回执](../../app/persistence/stops.py)和结果记录决定何时释放工作区。[会话归档](../../app/worker/agents/amp/archive.py)单独处理 Amp 对话。[`CodingAgent.start` 和 `resume`](../../app/worker/agents/base.py)只在调用方指定的目录运行后端；后者还需要明确的会话 ID。它们返回编码进程的结果，解释最终 JSON 是否满足业务契约仍是执行器的责任。
@@ -149,7 +149,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 ### 一个 Flow 为什么在首轮编码前先跑 `INITIAL` 和 `ASK`？
 
-工作区初始化（`INITIAL`）负责检出目标分支与链接常驻 skill；随后的只读准备作业（`ASK`）在同一工作区目录中为首轮编码确定标题、分支名和可选 skill 链接。沿着[单次 Ask 命名与派发测试](../../tests/test_coordinator.py)看完整链路：`INITIAL` 完成后控制端读取完整任务正文并入队 `JobKind.ASK`（需要命名时记入 `flow.title_job_id`），以该后端的工具模型设置且不附带推送凭据下发给同一工作区。Worker 在本地读取可选 skill 候选，必要时运行只读 Ask 回合产出标题、`branch_slug` 及选中的 `skills` 并在本地建链，随后仅把 `AskResult(title, branch_slug, session_id)` 回传控制端。控制端校验远端分支可用性后原子写入标题并入队 `CODING`。若 `ASK` 失败，[失败重试测试](../../tests/test_coordinator.py)验证 Flow 转入 `blocked`，显式重试直接基于同一工作区重跑 `ASK` 而无需重建工作区。
+工作区初始化（`INITIAL`）负责检出目标分支与链接常驻 skill；随后的只读准备作业（`ASK`）在同一工作区目录中为首轮编码确定标题、分支名和可选 skill 链接。沿着[单次 Ask 命名与派发测试](../../tests/test_coordinator.py)看完整链路：`INITIAL` 完成后控制端优先复用首次调度时冻结的任务正文，无快照时读取正文，再入队 `JobKind.ASK`（需要命名时记入 `flow.title_job_id`），以该后端的工具模型设置且不附带推送凭据下发给同一工作区。Worker 在本地读取可选 skill 候选，必要时运行只读 Ask 回合产出标题、`branch_slug` 及选中的 `skills` 并在本地建链，随后仅把 `AskResult(title, branch_slug, session_id)` 回传控制端。控制端校验远端分支可用性后原子写入标题并入队 `CODING`。若 `ASK` 失败，[失败重试测试](../../tests/test_coordinator.py)验证 Flow 转入 `blocked`，显式重试直接基于同一工作区重跑 `ASK` 而无需重建工作区。
 
 ## 从本地提交，到 GitHub 上的一张 PR
 
@@ -243,3 +243,13 @@ Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.
 [Controller 扫描](../../app/controler/workflow/blocks.py)在启动、调度变更和周期补扫时读取 [AssignmentStore](../../app/persistence/assignments.py) 的资格和空闲绑定证据。只有未绑定的首次任务才会因其他 Flow 的绑定丧失全部分配路径。剔除有出路的任务后，剩余占用者必须各自显式等待集合内的结果。等待时间只用于展示。Controller 只传递受阻任务、闭环证据和容量未知的任务集合。WaitStore 统一判断派发身份、报警延续与解除，在同一事务应用锁后复核的变更，更新报警、活动和控制台版本，资源明细仅随所有者详情返回。检测不提交执行指令。
 
 工作区 Job 领取时清除该 Attempt 的旧等待声明，声明顺序以执行为准。每轮剔除任务时按 Worker 和仓库索引目录，缩容后仍检查全部保留绑定。先无锁探测，只有可能发生变化才按 Worker、Flow、Job 顺序加锁复核。启动时沿用 Worker 恢复宽限期，沿仍有效的原等待链传递清单未齐的影响，相关 Worker 分批恢复时保留报警身份。清单就绪或宽限到期后重新判断。升级旧库时对照同一 Flow 的活动版本，清除缺少结果证据或结果之后又领取工作区任务的声明。
+
+## 首次工作区选择
+
+启动依赖放行、INITIAL 入队后，[PlacementService](../../app/controler/workflow/placement.py) 在推理前读取 Issue 标题和正文，把输入冻结到 INITIAL 的 `payload.placement.content` 并复用 JobInference。评估完成后在同一对象保存 `demand` 和 `degraded`。新建 INITIAL 时去掉旧评估，避免手动重试沿用旧结果。读取失败由准备阶段的重试策略判定，永久错误或预算耗尽时通过控制端结果收件箱结算。初始化后 ASK 和首次编码使用同一份快照。推理走独立槽，等待结果时不占编码工作区。
+
+与 ASK 一样，需求推理以 `source_job_id` 关联 INITIAL，以 `source_key=placement` 去重。排队和运行中的推理不再进入待评估列表。控制端监听调度和推理结算通知，读取已保存的结果并校验，写入需求的事务同时通知 Worker 重新尝试领取。定期扫描负责补偿遗漏的通知与到期的重试。评估流程通过 `database_work` 在事件循环外执行同步数据库操作。
+
+没有在线 JSON 推理能力时使用中档，纯旧版集群沿用原领取顺序。推理失败也按中档降级，无法保证识别自然语言中的约束。已绑定的 ASK、编码和续跑不重新选机。
+
+[采集器](../../app/worker/resources.py) 通过 Register 和空闲期也会发送的 Inventory 上报执行环境。先升级控制端，再升级 Worker。WorkerStore 按连接代次更新快照。[领域策略](../../app/domain/scheduling/resources.py) 按系统、架构和 GPU 枚举过滤候选，用 45 秒内的余量按等级目标打分。要求 GPU 时需有新鲜的设备信息。所需资源实测为零时等待，正余量低于目标按比例降分。每次调度查询只解析一次各 Worker 快照并汇总预留，领取复查重新计算。Linux cgroup v2 下按 CPU 配额和使用量增量计算可用核数，按内存限额和当前用量计算余量。[JobSchedulingService](../../app/controler/workflow/job_scheduling.py) 在事务内调用 AssignmentStore 获取候选和快照，按队列顺序尝试领取，在 Worker、Flow 和 Job 锁内重新取快照复查。控制台、循环等待检测和领取共用[调度算法](../../app/domain/scheduling/policy.py)。算法只读取快照，计算预留、资格、排名和等待原因。AssignmentStore 负责查询、加锁和持久化绑定。分数只在本次查询内有效，绑定时间取 `flow_executions.bound_at`。Worker 在采样前记录活跃执行调用 ID。快照未覆盖的活跃执行按同一 Flow、Attempt、Worker、工作区和代次下最近一条已分配 INITIAL 的等级预留，扣除后不足则等待下次同步。CUDA 设置可见范围时由独立进程查询驱动，按 UUID 匹配显存。该预算不限制进程实际使用量。

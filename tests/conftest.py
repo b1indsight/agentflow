@@ -16,6 +16,7 @@ from psycopg.conninfo import make_conninfo
 
 from app.controler.config import ServerSettings
 from app.controler.runtime import ServerRuntime
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain import models
 from app.domain.models import CodingOutput
 from app.github import Installation, Issue, PullRequest, Repository, ReviewThread
@@ -268,7 +269,7 @@ def delivered_revision_flow(store):
     store.attempts.update_attempt(attempt)
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     initial = enqueue_job(store, flow.id, models.JobKind.INITIAL)
-    assert store.assignments.assign_job("worker-a", "initial", "epoch") is not None
+    assert JobSchedulingService(store.database).assign_job("worker-a", "initial", "epoch") is not None
     assert store.assignments.finish_assignment(initial.id, "worker-a", "initial", models.JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")

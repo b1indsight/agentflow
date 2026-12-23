@@ -2535,6 +2535,29 @@ test("detail reads synchronize sidebar and board without reloading the page", as
   await expect(ui.cards("blocked")).toHaveCount(0);
 });
 
+test("queued placement can retry once before the next assessment", async ({
+  page,
+  ui,
+}) => {
+  const queued = {
+    ...blockedFlow,
+    lifecycle: "queued",
+    phase: "queued",
+    action: "initial:queued",
+    scheduling: { state: "waiting", can_reassess: true },
+  };
+  await mockJson(page, "**/api/flows/42", queued);
+  await mockJson(page, "**/api/flows/42/retry", {
+    ...queued,
+    state_version: queued.state_version + 1,
+    scheduling: { state: "waiting", reason: "assessing_resources" },
+  });
+  await page.goto("/#flow/42/overview");
+  await ui.exactButton("重试").click();
+  await expect(ui.executionStatus).toContainText("重试请求已受理");
+  await expect(ui.exactButton("重试")).toHaveCount(0);
+});
+
 test("retry disables both commands until commit, then refreshes detail and board", async ({
   page,
   ui,

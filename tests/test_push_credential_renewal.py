@@ -12,6 +12,7 @@ from app.communication.dispatch import Dispatcher
 from app.contracts.protocol.common import MAX_PAYLOAD_ITEMS, call_header, message_header
 from app.contracts.protocol.execution import Failed
 from app.contracts.protocol.messages import Heartbeat, parse_server_message, parse_worker_message
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import JobKind, WorkspaceInventory
 from app.github import Installation
 from app.persistence.assignments import PushCredentialScope
@@ -93,7 +94,7 @@ async def test_long_running_job_receives_usable_scoped_secret(store, prepared_in
 async def test_started_revision_can_renew(store, completed_open_initial, server_runtime):
     flow, _, _, _, _ = completed_open_initial
     revision = enqueue_job(store, flow.id, JobKind.CODING)
-    job = store.assignments.assign_job("worker-a", "revision", "epoch")
+    job = JobSchedulingService(store.database).assign_job("worker-a", "revision", "epoch")
     assert job.id == revision.id
     runtime = server_runtime()
     assert (await renew(runtime, job)).secret is None
@@ -161,7 +162,7 @@ async def test_slow_signer_does_not_block_sibling_heartbeat_renewal_or_stop(
     assert store.workers.report_workspace("worker-a", "epoch", WorkspaceInventory(
         workspace="c" * 32, generation=1, repository=sibling.repo, flow_id=None,
     ))
-    second = store.assignments.assign_job("worker-a", "sibling", "epoch")
+    second = JobSchedulingService(store.database).assign_job("worker-a", "sibling", "epoch")
     assert second.flow_id == sibling.id
     assert store.assignments.start_assignment(second.id, second.attempt_id, "worker-a", "sibling", "epoch")
     previous_heartbeat = store.jobs.get_job(second.id).heartbeat_at

@@ -70,6 +70,7 @@ from app.contracts.protocol.workspace import (
 )
 from app.domain.inference_models import InferenceCapability
 from app.domain.models import CodingBackend, WorkspaceInventory, normalize_coding_backend
+from app.domain.scheduling.resources import ResourceSnapshot
 
 # The two fixed packages, grouped by receiving endpoint. Each alias is
 # the only list of its members; directional parsing and _FIXED_METHODS derive from them.
@@ -232,6 +233,7 @@ class InventoryPage(ProtocolModel):
 
 class Register(Message[WorkerPayload], InventoryPage):
     control: Literal["register"]
+    resources: ResourceSnapshot | None = Field(default=None, exclude_if=lambda v: v is None)
     worker_id: str
     workspace: str = Field(pattern=r"^[0-9a-f]{32}$")
     repo_workspace_limit: int = Field(strict=True, gt=0)
@@ -269,6 +271,7 @@ class Inventory(Message[WorkerPayload], InventoryPage):
     _no_payload_error = "inventory cannot carry business payload"
 
     control: Literal["inventory"]
+    resources: ResourceSnapshot | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class Registered(Message[ServerPayload]):

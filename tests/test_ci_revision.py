@@ -6,6 +6,7 @@ import pytest
 
 from app.contracts.protocol.execution import CodingTask
 from app.controler.github_sync.ci import CIService, queue_ci_revision
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobKind, JobState
 from tests.github import AsyncEndpoint, install_client
@@ -63,7 +64,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     due = [c for c in store.reconcile.feedback_due(64) if c.source == "ci"]
     assert len(due) == 1
     await scanner.handle(due[0])
-    job = store.assignments.assign_job("worker-a", "revision", "epoch")
+    job = JobSchedulingService(store.database).assign_job("worker-a", "revision", "epoch")
     assert job is not None and job.kind is JobKind.CODING
     if new_head:
         service = ControlService(database=store.database)
@@ -74,7 +75,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
         assert await subject.prepare(job) is JobState.DONE
         assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
         service.dispatch_pending_inputs()
-        assigned = store.assignments.assign_job("worker-a", "followup", "epoch")
+        assigned = JobSchedulingService(store.database).assign_job("worker-a", "followup", "epoch")
         assert assigned.id == followup.id
         prepared = await subject.prepare(assigned)
         assert prepared.task_content.endswith("# Current request\nKeep the timeout test")
@@ -111,7 +112,7 @@ async def test_manual_ci_retry_after_head_change_preserves_separate_browser_job(
     pr = github.pull_request
     with store.flows.locked(flow.id) as locked:
         queue_ci_revision(locked.database, locked.flow, pr.head_sha, ["mypy"])
-    job = store.assignments.assign_job("worker-a", "revision", "epoch")
+    job = JobSchedulingService(store.database).assign_job("worker-a", "revision", "epoch")
     task = await subject.prepare(job)
     assert isinstance(task, CodingTask)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "revision", "epoch")
@@ -124,7 +125,7 @@ async def test_manual_ci_retry_after_head_change_preserves_separate_browser_job(
     github.pull_request = pr.model_copy(update={"head_sha": "changed"})
     github.refs[pr.head_branch] = "changed"
     assert service.retry(flow)
-    retry = await subject.prepare(store.assignments.assign_job("worker-a", "retry", "epoch"))
+    retry = await subject.prepare(JobSchedulingService(store.database).assign_job("worker-a", "retry", "epoch"))
     assert isinstance(retry, CodingTask) and "Retry status" in retry.task_content
     assert retry.resume_session_id == task.resume_session_id
     assert note not in retry.task_content

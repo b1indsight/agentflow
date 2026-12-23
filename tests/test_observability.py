@@ -21,6 +21,7 @@ from app import cli
 from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult
 from app.controler.config import ServerSettings
 from app.controler.http.api import create_app
+from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind
 from app.persistence import metrics as database_metrics
@@ -163,7 +164,7 @@ def test_repeated_snapshots_do_not_count_execution_receipt_twice(store, postgres
     flow = store.flows.create_flow('private/repository', 1, 1)
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
     register_worker(store, 'w', repo=flow.repo, epoch='epoch')
-    assert store.assignments.assign_job('w', 'token', 'epoch')
+    assert JobSchedulingService(store.database).assign_job('w', 'token', 'epoch')
     result = Succeeded(job_id=job.id, assignment_token='token',
                        result=WorkspaceInitResult())
     assert store.assignments.record_assignment_result(job.id, 'w', 'token', 'epoch',
