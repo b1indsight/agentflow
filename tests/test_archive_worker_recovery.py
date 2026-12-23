@@ -172,6 +172,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
             # No inventory release or recovery clock: the exact stop already enabled reuse.
             successor = store.flows.create_flow(flow.repo, 999, 42)
             queued = enqueue_job(store, successor.id, JobKind.INITIAL)
+            assert store.assignments.freeze_assessment(queued, "Reuse workspace")
             store.assignments.finish_assessment(queued.id, DEFAULT_DEMAND, degraded=False)
             epoch = store.workers.list_workers()[0].connection_epoch
             replacement = store.assignments.assign_job("worker-a", "next-generation", epoch)

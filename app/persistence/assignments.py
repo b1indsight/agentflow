@@ -348,11 +348,16 @@ class AssignmentStore(Repository):
         ) == 1
 
     def finish_assessment(self, job_id: int, demand: SchedulingDemand, *, degraded: bool) -> None:
-        self._db.exec(
-            "UPDATE jobs SET demand=%s, assessment=COALESCE(assessment,'{}'::jsonb) || %s WHERE id=%s AND state='queued'"
-            " AND kind='initial' AND demand IS NULL AND " + _ASSIGNMENT_FLOW,
-            (Jsonb(demand.model_dump()), Jsonb({"degraded": degraded}), job_id),
-        )
+        with self._db.transaction() as tx:
+            changed = tx.exec(
+                "UPDATE jobs SET demand=%s, assessment=assessment || %s"
+                " WHERE id=%s AND state='queued' AND kind='initial' AND demand IS NULL"
+                " AND assessment->>'content' IS NOT NULL AND " + _ASSIGNMENT_FLOW,
+                (Jsonb(demand.model_dump()), Jsonb({"degraded": degraded}), job_id),
+            )
+            if changed:
+                # INITIAL is already queued, so the normal enqueue trigger will not fire.
+                tx.exec("SELECT pg_notify('dispatch_' || md5(current_schema()), '')")
 
     def pending_assessments(self) -> list[Job]:
         return self._db.all(f"""
@@ -360,6 +365,8 @@ class AssignmentStore(Repository):
             JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id
             WHERE j.kind='initial' AND j.state='queued' AND {_PENDING_JOB}
               AND NOT EXISTS (SELECT FROM flow_executions b WHERE b.flow_id=f.id AND b.released_at IS NULL)
+              AND NOT EXISTS (SELECT FROM jobs call WHERE call.source_job_id=j.id
+                              AND call.source_key='placement' AND call.state IN ('queued','running'))
               AND {_NEEDS_ASSESSMENT} AND ({_JOB_WAIT}) IS NULL ORDER BY j.id
         """, (self._db.now(),), model=Job)
 

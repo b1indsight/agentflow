@@ -49,7 +49,7 @@ ResourceSnapshot(os, arch, cpu_cores, available_cores, ram_bytes, available_ram_
 
 统一 OS、架构和 GPU 后端枚举。未知指标留空，空 GPU 列表表示确认无设备。协议限制设备数并拒绝负数、非有限值及超过容量的余量。控制器先升级，兼容旧 worker 缺字段。持久层在 worker 主记录保存最新快照和接收时间，仅接受当前连接代次，重连清空旧值。动态数据超过 45 秒视为未知，平台在当前连接内有效。资源更新不续租任务。
 
-**首次调度前的需求推理。** 工作流在启动依赖满足、INITIAL 尚未绑定时，先通过 `JobInference(database, flow_id=flow.id).infer(task, wait=False)` 提交一个带输出模式、限时 30 秒的 InferenceTask。沿用现有推理槽、持久化、重试和取消。收到 InferencePending 时结束本次扫描，评估完成或降级前禁止领取该 INITIAL。推理任务自身不经过这道检查。初始化后的 ASK 继续负责命名和技能选择。
+**首次调度前的需求推理。** 工作流在启动依赖满足、INITIAL 尚未绑定时，先通过 `JobInference(database, flow_id=flow.id).infer(task, wait=False)` 提交一个带输出模式、限时 30 秒的 InferenceTask。沿用现有推理槽、持久化、重试和取消。收到 InferencePending 时让出当前任务，继续处理其他 Flow。参照 ASK，通过来源 INITIAL 和 placement 键唯一关联推理任务。推理结算通知触发读取结果，写入评估后唤醒领取，定时扫描补偿漏掉的通知。评估完成或降级前禁止领取该 INITIAL。推理任务自身不经过这道检查。初始化后的 ASK 继续负责命名和技能选择。
 
 直接输入使用 Flow 的任务文本。没有直接输入的 Issue 在绑定前读取标题和正文，沿用准备阶段的读取错误处理，读取失败不能当成无约束。冻结本次评估输入，按初始任务和策略版本生成稳定请求标识，重复扫描复用同一请求。仅将结果写回对应的当前 Attempt 和未绑定的 INITIAL。取消或已降级后忽略迟到结果。首次资源评估、ASK 和编码共用同一份标题与正文快照。评估后编辑 Issue 不改变本次执行。未经过资源评估且无快照的任务保留原来的读取路径。
 

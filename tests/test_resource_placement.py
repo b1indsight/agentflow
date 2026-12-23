@@ -1,5 +1,7 @@
 """First-start scheduling across independent polling connections."""
 
+import asyncio
+import threading
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -48,11 +50,6 @@ async def test_first_start_waits_for_inference_and_matching_device(
     )
     claim = store.assignments.assign_job
     assert claim("a", "early", "epoch") is None
-    await placement.scan()
-    await placement.scan()
-    assert store.database.scalar("SELECT count(*) FROM jobs WHERE kind='inference'") == 1
-    assert claim("b", "pending", "epoch") is None
-    assert store.flows.get_flow_execution(flow.id) is None
 
     async def infer(self, task):
         return InferenceOutput(
@@ -104,19 +101,52 @@ async def test_wire_assessment_before_workspace_binding(store, remote_flow, monk
     model = StubInference(
         '{"tier":"small","hard_constraints":{},"evidence":[]}' if valid else '{"tier":"invalid"}'
     )
-    monkeypatch.setattr(worker, "infer", model.infer)
+    release = asyncio.Event()
+
+    async def paused(*args, **kwargs):
+        await release.wait()
+        return await model.infer(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "infer", paused)
     placement = PlacementService(server.database, github, server.settings)
     async with remote_connection(server, worker):
         await wait_until(lambda: bool(store.assignments.pending_assessments()))
         await placement.scan()
-        await wait_until(
-            lambda: store.database.exists(
-                "SELECT FROM jobs WHERE kind='inference' AND state='done'"
-            )
-        )
-        assert store.flows.get_flow_execution(flow.id) is None
         await placement.scan()
-        await wait_until(lambda: store.flows.get_flow_execution(flow.id) is not None)
+        initial = store.jobs.latest_initial(flow.required_attempt_id)
+        assert store.database.scalar("SELECT count(*) FROM jobs WHERE kind='inference'") == 1
+        assert (
+            store.database.scalar(
+                "SELECT source_job_id FROM jobs WHERE kind='inference' AND source_key='placement'"
+            )
+            == initial.id
+        )
+        assert not store.assignments.pending_assessments()
+        epoch = store.workers.list_workers()[0].connection_epoch
+        assert store.assignments.assign_job(worker.worker_id, "pending", epoch) is None
+        assert store.flows.get_flow_execution(flow.id) is None
+
+        # Recreate the service while the job runs. Only the result notification
+        # can advance it before the long recovery interval.
+        listener = server.database.listener
+        async with asyncio.TaskGroup() as group:
+            watching = group.create_task(listener.run(lambda _: None, lambda: None, lambda: None))
+            await asyncio.wait_for(listener.first_listen.wait(), 5)
+            service = PlacementService(server.database, github, server.settings)
+            checked = asyncio.Event()
+            scan = service.scan
+
+            async def observe_scan():
+                await scan()
+                checked.set()
+
+            monkeypatch.setattr(service, "scan", observe_scan)
+            scanning = group.create_task(service.run(interval=120))
+            await asyncio.wait_for(checked.wait(), 5)
+            release.set()
+            await wait_until(lambda: store.flows.get_flow_execution(flow.id) is not None)
+            scanning.cancel()
+            watching.cancel()
         assert store.database.scalar("SELECT demand->>'tier' FROM jobs WHERE kind='initial'") == (
             "small" if valid else "medium"
         )
@@ -241,3 +271,19 @@ def test_queued_v1_demand_keeps_backend_but_drops_minima(store, service):
     status = store.assignments.scheduling_status([flow.id])[flow.id]
     assert status.summary.scores == [81.25]
     assert store.assignments.assign_job("a", "token", "epoch").flow_id == flow.id
+
+
+async def test_placement_queries_leave_the_controller_loop_free(store, monkeypatch):
+    service = PlacementService(
+        store.database, RecordingGitHub(), ServerSettings(database_url="test")
+    )
+    loop_thread = threading.get_ident()
+    queries = []
+
+    def pending():
+        queries.append(threading.get_ident())
+        return []
+
+    monkeypatch.setattr(service.store, "pending_assessments", pending)
+    await service.scan()
+    assert queries and loop_thread not in queries

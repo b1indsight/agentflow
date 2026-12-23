@@ -4,9 +4,10 @@ import asyncio
 from uuid import NAMESPACE_URL, uuid5
 
 from loguru import logger
+from pydantic import ValidationError
 
 from app.controler.config import ServerSettings
-from app.controler.tasks import drain_bounded, periodic
+from app.controler.tasks import database_work, drain_bounded, periodic
 from app.controler.workflow.inference import InferencePending, JobInference
 from app.controler.workflow.preparation import (
     AttemptTaskUnavailable,
@@ -39,8 +40,9 @@ class PlacementService:
         self.reads = PreparationReads(database, settings)
         self.store = AssignmentStore(database)
 
-    async def run(self) -> None:
-        async for _ in periodic(2):
+    async def run(self, interval: float = 2) -> None:
+        """React to queued work and settled calls. Rescan for missed events and backoff."""
+        async for _ in periodic(interval, subscribe=self.database.listener.next_scheduling_change):
             try:
                 await self.scan()
             except Exception:  # noqa: BLE001 -- recover after database outages
@@ -48,14 +50,15 @@ class PlacementService:
 
     async def scan(self) -> None:
         await drain_bounded(
-            self.store.pending_assessments(),
+            await database_work(self.store.pending_assessments),
             8,
             self._assess,
             on_error=lambda job: logger.exception("could not assess initial job {}", job.id),
         )
 
-    def _failed_read(self, initial: Job, error: GitHubError | None) -> None:
-        self.store.defer_assessment(
+    async def _failed_read(self, initial: Job, error: GitHubError | None) -> None:
+        await database_work(
+            self.store.defer_assessment,
             initial,
             error,
             max_failures=self.settings.prepare_max_failures,
@@ -66,13 +69,13 @@ class PlacementService:
         job_id, flow_id = initial.id, initial.required_flow_id
         content = initial.assessment.content if initial.assessment else None
         if content is None:
-            flow = FlowStore(self.database).get_flow(flow_id)
+            flow = await database_work(FlowStore(self.database).get_flow, flow_id)
             if not flow or initial.attempt_id != flow.current_attempt_id:
                 return
             content = flow.task_content
             if content is None:
                 if self.reads.expired(initial):
-                    self._failed_read(initial, None)
+                    await self._failed_read(initial, None)
                     return
                 try:
                     async with asyncio.timeout(30):
@@ -80,7 +83,7 @@ class PlacementService:
                             initial, flow, self.reads.repository(flow, self.github)
                         )
                 except PreparationReadFailure as exc:
-                    self._failed_read(initial, exc.error)
+                    await self._failed_read(initial, exc.error)
                     return
                 except (AttemptTaskUnavailable, TimeoutError) as exc:
                     kind = (
@@ -88,9 +91,9 @@ class PlacementService:
                         if isinstance(exc, TimeoutError)
                         else GitHubErrorKind.VALIDATION
                     )
-                    self._failed_read(initial, GitHubError(kind, "issue"))
+                    await self._failed_read(initial, GitHubError(kind, "issue"))
                     return
-            if not self.store.freeze_assessment(initial, content):
+            if not await database_work(self.store.freeze_assessment, initial, content):
                 return
         try:
             task = InferenceTask(
@@ -103,15 +106,17 @@ class PlacementService:
                 timeout_seconds=30,
                 max_output_bytes=4096,
             )
-            output = await JobInference(self.database, flow_id=flow_id).infer(task)
+            output = await JobInference(self.database, flow_id=flow_id, initial_id=job_id).infer(
+                task
+            )
             demand = SchedulingDemand.model_validate_json(output.text)
-            if demand.hard_constraints != HardConstraints() and not demand.evidence:
-                raise ValueError("missing evidence")
-            if any(not quote.strip() or quote not in content for quote in demand.evidence):
-                raise ValueError("unsupported constraint")
+            degraded = (
+                demand.hard_constraints != HardConstraints() and not demand.evidence
+            ) or any(not quote.strip() or quote not in content for quote in demand.evidence)
         except InferencePending:
             return
-        except (InferenceError, ValueError):
-            self.store.finish_assessment(job_id, DEFAULT_DEMAND, degraded=True)
-        else:
-            self.store.finish_assessment(job_id, demand, degraded=False)
+        except (InferenceError, ValidationError):
+            degraded = True
+        if degraded:
+            demand = DEFAULT_DEMAND
+        await database_work(self.store.finish_assessment, job_id, demand, degraded=degraded)

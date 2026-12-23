@@ -1,8 +1,7 @@
 """Submit/read inference jobs without owning workers, retries or a second scheduler."""
 
-import asyncio
-
 from app.contracts.protocol.inference import InferenceResult
+from app.controler.tasks import database_work
 from app.domain.inference_models import (
     InferenceError,
     InferenceFailure,
@@ -31,13 +30,14 @@ class JobInference:
     """
 
     def __init__(self, database: Database, *,
-                 flow_id: int | None = None, batch_id: int | None = None) -> None:
+                 flow_id: int | None = None, batch_id: int | None = None, initial_id: int | None = None) -> None:
         self.inference = InferenceStore(database)
         self.flow_id, self.batch_id = flow_id, batch_id
+        self.initial_id = initial_id
 
     async def infer(self, task: InferenceTask, *, wait: bool = False) -> InferenceOutput:
-        job = await asyncio.to_thread(
-            self.inference.enqueue_inference, task, flow_id=self.flow_id, batch_id=self.batch_id,
+        job = await database_work(
+            self.inference.enqueue_inference, task, flow_id=self.flow_id, batch_id=self.batch_id, initial_id=self.initial_id,
             validation="review" if self.batch_id is not None else "text",
         )
         if wait and job.state in (JobState.QUEUED, JobState.RUNNING):
@@ -50,7 +50,7 @@ class JobInference:
             summary = state.summary
             if summary is None:
                 raise InferenceError(InferenceFailure(code="cancelled"))
-            await asyncio.to_thread(self.inference.consume_inference, job.id)
+            await database_work(self.inference.consume_inference, job.id)
             raise InferenceError(
                 InferenceFailure(code=summary.last_failure_code), backend=summary.backend,
             )
