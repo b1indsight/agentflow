@@ -129,3 +129,36 @@ async def test_rescan_after_active_checkout_grows(tmp_path, monkeypatch):
     await callbacks.on_message(frame)
     await callbacks._cleanup
     assert not output.exists()
+
+
+@pytest.mark.parametrize(("failure", "required"), [("unlink", 100), ("rmdir", 300), ("unlink", 110)])
+async def test_partial_removal_counts_successful_unlinks(tmp_path, monkeypatch, failure, required):
+    # A later failure must not cause the next candidate to be deleted after reaching budget.
+    root, _, _, pool = seeded_pool(tmp_path, limit=1)
+    binding = await acquire(pool, 1)
+    directory = (await pool.get(binding)).path
+    (directory / ".gitignore").write_text("build/\n.coverage\n")
+    build = directory / "build"
+    build.mkdir()
+    (build / "a.o").write_bytes(b"a" * 100)
+    (build / "b.o").write_bytes(b"b" * 200)
+    fallback = directory / ".coverage"
+    fallback.write_bytes(b"keep")
+    size, _ = artifacts.scan(root, directory, None, set())
+    original = getattr(os, failure)
+
+    def deny_removal(name, *args, **kwargs):
+        if name == ("b.o" if failure == "unlink" else "build") and "dir_fd" in kwargs:
+            raise PermissionError
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, failure, deny_removal)
+    excess = await pool.reclaim([binding], size - required, lambda _: True)
+    assert build.is_dir() and not (build / "a.o").exists()
+    assert (build / "b.o").exists() == (failure == "unlink")
+    if required == 110:
+        assert not fallback.exists()
+        assert excess == 6  # Only a.o (100) and the fallback (4) were removed.
+    else:
+        assert fallback.exists()
+        assert excess == 0

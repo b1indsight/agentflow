@@ -7,6 +7,8 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
+from loguru import logger
+
 from app.domain.models import WorkspaceBinding
 from app.worker.state.database import KeyValue, transaction
 
@@ -99,28 +101,36 @@ def scan(root: Path, directory: Path, binding: WorkspaceBinding | None,
 
 def remove(directory: Path, identity: tuple[int, int], item: Artifact) -> int:
     """Unlink only inspected inodes, never recursively remove a directory."""
-    with ExitStack() as stack:
-        fd = os.open(directory, _DIRECTORY)
-        stack.callback(os.close, fd)
-        current = os.fstat(fd)
-        if (current.st_dev, current.st_ino) != identity:
-            return 0
-        parent = fd
-        for part in item.directory.parts:
-            parent = fd
-            fd = os.open(part, _DIRECTORY, dir_fd=fd)
+    freed = 0
+    try:
+        with ExitStack() as stack:
+            fd = os.open(directory, _DIRECTORY)
             stack.callback(os.close, fd)
-            if os.fstat(fd).st_dev != current.st_dev:
+            current = os.fstat(fd)
+            if (current.st_dev, current.st_ino) != identity:
                 return 0
-        if item.whole and set(os.listdir(fd)) != item.files.keys():
-            return 0
-        for name, expected in item.files.items():
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if (info != expected or info.st_ctime_ns != expected.st_ctime_ns
-                    or info.st_atime_ns != expected.st_atime_ns or info.st_nlink != 1):
+            parent = fd
+            for part in item.directory.parts:
+                parent = fd
+                fd = os.open(part, _DIRECTORY, dir_fd=fd)
+                stack.callback(os.close, fd)
+                if os.fstat(fd).st_dev != current.st_dev:
+                    return 0
+            if item.whole and set(os.listdir(fd)) != item.files.keys():
                 return 0
-        for name in item.files:
-            os.unlink(name, dir_fd=fd)
-        if item.whole:
-            os.rmdir(item.directory.name, dir_fd=parent)
-        return sum(info.st_size for info in item.files.values())
+            for name, expected in item.files.items():
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if (info != expected or info.st_ctime_ns != expected.st_ctime_ns
+                        or info.st_atime_ns != expected.st_atime_ns or info.st_nlink != 1):
+                    return 0
+            for name, info in item.files.items():
+                os.unlink(name, dir_fd=fd)
+                freed += info.st_size
+            if item.whole:
+                os.rmdir(item.directory.name, dir_fd=parent)
+    except OSError:
+        if not freed:
+            raise
+        # Completed unlinks still count toward the budget even if directory removal fails.
+        logger.warning("Partial cleanup in workspace {} freed {} bytes", item.binding.workspace, freed)
+    return freed
