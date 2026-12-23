@@ -15,7 +15,7 @@ from typing import Literal
 from pydantic import SecretStr
 
 from app.contracts.input_images import decode_image, image_ref
-from app.domain.models import CodingExecutionContext, PushCapability
+from app.domain.models import CodingBackend, CodingExecutionContext, PushCapability
 from app.worker.errors import VcsVerificationError
 
 # A resumed session may echo a previous turn's token. Keep exact redactions in task memory only.
@@ -33,12 +33,22 @@ def validate_repository(repository: str) -> tuple[str, str]:
     return parts[0], parts[1]
 
 
+_CREDENTIAL_OWNER: dict[str, CodingBackend] = {
+    "OPENAI_API_KEY": "codex",
+    "CODEX_API_KEY": "codex",
+    "CODEX_ACCESS_TOKEN": "codex",
+    "AMP_API_KEY": "amp",
+    "GEMINI_API_KEY": "agy",
+    "GOOGLE_API_KEY": "agy",
+}
+
+
 def credential_values(environment: Mapping[str, str]) -> tuple[str, ...]:
     """Known CLI and worker secrets, longest first so a shared prefix cannot mask a longer key."""
-    keys = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "AMP_API_KEY", "OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN",
-            "AGENTFLOW_WORKER_TOKEN", "AGENTFLOW_PUSH_TOKEN", "AGENTFLOW_MCP_TOKEN",
-            "GH_TOKEN", "GITHUB_TOKEN")
-    return tuple(sorted({value for key in keys if (value := environment.get(key))}, key=len, reverse=True))
+    keys = {*_CREDENTIAL_OWNER, "AGENTFLOW_WORKER_TOKEN", "AGENTFLOW_PUSH_TOKEN", "AGENTFLOW_MCP_TOKEN",
+            "GH_TOKEN", "GITHUB_TOKEN"}
+    values = {value for key, value in environment.items() if value and key.upper() in keys}
+    return tuple(sorted(values, key=len, reverse=True))
 
 
 def environment_scope(key: str) -> Literal["control", "worker", "agent"]:
@@ -76,13 +86,18 @@ def agent_environment(
     source: Mapping[str, str] | None = None,
     context: CodingExecutionContext | None = None,
     *,
+    backend: CodingBackend,
     extra: Mapping[str, str] | None = None,
     include_mcp_token: bool = True,
 ) -> dict[str, str]:
-    """Inherit native CLI/MCP configuration, then inject only current task capabilities."""
-    environment = inherited_agent_environment(os.environ if source is None else source)
+    """Scope known provider credentials to the target CLI before adding task capabilities."""
+    inherited = inherited_agent_environment(os.environ if source is None else source)
     if extra:
-        environment.update(extra)
+        inherited.update(extra)
+    environment = {
+        key: value for key, value in inherited.items()
+        if _CREDENTIAL_OWNER.get(key.upper(), backend) == backend
+    }
     if context is not None:
         environment.update(git_credential_environment(context.github))
         if include_mcp_token and context.mcp_token is not None:

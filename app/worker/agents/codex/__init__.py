@@ -39,7 +39,7 @@ def _codex_environment(
     context: CodingExecutionContext | None = None,
 ) -> dict[str, str]:
     """Inherit native CLI/MCP configuration, then inject only current task capabilities."""
-    return agent_environment(source, context)
+    return agent_environment(source, context, backend="codex")
 
 
 def _mcp_args(context: CodingExecutionContext | None) -> list[str]:

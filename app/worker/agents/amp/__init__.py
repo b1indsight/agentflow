@@ -79,7 +79,7 @@ def amp_environment(
     context: CodingExecutionContext | None = None,
 ) -> dict[str, str]:
     """Inherit native CLI/MCP configuration, then inject only current task capabilities."""
-    return agent_environment(source, context, extra={"AMP_SKIP_UPDATE_CHECK": "1"})
+    return agent_environment(source, context, backend="amp", extra={"AMP_SKIP_UPDATE_CHECK": "1"})
 
 
 def _outcome(process: AmpProcessResult, expected: str | None, timeout: float) -> CodingExecutionResult:
