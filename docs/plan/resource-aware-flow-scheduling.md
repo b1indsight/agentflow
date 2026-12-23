@@ -8,9 +8,24 @@
 
 ### 验收示例
 
-在同一仓库准备三个在线 worker，各有一个空闲工作区且编码后端兼容。提交“在 Linux x86_64 上使用 CUDA 跑完整训练验证，至少需要 12 GiB 显存”。固定推理结果为大任务。A 是高配 macOS，B 是 Linux x86_64 且 CUDA 单卡空闲 14 GiB，C 与 B 平台相同但单卡只剩 4 GiB。B 的 CPU、内存和磁盘余量均充足。队列里只有该初始编码任务。
+在同一仓库准备三个在线 worker，各有一个空闲工作区且编码后端兼容。提交“在 Linux x86_64 上使用 CUDA 跑完整训练验证，至少需要 12 GiB 显存”。A 是高配 macOS，B 是 Linux x86_64 且 CUDA 单卡空闲 14 GiB，C 与 B 平台相同但单卡只剩 4 GiB。B 的 CPU、内存和磁盘余量均充足。队列里只有该初始编码任务。
 
-以下为拟议的调用示例，使用现有领取接口。三个连接已注册，需求评估已完成。
+三个连接已注册。首次调度先向现有推理队列提交一次需求评估。即使 A 先轮询，也不能在评估等待期间领取该初始任务。此时没有工作区绑定，重复扫描不会产生第二个逻辑请求。验收时让推理 worker 返回以下 JSON。
+
+```json
+{
+  "hard_constraints": {
+    "os": "linux",
+    "arch": "x86_64",
+    "gpu_backend": "cuda",
+    "min_vram_bytes": 12884901888
+  },
+  "tier": "large",
+  "evidence": ["Linux x86_64", "CUDA", "至少需要 12 GiB 显存"]
+}
+```
+
+若输入仅为“修改 README 中的错别字”，预期返回 `{"hard_constraints": {}, "tier": "small", "evidence": []}`，无需限定平台。对上面的训练任务，结果通过校验后再调用现有领取接口。
 
 ```python
 assignments = store.assignments
@@ -35,14 +50,18 @@ ResourceSnapshot(os, arch, cpu_cores, available_cores, ram_bytes, available_ram_
 
 统一 OS、架构和 GPU 后端枚举。未知指标留空，空 GPU 列表表示确认无设备。协议限制设备数并拒绝负数、非有限值及超过容量的余量。控制器先升级，兼容旧 worker 缺字段。持久层在 worker 主记录保存最新快照和接收时间，仅接受当前连接代次，重连清空旧值。动态数据超过 45 秒视为未知，平台在当前连接内有效。资源更新不续租任务。
 
-**需求推理。** 工作流在未绑定的初始编码任务具备调度资格时，用原始任务描述构造带输出模式的 InferenceTask，经 JobInference.infer 异步评估。无需先绑定工作区。按初始任务和策略版本生成稳定请求标识，持久化评估状态和结果，重复扫描复用，取消后忽略迟到结果。推理任务本身不参与评估。
+**首次调度前的需求推理。** 工作流在启动依赖满足、INITIAL 尚未绑定时，先通过 `JobInference(database, flow_id=flow.id).infer(task, wait=False)` 提交一个带输出模式、限时 30 秒的 InferenceTask。沿用现有推理槽、持久化、重试和取消。收到 InferencePending 时结束本次扫描，评估完成或降级前禁止领取该 INITIAL。推理任务自身不经过这道检查。初始化后的 ASK 继续负责命名和技能选择。
+
+直接输入使用 Flow 的任务文本。没有直接输入的 Issue 在绑定前读取标题和正文，沿用准备阶段的读取错误处理，读取失败不能当成无约束。冻结本次评估输入，按初始任务和策略版本生成稳定请求标识，重复扫描复用同一请求。仅将结果写回对应的当前 Attempt 和未绑定的 INITIAL。取消或已降级后忽略迟到结果。保留工作区初始化后读取 Issue 最新内容的行为，绑定后的编辑不触发迁移。
 
 ```text
-SchedulingDemand(tier: small | medium | large, os?, arch?, gpu_backend?,
-                 min_cores?, min_ram_bytes?, min_disk_bytes?, min_vram_bytes?)
+SchedulingDemand(hard_constraints: HardConstraints, tier: small | medium | large,
+                 evidence: list[str])
+HardConstraints(os?, arch?, gpu_backend?, min_cores?, min_ram_bytes?,
+                min_disk_bytes?, min_vram_bytes?)
 ```
 
-仅将任务明确要求的平台、设备和最低值作为硬条件，要求模型附原文依据并校验，推测的开销只影响等级。控制器验证枚举、数值和依据。等待评估时跳过此任务，其他任务可继续。无推理能力、输出不合法或等待超过 30 秒时，保留已确认的硬条件，以中档评分并标记降级。未能识别的自然语言约束无法保证执行，状态中展示实际采用的条件。
+仅将任务明确要求的平台、设备和最低值作为硬条件，要求模型附原文依据并校验，推测的开销只影响等级。控制器在通用 JSON 检查后验证字段、枚举、正数下限和原文依据。硬条件用于过滤，等级只用于评分，不能从大任务自动推断必须有 GPU。等待评估时跳过此任务，其他任务可继续。无推理能力、输出不合法或等待超过 30 秒时，保留已确认的硬条件，以中档评分并标记降级。未能识别的自然语言约束无法保证执行，状态中展示实际采用的条件。
 
 **领取与评分。** 保留 JobCoordinator 按连接调用 AssignmentStore.assign_job 的接口。持久层在现有 worker 锁内对同一 Flow 比较所有可立即领取的工作区，沿用仓库、连接、排空、配额、执行上限和后端检查。平台和最低资源必须满足，未知值不能证明达标，显存按单个兼容设备判断。工作区供给继续支持尚未准备好仓库的机器。已绑定任务沿用原路径。
 
