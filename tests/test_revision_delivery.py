@@ -200,6 +200,9 @@ async def test_revision_merge_conflict_resumes_once(revision_workspace, revision
     assert f'Source: "flow/1" ({result.commit_sha})' in prompt
     assert f'Target: "release" ({target_sha})' in prompt
     assert '"change.txt": CONFLICT' in prompt and "add/add" in prompt
+    assert "reproduce the merge locally" in prompt and "full list of conflicting files" in prompt
+    assert "both diffs from the merge base" in prompt and "each side's intent" in prompt
+    assert "ask for clarification" in prompt and "verify the merge is clean" in prompt
     assert "Auto-merging" not in prompt
     assert (repo / "change.txt").read_text() == "revision\n"
 
