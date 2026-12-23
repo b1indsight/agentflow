@@ -133,14 +133,16 @@ Amp 历史读取使用 CLI 原生完整 thread 快照，因此可能比正在运
 
 ## 数据与升级限制
 
-`worker_root` 保存 checkout/journal；`worker_home` 保存 Codex session 及可选 Amp 原生登录状态；
-`postgres_data` 保存控制面。
-备份需同时协调数据库和 worker 文件。不要用 `down --volumes` 操作正式部署。
+`serve` 独占 `serve_history` 卷，挂载在 `/var/lib/agentflow`。Compose 将
+`AGENTFLOW_HISTORY_ROOT` 设为卷内的 `/var/lib/agentflow/history`，重建容器后保留历史文件。
+`worker_root` 保存 checkout/journal，`worker_home` 保存 Codex session 及可选 Amp 原生登录状态。
+`postgres_data` 保存控制面数据库。备份时需同时覆盖数据库、控制端历史卷和 worker 文件。
+不要用 `down --volumes` 操作正式部署。
 当前升级先停止新触发，等待现有 Flow 收尾，再停止 worker，保留卷并换镜像。持久 drain 由 F6 补齐。
 
 容器重建或卷迁移后，相同 worker ID 可以读取完整副本，允许路径、设备号和 inode 变化。
 启动前确认旧实例已停止，按[迁移步骤](../feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)检查数据和外部引用。恢复失败时保留原数据和 binding。
-同一卷中的普通文件还在，不代表活动执行可恢复。当前 smoke 只验证无任务 worker 的卷、TLS、
+同一卷中的普通文件还在，不代表活动执行可恢复。当前 smoke 只验证控制端历史卷、无任务 worker 的卷、TLS、
 注册、serve 重启后的重连及角色边界；不宣称已完成 terminal journal 重放、多 worker、真实模型、
 Cloudflare 公网或跨挂载恢复验收。这些需要实际环境逐项补充证据。
 

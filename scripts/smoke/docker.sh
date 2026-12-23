@@ -63,7 +63,7 @@ printf 'AGENTFLOW_WORKER_TOKEN=%s\n' "$token" >> "$smoke_root/worker.env"
 # a persisted online row which can outlive its socket when serve disappears.
 wait_online_epoch() {
   local previous="$1" current attempt
-  for attempt in $(seq 1 60); do
+  for ((attempt = 0; attempt < 60; attempt++)); do
     current=$("${compose[@]}" exec -T postgres psql -U agentflow -d agentflow -Atc \
       "SELECT connection_epoch FROM workers WHERE repository IS NULL AND status='online' AND worker_id IN (SELECT worker_id FROM worker_identities)" 2>/dev/null) || current=''
     if [ -n "$current" ] && [ "$current" != "$previous" ]; then
@@ -96,6 +96,8 @@ serve_id=$("${compose[@]}" ps -q serve)
 control_network="${project_name}_control"
 old_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$control_network\").IPAddress}}" "$serve_id")
 gateway_id=$("${compose[@]}" ps -q worker-gateway)
+"${compose[@]}" exec -T serve sh -ec 'mkdir -p "$AGENTFLOW_HISTORY_ROOT" && touch "$AGENTFLOW_HISTORY_ROOT/persisted"'
+"${compose[@]}" exec -T worker test ! -e /var/lib/agentflow/history/persisted
 "${compose[@]}" stop serve
 "${compose[@]}" rm -f serve
 docker run -d --name "$project_name-ip-holder" --network "$control_network" --ip "$old_ip" \
@@ -105,6 +107,7 @@ new_ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$control_networ
 test "$old_ip" != "$new_ip"
 test "$gateway_id" = "$("${compose[@]}" ps -q worker-gateway)"
 new_epoch=$(wait_online_epoch "$old_epoch")
+"${compose[@]}" exec -T serve sh -ec 'test -f "$AGENTFLOW_HISTORY_ROOT/persisted"'
 test "$worker_id" = "$("${compose[@]}" ps -q worker)"
 test "$worker_process" = "$(docker inspect -f '{{.Id}} {{.State.StartedAt}} {{.RestartCount}} {{.State.Running}}' "$worker_id")"
 printf 'Live worker reconnected: epoch %s -> %s; worker process unchanged.\n' "$old_epoch" "$new_epoch"
