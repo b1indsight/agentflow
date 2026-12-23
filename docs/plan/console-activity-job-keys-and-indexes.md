@@ -1,6 +1,6 @@
 # Console activity 的 Job 键与索引
 
-仅改变结果、评审路由、验收和请求回执四类活动。新增记录只写新键，读取兼容新旧两种格式，旧行原样保留。保持已有活动版本、通知投递、验收和重试语义。仅预留 `job:{job_id}:history`，历史读写及 PR #392 均不在范围内。
+键名调整仅涉及结果、评审路由、验收和请求回执四类活动。新增记录只写新键，读取兼容新旧两种格式，旧行原样保留。保持已有活动版本、通知投递、验收和重试语义。仅预留 `job:{job_id}:history`，历史读写及 PR #392 均不在范围内。
 
 ## 验收示例
 
@@ -40,22 +40,23 @@ ORDER BY version;
 
 ## 索引选择
 
-在新库初始化和已有库的增量更新中增加同一个非唯一部分索引。无需改写历史活动。
+在新库初始化和已有库的增量更新中增加同一个非唯一 B-tree 全表组合索引。无需改写历史活动。
 
 ```sql
-CREATE INDEX ix_console_workflow_result_key
-ON console_activity (flow_id, attempt_id, key text_pattern_ops)
-WHERE source = 'workflow_result';
+CREATE INDEX IF NOT EXISTS ix_console_activity_attempt_key
+ON console_activity (flow_id, attempt_id, key text_pattern_ops);
 ```
 
 |查询|定位方式|
 |---|---|
-|当前 Attempt 枚举结果|固定 source、flow_id 和 attempt_id，先缩小到该来源，再按类型和完整键过滤并按版本排序。逐行从 metadata 取 Job ID 无法等同于常量点查。|
-|已知 Attempt 和 Job|明确写出部分索引的 source 条件。已知类型用新旧完整键等值匹配，包括 settled 关联。|
+|当前 Attempt 枚举结果|按 flow_id 和 attempt_id 定位，过滤来源、类型和完整键，按版本排序。规划器也可选用已有的 (flow_id,attempt_id,version) 索引。逐行从 metadata 取 Job ID 无法等同于常量点查。|
+|已知 Attempt 和 Job|保留业务所需的来源校验。已知类型用新旧完整键等值匹配，包括 settled 关联。|
 |指定 Attempt 的新键前缀|前缀含最后的冒号。通用预编译计划可能只将 LIKE 参数用作过滤器。需要范围定位时用 text_pattern_ops 的下界 `key ~>=~ 'job:42:'` 和上界 `key ~<~ 'job:42;'`，旧键另行匹配。|
 |未指定 Attempt 的回执、对象和去重|复用 ix_console_object、ix_console_digest 的 (flow_id,key) 前导列，按完整键查找。去重按各自键和摘要配对。|
 
-部分索引也包含同来源的通知与调度消息，避免在索引谓词中复制新旧键规则。相比全表组合索引，其他来源的活动不增加索引写入。来源条件必须明确，通用活动查询继续用原有索引。省略 Attempt 的前缀搜索无法保证限定键范围，当前四类业务路径无需新增这种搜索。保留主键、业务唯一约束、版本分页、待处理、对象、摘要和父键索引。不新增 job_id 索引，也不按键施加唯一约束。
+所有来源都能按 Flow、Attempt 和键共用此索引，查询无需指定 source 即可使用。代价是每条活动都要维护索引，且枚举结果时仍需过滤其他来源。仅覆盖 workflow_result 的部分索引无法服务其他来源，因此不再单独创建。
+
+省略 Attempt 的前缀搜索无法保证限定键范围，当前四类业务路径无需新增这种搜索。保留主键、业务唯一约束、版本分页、待处理、对象、摘要和父键索引。不新增 job_id 索引，也不按键施加唯一约束。
 
 ## 升级与取舍
 
@@ -63,5 +64,5 @@ WHERE source = 'workflow_result';
 
 ## 实施后的验证
 
-- 对真实业务 SQL 比较现有索引、全表组合索引和部分索引的 PostgreSQL EXPLAIN (ANALYZE, BUFFERS)。覆盖不同来源占比、多 Attempt、精确键、前缀、自定义和通用计划、无 Attempt 回执及完整验收关联。核对 Index Cond、过滤行数、读页、索引大小及写入成本。
+- 对真实业务 SQL 比较增加全表组合索引前后的 PostgreSQL EXPLAIN (ANALYZE, BUFFERS)。覆盖有无 source 条件、不同来源占比、多 Attempt、精确键、前缀、自定义和通用计划、无 Attempt 回执及完整验收关联。核对 Index Cond、过滤行数、读页、索引大小及写入成本。
 - 覆盖新库和已有库索引安装、旧键与新键组合、同一事实两种键共存、失败与成功结果、并发确认、批量通知、缺失收件人、跨 Attempt 重试、旧计划、调度升级及控制台回放。确认旧行未改动，新写入无旧键，验收、结果和通知不重不漏。
