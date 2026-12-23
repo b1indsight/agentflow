@@ -1,6 +1,6 @@
 """Complete PostgreSQL schema in dependency order; no historical migrations."""
 
-from app.persistence.console_schema import CONSOLE_SCHEMA
+from app.persistence.console_schema import ACTIVITY_ATTEMPT_KEY_INDEX, CONSOLE_SCHEMA
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS runtime_settings (
@@ -541,7 +541,7 @@ WHERE NOT EXISTS (
     SELECT FROM jobs source_job JOIN console_activity declaration ON declaration.flow_id=source_job.flow_id
     WHERE source_job.id=e.source_job AND source_job.attempt_id=e.source_attempt
       AND declaration.attempt_id=e.source_attempt AND declaration.source='workflow_result'
-      AND declaration.key='workflow_result:' || e.source_job::text
+      AND declaration.key IN ('job:' || e.source_job::text || ':result', 'workflow_result:' || e.source_job::text)
       AND NOT EXISTS (
           SELECT FROM console_activity claim
           WHERE claim.flow_id=declaration.flow_id AND claim.attempt_id=e.source_attempt
@@ -602,6 +602,7 @@ SCHEMAS = (
     RECONCILE_SCHEMA,
     PROJECT_SCHEMA,
     CONSOLE_SCHEMA,
+    ACTIVITY_ATTEMPT_KEY_INDEX,
     """
     CREATE TABLE IF NOT EXISTS flowtool_schema_version(version integer PRIMARY KEY CHECK(version=3));
     INSERT INTO flowtool_schema_version(version) VALUES(3) ON CONFLICT DO NOTHING;

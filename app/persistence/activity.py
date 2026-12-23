@@ -26,6 +26,7 @@ from app.domain.models import Flow
 from app.github.console import Observation
 from app.persistence.console_page import Cursor, resolve_snapshot, slice_page, source_statuses
 from app.persistence.database import LIVE_FLOW_SQL, Repository, Row, required
+from app.persistence.job_activity import activity_keys, object_key_sql
 
 _FLOW_FACT_TITLES = {
     "created": "Flow 创建",
@@ -89,14 +90,17 @@ def _display_body(alias: str) -> str:
 _CURRENT_DISPLAY_BODY = _display_body("current")
 _PREVIOUS_DISPLAY_BODY = _display_body("p")
 # A worker slot's message time orders the timeline, not successive observations of that slot.
-_LATEST_ORDER = "ORDER BY key,deleted DESC,CASE WHEN source!='worker' THEN updated_at END DESC,version DESC"
+_OBJECT_KEY = f"CASE WHEN source='workflow_result' THEN {object_key_sql('key')} ELSE key END"
+_LATEST_ORDER = "ORDER BY object_key,deleted DESC,CASE WHEN source!='worker' THEN updated_at END DESC,version DESC"
 
 
 # Metadata-only observations do not make a comment look edited. The predecessor
 # belongs to this immutable version, never to a newer page/snapshot.
 _PREVIOUS = (
     "CASE WHEN NOT current.deleted THEN (SELECT p.version FROM console_activity p"
-    " WHERE p.flow_id=current.flow_id AND p.key=current.key AND p.version<current.version"
+    " WHERE p.flow_id=current.flow_id AND p.version<current.version"
+    " AND p.key IN (current.key, CASE WHEN current.source='workflow_result' THEN "
+    f"{object_key_sql('current.key', alternate=True)} ELSE current.key END)"
     " AND (current.source='worker' OR p.updated_at<=current.updated_at) AND NOT p.deleted"
     f" AND (p.title,{_PREVIOUS_DISPLAY_BODY}) IS DISTINCT FROM "
     f"(current.title,{_CURRENT_DISPLAY_BODY})"
@@ -108,6 +112,10 @@ _SELECT = (
     "url,parent_key,deleted,metadata,"
     "(source!='flow' AND source!='worker' AND occurred_at<%s) AS prior," + _PREVIOUS
 )
+
+
+def _digest(content: dict[str, object]) -> str:
+    return hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _escape_nul(item: Observation) -> Observation:
@@ -221,6 +229,7 @@ class ActivityStore(Repository):
         # the encoding; hash the original so a literal escape is a different version.
         content = item.model_dump(mode="json", exclude={"source"})
         item = _escape_nul(item)
+        keys = activity_keys(item.key) if item.source == "workflow_result" else [item.key]
         with self._db.transaction() as tx:
             row = tx.one(
                 "SELECT c.activity_version,f.history_only FROM console_flows c"
@@ -234,8 +243,8 @@ class ActivityStore(Repository):
                 return False
             previous = tx.one(
                 "SELECT parent_key,digest,attempt_id FROM console_activity"
-                " WHERE flow_id=%s AND key=%s ORDER BY version DESC LIMIT 1",
-                (flow_id, item.key),
+                " WHERE flow_id=%s AND key=ANY(%s) ORDER BY version DESC LIMIT 1",
+                (flow_id, keys),
             )
             if previous and previous["attempt_id"] is not None:
                 if item.attempt_id is not None and item.attempt_id != previous["attempt_id"]:
@@ -245,9 +254,7 @@ class ActivityStore(Repository):
             if previous and previous["parent_key"] and item.parent_key is None:
                 item = item.model_copy(update={"parent_key": previous["parent_key"]})
                 content["parent_key"] = previous["parent_key"]
-            digest = hashlib.sha256(
-                json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
-            ).hexdigest()
+            digest = _digest(content)
             # Worker slots, thread resolution and check enrichment have no remote revision clock.
             # Keep A→B→A transitions; repeated reads of the current A are still idempotent.
             duplicate = (
@@ -258,6 +265,13 @@ class ActivityStore(Repository):
                     (flow_id, item.key, digest),
                 )
             )
+            # Historical digests include the original key and pre-escape content.
+            if not duplicate and len(keys) == 2:
+                alias = activity_keys(content["key"])[1]
+                duplicate = tx.exists(
+                    "SELECT 1 FROM console_activity WHERE flow_id=%s AND key=%s AND digest=%s",
+                    (flow_id, keys[1], _digest({**content, "key": alias})),
+                )
             if duplicate:
                 return False
             version = row["activity_version"] + 1
@@ -312,7 +326,7 @@ class ActivityStore(Repository):
             pin_snapshot=parent is not None, since=since,
         )
         prefix = (
-            "WITH latest AS (SELECT DISTINCT ON (key) * FROM console_activity"
+            f"WITH latest AS (SELECT DISTINCT ON (object_key) *, {_OBJECT_KEY} AS object_key FROM console_activity"
             f" WHERE flow_id=%s AND version<=%s AND source!='flow' {_LATEST_ORDER}) "
         )
         # Top-level cached intervals use the same UTF-8 key ordering in the browser.
@@ -362,16 +376,16 @@ class ActivityStore(Repository):
     def _changes(self, flow_id: int, before: int, after: int) -> dict[str, int]:
         """Compare visible versions, including old edits/deletions and early backfill."""
         snapshot_cte = (
-            "SELECT DISTINCT ON(key) key,version,occurred_at,deleted,title,body,source,"
+            f"SELECT DISTINCT ON(object_key) {_OBJECT_KEY} AS object_key,version,occurred_at,deleted,title,body,source,"
             "metadata,author,kind,url,parent_key FROM console_activity"
             f" WHERE flow_id=%s AND version<=%s AND source!='flow' {_LATEST_ORDER}"
         )
         rows = self._db.all(
             f"WITH old AS ({snapshot_cte}), new AS ({snapshot_cte})"
-            " SELECT CASE WHEN n.deleted THEN 'deleted' WHEN o.key IS NOT NULL THEN 'edited'"
+            " SELECT CASE WHEN n.deleted THEN 'deleted' WHEN o.object_key IS NOT NULL THEN 'edited'"
             " WHEN n.occurred_at<(SELECT max(occurred_at) FROM old) THEN 'backfilled' ELSE 'new' END AS kind,"
-            " count(*) AS n FROM new n LEFT JOIN old o USING(key)"
-            f" WHERE n.version IS DISTINCT FROM o.version AND (o.key IS NULL OR (n.title,{_display_body('n')},"
+            " count(*) AS n FROM new n LEFT JOIN old o USING(object_key)"
+            f" WHERE n.version IS DISTINCT FROM o.version AND (o.object_key IS NULL OR (n.title,{_display_body('n')},"
             f"n.deleted,n.metadata,n.author,n.url,n.parent_key) IS DISTINCT FROM (o.title,{_display_body('o')},"
             "o.deleted,o.metadata,o.author,o.url,o.parent_key)) GROUP BY 1",
             (flow_id, before, flow_id, after),
@@ -392,15 +406,16 @@ class ActivityStore(Repository):
         if position and (position.flow != flow_id or position.versions != key):
             raise ConsoleFailure("cursor_invalid")
         snapshot = resolve_snapshot(head["activity_version"], snapshot, position.snapshot if position else None)
+        keys = activity_keys(key)
         with self._db.read_snapshot() as tx:
             total = int(tx.scalar(
-                "SELECT count(*) FROM console_activity WHERE flow_id=%s AND key=%s AND version<=%s",
-                (flow_id, key, snapshot),
+                "SELECT count(*) FROM console_activity WHERE flow_id=%s AND key=ANY(%s) AND version<=%s",
+                (flow_id, keys, snapshot),
             ))
             rows = tx.all(
-                f"SELECT {_SELECT} FROM console_activity current WHERE flow_id=%s AND key=%s"
+                f"SELECT {_SELECT} FROM console_activity current WHERE flow_id=%s AND key=ANY(%s)"
                 " AND version>%s AND version<=%s ORDER BY version LIMIT %s",
-                (head["created_at"], flow_id, key, position.revision if position else 0, snapshot, limit + 1),
+                (head["created_at"], flow_id, keys, position.revision if position else 0, snapshot, limit + 1),
             )
         page, more = slice_page(rows, limit)
         return ActivityPage(
@@ -437,8 +452,8 @@ class ActivityStore(Repository):
         body = _display_body("")
         row = self._db.one(
             f"SELECT substring({body} FROM %s FOR %s) AS text,length({body}) AS n"
-            " FROM console_activity WHERE flow_id=%s AND key=%s AND version=%s",
-            (offset + 1, limit, flow_id, key, version),
+            " FROM console_activity WHERE flow_id=%s AND key=ANY(%s) AND version=%s",
+            (offset + 1, limit, flow_id, activity_keys(key), version),
         )
         if row is None:
             raise ConsoleFailure("content_not_found", 404)
@@ -455,8 +470,8 @@ class ActivityStore(Repository):
         with self._db.read_snapshot() as tx:
             current = tx.one(
                 f"SELECT left({_CURRENT_DISPLAY_BODY},65537) AS body,left(title,4097) AS title,{_PREVIOUS}"
-                " FROM console_activity current WHERE flow_id=%s AND key=%s AND version=%s",
-                (flow_id, key, version),
+                " FROM console_activity current WHERE flow_id=%s AND key=ANY(%s) AND version=%s",
+                (flow_id, activity_keys(key), version),
             )
             if current is None:
                 raise ConsoleFailure("content_not_found", 404)
@@ -465,8 +480,8 @@ class ActivityStore(Repository):
                 raise ConsoleFailure("previous_version_not_found", 404)
             old = required(tx.one(
                 f"SELECT left({_display_body('')},65537) AS body,left(title,4097) AS title"
-                " FROM console_activity WHERE flow_id=%s AND key=%s AND version=%s",
-                (flow_id, key, previous),
+                " FROM console_activity WHERE flow_id=%s AND key=ANY(%s) AND version=%s",
+                (flow_id, activity_keys(key), previous),
             ))
         for item in (old, current):
             if len(item["body"]) > 65536 or len(item["title"]) > 4096:

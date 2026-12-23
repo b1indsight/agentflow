@@ -7,6 +7,7 @@ from app.domain.models import Flow
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Repository, Row
+from app.persistence.job_activity import activity_keys
 from app.persistence.results import UNCONFIRMED_EFFECT_SQL, ResultStore
 
 
@@ -32,23 +33,32 @@ class CompletionStore(Repository):
     def finishes(self, child: Flow, caller: Flow) -> list[FinishEvidence]:
         # Keep missing recipients in the result. Batch activation still updates each original notification.
         rows = self._db.all(
-            "SELECT r.metadata, r.version, s.key IS NOT NULL AS settled, n.state='active' AS delivered"
+            "SELECT r.metadata, r.version, n.state='active' AS delivered,"
+            " EXISTS (SELECT FROM console_activity s WHERE s.flow_id=r.flow_id AND s.attempt_id=r.attempt_id"
+            " AND s.source='workflow_result' AND s.key IN ('job:'||(r.metadata->>'job_id')||':settled',"
+            " 'settled:'||(r.metadata->>'job_id'))) AS settled"
             " FROM console_activity r LEFT JOIN notify n ON n.event_type='coding_result'"
             " AND n.event_id=r.metadata->>'job_id' AND n.recipient=%s AND n.target_attempt=%s"
             " AND n.payload->>'flow_id'=r.flow_id::text AND n.payload->>'attempt_id'=r.attempt_id::text"
-            " LEFT JOIN console_activity s ON s.flow_id=r.flow_id AND s.attempt_id=r.attempt_id"
-            " AND s.source='workflow_result' AND s.key='settled:'||(r.metadata->>'job_id')"
             " WHERE r.flow_id=%s AND r.attempt_id=%s AND r.source='workflow_result' AND r.kind='message'"
-            " AND r.key='workflow_result:'||(r.metadata->>'job_id') ORDER BY r.version",
+            # Constant prefixes give the index bounds that per-row metadata cannot provide.
+            " AND (starts_with(r.key,'job:') OR starts_with(r.key,'workflow_result:'))"
+            " AND r.key IN ('job:'||(r.metadata->>'job_id')||':result',"
+            " 'workflow_result:'||(r.metadata->>'job_id')) ORDER BY r.version",
             (f"flow:{caller.id}", caller.required_attempt_id, child.id, child.required_attempt_id),
         )
 
         # Before v65 the activity only carried a Job ID. Recover explicit finishes
         # from the validated result plan, never by splitting agent-controlled prose.
         finishes = []
+        seen: set[int] = set()
         for row in rows:
             facts = row["metadata"]
             job_id = facts["job_id"]
+            # A replay under another spelling must not move the post-finish input boundary.
+            if job_id in seen:
+                continue
+            seen.add(job_id)
             version = facts.get("delivery_version")
             summary = facts.get("summary", "")
             # Incomplete current metadata cannot prove the queue was empty.
@@ -87,11 +97,11 @@ class CompletionStore(Repository):
             (child.required_attempt_id, child.id, child.required_attempt_id, version),
         )
 
-    def receipt(self, child: Flow, key: str) -> Row | None:
-        return self._db.one(
-            "SELECT attempt_id,metadata FROM console_activity"
-            " WHERE flow_id=%s AND source='workflow_result' AND key=%s",
-            (child.id, key),
+    def receipts(self, child: Flow, key: str) -> list[Row]:
+        return self._db.all(
+            "SELECT DISTINCT attempt_id,metadata FROM console_activity"
+            " WHERE flow_id=%s AND source='workflow_result' AND key=ANY(%s)",
+            (child.id, activity_keys(key)),
         )
 
     def record(self, child: Flow, caller: Flow, key: str, title: str, **facts: str | int | None) -> None:

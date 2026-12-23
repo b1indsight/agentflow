@@ -130,7 +130,9 @@ agentflow flow verify 42
 
 ## 查验结果投递
 
-从发送 Job 的 workflow_result 活动找到结果。`notify` 按事件类型、事件 ID 和接收方身份的 SHA-256 摘要去重。编码结果使用 `event_type=coding_result` 和发送 Job ID，保留完整身份用于核对和投递，保存目标 Attempt、请求号、重试次数及原因。每个请求号对应独立的投递活动。多个请求号可共用一个目标 Job，在激活后从 `notification_batch.members[].turn.request_id` 核对。已发布表示结果可见，已入队表示目标已接收任务，两者都不能证明对方已执行。队列尚未激活就失去原 Attempt 时，发送方会看到未送达。[投递与重放测试](../../tests/test_revision_recovery.py)
+从发送 Job 的 `job:{id}:result` 活动找到结果。评审路由和验收分别用 `job:{id}:review-routing` 和 `job:{id}:settled`。子 Flow 上的 `job:{id}:confirmation:{request_id}` 使用调用方 Job ID。新写入只用这些键，读取和去重兼容[旧键](../plan/console-activity-job-keys-and-indexes.md)。全表索引按 Flow、Attempt、键定位。跨 Attempt 查回执时先按 Flow 和完整键找原记录，再校验 Attempt。
+
+`notify` 按事件类型、事件 ID 和接收方身份的 SHA-256 摘要去重。编码结果使用 `event_type=coding_result` 和发送 Job ID，保留完整身份用于核对和投递，保存目标 Attempt、请求号、重试次数及原因。每个请求号对应独立的投递活动。多个请求号可共用一个目标 Job，在激活后从 `notification_batch.members[].turn.request_id` 核对。已发布表示结果可见，已入队表示目标已接收任务，两者都不能证明对方已执行。队列尚未激活就失去原 Attempt 时，发送方会看到未送达。[投递与重放测试](../../tests/test_revision_recovery.py)
 
 ## 创建者如何验收无 PR 结果
 

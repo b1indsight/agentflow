@@ -6,6 +6,7 @@ from app.domain.models import ArchiveReason, DeliveryState, Flow, FlowState
 from app.persistence.completion import CompletionStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore
+from app.persistence.job_activity import confirmation_key, job_key
 from app.persistence.jobs import JobStore
 from app.persistence.stops import StopStore
 
@@ -24,8 +25,11 @@ def confirm_locked(
             or child.installation_id != caller.installation_id or not store.created_by(child, caller)):
         raise PermissionError
 
-    key = f"confirmation:{job_id}:{request_id}"
-    previous = store.receipt(child, key)
+    key = confirmation_key(job_id, request_id)
+    receipts = store.receipts(child, key)
+    if len(receipts) > 1:
+        raise CompletionConflict("conflicting_receipts")
+    previous = receipts[0] if receipts else None
     if previous:
         if previous["attempt_id"] != child.required_attempt_id:
             raise CompletionConflict("attempt_changed")
@@ -33,7 +37,7 @@ def confirm_locked(
         return CompletionReceipt(flow_id=child.id, status=data["status"], remaining=data["remaining"]), None
 
     archive_key = f"confirmed:{child.required_attempt_id}"
-    if child.state is FlowState.ARCHIVED and store.receipt(child, archive_key):
+    if child.state is FlowState.ARCHIVED and store.receipts(child, archive_key):
         return CompletionReceipt(flow_id=child.id, status="archived", remaining=0), None
 
     jobs = JobStore(tx)
@@ -60,7 +64,7 @@ def confirm_locked(
         if not result.delivered:
             remaining += 1
             continue
-        store.record(child, caller, f"settled:{result.job_id}", "结果已验收",
+        store.record(child, caller, job_key(result.job_id, "settled"), "结果已验收",
                      job_id=result.job_id, delivery_version=result.delivery_version,
                      request_id=request_id)
 

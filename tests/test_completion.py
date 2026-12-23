@@ -11,6 +11,8 @@ from app.controler.events.notifications import NotificationConsumer
 from app.controler.workers.flow.service import FlowToolRejected
 from app.controler.workflow.scheduler import FlowSchedulingService
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
+from app.github.console import Observation
+from app.persistence.activity import ActivityStore
 from tests.github import RecordingGitHub
 from tests.test_coordinator import apply_result, claim_coding, coordinator
 from tests.test_revision_delivery import revision_output, verified_result
@@ -107,7 +109,7 @@ class TestCompletion:
         assert all(r.status == "archived" and not r.remaining for r in receipts)
         assert store.flows.get_flow(self.child_id).archive_summary == "6 rows"
         assert store.database.scalar(
-            "SELECT count(*) FROM console_activity WHERE flow_id=%s AND starts_with(key,'settled:')", (self.child_id,),
+            "SELECT count(*) FROM console_activity WHERE flow_id=%s AND key ~ '^job:[0-9]+:settled$'", (self.child_id,),
         ) == 2
         stop, = store.stops.pending_for_worker("worker-b")
         stopped = ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned")
@@ -138,18 +140,72 @@ class TestCompletion:
         with pytest.raises(FlowToolRejected, match="completion_unavailable"):
             self.confirm(review)
 
-    async def test_replayed_confirmation_keeps_original_receipt(self):
+    @pytest.mark.parametrize("legacy", [False, True])
+    async def test_replayed_confirmation_keeps_original_receipt(self, store, legacy):
         review = await self.request_revision()
         call = self.command.to_call(identity(review))
         first = self.tools.confirm_completion(call, "worker-a", "epoch")
         assert (first.status, first.remaining) == ("waiting", 0)
+        db = store.database
+        key = f"job:{review.id}:confirmation:{call.message_id}"
+        assert db.exists("SELECT FROM console_activity WHERE flow_id=%s AND key=%s", (self.child_id, key))
+        if legacy:
+            # A request accepted before deployment can be retried after another result arrives.
+            db.exec("UPDATE console_activity SET key=%s WHERE flow_id=%s AND key=%s",
+                    (f"confirmation:{review.id}:{call.message_id}", self.child_id, key))
+            db.exec("UPDATE console_activity SET key=%s WHERE flow_id=%s AND key=%s",
+                    (f"settled:{self.child_job.id}", self.child_id, f"job:{self.child_job.id}:settled"))
         await self.finish(await self.start("worker-b"), "6 rows")
         assert self.tools.confirm_completion(call, "worker-a", "epoch") == first
         assert self.confirm(review).remaining == 1
+        assert db.scalar("SELECT count(*) FROM console_activity WHERE flow_id=%s AND kind='message'"
+                         " AND (starts_with(key,'confirmation:') OR key ~ '^job:[0-9]+:confirmation:')",
+                         (self.child_id,)) == 2
+        assert db.scalar("SELECT count(*) FROM console_activity WHERE flow_id=%s AND key=ANY(%s)",
+                         (self.child_id, [f"settled:{self.child_job.id}", f"job:{self.child_job.id}:settled"])) == 1
 
-    async def test_queued_correction_waits_for_activation(self):
+    async def test_legacy_receipt_cannot_be_reused_in_a_new_attempt(self, store):
         review = await self.request_revision()
-        await self.finish(await self.start("worker-b"), "6 rows")
+        call = self.command.to_call(identity(review))
+        self.tools.confirm_completion(call, "worker-a", "epoch")
+        # An unowned legacy receipt must be found before checking the current Attempt.
+        store.database.exec(
+            "UPDATE console_activity SET key=%s,attempt_id=NULL WHERE flow_id=%s AND key=%s",
+            (f"confirmation:{review.id}:{call.message_id}", self.child_id, f"job:{review.id}:confirmation:{call.message_id}"),
+        )
+        with pytest.raises(FlowToolRejected, match="attempt_changed"):
+            self.tools.confirm_completion(call, "worker-a", "epoch")
+
+    async def test_routing_replay_across_key_change(self, store):
+        # A delayed retry must match the digest of the original, unescaped legacy observation.
+        activity = ActivityStore(store.database)
+        now = store.database.now()
+        old = Observation(key=f"review-routing:{self.child_job.id}", source="workflow_result", kind="message",
+                          attempt_id=self.child_job.attempt_id, author="agent", body="A\0B",
+                          occurred_at=now, updated_at=now)
+        assert activity.append(self.child_id, old)
+        snapshot = activity.page(self.child_id).snapshot
+        new = old.model_copy(update={"key": f"job:{self.child_job.id}:review-routing"})
+        assert not activity.append(self.child_id, new)
+        assert activity.append(self.child_id, new.model_copy(update={"body": "changed"}))
+        page = activity.page(self.child_id, since=snapshot)
+        assert page.changes == {"edited": 1}
+        assert [item.key for item in page.items if item.key in (old.key, new.key)] == [new.key]
+        versions = activity.versions(self.child_id, old.key).items
+        assert [item.key for item in versions] == [old.key, new.key]
+        assert versions[1].previous_version == versions[0].version
+        assert activity.content(self.child_id, old.key, versions[1].version, 0).text == "changed"
+
+    async def test_queued_correction_waits_for_activation(self, store):
+        review = await self.request_revision()
+        correction = await self.start("worker-b")
+        await self.finish(correction, "6 rows")
+        # Both spellings of an undelivered result still represent one pending notification.
+        now = store.database.now()
+        ActivityStore(store.database).append(self.child_id, Observation(
+            key=f"workflow_result:{correction.id}", source="workflow_result", kind="message",
+            author="Agent", occurred_at=now, updated_at=now, metadata={"job_id": correction.id},
+        ))
         pending = self.confirm(review)
         assert (pending.status, pending.remaining) == ("waiting", 1)
         await self.finish(review, "Waiting for correction", [])
@@ -182,8 +238,9 @@ class TestCompletion:
     async def test_legacy_finish_recovers_version_from_plan(self, store):
         await self.finish(self.child_job, "6 rows")
         store.database.exec(
-            "UPDATE console_activity SET metadata=jsonb_build_object('job_id',metadata->'job_id')"
-            " WHERE flow_id=%s AND starts_with(key,'workflow_result:')", (self.child_id,),
+            "UPDATE console_activity SET key='workflow_result:'||(metadata->>'job_id'),"
+            " metadata=jsonb_build_object('job_id',metadata->'job_id')"
+            " WHERE flow_id=%s AND key=%s", (self.child_id, f"job:{self.child_job.id}:result"),
         )
         assert self.confirm(await self.start("worker-a")).status == "archived"
 
@@ -191,7 +248,7 @@ class TestCompletion:
         await self.finish(self.child_job, "6 rows")
         store.database.exec(
             "UPDATE console_activity SET metadata=metadata-'queued_input'"
-            " WHERE flow_id=%s AND starts_with(key,'workflow_result:')", (self.child_id,),
+            " WHERE flow_id=%s AND key=%s", (self.child_id, f"job:{self.child_job.id}:result"),
         )
         assert self.confirm(await self.start("worker-a")).status == "waiting"
         assert store.flows.get_flow(self.child_id).state is FlowState.REVIEW

@@ -40,6 +40,21 @@ def test_startup_does_not_repair_an_incomplete_current_schema(store):
     assert sql_one(store, "SELECT to_regclass('github_sync_state') AS name") == {"name": None}
 
 
+def test_activity_key_index_on_bootstrap_and_upgrade(store):
+    # Existing databases must get the same unrestricted index as fresh installs.
+    definition = (
+        "SELECT NOT indisunique AND indpred IS NULL AND indnkeyatts=3"
+        " AND pg_get_indexdef(indexrelid,1,true)='flow_id' AND pg_get_indexdef(indexrelid,2,true)='attempt_id'"
+        " AND pg_get_indexdef(indexrelid) LIKE '%%(flow_id, attempt_id, key text_pattern_ops)'"
+        " FROM pg_index WHERE indrelid='console_activity'::regclass"
+        " AND indexrelid=to_regclass('ix_console_activity_attempt_key')"
+    )
+    assert store.database.scalar(definition)
+    sql_exec(store, "DROP INDEX ix_console_activity_attempt_key")
+    store.init_db()
+    assert store.database.scalar(definition)
+
+
 def test_child_flow_ids_survive_upgrade_and_restart(store):
     flow_kind_index = (
         "SELECT NOT indisunique AND indpred IS NULL AND indnkeyatts=2"

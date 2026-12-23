@@ -175,6 +175,11 @@ END;
 $$ LANGUAGE plpgsql;
 """
 
+ACTIVITY_ATTEMPT_KEY_INDEX = """
+CREATE INDEX IF NOT EXISTS ix_console_activity_attempt_key
+ ON console_activity(flow_id,attempt_id,key text_pattern_ops);
+"""
+
 CONSOLE_SCHEMA = CONSOLE_FACTS_VIEW + """
 CREATE TABLE IF NOT EXISTS console_flows (
  flow_id BIGINT PRIMARY KEY REFERENCES flows(id),
