@@ -12,6 +12,7 @@ from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
+from app.persistence.job_activity import job_key
 from app.persistence.jobs import JobStore
 from app.persistence.notifications import Notification, NotificationStore
 from app.persistence.results import ResultStore
@@ -112,7 +113,7 @@ def record(tx: Database, flow: Flow, job: Job, delivery: FlowDelivery, plan: Res
     if reason or plan.unmapped_reviewers:
         now = tx.now()
         ActivityStore(tx).append(flow.id, Observation(
-            key=f"review-routing:{job.id}", source="workflow_result", kind="message",
+            key=job_key(job.id, "review-routing"), source="workflow_result", kind="message",
             attempt_id=job.attempt_id, author="Agent", title="评审通知",
             body=reason or f"未配置 GitHub 登录名，仅发送用户通知：{', '.join(plan.unmapped_reviewers)}",
             occurred_at=now, updated_at=now, metadata={"job_id": job.id},

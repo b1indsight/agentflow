@@ -64,6 +64,7 @@ from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.inference import InferenceStore
+from app.persistence.job_activity import job_key
 from app.persistence.jobs import JobStore
 from app.persistence.notifications import NotificationStore
 from app.persistence.results import ResultStore, ToolCallStore
@@ -93,7 +94,7 @@ def _coding_failure(job: Job, now: datetime) -> Observation:
         else:
             body = "Worker 返回退出码 0，但控制端处理任务结果失败。"
     return Observation(
-        key=f"workflow_result:{job.id}", source="workflow_result", kind="failure",
+        key=job_key(job.id, "result"), source="workflow_result", kind="failure",
         attempt_id=job.attempt_id, author=author, occurred_at=now, updated_at=now,
         title=f"任务 #{job.id} 失败", body=body, metadata={"job_id": job.id, "kind": job.kind.value},
     )
@@ -595,7 +596,7 @@ class ResultApplication:
                 attempts_tx.update_delivery(current)
                 now = tx.now()
                 ActivityStore(tx).append(flow.id, Observation(
-                    key=f"workflow_result:{job.id}", source="workflow_result", kind="message",
+                    key=job_key(job.id, "result"), source="workflow_result", kind="message",
                     attempt_id=job.attempt_id, author="Agent", title="待处理",
                     body=(f"{plan.input_request}\n\n{plan.finish_summary}"
                           if plan.finish_summary else plan.input_request),

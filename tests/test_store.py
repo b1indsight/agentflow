@@ -41,6 +41,64 @@ def test_startup_does_not_repair_an_incomplete_current_schema(store):
     assert sql_one(store, "SELECT to_regclass('github_sync_state') AS name") == {"name": None}
 
 
+def test_activity_indexes_on_bootstrap_and_upgrade(store):
+    def indexes():
+        return {row["indexname"] for row in store.database.all(
+            "SELECT indexname FROM pg_indexes WHERE schemaname=current_schema() AND tablename='console_activity'"
+        )}
+
+    expected = {
+        "console_activity_pkey", "ix_console_activity_attempt", "ix_console_activity_attempt_key",
+        "ix_console_digest", "ux_console_flow_evidence", "ux_console_archived_pr", "ux_console_flow_origin",
+    }
+    assert indexes() == expected
+
+    # Existing databases must get the same unrestricted index as fresh installs.
+    definition = (
+        "SELECT NOT indisunique AND indpred IS NULL AND indnkeyatts=3"
+        " AND pg_get_indexdef(indexrelid,1,true)='flow_id' AND pg_get_indexdef(indexrelid,2,true)='attempt_id'"
+        " AND pg_get_indexdef(indexrelid) LIKE '%%(flow_id, attempt_id, key text_pattern_ops)'"
+        " FROM pg_index WHERE indrelid='console_activity'::regclass"
+        " AND indexrelid=to_regclass('ix_console_activity_attempt_key')"
+    )
+    assert store.database.scalar(definition)
+    flow = store.flows.create_flow("owner/repo", 1, None)
+    versions = "SELECT version,key,digest FROM console_activity WHERE flow_id=%s ORDER BY version"
+    before = store.database.all(versions, (flow.id,))
+
+    # The old evidence index would silently survive CREATE INDEX IF NOT EXISTS.
+    sql_exec(store, """
+        DROP INDEX ix_console_activity_attempt_key, ux_console_flow_evidence;
+        CREATE UNIQUE INDEX ux_console_flow_evidence ON console_activity(flow_id,attempt_id,kind)
+            WHERE source='flow' AND kind IN ('archive','merge','archive_correction');
+        CREATE UNIQUE INDEX ux_console_flow_attempt_start ON console_activity(flow_id,attempt_id)
+            WHERE source='flow' AND kind='attempt_started';
+        CREATE INDEX ix_console_pending_agent ON console_activity(flow_id,attempt_id,version) WHERE awaiting_agent;
+        CREATE INDEX ix_console_parent ON console_activity(flow_id,parent_key,occurred_at,key);
+        CREATE INDEX ix_console_object ON console_activity(flow_id,key,deleted DESC,updated_at DESC,version DESC);
+    """)
+    store.init_db()
+    assert indexes() == expected
+    assert store.database.scalar(definition)
+
+    # A partially upgraded database may already have the Job index.
+    sql_exec(store, "CREATE INDEX ix_console_parent ON console_activity(flow_id,parent_key,occurred_at,key)")
+    store.init_db()
+    assert indexes() == expected
+
+    assert store.database.all(versions, (flow.id,)) == before
+    insert = (
+        "INSERT INTO console_activity(flow_id,attempt_id,version,key,source,kind,occurred_at,updated_at,"
+        "author,title,body,digest) VALUES (%s,%s,%s,%s,'flow',%s,now(),now(),'','','','')"
+    )
+    with store.connection() as connection, connection.transaction(force_rollback=True):
+        for i, kind in enumerate(("attempt_started", "archive", "merge", "archive_correction")):
+            connection.execute(insert, (flow.id, flow.required_attempt_id, -1 - i, kind, kind))
+            with pytest.raises(UniqueViolation) as error, connection.transaction():
+                connection.execute(insert, (flow.id, flow.required_attempt_id, -10 - i, kind, kind))
+            assert error.value.diag.constraint_name == "ux_console_flow_evidence"
+
+
 def test_child_flow_ids_survive_upgrade_and_restart(store):
     flow_kind_index = (
         "SELECT NOT indisunique AND indpred IS NULL AND indnkeyatts=2"

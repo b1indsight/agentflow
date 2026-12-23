@@ -22,7 +22,7 @@
 | 哪个 PR 属于这轮执行？作业失败的原始结果是什么？ | 交付字段归 `attempts`，派发和终态结果归 `jobs`。心跳、租约、同步游标用于协调工作，不参与 Flow 重放。 |
 | 用户和 Agent 说了什么？ | 控制台读已采集的活动正文，实时编码记录从 [Worker 会话 API](conversation-api.md) 读取。待交付的追加任务也保存在活动表中，但由[追加任务存储](../../app/persistence/agent_inputs.py)负责交付。 |
 
-表名中的 `console_` 容易让人误以为整张表都能重建。实际上，`console_flows` 是看板投影；`console_activity` 混存不可变事实、展示快照和从外部采集的记录。应按 `source` 和 `kind` 判断一行的用途。[事实筛选与历史读取](../../app/persistence/activity.py#L150-L186) · [数据库约束](../../app/persistence/console_schema.py#L72-L92)
+表名中的 `console_` 容易让人误以为整张表都能重建。实际上，`console_flows` 是看板投影；`console_activity` 混存不可变事实、展示快照和从外部采集的记录。应按 `source` 和 `kind` 判断一行的用途。[事实筛选与历史读取](../../app/persistence/activity.py#L150-L186) · [数据库约束](../../app/persistence/console_schema.py#L178-L242)
 
 <a id="5-状态表-flows"></a>
 
@@ -58,7 +58,7 @@
 
 每行有 `flow_id`、`attempt_id`、`kind` 和该 Flow 的活动 `version`。**重放按版本，不按时间**：`occurred_at` 是业务发生时间，迟到的合并证据可以比已写入的归档更早；`observed_at` 是观察时间。`author` 固定为 `AgentFlow`，`title` 用于展示，`body` 不存任务原文，`digest` 是活动内容摘要，重放读取结构化的 `metadata`。[事实的构造与排序](../../app/persistence/activity.py#L105-L160)
 
-`key` 有三种形状：起点为 `flow:<id>:<kind>`，`attempt_started` / `archive` / `merge` / `archive_correction` 为 `flow:<id>:attempt:<id>:<kind>`，可重复的转换为 `flow:<id>:fact:<version>`。同一 Flow 至多一个起点；上述四种按 Attempt 标识的事实每轮每种至多一条。数据库拒绝修改、删除事实；同一轮同种事实重复追加时，时间和元数据相同则不再写，不同则报冲突。[写入去重](../../app/persistence/activity.py#L116-L149) · [索引与触发器](../../app/persistence/console_schema.py#L72-L92)
+`key` 有三种形状：起点为 `flow:<id>:<kind>`，`attempt_started` / `archive` / `merge` / `archive_correction` 为 `flow:<id>:attempt:<id>:<kind>`，可重复的转换为 `flow:<id>:fact:<version>`。同一 Flow 至多一个起点；上述四种事实共用唯一索引 `ux_console_flow_evidence`，每轮每种至多一条。数据库拒绝修改、删除事实；同一轮同种事实重复追加时，时间和元数据相同则不再写，不同则报冲突。[写入去重](../../app/persistence/activity.py#L116-L149) · [索引与触发器](../../app/persistence/console_schema.py#L178-L242)
 
 ### 按同一轮的先后顺序读状态
 
@@ -130,7 +130,9 @@ agentflow flow verify 42
 
 ## 查验结果投递
 
-从发送 Job 的 workflow_result 活动找到结果。`notify` 按事件类型、事件 ID 和接收方身份的 SHA-256 摘要去重。编码结果使用 `event_type=coding_result` 和发送 Job ID，保留完整身份用于核对和投递，保存目标 Attempt、请求号、重试次数及原因。每个请求号对应独立的投递活动。多个请求号可共用一个目标 Job，在激活后从 `notification_batch.members[].turn.request_id` 核对。已发布表示结果可见，已入队表示目标已接收任务，两者都不能证明对方已执行。队列尚未激活就失去原 Attempt 时，发送方会看到未送达。[投递与重放测试](../../tests/test_revision_recovery.py)
+从发送 Job 的 `job:{id}:result` 活动找到结果。评审路由和验收分别用 `job:{id}:review-routing` 和 `job:{id}:settled`。子 Flow 上的 `job:{id}:confirmation:{request_id}` 使用调用方 Job ID。新写入只用这些键，读取和去重兼容[旧键](../plan/console-activity-job-keys-and-indexes.md)。全表索引按 Flow、Attempt、键定位。跨 Attempt 查回执时先按 Flow 和完整键找原记录，再校验 Attempt。
+
+`notify` 按事件类型、事件 ID 和接收方身份的 SHA-256 摘要去重。编码结果使用 `event_type=coding_result` 和发送 Job ID，保留完整身份用于核对和投递，保存目标 Attempt、请求号、重试次数及原因。每个请求号对应独立的投递活动。多个请求号可共用一个目标 Job，在激活后从 `notification_batch.members[].turn.request_id` 核对。已发布表示结果可见，已入队表示目标已接收任务，两者都不能证明对方已执行。队列尚未激活就失去原 Attempt 时，发送方会看到未送达。[投递与重放测试](../../tests/test_revision_recovery.py)
 
 ## 创建者如何验收无 PR 结果
 

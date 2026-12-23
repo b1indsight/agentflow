@@ -175,6 +175,29 @@ END;
 $$ LANGUAGE plpgsql;
 """
 
+# The old evidence index has the same name but does not cover attempt_started.
+OBSOLETE_ACTIVITY_INDEXES = """
+SELECT indexname FROM pg_indexes
+WHERE schemaname=current_schema() AND tablename='console_activity'
+ AND (indexname IN ('ix_console_pending_agent','ix_console_object','ix_console_parent',
+                    'ux_console_flow_attempt_start')
+      OR (indexname='ux_console_flow_evidence' AND strpos(indexdef,quote_literal('attempt_started'))=0))
+"""
+
+ACTIVITY_INDEXES = f"""
+DO $$
+DECLARE obsolete name;
+BEGIN
+ FOR obsolete IN {OBSOLETE_ACTIVITY_INDEXES} LOOP
+   EXECUTE format('DROP INDEX IF EXISTS %I.%I', current_schema(), obsolete);
+ END LOOP;
+END $$;
+CREATE UNIQUE INDEX IF NOT EXISTS ux_console_flow_evidence ON console_activity(flow_id,attempt_id,kind)
+ WHERE source='flow' AND kind IN ('archive','merge','archive_correction','attempt_started');
+CREATE INDEX IF NOT EXISTS ix_console_activity_attempt_key
+ ON console_activity(flow_id,attempt_id,key text_pattern_ops);
+"""
+
 CONSOLE_SCHEMA = CONSOLE_FACTS_VIEW + """
 CREATE TABLE IF NOT EXISTS console_flows (
  flow_id BIGINT PRIMARY KEY REFERENCES flows(id),
@@ -198,18 +221,12 @@ CREATE TABLE IF NOT EXISTS console_activity (
  CONSTRAINT console_activity_owner FOREIGN KEY(flow_id,attempt_id) REFERENCES attempts(flow_id,id),
  PRIMARY KEY(flow_id,version)
 );
-CREATE INDEX IF NOT EXISTS ix_console_pending_agent ON console_activity(flow_id,attempt_id,version)
- WHERE awaiting_agent;
 CREATE INDEX IF NOT EXISTS ix_console_activity_attempt ON console_activity(flow_id,attempt_id,version);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_console_flow_evidence ON console_activity(flow_id,attempt_id,kind)
- WHERE source='flow' AND kind IN ('archive','merge','archive_correction');
 CREATE UNIQUE INDEX IF NOT EXISTS ux_console_archived_pr ON console_activity
  (lower(metadata->>'repo'),((metadata->>'pr_number')::integer))
  WHERE source='flow' AND kind='archive' AND metadata->>'pr_number' IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_console_flow_origin ON console_activity(flow_id)
  WHERE source='flow' AND kind IN ('created','snapshot');
-CREATE UNIQUE INDEX IF NOT EXISTS ux_console_flow_attempt_start ON console_activity(flow_id,attempt_id)
- WHERE source='flow' AND kind='attempt_started';
 CREATE OR REPLACE FUNCTION console_preserve_evidence() RETURNS TRIGGER AS $$
 BEGIN
  -- Every Flow row except display snapshots and notices is ledger evidence (activity.py).
@@ -222,11 +239,7 @@ END;
 $$ LANGUAGE plpgsql;
 CREATE OR REPLACE TRIGGER console_preserve_evidence BEFORE UPDATE OR DELETE ON console_activity
  FOR EACH ROW EXECUTE FUNCTION console_preserve_evidence();
-CREATE INDEX IF NOT EXISTS ix_console_object ON console_activity
- (flow_id,key,deleted DESC,updated_at DESC,version DESC);
 CREATE INDEX IF NOT EXISTS ix_console_digest ON console_activity(flow_id,key,digest);
-CREATE INDEX IF NOT EXISTS ix_console_parent ON console_activity
- (flow_id,parent_key,occurred_at,key);
 CREATE TABLE IF NOT EXISTS console_sync (
  flow_id BIGINT NOT NULL REFERENCES console_flows(flow_id), source TEXT NOT NULL,
  cursor TEXT, pending BOOLEAN NOT NULL DEFAULT TRUE, dirty BOOLEAN NOT NULL DEFAULT FALSE,

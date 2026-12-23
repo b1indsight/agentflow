@@ -167,13 +167,17 @@ async def _waiting_owner(store, service, subject, worker, backend):
     return parent, child, job
 
 
-async def test_upgrade_discards_only_superseded_declarations(store, service, recording_resources):
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_upgrade_discards_only_superseded_declarations(store, service, recording_resources, legacy):
     # A v66 database retained the first declaration even after a later turn ran.
     github = RecordingGitHub()
     github.refs = {"main": "a" * 40}
     subject = coordinator(store, github)
     parent, child, job = await _waiting_owner(store, service, subject, "worker-a", "codex")
     db = store.database
+    if legacy:
+        db.exec("UPDATE console_activity SET key=%s WHERE flow_id=%s AND key=%s",
+                (f"workflow_result:{job.id}", parent.id, f"job:{job.id}:result"))
     db.exec("ALTER TABLE scheduling_waits DROP COLUMN recheck_until")
     store.init_db()
     assert db.exists("SELECT FROM scheduling_edges")
