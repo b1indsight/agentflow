@@ -563,7 +563,8 @@ class AssignmentStore(Repository):
                 logger.warning("Ignoring conflicting session observation for job {}", job_id)
                 return
             if history is not None and history.session_id == session_id:
-                JobHistoryStore(tx).publish(job_id, worker_id, history, live=True)
+                resume = (job.payload or {}).get("coding", {}).get("resume_session_id")
+                JobHistoryStore(tx).observe(job.required_flow_id, job_id, resume, history)
             if attempt.coding_agent != "codex":
                 return
             if job.observed_session_id is None:

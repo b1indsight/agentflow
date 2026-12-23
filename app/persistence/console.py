@@ -28,7 +28,7 @@ from app.contracts.console import (
 from app.domain.models import Flow, WorkspaceBinding
 from app.domain.prerequisites import BaselineRequest, Prerequisites, cycle_dependents
 from app.persistence.assignments import AssignmentStore
-from app.persistence.console_page import Cursor, slice_page, source_statuses
+from app.persistence.console_page import Cursor, slice_page, source_statuses, worker_coverage
 from app.persistence.database import Database, Repository, Row, required, stored_job_kind
 from app.persistence.flows import FlowStore
 
@@ -388,7 +388,21 @@ class ConsoleStore(Repository):
         )
 
     def sources(self, flow_id: int) -> list[SourceStatus]:
-        return source_statuses(self._db, flow_id)
+        sources = source_statuses(self._db, flow_id)
+        # Flow detail has no file snapshot. Report outstanding work from durable wakeups.
+        coverage = self._db.one(
+            "SELECT bool_or(q.pending OR c.key IS NULL) AS pending,"
+            " bool_or(q.reason IS NOT NULL OR (c.key IS NOT NULL AND c.metadata->>'end' IS NULL)) AS gap"
+            " FROM console_sync q LEFT JOIN console_activity c ON c.flow_id=q.flow_id"
+            " AND c.key=substr(q.source,length('worker:')+1)||':completed'"
+            " WHERE q.flow_id=%s AND q.source LIKE 'worker:job:%%' HAVING count(*)>0",
+            (flow_id,),
+        )
+        if not coverage:
+            return sources
+        return worker_coverage(
+            sources, pending=coverage["pending"], error="history_unavailable" if coverage["gap"] else None,
+        )
 
     def repos(self, *, cursor: str | None = None, limit: int = 100) -> RepositoryPage:
         # A name cursor is independently scoped and cannot be used as a Flow cursor.

@@ -71,3 +71,23 @@ def source_statuses(db: Database, flow_id: int) -> list[SourceStatus]:
         " FROM grouped ORDER BY source",
         (flow_id, flow_id), model=SourceStatus,
     )
+
+
+def worker_coverage(
+    sources: list[SourceStatus], *, pending: bool, error: str | None, truncated: bool = False
+) -> list[SourceStatus]:
+    """Merge current job coverage without hiding gaps in earlier worker sources."""
+    worker = next((s.model_copy() for s in sources if s.source == "worker"), None)
+    if worker is None:
+        worker = SourceStatus(source="worker", status="available")
+    if worker.reason == "no_session":
+        worker.status = "available"
+        worker.reason = None
+    if error or truncated:
+        worker.status = "partial"
+        worker.reason = error or worker.reason
+        if truncated:
+            worker.limitations = sorted({*worker.limitations, "worker_source_truncated"})
+    elif pending and worker.status == "available":
+        worker.status = "pending"
+    return [s for s in sources if s.source != "worker"] + [worker]

@@ -92,6 +92,14 @@ def _load(path: Path) -> Index | None:
     return None
 
 
+def _current(index: Index, stat: os.stat_result) -> bool:
+    return (
+        index.stamp == stat.st_mtime_ns
+        and index.changed == stat.st_ctime_ns
+        and index.size == stat.st_size
+    )
+
+
 def inspect(path: Path) -> Index | None:
     """Fast path for cached readers, including while a writer awaits the Worker."""
     index = _load(path)
@@ -99,12 +107,7 @@ def inspect(path: Path) -> Index | None:
         stat = path.stat()
     except FileNotFoundError:
         return None if index else Index()
-    if (
-        index
-        and index.stamp == stat.st_mtime_ns
-        and index.changed == stat.st_ctime_ns
-        and index.size == stat.st_size
-    ):
+    if index and _current(index, stat):
         return index
     return None
 
@@ -206,7 +209,9 @@ def append(path: Path, file: BinaryIO, index: Index, envelope: Envelope) -> Bloc
 
 
 @asynccontextmanager
-async def writer(path: Path) -> AsyncIterator[tuple[BinaryIO, Index]]:
+async def writer(
+    path: Path, expected: Index | None = None
+) -> AsyncIterator[tuple[BinaryIO, Index]]:
     """Serialize one increment across controllers without holding a DB connection."""
     with ExitStack() as stack:
         file = await drain(asyncio.create_task(asyncio.to_thread(_open, stack, path)))
@@ -217,5 +222,11 @@ async def writer(path: Path) -> AsyncIterator[tuple[BinaryIO, Index]]:
                     break
                 except BlockingIOError:
                     await asyncio.sleep(0.05)
-        index = await drain(asyncio.create_task(asyncio.to_thread(restore, path, file)))
-        yield file, index
+        stat = os.fstat(file.fileno())
+        if expected is not None and (
+            _current(expected, stat) or expected.size == stat.st_size == 0
+        ):
+            yield file, expected
+        else:
+            index = await drain(asyncio.create_task(asyncio.to_thread(restore, path, file)))
+            yield file, index

@@ -287,3 +287,23 @@ async def test_stop_after_restart_keeps_terminal_history(tmp_path: Path, outcome
         assert receipt is not None and receipt.history == (None if outcome=="unknown_session" else interval)
     finally:
         await owner.shutdown()
+
+
+async def test_stop_after_restart_closes_observed_history(tmp_path, monkeypatch):
+    from app.contracts.conversation import JobHistoryRange
+
+    journal = ExecutionState(tmp_path, 3)
+    journal.record_received(assignment_args())
+    journal.record_started()
+    interval = JobHistoryRange(session_id="019eac3b-a60c-7a93-a442-3718f660fc8c", start="start")
+    journal.history = interval
+    monkeypatch.setattr("app.worker.execution.lifecycle.agent_exited", lambda *_: True)
+    executor = Mock(spec=WorkerExecutor)
+    executor.code_agent = Mock(backend="codex")
+    executor.code_agent.history_cursor = Mock(return_value="end")
+    owner = WorkerExecution(worker_id="worker", executor=executor, state=ExecutionState(tmp_path, 3))
+    try:
+        receipt = await owner.stop(StopFence(request_id="stop", flow_id=3, job_id=5, assignment_token="assignment-1"))
+        assert receipt and receipt.history == interval.model_copy(update={"end": "end"})
+    finally:
+        await owner.shutdown()

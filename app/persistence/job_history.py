@@ -22,9 +22,22 @@ class JobRange(BaseModel):
     generation: int
     source: JobHistoryRange | None
     live: bool
+    gap: bool
 
 
 class JobHistoryStore(Repository):
+    def observe(self, flow: int, job: int, resume: str | None, source: JobHistoryRange) -> None:
+        """The assignment owner already fenced the Job and validated the observed session."""
+        if resume and (resume != source.session_id or not source.start):
+            return
+        locator = source.model_copy(update={"end": None}).model_dump_json()
+        self._db.exec(
+            "UPDATE console_sync SET cursor=coalesce(cursor,%s),"
+            " reason=CASE WHEN cursor IS NOT NULL AND cursor::jsonb<>%s::jsonb THEN 'history_conflict' ELSE reason END"
+            " WHERE flow_id=%s AND source=%s",
+            (locator, locator, flow, f"worker:job:{job}"),
+        )
+
     def publish(
         self,
         job_id: int,
@@ -34,7 +47,7 @@ class JobHistoryStore(Repository):
         live: bool,
         outcome: str = "completed",
     ) -> None:
-        """Run within the fenced Started, SessionStarted or terminal receipt transaction."""
+        """Run within the fenced Started or terminal receipt transaction."""
         row = self._db.one(
             "SELECT j.flow_id,j.attempt_id,j.started_at,a.session_generation,a.coding_agent,"
             " j.payload->'coding'->>'resume_session_id' AS resume,j.observed_session_id"
@@ -46,7 +59,6 @@ class JobHistoryStore(Repository):
             return
         if source and (
             session_backend(source.session_id) != row["coding_agent"]
-            or (not live and not source.end)
             or (row["resume"] and (row["resume"] != source.session_id or not source.start))
             or (row["observed_session_id"] and row["observed_session_id"] != source.session_id)
         ):
@@ -110,12 +122,13 @@ class JobHistoryStore(Repository):
             )
         # Newly created sessions become known after Started. Keep the live locator
         # separate from the frozen events. Progress is exclusively in the Attempt file.
+        # Preserve an observed start even if the terminal boundary could not be read.
         locator = source.model_copy(update={"end": None}).model_dump_json() if source else None
         self._db.exec(
             "INSERT INTO console_sync(flow_id,source,cursor,pending,next_at) VALUES(%s,%s,%s,%s,now())"
             " ON CONFLICT(flow_id,source) DO UPDATE SET cursor=coalesce(console_sync.cursor,excluded.cursor),"
             " pending=excluded.pending AND console_sync.reason IS NULL,next_at=now()",
-            (flow, queue, locator, not live and source is not None),
+            (flow, queue, locator, not live and source is not None and source.end is not None),
         )
 
     def jobs(self, flow: int, snapshot: int) -> list[JobRange]:
@@ -156,6 +169,9 @@ class JobHistoryStore(Repository):
                     started=row["started"],
                     attempt=row["attempt"],
                     source=source,
+                    gap=bool(
+                        final and not final["end"] and not row["cursor"] and not row["reason"]
+                    ),
                     live=final is None and not row["history_only"],
                 )
             )

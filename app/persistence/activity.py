@@ -140,13 +140,6 @@ def _escape_nul(item: Observation) -> Observation:
 class ActivityStore(Repository):
     """Serialize publication with its archive rows, without sequence/commit visibility gaps."""
 
-    def next_version(self, flow_id: int) -> int:
-        """Allocate a visibility version inside the transaction publishing new activity."""
-        return int(self._db.scalar(
-            "UPDATE console_flows SET activity_version=activity_version+1 WHERE flow_id=%s"
-            " RETURNING activity_version", (flow_id,),
-        ))
-
     def append(self, flow_id: int, item: Observation) -> bool:
         """Collect external versions without allowing them to impersonate workflow evidence."""
         if item.source == "flow" or item.key.startswith("flow:"):
@@ -276,7 +269,8 @@ class ActivityStore(Repository):
             )
             if duplicate:
                 return False
-            version = self.using(tx).next_version(flow_id)
+            version = row["activity_version"] + 1
+            tx.exec("UPDATE console_flows SET activity_version=%s WHERE flow_id=%s", (version, flow_id))
             tx.exec(
                 "INSERT INTO console_activity(flow_id,version,attempt_id,key,source,kind,occurred_at,updated_at,"
                 "author,title,body,url,parent_key,deleted,metadata,digest)"

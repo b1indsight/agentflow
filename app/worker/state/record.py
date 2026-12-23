@@ -14,6 +14,7 @@ from pydantic import (
     model_validator,
 )
 
+from app.contracts.conversation import JobHistoryRange
 from app.contracts.protocol.common import ProtocolModel
 from app.contracts.protocol.execution import (
     ArchiveIdentity,
@@ -58,6 +59,7 @@ class ExecutionRecord(ProtocolModel):
     workspace: WorkspaceBinding | None = None
     workspace_bound: bool = False
     execution_nonce: str | None = None
+    history: JobHistoryRange | None = None
     stopped: ExecutionStopped | None = None
 
     @model_validator(mode="before")

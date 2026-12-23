@@ -15,7 +15,6 @@ from app.contracts.console import (
     ActivityPage,
     ConsoleFailure,
     ContentPage,
-    SourceStatus,
 )
 from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
 from app.controler.console import history_file as files
@@ -23,6 +22,7 @@ from app.controler.console.history_file import Block, Envelope, Index
 from app.controler.console.sync import ConsoleSynchronizer, drain
 from app.controler.workers.conversation import ConversationBroker
 from app.persistence.activity import ActivityCursor, ActivityStore
+from app.persistence.console_page import worker_coverage
 from app.persistence.database import Database
 from app.persistence.job_history import JobHistoryStore, JobRange
 
@@ -64,7 +64,10 @@ def _sample(
     return blocks, marker
 
 
-def _complete(job: JobRange, last: Block | None) -> bool:
+def _settled(job: JobRange, last: Block | None) -> bool:
+    # A terminal without a locator is a visible gap, never a fetchable range.
+    if job.gap and last is None:
+        return True
     source = job.source
     return bool(
         source
@@ -182,11 +185,14 @@ class JobHistory:
                 jobs = await self.db(partial(self.store.jobs, flow, 2**63 - 1))
                 attempt = next(j.attempt for j in jobs if j.job == target)
                 index = await self.index(flow, attempt)
+                tails = {block.job: block for block in index.blocks}
                 for job in jobs:
                     if job.attempt != attempt:
                         continue
-                    last = next((b for b in reversed(index.blocks) if b.job == job.job), None)
-                    if not _complete(job, last):
+                    last = tails.get(job.job)
+                    if last and not _belongs(job, last):
+                        break
+                    if not _settled(job, last):
                         if job.live or not job.source:
                             break
                         block = await self.step(flow, job, index)
@@ -195,7 +201,7 @@ class JobHistory:
                                 self.store.progress,
                                 flow,
                                 target,
-                                job.job == target and _complete(job, block),
+                                job.job == target and _settled(job, block),
                             )
                         )
                         break
@@ -214,12 +220,12 @@ class JobHistory:
         if source is None:
             raise ConversationFailure("history_unavailable")
         path = self.path(flow, job.attempt)
-        async with files.writer(path) as (file, index):
-            if index.blocks != expected.blocks:
+        async with files.writer(path, expected) as (file, index):
+            if index is not expected and index.blocks != expected.blocks:
                 return None
-            if any(b.job == job.job and not _belongs(job, b) for b in index.blocks):
-                raise ConversationFailure("history_unreadable")
             last = index.blocks[-1] if index.blocks and index.blocks[-1].job == job.job else None
+            if last and not _belongs(job, last):
+                raise ConversationFailure("history_unreadable")
             cursor = last.next_cursor if last else source.start
             continuing = last if last and last.end != cursor else None
             end = continuing.end if continuing else source.end
@@ -289,89 +295,97 @@ class JobHistory:
             since=since,
             parent=parent,
             ordered=parent is None,
-            limit=limit,
+            limit=limit if parent is not None else limit + 1,
         )
-        page = await self.db(partial(read, snapshot=snapshot))
-        jobs = (
-            await self.db(partial(self.store.jobs, flow, page.snapshot)) if parent is None else []
-        )
-        if not jobs:
-            return page
+        external = await self.db(partial(read, snapshot=snapshot))
+        if parent is not None:
+            return external
+        jobs = await self.db(partial(self.store.jobs, flow, external.snapshot))
         position = ActivityCursor.decode(cursor) if cursor else None
         deadline = asyncio.get_running_loop().time() + 30
         sampled: set[int] = set()
         failed: set[int] = set()
         error = None
         retry_latest = False
-        external: ActivityPage | None = None
-        while True:
-            if external is None or external.snapshot != page.snapshot:
-                external = await self.db(
-                    partial(read, snapshot=page.snapshot, ordered=True, limit=limit + 1)
+        indexes: dict[int, Index] = {}
+        unreadable: set[int] = set()
+        last: dict[int, Block] = {}
+        last_slot: dict[int, int] = {}
+        pointers: dict[str, tuple[Block, int]] = {}
+        matched: bool
+        anchored: bool
+        marker_job: int | None
+
+        def include(job: JobRange, blocks: list[Block], marker: int | None = None) -> None:
+            nonlocal matched, anchored, marker_job
+            if marker is not None:
+                matched = True
+                marker_job = job.job
+            if blocks:
+                last[job.job] = blocks[-1]
+            if job.live:
+                page.history_cursor = blocks[-1].digest if blocks else job.origin
+            if position and job.slot == position.slot:
+                anchored |= any(
+                    position.key.startswith(f"history:{b.job}:{b.offset:020}:")
+                    and position.key.endswith(b.digest[:20])
+                    for b in blocks
                 )
-            # Synchronizing another file block does not invalidate the database snapshot.
-            page = external.model_copy(
-                update={"items": list(external.items), "changes": dict(external.changes)}
-            )
-            indexes: dict[int, Index] = {}
-            unreadable: set[int] = set()
-            matched = not history_cursor or snapshot is None
-            anchored = not position or not position.key.startswith("history:")
-            pending: dict[int, JobRange] = {}
-            pointers: dict[str, tuple[Block, int]] = {}
-            missing = False
-            last_slot: dict[int, int] = {}
-            by_job: dict[int, list[Block]] = {}
-            for job in jobs:
-                if job.attempt not in indexes:
-                    try:
-                        indexes[job.attempt] = await self.index(flow, job.attempt)
-                    except (TimeoutError, OSError, ConversationFailure):
-                        indexes[job.attempt] = Index()
-                        unreadable.add(job.attempt)
-                    for entry in indexes[job.attempt].blocks:
+            count = sum(b.count for b in blocks)
+            page.total += count
+            if since is not None and (job.version > since or marker_job == job.job):
+                new = sum(b.count for b in blocks[marker + 1 :]) if marker is not None else count
+                if new:
+                    kind = "backfilled" if position and job.slot < position.slot else "new"
+                    page.changes[kind] = page.changes.get(kind, 0) + new
+            if not backward or not position or job.slot <= position.slot:
+                last_slot[job.attempt] = max(last_slot.get(job.attempt, 0), job.slot)
+            if position and (job.slot > position.slot if backward else job.slot < position.slot):
+                return
+            page.items.extend(_window(job, blocks, position, backward, limit, pointers))
+
+        rebuild = True
+        while True:
+            if rebuild:
+                # Only a concurrent publication invalidates the accumulated selection.
+                page = external.model_copy(
+                    update={"items": list(external.items), "changes": dict(external.changes)}
+                )
+                pointers.clear()
+                last.clear()
+                last_slot.clear()
+                matched = not history_cursor
+                anchored = not position or not position.key.startswith("history:")
+                marker_job = None
+                by_job: dict[int, list[Block]] = {}
+                for attempt in dict.fromkeys(job.attempt for job in jobs):
+                    if attempt not in indexes:
+                        try:
+                            indexes[attempt] = await self.index(flow, attempt)
+                        except (TimeoutError, OSError, ConversationFailure):
+                            indexes[attempt] = Index()
+                            unreadable.add(attempt)
+                    for entry in indexes[attempt].blocks:
                         by_job.setdefault(entry.job, []).append(entry)
-                blocks = by_job.get(job.job, [])
-                if any(not _belongs(job, b) for b in blocks):
-                    unreadable.add(job.attempt)
-                    blocks = []
-                blocks, marker = _sample(job, blocks, history_cursor, snapshot is not None)
-                by_job[job.job] = blocks
-                matched |= marker is not None
-                last = blocks[-1] if blocks else None
-                if job.live:
-                    page.history_cursor = last.digest if last else job.origin
-                if position and job.slot == position.slot:
-                    anchored |= any(
-                        position.key.startswith(f"history:{b.job}:{b.offset:020}:")
-                        and position.key.endswith(b.digest[:20])
-                        for b in blocks
-                    )
-                page.total += sum(b.count for b in blocks)
-                if since is not None:
-                    new = (
-                        sum(b.count for b in blocks[marker + 1 :])
-                        if marker is not None
-                        else sum(b.count for b in blocks if job.version > since)
-                    )
-                    if new:
-                        kind = "backfilled" if position and job.slot < position.slot else "new"
-                        page.changes[kind] = page.changes.get(kind, 0) + new
-                if not _complete(job, last):
-                    missing |= not job.live and not job.source
-                    if job.attempt not in pending:
-                        page.history_pending |= job.live or bool(job.source)
-                        pending[job.attempt] = job
-                if not backward or not position or job.slot <= position.slot:
-                    last_slot[job.attempt] = job.slot
-                if position and (
-                    job.slot > position.slot if backward else job.slot < position.slot
-                ):
-                    continue
-                page.items.extend(_window(job, blocks, position, backward, limit, pointers))
+                for job in jobs:
+                    blocks = by_job.get(job.job, [])
+                    if any(not _belongs(job, b) for b in blocks):
+                        unreadable.add(job.attempt)
+                        blocks = []
+                    include(job, *_sample(job, blocks, history_cursor, snapshot is not None))
+                rebuild = False
+            pending: dict[int, JobRange] = {}
+            missing = False
+            for job in jobs:
+                missing |= not job.live and not job.source
+                if not _settled(job, last.get(job.job)):
+                    pending.setdefault(job.attempt, job)
+            page.history_pending = any(j.live or j.source for j in pending.values())
             if not anchored or not matched:
                 raise ConsoleFailure("history_cursor_expired", 409)
             page.items.sort(key=_position)
+            page.items = page.items[-limit - 1 :] if backward else page.items[: limit + 1]
+            pointers = {i.key: pointers[i.key] for i in page.items if i.key in pointers}
             selected = page.items[-limit:] if backward else page.items[:limit]
             need = None
             more = len(page.items) > limit
@@ -381,9 +395,8 @@ class JobHistory:
             for job in reversed(pending.values()) if backward else pending.values():
                 if job.attempt in failed or not job.source:
                     continue
-                blocks = by_job.get(job.job, [])
-                last = blocks[-1] if blocks else None
-                continuing = bool(last and last.next_cursor != last.end)
+                tail = last.get(job.job)
+                continuing = bool(tail and tail.next_cursor != tail.end)
                 if job.live and not continuing and (snapshot is not None or job.job in sampled):
                     continue
                 if backward:
@@ -418,11 +431,16 @@ class JobHistory:
             try:
                 async with asyncio.timeout_at(deadline):
                     added = await self.step(flow, need, indexes[need.attempt])
+                if added is not None:
+                    include(need, [added])
+                else:
+                    indexes.pop(need.attempt)
+                    rebuild = True
                 if need.live:
                     sampled.add(need.job)
                     if snapshot is None and added is None:
-                        page = await self.db(partial(read, snapshot=None))
-                        jobs = await self.db(partial(self.store.jobs, flow, page.snapshot))
+                        external = await self.db(partial(read, snapshot=None))
+                        jobs = await self.db(partial(self.store.jobs, flow, external.snapshot))
             except (TimeoutError, OSError, ConversationFailure) as exc:
                 error = error or (
                     exc.code
@@ -459,7 +477,8 @@ class JobHistory:
         if retry_latest:
             page.history_cursor = None
         page.retry_latest = retry_latest
-        await self.hydrate(flow, page, pointers, missing)
+        if jobs:
+            await self.hydrate(flow, page, pointers, missing)
         return page
 
     async def hydrate(
@@ -531,24 +550,12 @@ class JobHistory:
                     item.body = item.body[:2000]
         if page.error:
             page.previous_cursor = page.next_cursor = None
-        if page.error or missing or truncated:
-            previous = next(
-                (s for s in page.sources if s.source == "worker"),
-                SourceStatus(source="worker", status="available"),
-            )
-            page.sources = [s for s in page.sources if s.source != "worker"]
-            page.sources.append(
-                SourceStatus(
-                    source="worker",
-                    status="partial",
-                    reason=page.error or ("history_unavailable" if missing else previous.reason),
-                    last_success_at=previous.last_success_at,
-                    limitations=sorted(
-                        set(previous.limitations)
-                        | ({"worker_source_truncated"} if truncated else set())
-                    ),
-                )
-            )
+        page.sources = worker_coverage(
+            page.sources,
+            pending=page.history_pending,
+            error=page.error or ("history_unavailable" if missing else None),
+            truncated=truncated,
+        )
 
     async def versions(
         self,

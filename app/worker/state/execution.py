@@ -48,9 +48,25 @@ class ExecutionState:
         self.assignment: AssignmentArguments | None = None
         # Any issued token may be echoed much later in the agent's terminal output.
         self.push_tokens: set[SecretStr] = set()
-        self.history: JobHistoryRange | None = None
+        self._history: JobHistoryRange | None = None
         self.observed_session_id: str | None = None
         self.agent_usage: AgentUsage | None = None
+
+    @property
+    def history(self) -> JobHistoryRange | None:
+        return self._history
+
+    @history.setter
+    def history(self, interval: JobHistoryRange) -> None:
+        """Journal the session and native start before publishing the live locator."""
+        if self._history == interval:
+            return
+        record = self._required()
+        if record.state != "started":
+            raise ExecutionStateError("history requires a started execution")
+        record.history = interval
+        self._write(record)
+        self._history = interval
 
     def coding_vcs(self, attempt_id: int) -> VcsKind | None:
         with transaction(self.worker_root) as db:
@@ -195,7 +211,7 @@ class ExecutionState:
         )
         self._write(record)
         self.push_tokens = set()
-        self.history = None
+        self._history = None
         self.observed_session_id = None
         self.agent_usage = None
         self.assignment = assignment

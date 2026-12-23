@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from loguru import logger
 
+from app.contracts.conversation import session_backend
 from app.contracts.protocol.common import ExecutionIdentity, StopFence, result_header
 from app.contracts.protocol.execution import (
     AssignmentArguments,
@@ -33,6 +34,7 @@ from app.contracts.protocol.tools import (
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import JobState
+from app.worker.agents.base import HistorySource, history_boundary
 from app.worker.agents.process_identity import agent_exited, current_process, process_key
 from app.worker.errors import WorkerProtocolError
 from app.worker.execution.executor import WorkerExecutor
@@ -445,6 +447,14 @@ class WorkerExecution:
                         "stop blocked: executor cleanup was not confirmed"
                     ) from exc
             history = terminal_history(record.terminal) if record.terminal else self.state.history
+            if record.terminal is None and history is None and record.history:
+                # Only sample after the original process group has exited.
+                history = record.history
+                backend = session_backend(history.session_id)
+                agent = self.executor.code_agent
+                source = agent if agent.backend == backend else self.executor.allowed_agents.get(backend)
+                if isinstance(source, HistorySource):
+                    history.end = await history_boundary(source, history.session_id)
             receipt = ExecutionStopped(
                 history=history,
                 request_id=request.request_id,
