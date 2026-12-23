@@ -462,6 +462,7 @@ class ConsoleStore(Repository):
 
 
 class FileOwner(BaseModel):
+    snapshot: bool = False
     installation_id: int
     attempt_id: int
     binding: WorkspaceBinding

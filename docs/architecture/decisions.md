@@ -48,7 +48,7 @@
 
 **停止证据和结果决定能否交还目录。** [worker 回执处理](../../app/controler/workers/callbacks.py#L625-L656)调用 [`StopStore.confirm`](../../app/persistence/stops.py#L119-L178)。它核对原请求、worker、epoch、Flow、Job、token；首次确认还要匹配原绑定和工作区代次。进程退出的证据可先入库，有待应用结果或未确认的相关副作用则仍不完成确认。对已归档任务，[`try_archive` 调 `release_flow_execution`](../../app/persistence/flows.py#L394-L404)；[释放事务](../../app/persistence/flows.py#L356-L392)检查该代次槽位空闲、无未确认停止及悬而未决的执行或操作，才写 `released_at` 并把代次加一。绑定未释放时，[重新开工会被拒绝](../../app/controler/workflow/service.py#L191-L212)。见[归档无需等 worker](../../tests/test_merge.py#L141)、[未证明退出不可解锁](../../tests/test_archive_recovery.py#L128)和[续办走查](../feature-walkthroughs/continuation.md)。
 
-目录归属解决的是调度冲突，并不提供操作系统级的隔离。工作端使用限时、限仓库的推送授权，不接收 App 私钥；更新 skill 仓库使用独立的只读授权。Codex 和 Amp 当前拒绝受限的执行配置，运行者仍需用专用账户、容器或虚拟机保护控制端机密。不要把两项工作分配到不同路径就视为可以安全接入不互信的租户。详见[凭据注入](../../app/worker/workspace/credentials.py)、[执行权限](../../app/worker/agents/permissions.py)和[部署说明](../deployment/README.md)。
+目录归属解决的是调度冲突，并不提供操作系统级的隔离。工作端使用限时、限仓库的推送授权，不接收 App 私钥；更新 skill 仓库使用独立的只读授权。Codex 和 Amp 当前拒绝受限的执行配置，运行者仍需用专用账户、容器或虚拟机保护控制端机密。不要把两项工作分配到不同路径就视为可以安全接入不互信的租户。详见[凭据注入](../../app/worker/workspace/credentials.py)、[执行权限](../../app/worker/permissions.py)和[部署说明](../deployment/README.md)。
 
 **例：合并时 worker 已掉线。** 输入是属于当前交付的合并事件，原工作区还绑在失联机器上。控制端先按 PR 身份认领事件，再结束业务；它还能收到描述同一合并的另一份通知。上述归档测试检查到归档历史只有一条，记录合并归档的 Job 也只有一个，没有分配给 worker。重新读取原执行记录，绑定与处理前相同，仍有待确认的停止请求。换成原本就没有绑定的 Flow，同样能成功归档，但不会凭空产生一个要等待的执行器。两种输入在看板上都已经结束，只有前一种仍需追踪旧机器。
 

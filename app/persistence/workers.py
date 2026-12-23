@@ -19,6 +19,7 @@ from app.domain.models import (
     JobState,
     WorkerRecord,
     WorkerStatus,
+    WorkspaceBinding,
     WorkspaceInventory,
 )
 from app.domain.scheduling.resources import ResourceSnapshot
@@ -107,6 +108,18 @@ class WorkerStore(Repository):
     work here: unknown inference attempts are recovered and possibly-executed jobs get
     a recovery deadline. Assignments themselves belong to the assignment store.
     """
+
+    def released_workspaces(self, worker_id: str, epoch: str) -> list[WorkspaceBinding]:
+        """Only the previous, durably released generation of a currently idle slot qualifies."""
+        return self._db.all(
+            "SELECT e.workspace,e.flow_id,e.generation,w.repository FROM workers w "
+            "JOIN flow_executions e ON e.worker_id=w.worker_id AND e.workspace=w.workspace "
+            "AND e.generation+1=w.generation WHERE w.worker_id=%s AND w.inventory_epoch=%s "
+            "AND e.released_at IS NOT NULL AND w.current_job_id IS NULL AND NOT EXISTS "
+            "(SELECT 1 FROM flow_executions a WHERE a.worker_id=w.worker_id AND a.workspace=w.workspace "
+            "AND a.released_at IS NULL) ORDER BY e.workspace",
+            (worker_id, epoch), model=WorkspaceBinding,
+        )
 
     def issue_token(self, name: str | None) -> str:
         """Create an offline identity and return its only plaintext credential."""

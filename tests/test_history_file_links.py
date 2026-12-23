@@ -458,3 +458,24 @@ async def test_uploaded_history_and_refresh_use_real_registered_files(
                                 limit=50).items[-1].body == rewritten
         assert store.jobs.list_jobs(flow.id) == jobs_before
         assert len(agent.started) == 1
+
+
+async def test_absolute_checkout_link_requires_original_session(worker, tmp_path, monkeypatch):
+    # Absolute links in a transcript must not expose another managed checkout.
+    root = worker.settings.worker_root / "workspaces"
+    cwd = root / "current"
+    other = root / "other"
+    for directory in (cwd, other):
+        directory.mkdir(parents=True)
+        (directory / "report").write_text(directory.name)
+    text = f"[ok]({cwd}/report) [other]({other}/report)"
+    rollout(tmp_path / "codex", [message("assistant", text)], cwd=cwd)
+
+    async def register(path, backend, *, session_id=None):
+        assert session_id == SESSION
+        await worker._agents[backend].register_file(path, worker.files, session_id=session_id)
+        return LINK
+
+    monkeypatch.setattr(worker, "register_file", register)
+    page = await worker.read_history(HistoryQuery(session_id=SESSION, limit=1))
+    assert page.items[0].content.text == text.replace(f"{cwd}/report", LINK + "#name=report")

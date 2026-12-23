@@ -60,6 +60,7 @@ from app.contracts.protocol.messages import (
     ProtocolError,
     Register,
     Registered,
+    ReleasedWorkspaces,
     ServerMessageUnion,
     WorkerMessage,
     WorkerMessageUnion,
@@ -69,9 +70,9 @@ from app.contracts.protocol.tools import FlowToolResponse
 from app.contracts.protocol.workspace import ProvisionResult, RepositoryDemand, SyncSkills
 from app.contracts.validation import RejectedMessage
 from app.domain.inference_models import InferenceCapability
-from app.domain.models import WorkspaceInventory
+from app.domain.models import WorkspaceBinding, WorkspaceInventory
 from app.domain.scheduling.resources import MAX_OBSERVED_EXECUTIONS
-from app.worker.errors import WorkerProtocolError
+from app.worker.errors import VcsVerificationError, WorkerProtocolError
 from app.worker.resources import sample
 from app.worker.transport.inference import WorkerInferenceCallbacks
 from app.worker.workspace.workspaces import RepositoryProvisionError
@@ -121,6 +122,9 @@ class WorkerStateCallbacks:
         self.on_ready = on_ready
         self.inference = inference
         self.inference_callbacks = inference_callbacks
+        self._released: list[WorkspaceBinding] = []
+        self._cleaned: list[WorkspaceBinding] = []
+        self._cleanup: asyncio.Task[None] | None = None
         self._reporter: asyncio.Task[None] | None = None
         self.register: Register | None = None
         self.ready = False
@@ -265,6 +269,14 @@ class WorkerStateCallbacks:
             not isinstance(message, Registered) or not message.ready or message.recoveries
         ):
             raise WorkerProtocolError("expected ready registration without coding recovery")
+        if isinstance(message, ReleasedWorkspaces):
+            if not self.ready or not self.runtime.settings.execute:
+                raise WorkerProtocolError("workspace release outside registered session")
+            self._released.extend(message.bindings)
+            if message.complete:
+                if self._released != self._cleaned and (self._cleanup is None or self._cleanup.done()):
+                    self._cleanup = asyncio.create_task(self._reclaim(self._released))
+                self._released = []
         if isinstance(message, CancelJob):
             if not self.ready:
                 raise WorkerProtocolError("job cancellation requires completed registration")
@@ -588,6 +600,18 @@ class WorkerStateCallbacks:
         if messages:
             await self.session.send(*messages)
 
+    async def _reclaim(self, bindings: list[WorkspaceBinding]) -> None:
+        try:
+            excess = await self.runtime.workspaces.reclaim(
+                bindings, self.runtime.settings.worker_workspace_budget_bytes, self.runtime.workspace_idle,
+            )
+            if all(self.runtime.workspace_idle(binding.workspace) for binding in bindings):
+                self._cleaned = bindings
+            if excess:
+                logger.warning("Workspace budget exceeded by {} bytes after artifact cleanup", excess)
+        except (OSError, VcsVerificationError):
+            logger.warning("Workspace cleanup skipped after storage verification failure")
+
     async def _report_resources(self) -> None:
         while self.ready:
             await asyncio.sleep(RESOURCE_REPORT_INTERVAL)
@@ -598,15 +622,19 @@ class WorkerStateCallbacks:
                 if (lease := execution.lease()) is not None and lease.job_id in self._authorized
             ]
             resources = await asyncio.to_thread(sample, self.runtime.settings.worker_root)
-            if resources is None or not self.ready:
+            if not self.ready:
                 continue
             await self.session.send(Inventory(
                 **message_header(self.session.epoch), control="inventory", payload=[],
                 inventory=[], recoveries=[], inventory_complete=True,
-                resources=resources.model_copy(update={"observed_executions": observed[:MAX_OBSERVED_EXECUTIONS]}),
+                resources=resources.model_copy(update={"observed_executions": observed[:MAX_OBSERVED_EXECUTIONS]})
+                if resources else None,
             ))
 
     async def aclose(self) -> None:
+        if self._cleanup:
+            self._cleanup.cancel()
+            await asyncio.gather(self._cleanup, return_exceptions=True)
         if self._reporter:
             self._reporter.cancel()
             await asyncio.gather(self._reporter, return_exceptions=True)

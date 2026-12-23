@@ -22,7 +22,7 @@ from app.worker.agents.codex.history import CodexHistory
 from app.worker.agents.codex.rollout import CodexRollouts
 from app.worker.agents.codex.usage import read_usage
 from app.worker.agents.model_catalog import read_model_catalog
-from app.worker.agents.permissions import FULL_ACCESS, PermissionProfile
+from app.worker.permissions import FULL_ACCESS, PermissionProfile
 from app.worker.transfer import WorkerFileService, resolve_session_file
 from app.worker.workspace.credentials import (
     agent_environment,
@@ -109,7 +109,7 @@ class CodexAgent(CliCodingAgent):
         self, source: Path | str, files: WorkerFileService, *, session_id: str | None = None,
     ) -> str:
         """Resolve relative links against the Codex session before registering the file identity."""
-        if session_id is not None and isinstance(source, Path) and not source.is_absolute():
+        if session_id is not None and isinstance(source, Path):
             try:
                 root = await asyncio.to_thread(self._history.working_directory, session_id)
             except FileNotFoundError:

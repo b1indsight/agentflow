@@ -18,7 +18,7 @@ from app.contracts.protocol.execution import AgentUsage
 from app.domain.inference_models import InferenceMessage
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
-from app.worker.agents.permissions import (
+from app.worker.permissions import (
     FULL_ACCESS,
     PermissionProfile,
     require_supported_permissions,

@@ -120,7 +120,7 @@ class AgyAgent(CliCodingAgent):
     async def register_file(
         self, source: Path | str, files: WorkerFileService, *, session_id: str | None = None,
     ) -> str:
-        if session_id and isinstance(source, Path) and not source.is_absolute():
+        if session_id and isinstance(source, Path):
             root = await asyncio.to_thread(agy_working_directory, session_id)
             source = await asyncio.to_thread(resolve_session_file, root, source)
         return await super().register_file(source, files, session_id=session_id)

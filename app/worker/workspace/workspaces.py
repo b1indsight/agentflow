@@ -30,12 +30,14 @@ from app.worker.state.database import (
     sync_directory,
     transaction,
 )
+from app.worker.workspace import artifacts
 from app.worker.workspace.credentials import validate_repository
 from app.worker.workspace.skill import SkillService
 from app.worker.workspace.vcs import (
     VcsVerificationError,
     ensure_seed,
     filesystem_operation,
+    ignored_files,
     require_repository,
     verify_checkout,
 )
@@ -321,7 +323,43 @@ class RepositoryWorkspaces:
         await filesystem_operation(shutil.rmtree, path)
         self._save(self._owned(binding).model_copy(update={"directory_identity": None}))
 
-    async def file_operation[T](self, binding: WorkspaceBinding, operation: Callable[[int], T],
+    async def reclaim(self, released: list[WorkspaceBinding], budget: int,
+                      idle: Callable[[str], bool]) -> int:
+        """Recheck local ownership under the preparation lock before each destructive operation."""
+        allowed = set(released)
+        candidates: list[artifacts.Artifact] = []
+        used = 0
+        for workspace in self._load()[1].values():
+            if not workspace.registered:
+                continue
+            async with self._repository_locks[workspace.repository]:
+                directory = self._directory(workspace)
+                binding = workspace.binding if workspace.flow_id and not workspace.preparing else None
+                ignored: set[Path] = set()
+                if binding and binding in allowed and idle(binding.workspace):
+                    self._ready(binding)
+                    ignored = await ignored_files(directory)
+                size, found = await filesystem_operation(artifacts.scan, self.root, directory, binding, ignored)
+                used += size
+                candidates.extend(found)
+
+        for item in sorted(candidates, key=artifacts.Artifact.order):
+            if used <= budget:
+                break
+            async with self._repository_locks[item.binding.repository]:
+                try:
+                    _, directory = self._ready(item.binding)
+                    ignored = await ignored_files(directory, item.directory)
+                    if not idle(item.binding.workspace) or any(item.directory / name not in ignored for name in item.files):
+                        continue
+                    used -= await filesystem_operation(
+                        artifacts.remove, directory, self._opened_directories[directory], item,
+                    )
+                except (FileNotFoundError, WorkspaceOwnershipError):
+                    continue
+        return max(0, used - budget)
+
+    async def file_operation[T](self, binding: WorkspaceBinding, operation: Callable[[int, Path], T],
                                 *, active: Callable[[], bool] | None = None) -> T:
         """Fence checkout reuse until even a cancelled filesystem operation has finished."""
         async with self._repository_locks[binding.repository]:
@@ -333,7 +371,7 @@ class RepositoryWorkspaces:
                 stat = os.fstat(fd)
                 if (stat.st_dev, stat.st_ino) != self._opened_directories[path]:
                     raise WorkspaceOwnershipError("workspace", "workspace directory changed")
-                return await filesystem_operation(operation, fd)
+                return await filesystem_operation(operation, fd, path)
             finally:
                 os.close(fd)
 

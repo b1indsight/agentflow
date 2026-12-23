@@ -86,11 +86,11 @@ from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.history_links import link_history
 from app.worker.agents.model_catalog import CatalogUnavailable
-from app.worker.agents.permissions import FULL_ACCESS
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.health import HealthFile
+from app.worker.permissions import FULL_ACCESS
 from app.worker.state.database import WORKER_ID, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.transfer import WorkerFileService, WorkspaceAccess
@@ -385,18 +385,24 @@ class WorkerRuntime:
             )
         except WorkspaceOwnershipError as error:
             raise WorkerProtocolError("assignment workspace is unavailable or has a stale generation") from error
-        for other in self.executions.values():
-            record = other.state.load()
-            if (other is not execution and record is not None
-                    and record.workspace is not None
-                    and record.workspace.workspace == workspace.id
-                    and other.may_modify_workspace()):
-                raise WorkerProtocolError("workspace has another live or unknown execution")
+        if not self.workspace_idle(workspace.id, excluding=execution):
+            raise WorkerProtocolError("workspace has another live or unknown execution")
         if execution is None:
             execution = self._create_execution(assignment.flow_id)
         execution.receive(assignment)
         self.executions[assignment.flow_id] = execution
         return execution
+
+    def workspace_idle(self, workspace_id: str, *, excluding: WorkerExecution | None = None) -> bool:
+        """Use the same process fence for slot handover and artifact cleanup."""
+        for other in self.executions.values():
+            if other is excluding:
+                continue
+            record = other.state.load()
+            if (record and record.workspace and record.workspace.workspace == workspace_id
+                    and other.may_modify_workspace()):
+                return False
+        return True
 
     async def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Page native history first, then register destinations only in its outbound copy."""
@@ -584,7 +590,7 @@ class WorkerRuntime:
 
     async def _publish_history(self, page: HistoryPage, backend: str, session_id: str, deadline: float) -> HistoryPage:
         async def register(path: Path | str, owner: str) -> str:
-            if isinstance(path, Path) and not path.is_absolute():
+            if isinstance(path, Path) and await asyncio.to_thread(self.files.requires_session, path):
                 return await self.register_file(path, owner, session_id=session_id)
             return await self.register_file(path, owner)
 

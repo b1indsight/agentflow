@@ -646,3 +646,16 @@ def _git_args(*args: str) -> tuple[str, ...]:
         "protocol.ext.allow=never",
         *args,
     )
+
+
+async def ignored_files(directory: Path, relative: Path = Path(".")) -> set[Path]:
+    """Only ignored untracked paths in the local Git index can be generated artifacts."""
+    if not (directory / ".git").exists():
+        return set()
+    code, output, _ = await _run(
+        *_git_args("--literal-pathspecs", "ls-files", "--others", "--ignored", "--exclude-standard",
+                   "-z", "--", str(relative)), cwd=directory,
+    )
+    if code or "\ufffd" in output:
+        raise VcsVerificationError("workspace", "cannot verify ignored files")
+    return {Path(name) for name in output.split("\0") if name}
