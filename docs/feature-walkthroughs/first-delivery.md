@@ -8,6 +8,8 @@
 
 ## 判断首次启动卡在哪里
 
+有启动依赖时，先等上游成功并通过基线验证。提交“在 Linux x86_64 上使用 CUDA 训练，至少需要 12 GiB 显存”。当集群具备推理和资源上报能力时，`assessing_resources` 表示还在评估。查看 `scheduling.tier`、`degraded` 和 `scores`。如果只有 macOS 机器和单卡空闲 4 GiB 的 Linux 机器，Flow 应等待。让 Linux 机器释放到 16 GiB，下一次上报后即可领取。其他独立 Flow 不必等待它。若任务来自 Issue，评估开始后编辑正文，确认 ASK 和编码仍使用评估时的内容。见[多机调度测试](../../tests/test_resource_placement.py)。
+
 创建后查看 Flow 详情或 `search_flows`。有 `start_wait` 时先核对上游和基线。放行后，`scheduling.state` 为 `ready` 表示有可领取的工作区，`waiting` 表示暂时等待，`unschedulable` 表示需要恢复或修改配置。没有待调度作业时该字段为空。按[双仓库示例](../plan/worker-concurrency-and-workspace-quotas.md)验证一个仓库满额时另一个仍可执行。见[领取测试](../../tests/test_workspace_claims.py)。
 
 按[跨仓库示例](../plan/worker-wide-execution-limit.md#验收示例)在一台 Worker 上为 6 个仓库各准备 2 个目录。默认配置下，保持前 5 个仓库的 10 个 Job 运行，第 6 个仓库的首项应显示 `waiting / worker_full`。让一个 Job 结束本轮，下一轮调度即可领取第 11 项。见[跨仓库领取测试](../../tests/test_workspace_claims.py)。

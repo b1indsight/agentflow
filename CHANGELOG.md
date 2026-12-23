@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Flow 首次分配工作区前可通过现有推理通道评估需求，按 Worker 平台和当前 CPU、内存、磁盘及 GPU 余量调度。
+
 - GitHub 同步服务迁入 `app.controler.github_sync`，资源模型迁入 `app.github.models`。公共资源仍从 `app.github` 导入，调度任务名与数据库结构保持不变。
 
 - Webhook、远端对账和控制台共用评论与评审的核心字段，操作授权仍由原始投递提供。

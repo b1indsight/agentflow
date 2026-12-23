@@ -197,6 +197,9 @@ class StartWait(ConsoleModel):
 
 
 class Scheduling(ConsoleModel):
+    degraded: bool | None = Field(default=None, exclude_if=lambda v: v is None)
+    tier: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    scores: list[float] | None = Field(default=None, exclude_if=lambda v: v is None)
     state: Literal["ready", "waiting", "unschedulable"]
     reason: str | None = None
 

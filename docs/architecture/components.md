@@ -11,7 +11,7 @@
 | 分支已经推送 | [Flow 工具](../../app/controler/workers/flow/service.py)与[结果应用](../../app/controler/workflow/results.py) | 远端 SHA、调用回执、交付版本 |
 | GitHub 已有 PR | [交付生命周期](../../app/controler/workflow/lifecycle.py)与[评审循环](review-loop.md) | PR 号、当前提交、反馈版本 |
 
-[AssignmentStore.scheduling_status](../../app/persistence/assignments.py) 按一批 Flow ID 查询当前排队 Job、观测时间和各候选 Worker 的工作区容量。Controller 内部可用它区分目录不足、已有绑定、执行占用与后端不匹配。ConsoleStore 只向详情和搜索返回 `scheduling.state` 和 `scheduling.reason`。该查询不预留目录，领取时仍在锁内检查。
+[AssignmentStore.scheduling_status](../../app/persistence/assignments.py) 按一批 Flow ID 查询当前排队 Job、观测时间和各候选 Worker 的工作区容量。Controller 内部可用它区分目录不足、已有绑定、执行占用与后端不匹配。ConsoleStore 向详情和搜索返回 `scheduling.state` 和 `scheduling.reason`，有资源评估时还返回等级、降级标记和匿名候选分数。该查询不预留目录，领取时仍在锁内检查。
 
 [WorkerRegistration](../../app/controler/workers/registration.py) 将注册消息中的 `execution_limit` 交给 WorkerStore 按连接更新。AssignmentStore 在同一领取事务内锁定 Worker，检查所有仓库的执行占用，再为新任务或续办占用目录。诊断用相同口径提供整机 `execution_used` 和 `execution_limit`，保留目标仓库的 `executing`。只有其他领取条件都满足时才报告 `worker_full`。有其他合格 Worker 可领时仍为 ready。
 
@@ -243,3 +243,9 @@ Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.
 [Controller 扫描](../../app/controler/workflow/blocks.py)在启动、调度变更和周期补扫时读取 [AssignmentStore](../../app/persistence/assignments.py) 的资格和空闲绑定证据。只有未绑定的首次任务才会因其他 Flow 的绑定丧失全部分配路径。剔除有出路的任务后，剩余占用者必须各自显式等待集合内的结果。等待时间只用于展示。Controller 只传递受阻任务、闭环证据和容量未知的任务集合。WaitStore 统一判断派发身份、报警延续与解除，在同一事务应用锁后复核的变更，更新报警、活动和控制台版本，资源明细仅随所有者详情返回。检测不提交执行指令。
 
 工作区 Job 领取时清除该 Attempt 的旧等待声明，声明顺序以执行为准。每轮剔除任务时按 Worker 和仓库索引目录，缩容后仍检查全部保留绑定。先无锁探测，只有可能发生变化才按 Worker、Flow、Job 顺序加锁复核。启动时沿用 Worker 恢复宽限期，沿仍有效的原等待链传递清单未齐的影响，相关 Worker 分批恢复时保留报警身份。清单就绪或宽限到期后重新判断。升级旧库时对照同一 Flow 的活动版本，清除缺少结果证据或结果之后又领取工作区任务的声明。
+
+## 首次工作区选择
+
+启动依赖放行、INITIAL 入队后，[PlacementService](../../app/controler/workflow/placement.py) 在推理前读取 Issue 标题和正文，冻结输入并复用 JobInference。读取失败由准备阶段的重试策略判定，永久错误或预算耗尽时通过控制端结果收件箱结算。初始化后 ASK 和首次编码使用同一份快照。推理走独立槽，等待结果时不占编码工作区。没有在线 JSON 推理能力时使用中档，纯旧版集群沿用原领取顺序。推理失败也按中档降级，无法保证识别自然语言中的约束。已绑定的 ASK、编码和续跑不重新选机。
+
+[采集器](../../app/worker/resources.py) 通过 Register 和空闲期也会发送的 Inventory 上报执行环境。先升级控制端，再升级 Worker。WorkerStore 按连接代次更新快照。[领域策略](../../app/domain/resources.py) 用 45 秒内的余量过滤显式最低值，再按等级目标打分。AssignmentStore 复用调度状态查询筛选当前能领取的机器，在 Worker、Flow 和 Job 锁内复查排名并记录分数。采样间隔内扣除首次绑定后仍在执行的任务预算。该预算不限制进程实际使用量。

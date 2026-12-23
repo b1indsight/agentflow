@@ -33,6 +33,10 @@ from tests.worker_storage import journal_json, prepare_workspace
 
 
 class ControlledWorker(WorkerRuntime):
+    def inference_capability(self) -> None:
+        """The controlled executor only services workspace jobs."""
+        return
+
     def __init__(self, root: Path, limit: int) -> None:
         super().__init__(worker_settings(
             root, worker_id="worker-a", worker_token="test", worker_repo_workspace_limit=limit,

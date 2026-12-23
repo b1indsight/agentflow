@@ -24,6 +24,7 @@ dependencies = [
     "mdit-py-plugins>=0.6,<0.7",
     "pyyaml>=6",
     "ijson>=3.3,<4",
+    "psutil>=6",
 ]
 
 [project.scripts]

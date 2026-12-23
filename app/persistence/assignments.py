@@ -6,7 +6,7 @@ import hashlib
 from collections.abc import Iterator
 from collections.abc import Set as AbstractSet
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
@@ -45,10 +45,12 @@ from app.domain.models import (
 from app.domain.recovery_policy import (
     RECOVERY_BLOCKED,
     JobRecoveryFacts,
+    PreparationRetry,
     RecoveryAction,
     decide_job_recovery,
     decide_preparation_retry,
 )
+from app.domain.resources import DEFAULT_DEMAND, ResourceSnapshot, SchedulingDemand, resource_fit
 from app.persistence.database import (
     LIVE_FLOW_SQL,
     Database,
@@ -125,17 +127,33 @@ _EXECUTION_USED = """(
       AND active.current_job_id IS NOT NULL
 )"""
 
+# Legacy fleets and installations without a JSON inference lane can claim immediately.
+_NEEDS_ASSESSMENT = """
+j.kind='initial' AND j.demand IS NULL AND (j.assessment IS NOT NULL OR (
+    EXISTS (SELECT FROM workers WHERE repository IS NULL AND execute
+            AND resources IS NOT NULL AND status IN ('online','busy'))
+    AND EXISTS (SELECT FROM workers WHERE repository IS NULL AND NOT draining
+            AND status IN ('online','busy') AND inference->'formats' ? 'json')
+))
+"""
+
 # Keep one row per queued Flow and candidate Worker, including the no-worker case.
 _SCHEDULING_SQL = f"""
 WITH pending AS (
-    SELECT j.flow_id,j.id AS job_id,j.kind,j.created_at,f.repo,a.coding_agent, {_JOB_WAIT} AS job_wait
+    SELECT j.flow_id,j.id AS job_id,j.kind,j.demand,j.assessment->>'degraded' AS degraded,
+           ({_NEEDS_ASSESSMENT}) AS assessing,j.created_at,f.repo,a.coding_agent, {_JOB_WAIT} AS job_wait
     FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id
     WHERE j.flow_id=ANY(%s) AND j.state='queued' AND {_PENDING_JOB}
 ), next_job AS (
     SELECT DISTINCT ON (flow_id) * FROM pending
     ORDER BY flow_id,(job_wait IS NOT NULL),created_at,job_id
 )
-SELECT a.flow_id,a.job_id,a.job_wait,owner.worker_id,owner.status AS connection,
+SELECT a.flow_id,a.job_id,a.job_wait,a.demand,a.degraded,a.assessing,owner.resources,owner.resources_at,
+       ARRAY(SELECT initial.demand FROM workers busy JOIN jobs active ON active.id=busy.current_job_id
+             JOIN jobs initial ON initial.attempt_id=active.attempt_id AND initial.kind='initial'
+             WHERE busy.worker_id=owner.worker_id AND initial.assigned_worker_id=owner.worker_id
+               AND initial.placed_at>owner.resources_at) AS reservations,
+       owner.worker_id,owner.status AS connection,
        owner.inventory_epoch IS NOT DISTINCT FROM owner.connection_epoch AS inventory_ready,
        owner.repo_workspace_limit AS repo_limit, bound.flow_id IS NOT NULL AS bound,
        owner.execute AND ({_AGENT_ALLOWED}) AND
@@ -176,6 +194,8 @@ class WorkerCapacity:
     executing: int
     available: int
     binding_matches: bool
+    resource_reason: str | None = None
+    score: float | None = None
 
     @property
     def quota_bound(self) -> bool:
@@ -194,6 +214,8 @@ class WorkerCapacity:
                 return "binding_mismatch"
             if not self.available:
                 return "workspace_busy"
+        elif self.resource_reason:
+            return self.resource_reason
         elif self.quota_bound:
             return "repo_full"
         elif not self.available:
@@ -208,16 +230,43 @@ class SchedulingStatus:
     observed_at: datetime
     job_wait: str | None
     candidates: list[WorkerCapacity]
+    tier: str | None = None
+    degraded: bool = False
+
+    def permits(self, worker_id: str) -> WorkerCapacity | None:
+        if self.job_wait:
+            return None
+        winner = self.winner()
+        if winner:
+            return winner if winner.worker_id == worker_id else None
+        return next((w for w in self.candidates if w.worker_id == worker_id and not w.reason), None)
+
+    def winner(self) -> WorkerCapacity | None:
+        ready = [w for w in self.candidates if w.reason is None]
+        if not any(w.score is not None for w in ready):
+            return None
+        return min(ready, key=lambda w: (-(w.score or 0), w.execution_used / w.execution_limit, w.worker_id))
 
     @property
     def summary(self) -> Scheduling:
-        """Expose only the best path, never another tenant's Worker or capacity details."""
+        result = self._summary()
+        if self.tier:
+            scores = [w.score for w in self.candidates if w.score is not None and w.reason is None]
+            return result.model_copy(update={
+                "tier": self.tier, "degraded": self.degraded, "scores": sorted(scores, reverse=True),
+            })
+        return result
+
+    def _summary(self) -> Scheduling:
+        """Select the closest path to readiness without exposing worker identities."""
         if self.job_wait:
             return Scheduling(state="waiting", reason=self.job_wait)
         reasons = {worker.reason for worker in self.candidates}
         if None in reasons:
             return Scheduling(state="ready")
-        for reason in ("worker_full", "workspace_busy", "provisioning", "repo_full", "inventory_pending", "worker_offline"):
+        for reason in ("worker_full", "workspace_busy", "provisioning", "repo_full", "inventory_pending", "worker_offline",
+                       "cpu_insufficient", "ram_insufficient", "disk_insufficient", "vram_insufficient",
+                       "resources_unknown", "gpu_unavailable", "platform_mismatch"):
             if reason in reasons:
                 return Scheduling(state="waiting", reason=reason)
         reason = "binding_mismatch" if "binding_mismatch" in reasons else "no_eligible_worker"
@@ -246,6 +295,64 @@ class AssignmentStore(Repository):
     the slot's exact current claim. Locks are taken worker -> Flow -> job.
     """
 
+    def _record_preparation_retry(
+        self, current: Job, error: GitHubError | None, max_failures: int, window_seconds: float,
+    ) -> PreparationRetry:
+        retry = decide_preparation_retry(
+            current, error, now=self._db.now(), max_failures=max_failures, window_seconds=window_seconds,
+        )
+        self._db.exec(
+            "UPDATE jobs SET prepare_failures=%s,prepare_first_failed_at=%s,prepare_next_at=%s,"
+            " prepare_last_error=%s,last_error=%s WHERE id=%s",
+            (retry.failures, retry.first_failed_at, retry.next_at, retry.cause, retry.reason, current.id),
+        )
+        return retry
+
+    def defer_assessment(
+        self, initial: Job, error: GitHubError | None, *, max_failures: int, window_seconds: float,
+    ) -> None:
+        """Fence a failed pre-placement read and publish terminal errors to result recovery."""
+        with self._db.transaction() as tx:
+            flow = tx.lock_workflow(initial.required_flow_id)
+            current = tx.lock_job(initial.id)
+            assignments = AssignmentStore(tx)
+            if (current is None or current.kind is not JobKind.INITIAL
+                    or current.state is not JobState.QUEUED or current.assessment is not None
+                    or current.prepare_failures != initial.prepare_failures
+                    or not assignments._accepts_assignment(current, flow)):
+                return
+            retry = assignments._record_preparation_retry(current, error, max_failures, window_seconds)
+            if retry.next_at is None:
+                # Result application owns failure effects. Enter its inbox atomically without a slot.
+                tx.exec("UPDATE jobs SET state='running' WHERE id=%s", (current.id,))
+                terminal = Failed(job_id=current.id, assignment_token="control", error=retry.reason)
+                JobStore(tx).record_control_result(current, terminal, retry.reason)
+
+    def freeze_assessment(self, initial: Job, content: str) -> bool:
+        return self._db.exec(
+            "UPDATE jobs SET assessment=%s,prepare_failures=0,prepare_first_failed_at=NULL,"
+            " prepare_next_at=NULL,prepare_last_error=NULL,last_error=NULL"
+            " WHERE id=%s AND prepare_failures=%s AND state='queued' AND kind='initial'"
+            " AND assessment IS NULL AND demand IS NULL AND " + _ASSIGNMENT_FLOW,
+            (Jsonb({"content": content}), initial.id, initial.prepare_failures),
+        ) == 1
+
+    def finish_assessment(self, job_id: int, demand: SchedulingDemand, *, degraded: bool) -> None:
+        self._db.exec(
+            "UPDATE jobs SET demand=%s, assessment=COALESCE(assessment,'{}'::jsonb) || %s WHERE id=%s AND state='queued'"
+            " AND kind='initial' AND demand IS NULL AND " + _ASSIGNMENT_FLOW,
+            (Jsonb(demand.model_dump()), Jsonb({"degraded": degraded}), job_id),
+        )
+
+    def pending_assessments(self) -> list[Job]:
+        return self._db.all(f"""
+            SELECT j.* FROM jobs j
+            JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id
+            WHERE j.kind='initial' AND j.state='queued' AND {_PENDING_JOB}
+              AND NOT EXISTS (SELECT FROM flow_executions b WHERE b.flow_id=f.id AND b.released_at IS NULL)
+              AND {_NEEDS_ASSESSMENT} AND ({_JOB_WAIT}) IS NULL ORDER BY j.id
+        """, (self._db.now(),), model=Job)
+
     def scheduling_status(self, flow_ids: list[int]) -> dict[int, SchedulingStatus]:
         """Diagnose queued work in one statement without acquiring dispatch locks."""
         if not flow_ids:
@@ -256,7 +363,27 @@ class AssignmentStore(Repository):
         for row in rows:
             flow_id, job_id = row.pop("flow_id"), row.pop("job_id")
             wait = row.pop("job_wait")
-            status = statuses.setdefault(flow_id, SchedulingStatus(flow_id, job_id, now, wait, []))
+            snapshot = row.pop("resources")
+            received = row.pop("resources_at")
+            reservations = row.pop("reservations")
+            demand = row.pop("demand")
+            assessing = row.pop("assessing")
+            degraded = row.pop("degraded") == "true" or demand is None
+            tier = None
+            if not row["bound"]:
+                if assessing:
+                    wait = wait or "assessing_resources"
+                elif demand or snapshot:
+                    requirement = SchedulingDemand.model_validate(demand) if demand else DEFAULT_DEMAND
+                    tier = requirement.tier
+                    score, reason = resource_fit(
+                        requirement, ResourceSnapshot.model_validate(snapshot) if snapshot else None,
+                        received, now, [SchedulingDemand.model_validate(r) if r else DEFAULT_DEMAND for r in reservations],
+                    )
+                    row.update(score=score if snapshot else None, resource_reason=reason)
+            status = statuses.setdefault(flow_id, SchedulingStatus(flow_id, job_id, now, wait, [], tier, degraded))
+            if tier and status.tier is None:
+                status = statuses[flow_id] = replace(status, tier=tier)
             if row["worker_id"] is not None:
                 status.candidates.append(WorkerCapacity(**row))
         return statuses
@@ -385,9 +512,18 @@ class AssignmentStore(Repository):
             " WHERE active.worker_id=owner.worker_id AND active.released_at IS NULL"
             " AND owned.repo=f.repo)<owner.repo_workspace_limit))" + _ELIGIBLE_JOB
         )
-        for candidate in self._db.all(
+        candidates = self._db.all(
             selection + " ORDER BY j.created_at,j.id,slot.workspace", (worker_id, connection_epoch, now),
-        ):
+        )
+        # A losing poll must not lock every Flow and every slot in the queue.
+        unbound = {c["flow_id"] for c in candidates if c["bound_flow"] is None}
+        eligible = {
+            flow_id for flow_id, status in self.scheduling_status(list(unbound)).items()
+            if status.permits(worker_id)
+        }
+        for candidate in candidates:
+            if candidate["bound_flow"] is None and candidate["flow_id"] not in eligible:
+                continue
             # Lock Flow explicitly before job, and re-evaluate after any competing claim.
             flow = self._db.one(
                 "SELECT * FROM flows WHERE id=%s FOR NO KEY UPDATE SKIP LOCKED",
@@ -402,16 +538,24 @@ class AssignmentStore(Repository):
             if row is None:
                 continue
             job = required(self._db.lock_job(row["id"]))
-            if row["bound_flow"] is None and not self._db.exists(
-                # Older databases require a value for the unused repo_identity column.
-                "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,repo_identity)"
-                " VALUES (%s,%s,%s,%s,%s,'') ON CONFLICT(flow_id) DO UPDATE SET"
-                " worker_id=EXCLUDED.worker_id,workspace=EXCLUDED.workspace,generation=EXCLUDED.generation,"
-                " bound_at=EXCLUDED.bound_at,released_at=NULL"
-                " WHERE flow_executions.released_at IS NOT NULL RETURNING flow_id",
-                (row["flow_id"], worker_id, row["workspace"], row["generation"], now),
-            ):
-                continue
+            if row["bound_flow"] is None:
+                status = self.scheduling_status([flow.id]).get(flow.id)
+                if status is None or status.job_id != job.id or not (current := status.permits(worker_id)):
+                    continue
+                if not self._db.exists(
+                    # Older databases require a value for the unused repo_identity column.
+                    "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,repo_identity)"
+                    " VALUES (%s,%s,%s,%s,%s,'') ON CONFLICT(flow_id) DO UPDATE SET"
+                    " worker_id=EXCLUDED.worker_id,workspace=EXCLUDED.workspace,generation=EXCLUDED.generation,"
+                    " bound_at=EXCLUDED.bound_at,released_at=NULL"
+                    " WHERE flow_executions.released_at IS NOT NULL RETURNING flow_id",
+                    (row["flow_id"], worker_id, row["workspace"], row["generation"], now),
+                ):
+                    continue
+                self._db.exec(
+                    "UPDATE jobs SET resource_score=%s,placed_at=%s WHERE id=%s",
+                    (current.score, now, job.id),
+                )
             if row["pin_agent"] is not None:
                 self._db.exec(
                     "UPDATE attempts SET coding_agent=%s,updated_at=%s WHERE id=%s AND coding_agent IS NULL",
@@ -822,14 +966,7 @@ class AssignmentStore(Repository):
             flow, current = locked
             if not assignments._accepts_assignment(current, flow):
                 return JobState.DONE
-            retry = decide_preparation_retry(
-                current, error, now=tx.now(), max_failures=max_failures, window_seconds=window_seconds,
-            )
-            tx.exec(
-                "UPDATE jobs SET prepare_failures=%s,prepare_first_failed_at=%s,prepare_next_at=%s,"
-                " prepare_last_error=%s,last_error=%s WHERE id=%s",
-                (retry.failures, retry.first_failed_at, retry.next_at, retry.cause, retry.reason, job_id),
-            )
+            retry = assignments._record_preparation_retry(current, error, max_failures, window_seconds)
             if retry.next_at is None:
                 terminal = Failed(job_id=job_id, assignment_token=token, error=retry.reason)
                 JobStore(tx).record_control_result(current, terminal, retry.reason)

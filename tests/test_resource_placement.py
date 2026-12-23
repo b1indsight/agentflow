@@ -1,0 +1,201 @@
+"""First-start scheduling across independent polling connections."""
+
+from datetime import timedelta
+
+import pytest
+
+from app.contracts.protocol.execution import WorkspaceInitResult
+from app.controler.config import ServerSettings
+from app.controler.workflow.inference import JobInference
+from app.controler.workflow.placement import PlacementService
+from app.domain.inference_models import InferenceCapability, InferenceOutput
+from app.domain.models import JobState
+from app.domain.resources import GPU, GiB, ResourceSnapshot
+from app.github import GitHubError, GitHubErrorKind, Issue
+from tests.github import RecordingGitHub
+from tests.test_coordinator import apply_result, coordinator, finish_naming_and_claim
+from tests.test_remote_e2e import remote_connection
+from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414 -- fixture re-export
+from tests.test_workspace_claims import connect, provision
+from tests.test_workspace_dispatch import wait_until
+from tests.worker_fixtures import StubInference
+from tests.workspace_fixtures import report_settled
+
+
+def machine(vram, cores=8, os="linux"):
+    return ResourceSnapshot(
+        os=os,
+        arch="x86_64",
+        available_cores=cores,
+        available_ram_bytes=16 * GiB,
+        free_disk_bytes=40 * GiB,
+        gpus=[GPU(backend="cuda", free_vram_bytes=vram * GiB)],
+    )
+
+
+@pytest.mark.parametrize("recover", [False, True])
+async def test_first_start_waits_for_inference_and_matching_device(
+    store, service, monkeypatch, recover
+):
+    flow = service.create_flow("owner/repo", None, 42, task_content="Linux x86_64 CUDA 12 GiB")
+    for worker, sample in [("a", machine(24, os="macos")), ("b", machine(14)), ("c", machine(4))]:
+        connect(store, worker)
+        provision(store, worker)
+        store.workers.report_resources(worker, "epoch", sample)
+    store.workers.worker_ready("b", "epoch", InferenceCapability(adapter_version="mock"))
+    placement = PlacementService(
+        store.database, RecordingGitHub(), ServerSettings(database_url="test")
+    )
+    claim = store.assignments.assign_job
+    assert claim("a", "early", "epoch") is None
+    await placement.scan()
+    await placement.scan()
+    assert store.database.scalar("SELECT count(*) FROM jobs WHERE kind='inference'") == 1
+    assert claim("b", "pending", "epoch") is None
+    assert store.flows.get_flow_execution(flow.id) is None
+
+    async def infer(self, task):
+        return InferenceOutput(
+            request_id=task.request_id,
+            request_digest=task.digest,
+            adapter_version="mock",
+            text='{"tier":"large","evidence":["Linux x86_64 CUDA 12 GiB"],"hard_constraints":'
+            '{"os":"linux","arch":"x86_64","gpu_backend":"cuda","min_vram_bytes":12884901888}}',
+        )
+
+    monkeypatch.setattr(JobInference, "infer", infer)
+    await placement.scan()
+    assert claim("a", "wrong-platform", "epoch") is None
+    assert claim("c", "too-small", "epoch") is None
+    if recover:
+        now = store.database.now()
+        monkeypatch.setattr(store.database, "_clock", lambda: now + timedelta(seconds=46))
+        assert claim("b", "expired", "epoch") is None
+        assert (
+            store.assignments.scheduling_status([flow.id])[flow.id].summary.reason
+            == "resources_unknown"
+        )
+        store.workers.report_resources("b", "epoch", machine(4))
+        store.workers.report_resources("c", "epoch", machine(4))
+        store.workers.report_resources("c", "old", machine(24))
+        assert claim("c", "stale", "epoch") is None
+        assert (
+            store.assignments.scheduling_status([flow.id])[flow.id].summary.reason
+            == "vram_insufficient"
+        )
+        store.workers.report_resources("c", "epoch", machine(16))
+    assert claim("c" if recover else "b", "token", "epoch").flow_id == flow.id
+
+
+@pytest.mark.parametrize("first", ["a", "b"])
+def test_available_capacity_beats_poll_order(store, service, first):
+    flow = service.create_flow("owner/repo", None, 42, task_content="build")
+    second = "b" if first == "a" else "a"
+    for worker, cores in [(first, 1), (second, 8)]:
+        connect(store, worker)
+        provision(store, worker)
+        store.workers.report_resources(worker, "epoch", machine(0, cores))
+    assert store.assignments.assign_job(first, "early", "epoch") is None
+    assert store.assignments.assign_job(second, "token", "epoch").flow_id == flow.id
+
+
+@pytest.mark.parametrize("valid", [True, False])
+async def test_wire_assessment_before_workspace_binding(store, remote_flow, monkeypatch, valid):
+    flow, server, github, worker, _ = remote_flow
+    monkeypatch.setattr("app.worker.transport.state.sample", lambda root: machine(12))
+    model = StubInference(
+        '{"tier":"small","hard_constraints":{},"evidence":[]}' if valid else '{"tier":"invalid"}'
+    )
+    monkeypatch.setattr(worker, "infer", model.infer)
+    placement = PlacementService(server.database, github, server.settings)
+    async with remote_connection(server, worker):
+        await wait_until(lambda: bool(store.assignments.pending_assessments()))
+        await placement.scan()
+        await wait_until(
+            lambda: store.database.exists(
+                "SELECT FROM jobs WHERE kind='inference' AND state='done'"
+            )
+        )
+        assert store.flows.get_flow_execution(flow.id) is None
+        await placement.scan()
+        await wait_until(lambda: store.flows.get_flow_execution(flow.id) is not None)
+        assert store.database.scalar("SELECT demand->>'tier' FROM jobs WHERE kind='initial'") == (
+            "small" if valid else "medium"
+        )
+
+
+@pytest.mark.usefixtures("recording_resources")
+async def test_issue_input_frozen_before_inference_reaches_coding(store, service, monkeypatch):
+    flow = service.create_flow("owner/repo", 8, 42)
+    connect(store, "worker-a")
+    provision(store, "worker-a")
+    store.workers.report_resources("worker-a", "epoch", machine(12))
+    store.workers.worker_ready("worker-a", "epoch", InferenceCapability(adapter_version="mock"))
+    github = RecordingGitHub()
+    github.refs = {}
+    subject = coordinator(store, github)
+    placement = PlacementService(store.database, github, subject.settings)
+    reads = []
+
+    async def edited(issue):
+        reads.append(issue.number)
+        return Issue(
+            issue.repository,
+            issue.number,
+            title="Build",
+            body="CPU" if len(reads) == 1 else "GPU",
+            state="open",
+        )
+
+    async def infer(self, task):
+        assert task.messages[-1].content == "Build\n\nCPU"
+        return await StubInference('{"tier":"small","hard_constraints":{},"evidence":[]}').infer(
+            task
+        )
+
+    monkeypatch.setattr(Issue, "refetch", edited)
+    monkeypatch.setattr(JobInference, "infer", infer)
+    await placement.scan()
+    initial = store.assignments.assign_job("worker-a", "init-token", "epoch")
+    await subject.initialize_execution(initial, "worker-a", "init-token", "epoch")
+    assert store.assignments.start_assignment(
+        initial.id, flow.required_attempt_id, "worker-a", "init-token", "epoch"
+    )
+    assert await apply_result(subject, initial, WorkspaceInitResult()) is JobState.DONE
+    report_settled(store, initial.id, epoch="epoch")
+    ask = store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id)
+    assert ask.payload["ask"]["task_content"] == "Build\n\nCPU"
+    coding = await finish_naming_and_claim(store, subject, initial, "worker-a", "coding", "epoch")
+    assert coding.payload["coding"]["task_content"] == "Build\n\nCPU"
+    assert reads == [8]
+
+
+@pytest.mark.parametrize("kind", [GitHubErrorKind.NOT_FOUND, GitHubErrorKind.TRANSIENT])
+async def test_issue_failure_settles_before_placement(store, service, monkeypatch, kind):
+    flow = service.create_flow("owner/repo", 8, 42)
+    connect(store, "a")
+    provision(store, "a")
+    store.workers.report_resources("a", "epoch", machine(12))
+    store.workers.worker_ready("a", "epoch", InferenceCapability(adapter_version="mock"))
+    github = RecordingGitHub()
+    subject = coordinator(store, github)
+    subject.settings.prepare_max_failures = 2
+    placement = PlacementService(store.database, github, subject.settings)
+
+    async def fail(issue):
+        raise GitHubError(kind, "issue")
+
+    monkeypatch.setattr(Issue, "refetch", fail)
+    await placement.scan()
+    job = store.jobs.latest_initial(flow.required_attempt_id)
+    assert job.prepare_failures == 1
+    if kind == GitHubErrorKind.TRANSIENT:
+        assert job.prepare_next_at is not None
+        await placement.scan()
+        assert store.jobs.get_job(job.id).prepare_failures == 1
+        monkeypatch.setattr(store.database, "_clock", lambda: job.prepare_next_at)
+        await placement.scan()
+    await subject.results.recover_pending_results()
+    assert store.jobs.get_job(job.id).state is JobState.FAILED
+    assert store.flows.get_flow_execution(flow.id) is None
+    assert not store.assignments.pending_assessments()

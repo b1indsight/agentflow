@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import timedelta
 from uuid import uuid4
 
 from pluggy import PluginManager
@@ -259,9 +258,7 @@ class JobCoordinator:
     ) -> ExecutionTask | PreparationState:
         """Bound read preparation for remote assignments."""
         error = None
-        expired = (job.prepare_first_failed_at is not None and self.database.now()
-                   >= job.prepare_first_failed_at + timedelta(seconds=self.settings.prepare_retry_window_seconds))
-        if not expired:
+        if not self.reads.expired(job):
             try:
                 prepared = await self.prepare(job)
             except PreparationReadFailure as failure:

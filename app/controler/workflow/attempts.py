@@ -63,6 +63,9 @@ class AttemptService:
         delivery = self._attempts.get_delivery(flow.id)
         if delivery and delivery.base_branch is None:
             await reads.require_available_branch(initial, reads.repository(flow, github), delivery.branch)
+        if initial.assessment and initial.assessment.content is not None:
+            return initial.assessment.content
+        # Existing jobs and fleets without placement inference have no snapshot.
         if flow.issue_number is None:
             return flow.task_content
         return await reads.task_content(initial, flow, reads.repository(flow, github))

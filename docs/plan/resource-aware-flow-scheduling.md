@@ -52,7 +52,7 @@ ResourceSnapshot(os, arch, cpu_cores, available_cores, ram_bytes, available_ram_
 
 **首次调度前的需求推理。** 工作流在启动依赖满足、INITIAL 尚未绑定时，先通过 `JobInference(database, flow_id=flow.id).infer(task, wait=False)` 提交一个带输出模式、限时 30 秒的 InferenceTask。沿用现有推理槽、持久化、重试和取消。收到 InferencePending 时结束本次扫描，评估完成或降级前禁止领取该 INITIAL。推理任务自身不经过这道检查。初始化后的 ASK 继续负责命名和技能选择。
 
-直接输入使用 Flow 的任务文本。没有直接输入的 Issue 在绑定前读取标题和正文，沿用准备阶段的读取错误处理，读取失败不能当成无约束。冻结本次评估输入，按初始任务和策略版本生成稳定请求标识，重复扫描复用同一请求。仅将结果写回对应的当前 Attempt 和未绑定的 INITIAL。取消或已降级后忽略迟到结果。保留工作区初始化后读取 Issue 最新内容的行为，绑定后的编辑不触发迁移。
+直接输入使用 Flow 的任务文本。没有直接输入的 Issue 在绑定前读取标题和正文，沿用准备阶段的读取错误处理，读取失败不能当成无约束。冻结本次评估输入，按初始任务和策略版本生成稳定请求标识，重复扫描复用同一请求。仅将结果写回对应的当前 Attempt 和未绑定的 INITIAL。取消或已降级后忽略迟到结果。首次资源评估、ASK 和编码共用同一份标题与正文快照。评估后编辑 Issue 不改变本次执行。未经过资源评估且无快照的任务保留原来的读取路径。
 
 ```text
 SchedulingDemand(hard_constraints: HardConstraints, tier: small | medium | large,

@@ -223,7 +223,13 @@ class FlowToolCall(BaseModel):
 WORKSPACE_KINDS = (JobKind.INITIAL, JobKind.ASK, JobKind.CODING)
 
 
+class PlacementAssessment(BaseModel):
+    content: str | None = None
+    degraded: bool | None = None
+
+
 class Job(BaseModel):
+    assessment: PlacementAssessment | None = None
     id: int
     flow_id: int | None
     attempt_id: int | None = Field(frozen=True)
