@@ -1,10 +1,10 @@
 # 前端按会话分页，Controller 按 Job 拉取并按 Attempt 存文件
 
-Controller 在收到 Job 完成回执或用户请求会话时，向原 Worker 拉取缺失内容。前端只等待本页所需范围，Controller 独立补齐已完成 Job。Controller 按 Flow 组织历史，每个 Attempt 的所有 Job 共用一份文件。Session 用于定位 Worker 上的原始记录。每个 Job 在 `console_activity` 中保留元信息和区间索引。新采集的 Worker 消息、工具参数和结果均写文件，数据库不保存这些正文或摘要。GitHub 活动、用户提交的指令、业务事件及任务结果回执保持原有职责。
+Controller 在收到 Job 完成回执或用户请求会话时，向原 Worker 拉取缺失内容。前端只等待本页所需范围，Controller 独立补齐已完成 Job。Controller 按 Flow 组织历史，每个 Attempt 的所有 Job 共用一份文件。Session 用于定位 Worker 上的原始记录。Controller 只向 `console_activity` 追加 Job 开始与结束事件，文件层维护同步进度。新采集的 Worker 消息、工具参数和结果均写文件，数据库不保存这些正文或摘要。GitHub 活动、用户提交的指令、业务事件及任务结果回执保持原有职责。
 
 ## 验收示例
 
-Flow 42 的第一个 Attempt 在同一 Session 中先后执行 A、B 两个 Job。构造一段会话，最新 20 条活动来自 B，上一页同时包含 A、B 和一条 GitHub 活动。先让完成时的拉取因 Worker 离线而中断，初始缓存为空。恢复 Worker 后打开 Flow 详情后进入[会话页](../feature-walkthroughs/conversation.md)，沿用现有的活动接口。
+Flow 42 的第一个 Attempt 在同一 Session 中先后执行 A、B 两个 Job。构造一段会话，最新 20 条活动来自 B，上一页同时包含 A、B 和一条 GitHub 活动。先让完成时的拉取因 Worker 离线而中断，初始缓存为空。恢复 Worker 后打开 Flow 详情，再进入[会话页](../feature-walkthroughs/conversation.md)，沿用现有的活动接口。
 
 ```js
 const read = async params => {
@@ -20,7 +20,23 @@ const again = await read({})
 - 向前翻页时 Controller 按需补齐 A 和 B 未缓存的区间，和 GitHub 活动按会话顺序合并，跨页不重不漏。两段历史写入同一个 Attempt 文件。再次读取已缓存的页面不访问 Worker。重启 Controller、断开 Worker 后仍能查看已缓存的页面。
 - 在 Worker 在线的情况下，B 结束后，Flow 42 在第二个 Attempt 中复用原 Session 执行 Job C。读取 C 时只将 C 的区间写入第二份文件。第一份文件保持不变，跨轮次浏览时 A、B、C 各出现一次。删除第二份缓存再读取 C，只重新拉取 C。
 - 若 B 仍在运行，刷新 B 只从已缓存末端继续，半行待写完再展示。结束后以最终边界封口。未缓存区间遇到 Worker 离线应明确显示缺口并允许重试，不能把它当作空历史。
-- 检查数据库中每个 Job 的逻辑索引，确认消息和工具正文没有进入正文列或元数据。长工具输出受原有 Worker 公开数据限制，取消[采集器额外的 2,000 字符截断](../../app/controler/console/sync.py#L191-L204)，保留来源截断标记。
+- 检查数据库中每个 Job 的边界事件，确认消息和工具正文没有进入正文列或元数据。长工具输出受原有 Worker 公开数据限制，取消[采集器额外的 2,000 字符截断](../../app/controler/console/sync.py#L191-L204)，保留来源截断标记。
+
+### Job 边界事件只追加
+
+以 Job 123 为例，在开始、结束、重放回执和恢复文件索引后分别查询：
+
+```sql
+SELECT version, key, metadata
+FROM console_activity
+WHERE flow_id = 42 AND attempt_id = 7
+  AND key IN ('job:123:started', 'job:123:completed')
+ORDER BY version;
+```
+
+- 确认开始后只有 `job:123:started`。确认结束后追加 `job:123:completed`，开始行的版本和内容保持原样。两条记录的版本无需连续。结束事件表示执行进入终态，历史是否同步完整仍需校验文件。
+- 重放相同回执、分次拉取、断线重试和重建稀疏索引后，查询仍返回原来的两行。对同一事件收到冲突的来源或范围时报告缺口，不覆盖原记录，也不追加第二份冲突凭证。
+- 只看结束事件之前的快照时，不能把后来收到的最终游标当成本次读取的目标。
 
 ### 页面返回与后续同步
 
@@ -54,14 +70,15 @@ console.assert(new Set(retry.items.map(item => item.key)).size === 50)
 ### Worker 确定来源边界，Controller 决定何时拉取
 
 - Worker 在调用 Agent 前后记录当前 Session 的原生起止游标，区间左闭右开。新建会话从起点开始；续用会话从本次调用开始前的完整记录边界开始。随[执行协议](../../app/contracts/protocol/execution.py)中的会话绑定、结果或停止回执传递边界元信息，不主动发送历史正文。运行中仅有起点，读取上限为本次请求可见的完整记录末端。
-- Controller 依照已确认的执行归属登记 Job、Attempt、Worker、后端、Session 和代次。一个 Job 如因[回退](../../app/worker/state/record.py#L29-L34)跨会话，仍保留一个逻辑索引，按调用顺序列出各自区间。重放回执不重复建档。无法确认起止位置时标记缺口，不用时间戳推算，不跨入下一 Job。
+- Controller 依照已确认的执行归属登记 Job、Attempt、Worker、后端、Session 和代次。一个 Job 如因[回退](../../app/worker/state/record.py#L29-L34)跨会话，在结束事件中按调用顺序列出各自区间。重放回执不重复建档。无法确认起止位置时标记缺口，不用时间戳推算，不跨入下一 Job。
 - 扩展 [worker.history](../../app/contracts/conversation.py#L25-L54) 支持独占终点。Controller 传入原生游标，Worker 校验来源、边界和顺序并按字节预算读取，随后分条转换。保留公开投影、脱敏和分页预算。游标由后端解释，例如 [agy 的行内位置](../../app/worker/agents/agy/history.py#L121-L149)和 [Amp 的文件代次](../../app/worker/agents/amp/history.py#L270-L291)。旧调用不传终点时保持原语义。
 - 成功、失败和停止回执都保留可用的历史范围。失败结果经网络往返后，终态 ID 必须与 Worker 持久化的 ID 一致。重启后收到停止指令时，从已保存的执行结果恢复范围。
 - Amp 检查点损坏时标记历史不可用，不能阻止编码开始或覆盖执行结果。无需兼容旧版 Amp 检查点。Agy 实时登记与终态解析都识别首个非空初始化事件。
 
 ### Controller 管理文件、索引和访问权限
 
-- [活动存储](../../app/persistence/console_schema.py#L188-L210)在 `console_activity` 中按 Job 保存归属、排序位置、来源范围、状态版本、已发布的同步进度和文件位置。Worker 原生游标用于续拉和完整性校验，转换后 JSONL 的字节位置用于读取本地文件。转换会改变长度，不能混用两种游标。浏览器只持有不透明的 Flow 活动游标。
+- [活动存储](../../app/persistence/console_schema.py#L188-L210)只向 `console_activity` 追加事件。沿用 `flow_id`、`attempt_id`、`key`、`version` 和 `metadata`。开始事件 `job:{job_id}:started` 确定 Job 的排序位置，记录当时已知的来源身份和起点。结束事件 `job:{job_id}:completed` 记录成功、失败或停止的终态及可确认的完整来源区间。新会话的 Session 若到结束时才确定，由结束事件补充。按快照分别查找两个键，不能只取同一键的最新版本。既有业务键和索引的迁移不在本次范围内。
+- 拉取、重试和文件修复均不更新或删除活动行，也不追加逐块进度事件。文件层维护目标末端、连续落盘进度和本地字节位置。Worker 原生游标用于续拉和完整性校验，转换后 JSONL 的字节位置用于读取本地文件。转换会改变长度，不能混用两种游标。浏览器只持有不透明的 Flow 活动游标。
 - 每个 Attempt 共用一份 JSONL 正文。文件存储层按字节间隔建立可重建的稀疏索引，保留 Job 区间起点和完整行边界。JSONL 内保留重建所需的 Job 归属、原生范围、版本与校验信息。索引缺失或过期时只从已发布的文件范围恢复。数据库无需分块索引表、逐条时间戳或不断增长的 JSONB 数组。
 - 先按字节游标定位，按字节预算读取，再按换行符切分完整记录并解码。跨窗口的半行留到下一次读取，反向读取也要补全边缘记录。分页游标指向实际消费的记录边界，预读的内容不能被跳过。同步进度由来源游标决定，即使转换后没有可见消息也能推进。
 - 假设 Worker 原始历史只追加。Job 的起止游标界定应读取的区间，最后一个连续落盘的文件块的续读游标表示进度。只有转换支持完整覆盖、已取得最终游标且进度与其相等时，才能确认拉取完成。无需 Worker 额外扫描或计算摘要。Controller 按块校验已保存内容，重取结果须与原摘要一致才能沿用原版本。
