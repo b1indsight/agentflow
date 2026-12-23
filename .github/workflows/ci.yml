@@ -121,13 +121,13 @@ jobs:
   pytest:
     needs: scope
     if: ${{ !cancelled() && (needs.scope.result != 'success' || (needs.scope.outputs.only != 'docs' && needs.scope.outputs.only != 'frontend')) }}
-    name: ${{ matrix.shard == 'smoke' && 'Integration smoke' || format('pytest ({0}/4)', matrix.shard) }}
+    name: pytest (${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, smoke]
+        shard: [1, 2]
     services:
       postgres:
         image: postgres:17-alpine
@@ -157,17 +157,15 @@ jobs:
         run: uv sync --locked --dev
 
       - name: Cache pytest dependency data
-        if: matrix.shard != 'smoke'
         uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
         with:
           path: .testmondata*
           # Do not reuse dependency data across changes to shared setup or external test inputs.
-          key: pytest-testmon-v1-${{ runner.os }}-py312-shard-${{ matrix.shard }}-of-4-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/workflows/ci.yml', '**/conftest.py', 'tests/fixtures/**', 'scripts/**', 'deploy/**', 'compose.yaml', 'Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: pytest-testmon-v1-${{ runner.os }}-py312-shard-${{ matrix.shard }}-of-2-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/workflows/ci.yml', '**/conftest.py', 'tests/fixtures/**', 'scripts/**', 'deploy/**', 'compose.yaml', 'Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            pytest-testmon-v1-${{ runner.os }}-py312-shard-${{ matrix.shard }}-of-4-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/workflows/ci.yml', '**/conftest.py', 'tests/fixtures/**', 'scripts/**', 'deploy/**', 'compose.yaml', 'Dockerfile') }}-
+            pytest-testmon-v1-${{ runner.os }}-py312-shard-${{ matrix.shard }}-of-2-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/workflows/ci.yml', '**/conftest.py', 'tests/fixtures/**', 'scripts/**', 'deploy/**', 'compose.yaml', 'Dockerfile') }}-
 
       - name: Run affected pytest tests
-        if: matrix.shard != 'smoke'
         run: |
           # Keep each test module and its fixtures together on one shard.
           test_files=()
@@ -175,21 +173,21 @@ jobs:
             test_files+=("$test_file")
           done < <(
             find tests -name 'test_*.py' ! -path tests/test_ci_scope.py ! -path tests/test_boundaries.py ! -path tests/test_worker_cli.py \
-              | LC_ALL=C sort | awk 'NR % 4 == ${{ matrix.shard }} % 4'
+              | LC_ALL=C sort | awk 'NR % 2 == ${{ matrix.shard }} % 2'
           )
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            uv run pytest --testmon --testmon-noselect "${test_files[@]}"
+            uv run pytest --durations=20 --testmon --testmon-noselect "${test_files[@]}"
           else
-            uv run pytest --testmon "${test_files[@]}"
+            uv run pytest --durations=20 --testmon "${test_files[@]}"
           fi
 
       # Source inspection and isolated installed copies are invisible to runtime coverage.
       - name: Check CI scope, package boundaries and installed worker CLI
-        if: matrix.shard == 'smoke'
-        run: uv run pytest --no-testmon tests/test_ci_scope.py tests/test_boundaries.py tests/test_worker_cli.py
+        if: matrix.shard == 1
+        run: uv run pytest --durations=20 --no-testmon tests/test_ci_scope.py tests/test_boundaries.py tests/test_worker_cli.py
 
       - name: Smoke control plane and remote worker processes
-        if: matrix.shard == 'smoke'
+        if: matrix.shard == 1
         env:
           AGENTFLOW_DATABASE_URL: postgresql://agentflow:agentflow@127.0.0.1:5432/agentflow_test
           # The process smoke makes no GitHub requests; these values exercise startup shape checks only.
