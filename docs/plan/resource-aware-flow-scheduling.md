@@ -61,7 +61,7 @@ HardConstraints(os: any | linux | macos | windows,
                 gpu_backend: any | required | cuda | rocm | metal)
 ```
 
-系统、架构和 GPU 各自独立选取，缺省为 `any`，表示不限制。`required` 表示必须有 GPU，后端不限。模型仅对明确要求提供限制并引用原文。控制器校验枚举与引文是否存在，无法保证模型理解正确。资源数值只由等级决定。读取历史评估时忽略旧数值门槛，旧显存要求仍表示需要 GPU。等待评估时跳过此任务，其他任务可继续。无推理能力、输出不合法或等待超过 30 秒时，按无平台限制的中档评分并标记降级。未能识别的自然语言约束无法保证执行，状态中展示实际采用的条件。
+系统、架构和 GPU 各自独立选取，缺省为 `any`，表示不限制。`required` 表示必须有 GPU，后端不限。模型仅对明确要求提供限制并引用原文。控制器校验枚举与引文是否存在，无法保证模型理解正确。资源数值只由等级决定。等待评估时跳过此任务，其他任务可继续。无推理能力、输出不合法或等待超过 30 秒时，按无平台限制的中档评分并标记降级。未能识别的自然语言约束无法保证执行，状态中展示实际采用的条件。
 
 **领取与评分。** JobCoordinator 与独立推理槽按连接调用 JobSchedulingService.assign_job。服务管理事务及领取顺序，先锁 Worker，再锁 Flow 和 Job。AssignmentStore 负责 SQL、快照解码、行锁和绑定写入。领域包 app/domain/scheduling 根据快照汇总预留、判断资格和比较候选，控制台与等待检测也复用同一算法。首次领取与锁内复查分别读取快照，沿用仓库、连接、排空、配额、执行上限和后端检查。要求的平台与 GPU 必须匹配，显存按单个兼容设备的最大余量评分。工作区供给继续支持尚未准备好仓库的机器。已绑定任务沿用原路径。
 
@@ -69,7 +69,7 @@ HardConstraints(os: any | linux | macos | windows,
 
 当前连接只能领取自己胜出的最早任务。锁定 Flow 后复查资格和排名，再沿用现有绑定和领取事务。Worker 在每次周期采样前记录正在执行的调用 ID（最多 1024 个）。首次绑定后仍占用执行槽的任务若未出现在快照中，按等级扣除预算，剩余不足下一任务目标时等待同步。覆盖执行的快照过期或所需资源有一项实测为零时也等待。旧 Worker 未携带调用 ID 时，未确认的预留最迟在执行槽释放时解除。设置 CUDA_VISIBLE_DEVICES 时，采集器仅上报驱动可见且能按 UUID 匹配显存的卡。连接失效或不再可领时重新排名。调度状态与领取共用条件和评分，区分评估中、平台不符、资源未知、余量不足及原有阻塞原因。候选分数按查询计算，绑定时间沿用 `flow_executions.bound_at`。
 
-**存储与升级。** 仅给 workers 添加可空的 resources 和 resources_at。jobs 沿用原有列，INITIAL 的 `payload.placement` 保存 content、demand 和 degraded。创建新的 INITIAL 时清除旧评估。若曾部署带 assessment 或 demand 列的预发布版，停用旧控制端后升级。启动迁移只给缺少 placement 的 INITIAL 复制原评估，保留旧列和其他载荷字段。
+**存储与升级。** 仅给 workers 添加可空的 resources 和 resources_at。jobs 沿用原有列，INITIAL 的 `payload.placement` 保存 content、demand 和 degraded。创建新的 INITIAL 时清除旧评估。
 
 实施时更新[组件边界](../architecture/components.md)和[首次交付流程](../feature-walkthroughs/first-delivery.md)，关联上述示例的回归测试，覆盖旧协议、过期及旧连接更新、推理降级、竞争领取、配额和续跑。
 

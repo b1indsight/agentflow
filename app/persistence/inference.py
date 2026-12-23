@@ -114,14 +114,8 @@ class InferenceStore(Repository):
                         raise ValueError("logical inference request belongs to another caller")
                     if existing.inference.task != task or existing.inference.validation != validation:
                         raise ValueError("logical inference request does not match its frozen call")
-                    if existing.source_job_id is not None:
+                    if initial_id is not None or existing.source_job_id is not None:
                         raise ValueError("logical inference request belongs to another source")
-                    if initial_id is not None:
-                        # A pre-upgrade placement call may already be in flight.
-                        return required(tx.one(
-                            "UPDATE jobs SET source_job_id=%s,source_key='placement' WHERE id=%s RETURNING *",
-                            (initial_id, existing.id), model=Job,
-                        ))
                     return existing
             frozen = InferenceTask.model_validate_json(task.model_dump_json())
             if previous is not None:

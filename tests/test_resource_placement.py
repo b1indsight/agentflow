@@ -11,7 +11,12 @@ from app.controler.config import ServerSettings
 from app.controler.workflow.inference import JobInference
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.placement import PlacementService
-from app.domain.inference_models import InferenceCapability, InferenceOutput
+from app.domain.inference_models import (
+    InferenceCapability,
+    InferenceMessage,
+    InferenceOutput,
+    InferenceTask,
+)
 from app.domain.models import JobState
 from app.domain.scheduling.policy import evaluate
 from app.domain.scheduling.resources import (
@@ -265,22 +270,28 @@ def test_numeric_minima_are_not_inference_options():
         )
 
 
-def test_queued_v1_demand_keeps_backend_but_drops_minima(store, service):
+def test_placement_cannot_adopt_an_unrelated_inference(store, service):
+    flow = service.create_flow("owner/repo", None, 42, task_content="build")
+    initial = store.jobs.latest_initial(flow.required_attempt_id)
+    assert store.assignments.freeze_assessment(initial, "build")
+    task = InferenceTask(messages=[InferenceMessage(role="user", content="build")])
+    generic = store.inference.enqueue_inference(task, flow_id=flow.id)
+    with pytest.raises(ValueError, match="another source"):
+        store.inference.enqueue_inference(task, flow_id=flow.id, initial_id=initial.id)
+    assert store.jobs.get_job(generic.id).source_job_id is None
+
+
+def test_placement_preserves_initial_payload_and_scores_cuda(store, service):
     flow = service.create_flow("owner/repo", None, 42, task_content="CUDA 12 GiB")
     connect(store, "a")
     provision(store, "a")
     store.workers.report_resources("a", "epoch", machine(4))
-    # Simulate an installation of the earlier PR build.
-    store.database.exec("ALTER TABLE jobs ADD COLUMN assessment JSONB, ADD COLUMN demand JSONB")
-    store.database.exec(
-        """UPDATE jobs SET assessment='{"content":"CUDA 12 GiB","degraded":false}', demand='{"tier":"large","evidence":["CUDA 12 GiB"],
-           "hard_constraints":{"os":null,"arch":null,"gpu_backend":"cuda",
-           "min_cores":32,"min_vram_bytes":12884901888}}' WHERE flow_id=%s AND kind='initial'""",
-        (flow.id,),
+    initial = store.jobs.latest_initial(flow.required_attempt_id)
+    assert store.assignments.freeze_assessment(initial, "CUDA 12 GiB")
+    demand = SchedulingDemand.model_validate(
+        {"tier": "large", "evidence": ["CUDA"], "hard_constraints": {"gpu_backend": "cuda"}}
     )
-    store.init_db()
-    store.database.exec("UPDATE jobs SET assessment=NULL,demand=NULL WHERE kind='initial'")
-    store.init_db()
+    store.assignments.finish_assessment(initial.id, demand, degraded=False)
     saved = store.jobs.latest_initial(flow.required_attempt_id).payload
     assert saved["workspace_init"]["flow_id"] == flow.id
     assert saved["placement"]["content"] == "CUDA 12 GiB"

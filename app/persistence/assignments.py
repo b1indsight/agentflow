@@ -224,17 +224,6 @@ class PushCredentialScope:
     generation: int
 
 
-def _stored_demand(value: Row | None) -> SchedulingDemand:
-    """Read v1 queued jobs and reservations without restoring numeric admission limits."""
-    if not value:
-        return DEFAULT_DEMAND
-    constraints = value["hard_constraints"]
-    choices = {key: constraints[key] for key in ("os", "arch", "gpu_backend") if constraints.get(key)}
-    if constraints.get("min_vram_bytes"):
-        choices.setdefault("gpu_backend", "required")
-    return SchedulingDemand.model_validate({**value, "hard_constraints": choices})
-
-
 @dataclass(frozen=True)
 class WorkspaceCandidate:
     id: int
@@ -349,14 +338,18 @@ class AssignmentStore(Repository):
             if resources and worker not in workers:
                 workers[worker] = WorkerObservation(
                     ResourceSnapshot.model_validate(resources), received, [
-                        (execution_call_id(job_id, token) if token else None, _stored_demand(budget))
+                        (
+                            execution_call_id(job_id, token) if token else None,
+                            SchedulingDemand.model_validate(budget) if budget is not None else DEFAULT_DEMAND,
+                        )
                         for job_id, token, budget in reservations
                     ],
                 )
             demand = row.pop("demand")
             placements.append(Placement(
                 row.pop("flow_id"), row.pop("job_id"), row.pop("job_wait"),
-                _stored_demand(demand) if demand else None, row.pop("degraded") == "true",
+                SchedulingDemand.model_validate(demand) if demand is not None else None,
+                row.pop("degraded") == "true",
                 row.pop("assessing"), WorkerCapacity(**row) if worker is not None else None,
             ))
         return SchedulingSnapshot(now, placements, workers)
