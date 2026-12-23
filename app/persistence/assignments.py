@@ -20,6 +20,7 @@ from app.contracts.protocol.execution import (
     Failed,
     Succeeded,
     TerminalPayload,
+    execution_call_id,
     execution_result_kind,
     terminal_digest,
 )
@@ -149,10 +150,11 @@ WITH pending AS (
     ORDER BY flow_id,(job_wait IS NOT NULL),created_at,job_id
 )
 SELECT a.flow_id,a.job_id,a.job_wait,a.demand,a.degraded,a.assessing,owner.resources,owner.resources_at,
-       ARRAY(SELECT initial.demand FROM workers busy JOIN jobs active ON active.id=busy.current_job_id
+       ARRAY(SELECT jsonb_build_array(active.id,active.assignment_token,initial.demand)
+             FROM workers busy JOIN jobs active ON active.id=busy.current_job_id
              JOIN jobs initial ON initial.attempt_id=active.attempt_id AND initial.kind='initial'
              WHERE busy.worker_id=owner.worker_id AND initial.assigned_worker_id=owner.worker_id
-               AND initial.placed_at>owner.resources_at) AS reservations,
+               AND initial.placed_at IS NOT NULL) AS reservations,
        owner.worker_id,owner.status AS connection,
        owner.inventory_epoch IS NOT DISTINCT FROM owner.connection_epoch AS inventory_ready,
        owner.repo_workspace_limit AS repo_limit, bound.flow_id IS NOT NULL AS bound,
@@ -265,7 +267,7 @@ class SchedulingStatus:
         if None in reasons:
             return Scheduling(state="ready")
         for reason in ("worker_full", "workspace_busy", "provisioning", "repo_full", "inventory_pending", "worker_offline",
-                       "resources_unknown", "gpu_unavailable", "platform_mismatch"):
+                       "resources_pending", "resources_unknown", "gpu_unavailable", "platform_mismatch"):
             if reason in reasons:
                 return Scheduling(state="waiting", reason=reason)
         reason = "binding_mismatch" if "binding_mismatch" in reasons else "no_eligible_worker"
@@ -393,10 +395,13 @@ class AssignmentStore(Repository):
                 elif demand or snapshot:
                     requirement = _stored_demand(demand)
                     tier = requirement.tier
-                    score, reason = resource_fit(
-                        requirement, ResourceSnapshot.model_validate(snapshot) if snapshot else None,
-                        received, now, [_stored_demand(r) for r in reservations],
-                    )
+                    observation = ResourceSnapshot.model_validate(snapshot) if snapshot else None
+                    observed = set(observation.observed_executions) if observation else set()
+                    pending = [
+                        _stored_demand(budget) for active_id, token, budget in reservations
+                        if not token or execution_call_id(active_id, token) not in observed
+                    ]
+                    score, reason = resource_fit(requirement, observation, received, now, pending)
                     row.update(score=score if snapshot else None, resource_reason=reason)
             status = statuses.setdefault(flow_id, SchedulingStatus(flow_id, job_id, now, wait, [], tier, degraded))
             if tier and status.tier is None:

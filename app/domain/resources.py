@@ -5,6 +5,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+MAX_OBSERVED_EXECUTIONS = 1024
 GiB = 1 << 30
 Amount = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
 Cores = Annotated[float, Field(strict=True, ge=0, le=65536)]
@@ -39,6 +40,9 @@ class ResourceSnapshot(ResourceModel):
     available_ram_bytes: Amount | None = None
     disk_bytes: Amount | None = None
     free_disk_bytes: Amount | None = None
+    observed_executions: list[Annotated[str, Field(pattern=r"^[0-9a-f]{32}$")]] = Field(
+        default_factory=list, max_length=MAX_OBSERVED_EXECUTIONS
+    )
     gpus: list[GPU] | None = Field(default=None, max_length=64)
 
     @model_validator(mode="after")
@@ -105,5 +109,9 @@ def resource_fit(
             continue
         value = free[i] if fresh else None
         remaining = max(0, (value or 0) - sum(r.targets()[i] for r in reservations))
+        if snapshot.observed_executions and (not fresh or value == 0):
+            return 0, "resources_pending"
+        if reservations and remaining < target:
+            return 0, "resources_pending"
         scores.append(min(1.0, remaining / target))
     return round(100 * sum(scores) / len(scores), 3), None

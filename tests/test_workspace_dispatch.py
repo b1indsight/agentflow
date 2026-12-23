@@ -19,6 +19,7 @@ from app.contracts.validation import parse_worker_input
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.transport import control_ack
 from app.domain.models import ArchiveReason, JobKind, JobState
+from app.domain.resources import GiB, ResourceSnapshot
 from app.persistence.database import required
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
@@ -113,8 +114,16 @@ async def wait_until(condition: Callable[[], bool]) -> None:
 
 @pytest.mark.parametrize("limit", [2, 3, 17])
 async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
-    store, service, tmp_path, limit, recording_resources,
+    store, service, tmp_path, limit, recording_resources, monkeypatch,
 ):
+    # Exercise periodic release with one budget, and immediate parallel claims with ample room.
+    capacity = 1 if limit == 2 else 2 * limit
+    snapshot = ResourceSnapshot(
+        os="linux", arch="x86_64", available_cores=4 * capacity,
+        available_ram_bytes=8 * GiB * capacity, free_disk_bytes=20 * GiB * capacity,
+    )
+    monkeypatch.setattr("app.worker.transport.state.sample", lambda _: snapshot)
+    monkeypatch.setattr("app.worker.transport.state.RESOURCE_REPORT_INTERVAL", 0.2)
     root, _ = managed_seed(tmp_path)
     shutil.copytree(root / "repos/owner/repo", root / "repos/owner/other")
     control = service

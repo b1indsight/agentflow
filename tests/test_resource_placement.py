@@ -287,3 +287,58 @@ async def test_placement_queries_leave_the_controller_loop_free(store, monkeypat
     monkeypatch.setattr(service.store, "pending_assessments", pending)
     await service.scan()
     assert queries and loop_thread not in queries
+
+
+def test_delayed_sample_cannot_release_unobserved_claim(store, service):
+    from app.contracts.protocol.execution import execution_call_id
+
+    connect(store, "a")
+    provision(store, "a")
+    provision(store, "a", 1)
+    for issue in (1, 2):
+        service.create_flow("owner/repo", None, issue, task_content="build")
+    sample = machine(0, cores=4)
+    report = store.workers.report_resources
+    claim = store.assignments.assign_job
+    report("a", "epoch", sample)
+    first = claim("a", "first", "epoch")
+    assert first
+    report("a", "epoch", sample)
+    assert claim("a", "premature", "epoch") is None
+    observed = [execution_call_id(first.id, "first")]
+    report("a", "epoch", machine(0, cores=0).model_copy(update={"observed_executions": observed}))
+    assert claim("a", "exhausted", "epoch") is None
+    for token in ("old", "first"):
+        observed = [execution_call_id(first.id, token)]
+        report("a", "epoch", sample.model_copy(update={"observed_executions": observed}))
+        second = claim("a", "second", "epoch")
+        if token == "old":
+            assert second is None
+        else:
+            assert second and second.flow_id != first.flow_id
+
+
+@pytest.mark.parametrize("mask", ["", "-1"])
+def test_hidden_cuda_devices(monkeypatch, mask):
+    from app.worker import resources
+
+    monkeypatch.setattr(resources.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(resources.shutil, "which", lambda _: "nvidia-smi")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", mask)
+    assert resources._devices() == []
+
+
+def test_cuda_mask_uses_driver_order_and_only_visible_memory(monkeypatch):
+    from app.worker import resources
+
+    monkeypatch.setattr(resources.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(resources.shutil, "which", lambda _: "nvidia-smi")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0")
+
+    def query(command):
+        if command[0] == "nvidia-smi":
+            return ["GPU-hidden, 24576, 24576", "GPU-visible, 8192, 4096"]
+        return ["GPU-visible"]
+
+    monkeypatch.setattr(resources, "_query", query)
+    assert resources._devices() == [GPU(backend="cuda", vram_bytes=8 * GiB, free_vram_bytes=4 * GiB)]

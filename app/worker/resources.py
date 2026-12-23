@@ -4,6 +4,7 @@ import os
 import platform
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import psutil
@@ -17,6 +18,11 @@ def _limit(name: str) -> int | None:
         return int((Path("/sys/fs/cgroup") / name).read_text())
     except (ValueError, OSError):
         return None
+
+
+def _query(command: list[str]) -> list[str]:
+    result = subprocess.run(command, timeout=2, check=True, capture_output=True, text=True)
+    return result.stdout.splitlines()
 
 
 def _devices() -> list[GPU] | None:
@@ -37,18 +43,22 @@ def _devices() -> list[GPU] | None:
             return devices[:64] or None
         except (ValueError, OSError):
             return None
+    mask = os.getenv("CUDA_VISIBLE_DEVICES")
+    if mask is not None and mask.strip() in ("", "-1"):
+        return []
     try:
-        result = subprocess.run(
-            [tool, "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"],
-            timeout=2,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        visible = None
+        if mask is not None:
+            probe = Path(__file__).with_name("cuda_visibility.py")
+            visible = set(_query([sys.executable, "-I", str(probe)]))
+            if not visible:
+                return []
+        rows = _query([tool, "--query-gpu=uuid,memory.total,memory.free", "--format=csv,noheader,nounits"])
         return [
             GPU(backend="cuda", vram_bytes=int(total) << 20, free_vram_bytes=int(free) << 20)
-            for total, free in (line.split(",") for line in result.stdout.splitlines()[:64])
-        ]
+            for uuid, total, free in (line.split(",") for line in rows)
+            if visible is None or uuid.strip() in visible
+        ][:64]
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 

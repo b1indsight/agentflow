@@ -70,6 +70,7 @@ from app.contracts.protocol.workspace import ProvisionResult, RepositoryDemand, 
 from app.contracts.validation import RejectedMessage
 from app.domain.inference_models import InferenceCapability
 from app.domain.models import WorkspaceInventory
+from app.domain.resources import MAX_OBSERVED_EXECUTIONS
 from app.worker.errors import WorkerProtocolError
 from app.worker.resources import sample
 from app.worker.transport.inference import WorkerInferenceCallbacks
@@ -77,6 +78,9 @@ from app.worker.workspace.workspaces import RepositoryProvisionError
 
 if TYPE_CHECKING:
     from app.worker.runtime import WorkerRuntime
+
+
+RESOURCE_REPORT_INTERVAL = 15.0
 
 
 def control_ack(ack_id: str) -> WorkerMessageUnion:
@@ -586,13 +590,20 @@ class WorkerStateCallbacks:
 
     async def _report_resources(self) -> None:
         while self.ready:
-            await asyncio.sleep(15)
+            await asyncio.sleep(RESOURCE_REPORT_INTERVAL)
+            # Capture before sampling so a concurrent dispatch cannot release its own budget.
+            observed = [
+                execution_call_id(lease.job_id, lease.assignment_token)
+                for execution in self.runtime.executions.values()
+                if (lease := execution.lease()) is not None and lease.job_id in self._authorized
+            ]
             resources = await asyncio.to_thread(sample, self.runtime.settings.worker_root)
             if resources is None or not self.ready:
                 continue
             await self.session.send(Inventory(
                 **message_header(self.session.epoch), control="inventory", payload=[],
-                inventory=[], recoveries=[], inventory_complete=True, resources=resources,
+                inventory=[], recoveries=[], inventory_complete=True,
+                resources=resources.model_copy(update={"observed_executions": observed[:MAX_OBSERVED_EXECUTIONS]}),
             ))
 
     async def aclose(self) -> None:
