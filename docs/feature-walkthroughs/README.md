@@ -57,6 +57,6 @@ AGENTFLOW_FILE_SHARE_RULES='[{"installation_id":1001,"source":"acme/backend","ta
 
 ## 归档后取件与释放空间
 
-在测试 Worker 将工作区预算设为 0，按[交付示例](../plan/cross-worker-file-delivery.md)登记报告并让另一 Flow 接收。源工作区准备一个被 Git 忽略的 `build/count.o`，同时保留手写报告。正常归档源 Flow，等下一次资源上报。确认编译产物被移除，报告和接收件仍在。修改报告后重新下载，确认新路径中仍是原版本。未授权的跨仓任务应收到 `file_not_found`。
+在测试 Worker 将工作区预算设为 0，按[交付示例](../plan/cross-worker-file-delivery.md)登记报告并让另一 Flow 接收。源工作区准备一个被 Git 忽略的 `build/count.o`，同时保留手写报告。正常归档源 Flow，确认产物仍在。让新 Flow 复用同一个槽位，确认初始化结束后编译产物已移除，接收件仍在。常规换代会重置工作树，原报告可能已被清理。凭原引用再次下载，确认得到注册时的版本。未授权的跨仓任务应收到 `file_not_found`。
 
 [双 Worker 归档取件测试](../../tests/test_file_delivery.py)和[选择性回收测试](../../tests/test_workspace_artifacts.py)分别覆盖交付、重启、同类文件的最近使用顺序和槽位复用。

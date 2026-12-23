@@ -16,7 +16,7 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 ## 文件留存和按需回收
 
-协议 v68 在注册完成和后续资源上报时按页发送已释放绑定。Controller 核对释放记录、代次推进和空闲状态。Worker 在仓库锁内复核本地绑定、运行进程和目录身份，按[回收规则](../../app/worker/workspace/artifacts.py)清理。清单变化或重连时重新核对。清单不变时，在距上次成功扫描满 5 分钟后的首次上报重新检查总占用。缺失或异常槽位单独跳过并告警，其他槽位继续回收。Git 索引缺失或在查询期间发生变化时，保留对应产物。混合目录按单个文件路径复核。工作区内文件的最近使用时间取访问时间、修改时间和 Worker 登记读取时间的最大值。后者保存在 `kv` 的 `access/` 前缀下，按槽位、代次、设备、inode 和相对路径区分。
+[工作区初始化](../../app/worker/workspace/workspaces.py)在槽位换代时记录 `previous_generation`，沿用原进程退出和分配校验。仓库准备成功后，Worker 在当前仓库锁内按[产物规则](../../app/worker/workspace/artifacts.py)检查预算。各仓库的预算检查串行执行，其他槽位仅统计占用。每次删除前复核初始化授权和目录身份。准备中断后按旧代次的访问记录重新筛选，保存新基线时清除旧代次标记。同代续办、归档、重连和资源上报均不触发回收。缺失或异常槽位单独跳过并告警，其他槽位继续回收。Git 索引缺失或在查询期间发生变化时，保留对应产物。混合目录按单个文件路径复核。工作区内文件的最近使用时间取访问时间、修改时间和 Worker 登记读取时间的最大值。后者保存在 `kv` 的 `access/` 前缀下，按槽位、代次、设备、inode 和相对路径区分。
 
 [文件服务](../../app/worker/transfer.py)在 Worker 根目录下的 `files/shared` 和 `files/received` 分别按 Flow 和 Attempt 隔离快照和副本。两者不计入工作区预算。文件接口用[路径规则](../../app/worker/permissions.py)和打开的目录描述符校验来源，不改变 Agent 进程的系统权限。
 

@@ -298,9 +298,9 @@ async def test_creator_reviews_revised_file_before_archive(store, remote_flow, t
 
     root = tmp_path / "second-worker"
     coding_seed(tmp_path / "child", root, "remote")
-    monkeypatch.setattr("app.worker.transport.state.RESOURCE_REPORT_INTERVAL", 0.25)
-    second = WorkerRuntime(worker_settings(root, worker_id="worker-2"))
-    second.settings.worker_workspace_budget_bytes = 0
+    second = WorkerRuntime(worker_settings(
+        root, worker_id="worker-2", worker_repo_workspace_limit=1, worker_workspace_budget_bytes=0,
+    ))
     for backend in (agent, second._agents["codex"]):
         monkeypatch.setattr(backend, "start", start)
         monkeypatch.setattr(backend, "resume", resume)
@@ -337,13 +337,18 @@ async def test_creator_reviews_revised_file_before_archive(store, remote_flow, t
                                instruction="Exclude header", notify=recipients)
         build = origin / "build"
         build.mkdir()
-        (origin / ".gitignore").write_text("build/\n")
         (build / "count.o").write_bytes(b"generated")
         receipt = await call_mcp(client, creator, "confirm_completion", flow_id=child)
         assert receipt == {"flow_id": child, "status": "archived", "remaining": 0}
         assert store.flows.get_flow(child).archive_summary == "6 rows"
-        await wait_until(lambda: not build.exists())
-        (origin / "count.csv").unlink()
+        assert (build / "count.o").read_bytes() == b"generated"
+        store.workers.drain(worker.worker_id, True)
+        await call_mcp(client, creator, "create_flow", task_content="Reuse the checkout",
+                       base_branch="trunk", notify=recipients)
+        _, reused, _, _ = await turns.get()
+        assert reused == origin
+        assert not build.exists()
+        assert not (origin / "count.csv").exists()
         assert Path(received["path"]).read_text() == "6"
         again = await call_mcp(client, creator, "read_file", file_ref=ref)
         assert Path(again["path"]).read_text() == "6"

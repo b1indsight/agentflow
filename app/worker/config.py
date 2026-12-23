@@ -11,6 +11,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.domain.models import CodingBackend, normalize_coding_backend
 
+DEFAULT_WORKSPACE_BUDGET_BYTES = 20 * 1024**3
+
 
 class WorkerSettings(BaseSettings):
     """Set execute=False to serve inference without opening repository workspaces."""
@@ -31,7 +33,7 @@ class WorkerSettings(BaseSettings):
     worker_status_path: Path | None = None
     worker_root: Path = Field(default_factory=lambda: Path("~/.agentflow/workers") / str(uuid4()))
     worker_repo_workspace_limit: int = Field(default=2, ge=1)
-    worker_workspace_budget_bytes: int = Field(default=20 * 1024**3, ge=0)
+    worker_workspace_budget_bytes: int = Field(default=DEFAULT_WORKSPACE_BUDGET_BYTES, ge=0)
     worker_execution_limit: int = Field(default=10, ge=1)
     allowed_coding_agents: tuple[CodingBackend, ...] = Field(default=("codex",), min_length=1)
     codex_run_timeout_seconds: float = Field(default=1200.0, gt=0, allow_inf_nan=False)

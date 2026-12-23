@@ -254,6 +254,7 @@ class WorkerRuntime:
         return RepositoryWorkspaces(
             self.settings.worker_root, self.worker_id,
             limit=self.settings.worker_repo_workspace_limit,
+            budget_bytes=self.settings.worker_workspace_budget_bytes,
         )
 
     @cached_property
@@ -385,24 +386,18 @@ class WorkerRuntime:
             )
         except WorkspaceOwnershipError as error:
             raise WorkerProtocolError("assignment workspace is unavailable or has a stale generation") from error
-        if not self.workspace_idle(workspace.id, excluding=execution):
-            raise WorkerProtocolError("workspace has another live or unknown execution")
+        for other in self.executions.values():
+            record = other.state.load()
+            if (other is not execution and record is not None
+                    and record.workspace is not None
+                    and record.workspace.workspace == workspace.id
+                    and other.may_modify_workspace()):
+                raise WorkerProtocolError("workspace has another live or unknown execution")
         if execution is None:
             execution = self._create_execution(assignment.flow_id)
         execution.receive(assignment)
         self.executions[assignment.flow_id] = execution
         return execution
-
-    def workspace_idle(self, workspace_id: str, *, excluding: WorkerExecution | None = None) -> bool:
-        """Use the same process fence for slot handover and artifact cleanup."""
-        for other in self.executions.values():
-            if other is excluding:
-                continue
-            record = other.state.load()
-            if (record and record.workspace and record.workspace.workspace == workspace_id
-                    and other.may_modify_workspace()):
-                return False
-        return True
 
     async def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Page native history first, then register destinations only in its outbound copy."""

@@ -12,7 +12,6 @@ from app.communication.reactions import Ready
 from app.communication.server_protocol import ProtocolViolation, ServerProtocol
 from app.communication.session import Session
 from app.contracts.protocol.common import (
-    MAX_PAYLOAD_ITEMS,
     ToolCall,
     ToolResult,
     ValidationErrorResult,
@@ -39,7 +38,6 @@ from app.contracts.protocol.messages import (
     InventoryPage,
     Register,
     Registered,
-    ReleasedWorkspaces,
     ServerMessage,
     ServerMessageUnion,
     ServerPayload,
@@ -216,8 +214,6 @@ class ServerCallbacks:
     async def _handle_inventory_page(self, page: InventoryPage) -> None:
         self.registration.record_page(page)
         if self.registered:
-            if isinstance(page, Inventory) and not page.inventory and page.inventory_complete:
-                await self._send_releases()
             return  # Live workspace updates do not reopen registration.
 
         await self.recovery.reconcile(page.recoveries, final=False)
@@ -231,20 +227,6 @@ class ServerCallbacks:
             **message_header(self.epoch), control="registered", payload=[],
             recoveries=[], ready=self.registered, heartbeat_interval=self.heartbeat_interval,
         ))
-
-        if self.registered:
-            await self._send_releases()
-
-    async def _send_releases(self) -> None:
-        if not self.register.execute:
-            return
-        released = await asyncio.to_thread(self.registration.workers.released_workspaces, self.worker_id, self.epoch)
-        for start in range(0, len(released), MAX_PAYLOAD_ITEMS):
-            end = start + MAX_PAYLOAD_ITEMS
-            await self.session.send(ReleasedWorkspaces(
-                **message_header(self.epoch), control="released", payload=[],
-                bindings=released[start:end], complete=end >= len(released),
-            ))
 
     async def _claim_executions(self) -> None:
         if self.registered and self.register.execute:

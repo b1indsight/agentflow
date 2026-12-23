@@ -69,12 +69,7 @@ from app.contracts.protocol.workspace import (
     WorkspaceDiffResult,
 )
 from app.domain.inference_models import InferenceCapability
-from app.domain.models import (
-    CodingBackend,
-    WorkspaceBinding,
-    WorkspaceInventory,
-    normalize_coding_backend,
-)
+from app.domain.models import CodingBackend, WorkspaceInventory, normalize_coding_backend
 from app.domain.scheduling.resources import ResourceSnapshot
 
 # The two fixed packages, grouped by receiving endpoint. Each alias is
@@ -186,7 +181,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
     ack_id: MessageId | None
-    control: Literal["register", "registered", "inventory", "heartbeat", "cancel_job", "released", "error"] | None
+    control: Literal["register", "registered", "inventory", "heartbeat", "cancel_job", "error"] | None
     payload: list[Payload] = Field(max_length=MAX_PAYLOAD_ITEMS)
 
     @field_validator("protocol_version", mode="before")
@@ -279,15 +274,6 @@ class Inventory(Message[WorkerPayload], InventoryPage):
     resources: ResourceSnapshot | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
-class ReleasedWorkspaces(Message[ServerPayload]):
-    """Settled bindings whose controller generation advanced exactly once."""
-
-    _no_payload_error = "workspace releases cannot carry business payload"
-    control: Literal["released"]
-    bindings: list[WorkspaceBinding] = Field(max_length=MAX_PAYLOAD_ITEMS)
-    complete: StrictBool
-
-
 class Registered(Message[ServerPayload]):
     _no_payload_error = "registration decisions cannot carry business payload"
 
@@ -335,7 +321,7 @@ WorkerMessageUnion = Annotated[Register | Inventory | Heartbeat | WorkerMessage,
 
 
 ServerMessageUnion = Annotated[
-    Registered | ReleasedWorkspaces | CancelJob | ProtocolError | ServerMessage, Field(discriminator="control")
+    Registered | CancelJob | ProtocolError | ServerMessage, Field(discriminator="control")
 ]
 
 

@@ -31,19 +31,19 @@ def _priority(path: Path) -> int | None:
     return None
 
 
-def _access_key(binding: WorkspaceBinding, path: Path, device: int, inode: int) -> str:
-    return f"access/{binding.workspace}/{binding.generation}/{device}/{inode}/{path}"
+def _access_prefix(slot: str, generation: int) -> str:
+    return f"access/{slot}/{generation}/"
 
 
 def record_access(root: Path, binding: WorkspaceBinding, path: Path, device: int, inode: int) -> None:
     """Remember successful reads even on volumes that suppress atime updates."""
     if _priority(path) is not None:
-        KeyValue(root, _access_key(binding, path, device, inode)).set(str(time.time_ns()))
+        prefix = _access_prefix(binding.workspace, binding.generation)
+        KeyValue(root, f"{prefix}{device}/{inode}/{path}").set(str(time.time_ns()))
 
 
 @dataclass(frozen=True)
 class Artifact:
-    binding: WorkspaceBinding
     directory: Path
     files: dict[str, os.stat_result]
     priority: int
@@ -55,18 +55,19 @@ class Artifact:
         """Revalidate only the candidate, never its mixed parent directory."""
         return self.directory if self.whole else self.directory / next(iter(self.files))
 
-    def order(self) -> tuple[int, int, str, Path]:
-        return self.priority, self.used, self.binding.workspace, self.target
+    def order(self) -> tuple[int, int, Path]:
+        return self.priority, self.used, self.target
 
 
-def scan(root: Path, directory: Path, binding: WorkspaceBinding | None,
+def scan(root: Path, directory: Path, generation: int | None,
          ignored: set[Path]) -> tuple[int, list[Artifact]]:
     """Group leaf outputs only if every entry is eligible at the same priority."""
     accesses = {}
-    if binding and ignored:
+    prefix = _access_prefix(directory.name, generation) if generation else ""
+    if prefix and ignored:
         with transaction(root) as db:
             accesses = dict(db.execute("SELECT key,value FROM kv WHERE key GLOB ?",
-                                       (f"access/{binding.workspace}/{binding.generation}/*",)))
+                                       (prefix + "*",)))
     size = 0
     candidates: list[Artifact] = []
     device = directory.stat().st_dev
@@ -82,17 +83,17 @@ def scan(root: Path, directory: Path, binding: WorkspaceBinding | None,
                 continue
             size += info.st_size
             path = relative / name
-            if not binding or path not in ignored or info.st_dev != device or info.st_nlink != 1:
+            if not generation or path not in ignored or info.st_dev != device or info.st_nlink != 1:
                 continue
             priority = _priority(path)
             if priority is not None:
-                last = int(accesses.get(_access_key(binding, path, info.st_dev, info.st_ino), 0))
+                last = int(accesses.get(f"{prefix}{info.st_dev}/{info.st_ino}/{path}", 0))
                 used = max(last, info.st_atime_ns, info.st_mtime_ns)
-                group.append(Artifact(binding, relative, {name: info}, priority, used))
-        if (binding and leaf and relative.name in _OUTPUTS and len(group) == len(files)
+                group.append(Artifact(relative, {name: info}, priority, used))
+        if (generation and leaf and relative.name in _OUTPUTS and len(group) == len(files)
                 and len({entry.priority for entry in group}) == 1):
             members = {name: info for entry in group for name, info in entry.files.items()}
-            candidates.append(Artifact(binding, relative, members, group[0].priority,
+            candidates.append(Artifact(relative, members, group[0].priority,
                                        max(entry.used for entry in group), whole=True))
         else:
             candidates.extend(group)
@@ -132,5 +133,5 @@ def remove(directory: Path, identity: tuple[int, int], item: Artifact) -> int:
         if not freed:
             raise
         # Completed unlinks still count toward the budget even if directory removal fails.
-        logger.warning("Partial cleanup in workspace {} freed {} bytes", item.binding.workspace, freed)
+        logger.warning("Partial cleanup in workspace {} freed {} bytes", directory.name, freed)
     return freed
