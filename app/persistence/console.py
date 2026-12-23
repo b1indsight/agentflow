@@ -438,21 +438,13 @@ class ConsoleStore(Repository):
         )
 
     def request_sync(self, flow_id: int, *, active_only: bool = True) -> None:
-        """Queue background reads; explicit refresh also retries earlier file registrations."""
+        """Queue GitHub reads independently of on-demand job history."""
         with self._db.transaction() as tx:
-            queued = tx.one(
+            tx.one(
                 "SELECT console_enqueue(flow_id) FROM console_flows WHERE flow_id=%s AND NOT (facts->>'history_only')::boolean"
                 + (" AND facts->>'lifecycle'<>'archived'" if active_only else ""),
                 (flow_id,),
             )
-            if not active_only and queued is not None:
-                # console_enqueue holds the publication lock before this source lock.
-                # Retire any old claim so a late EOF cannot overwrite the restart.
-                tx.exec(
-                    "UPDATE console_sync SET cursor=NULL,claim_token=NULL,claim_until=NULL,"
-                    "dirty=FALSE,failures=0,next_at=now(),status='pending' WHERE flow_id=%s AND source='worker'",
-                    (flow_id,),
-                )
 
     def rebuild(self, flow_id: int) -> None:
         """Recompute from canonical facts; never replay or fabricate missing historical events."""

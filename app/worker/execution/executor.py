@@ -14,7 +14,7 @@ from xml.sax.saxutils import escape
 from loguru import logger
 from pydantic import JsonValue, ValidationError
 
-from app.contracts.conversation import ConversationFailure
+from app.contracts.conversation import ConversationFailure, JobHistoryRange
 from app.contracts.protocol.execution import (
     AskResult,
     AskTask,
@@ -38,7 +38,7 @@ from app.domain.models import (
     VcsKind,
     utcnow,
 )
-from app.worker.agents.base import CodingAgent
+from app.worker.agents.base import CodingAgent, HistorySource, history_boundary
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
 from app.worker.state.execution import ExecutionState
 from app.worker.state.record import AgentInvocationRecord
@@ -211,7 +211,31 @@ class WorkerExecutor:
                 return _vcs_failure(task.resume_session_id, "", error.stage, str(error))
             except OSError:
                 return _vcs_failure(task.resume_session_id, "", "bootstrap", "repository filesystem preparation failed")
-            result = await self._code(task, capability, tool_caller, agent, assignment, workspace)
+            if isinstance(agent, HistorySource):
+                start = await history_boundary(agent, task.resume_session_id) if task.resume_session_id else None
+
+                def observe(sid: str) -> None:
+                    if not task.resume_session_id or (sid == task.resume_session_id and start):
+                        self.state.history = JobHistoryRange(session_id=sid, start=start)
+                    if self.on_session_started:
+                        self.on_session_started(sid)
+
+                if task.resume_session_id and start:
+                    observe(task.resume_session_id)
+                try:
+                    result = await self._code(task, capability, tool_caller, agent, assignment, workspace, observe)
+                    if result.session_id and self.state.history is None and not task.resume_session_id:
+                        try:
+                            self.state.history = JobHistoryRange(session_id=result.session_id)
+                        except ValidationError:
+                            logger.debug("No seekable history for this session")
+                finally:
+                    interval = self.state.history
+                    if interval is not None:
+                        interval.end = await history_boundary(agent, interval.session_id)
+                result.history = self.state.history
+            else:
+                result = await self._code(task, capability, tool_caller, agent, assignment, workspace, self.on_session_started)
         finally:
             push_redactions.reset(scope)
         try:
@@ -343,6 +367,7 @@ class WorkerExecutor:
     async def _code(
         self, task: CodingTask, capability: PushCapability, tool_caller: FlowToolCaller,
         agent: CodingAgent, assignment: AssignmentArguments, workspace: Workspace,
+        observe: Callable[[str], None] | None,
     ) -> CodingResult:
         try:
             answer_sha = await local_commit(workspace.path) if task.purpose == "answer" else None
@@ -407,7 +432,7 @@ class WorkerExecutor:
                 context = CodingExecutionContext(
                     github=capability, mcp_url=mcp.url, mcp_token=mcp.token, images=tuple(task.images),
                     skill_dirs=skill_dirs,
-                    on_session_started=self.on_session_started if agent.backend == "codex" else None,
+                    on_session_started=observe,
                 )
                 if task.resume_session_id:
                     try:

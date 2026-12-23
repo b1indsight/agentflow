@@ -155,6 +155,8 @@ def _stop_digest(receipt: ExecutionStopped, version: Literal[14, 15]) -> str:
         "type": "execution_stopped",
         "execution_nonce": receipt.execution_nonce,
     }
+    if receipt.history is not None:
+        projection["history"] = receipt.history.model_dump(mode="json")
     return hashlib.sha256(_JSON.dump_json(projection)).hexdigest()
 
 
@@ -172,5 +174,5 @@ def matches_stop_receipt(receipt: ExecutionStopped | MissingExecution, stored_di
     execution cleanup and application/effect completion before acknowledging a stop.
     """
     return stored_digest == stop_receipt_digest(receipt) or (
-        isinstance(receipt, ExecutionStopped) and stored_digest == _stop_digest(receipt, 14)
+        isinstance(receipt, ExecutionStopped) and receipt.history is None and stored_digest == _stop_digest(receipt, 14)
     )

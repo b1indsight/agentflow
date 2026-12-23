@@ -15,8 +15,6 @@ from app.contracts.conversation import ConversationFailure, HistoryPage, History
 from app.contracts.files import FileFailure
 from app.contracts.input_images import image_ref
 from app.contracts.turn_content import render_turn_message
-from app.persistence.activity import ActivityStore
-from app.persistence.console import ConsoleStore
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
 from app.worker.agents.codex import CodexAgent
 from app.worker.config import WorkerSettings
@@ -405,8 +403,7 @@ async def test_file_count_and_duplicate_targets_are_bounded(worker, tmp_path, mo
 async def test_uploaded_history_and_refresh_use_real_registered_files(
     store, remote_flow, tmp_path, monkeypatch, relative,
 ):
-    # First archive a missing file, then make it available. An EOF-only refresh
-    # would never revisit those messages or repair their file links.
+    # Missing attachments become available before the first on-demand read.
     flow, runtime, _github, worker, agent = remote_flow
     path = tmp_path / "报告.md"
     destination = f"./{quote(path.name)}" if relative else path.as_uri()
@@ -414,6 +411,7 @@ async def test_uploaded_history_and_refresh_use_real_registered_files(
     rollout(tmp_path / "codex", [message("assistant", text)] * 53, cwd=tmp_path)
     if relative:
         monkeypatch.setattr(agent, "register_file", CodexAgent().register_file)
+    monkeypatch.setattr(agent, "history_cursor", CodexAgent().history_cursor, raising=False)
     finish = agent.finish
 
     async def finish_session(context):
@@ -426,35 +424,23 @@ async def test_uploaded_history_and_refresh_use_real_registered_files(
         await wait_until(lambda: store.flows.get_flow(flow.id).state.value == "review"
                          and worker.executions[flow.id].state.load().acknowledged)
         jobs_before = store.jobs.list_jobs(flow.id)
-        console = ConsoleStore(store.database)
-        archive = ActivityStore(store.database)
-        for available in (False, True):
-            if available:
-                path.write_text("# 报告\n\n内容 100%\n")
-            console.request_sync(flow.id, active_only=False)
-            for number in range(2):
-                with store.connection() as connection:
-                    connection.execute("UPDATE console_sync SET pending=FALSE WHERE source='github'")
-                    connection.execute("UPDATE console_sync SET next_at=now() WHERE source='worker'")
-                claim = runtime.console.store.claim()
-                assert claim is not None and claim.source == "worker"
-                if number == 0:
-                    assert claim.cursor is None
-                await runtime.console.sync(claim)
-            current = archive.page(flow.id, limit=50)
-            assert current.total == 53
-            assert not runtime.console.store.claim()
-            if not available:
-                assert current.items[0].body == text
-                continue
-            rewritten = current.items[0].body
-            assert rewritten.startswith("[报告](</api/files/")
-            link_id = rewritten.removeprefix("[报告](</api/files/").removesuffix(">)").split("#")[0]
-            assert rewritten.endswith("#name=%E6%8A%A5%E5%91%8A.md>)")
-            assert len(link_id) == 32
-            assert await runtime.files.read(link_id) == path.read_bytes()
-            assert all(item.body == rewritten for item in current.items)
-            assert archive.page(flow.id, snapshot=current.snapshot, cursor=current.next_cursor,
-                                limit=50).items[-1].body == rewritten
+        from app.controler.console.job_history import JobHistory
+
+        history = JobHistory(store.database, runtime.conversations.broker, tmp_path / "history", runtime.console)
+        async def first_page():
+            return await history.page(flow.id, cursor=None, backward=False, limit=20,
+                                      snapshot=None, since=None, parent=None)
+
+        path.write_text("# 报告\n\n内容 100%\n")
+        current = await first_page()
+        assert current.has_more
+        rewritten = current.items[0].body
+        assert rewritten.startswith("[报告](</api/files/")
+        link_id = rewritten.removeprefix("[报告](</api/files/").removesuffix(">)").split("#")[0]
+        assert rewritten.endswith("#name=%E6%8A%A5%E5%91%8A.md>)")
+        assert len(link_id) == 32
+        assert await runtime.files.read(link_id) == path.read_bytes()
+        assert all(item.body == rewritten for item in current.items)
+        assert (await first_page()) == current
         assert store.jobs.list_jobs(flow.id) == jobs_before
         assert len(agent.started) == 1

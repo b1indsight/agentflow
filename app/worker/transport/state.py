@@ -355,7 +355,7 @@ class WorkerStateCallbacks:
                 self._reported_sessions.add(assignment.job_id)
                 await self._send_payload(SessionStarted(
                     **call_header(), method="server.session_started",
-                    arguments=SessionIdentity(job_id=assignment.job_id,
+                    arguments=SessionIdentity(job_id=assignment.job_id, history=execution.state.history,
                                               assignment_token=assignment.assignment_token, session_id=sid),
                 ))
             terminal = execution.result_for_registration()
@@ -604,6 +604,7 @@ class WorkerStateCallbacks:
             job_id=terminal.job_id,
             assignment_token=terminal.assignment_token,
             result=result_payload,
+            history=None if isinstance(terminal, Succeeded) else terminal.history,
             agent_usage=agent_usage,
             error=None if isinstance(terminal, Succeeded) else terminal.error,
         )

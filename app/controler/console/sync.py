@@ -1,4 +1,4 @@
-"""Process durable source work, actively querying bounded Worker history pages."""
+"""Process durable GitHub source work."""
 
 import asyncio
 from collections.abc import Callable
@@ -9,15 +9,13 @@ from loguru import logger
 from psycopg import Error as DatabaseError
 from psycopg_pool import PoolTimeout
 
-from app.contracts.conversation import ConversationFailure, ConversationItem
-from app.controler.workers.conversation import ConversationService
 from app.github import GitHubApp, GitHubError, Repository, retry_delay
-from app.github.console import Observation, read_source, sources
+from app.github.console import read_source, sources
 from app.persistence.console_sync import ConsoleSyncStore, SyncClaim
 from app.persistence.database import Database
 
 
-async def _drain[T](future: asyncio.Future[T]) -> T:
+async def drain[T](future: asyncio.Future[T]) -> T:
     """Settle owned work before delivering cancellation, even after repeated requests."""
     cancelled = False
     try:
@@ -41,10 +39,9 @@ class ConsoleSynchronizer:
     """
 
     def __init__(
-        self, github: GitHubApp, conversations: ConversationService, *, database: Database
+        self, github: GitHubApp, *, database: Database
     ) -> None:
         self.github = github
-        self.conversations = conversations
         self.store = ConsoleSyncStore(database)
         self._slots = asyncio.Semaphore(4)
 
@@ -52,7 +49,7 @@ class ConsoleSynchronizer:
         """Drain short DB-only threads before releasing capacity or closing the pool."""
         async with self._slots:
             task = asyncio.create_task(asyncio.to_thread(call))
-            return await _drain(task)
+            return await drain(task)
 
     async def run(self) -> None:
         while True:
@@ -73,7 +70,7 @@ class ConsoleSynchronizer:
                         for task in tasks:
                             if not task.done() and not task.cancelling():
                                 task.cancel()
-                        await _drain(asyncio.gather(*tasks, return_exceptions=True))
+                        await drain(asyncio.gather(*tasks, return_exceptions=True))
                     continue
             except (DatabaseError, PoolTimeout):
                 logger.warning(
@@ -99,25 +96,6 @@ class ConsoleSynchronizer:
                             limitations=["remote_deleted_or_pre_ingestion_versions_unrecoverable"],
                         )
                     )
-                elif claim.source == "worker":
-                    page = await self.conversations.read(claim.flow_id, claim.cursor, 50)
-                    if page.flow_id != claim.flow_id:
-                        raise ConversationFailure("invalid_response")
-                    limitations: list[str] = []
-                    items = [self._worker(item, claim) for item in page.items]
-                    if any(item.truncated for item in page.items):
-                        limitations.append("worker_source_truncated")
-                    await self.db(
-                        lambda: self.store.finish(
-                            claim,
-                            items,
-                            cursor=page.next_cursor,
-                            more=page.has_more,
-                            limitations=limitations,
-                            unavailable_reason=page.unavailable_reason,
-                            sessions=page.sessions,
-                        )
-                    )
                 elif claim.source.startswith(("commit.check_runs:", "commit.statuses:")):
                     await self.db(lambda: self.store.retire_commit_ci(claim))
                 else:
@@ -138,17 +116,6 @@ class ConsoleSynchronizer:
                             children=page_remote.child_sources,
                         )
                     )
-        except ConversationFailure as error:
-            reset = error.code == "cursor_invalid"
-            await self.db(
-                partial(
-                    self.store.fail,
-                    claim,
-                    error.code,
-                    delay=retry_delay(claim.failures + 1, datetime.now(UTC)),
-                    reset_cursor=reset,
-                )
-            )
         except GitHubError as error:
             await self.db(
                 partial(
@@ -166,51 +133,3 @@ class ConsoleSynchronizer:
             await self.db(
                 lambda: self.store.fail(claim, "source_cursor_invalid", delay=30, reset_cursor=True)
             )
-
-    @staticmethod
-    def _worker(item: ConversationItem, claim: SyncClaim) -> Observation:
-        timestamp = item.timestamp
-        timestamp_unknown = timestamp is None
-        try:
-            occurred = datetime.fromisoformat(timestamp) if timestamp else claim.created_at
-            if occurred.tzinfo is None:
-                raise ValueError("unknown timezone")
-        except ValueError:
-            occurred = claim.created_at
-            timestamp_unknown = True
-        # The source identity/generation, not the current job, owns these historic records.
-        metadata: dict[str, str | int | bool | None] = {
-            "attempt_id": item.attempt_id,
-            "session_id": item.session_id,
-            "session_generation": item.session_generation,
-            "record_id": item.id,
-            "role": item.role,
-            "source_truncated": item.truncated,
-            "timestamp_unknown": timestamp_unknown,
-            "call_id": item.call_id,
-        }
-        body = item.content.text
-        title = item.content.name or item.kind
-        if item.kind != "message":
-            body = body or item.content.arguments or ""
-            original_size = len(body)
-            body = body[:2000]
-            metadata.update(
-                summary=True,
-                displayed_characters=original_size,
-                summary_truncated=original_size > len(body),
-                query="conversation",
-                arguments_available=item.content.arguments is not None,
-            )
-        return Observation(
-            key=f"worker:{item.attempt_id}:{item.session_generation}:{item.id}",
-            attempt_id=item.attempt_id,
-            source="worker",
-            kind=item.kind,
-            occurred_at=occurred,
-            updated_at=occurred,
-            author=item.role,
-            title=title,
-            body=body,
-            metadata=metadata,
-        )

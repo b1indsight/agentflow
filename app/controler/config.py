@@ -26,6 +26,7 @@ class FileShareRule(BaseModel):
 class ServerSettings(BaseSettings):
     """Secrets and tuning used only by the control-plane process."""
 
+    history_root: Path = Path("./data/history")
     log_format: Literal["text", "json"] = "text"
 
     model_config = SettingsConfigDict(

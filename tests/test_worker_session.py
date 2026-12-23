@@ -264,3 +264,26 @@ async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path
     shutting_down = WorkerExecution(worker_id="worker", executor=executor, state=other)
     await shutting_down.shutdown()
     assert shutting_down.result_for_registration() is None
+
+
+@pytest.mark.parametrize("outcome", ["success", "failure", "unknown_session"])
+async def test_stop_after_restart_keeps_terminal_history(tmp_path: Path, outcome: str) -> None:
+    from app.contracts.conversation import JobHistoryRange
+
+    journal = ExecutionState(tmp_path, 3)
+    journal.record_received(assignment_args())
+    journal.record_started()
+    interval = JobHistoryRange(session_id="019eac3b-a60c-7a93-a442-3718f660fc8c", end="end")
+    journal.history = interval
+    journal.complete(RuntimeError("failed") if outcome=="failure" else execution_rpc.CodingResult(
+        session_id=None if outcome=="unknown_session" else interval.session_id, last_message="done", exit_code=0, history=interval,
+    ))
+    restarted = ExecutionState(tmp_path, 3)
+    assert restarted.history is None
+    owner = WorkerExecution(worker_id="worker", executor=Mock(spec=WorkerExecutor), state=restarted)
+    fence = StopFence(request_id="stop", flow_id=3, job_id=5, assignment_token="assignment-1")
+    try:
+        receipt = await owner.stop(fence)
+        assert receipt is not None and receipt.history == (None if outcome=="unknown_session" else interval)
+    finally:
+        await owner.shutdown()

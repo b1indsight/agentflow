@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from pydantic import SecretStr, TypeAdapter
 
+from app.contracts.conversation import JobHistoryRange
 from app.contracts.protocol.common import StopFence
 from app.contracts.protocol.execution import (
     AgentUsage,
@@ -47,6 +48,7 @@ class ExecutionState:
         self.assignment: AssignmentArguments | None = None
         # Any issued token may be echoed much later in the agent's terminal output.
         self.push_tokens: set[SecretStr] = set()
+        self.history: JobHistoryRange | None = None
         self.observed_session_id: str | None = None
         self.agent_usage: AgentUsage | None = None
 
@@ -127,6 +129,7 @@ class ExecutionState:
             raise ExecutionStateError("active assignment is missing")
         if isinstance(outcome, Exception):
             terminal: TerminalPayload = Failed(
+                history=self.history,
                 job_id=assignment.job_id,
                 assignment_token=assignment.assignment_token,
                 error=str(outcome),
@@ -192,6 +195,7 @@ class ExecutionState:
         )
         self._write(record)
         self.push_tokens = set()
+        self.history = None
         self.observed_session_id = None
         self.agent_usage = None
         self.assignment = assignment

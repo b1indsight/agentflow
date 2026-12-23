@@ -29,6 +29,7 @@ from app.contracts.conversation import (
     ConversationFailure,
     HistoryPage,
     HistoryQuery,
+    session_backend,
 )
 from app.contracts.files import FileFailure, decode_file
 from app.contracts.protocol.common import (
@@ -82,7 +83,7 @@ from app.domain.models import CODING_BACKENDS, CodingBackend, PushCapability
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.amp.archive import AmpThreadArchives
-from app.worker.agents.base import CodingAgent
+from app.worker.agents.base import CodingAgent, HistorySource, history_boundary
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.history_links import link_history
 from app.worker.agents.model_catalog import CatalogUnavailable
@@ -403,9 +404,7 @@ class WorkerRuntime:
         if not self.settings.execute:
             return HistoryPage(session_id=query.session_id, status="unsupported")
         deadline = asyncio.get_running_loop().time() + HISTORY_TIMEOUT
-        backend = "amp" if query.session_id.startswith("T-") else "codex"
-        if query.session_id.startswith("agy-"):
-            backend = "agy"
+        backend = session_backend(query.session_id)
         source = self._agents[backend]
         # History requests identify a session, not an assignment. Mask every token the
         # worker still holds without sharing mutable executor state with the reader thread.
@@ -413,7 +412,18 @@ class WorkerRuntime:
                                      for token in execution.state.push_tokens}) if backend == "codex" else None
         try:
             async with asyncio.timeout_at(deadline):
+                if query.live_job_id is not None:
+                    job = self.lookup_execution(query.live_job_id)
+                    if (not isinstance(source, HistorySource) or job is None or job.lease() is None or job.state.history is None
+                            or job.state.history.session_id != query.session_id):
+                        raise ConversationFailure("history_unavailable")
+                    end = await history_boundary(source, query.session_id)
+                    if end is None or self.lookup_execution(query.live_job_id) is not job or job.lease() is None:
+                        raise ConversationFailure("history_unavailable")
+                    query = query.model_copy(update={"end_cursor": end})
                 page = await asyncio.to_thread(source.read_history, query)
+                if query.live_job_id is not None:
+                    page.snapshot_end = query.end_cursor
         except TimeoutError:
             raise ConversationFailure("query_timeout") from None
         finally:

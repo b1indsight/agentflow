@@ -9,7 +9,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Discriminator, Field, Tag, model_validator
 
-from app.contracts.conversation import CODEX_THREAD_ID
+from app.contracts.conversation import JobHistoryRange, SessionId
 from app.contracts.input_images import InputImage
 from app.contracts.protocol.common import (
     ExecutionIdentity,
@@ -150,6 +150,7 @@ class InitialTaskResult(CodingTaskResult):
 
 class CodingResult(CodingTaskResult):
     """One worker-verified coding turn, identified by the enclosing assignment."""
+    history: JobHistoryRange | None = Field(default=None, exclude_if=lambda v: v is None)
     session_id: str | None
     last_message: str
     exit_code: int
@@ -209,12 +210,24 @@ class Succeeded(ExecutionIdentity):
 
 
 class Failed(ExecutionIdentity):
+    history: JobHistoryRange | None = Field(default=None, exclude_if=lambda v: v is None)
     type: Literal["failed"] = "failed"
     error: str
 
 
+def terminal_history(terminal: Failed | Succeeded) -> JobHistoryRange | None:
+    """Use identical session evidence on result delivery and stop replay."""
+    if isinstance(terminal, Failed):
+        return terminal.history
+    result = terminal.result
+    if isinstance(result, CodingResult) and result.history and result.history.session_id == result.session_id:
+        return result.history
+    return None
+
+
 class ExecutionStopped(StopFence):
     """Durable evidence of stopped execution, without delivery metadata."""
+    history: JobHistoryRange | None = Field(default=None, exclude_if=lambda v: v is None)
 
     execution_nonce: str = Field(min_length=1, max_length=128)
 
@@ -326,7 +339,8 @@ class RecoveryRejected(ToolCall):
 
 
 class SessionIdentity(ExecutionIdentity):
-    session_id: str = Field(pattern=rf"^{CODEX_THREAD_ID}$")
+    session_id: SessionId
+    history: JobHistoryRange | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class SessionStarted(_ExecutionCall):
@@ -382,6 +396,7 @@ class ExecuteResult(ToolResult):
     method: Literal["worker.execute"]
     job_id: int
     assignment_token: str
+    history: JobHistoryRange | None = Field(default=None, exclude_if=lambda v: v is None)
     # Display-only metadata stays outside terminal() and its durable digest.
     agent_usage: AgentUsage | None = Field(default=None, exclude_if=lambda v: v is None)
     result: ExecutionResult | None = None
@@ -397,7 +412,7 @@ class ExecuteResult(ToolResult):
                 job_id=self.job_id, assignment_token=self.assignment_token, result=self.result
             )
         assert self.error is not None
-        return Failed(job_id=self.job_id, assignment_token=self.assignment_token, error=self.error)
+        return Failed(job_id=self.job_id, assignment_token=self.assignment_token, error=self.error, history=self.history)
 
 
 class StopResult(_ExecutionResult):

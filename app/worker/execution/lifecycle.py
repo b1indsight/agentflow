@@ -20,6 +20,7 @@ from app.contracts.protocol.execution import (
     RecoveryDescriptor,
     ResultAcceptance,
     TerminalPayload,
+    terminal_history,
 )
 from app.contracts.protocol.tools import (
     FlowSearchQuery,
@@ -443,7 +444,9 @@ class WorkerExecution:
                     raise WorkerProtocolError(
                         "stop blocked: executor cleanup was not confirmed"
                     ) from exc
+            history = terminal_history(record.terminal) if record.terminal else self.state.history
             receipt = ExecutionStopped(
+                history=history,
                 request_id=request.request_id,
                 flow_id=request.flow_id,
                 job_id=request.job_id,

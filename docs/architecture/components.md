@@ -177,7 +177,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 [数据库模块](../../app/persistence/database.py)管理共享连接池和事务；服务按职责使用具体仓储。在同一事务里，可以把阶段变化写入 `flows` 并追加一条解释变化的[Flow 事实](flow-ledger.md)。Job 的结果、工作区的占用和 GitHub 写入回执另有记录，不靠解释一段活动文本来决定是否重试。管理命令和测试可通过聚合的 [Store](../../app/persistence/store.py)访问这些仓储。
 
-控制台看板和「会话」页都能读数据库里已发布的记录。后台刷新或 API 客户端要读取尚未采集的编码对话时，控制端才需要联系原 worker，因为原始会话保存在执行机器上。见[会话查询](conversation-api.md)。
+控制台通过活动接口按会话记录分页。[会话列表](../../app/controler/web/useConversation.ts)临时展示读取不完整的页面，重试成功后才推进分页边界。Controller 按 Job 开始事件和外部活动首次登记的版本排序，Job 内按原生游标排序。[Job 历史服务](../../app/controler/console/job_history.py)从 [Job 边界事件](../../app/persistence/job_history.py)核对 Flow 和执行归属。会话请求和完成回执触发的后台任务共用[文件锁和字节索引](../../app/controler/console/history_file.py)。`console_activity` 只追加 `job:{id}:started` 与 `job:{id}:completed` 两类历史事件，`console_sync` 保存运行时来源和待补齐任务。[后台采集器](../../app/controler/console/sync.py)负责 GitHub 来源。见[会话查询](conversation-api.md)。
 
 **读取历史时，先按记录的用途选择入口。** 要解释“为什么从评审转入归档”，从 Flow 事实及对应 Attempt 查起；要解释“GitHub 已经有评论，为什么修订还没有完成”，应查 Job 和远端操作。比如[最终提交中断的用例](../../tests/test_result_recovery.py)让评论先成功，再在本地完成 Job 的事务中抛错。回滚后评审记录保持原样，Job 的应用时间为空，但评论操作已有成功回执。控制端再应用原结果，便能填上完成时间；GitHub 上还是一条评论，数据库也没多出一份修订 Job。若只看一张表，就无法区分“还要发评论”和“只要完成本地记账”。
 

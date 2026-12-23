@@ -234,7 +234,7 @@ export interface ActivityIdentity extends Pick<
   metadata: Partial<
     Pick<
       ActivityItem["metadata"],
-      "attempt_id" | "session_id" | "session_generation" | "call_id"
+      "attempt_id" | "session_id" | "session_generation" | "call_id" | "slot"
     >
   >;
 }
@@ -306,6 +306,10 @@ export interface ActivityProvenanceSource extends ActivityProvenanceRange {
 }
 
 export interface ActivityPage {
+  history_pending?: boolean;
+  history_cursor?: string;
+  retry_latest?: boolean;
+  error?: string | null;
   previous_cursor?: string | null;
   items: ActivityItem[];
   snapshot: number;

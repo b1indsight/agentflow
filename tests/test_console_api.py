@@ -25,7 +25,6 @@ from app.contracts.turn import TurnContext
 from app.controler.console.events import REPLAY_LIMIT, FlowEventStream
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.http.api import create_app
-from app.controler.workers.conversation import ConversationService
 from app.controler.workflow.service import ControlService
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import InferenceMessage, InferenceTask
@@ -69,8 +68,11 @@ from tests.workspace_fixtures import register_worker, report_settled
 
 
 @pytest.fixture
-def console_runtime(store):
+def console_runtime(store, tmp_path):
+    from app.controler.console.job_history import JobHistory
+
     issuer = AccessIssuer()
+    console = ConsoleSynchronizer(SimpleNamespace(), database=store._db)
     return SimpleNamespace(
         database=store._db,
         settings=issuer.settings,
@@ -81,7 +83,8 @@ def console_runtime(store):
         startup=lambda: None,
         shutdown=issuer.auth.close,
         console_store=ConsoleStore(store._db),
-        console=ConsoleSynchronizer(SimpleNamespace(), SimpleNamespace(), database=store._db),
+        console=console,
+        job_history=JobHistory(store._db, SimpleNamespace(), tmp_path, console),
         conversations=SimpleNamespace(read=AsyncMock()),
         worker_sessions=set(),
         request_skill_sync=Mock(),
@@ -1585,10 +1588,10 @@ def test_explicit_refresh_retries_stopped_sources_in_every_lifecycle(client, iss
     response = client.get(path, headers=headers, params={"refresh": True})
     assert response.status_code == 200
     assert all(source["status"] == "pending" for source in response.json()["sources"])
-    for source in ("github", "worker"):
-        claim = sync.claim()
-        assert claim is not None and claim.flow_id == issue_flow.id and claim.source == source
-        assert sync.finish(claim, [], cursor=None, more=False, limitations=[])
+    claim = sync.claim()
+    assert claim is not None and claim.flow_id == issue_flow.id and claim.source == "github"
+    assert sync.finish(claim, [], cursor=None, more=False, limitations=[])
+    assert sync.claim() is None
     recovered = client.get(path, headers=headers).json()["sources"]
     assert all(
         source["status"] == "available" and source["reason"] is None for source in recovered
@@ -1673,7 +1676,206 @@ def test_edited_hint_and_diff_compare_full_immutable_content_not_preview(client,
     assert response.status_code == 422 and response.json()["detail"] == "diff_too_large"
 
 
-async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_message(
+@pytest.mark.parametrize("case", ["retry", "publish", "cached", "pinned", "background", "comment", "display", "cold_tail"])
+async def test_job_history_range_consistency(case, console_runtime, issue_flow, store, tmp_path, monkeypatch):
+    from app.contracts.conversation import ConversationFailure, JobHistoryRange
+    from app.persistence.job_history import JobHistoryStore
+
+    flow, attempt = issue_flow.id, issue_flow.required_attempt_id
+    register_worker(store, "worker-a", repo=issue_flow.repo, epoch="epoch-1")
+    reader = codex_agent(tmp_path, monkeypatch)
+    path = rollout(tmp_path, [message("assistant", "first")])
+    if case == "pinned":
+        with path.open("a") as file:
+            for i in range(20):
+                file.write(json.dumps(message("assistant", str(i))) + "\n")
+    first = reader.history_cursor(SESSION)
+
+    def publish(start, end):
+        with store.database.transaction() as tx:
+            tx.exec("UPDATE attempts SET coding_agent='codex' WHERE id=%s", (attempt,))
+            job = tx.scalar(
+                "INSERT INTO jobs(flow_id,attempt_id,kind,state,assigned_worker_id,started_at,created_at,updated_at)"
+                " VALUES(%s,%s,'coding','done','worker-a',now(),now(),now()) RETURNING id", (flow, attempt),
+            )
+            JobHistoryStore(tx).publish(job, "worker-a", JobHistoryRange(
+                session_id=SESSION, start=start, end=end,
+            ), live=end is None)
+            return job
+
+    job = publish(None, first if case in ("publish","background","cold_tail") else None)
+    calls = []
+
+    def append():
+        with path.open("a") as file:
+            file.write(json.dumps(message("assistant", "second")) + "\n")
+        return reader.history_cursor(SESSION)
+
+    async def query(worker, request):
+        calls.append(request.cursor)
+        if (case == "retry" and len(calls) <= 2) or (case == "pinned" and len(calls) == 2):
+            raise ConversationFailure("worker_unavailable")
+        if case == "publish" and len(calls) == 1:
+            # Another job finishes while the controller is waiting on the first.
+            publish(first, append())
+        page = reader.read_history(request.model_copy(update={"limit": 20}))
+        if case == "display":
+            page.items[0].content.text=json.dumps({"summary":"摘要","needs_clarification":["问题"],
+                                                 "input_request":"补充","vcs_backend_used":"jj"})
+            page.items[0].timestamp="invalid-date"
+            page.items[0].truncated=True
+        if request.live_job_id:
+            page.snapshot_end = reader.history_cursor(SESSION)
+        return page
+
+    history = console_runtime.job_history
+    history.root = tmp_path / "cache"
+    history.broker = SimpleNamespace(query=query)
+
+    async def read(snapshot=None, marker=None):
+        return await history.page(flow, cursor=None, backward=False, snapshot=snapshot,history_cursor=marker,
+                                  since=None, parent=None, limit=50)
+
+    if case == "cold_tail":
+        # The comment fills the window but the last Job still comes after it.
+        ActivityStore(store.database).append(flow,activity_record(issue_flow,"comment:1","issue.comments","comment","owner",body="comment"))
+        publish(first,append())
+        tail=await history.page(flow,cursor=None,backward=True,snapshot=None,since=None,parent=None,limit=1)
+        assert [i.body for i in tail.items]==["second"]
+        assert calls==[None,first]
+    elif case == "background":
+        # No frontend read is needed. A restarted controller consumes pending work.
+        task=asyncio.create_task(history.run())
+        try:
+            async with asyncio.timeout(4):
+                while store.database.scalar("SELECT pending FROM console_sync WHERE flow_id=%s AND source=%s",
+                                            (flow, f"worker:job:{job}")):
+                    await asyncio.sleep(0.03)
+        finally:
+            task.cancel()
+            await asyncio.gather(task,return_exceptions=True)
+        assert calls==[None]
+        assert [item.body for item in (await read()).items]==["first"] and calls==[None]
+        with store.database.transaction() as tx:
+            JobHistoryStore(tx).publish(job,"worker-a",JobHistoryRange(session_id=SESSION,end=first),live=False)
+        events = store.database.all("SELECT key,metadata FROM console_activity WHERE flow_id=%s AND source='job_history' ORDER BY version",(flow,))
+        assert [e["key"] for e in events]==[f"job:{job}:started",f"job:{job}:completed"]
+        assert events[0]["metadata"]["end"] is None and events[1]["metadata"]["end"]==first
+    elif case=="comment":
+        ActivityStore(store.database).append(flow,activity_record(issue_flow,"comment:1","issue.comments","comment","owner",body="comment"))
+        original=await read()
+        assert [item.body for item in original.items]==["first","comment"]
+        append()
+        delta=await history.page(flow,cursor=original.next_cursor,backward=False,snapshot=None,
+                                 since=original.snapshot,parent=None,limit=20,history_cursor=original.history_cursor)
+        assert not delta.items and delta.changes=={"backfilled":1}
+        assert [item.body for item in (await read(delta.snapshot)).items]==["first","second","comment"]
+    elif case=="display":
+        reply=await read()
+        assert reply.items[0].body=="摘要\n\n待澄清：\n\n- 问题\n\n补充"
+        assert reply.items[0].metadata["timestamp_unknown"]
+        assert any("worker_source_truncated" in source.limitations for source in reply.sources)
+    elif case == "pinned":
+        # The terminal receipt must not expand a retry of an earlier live sample.
+        failed = await read()
+        assert failed.error and len(failed.items) == 20
+        with store.database.transaction() as tx:
+            JobHistoryStore(tx).publish(job, "worker-a", JobHistoryRange(
+                session_id=SESSION, end=append(),
+            ), live=False)
+        recovered = await read(failed.snapshot,failed.history_cursor)
+        assert not recovered.error and len(recovered.items) == 21
+        assert len(calls) == 3
+        assert (await read()).items[-1].body == "second"
+    elif case == "cached":
+        # A sample's EOF stops being the job's EOF after a second block arrives.
+        first_page = await read()
+        assert first_page.history_pending and not first_page.has_more
+        append()
+        assert [r.body for r in (await read()).items] == ["first", "second"]
+        assert (await read(first_page.snapshot,first_page.history_cursor)).items == first_page.items
+        assert len(calls) == 2
+    elif case == "retry":
+        # No block exists yet to carry the continuation across pinned retries.
+        failed = await read()
+        assert failed.error == "worker_unavailable"
+        assert failed.retry_latest and (await read()).error == "worker_unavailable"
+        append()
+        recovered = await read()
+        assert recovered.snapshot == failed.snapshot and not recovered.error
+        assert recovered.history_cursor and not failed.history_cursor
+        assert [row.body for row in recovered.items] == ["first","second"]
+        assert len(calls) == 3
+    else:
+        page = await read()
+        latest = await read()
+        assert [row.body for row in latest.items] == ["first", "second"]
+        assert page.snapshot < latest.snapshot or page.items == latest.items
+
+
+async def test_activity_retries_an_interrupted_terminal_range_at_the_same_snapshot(
+    client, headers, console_runtime, issue_flow, store, tmp_path, monkeypatch,
+):
+    # Terminal records already belong to the snapshot even if delivery stops
+    # halfway through this page. Replaying the request must not report new activity.
+    from app.contracts.conversation import ConversationFailure, JobHistoryRange
+    from app.persistence.job_history import JobHistoryStore
+
+    flow = issue_flow.id
+    attempt = issue_flow.required_attempt_id
+    register_worker(store, "worker-a", repo=issue_flow.repo, epoch="epoch-1")
+    reader = codex_agent(tmp_path, monkeypatch)
+    rollout(tmp_path, [message("assistant", f"item-{i}") for i in range(100)])
+    with store.database.transaction() as tx:
+        tx.exec("UPDATE attempts SET coding_agent='codex' WHERE id=%s", (attempt,))
+        job = tx.scalar(
+            "INSERT INTO jobs(flow_id,attempt_id,kind,state,assigned_worker_id,started_at,created_at,updated_at)"
+            " VALUES(%s,%s,'coding','done','worker-a',now(),now(),now()) RETURNING id", (flow, attempt),
+        )
+        JobHistoryStore(tx).publish(job, "worker-a", JobHistoryRange(
+            session_id=SESSION, end=reader.history_cursor(SESSION),
+        ), live=False)
+
+    calls = []
+
+    async def query(worker_id, request):
+        calls.append(request.cursor)
+        if len(calls) in (1, 3):
+            raise ConversationFailure("worker_unavailable")
+        return reader.read_history(request.model_copy(update={"limit": 20}))
+
+    console_runtime.job_history.broker = SimpleNamespace(query=query)
+    url = f"/api/flows/{flow}/activity"
+    empty = client.get(url, headers=headers, params={"limit": 50}).json()
+    assert empty["error"] == "worker_unavailable" and not empty["items"]
+    params = {"snapshot": empty["snapshot"], "since": empty["snapshot"], "limit": 50}
+    partial = client.get(url, headers=headers, params=params).json()
+    assert partial["error"] == "worker_unavailable" and len(partial["items"]) == 20
+    assert not partial["next_cursor"]
+    complete = client.get(url, headers=headers, params=params).json()
+    assert not complete.get("error") and complete["items"][:20] == partial["items"]
+    assert calls[2] == calls[3] and calls[2] is not None
+    assert complete["has_more"] and len(complete["items"]) == 50
+    assert len(calls)==5  # 60 available, last two windows are outside the requested page.
+    tail = client.get(url, headers=headers, params={**params, "cursor": complete["next_cursor"]}).json()
+    assert not tail["has_more"] and not tail.get("error")
+    assert [row["body"] for row in complete["items"] + tail["items"]] == [f"item-{i}" for i in range(100)]
+    assert all(page["snapshot"] == empty["snapshot"] and not page["changes"] for page in (partial, complete, tail))
+
+    # A missing line cannot turn the following valid lines into a contiguous prefix.
+    cache = console_runtime.job_history.path(flow, attempt)
+    lines = cache.read_bytes().splitlines(keepends=True)
+    assert len(lines) == 5
+    cache.with_suffix(".idx").unlink()
+    cache.write_bytes(lines[0] + b"".join(lines[2:]))
+    before_repair = len(calls)
+    restored = client.get(url, headers=headers, params={**params, "backward": True}).json()
+    assert restored["items"] == tail["items"]
+    assert calls[before_repair:] == [calls[3], *calls[4:before_repair]]
+    assert cache.read_bytes() == b"".join(lines)
+
+
+async def test_job_history_is_lazy_and_isolated_across_rolling_session_boundaries(
     console_runtime, headers, issue_flow, store, tmp_path, monkeypatch
 ):
     register_worker(store, "worker-a", repo=issue_flow.repo, epoch="epoch-1")
@@ -1726,97 +1928,195 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
         },
         *(
             stamped("user" if index % 2 == 0 else "assistant", f"message-{index}", index + 5)
-            for index in range(52)
+            for index in range(72)
         ),
     ]
     path = rollout(tmp_path, records)
     reader = codex_agent(tmp_path, monkeypatch)
+    from app.contracts.conversation import ConversationFailure, JobHistoryRange
+
     seen_cursors: list[str | None] = []
+    interrupt = True
+    different = False
 
     async def query(worker_id, request):
+        nonlocal interrupt
         assert worker_id == "worker-a"
         seen_cursors.append(request.cursor)
-        return reader.read_history(request)
+        if interrupt and len(seen_cursors) == 2:
+            interrupt = False
+            raise ConversationFailure("worker_unavailable")
+        result = reader.read_history(request.model_copy(update={"limit": 20}))
+        if different:
+            result.items[0].content.text = "Different"
+        return result
 
-    conversations = ConversationService(SimpleNamespace(query=query), database=store._db)
-    sync = ConsoleSynchronizer(Mock(), conversations, database=store._db)
+    from app.controler.console.job_history import JobHistory
+    from app.persistence.job_history import JobHistoryStore
 
-    def only_worker_due(*, clear_dirty: bool = False) -> None:
-        with store.connection() as connection:
-            if clear_dirty:
-                connection.execute("UPDATE console_sync SET pending=(source='worker'),dirty=FALSE,next_at=now()")
-            else:
-                connection.execute("UPDATE console_sync SET pending=(source='worker'),next_at=now()")
+    flow = issue_flow.id
+    console_runtime.job_history = JobHistory(store.database, SimpleNamespace(query=query), tmp_path / "cache",
+                                             console_runtime.console)
 
-    only_worker_due(clear_dirty=True)
-    first_claim = sync.store.claim()
-    assert first_claim is not None and first_claim.source == "worker" and first_claim.cursor is None
-    await sync.sync(first_claim)
+    def publish(start, end, attempt_id=attempt.id, *, live=False):
+        with store.database.transaction() as tx:
+            job = tx.scalar(
+                "INSERT INTO jobs(flow_id,attempt_id,kind,state,assigned_worker_id,started_at,created_at,updated_at)"
+                " VALUES(%s,%s,'coding','done','worker-a',now(),now(),now()) RETURNING id",
+                (flow, attempt_id),
+            )
+            JobHistoryStore(tx).publish(job, "worker-a", JobHistoryRange(session_id=SESSION, start=start, end=end),
+                                        live=live)
+            return job
 
-    only_worker_due()
-    second_claim = sync.store.claim()
-    assert second_claim is not None and second_claim.source == "worker"
-    assert second_claim.cursor is not None
-    await sync.sync(second_claim)
-    assert sync.store.claim() is None
-    assert len(seen_cursors) == 2 and seen_cursors[0] is None and seen_cursors[1] is not None
-    eof_source = next(s for s in ConsoleStore(store._db).sources(issue_flow.id) if s.source == "worker")
-    assert eof_source.status == "available" and eof_source.reason is None
-
-    checkpoint = sql_one(store, 
-        "SELECT cursor FROM console_sync WHERE flow_id=%s AND source='worker'",
-        (issue_flow.id,),
-    )
-    assert checkpoint is not None and checkpoint["cursor"] is not None
-    eof_cursor = checkpoint["cursor"]
-
-    # Append a new assistant reply after EOF and enqueue the next incremental sync.
+    with store.connection() as conn:
+        conn.execute("UPDATE attempts SET coding_agent='codex' WHERE id=%s", (attempt.id,))
+    boundary = reader.history_cursor(SESSION)
+    first_job = publish(None, boundary)
+    comment = activity_record(issue_flow, "comment:7", "issue.comments", "comment", "owner", body="interleaved")
+    comment = comment.model_copy(update={"occurred_at": issue_flow.created_at + timedelta(seconds=78)})
+    ActivityStore(store.database).append(flow, comment)
     with path.open("a") as file:
+        for number in range(20):
+            file.write(json.dumps(stamped("assistant", f"second-{number}", number + 79)) + "\n")
         file.write(json.dumps(stamped("assistant", "Final appended assistant reply", 100)) + "\n")
-
-    ConsoleStore(store._db).request_sync(issue_flow.id)
-    only_worker_due()
-    third_claim = sync.store.claim()
-    assert third_claim is not None and third_claim.source == "worker"
-    assert third_claim.cursor == eof_cursor
-    await sync.sync(third_claim)
-    assert len(seen_cursors) == 3 and seen_cursors[2] is not None
-
+    end = reader.history_cursor(SESSION)
+    second = publish(boundary, end)
     with TestClient(create_app(console_runtime)) as client:
-        api_path = f"/api/flows/{issue_flow.id}/activity"
-        items: list[dict] = []
-        cursor: str | None = None
-        sources: list[dict] = []
-        while True:
-            params = {"limit": 50} if cursor is None else {"limit": 50, "cursor": cursor}
-            body = client.get(api_path, headers=headers, params=params).json()
-            items.extend(body["items"])
-            sources = body["sources"]
-            if not body["has_more"]:
-                break
-            cursor = body["next_cursor"]
+        url = f"/api/flows/{flow}"
+        assert client.get(url, headers=headers).status_code == 200
+        assert not seen_cursors
+        latest = url + "/activity?backward=true&limit=20"
+        assert client.get(latest).status_code == 401
+        assert client.get(latest.replace(f"flows/{flow}", "flows/999999"), headers=headers).status_code == 404
+        # A failed second request must leave a resumable prefix, not a complete Job.
+        incomplete = client.get(latest, headers=headers).json()
+        assert any(status["status"] == "partial" for status in incomplete["sources"])
+        assert incomplete["error"] == "worker_unavailable"
+        assert len(incomplete["items"]) == 20
+        assert incomplete["next_cursor"] is None and incomplete["previous_cursor"] is None
+        history = console_runtime.job_history
+        prefix, = (await history.index(flow,attempt.id)).blocks
+        assert prefix.job == first_job
+        assert prefix and prefix.next_cursor != end
+        assert seen_cursors == [None, prefix.next_cursor]
+        snapshot = incomplete["snapshot"]
+        page = client.get(f"{latest}&snapshot={snapshot}&since={snapshot}", headers=headers).json()
+        assert not page.get("error") and page["snapshot"] == incomplete["snapshot"] and not page["changes"]
+        blocks = (await history.index(flow,attempt.id)).blocks
+        assert blocks[-1].job == second and blocks[-1].next_cursor == end
+        assert len(page["items"]) == 20
+        assert page["items"][-1]["body"] == "Final appended assistant reply"
+        assert seen_cursors[2] == prefix.next_cursor and seen_cursors.count(boundary) == 1
+        restore = {"cursor": page["previous_cursor"], "snapshot": page["snapshot"]}
+        assert client.get(url + "/activity", params=restore, headers=headers).json()["items"] == page["items"]
+        assert seen_cursors.count(None) == 1
+        earlier = page
+        items = []
+        while earlier["previous_cursor"]:
+            params = {"cursor": earlier["previous_cursor"], "snapshot": page["snapshot"], "backward": True}
+            earlier = client.get(url + "/activity", headers=headers, params=params).json()
+            items = earlier["items"] + items
+        assert [i["body"] for i in items[-3:]] == ["message-71", "interleaved", "second-0"]
+        assert None in seen_cursors
+        assert "message-71" not in str(store.database.all(
+            "SELECT * FROM console_activity WHERE flow_id=%s", (flow,),
+        ))
+        assert len({i["key"] for i in items}) == len(items)
+        assert not any(i["source"] == "job_history" for i in items)
+        assert any(i["title"] == "web_search" and "incremental checkpoint" in i["body"] for i in items)
+        assert any(i["body"] == "Attached UI screenshot\n[image]" for i in items)
+        assert len(list((tmp_path / "cache").rglob("*.jsonl"))) == 1
+        history.path(flow,attempt.id).with_suffix(".idx").unlink()
+        seen_cursors.clear()
+        console_runtime.job_history = JobHistory(store.database, SimpleNamespace(query=query), tmp_path / "cache",
+                                                 console_runtime.console)
+        assert client.get(latest, headers=headers).json()["items"] == page["items"]
+        target = page["items"][-1]
+        key = {"key": target["key"], "version": target["version"]}
+        assert client.get(url + "/activity/content", headers=headers, params=key).json()["text"] == target["body"]
+        assert client.get(url + "/activity/versions", headers=headers, params=key).json()["items"] == [target]
+        assert not seen_cursors
 
-    worker_source = next(source for source in sources if source["source"] == "worker")
-    assert worker_source["status"] == "available" and worker_source["reason"] is None
-    assert any(
-        item["source"] == "worker"
-        and item["kind"] == "tool_call"
-        and item["title"] == "web_search"
-        and "incremental checkpoint" in item["body"]
-        for item in items
-    )
-    assert any(
-        item["source"] == "worker"
-        and item["author"] == "user"
-        and item["body"] == "Attached UI screenshot\n[image]"
-        for item in items
-    )
-    assert any(
-        item["source"] == "worker"
-        and item["author"] == "assistant"
-        and item["body"] == "Final appended assistant reply"
-        for item in items
-    )
+        # A reopened attempt may share the same native session. Losing just its cache
+        # must neither replay the older jobs nor invalidate their published offsets.
+        from app.persistence.flows import AttemptStore
+
+        with store.database.transaction() as tx:
+            reopened = AttemptStore(tx).create(flow, coding_agent="codex", created_at=tx.now())
+        with path.open("a") as file:
+            file.write(json.dumps(stamped("assistant", "Reopened", 110)) + "\n")
+        third = publish(end, reader.history_cursor(SESSION), reopened.id)
+        history = console_runtime.job_history
+        async def read_third():
+            return await history.page(flow,cursor=None,snapshot=None,backward=True,limit=1,since=None,parent=None)
+
+        result, concurrent = await asyncio.gather(read_third(), read_third())
+        assert result == concurrent and [item.body for item in result.items] == ["Reopened"]
+        assert seen_cursors == [end]
+        cache = tmp_path / "cache" / f"flow-{flow}" / f"attempt-{reopened.id}.jsonl"
+        assert b"message-1" not in cache.read_bytes()
+        cache.unlink()
+        assert await read_third() == result
+        assert client.get(latest, headers=headers).json()["items"][-1]["body"] == "Reopened"
+        assert seen_cursors == [end, end]
+
+        # A changed projection invalidates old pointers, but cannot block repair.
+        saved, = (await history.index(flow,reopened.id)).blocks
+        assert saved.job == third
+        cache.write_bytes(cache.read_bytes().replace(b"Reopened", b"Tampered"))
+        different = True
+        repaired=await read_third()
+        assert repaired.items[0].body=="Different"
+        assert repaired.items[0].key!=result.items[0].key
+        expired=client.get(url+"/activity",headers=headers,params={"cursor":result.next_cursor})
+        assert expired.status_code==409
+        different=False
+        cache.unlink()
+        assert await read_third()==result
+
+        # A different deployment can reuse these numeric IDs. No endpoint
+        # may serve bytes belonging to the previous start event.
+        from app.contracts.console import ConsoleFailure
+        original_jobs = history.store.jobs
+        def replaced_jobs(flow_id, snapshot):
+            jobs=original_jobs(flow_id,snapshot)
+            for job in jobs:
+                if job.job==third:
+                    job.origin="different-start"
+            return jobs
+        with monkeypatch.context() as patch:
+            patch.setattr(history.store,"jobs",replaced_jobs)
+            foreign=result.items[0]
+            assert (await read_third()).error=="history_unreadable"
+            assert not (await history.versions(flow,foreign.key,None,None,1)).items
+            with pytest.raises(ConsoleFailure,match="content_not_found"):
+                await history.content(flow,foreign.key,foreign.version,0,128,False)
+
+        # Completion can win while the live page is in flight. Never attach the
+        # stale read to a version newer than the accepted terminal receipt.
+        start = reader.history_cursor(SESSION)
+        with path.open("a") as file:
+            file.write(json.dumps(stamped("assistant", "Finishing", 120)) + "\n")
+        final = reader.history_cursor(SESSION)
+        fourth = publish(start, None, reopened.id, live=True)
+
+        async def finish_during_read(worker, request):
+            reply = reader.read_history(request)
+            if request.live_job_id:
+                reply.snapshot_end = final
+                with store.database.transaction() as tx:
+                    JobHistoryStore(tx).publish(fourth, worker, JobHistoryRange(
+                        session_id=SESSION, start=start, end=final,
+                    ), live=False)
+            return reply
+
+        history.broker.query = finish_during_read
+        assert (await read_third()).items[0].body == "Finishing"
+        terminal = JobHistoryStore(store.database).jobs(flow,2**63-1)[-1]
+        block = (await history.index(flow,reopened.id)).blocks[-1]
+        assert terminal.job == fourth and not terminal.live and block.origin == terminal.origin and not block.live
+        assert block.next_cursor == final
 
 
 def test_codex_transports_share_persisted_model_settings(client, headers, store):

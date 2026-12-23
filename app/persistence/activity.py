@@ -59,6 +59,8 @@ class ActivityCursor(Cursor):
     parent: str | None
     versions: str | None = None
     revision: int = 0
+    before: bool = False
+    slot: int = 0
 
 
 # Decode coding-result summaries and hide GitHub transport receipts at the same boundary.
@@ -106,8 +108,15 @@ _SELECT = (
     "key,version,attempt_id,source,kind,occurred_at,updated_at,observed_at,author,title,"
     f"left({_CURRENT_DISPLAY_BODY},2000) AS body,length({_CURRENT_DISPLAY_BODY}) AS body_length,"
     "url,parent_key,deleted,metadata,"
-    "(source!='flow' AND source!='worker' AND occurred_at<%s) AS prior," + _PREVIOUS
+    "(source NOT IN ('flow','worker','history_file') AND occurred_at<%s) AS prior," + _PREVIOUS
 )
+
+
+_TIMELINE = """
+WITH latest AS (
+ SELECT DISTINCT ON (key) *,min(version) OVER (PARTITION BY key) AS slot
+ FROM console_activity WHERE flow_id=%s AND version<=%s AND source NOT IN ('flow','job_history')
+ """ + _LATEST_ORDER + ") "
 
 
 def _escape_nul(item: Observation) -> Observation:
@@ -130,6 +139,13 @@ def _escape_nul(item: Observation) -> Observation:
 
 class ActivityStore(Repository):
     """Serialize publication with its archive rows, without sequence/commit visibility gaps."""
+
+    def next_version(self, flow_id: int) -> int:
+        """Allocate a visibility version inside the transaction publishing new activity."""
+        return int(self._db.scalar(
+            "UPDATE console_flows SET activity_version=activity_version+1 WHERE flow_id=%s"
+            " RETURNING activity_version", (flow_id,),
+        ))
 
     def append(self, flow_id: int, item: Observation) -> bool:
         """Collect external versions without allowing them to impersonate workflow evidence."""
@@ -260,7 +276,7 @@ class ActivityStore(Repository):
             )
             if duplicate:
                 return False
-            version = row["activity_version"] + 1
+            version = self.using(tx).next_version(flow_id)
             tx.exec(
                 "INSERT INTO console_activity(flow_id,version,attempt_id,key,source,kind,occurred_at,updated_at,"
                 "author,title,body,url,parent_key,deleted,metadata,digest)"
@@ -269,7 +285,6 @@ class ActivityStore(Repository):
                  item.occurred_at, item.updated_at, item.author, item.title, item.body,
                  item.url, item.parent_key, item.deleted, Jsonb(item.metadata), digest),
             )
-            tx.exec("UPDATE console_flows SET activity_version=%s WHERE flow_id=%s", (version, flow_id))
             if item.source == "issue.description" and not item.deleted:
                 tx.exec(
                     "UPDATE console_flows SET state_version=state_version+CASE WHEN title IS DISTINCT FROM %s"
@@ -299,42 +314,48 @@ class ActivityStore(Repository):
         since: int | None = None,
         parent: str | None = None,
         backward: bool = False,
+        ordered: bool = False,
     ) -> ActivityPage:
         """Read chronologically. Backward reads end at the cursor (inclusive) or the latest item."""
         if backward and parent is not None:
             raise ConsoleFailure("cursor_invalid")
         head = self._head(flow_id)
         position = ActivityCursor.decode(cursor) if cursor else None
+        if position and ordered and not position.slot:
+            raise ConsoleFailure("history_cursor_expired", 409)
         if position and (position.flow != flow_id or position.parent != parent or position.versions is not None):
             raise ConsoleFailure("cursor_invalid")
         snapshot = resolve_snapshot(
             head["activity_version"], snapshot, position.snapshot if position else None,
             pin_snapshot=parent is not None, since=since,
         )
-        prefix = (
-            "WITH latest AS (SELECT DISTINCT ON (key) * FROM console_activity"
-            f" WHERE flow_id=%s AND version<=%s AND source!='flow' {_LATEST_ORDER}) "
-        )
+        prefix = _TIMELINE
         # Top-level cached intervals use the same UTF-8 key ordering in the browser.
         order = 'occurred_at,key COLLATE "C"' if parent is None else "occurred_at,key"
+        if ordered:
+            order = 'slot,key COLLATE "C"'
         comparison = "<=" if backward else ">"
+        if position and position.before:
+            comparison = "<" if backward else ">="
         boundary = f" AND ({order}){comparison}(%s,%s)" if position else ""
         sort = 'occurred_at DESC,key COLLATE "C" DESC' if backward else order
+        if ordered and backward:
+            sort = 'slot DESC,key COLLATE "C" DESC'
         with self._db.read_snapshot() as tx:
             total = int(tx.scalar(
                 prefix + "SELECT count(*) FROM latest WHERE parent_key IS NOT DISTINCT FROM %s",
                 (flow_id, snapshot, parent),
             ))
             rows = tx.all(
-                f"{prefix}SELECT {_SELECT} FROM latest current WHERE parent_key IS NOT DISTINCT FROM %s"
+                f"{prefix}SELECT slot,{_SELECT} FROM latest current WHERE parent_key IS NOT DISTINCT FROM %s"
                 f"{boundary} ORDER BY {sort} LIMIT %s",
                 (flow_id, snapshot, head["created_at"], parent,
-                 *((position.time, position.key) if position else ()), limit + 1),
+                 *((position.slot if ordered else position.time, position.key) if position else ()), limit + 1),
             )
 
         def encode(row: Row) -> str:
             return ActivityCursor(
-                flow=flow_id, snapshot=snapshot, time=row["occurred_at"], key=row["key"], parent=parent,
+                flow=flow_id, snapshot=snapshot, time=row["occurred_at"], key=row["key"], parent=parent, slot=row["slot"],
             ).encode()
 
         # The extra row is both the inclusive end of the previous page and the
@@ -348,6 +369,10 @@ class ActivityStore(Repository):
         next_cursor = cursor if parent is None else None
         if rows and (more or parent is None):
             next_cursor = encode(rows[-1])
+        for row in rows:
+            slot = row.pop("slot")
+            if ordered:
+                row["metadata"]["slot"] = slot
         return ActivityPage(
             previous_cursor=previous,
             items=[ActivityItem.model_validate(row) for row in rows],
@@ -359,13 +384,19 @@ class ActivityStore(Repository):
             changes=self._changes(flow_id, since, snapshot) if since is not None else {},
         )
 
+    def display_replies(self, bodies: list[str]) -> list[str]:
+        """Use the same projection for file-backed replies, without storing them."""
+        return [row["display"] for row in self._db.all(
+            f"SELECT {_CURRENT_DISPLAY_BODY} AS display FROM (SELECT body,n,'worker' AS source,"
+            " 'message' AS kind,'assistant' AS author FROM unnest(%s::text[]) WITH ORDINALITY AS r(body,n)) current"
+            " ORDER BY n", (bodies,),
+        )]
+
     def _changes(self, flow_id: int, before: int, after: int) -> dict[str, int]:
         """Compare visible versions, including old edits/deletions and early backfill."""
-        snapshot_cte = (
-            "SELECT DISTINCT ON(key) key,version,occurred_at,deleted,title,body,source,"
-            "metadata,author,kind,url,parent_key FROM console_activity"
-            f" WHERE flow_id=%s AND version<=%s AND source!='flow' {_LATEST_ORDER}"
-        )
+        if before == after:
+            return {}
+        snapshot_cte = _TIMELINE + " SELECT * FROM latest"
         rows = self._db.all(
             f"WITH old AS ({snapshot_cte}), new AS ({snapshot_cte})"
             " SELECT CASE WHEN n.deleted THEN 'deleted' WHEN o.key IS NOT NULL THEN 'edited'"
@@ -394,11 +425,11 @@ class ActivityStore(Repository):
         snapshot = resolve_snapshot(head["activity_version"], snapshot, position.snapshot if position else None)
         with self._db.read_snapshot() as tx:
             total = int(tx.scalar(
-                "SELECT count(*) FROM console_activity WHERE flow_id=%s AND key=%s AND version<=%s",
+                "SELECT count(*) FROM console_activity WHERE source!='job_history' AND flow_id=%s AND key=%s AND version<=%s",
                 (flow_id, key, snapshot),
             ))
             rows = tx.all(
-                f"SELECT {_SELECT} FROM console_activity current WHERE flow_id=%s AND key=%s"
+                f"SELECT {_SELECT} FROM console_activity current WHERE source!='job_history' AND flow_id=%s AND key=%s"
                 " AND version>%s AND version<=%s ORDER BY version LIMIT %s",
                 (head["created_at"], flow_id, key, position.revision if position else 0, snapshot, limit + 1),
             )
@@ -437,7 +468,7 @@ class ActivityStore(Repository):
         body = _display_body("")
         row = self._db.one(
             f"SELECT substring({body} FROM %s FOR %s) AS text,length({body}) AS n"
-            " FROM console_activity WHERE flow_id=%s AND key=%s AND version=%s",
+            " FROM console_activity WHERE source!='job_history' AND flow_id=%s AND key=%s AND version=%s",
             (offset + 1, limit, flow_id, key, version),
         )
         if row is None:
@@ -455,7 +486,7 @@ class ActivityStore(Repository):
         with self._db.read_snapshot() as tx:
             current = tx.one(
                 f"SELECT left({_CURRENT_DISPLAY_BODY},65537) AS body,left(title,4097) AS title,{_PREVIOUS}"
-                " FROM console_activity current WHERE flow_id=%s AND key=%s AND version=%s",
+                " FROM console_activity current WHERE source!='job_history' AND flow_id=%s AND key=%s AND version=%s",
                 (flow_id, key, version),
             )
             if current is None:
@@ -465,7 +496,7 @@ class ActivityStore(Repository):
                 raise ConsoleFailure("previous_version_not_found", 404)
             old = required(tx.one(
                 f"SELECT left({_display_body('')},65537) AS body,left(title,4097) AS title"
-                " FROM console_activity WHERE flow_id=%s AND key=%s AND version=%s",
+                " FROM console_activity WHERE source!='job_history' AND flow_id=%s AND key=%s AND version=%s",
                 (flow_id, key, previous),
             ))
         for item in (old, current):

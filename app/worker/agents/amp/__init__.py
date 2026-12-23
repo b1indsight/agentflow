@@ -183,6 +183,11 @@ class AmpCodingAgent(CliCodingAgent):
     async def read_usage(self, session_id: str) -> None:
         return None
 
+    def history_cursor(self, session_id: str) -> str:
+        if self._history.store is None:
+            raise ConversationFailure("history_unavailable")
+        return self._history.store.history_cursor(session_id)
+
     def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Read a native thread without granting permission to execute coding tasks."""
         return self._history.query(query)
@@ -323,7 +328,8 @@ class AmpCodingAgent(CliCodingAgent):
                 if effort is not None:
                     args.extend(["--effort", effort])
             secrets = credential_values(environment)
-            capture = (Capture(self._history.store, session_id, prompt, secrets)
+            capture = (Capture(self._history.store, session_id, prompt, secrets,
+                               context.on_session_started if context else None)
                        if self._history.store and persistent else None)
             complete = False
             try:

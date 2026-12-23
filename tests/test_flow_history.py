@@ -67,6 +67,7 @@ assert not sys.stdin.read()
         await asyncio.Event().wait()
 
     monkeypatch.setattr(agent, "start", run)
+    monkeypatch.setattr(agent, "history_cursor", driver.history_cursor, raising=False)
     async with AsyncExitStack() as stack:
         if separate:
             socket, conn = queue_pair(worker.worker_id)
@@ -127,6 +128,17 @@ assert not sys.stdin.read()
             message("assistant", f"正在检查令牌{echoed}的请求头"),
             response_item("function_call", name="secret", arguments="secret", call_id="secret"),
         ])
+        from app.controler.console.job_history import JobHistory
+
+        history = JobHistory(store.database, server.conversations.broker, tmp_path / "history", server.console)
+
+        async def timeline(previous=None, snapshot=None, marker=None):
+            return await history.page(target.id, cursor=previous.next_cursor if previous else None,
+                                      backward=False, snapshot=snapshot, since=previous.snapshot if previous else None,
+                                      parent=None, limit=20, history_cursor=previous.history_cursor if previous else marker)
+
+        visible = await timeline()
+        assert len([item for item in visible.items if item.source == "worker"]) == 5 and not visible.has_more
         first = await read(limit=2)
         # Only the authorized live read may use an unconfirmed observation.
         assert (await server.conversations.read(target.id, None, 1)).unavailable_reason == "no_session"
@@ -143,9 +155,15 @@ assert not sys.stdin.read()
             with path.open("a") as file:
                 file.write(json.dumps(response_item("function_call_output", call_id="secret", output="secret")))
                 file.flush()
+                partial = await timeline(visible)
+                assert not partial.items and partial.next_cursor == visible.next_cursor
                 idle = await read(cursor=cursor)
                 assert idle["status"] == "no_updates" and not idle["items"] and idle["next_cursor"] == cursor
                 file.write("\n" + json.dumps(message("assistant", "Checked")) + "\n")
+            tail = await timeline(visible)
+            assert [i.body for i in tail.items] == ["secret", "Checked"]
+            assert tail.snapshot == visible.snapshot and tail.changes == {"new": 2}
+            assert (await timeline(snapshot=visible.snapshot,marker=visible.history_cursor)).items == visible.items
             delta = await read(cursor=cursor, limit=1)
             assert delta["items"] == [{**tool, "status": "completed"}] and delta["has_more"]
         assert activity() == before

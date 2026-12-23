@@ -14,6 +14,7 @@ from app.contracts.protocol.messages import Register, ServerMessageUnion, Worker
 from app.controler.access import OwnerAccess
 from app.controler.config import ServerSettings
 from app.controler.console.events import FlowEventStream
+from app.controler.console.job_history import JobHistory
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.events.notifications import NotificationConsumer
 from app.controler.events.webhooks import WebhookConsumer
@@ -99,7 +100,8 @@ class ServerRuntime:
         self.tools = FlowToolService(github, database=database, console=self.console_store, control=self.service)
         self.conversations = ConversationService(conversations, database=database)
         self.files = FileService(self.gateway, database=database, rules=settings.file_share_rules)
-        self.console = ConsoleSynchronizer(github, self.conversations, database=database)
+        self.console = ConsoleSynchronizer(github, database=database)
+        self.job_history = JobHistory(database, conversations, settings.history_root, self.console)
         self.webhooks = WebhookConsumer(
             self.settings,
             github,
@@ -219,6 +221,7 @@ class ServerRuntime:
             asyncio.create_task(self.webhooks.run()),
             asyncio.create_task(self.notifications.run()),
             asyncio.create_task(self.console.run()),
+            asyncio.create_task(self.job_history.run()),
             asyncio.create_task(self.project_sync.run()),
             asyncio.create_task(self.reconciler.run()),
             asyncio.create_task(self.feedback_reconciler.run()),

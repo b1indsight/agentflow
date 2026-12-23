@@ -7,12 +7,10 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
-from app.contracts.conversation import SessionHistory
 from app.github.console import Observation, webhook_observations
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database, Repository
 
-_WORKER_AVAILABILITY = ("no_worker", "no_session", "not_found", "unsupported")
 _CI_SOURCE_BY_EVENT = {
     "check_run": "pr.check_runs",
     "check_suite": "pr.check_runs",
@@ -32,7 +30,7 @@ def _enqueue_sources(tx: Database, flow_id: int, sources: Sequence[str], now: da
 
 
 class SyncClaim(BaseModel):
-    """Pre-I/O ownership fence; worker records still resolve their own historical Attempts."""
+    """Pre-I/O ownership fence for remote GitHub sources."""
 
     flow_id: int
     attempt_id: int = Field(strict=True, gt=0)
@@ -66,17 +64,16 @@ class ConsoleSyncStore(Repository):
         with self._db.transaction() as tx:
             now = tx.now()
             row = tx.one(
-                "SELECT s.flow_id,s.source,CASE WHEN s.source='worker' AND s.limitations ?| %s"
-                " THEN NULL ELSE s.cursor END AS cursor,s.failures,f.repo,f.issue_number,"
+                "SELECT s.flow_id,s.source,s.cursor,s.failures,f.repo,f.issue_number,"
                 "a.id AS attempt_id,a.delivery_pr_number AS pr_number,f.installation_id,f.created_at"
                 " FROM console_sync s JOIN flows f ON f.id=s.flow_id"
                 " JOIN attempts a ON a.id=f.current_attempt_id"
                 " WHERE NOT f.history_only AND s.pending AND s.next_at<=%s"
-                " AND (s.source='worker' OR NOT EXISTS (SELECT 1 FROM console_installation_backoff b"
-                " WHERE b.installation_id=f.installation_id AND b.until_at>%s))"
+                " AND s.source<>'worker' AND s.source NOT LIKE 'worker:%%' AND NOT EXISTS (SELECT 1 FROM console_installation_backoff b"
+                " WHERE b.installation_id=f.installation_id AND b.until_at>%s)"
                 " AND (s.claim_until IS NULL OR s.claim_until<%s) ORDER BY s.next_at,s.flow_id,s.source"
                 " LIMIT 1 FOR UPDATE OF s SKIP LOCKED",
-                (list(_WORKER_AVAILABILITY), now, now, now),
+                (now, now, now),
             )
             if row is None:
                 return None
@@ -100,12 +97,12 @@ class ConsoleSyncStore(Repository):
 
     @staticmethod
     def _owns_publication(tx: Database, claim: SyncClaim) -> bool:
-        """Lock publication before source rows; worker pages span historical Attempts."""
+        """Lock publication before checking the remote source binding."""
         row = tx.one("SELECT facts FROM console_flows WHERE flow_id=%s FOR UPDATE", (claim.flow_id,))
-        return row is not None and not row["facts"]["history_only"] and (claim.source == "worker" or (
+        return row is not None and not row["facts"]["history_only"] and (
             row["facts"]["current_attempt_id"] == claim.attempt_id
             and row["facts"]["pr_number"] == claim.pr_number
-        ))
+        )
 
     def retire_commit_ci(self, claim: SyncClaim) -> None:
         """Replace pre-upgrade per-SHA queue work with one read of the PR head."""
@@ -128,8 +125,6 @@ class ConsoleSyncStore(Repository):
         cursor: str | None,
         more: bool,
         limitations: list[str],
-        unavailable_reason: str | None = None,
-        sessions: Sequence[SessionHistory] = (),
         children: tuple[str, ...] | list[str] = (),
     ) -> bool:
         """Publish a claimed page atomically, rejecting retired remote ownership before any writes."""
@@ -143,91 +138,28 @@ class ConsoleSyncStore(Repository):
             )
             if source is None:
                 return False
-            if claim.source == "worker" and (items or sessions):
-                attempt_ids = {session.attempt_id for session in sessions}
-                for item in items:
-                    if item.attempt_id is None:
-                        raise ValueError("missing worker Attempt identity")
-                    attempt_ids.add(item.attempt_id)
-                owned = {
-                    row["id"] for row in tx.all(
-                        "SELECT id FROM attempts WHERE flow_id=%s AND id=ANY(%s)",
-                        (claim.flow_id, list(attempt_ids)),
-                    )
-                }
-                if attempt_ids != owned:
-                    raise ValueError("worker Attempt does not belong to Flow")
             archive = ActivityStore(tx)
             for item in items:
-                if claim.source != "worker":
-                    # Issue content and SHA/comment-ID child sources can be shared.
-                    # Only sources explicitly bound to this PR prove Attempt ownership.
-                    attempt_id = claim.attempt_id if claim.pr_number is not None and (
-                        claim.source.startswith(("pr.", "inline.reactions:", "review.reactions:"))
-                    ) and item.kind not in {"commit", "check", "status"} else None
-                    item = item.model_copy(update={"attempt_id": attempt_id})
+                # Issue content and SHA/comment-ID child sources can be shared.
+                # Only sources explicitly bound to this PR prove Attempt ownership.
+                attempt_id = claim.attempt_id if claim.pr_number is not None and (
+                    claim.source.startswith(("pr.", "inline.reactions:", "review.reactions:"))
+                ) and item.kind not in {"commit", "check", "status"} else None
+                item = item.model_copy(update={"attempt_id": attempt_id})
                 archive.append(claim.flow_id, item)
             now = tx.now()
-            # These child rows are current per-session coverage, never queued work.
-            # Only a complete clean scan from that session's beginning repairs a gap.
-            for session in sessions:
-                child_source = (
-                    f"worker:{session.attempt_id}:{session.session_generation}:{session.session_id}"
-                )
-                previous = tx.one(
-                    "SELECT reason,worker_scan_clean FROM console_sync"
-                    " WHERE flow_id=%s AND source=%s FOR UPDATE",
-                    (claim.flow_id, child_source),
-                )
-                scan_clean = session.status == "available" and (
-                    session.starts_at_beginning
-                    or (previous is not None and previous["worker_scan_clean"])
-                )
-                reason = previous["reason"] if previous is not None else None
-                if session.status != "available":
-                    reason = session.status
-                elif session.reached_end and scan_clean:
-                    reason = None
-                available = reason is None
-                tx.exec(
-                    "INSERT INTO console_sync(flow_id,source,pending,status,reason,last_success_at,worker_scan_clean)"
-                    " VALUES(%s,%s,FALSE,%s,%s,%s,%s) ON CONFLICT(flow_id,source) DO UPDATE"
-                    " SET status=excluded.status,reason=excluded.reason,"
-                    " worker_scan_clean=excluded.worker_scan_clean,"
-                    " last_success_at=coalesce(excluded.last_success_at,console_sync.last_success_at)",
-                    (claim.flow_id, child_source, "available" if available else "partial",
-                     reason, now if available else None, scan_clean and not session.reached_end),
-                )
             _enqueue_sources(tx, claim.flow_id, children, now)
             repeat = not more and source["dirty"]
-            next_cursor = None if repeat and claim.source != "worker" else cursor
+            next_cursor = None if repeat else cursor
             previous_limitations = set(source["limitations"])
-            if claim.source == "worker":
-                # claim() restarts old, unscoped availability flags at the first session.
-                previous_limitations.difference_update(_WORKER_AVAILABILITY)
-                if not more and tx.exists(
-                    "SELECT 1 FROM console_sync WHERE flow_id=%s AND source LIKE %s"
-                    " AND status!='available' LIMIT 1",
-                    (claim.flow_id, "worker:%"),
-                ):
-                    # A later clean session cannot repair an earlier missing one.
-                    # The next event/explicit refresh retries the complete session pass.
-                    next_cursor = None
             # A clean page or incremental EOF does not repair earlier coverage gaps.
             limitations = sorted(previous_limitations | set(limitations))
-            # Availability describes this read only; it never becomes a coverage gap.
-            if more or repeat:
-                status = "pending"
-            elif unavailable_reason is not None:
-                status = "unavailable"
-            else:
-                status = "partial" if limitations else "available"
+            status = "pending" if more or repeat else "partial" if limitations else "available"
             tx.exec(
                 "UPDATE console_sync SET cursor=%s,pending=%s,dirty=CASE WHEN %s THEN dirty ELSE FALSE END,"
-                "claim_token=NULL,claim_until=NULL,failures=0,reason=%s,last_success_at=coalesce(%s,last_success_at),"
+                "claim_token=NULL,claim_until=NULL,failures=0,reason=NULL,last_success_at=%s,"
                 "next_at=%s,status=%s,limitations=%s WHERE flow_id=%s AND source=%s",
-                (next_cursor, more or repeat, more, unavailable_reason,
-                 now if unavailable_reason is None else None, now + timedelta(milliseconds=100),
+                (next_cursor, more or repeat, more, now, now + timedelta(milliseconds=100),
                  status, Jsonb(limitations), claim.flow_id, claim.source),
             )
         return True

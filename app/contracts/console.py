@@ -339,6 +339,12 @@ class ActivityItem(ConsoleModel):
 
 
 class ActivityPage(CursorPage[ActivityItem]):
+    """On partial reads display items, then retry the original range at this snapshot."""
+
+    history_cursor: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    history_pending: bool = Field(default=False, exclude_if=lambda value: not value)
+    retry_latest: bool = Field(default=False, exclude_if=lambda value: not value)
+    error: str | None = Field(default=None, exclude_if=lambda value: value is None)
     previous_cursor: str | None = None
     snapshot: int
     total: int

@@ -139,7 +139,12 @@ def _page(file: BinaryIO, query: HistoryQuery, *, compact: bool) -> HistoryPage:
             raise ConversationFailure("cursor_invalid") from None
         if part < 0 or identity != _anchor(file, offset, part):
             raise ConversationFailure("cursor_invalid")
-    scan = LiveScan(file, MAX_SCAN)
+    end = query.end_position
+    if end:
+        if end[1] != _anchor(file, end[0], 0) or (part and offset == end[0]):
+            raise ConversationFailure("cursor_invalid")
+        file.seek(offset)
+    scan = LiveScan(file, MAX_SCAN, end[0] if end else None)
     secrets = credential_values(os.environ)
     page = HistoryPageBuilder(query, MAX_PAGE)
     for raw in scan.rows(MAX_LINE):

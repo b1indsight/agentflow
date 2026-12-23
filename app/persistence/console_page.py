@@ -63,7 +63,7 @@ def source_statuses(db: Database, flow_id: int) -> list[SourceStatus]:
         " CASE WHEN split_part(source,':',1)='worker'"
         " THEN min(last_success_at) FILTER (WHERE source='worker')"
         " ELSE min(last_success_at) END AS last_success_at"
-        " FROM console_sync WHERE flow_id=%s GROUP BY split_part(source,':',1))"
+        " FROM console_sync WHERE flow_id=%s AND source NOT LIKE 'worker:job:%%' GROUP BY split_part(source,':',1))"
         " SELECT source,status,reason,last_success_at,"
         " coalesce((SELECT jsonb_agg(DISTINCT limitation) FROM console_sync child,"
         " jsonb_array_elements_text(child.limitations) limitation WHERE child.flow_id=%s"

@@ -343,12 +343,20 @@ class CodexHistory:
     def _read_page(self, file: BinaryIO, query: HistoryQuery, identity: str) -> HistoryPage:
         """Scan complete records, retaining the offset of any unconsumed record."""
         page = HistoryPageBuilder(query, MAX_PAGE)
-        scan = LiveScan(file, MAX_SCAN)
+        end = query.end_position
+        if end:
+            start = file.tell()
+            if end[1] != identity or end[0] < start:
+                raise ConversationFailure("cursor_invalid")
+            file.seek(end[0] - 1)
+            check_boundary(end[0], file.read(1))
+            file.seek(start)
+        scan = LiveScan(file, MAX_SCAN, end[0] if end else None)
         for raw in scan.rows(max(MAX_LINE, MAX_SCAN), limit_by_remaining=True):
             # Raw bytes bound I/O. Only the public projection below counts toward the line limit.
             row = _large_record(raw) if len(raw) > MAX_LINE else json.loads(raw)
             try:
-                item = self._item(row, query.session_id, scan.offset, file)
+                item = self._item(row, query.session_id, scan.offset, file, bounded=end is not None)
                 if item is not None:
                     content = item.content
                     if sum(len(field.encode()) for field in (content.text, content.name, content.arguments)
@@ -389,15 +397,16 @@ class CodexHistory:
             parts.append(redact(body))
         return "\n".join(parts), spans
 
-    def _item(self, row: dict, session_id: str, offset: int, file: BinaryIO) -> HistoryItem | None:
+    def _item(self, row: dict, session_id: str, offset: int, file: BinaryIO, *, bounded: bool) -> HistoryItem | None:
         if row.get("type") == "compacted":
             # Only counters are public; a checkpoint may contain the entire private context.
             payload = row.get("payload", {})
             record = payload.get("latest_token_usage_record")
             usage = record.get("usage") if isinstance(record, dict) else None
             body = "Codex 已压缩上下文。"
-            before = _adjacent_context_tokens(file, offset, before=True)
-            after = _adjacent_context_tokens(file, file.tell(), before=False)
+            # Adjacent usage rows may belong to a different job.
+            before = None if bounded else _adjacent_context_tokens(file, offset, before=True)
+            after = None if bounded else _adjacent_context_tokens(file, file.tell(), before=False)
             if before is not None or after is not None:
                 left = f"{before:,}" if before is not None else "未知"
                 right = f"{after:,}" if after is not None else "未知"

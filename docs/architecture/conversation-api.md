@@ -1,6 +1,14 @@
 # 怎样按 Flow 查询会话
 
-网页还能看到旧消息，直接查询却返回 Worker 离线，两者可以同时成立。`/activity` 读取控制端已经发布的活动。`GET /api/flows/{flow_id}/conversation` 通过原 Worker 读取源记录。后台[同步器](../../app/controler/console/sync.py)可以把公开记录发布到活动页，单次 GET 只读取数据。
+控制台通过 `GET /api/flows/{flow_id}/activity` 按会话记录分页。所有者鉴权后，Controller 在内部定位本页涉及的 Job，合并文件记录和其他活动，沿用原有正文和版本接口。Worker 在会话绑定、执行结果或停止回执中提供原生区间。Controller 保存每页的文件位置和续读游标，正文只写入该 Attempt 的文件。正在运行的 Job 由 Worker 核对活动分配并固定本次可读末端。已知的来源覆盖限制通过 `sources` 标明。[读取与文件锁](../../app/controler/console/job_history.py) · [索引与归属](../../app/persistence/job_history.py)
+
+**读取部分成功。** 当前范围内有记录暂时读不到时，活动接口返回 HTTP 200、可读的 `items` 和非空 `error`（例如 `worker_unavailable`）。两个方向的游标都为空。客户端保留已确认的页边界，按原方向和原游标重试。除 `retry_latest=true` 外，重试固定响应中的 `snapshot`。即使 `items` 为空或 `has_more` 为假，也不能确认读到了末尾。鉴权失败、请求参数错误和无效的活动游标沿用 HTTP 错误响应。
+
+快照固定 Job 的逻辑范围。补齐已结束的 Job 不增加版本，也不计入 `changes`。同一快照下的 `total` 是当前已知记录数。运行中的 Job 在取得末端前拉取失败时返回 `retry_latest=true`。文件追加不分配数据库版本。浏览器保留响应中的 `history_cursor`，与 `snapshot` 一起用于翻页和重试，增量检查带上该游标和 `since`。游标定位已保存的来源末端。引用的块已失效时，接口返回 HTTP 409 和 `history_cursor_expired`，重新加载会话即可定位。控制端按连续落盘进度与本次末端判断是否续读，按 Job 最终边界判断是否全部同步。普通刷新在等待期间看到新版本时，会重新检查新版本涉及的 Job。浏览器将临时结果与已确认页面分开保存，只在重试成功后更新分页位置。[同版本重试](../../app/controler/web/useConversation.ts) · [接口验收](../../tests/test_console_api.py#L1679)
+
+当 `history_pending=true` 时，浏览器读到当前末尾后仍定期检查增长。即使 `has_more=false`，运行中的 Job 仍可能追加消息。Job 开始后才登记的评论排在其全部消息之后，后到的消息由 `changes.backfilled` 提示。
+
+`GET /api/flows/{flow_id}/conversation` 仍通过原 Worker 直接读取源记录。网页能显示缓存时，实时查询依然可能返回 Worker 离线。以下介绍实时接口。
 
 ## 请求经过哪些模块？
 

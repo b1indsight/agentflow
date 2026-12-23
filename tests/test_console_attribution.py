@@ -32,25 +32,26 @@ def archive(store: Store, flow: Flow) -> Flow:
     return archived
 
 
-def test_foreign_worker_attempt_cannot_publish_or_advance_checkpoint(store, activity):
+def test_foreign_worker_attempt_cannot_read_cached_history(store, activity):
+    from app.contracts.conversation import JobHistoryRange
+    from app.persistence.job_history import JobHistoryStore
+
     flow = store.flows.create_flow("owner/repo", 7, 42)
     foreign = store.flows.create_flow("owner/repo", 8, 42)
-    attempt = store.attempts.get_current_attempt(foreign)
-    assert attempt is not None
-    sql_exec(store, "UPDATE console_sync SET pending=(source='worker' AND flow_id=%s)", (flow.id,))
-    sync = ConsoleSyncStore(store.database)
-    pending = sync.claim()
-    assert pending is not None
-    item = activity_record(flow, "worker:foreign", "worker", "message", "assistant", attempt_id=attempt.id)
     before = activity.page(flow.id)
-    with pytest.raises(ValueError, match="Attempt does not belong"):
-        sync.finish(pending, [item], cursor="eof", more=False, limitations=[])
+    with store.database.transaction() as tx:
+        job = tx.scalar(
+            "INSERT INTO jobs(flow_id,attempt_id,kind,state,assigned_worker_id,started_at,created_at,updated_at)"
+            " VALUES(%s,%s,'coding','done','w',now(),now(),now()) RETURNING id",
+            (foreign.id, foreign.required_attempt_id),
+        )
+        JobHistoryStore(tx).publish(job, "w", JobHistoryRange(
+            session_id="019eac3b-a60c-7a93-a442-3718f660fc8c", end="end"), live=False)
+    history = JobHistoryStore(store.database)
+    owner, = history.jobs(foreign.id, activity.page(foreign.id).snapshot)
+    assert owner.job == job and owner.attempt == foreign.required_attempt_id
+    assert history.jobs(flow.id, 2**63-1) == []
     assert activity.page(flow.id) == before
-    checkpoint = sql_one(store, 
-        "SELECT cursor,claim_token FROM console_sync WHERE flow_id=%s AND source='worker'",
-        (flow.id,),
-    )
-    assert checkpoint == {"cursor": None, "claim_token": pending.claim_token}
 
 
 def test_stale_pr_claim_cannot_publish_or_create_children_after_resume(store, activity, service):

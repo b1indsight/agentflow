@@ -57,6 +57,7 @@ log.parent.mkdir(parents=True, exist_ok=True)
 with log.open('a') as transcript:
     for step, content in [('USER_INPUT', arg('-p')), ('PLANNER_RESPONSE', token)]:
         print(json.dumps({{'type':step,'content':content}}), file=transcript)
+print('  ')
 print(json.dumps({{'event':'init','conversation_id':native}}))
 print(json.dumps({{'event':'step_update','step_update':{{'conversation_id':native}}}}))
 print(json.dumps({{'event':'result','result':{{'conversation_id':native,'status':'SUCCESS',
@@ -69,14 +70,17 @@ print(json.dumps({{'event':'result','result':{{'conversation_id':native,'status'
         worker_id="test", serve_ws_url=None, worker_root=tmp_path, allowed_coding_agents=("agy",),
     ))
     agent = runtime.coding_agent
+    observed = []
     context = CodingExecutionContext(
-        mcp_url="http://localhost/mcp", mcp_token=SecretStr("first"), skill_dirs=(skill, skill),
+        on_session_started=observed.append, mcp_url="http://localhost/mcp", mcp_token=SecretStr("first"), skill_dirs=(skill, skill),
     )
     result = await agent.start("task", tmp_path, output_schema={"type": "object"}, context=context,
                                model="gemini-4-neon", effort="high")
     assert result.exit_code == 0 and result.session_id == f"agy-{NATIVE_ID}"
     assert json.loads(result.last_message) == {"done": True}
     assert not Path((tmp_path / "config-location").read_text()).exists()
+    assert observed == [result.session_id]
+    end = agent.history_cursor(result.session_id)
     revised = await agent.resume(
         result.session_id, "task", cwd=tmp_path, output_schema={"type": "object"}, model="changed", effort="low",
         context=CodingExecutionContext(
@@ -85,6 +89,9 @@ print(json.dumps({{'event':'result','result':{{'conversation_id':native,'status'
     )
     assert revised.exit_code == 0 and revised.session_id == result.session_id
     history = await runtime.read_history(HistoryQuery(session_id=result.session_id))
+    first = await runtime.read_history(HistoryQuery(session_id=result.session_id, end_cursor=end))
+    assert [item.content.text for item in first.items] == ["task", "first"]
+    assert first.next_cursor == end and not first.has_more
     assert history.status == "available"
     assert [item.content.text for item in history.items] == ["task", "first", "task", "next"]
 

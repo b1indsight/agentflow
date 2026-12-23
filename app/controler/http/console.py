@@ -64,7 +64,7 @@ from app.domain.models import (
 )
 from app.github import GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api
-from app.persistence.activity import ActivityStore, AgentInputStore, InferenceNoticeStore
+from app.persistence.activity import AgentInputStore, InferenceNoticeStore
 from app.persistence.flows import FlowStore
 from app.persistence.workers import SettingsConflict, SettingsStore, TextSetting, WorkerStore
 
@@ -522,16 +522,17 @@ async def activity(
     cursor: Cursor = None,
     snapshot: int | None = Query(default=None, ge=0),
     since: int | None = Query(default=None, ge=0),
+    history_cursor: str | None = Query(default=None,max_length=128),
     refresh: bool = False,
     parent: str | None = Query(default=None, min_length=1, max_length=512),
     limit: int = Query(default=20, ge=1, le=50),
 ) -> ActivityPage:
     if refresh:
         await runtime.console.db(partial(runtime.console_store.request_sync, flow_id, active_only=False))
-    page = await runtime.console.db(partial(
-        ActivityStore(runtime.database).page, flow_id,
-        backward=backward, cursor=cursor, snapshot=snapshot, since=since, parent=parent, limit=limit,
-    ))
+    page = await runtime.job_history.page(
+        flow_id,
+        backward=backward, cursor=cursor, snapshot=snapshot, since=since, parent=parent, limit=limit,history_cursor=history_cursor,
+    )
     for item in page.items:
         if item.source == "workflow_result" and item.metadata.get("recipient") == f"user:{request.state.owner_sub}":
             item.title = "给你的结果"
@@ -547,9 +548,7 @@ async def versions(
     snapshot: int | None = Query(default=None, ge=0),
     limit: int = Query(default=20, ge=1, le=50),
 ) -> ActivityPage:
-    return await runtime.console.db(partial(
-        ActivityStore(runtime.database).versions, flow_id, key, cursor=cursor, snapshot=snapshot, limit=limit,
-    ))
+    return await runtime.job_history.versions(flow_id, key, cursor, snapshot, limit)
 
 
 @router.get("/flows/{flow_id}/activity/content", response_model=ContentPage)
@@ -563,6 +562,4 @@ async def content(
     compare: bool = False,
 ) -> ContentPage:
     """Page archived body text, or return a complete patch with compare=true (offset must be zero)."""
-    return await runtime.console.db(partial(
-        ActivityStore(runtime.database).content, flow_id, key, version, offset, limit, compare=compare,
-    ))
+    return await runtime.job_history.content(flow_id, key, version, offset, limit, compare)

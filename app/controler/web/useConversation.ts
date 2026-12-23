@@ -1,6 +1,6 @@
 import { commandEvent } from "./commandSessions";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { getActivity } from "./api";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ApiError, getActivity } from "./api";
 import { jsonCacheBytes, SessionCache } from "./sessionCache";
 import type {
   ActivityIdentity,
@@ -17,6 +17,7 @@ export const CONVERSATION_CACHE_FLOWS = 4;
 export const ACTIVITY_PROVENANCE_ROWS = 20;
 type Page = {
   cursor: string | null;
+  history_cursor?: string;
   snapshot: number;
   records: ActivityIdentity[];
   upper: ActivityIdentity;
@@ -27,6 +28,10 @@ export type ActivityRefresh = { toolbar: number; inputs: number };
 
 /** Pages retain their own version until revisited; only full items are evictable. */
 export interface ConversationState {
+  // A retryable response has no authority to move either confirmed page boundary.
+  preview?: ActivityPage;
+  pending?: boolean;
+  history_cursor?: string;
   items: Map<string, ActivityItem>;
   records: ActivityIdentity[];
   pages: Page[];
@@ -71,6 +76,7 @@ export function activityIdentity(entry: ActivityItem): ActivityIdentity {
     "session_id",
     "session_generation",
     "call_id",
+    "slot",
   ] as const)
     if (Object.hasOwn(entry.metadata, key)) metadata[key] = entry.metadata[key];
   return {
@@ -92,6 +98,12 @@ export function activityIdentity(entry: ActivityItem): ActivityIdentity {
 
 // Match PostgreSQL's timestamptz precision and bytewise UTF-8 tie breaker.
 function comparePosition(a: ActivityIdentity, b: ActivityIdentity) {
+  const leftSlot = a.metadata.slot,
+    rightSlot = b.metadata.slot;
+  if (typeof leftSlot === "number" && typeof rightSlot === "number")
+    return (
+      leftSlot - rightSlot || (a.key === b.key ? 0 : a.key < b.key ? -1 : 1)
+    );
   const millis = Date.parse(a.occurred_at) - Date.parse(b.occurred_at);
   if (millis) return millis;
   const micros = (time: string) =>
@@ -124,6 +136,8 @@ export function mergeActivityPage(
     return {
       ...before,
       snapshot: page.snapshot,
+      history_cursor: page.history_cursor,
+      pending: page.history_pending,
       total: page.total,
       next_cursor: page.next_cursor,
       has_more: page.has_more,
@@ -157,6 +171,7 @@ export function mergeActivityPage(
     {
       cursor,
       snapshot: page.snapshot,
+      history_cursor: page.history_cursor,
       records: identities,
       upper: range && !split ? range.upper : last!,
     },
@@ -175,7 +190,8 @@ export function mergeActivityPage(
   const pages = before.pages.flatMap((old) => {
     if (old === range) return replacement;
     if (
-      old.snapshot === page.snapshot ||
+      (old.snapshot === page.snapshot &&
+        old.history_cursor === page.history_cursor) ||
       !old.records.some((item) => keys.has(item.key))
     )
       return [old];
@@ -196,6 +212,8 @@ export function mergeActivityPage(
     items: cacheBodies(items, accepted, wanted),
     snapshot: page.snapshot,
     total: page.total,
+    history_cursor: target ? before.history_cursor : page.history_cursor,
+    pending: target ? before.pending : page.history_pending,
     next_cursor: target ? before.next_cursor : page.next_cursor,
     has_more: target ? before.has_more : page.has_more,
     sources: page.sources,
@@ -218,13 +236,27 @@ function cacheBodies(
   return items;
 }
 
-async function pageBodies(flowId: number, range: Page, signal: AbortSignal) {
-  const page = await getActivity(
-    flowId,
-    { cursor: range.cursor, snapshot: range.snapshot },
-    signal,
-  );
-  signal.throwIfAborted();
+/** Provisional rows are visible, but never enter the confirmed paging history. */
+function displayState(state: ConversationState): ConversationState {
+  const page = state.preview;
+  if (!page) return state;
+  const records = new Map(state.records.map((row) => [row.key, row]));
+  const items = new Map(state.items);
+  for (const item of page.items) {
+    records.set(item.key, activityIdentity(item));
+    items.set(item.key, item);
+  }
+  return {
+    ...state,
+    items,
+    records: [...records.values()].sort(comparePosition),
+    snapshot: state.snapshot ?? page.snapshot,
+    sources: page.sources,
+  };
+}
+
+function pageBodies(page: ActivityPage, range: Page) {
+  if (page.error) throw new Error("会话记录未完整读取");
   return range.records.map((record) => {
     const item = page.items.find(
       (i) => i.key === record.key && i.version === record.version,
@@ -272,7 +304,17 @@ export async function readConversationProvenance(
       );
       if (!position) throw new Error("来源记录游标缺失，请刷新后重试");
       if (position !== fetchedPosition) {
-        fetchedItems = await pageBodies(flowId, position, signal);
+        const page = await getActivity(
+          flowId,
+          {
+            cursor: position.cursor,
+            snapshot: position.snapshot,
+            history_cursor: position.history_cursor,
+          },
+          signal,
+        );
+        signal.throwIfAborted();
+        fetchedItems = pageBodies(page, position);
         fetchedPosition = position;
       }
       item = fetchedItems[position.records.indexOf(record)];
@@ -316,6 +358,7 @@ export function useConversation(
   lastRefresh: React.RefObject<ActivityRefresh>,
 ) {
   const [state, setState] = useState(() => cache.get(flowId) ?? empty());
+  const display = useMemo(() => displayState(state), [state]);
   const historyOnly = refresh === null;
   const toolbar = refresh?.toolbar,
     inputs = refresh?.inputs;
@@ -335,6 +378,7 @@ export function useConversation(
       const c = new AbortController();
       controller.current = c;
       const before = current.current;
+      const confirmed = { ...before, preview: undefined };
       const backward = mode === "latest" || mode === "previous";
       let cursor = range ? range.cursor : before.next_cursor;
       if (mode === "latest") cursor = null;
@@ -342,26 +386,29 @@ export function useConversation(
       if (!range) revisit.current.clear();
       put({ ...before, busy: true, error: null });
       try {
-        if (mode === "body" && range) {
-          const loaded = await pageBodies(flowId, range, c.signal);
-          if (!c.signal.aborted)
-            put({
-              ...before,
-              busy: false,
-              error: null,
-              items: cacheBodies(new Map(before.items), loaded, wanted.current),
-            });
-          return;
-        }
+        const pinned = before.preview?.retry_latest
+          ? undefined
+          : (before.preview?.snapshot ??
+            (mode === "body"
+              ? range?.snapshot
+              : range || historyOnly || mode === "previous"
+                ? (before.snapshot ?? undefined)
+                : undefined));
         const page = await getActivity(
           flowId,
           {
             cursor,
             backward: backward || undefined,
-            snapshot:
-              range || historyOnly || mode === "previous"
-                ? (before.snapshot ?? undefined)
-                : undefined,
+            snapshot: pinned,
+            history_cursor: before.preview?.retry_latest
+              ? undefined
+              : before.preview
+                ? before.preview.history_cursor
+                : mode === "body"
+                  ? range?.history_cursor
+                  : mode === "latest"
+                    ? undefined
+                    : before.history_cursor,
             ...(mode === "refresh" && { refresh: true }),
             ...((mode === "refresh" || mode === "tail") && {
               since: before.snapshot ?? undefined,
@@ -370,10 +417,40 @@ export function useConversation(
           c.signal,
         );
         if (c.signal.aborted) return;
+        if (pinned !== undefined && page.snapshot !== pinned)
+          throw new Error("交互快照不一致，请刷新后重试");
+        if (page.error) {
+          const visible = new Map(
+            before.preview?.items.map((item) => [item.key, item]),
+          );
+          for (const item of page.items) visible.set(item.key, item);
+          put({
+            ...before,
+            busy: false,
+            preview: { ...page, items: [...visible.values()] },
+            error: { message: "会话记录未完整读取", cursor, mode },
+          });
+          return;
+        }
+        if (mode === "body" && range) {
+          put({
+            ...confirmed,
+            busy: false,
+            error: null,
+            items: cacheBodies(
+              new Map(before.items),
+              pageBodies(page, range),
+              wanted.current,
+            ),
+          });
+          return;
+        }
+        if (page.changes.backfilled && !range)
+          revisit.current = new Set(wanted.current);
         // Replace the window on jump so skipped records never appear adjacent to the tail.
         put(
           mergeActivityPage(
-            mode === "latest" ? empty() : before,
+            mode === "latest" ? empty() : confirmed,
             page,
             backward ? (page.previous_cursor ?? null) : cursor,
             wanted.current,
@@ -381,6 +458,18 @@ export function useConversation(
           ),
         );
       } catch (e) {
+        if (!c.signal.aborted && e instanceof ApiError && e.status === 409) {
+          put({
+            ...confirmed,
+            busy: false,
+            error: {
+              mode: "latest",
+              cursor: null,
+              message: "会话记录已重建，请重新加载最新消息",
+            },
+          });
+          return;
+        }
         if (!c.signal.aborted)
           put({
             ...before,
@@ -398,6 +487,7 @@ export function useConversation(
   const load = useCallback(
     (mode: Load = "next") => {
       const s = current.current;
+      if (s.preview) return false;
       if ((s.busy && mode !== "latest") || (mode === "next" && !s.has_more))
         return false;
       void read(mode);
@@ -415,7 +505,8 @@ export function useConversation(
     const stale =
       revisit.current.size &&
       s.pages.find((p, index) => {
-        if (p.snapshot === s.snapshot) return false;
+        if (p.snapshot === s.snapshot && p.history_cursor === s.history_cursor)
+          return false;
         if (p.records.length) return visible(p);
         let left = index - 1,
           right = index + 1;
@@ -451,10 +542,10 @@ export function useConversation(
     },
     [fillViewport],
   );
-  const snapshot = state.snapshot;
+  const snapshot = display.snapshot;
   const readProvenance = useCallback<ReadActivityProvenance>(
     (range, offset, signal) => {
-      const s = current.current;
+      const s = displayState(current.current);
       if (s.snapshot !== snapshot)
         return Promise.reject(new Error("来源快照已更新，请重新打开来源信息"));
       return readConversationProvenance(flowId, s, range, offset, signal);
@@ -462,9 +553,36 @@ export function useConversation(
     [flowId, snapshot],
   );
   useEffect(fillViewport, [state, fillViewport]);
+  useEffect(() => () => controller.current?.abort(), [flowId]);
+  const partial = Boolean(state.preview);
+  useEffect(() => {
+    if (
+      historyOnly ||
+      !state.pending ||
+      state.busy ||
+      state.error ||
+      state.has_more ||
+      partial
+    )
+      return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === "visible" && !current.current.busy)
+        void read("tail");
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [
+    read,
+    historyOnly,
+    state.pending,
+    state.busy,
+    state.error,
+    state.has_more,
+    partial,
+  ]);
   useEffect(() => {
     // The detail owns this watermark: a send on another tab must refresh even a cached snapshot.
     // Don't consume it when a tab switch or StrictMode aborts the in-flight read.
+    if (partial) return;
     let mounted = true;
     if (
       toolbar !== undefined &&
@@ -480,11 +598,10 @@ export function useConversation(
     } else if (current.current.snapshot === null) void read("next");
     return () => {
       mounted = false;
-      controller.current?.abort();
     };
-  }, [read, toolbar, inputs, lastRefresh]);
+  }, [read, toolbar, inputs, lastRefresh, partial]);
   return {
-    state,
+    state: display,
     load,
     onRange,
     onLookBack,

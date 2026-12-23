@@ -4168,6 +4168,123 @@ test("refresh resets reply cursors even when the thread version is unchanged", a
   await expect(ui.alert).toHaveCount(0);
 });
 
+test("pending history polls the tail without an activity notification", async ({
+  page,
+  ui,
+}) => {
+  const reads: string[] = [];
+  await mockActivity(page, (url) => {
+    if (!url.searchParams.has("cursor"))
+      return singleActivityPage([{ ...activity, body: "初始记录" }], {
+        snapshot: 8,
+        next_cursor: "confirmed",
+        history_pending: true,
+        history_cursor: "first-block",
+      });
+    reads.push(
+      url.searchParams.get("cursor")! +
+        "/" +
+        url.searchParams.get("history_cursor"),
+    );
+    return singleActivityPage(
+      [{ ...activity, key: "growth", body: "运行中追加" }],
+      {
+        snapshot: 8,
+        next_cursor: "new",
+      },
+    );
+  });
+  await page.goto("/#flow/42/conversation");
+  await expect(ui.exactText("运行中追加")).toBeVisible({ timeout: 10000 });
+  expect(reads).toEqual(["confirmed/first-block"]);
+});
+
+test("partial activity retries the same range and snapshot across tabs", async ({
+  page,
+  ui,
+}) => {
+  const reads: string[] = [];
+  const row = (text: string) => ({
+    ...activity,
+    key: text,
+    body: text,
+    body_length: text.length,
+  });
+  await mockActivity(page, (url) => {
+    const cursor = url.searchParams.get("cursor");
+    if (!cursor)
+      return singleActivityPage([row("第一页")], {
+        snapshot: 15,
+        has_more: true,
+        next_cursor: "second",
+      });
+    reads.push(cursor + ":" + url.searchParams.get("snapshot"));
+    if (reads.length < 3)
+      return singleActivityPage(
+        reads.length === 1 ? [row("已同步"), row("较晚记录")] : [],
+        {
+          snapshot: 16,
+          error: "worker_unavailable",
+          has_more: true,
+          next_cursor: "unsafe",
+        },
+      );
+    return singleActivityPage(
+      [row("已同步"), row("补齐记录"), row("较晚记录")],
+      { snapshot: 16 },
+    );
+  });
+  await page.goto("/#flow/42/conversation");
+  const retry = ui.button(/会话记录未完整读取/);
+  await expect(retry).toBeVisible();
+  await expect(ui.exactText("已同步")).toBeVisible();
+  await ui.tab("概览").click();
+  await ui.tab("会话").click();
+  await retry.click();
+  await expect(retry).toBeVisible();
+  await expect(ui.exactText("已同步")).toBeVisible();
+  await retry.click();
+  await expect(ui.exactText("补齐记录")).toBeVisible();
+  await expect(ui.exactText("已同步")).toHaveCount(1);
+  await expect(ui.exactText("较晚记录")).toHaveCount(1);
+  await expect(retry).toHaveCount(0);
+  expect(reads).toEqual(["second:null", "second:16", "second:16"]);
+});
+
+test("partial refresh preserves its original since watermark and cursor", async ({
+  page,
+  ui,
+}) => {
+  const refreshes: string[] = [];
+  await mockActivity(page, (url) => {
+    const params = url.searchParams;
+    if (!params.has("refresh"))
+      return singleActivityPage([{ ...activity, body: "已确认消息" }], {
+        snapshot: 8,
+        next_cursor: "confirmed",
+      });
+    refreshes.push(
+      [params.get("cursor"), params.get("since"), params.get("snapshot")].join(
+        "/",
+      ),
+    );
+    if (refreshes.length === 1)
+      return singleActivityPage([], { snapshot: 9, error: "query_timeout" });
+    return singleActivityPage(
+      [{ ...activity, key: "addition", body: "刷新补齐" }],
+      { snapshot: 9, next_cursor: "complete" },
+    );
+  });
+  await page.goto("/#flow/42/conversation");
+  await expect(ui.exactText("已确认消息")).toBeVisible();
+  await refreshWorkspace(page);
+  await expect(ui.exactText("已确认消息")).toBeVisible();
+  await ui.button(/会话记录未完整读取/).click();
+  await expect(ui.exactText("刷新补齐")).toBeVisible();
+  await expect(ui.exactText("已确认消息")).toHaveCount(1);
+  expect(refreshes).toEqual(["confirmed/8/", "confirmed/8/9"]);
+});
+
 test("cached later-page errors retain a working retry after changing tabs", async ({
   page,
   ui,

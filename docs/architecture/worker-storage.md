@@ -131,6 +131,14 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 | 会话历史，按后端和会话增长 | Amp 在 `amp-history/` 按会话保存 JSONL 和检查点；Codex 和 agy 读取原生会话文件 | 用于续读对话、分页和识别记录缺口。Amp 的检查点含大小、代次和完整性。agy 还只读其 CLI 的 SQLite 库定位工作目录，该库由 CLI 管理。Bub 当前不支持历史查询。[Amp](../../app/worker/agents/amp/history.py) · [Codex](../../app/worker/agents/codex/history.py) · [agy](../../app/worker/agents/agy/history.py) · [Bub](../../app/worker/agents/bub/__init__.py) |
 | 仓库和执行现场，按仓库和槽位占用磁盘 | `repos/` 种子仓库、`workspaces/` 检出目录、`inference/` 推理目录 | 种子可从远端重新取得；活动工作区可能含未提交修改和本地 VCS 状态。继续修订依赖原目录及其身份，单独恢复库存记录无法恢复这些内容。[目录管理](../../app/worker/workspace/workspaces.py) |
 
+**控制端的历史文件。** Worker 保留原始会话，[执行器](../../app/worker/execution/executor.py)随回执发送来源边界。Controller 在收到完成回执或用户打开会话时，从原 Worker 拉取公开记录。每个 Attempt 使用一份 `AGENTFLOW_HISTORY_ROOT/flow-<id>/attempt-<id>.jsonl`，默认根目录为 `./data/history`。多实例需共享支持文件锁的持久卷。归档保留文件，备份和恢复时同时保存数据库与文件。旧版逐条入库的消息仍从数据库读取。
+
+[文件层](../../app/controler/console/history_file.py)把一次字节读取转换出的记录和来源游标、版本、摘要写成一行。先同步正文和换行，再原子替换同名 `.idx` 稀疏索引。只在同一 Attempt 的前序 Job 已确认读完时才写下一 Job。每个 Job 从原生起点或已落盘的续读游标开始，连续读到最终边界才算完整。
+
+索引丢失时从 JSONL 重建。正文损坏时只保留连续通过校验的前缀，从末个完整块的来源游标依序重取。校验只检查本地连续性。重取时允许附件链接变化，指向已更换内容的旧游标失效。每个块携带开始事件的随机来源标识，防止重用数据库 ID 时读到旧卷中的消息。整个文件丢失时从该 Attempt 的首个 Job 开始恢复。恢复缺失内容需要原 Worker 仍有相应记录。
+
+[服务部署](../../deploy/k8s/base/serve.yaml)默认申请 10 GiB 的 ReadWriteMany 卷。上线前确认存储类支持跨实例文件锁和持久化刷新，按实际历史量配置容量。先应用数据库升级，再升级控制端和 Worker。没有边界的旧回执会显示缺口。
+
 控制端 PostgreSQL 持有 Flow、分配和交付的业务事实。worker 本地只保存执行和恢复所需的证据。连接上的消息身份、活跃进程、短期推送凭据以及健康探针的 PID 和时间戳都无需导入恢复库；其中 assignment token 用于匹配分配，需要随执行记录持久化。[控制端与工作端分工](overview.md) · [执行状态](../../app/worker/state/execution.py) · [健康探针](../../app/worker/health.py)
 
 ## SQLite 带来的变化

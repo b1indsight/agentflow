@@ -22,7 +22,7 @@ from app.persistence.console_schema import (
     CONSOLE_FACTS_VIEW,
     CONSOLE_NOTIFY,
     CONSOLE_REFRESH,
-    CONSOLE_WORKER_CHANGED,
+    JOB_HISTORY_SCHEMA,
 )
 from app.persistence.schema import (
     BASE_BRANCH_UPGRADE,
@@ -133,9 +133,8 @@ _SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
-        ("SELECT 1 WHERE strpos(pg_get_functiondef('console_worker_changed()'::regprocedure),"
-         " 'e.released_at IS NULL') = 0"),
-        (CONSOLE_ENQUEUE, CONSOLE_WORKER_CHANGED),
+        "SELECT 1 WHERE to_regprocedure('console_worker_changed()') IS NOT NULL",
+        (CONSOLE_ENQUEUE, JOB_HISTORY_SCHEMA),
     ),
     (
         ("SELECT 1 FROM pg_trigger WHERE tgenabled IN ('O','A') AND"

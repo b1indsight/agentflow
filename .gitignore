@@ -21,3 +21,4 @@ build/
 node_modules/
 app/controler/web/test-results/
 app/controler/console_static/
+/data/history/

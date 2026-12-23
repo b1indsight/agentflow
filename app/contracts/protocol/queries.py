@@ -17,6 +17,8 @@ class HistoryArguments(ProtocolModel):
     # Cursor semantics stay in HistoryQuery, yielding a query error, not a disconnect.
     session_id: SessionId
     cursor: str | None = Field(default=None, min_length=1, max_length=1024)
+    end_cursor: str | None = Field(default=None, min_length=1, max_length=1024, exclude_if=lambda v: v is None)
+    live_job_id: int | None = Field(default=None, gt=0, exclude_if=lambda v: v is None)
     read_only: bool = False
     limit: int = Field(default=100, ge=1, le=500)
 

@@ -640,6 +640,7 @@ export const getActivity = (
   id: number,
   params: {
     backward?: boolean;
+    history_cursor?: string;
     cursor?: string | null;
     snapshot?: number;
     refresh?: boolean;

@@ -14,8 +14,23 @@ SessionId = Annotated[
 ]
 
 
+def session_backend(session_id: str) -> Literal["amp", "agy", "codex"]:
+    """Resolve the namespace of a validated native session ID."""
+    if session_id.startswith("T-"):
+        return "amp"
+    return "agy" if session_id.startswith("agy-") else "codex"
+
+
 class ConversationModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
+
+
+class JobHistoryRange(ConversationModel):
+    """Native interval. Only a newly created session can start without a cursor."""
+
+    session_id: SessionId
+    start: str | None = Field(default=None, min_length=1, max_length=1024)
+    end: str | None = Field(default=None, min_length=1, max_length=1024)
 
 
 class HistoryQuery(ConversationModel):
@@ -25,6 +40,8 @@ class HistoryQuery(ConversationModel):
 
     session_id: SessionId
     cursor: str | None = Field(default=None, min_length=1, max_length=1024)
+    end_cursor: str | None = Field(default=None, min_length=1, max_length=1024, exclude_if=lambda v: v is None)
+    live_job_id: int | None = Field(default=None, gt=0, exclude_if=lambda v: v is None)
     read_only: bool = False
     limit: int = Field(default=100, ge=1, le=500)
     _position: tuple[int, str | None] = PrivateAttr(default=(0, None))
@@ -49,6 +66,16 @@ class HistoryQuery(ConversationModel):
     @property
     def position(self) -> tuple[int, str | None]:
         return self._position
+
+    @property
+    def end_position(self) -> tuple[int, str] | None:
+        """Decode the exclusive boundary using the same session binding as continuation."""
+        if self.end_cursor is None:
+            return None
+        end, identity = HistoryQuery(session_id=self.session_id, cursor=self.end_cursor).position
+        if identity is None or end < self.position[0]:
+            raise ConversationFailure("cursor_invalid")
+        return end, identity
 
     def cursor_at(self, offset: int, identity: str) -> str:
         return base64.urlsafe_b64encode(json.dumps([self.session_id, offset, identity]).encode()).decode()
@@ -92,6 +119,7 @@ class HistoryPage(ConversationModel):
     """Worker response for one session; control adds Flow/Attempt attribution."""
 
     session_id: SessionId
+    snapshot_end: str | None = Field(default=None, max_length=1024, exclude_if=lambda v: v is None)
     items: list[HistoryItem] = Field(default_factory=list, max_length=500)
     status: Literal["available", "not_found", "unsupported"] = "available"
     next_cursor: str | None = Field(default=None, max_length=1024)

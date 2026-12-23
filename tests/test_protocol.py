@@ -586,3 +586,16 @@ def test_legacy_codex_app_server_wire_messages_normalize_to_codex() -> None:
         "arguments": task.model_dump(mode="json"),
     })
     assert infer.coding_agent == "codex"
+
+
+def test_failed_history_survives_terminal_replay():
+    from app.contracts.conversation import JobHistoryRange
+
+    failed = execution.Failed(job_id=1, assignment_token="token", error="failed",
+                              history=JobHistoryRange(session_id="019eac3b-a60c-7a93-a442-3718f660fc8c"))
+    wire = execution.ExecuteResult(
+        **result_header(execution.execution_call_id(1, "token"), execution.terminal_id(failed)),
+        method="worker.execute", job_id=1, assignment_token="token", error=failed.error, history=failed.history,
+    )
+    replay = messages.parse_worker_message(worker_message(wire, epoch="epoch").model_dump_json())
+    assert execution.terminal_id(replay.payload[0].terminal()) == execution.terminal_id(failed)

@@ -18,6 +18,7 @@ from typing import Any, BinaryIO
 import ijson
 from ijson.backends import python as json_backend
 from loguru import logger
+from pydantic import TypeAdapter
 
 from app.contracts.conversation import (
     AMP_THREAD_PATTERN,
@@ -103,6 +104,9 @@ class Checkpoint:
         self.size, self.modified = info.st_size, info.st_mtime_ns
 
 
+_CHECKPOINT = TypeAdapter(Checkpoint)
+
+
 def align_text(known: list[tuple[str, str]], segment: list[tuple[str, HistoryItem]]) -> dict[int, str]:
     """A subsequence is unique iff its leftmost and rightmost placements are identical."""
     def locate(indices: range, reverse: bool) -> dict[int, str]:
@@ -142,7 +146,9 @@ class AmpTranscript:
     @staticmethod
     def load(path: Path) -> Checkpoint:
         try:
-            state = Checkpoint(**json.loads(path.with_suffix(".json").read_bytes()))
+            state = _CHECKPOINT.validate_json(path.with_suffix(".json").read_bytes(),strict=True)
+            if not 0 <= state.size < 2**63 or not 1 <= len(state.generation) <= 256:
+                raise ValueError("invalid history checkpoint")
         except FileNotFoundError:
             state = Checkpoint()
         if not state.complete and path.exists():
@@ -163,6 +169,21 @@ class AmpTranscript:
     @staticmethod
     def save(path: Path, state: Checkpoint) -> None:
         write_private_record(path.with_suffix(".json"), json.dumps(asdict(state)))
+
+    def history_cursor(self, session_id: str) -> str:
+        """Capture only a committed transcript, without triggering export or repair."""
+        query = HistoryQuery(session_id=session_id)
+        with self.lock:
+            path = self.path(session_id)
+            if session_id in self.active:
+                state = self.active[session_id]
+                if not state.complete:
+                    raise ConversationFailure("history_unavailable")
+                return query.cursor_at(state.size, state.generation)
+            state = self.load(path)
+            if not state.complete or not state.matches(path):
+                raise ConversationFailure("history_unavailable")
+            return query.cursor_at(state.size, state.generation)
 
     def query(self, query: HistoryQuery) -> HistoryPage:
         sid = query.session_id
@@ -271,19 +292,26 @@ class AmpTranscript:
         offset, generation = query.position
         if generation is not None and (generation != state.generation or offset > state.size):
             raise ConversationFailure("cursor_invalid")
+        stop = state.size
+        if end := query.end_position:
+            stop, expected = end
+            if expected != state.generation or stop > state.size:
+                raise ConversationFailure("cursor_invalid")
         page = HistoryPageBuilder(query, MAX_PAGE)
         with path.open("rb") as data:
             if offset:
                 data.seek(offset - 1)
                 check_boundary(offset, data.read(1))
-            while offset < state.size and not page.at_limit:
+            while offset < stop and not page.at_limit:
                 row = data.readline(MAX_PAGE + 1)
                 if not row.endswith(b"\n") or len(row) > MAX_PAGE:
                     raise ConversationFailure("history_unreadable")
+                if offset + len(row) > stop:
+                    raise ConversationFailure("cursor_invalid")
                 if not page.try_append(row):
                     break
                 offset += len(row)
-        result = page.finish(offset, state.generation, has_more=offset < state.size)
+        result = page.finish(offset, state.generation, has_more=offset < stop)
         if state.unsupported:
             result.status = "unsupported"
         return result
@@ -338,9 +366,11 @@ class Capture:
     """Append complete public events while a coding process owns its thread."""
 
     def __init__(
-        self, store: AmpTranscript, expected: str | None, prompt: str, secrets: tuple[str, ...]
+        self, store: AmpTranscript, expected: str | None, prompt: str, secrets: tuple[str, ...],
+        on_session_started: Callable[[str], None] | None = None,
     ):
         self.store, self.expected, self.prompt, self.secrets = store, expected, prompt, secrets
+        self.on_session_started = on_session_started
         self.sid = ""
         self.pending = bytearray()
         self.file: BinaryIO | None = None
@@ -403,6 +433,8 @@ class Capture:
                 self.store.active[sid] = state
                 self.ids = RecordIds(sid, state.anchors, resume=True)
                 self.write("user", [{"type": "text", "text": self.prompt}])
+                if self.on_session_started and self.clean:
+                    self.on_session_started(sid)
             elif kind in ("user", "assistant"):
                 message = event.get("message")
                 blocks = message.get("content") if isinstance(message, dict) else None

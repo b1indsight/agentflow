@@ -434,7 +434,7 @@ class ServerCallbacks:
             self.recovery.synchronize(args.job_id, args.assignment_token)
         if self.matches_current(args.job_id, args.assignment_token) and not self.is_stopping(args.job_id):
             self.assignments.observe_session(
-                args.job_id, self.worker_id, args.assignment_token, self.epoch, args.session_id,
+                args.job_id, self.worker_id, args.assignment_token, self.epoch, args.session_id, args.history,
             )
 
     async def on_started(self, item: Started, message: WorkerMessageUnion) -> None:

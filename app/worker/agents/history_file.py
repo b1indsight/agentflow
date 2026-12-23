@@ -79,10 +79,13 @@ def complete_offset(file: BinaryIO) -> int:
 class LiveScan:
     """Iterate over complete rows, keeping the cursor on a row until the caller resumes."""
 
-    def __init__(self, file: BinaryIO, max_scan: int) -> None:
+    def __init__(self, file: BinaryIO, max_scan: int, end: int | None = None) -> None:
         self._file = file
         self.offset = file.tell()
-        self._stop = self.offset + max_scan
+        self._end = end
+        if end is not None and self.offset > end:
+            raise ConversationFailure("cursor_invalid")
+        self._stop = self.offset + max_scan if end is None else min(end, self.offset + max_scan)
         self.has_more = False
 
     def rows(self, limit: int, *, limit_by_remaining: bool = False) -> Iterator[bytes]:
@@ -91,6 +94,8 @@ class LiveScan:
         while self.offset < self._stop:
             bound = limit - (self.offset - start) if limit_by_remaining else limit
             raw = self._file.readline(bound + 1)
+            if self._end is not None and (self.offset + len(raw) > self._end or not raw):
+                raise ConversationFailure("cursor_invalid")
             if len(raw) > bound:
                 if limit_by_remaining and self.offset > start:
                     # Retry this row with a fresh budget on the next page.
@@ -98,10 +103,15 @@ class LiveScan:
                     return
                 raise ConversationFailure("history_limit")
             if not raw.endswith(b"\n"):
+                if self._end is not None:
+                    raise ConversationFailure("cursor_invalid")
                 return
             yield raw
             self.offset += len(raw)
 
+        if self._end is not None:
+            self.has_more = self.offset < self._end
+            return
         # A row beyond the full shared budget must surface as an error on the next page.
         preview = self._file.readline(limit + 1)
         self.has_more = preview.endswith(b"\n") or (limit_by_remaining and len(preview) > limit)

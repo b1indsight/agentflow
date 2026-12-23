@@ -142,13 +142,13 @@ CREATE OR REPLACE TRIGGER console_notify_detail AFTER UPDATE OF state_version ON
 CONSOLE_ENQUEUE = """
 CREATE OR REPLACE FUNCTION console_enqueue_sources(identity BIGINT, sources TEXT[]) RETURNS VOID AS $$
 BEGIN
- -- Reconnects also refresh execution facts: use the same publication -> source order.
+ -- Lock the publication before its GitHub source rows.
  PERFORM flow_id FROM console_flows WHERE flow_id=identity FOR UPDATE;
  IF EXISTS (SELECT 1 FROM flows WHERE id=identity AND history_only) THEN RETURN; END IF;
  INSERT INTO console_sync(flow_id,source) SELECT identity,unnest(sources)
  ON CONFLICT(flow_id,source) DO UPDATE SET
  dirty=console_sync.pending,
- cursor=CASE WHEN console_sync.pending OR console_sync.source='worker'
+ cursor=CASE WHEN console_sync.pending
  THEN console_sync.cursor ELSE NULL END,
  pending=TRUE,
  next_at=CASE WHEN console_sync.pending THEN console_sync.next_at ELSE now() END,
@@ -157,22 +157,16 @@ END;
 $$ LANGUAGE plpgsql;
 
 CREATE OR REPLACE FUNCTION console_enqueue(identity BIGINT) RETURNS VOID AS $$
- SELECT console_enqueue_sources(identity, ARRAY['github','worker']);
+ SELECT console_enqueue_sources(identity, ARRAY['github']);
 $$ LANGUAGE sql;
 """
 
-CONSOLE_WORKER_CHANGED = """
-CREATE OR REPLACE FUNCTION console_worker_changed() RETURNS TRIGGER AS $$
-BEGIN
- IF NEW.repository IS NULL AND (TG_OP='INSERT' OR NEW.connection_epoch IS DISTINCT FROM OLD.connection_epoch) THEN
- PERFORM console_enqueue_sources(e.flow_id, ARRAY['worker'])
- FROM flow_executions e JOIN flows f ON f.id=e.flow_id
- WHERE e.worker_id=NEW.worker_id AND e.released_at IS NULL AND f.state<>'archived' AND NOT f.history_only
- ORDER BY e.flow_id;
- END IF;
- RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
+JOB_HISTORY_SCHEMA = """
+DROP TRIGGER IF EXISTS console_worker_changed ON workers;
+DROP FUNCTION IF EXISTS console_worker_changed();
+UPDATE console_sync SET pending=FALSE,dirty=FALSE,claim_token=NULL,claim_until=NULL,
+ status=CASE WHEN last_success_at IS NULL THEN 'unavailable' ELSE 'available' END
+ WHERE source='worker' AND pending;
 """
 
 CONSOLE_SCHEMA = CONSOLE_FACTS_VIEW + """
@@ -242,7 +236,4 @@ CREATE TABLE IF NOT EXISTS console_installation_backoff (
  installation_id BIGINT PRIMARY KEY, until_at TIMESTAMPTZ NOT NULL
 );
 
-""" + CONSOLE_ENQUEUE + CONSOLE_REFRESH + CONSOLE_NOTIFY + CONSOLE_WORKER_CHANGED + """
-CREATE OR REPLACE TRIGGER console_worker_changed AFTER INSERT OR UPDATE ON workers
- FOR EACH ROW EXECUTE FUNCTION console_worker_changed();
-"""
+""" + CONSOLE_ENQUEUE + CONSOLE_REFRESH + CONSOLE_NOTIFY + JOB_HISTORY_SCHEMA

@@ -53,8 +53,13 @@ async def test_worker_pages_captured_turns_and_repairs_only_from_a_covering_expo
     monkeypatch.setattr(AmpCodingAgent, 'run_process', staticmethod(run))
     await agent.start('first', tmp_path, context=CodingExecutionContext())
     cursor = (await asyncio.to_thread(agent.read_history, query)).next_cursor
+    start = agent.history_cursor(THREAD)
     await agent.resume(THREAD, 'second', cwd=tmp_path)
+    end = agent.history_cursor(THREAD)
     await agent.resume(THREAD, 'third', cwd=tmp_path)
+    bounded = agent.read_history(HistoryQuery(session_id=THREAD, cursor=start, end_cursor=end))
+    assert [item.content.text.splitlines()[0] for item in bounded.items] == ['second', 'same reply']
+    assert not bounded.has_more and bounded.next_cursor == end
     reader = AmpCodingAgent(history_root=root)
     full = query.model_copy(update={'limit': 100})
     page = await asyncio.to_thread(reader.read_history, full)
@@ -433,3 +438,13 @@ async def test_download_quota_bounds_files_not_just_process_output(monkeypatch, 
     assert result.exit_code != 0
     assert (tmp_path / "attachment").stat().st_size == 1025
     assert not result.overflow and not result.timed_out
+
+
+@pytest.mark.parametrize("data", ["[]", '{"size": null}', '{"size": 9999999999999999999999}', '{"anchors": null}'])
+async def test_bad_checkpoint_does_not_abort_execution_boundary(tmp_path,data):
+    from app.worker.agents.base import history_boundary
+
+    agent = AmpCodingAgent(history_root=tmp_path)
+    (tmp_path / f"{THREAD}.json").write_text(data)
+    (tmp_path / f"{THREAD}.jsonl").touch()
+    assert await history_boundary(agent, THREAD) is None

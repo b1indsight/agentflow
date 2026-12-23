@@ -15,6 +15,7 @@ from loguru import logger
 from psycopg.types.json import Jsonb
 
 from app.contracts.console import Scheduling
+from app.contracts.conversation import JobHistoryRange, session_backend
 from app.contracts.protocol.execution import (
     CodingResult,
     Failed,
@@ -22,6 +23,7 @@ from app.contracts.protocol.execution import (
     TerminalPayload,
     execution_result_kind,
     terminal_digest,
+    terminal_history,
 )
 from app.contracts.protocol.inference import InferenceResult
 from app.contracts.receipts import ResultInbox
@@ -59,6 +61,7 @@ from app.persistence.database import (
 )
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.inference import InferenceStore
+from app.persistence.job_history import JobHistoryStore
 from app.persistence.jobs import (
     CLEAR_BOUND_WORKER_SLOT_SQL,
     CLEAR_WORKER_SLOT_SQL,
@@ -533,7 +536,8 @@ class AssignmentStore(Repository):
                 (now, now + tx.lease_duration, job_id, token, now),
             ) == 1
 
-    def observe_session(self, job_id: int, worker_id: str, token: str, epoch: str, session_id: str) -> None:
+    def observe_session(self, job_id: int, worker_id: str, token: str, epoch: str, session_id: str,
+                        history: JobHistoryRange | None = None) -> None:
         """Keep a read hint only. Never start, renew or resume an assignment here."""
         with self._locked_workspace_job(job_id) as locked:
             if locked is None:
@@ -553,10 +557,14 @@ class AssignmentStore(Repository):
                     or (binding.workspace, binding.generation) != (job.workspace, job.generation)):
                 return
             attempt = AttemptStore(tx).get_current_attempt(flow)
-            if attempt.coding_agent != "codex":
+            if attempt.coding_agent != session_backend(session_id):
                 return
             if any(sid and sid != session_id for sid in (attempt.codex_session_id, job.observed_session_id)):
                 logger.warning("Ignoring conflicting session observation for job {}", job_id)
+                return
+            if history is not None and history.session_id == session_id:
+                JobHistoryStore(tx).publish(job_id, worker_id, history, live=True)
+            if attempt.coding_agent != "codex":
                 return
             if job.observed_session_id is None:
                 tx.exec("UPDATE jobs SET observed_session_id=%s WHERE id=%s", (session_id, job_id))
@@ -585,6 +593,8 @@ class AssignmentStore(Repository):
                 " WHERE id=%s AND state=%s AND assigned_worker_id=%s AND assignment_token=%s AND started_at IS NULL",
                 (now, now, now + self._db.lease_duration, now, job_id, JobState.RUNNING, worker_id, token),
             )
+            if started == 1 and job["kind"] == "coding":
+                JobHistoryStore(tx).publish(job_id, worker_id, None, live=True)
             if started == 1 and candidate.continues_pr:
                 # Count in the same transaction as Started: a control crash before feedback
                 # relay bookkeeping must not leave a real invocation outside the revision cap.
@@ -727,6 +737,8 @@ class AssignmentStore(Repository):
                 " WHERE id=%s AND state=%s",
                 (Jsonb(payload), digest, now, now, job_id, JobState.RUNNING),
             )
+            if stored and row.kind == JobKind.CODING and isinstance(terminal, (Succeeded, Failed)):
+                JobHistoryStore(tx).publish(job_id, worker_id, terminal_history(terminal), live=False, outcome=terminal.type)
             return "pending" if stored == 1 else "rejected"
 
     def finish_assignment(

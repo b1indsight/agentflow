@@ -13,6 +13,7 @@ from app.contracts.receipts import matches_stop_receipt, stop_receipt_digest
 from app.domain.models import DeliveryState, FlowState
 from app.persistence.database import Repository
 from app.persistence.flows import AttemptStore, FlowStore
+from app.persistence.job_history import JobHistoryStore
 from app.persistence.jobs import CLEAR_BOUND_WORKER_SLOT_SQL, JobStore
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
 
@@ -143,6 +144,7 @@ class StopStore(Repository):
             tx.exec("UPDATE jobs SET state='failed',last_error='execution stopped',updated_at=%s"
                     " WHERE id=%s AND state='running' AND result_received_at IS NULL", (tx.now(), intent.job_id))
             if not isinstance(receipt, MissingExecution):
+                JobHistoryStore(tx).publish(intent.job_id, worker_id, receipt.history, live=False, outcome="stopped")
                 if JobStore(tx).has_pending_result(receipt.flow_id) or tx.exists(
                     "SELECT 1 FROM result_effects e JOIN jobs j ON j.id=e.job_id"
                     f" WHERE j.flow_id=%s AND {RESOURCE_JOB_SQL} AND {UNCONFIRMED_EFFECT_SQL} LIMIT 1",

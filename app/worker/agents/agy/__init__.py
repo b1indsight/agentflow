@@ -201,9 +201,31 @@ class AgyAgent(CliCodingAgent):
                     text = add_backend_instructions(text, extra)
                 for skill_dir in dict.fromkeys(context.skill_dirs):
                     args.extend(["--add-dir", str(skill_dir)])
+            init = bytearray()
+            report = context.on_session_started if context and session_id is None else None
+
+            def observe(chunk: bytes) -> None:
+                """Only the first complete init event may identify an active transcript."""
+                nonlocal report
+                if not report:
+                    return
+                if not init:
+                    chunk = chunk.lstrip()
+                prefix, newline, _ = chunk.partition(b"\n")
+                init.extend(prefix)
+                if not newline:
+                    return
+                callback, report = report, None
+                try:
+                    event = strict_json(bytes(init))
+                    if isinstance(event, dict) and event.get("event") == "init":
+                        callback("agy-" + _conversation_id(event.get("conversation_id")))
+                except (ValueError, RecursionError):
+                    return  # _result handles malformed or incomplete output after exit.
+
             try:
                 process = await run_cli_process([*args, "-p", text], cwd=cwd, env=environment,
-                                                timeout=self.timeout, timeout_kind="idle")
+                                                timeout=self.timeout, timeout_kind="idle", observe_stdout=observe)
             except FileNotFoundError:
                 return CodingExecutionResult(session_id, "", 1, "agy executable unavailable", "configuration")
             result = _result(process, session_id, schema=output_schema is not None, timeout=self.timeout)

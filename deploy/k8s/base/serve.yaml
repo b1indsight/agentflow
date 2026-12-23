@@ -34,6 +34,9 @@ spec:
         image: agentflow-serve:replace-me
         args:
         - serve
+        env:
+        - name: AGENTFLOW_HISTORY_ROOT
+          value: /var/lib/agentflow/history
         envFrom:
         - configMapRef:
             name: agentflow-serve-config
@@ -56,6 +59,8 @@ spec:
             cpu: '1'
             memory: 512Mi
         volumeMounts:
+        - name: history
+          mountPath: /var/lib/agentflow/history
         - name: agentflow-app-key
           mountPath: /run/secrets/github
           readOnly: true
@@ -104,6 +109,9 @@ spec:
             port: wss
           periodSeconds: 5
       volumes:
+      - name: history
+        persistentVolumeClaim:
+          claimName: agentflow-history
       - name: agentflow-app-key
         secret:
           secretName: agentflow-app-key
@@ -119,3 +127,14 @@ spec:
         emptyDir: {}
       - name: gateway-tmp
         emptyDir: {}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agentflow-history
+spec:
+  accessModes:
+  - ReadWriteMany
+  resources:
+    requests:
+      storage: 10Gi
