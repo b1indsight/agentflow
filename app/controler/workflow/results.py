@@ -99,6 +99,26 @@ def _coding_failure(job: Job, now: datetime) -> Observation:
     )
 
 
+def _record_merge_check(tx: Database, job: Job, result: CodingResult) -> None:
+    """Display the checked snapshot separately from any subsequent agent repair."""
+    check = result.merge_check
+    if check is None:
+        return
+    label = {"clean": "可干净合并", "conflict": "有冲突，已提示代理处理", "unavailable": "无法检查"}
+    target = check.base_branch + (f"@{check.base_sha[:12]}" if check.base_sha else "")
+    body = f"提交 {check.head_sha[:12]} 与 {target} {label[check.status]}"
+    if check.detail:
+        body += f"（{check.detail}）"
+    if result.commit_sha and result.commit_sha != check.head_sha:
+        body += f"。最终提交 {result.commit_sha[:12]} 未重复检查"
+    now = tx.now()
+    ActivityStore(tx).append(job.required_flow_id, Observation(
+        key=f"job:{job.id}:merge-check", source="workflow_result", kind="message",
+        attempt_id=job.attempt_id, author="Worker", title="本地合并检查", body=body,
+        occurred_at=now, updated_at=now, metadata={"job_id": job.id},
+    ))
+
+
 def _ask_result(job: Job) -> AskResult | None:
     if job.result_payload is None or job.result_digest is None:
         return None
@@ -498,6 +518,8 @@ class ResultApplication:
                     base, flow, job, attempt, result, tool_calls=ToolCallStore(tx),
                     in_review_label=self.settings.in_review_label, reviewers=reviewers,
                 )
+            if plan.state is JobState.DONE:
+                _record_merge_check(tx, job, result)
             return review_requests.freeze(tx, job, plan, result.output.summary, self.settings) if result.output else plan
         raise TypeError(f"unsupported result: {type(result).__name__}")
 

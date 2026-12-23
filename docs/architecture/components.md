@@ -173,6 +173,10 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 2. PR 已经创建，请求评审人时 GitHub 明确拒绝请求并返回 429。[必要操作重试用例](../../tests/test_result_recovery.py)首次应用后仍为 `opening`，`result_applied_at` 仍为空。退避后控制端完成缺少的邀请，交付进入 `open`。此后重复应用，原始结果摘要、接收时间都不变，开 PR 总数仍是一张。遇到这种状态，查控制端的远端操作记录，比让 worker 再次推送分支更有用。
 3. PR 已经创建，失败的只是展示用的状态标签。[标签失败用例](../../tests/test_result_recovery.py)让读取或写入标签出错，预期 Job 完成、Flow 进入评审，交付仍记 PR 17。具体错误留在标签操作上，状态为 `skipped`。若仅从仓库看不到预期标签就判定“没开 PR”，会漏掉数据库里已确认的交付。
 
+## 本地合并检查
+
+编码执行器为每个任务创建一个 [WorkerMCP](../../app/worker/execution/mcp.py)，同一实例保留一次检查结果。首次交付在工具锁内、发送开 PR 请求前检查。已有 PR 在执行器验证推送后检查。[VCS 层](../../app/worker/workspace/vcs.py)在临时裸仓库中取目标分支并试合并。控制端冻结有效编码结果时，将可选的 `CodingResult.merge_check` 按任务写入 Flow 活动，保留代理原始输出。详见[验收过程](../feature-walkthroughs/first-delivery.md#查看本地合并检查)。
+
 ## 4.7 Store（PostgreSQL）
 
 一笔本地事务可以同时写入 Flow、Attempt 和首个 Job。若入队失败，不能留下半个任务。远端创建 PR 无法随数据库一起回滚。控制端需要保存计划、核对远端效果，并区分「尚未发出」与「已发出但没有收到响应」。[事务测试](../../tests/test_workflow_transactions.py)和[故障恢复测试](../../tests/test_result_recovery.py)分别覆盖这两条边界。

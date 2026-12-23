@@ -92,8 +92,8 @@ class RecordingToolCaller(UnexpectedFlowTools):
     async def call_tool(self, name, arguments, *, call_id=None, vcs_outcome):
         assert name == "flow.open_pr"
         assert call_id
-        assert vcs_outcome.commit_sha == "abc"
-        return PreparedDelivery(head_sha="abc", delivery_version=1)
+        assert vcs_outcome.commit_sha == "a" * 40
+        return PreparedDelivery(head_sha="a" * 40, delivery_version=1)
 
 
 def assignment_secret() -> models.PushCapability:
@@ -415,7 +415,7 @@ async def test_initial_correction_does_not_cross_execution_authority(
     clock = Mock(return_value=datetime.now(UTC))
     monkeypatch.setattr("app.worker.execution.executor.utcnow", clock)
     if boundary == "lost-during-verification":
-        outcome = VcsOutcome(models.VcsKind.GIT, "flow/issue-8", "abc", "abc")
+        outcome = VcsOutcome(models.VcsKind.GIT, "flow/issue-8", "a" * 40, "a" * 40)
         monkeypatch.setattr("app.worker.execution.mcp.verify_pushed_outcome", AsyncMock(return_value=outcome))
 
         async def lost_assignment(context, backend):

@@ -8,6 +8,7 @@ backend declared by the Agent afterwards.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import shutil
 import signal
@@ -18,6 +19,7 @@ from functools import partial
 from pathlib import Path
 from urllib.parse import urlparse
 
+from app.contracts.protocol.execution import MergeCheck
 from app.domain.models import PushCapability, VcsKind
 from app.domain.vcs import is_commit_sha
 from app.worker.errors import VcsVerificationError
@@ -571,6 +573,55 @@ def _canonical_remote_url(url: str, repo_path: Path) -> str:
 def _require_unchanged_remote(current: str, captured: str) -> None:
     if current != captured:
         raise VcsVerificationError("push", "configured remote changed during CodingAgent execution")
+
+
+async def check_merge(context: VcsExecutionContext, head: str, base_branch: str) -> MergeCheck:
+    """Probe verified commits outside the checkout, without running its configured merge drivers."""
+    remote = context.git_remote_url or context.jj_remote_url
+    snapshot = MergeCheck(head_sha=head, base_branch=base_branch, status="unavailable")
+    snapshot.detail = "repository unavailable"
+    if not remote:
+        return snapshot
+    try:
+        with tempfile.TemporaryDirectory(prefix="agentflow-merge-") as directory:
+            repo = Path(directory)
+            fmt = "sha256" if len(head) == 64 else "sha1"
+            await _required_stdout("merge", "git", "init", "--bare", f"--object-format={fmt}", cwd=repo)
+            snapshot.detail = "fetch failed"
+            await _required_stdout("merge", "git", "check-ref-format", f"refs/heads/{base_branch}", cwd=repo)
+            env = _vcs_environment()
+            # Borrow the verified checkout's objects without importing its configuration or refs.
+            if context.git_base_sha:
+                objects = await _required_stdout(
+                    "merge", "git", "rev-parse", "--path-format=absolute", "--git-path", "objects",
+                    cwd=context.repo_path,
+                )
+                env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = json.dumps(objects, ensure_ascii=False)
+            fetch_env = env | git_credential_environment(context.push_token)
+            code, _, _ = await _run(
+                "git", "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never",
+                "fetch", "--no-tags", "--no-recurse-submodules", "--", remote,
+                f"refs/heads/{base_branch}:refs/heads/target", head,
+                cwd=repo, environment=fetch_env, stage="merge",
+            )
+            if code:
+                return snapshot
+            snapshot.base_sha = await _required_stdout("merge", "git", "rev-parse", "refs/heads/target", cwd=repo)
+            snapshot.detail = "merge-tree failed"
+            code, output, _ = await _run(
+                *_git_args("merge-tree", "--write-tree", "--name-only", "-z", snapshot.base_sha, head),
+                cwd=repo, environment=env, stage="merge",
+            )
+    except (OSError, VcsVerificationError):
+        return snapshot
+    if code == 0:
+        snapshot.status, snapshot.detail = "clean", ""
+    elif code == 1:
+        # Only the NUL-delimited path section belongs in the prompt, never Git's messages.
+        paths = output.partition("\0")[2].partition("\0\0")[0].split("\0", 8)
+        snapshot.status = "conflict"
+        snapshot.detail = ", ".join(json.dumps(path[:160]) for path in paths[:8])[:2048]
+    return snapshot
 
 
 async def _remote_sha(

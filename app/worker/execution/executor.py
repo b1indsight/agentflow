@@ -402,7 +402,8 @@ class WorkerExecutor:
         run: CodingExecutionResult | None = None
         try:
             async with WorkerMCP(
-                tool_caller, vcs_context, allow_open_pr=task.pr_number is None, allow_commands=task.purpose == "code",
+                tool_caller, vcs_context, base_branch=task.base_branch,
+                allow_open_pr=task.pr_number is None, allow_commands=task.purpose == "code",
             ) as mcp:
                 context = CodingExecutionContext(
                     github=capability, mcp_url=mcp.url, mcp_token=mcp.token, images=tuple(task.images),
@@ -423,9 +424,10 @@ class WorkerExecutor:
                 if context.images:
                     context = replace(context, images=())
                 corrections = 0
+                resumed = bool(task.resume_session_id)
                 while True:
                     self.state.record_invocation(AgentInvocationRecord(
-                        mode="resume" if corrections or task.resume_session_id else "start",
+                        mode="resume" if resumed else "start",
                         session_id=run.session_id, exit_code=run.exit_code, failure=run.failure_kind,
                     ))
                     if run.session_id != session_id:
@@ -443,17 +445,25 @@ class WorkerExecutor:
                         context = replace(context, github=capability)
                         mcp.vcs_context = vcs_context = replace(vcs_context, push_token=capability)
                     result = await self._turn_result(task, run, vcs_context, mcp, answer_sha, output)
+                    conflict = None
+                    if (task.pr_number and task.purpose == "code" and result.exit_code == 0
+                            and result.commit_sha and self.state.assignment is assignment):
+                        conflict = await mcp.merge_prompt(result.commit_sha, initial=False)
+                    result.merge_check = mcp.merge_check
                     # Verification awaits subprocesses; check authority before accepting or resuming.
                     if self.state.assignment is not assignment:
                         raise VcsVerificationError("binding", "assignment changed during completion checks")
-                    if (result.exit_code == 0 or not session_id
-                            or corrections == CORRECTION_LIMIT):
+                    if not session_id:
+                        return result
+                    if conflict:
+                        correction = conflict
+                    elif result.exit_code == 0 or corrections == CORRECTION_LIMIT:
                         if result.exit_code != 0 and corrections:
                             result.last_message += (
                                 f"\n\nCorrection attempts: {corrections}/{CORRECTION_LIMIT}"
                             )
                         return result
-                    if expired and mcp.last_result is None:
+                    elif expired and mcp.last_result is None:
                         correction = PUSH_RENEWED
                     elif task.pr_number is not None:
                         correction = (f"Completion check failed: {coding_failure_status(result)}. Continue in this session. "
@@ -463,9 +473,11 @@ class WorkerExecutor:
                             vcs_context, result.failure_stage or "execution",
                             result.failure_detail or "completion checks failed", mcp.last_result,
                         )
-                    corrections += 1
-                    logger.info("feeding turn failure back to CodingAgent: stage={} correction={}",
-                                result.failure_stage, corrections)
+                    if not conflict:
+                        corrections += 1
+                        logger.info("feeding turn failure back to CodingAgent: stage={} correction={}",
+                                    result.failure_stage, corrections)
+                    resumed = True
                     try:
                         run = await agent.resume(
                             session_id, correction, cwd=workspace.path,

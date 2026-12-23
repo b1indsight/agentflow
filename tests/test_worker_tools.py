@@ -148,6 +148,28 @@ async def test_open_pr_retries_classified_failure_and_rechecks_pushed_head(tmp_p
     assert initial.kwargs["call_id"] != retry.kwargs["call_id"]
 
 
+async def test_open_pr_conflict_precedes_receipt_and_retry_checks_only_push(tmp_path, monkeypatch):
+    # A repair changes the pushed SHA, so the first call must not freeze a receipt.
+    old, new = "a" * 40, "b" * 40
+    outcomes = [VcsOutcome(VcsKind.GIT, "topic", sha, sha) for sha in (old, new)]
+    monkeypatch.setattr(mcp, "verify_pushed_outcome", AsyncMock(side_effect=outcomes))
+    probe = AsyncMock(return_value=mcp.MergeCheck(
+        head_sha=old, base_sha="c" * 40, base_branch="main", status="conflict", detail="file.txt",
+    ))
+    monkeypatch.setattr(mcp, "check_merge", probe)
+    caller = SimpleNamespace(call_tool=AsyncMock(return_value=PreparedDelivery(head_sha=new, delivery_version=1)))
+    context = VcsExecutionContext(tmp_path, "topic", "origin", None, None, None, None, None)
+    server = mcp.WorkerMCP(caller, context, base_branch="main")
+    request = {"method": "tools/call", "params": {
+        "name": "open_pr", "arguments": {"title": "Implement", "body": "Done"},
+    }}
+    first = await server._dispatch(request)
+    assert first["isError"] and "file.txt" in first["content"][0]["text"]
+    caller.call_tool.assert_not_awaited()
+    assert (await server._dispatch(request))["structuredContent"]["head_sha"] == new
+    probe.assert_awaited_once()
+
+
 async def test_pr_revision_can_delegate_without_reopening_pr(tmp_path):
     # A PR already exists, but the agent may still need a backport or follow-up task.
     caller = SimpleNamespace(live_call=AsyncMock(return_value=42))
