@@ -159,70 +159,63 @@ class CodexAgent(CliCodingAgent):
     @asynccontextmanager
     async def _recording(
         self, context: CodingExecutionContext | None, secrets: tuple[str, ...], *, session_id: str | None = None,
-    ) -> AsyncIterator[Callable[[str, dict | None], Awaitable[None]] | None]:
-        """Drain completed events in order, including on cancellation, outside synchronous RPC reads."""
+    ) -> AsyncIterator[tuple[Callable[[str], Awaitable[None]], Callable[[dict], None] | None]]:
+        """Reserve a resume before launch, or open a new writer when Codex reports its ID."""
         store = self._history_store
-        if not store or not context or not context.history_owner:
-            yield None
-            return
-        binding, attempt_id = context.history_owner
-        converter = CodexHistoryConverter(self._history, secrets)
-        # run_cli_process already bounds the entire stdout stream per turn.
-        queue: asyncio.Queue[dict | None] = asyncio.Queue()
+        owner = context.history_owner if context else None
         stack = AsyncExitStack()
-        writer = None
+        queue: asyncio.Queue[dict | None] = asyncio.Queue()
 
-        async def start(thread: str, *, new: bool):
+        def enqueue(event: dict) -> None:
+            queue.put_nowait(dict(event, received_at=datetime.now(UTC).isoformat()))
+
+        async def attach(thread: str, *, new: bool) -> None:
+            if not store or not owner:
+                return
+            binding, attempt_id = owner
             try:
-                return await stack.enter_async_context(store.recording(thread, binding, attempt_id, new=new))
+                writer = await stack.enter_async_context(store.recording(thread, binding, attempt_id, new=new))
             except ConversationFailure as error:
                 if error.code == "query_busy":
                     raise SessionBusy(error.code) from error
                 raise
 
-        async def record(thread: str, event: dict | None) -> None:
-            nonlocal writer, session_id
-            if event is None:
-                if session_id is None:
-                    writer = await start(thread, new=True)
-                    session_id = thread
-                if context.on_session_started:
-                    context.on_session_started(thread)
-                return
-            queue.put_nowait(dict(event, received_at=datetime.now(UTC).isoformat()))
-
-        async def consume() -> None:
-            try:
-                while event := await queue.get():
-                    assert session_id is not None and writer is not None
-                    # A single RPC driver owns one thread. Coalesce ready notifications without
-                    # delaying an isolated message until another event arrives.
-                    events = [event]
-                    finished = False
-                    while not queue.empty():
-                        following = queue.get_nowait()
-                        if following is None:
-                            finished = True
+            async def consume() -> None:
+                converter = CodexHistoryConverter(self._history, secrets)
+                try:
+                    while event := await queue.get():
+                        # Coalesce ready notifications without delaying an isolated message.
+                        events = [event]
+                        while not queue.empty():
+                            event = queue.get_nowait()
+                            if event is None:
+                                break
+                            events.append(event)
+                        await writer.append(chain.from_iterable(converter.convert(thread, msg) for msg in events))
+                        if event is None:
                             break
-                        events.append(following)
-                    thread = session_id
-                    items = chain.from_iterable(converter.convert(thread, message) for message in events)
-                    await writer.append(items)
-                    if finished:
-                        break
-            except (ConversationFailure, OSError, ValueError, RuntimeError, sqlite3.Error) as error:
-                logger.error("Stopped recording Codex history for Flow {} Attempt {} ({})",
-                             binding.flow_id, attempt_id, type(error).__name__)
+                except (ConversationFailure, OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                    logger.error("Stopped recording Codex history for Flow {} Attempt {} ({})",
+                                 binding.flow_id, attempt_id, type(error).__name__)
+
+            consumer = asyncio.create_task(consume())
+
+            async def drain() -> None:
+                queue.put_nowait(None)
+                await settle_history(consumer)
+
+            stack.push_async_callback(drain)
+
+        async def started(thread: str) -> None:
+            if session_id is None:
+                await attach(thread, new=True)
+            if context and context.on_session_started:
+                context.on_session_started(thread)
 
         async with stack:
             if session_id is not None:
-                writer = await start(session_id, new=False)
-            consumer = asyncio.create_task(consume())
-            try:
-                yield record
-            finally:
-                queue.put_nowait(None)
-                await settle_history(consumer)
+                await attach(session_id, new=False)
+            yield started, enqueue if store and owner else None
 
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
@@ -257,13 +250,7 @@ class CodexAgent(CliCodingAgent):
             logger.info("codex run started: resume={} output_schema={}",
                         session_id is not None, output_schema is not None)
             secrets = credential_values(environment)
-            async with self._recording(context, secrets, session_id=session_id) as record:
-                async def started(sid: str) -> None:
-                    if record is not None:
-                        await record(sid, None)
-                    elif context and context.on_session_started:
-                        context.on_session_started(sid)
-
+            async with self._recording(context, secrets, session_id=session_id) as (started, record):
                 return await run_app_server(
                     args,
                     cwd=cwd,

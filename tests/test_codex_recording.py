@@ -248,9 +248,9 @@ async def test_recording_failure_keeps_committed_prefix(recording):
     with transaction(store.root, write=True) as db:
         db.execute("""CREATE TRIGGER interrupt_history BEFORE INSERT ON history_items
                       BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
-    async with CodexAgent(history_store=store)._recording(context, ()) as send:
-        await send(SESSION, None)
-        await send(SESSION, event({"type": "agentMessage", "text": "lost"}))
+    async with CodexAgent(history_store=store)._recording(context, ()) as (started, send):
+        await started(SESSION)
+        send(event({"type": "agentMessage", "text": "lost"}))
     assert observed == [SESSION]
     page, _ = recorded_page(HistoryDatabase(store.root), HistoryQuery(session_id=SESSION))
     assert page.status == "available" and page.items == []
@@ -272,9 +272,9 @@ async def test_cancel_during_drain_waits_for_queued_records(recording, monkeypat
 
     async def run():
         context = CodingExecutionContext(history_owner=(binding, 1))
-        async with agent._recording(context, ()) as send:
-            await send(SESSION, None)
-            await send(SESSION, event({"type": "agentMessage", "text": "last"}))
+        async with agent._recording(context, ()) as (report, send):
+            await report(SESSION)
+            send(event({"type": "agentMessage", "text": "last"}))
 
     task = asyncio.create_task(run())
     await started.wait()
@@ -489,9 +489,9 @@ async def test_interrupted_turn_keeps_committed_history_after_restart(recording)
     agent = CodexAgent(history_store=store)
     context = CodingExecutionContext(history_owner=(binding, 1))
     query = HistoryQuery(session_id=SESSION)
-    async with agent._recording(context, ()) as send:
-        await send(SESSION, None)
-        await send(SESSION, event({"type": "agentMessage", "text": "partial"}))
+    async with agent._recording(context, ()) as (started, send):
+        await started(SESSION)
+        send(event({"type": "agentMessage", "text": "partial"}))
     assert store.page(SESSION, 0, 1)
     page, _ = recorded_page(HistoryDatabase(store.root), query)
     assert [item.content.text for item in page.items] == ["partial"]
@@ -509,13 +509,14 @@ async def test_recorded_order(recording):
     agent = CodexAgent(history_store=store)
     for attempt in (1, 2):
         context = CodingExecutionContext(history_owner=(binding, attempt))
-        async with agent._recording(context, (), session_id=SESSION if attempt == 2 else None) as send:
-            await send(SESSION, None)
+        async with agent._recording(context, (), session_id=SESSION if attempt == 2 else None) as (started, send):
+            await started(SESSION)
             assert recorded_page(HistoryDatabase(store.root), HistoryQuery(session_id=SESSION))
             for i in range(6):
-                await send(SESSION, event({"type": "agentMessage", "id": f"{attempt}-{i}", "text": str(i)}))
-            await send(SESSION, {"method": "turn/completed", "params": {"threadId": SESSION,
-                           "turn": {"id": "t", "status": "completed", "items": []}}})
+                send(event({"type": "agentMessage", "id": f"{attempt}-{i}", "text": str(i)}))
+            send({"method": "turn/completed", "params": {
+                "threadId": SESSION, "turn": {"id": "t", "status": "completed", "items": []},
+            }})
     page, _ = recorded_page(HistoryDatabase(store.root), HistoryQuery(session_id=SESSION))
     assert len(page.items) == 12 and all(item.timestamp for item in page.items)
     assert page.items[6].timestamp >= page.items[5].timestamp
@@ -538,8 +539,8 @@ async def test_resume_needs_no_marker_write(recording):
     with transaction(store.root, write=True) as db:
         db.execute("""CREATE TRIGGER reject_guard BEFORE INSERT ON kv
                       BEGIN SELECT RAISE(ABORT, 'disk full'); END""")
-    async with CodexAgent(history_store=store)._recording(context, (), session_id=SESSION) as send:
-        await send(SESSION, None)
+    async with CodexAgent(history_store=store)._recording(context, (), session_id=SESSION) as (started, _):
+        await started(SESSION)
     assert recorded_page(store, HistoryQuery(session_id=SESSION)) is not None
 
 
@@ -557,9 +558,9 @@ async def test_cancel_new_session_waiting_for_sqlite_lock(recording, monkeypatch
         return original(*args, **kwargs)
 
     monkeypatch.setattr(HistoryStore, "_start_session", start)
-    async with CodexAgent(history_store=store)._recording(context, ()) as send:
+    async with CodexAgent(history_store=store)._recording(context, ()) as (report, _):
         with transaction(store.root, write=True):
-            task = asyncio.create_task(send(SESSION, None))
+            task = asyncio.create_task(report(SESSION))
             await started.wait()
             assert not task.done() and not observed
             task.cancel()

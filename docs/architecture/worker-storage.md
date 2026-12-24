@@ -18,7 +18,7 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 ## Codex 的标准历史
 
-执行时，[Codex 适配器](../../app/worker/agents/codex/__init__.py)按当前分配固定 Flow 和 Attempt，顺序处理匹配的完成通知。[转换器](../../app/worker/agents/codex/converter.py)也接受原生 rollout，沿用原生会话检查和脱敏规则。文件输入只用于历史损坏后的恢复，由调用方一次提供各轮的原始 WorkspaceBinding 和 Attempt ID。执行、重连和控制台查询均不会自动导入。实时和文件输入统一在 `CodexHistory.response` 过滤私有记录并应用本次执行的脱敏凭据。实时事件与原生偏移使用不同的来源键。通过 `async with store.recording(session_id, binding, attempt_id) as writer` 固定本轮归属，调用 `await writer.append(items)` 追加实时事件。新会话另传 `new=True`。显式重建使用 `HistoryRecovery.recover`，成功后续办从新历史末尾追加。
+执行时，[Codex 适配器](../../app/worker/agents/codex/__init__.py)按当前分配固定 Flow 和 Attempt，启动回调等待写入器就绪后才提交请求。完成通知通过同步回调入队，后台按顺序转换并写入。[转换器](../../app/worker/agents/codex/converter.py)也接受原生 rollout，沿用原生会话检查和脱敏规则。文件输入只用于历史损坏后的恢复，由调用方一次提供各轮的原始 WorkspaceBinding 和 Attempt ID。执行、重连和控制台查询均不会自动导入。实时和文件输入统一在 `CodexHistory.response` 过滤私有记录并应用本次执行的脱敏凭据。实时事件与原生偏移使用不同的来源键。通过 `async with store.recording(session_id, binding, attempt_id) as writer` 固定本轮归属，调用 `await writer.append(items)` 追加实时事件。新会话另传 `new=True`。显式重建使用 `HistoryRecovery.recover`，成功后续办从新历史末尾追加。
 
 [写入器](../../app/worker/agents/recording.py)只向[文件服务](../../app/worker/transfer.py)申请本地句柄。正文用 `attachment:0` 等条目内引用，避开原文已有的标记。同一条目中，句柄和展示名均相同的引用共用标记。指向同一文件的不同别名各自保留文件名和媒体类型。私有句柄保存在关联表中。[历史存储](../../app/worker/state/history.py)在同一短事务内追加正文和附件关联。分配过期或本地校验失败时保留原文，写入失败则回滚该批并停止本次记录。写入、执行收尾、SQLite 分页和离线 JSONL 导出均无需控制端登记。
 
