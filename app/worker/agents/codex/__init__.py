@@ -152,7 +152,6 @@ class CodexAgent(CliCodingAgent):
             return
         binding, attempt_id = context.history_owner
         converter = CodexHistoryConverter(self._history, secrets)
-        stopping = asyncio.Event()
         # run_cli_process already bounds the entire stdout stream per turn.
         queue: asyncio.Queue[tuple[str, dict] | None] = asyncio.Queue()
 
@@ -171,7 +170,7 @@ class CodexAgent(CliCodingAgent):
                             break
                         events.append(following[1])
                     items = chain.from_iterable(converter.convert(sid, message) for message in events)
-                    await recorder.append(sid, items, binding=binding, attempt_id=attempt_id, stopping=stopping)
+                    await recorder.append(sid, items, binding=binding, attempt_id=attempt_id)
                     if finished:
                         break
             except (ConversationFailure, OSError, ValueError, RuntimeError, sqlite3.Error) as error:
@@ -181,9 +180,6 @@ class CodexAgent(CliCodingAgent):
         consumer = asyncio.create_task(consume())
         try:
             yield lambda sid, event: queue.put_nowait((sid, event))
-        except asyncio.CancelledError:
-            stopping.set()
-            raise
         finally:
             queue.put_nowait(None)
             # A stop during the drain must not cancel the task owning the pending writes.
@@ -192,7 +188,6 @@ class CodexAgent(CliCodingAgent):
                 try:
                     await asyncio.shield(consumer)
                 except asyncio.CancelledError:
-                    stopping.set()
                     cancelled = True
             consumer.result()
             if cancelled:

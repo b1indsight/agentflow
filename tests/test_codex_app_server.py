@@ -7,11 +7,12 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import SecretStr
 
+from app.contracts.files import FileFailure
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopFence
 from app.domain.models import CodingExecutionContext, SessionUnavailable
@@ -368,12 +369,14 @@ async def test_worker_rebinds_live_codex_turn_without_resubmission(server, tmp_p
         os.killpg(pgid, 0)
 
 
-async def test_history_published_before_turn_end(server, server_runtime, tmp_path, monkeypatch):
-    # Hold back the summary until an independent reader can see and download the report.
+async def test_history_saved_before_turn_end_and_published_on_read(server, server_runtime, tmp_path, monkeypatch):
+    # Only an online reader should contact the controller, even if publication fails.
     monkeypatch.setenv("CASE", "history")
     root, _ = managed_seed(tmp_path)
     store = HistoryStore(root)
     async with connected_files(server_runtime, root) as (worker, _, http, _):
+        publish = AsyncMock(wraps=worker._publish_handle)
+        monkeypatch.setattr(worker, "_publish_handle", publish)
         binding = await acquire(worker.workspaces, 42)
         workspace = (await worker.workspaces.get(binding)).path
         report = workspace / "out/report.txt"
@@ -386,6 +389,17 @@ async def test_history_published_before_turn_end(server, server_runtime, tmp_pat
             await wait_until(lambda: bool(store.page(SESSION, 0, 1)) or run.done())
             first, = store.export_jsonl(SESSION)
             (seq, item), = store.page_attempt(42, 101, SESSION, 0, 10)
+            assert item.content.text == "See [report](attachment:0) [report.txt](attachment:0) `./out/code.txt`"
+            publish.assert_not_awaited()
+            publish.side_effect = FileFailure("query_timeout")
+            failed = await worker.read_recorded_page(SESSION, after_seq=0, limit=10)
+            assert "report.txt" in failed.items[0].content.text
+            publish.assert_awaited_once()
+            publish.side_effect = None
+            publish.reset_mock()
+            page = await worker.read_recorded_page(SESSION, after_seq=0, limit=10)
+            publish.assert_awaited_once()
+            item, = page.items
             url = item.content.text.split("](")[1].split("#")[0]
             assert seq == 1 and url.startswith("/api/files/")
             assert item.content.text == f"See [report]({url}#name=report.txt) [report.txt]({url}#name=report.txt) `./out/code.txt`"

@@ -84,9 +84,9 @@ from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.amp.archive import AmpThreadArchives
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
-from app.worker.agents.history_links import link_history
+from app.worker.agents.history_links import link_history, publish_recorded_page
 from app.worker.agents.model_catalog import CatalogUnavailable
-from app.worker.agents.recording import HistoryRecorder
+from app.worker.agents.recording import HistoryRecorder, recorded_page
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
@@ -237,7 +237,7 @@ class WorkerRuntime:
     @cached_property
     def history_recorder(self) -> HistoryRecorder:
         """Share attachment registration and the local history store across coding turns and imports."""
-        return HistoryRecorder(HistoryStore(self.settings.worker_root), self.files, self._publish_history_handle)
+        return HistoryRecorder(HistoryStore(self.settings.worker_root), self.files)
 
     async def read_console_file(self, backend: str, source: dict[str, JsonValue]) -> bytes:
         agent = self._agents.get(backend)
@@ -406,6 +406,15 @@ class WorkerRuntime:
         execution.receive(assignment)
         self.executions[assignment.flow_id] = execution
         return execution
+
+    async def read_recorded_page(self, session_id: str, *, after_seq: int, limit: int) -> HistoryPage:
+        """Publish local references only for an explicit online view of persisted records."""
+        query = HistoryQuery(session_id=session_id, limit=limit)
+        if not self.settings.execute:
+            return HistoryPage(session_id=session_id, status="unsupported")
+        deadline = asyncio.get_running_loop().time() + HISTORY_TIMEOUT
+        page, associations = await asyncio.to_thread(recorded_page, self.history_recorder.store, query, after_seq)
+        return await publish_recorded_page(page, associations, self._publish_history_handle, deadline=deadline)
 
     async def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Page native history first, then register destinations only in its outbound copy."""

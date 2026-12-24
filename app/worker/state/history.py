@@ -1,6 +1,6 @@
 """Append-only standard history and attachment references in the worker database."""
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from sqlite3 import Connection
@@ -77,6 +77,18 @@ class HistoryStore:
             rows = db.execute("SELECT seq,item FROM history_items WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?",
                               (session_id, after_seq, limit))
             return [(seq, HistoryItem.model_validate_json(raw)) for seq, raw in rows]
+
+    def records(self, session_id: str, after_seq: int, limit: int) -> Generator[tuple[int, HistoryItem, list[Attachment]]]:
+        """Stream records with their attachments in one snapshot. Close before any network I/O."""
+        with transaction(self.root) as db:
+            rows = db.execute("SELECT seq,item FROM history_items WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?",
+                              (session_id, after_seq, limit))
+            for seq, raw in rows:
+                refs = [Attachment(*row) for row in db.execute(
+                    "SELECT handle,name,media_type,link FROM history_attachments "
+                    "WHERE session_id=? AND seq=? ORDER BY position", (session_id, seq),
+                )]
+                yield seq, HistoryItem.model_validate_json(raw), refs
 
     def page_attempt(self, flow_id: int, attempt_id: int, session_id: str,
                      after_seq: int, limit: int) -> list[tuple[int, HistoryItem]]:

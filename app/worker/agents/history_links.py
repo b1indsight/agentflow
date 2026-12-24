@@ -1,8 +1,9 @@
 """Register actual Markdown destinations in an outbound copy, never in native history."""
 
 import asyncio
+import mimetypes
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -20,10 +21,12 @@ from app.contracts.conversation import HistoryItem, HistoryPage
 from app.contracts.files import FileFailure
 from app.worker.agents.amp import AmpAttachment
 from app.worker.agents.history_file import MAX_LOCAL_FILES, LocalFileItem
+from app.worker.state.history import Attachment
 from app.worker.transfer import InlineMedia
 from app.worker.workspace.prompts import revision_markdown_parts
 
 MAX_LINKED_PAGE_BYTES = 256 * 1024
+_LOCAL_REF = re.compile(r"attachment:[0-9]+")
 
 
 def _local_path(destination: str) -> Path | None:
@@ -225,7 +228,7 @@ async def link_history(
 async def link_record(
     session_id: str, item: HistoryItem, register: Callable[[Path | str | InlineMedia, str], Awaitable[str]],
     *, deadline: float,
-) -> tuple[HistoryItem, list[tuple[Path | InlineMedia, str]]]:
+) -> tuple[HistoryItem, list[Attachment]]:
     """Render one Codex record with its own attachment budget. Return applied links in source order."""
     page = HistoryPage(session_id=session_id, items=[item])
     linked, references = await _render(page, register, backend="codex",
@@ -233,11 +236,36 @@ async def link_record(
     return linked.items[0], references
 
 
+async def _resolve[T](
+    sources: Iterable[T], register: Callable[[T], Awaitable[str]], deadline: float,
+) -> dict[T, str]:
+    """Share the concurrency limit and preserve successes when an optional file is unavailable."""
+    resolved: dict[T, str] = {}
+    slots = asyncio.Semaphore(4)
+
+    async def one(source: T) -> None:
+        async with slots:
+            try:
+                resolved[source] = await register(source)
+            except FileFailure:
+                pass
+
+    try:
+        async with asyncio.timeout_at(deadline):
+            async with asyncio.TaskGroup() as group:
+                for source in sources:
+                    group.create_task(one(source))
+    except TimeoutError:
+        pass
+    return resolved
+
+
 async def _render(
     page: HistoryPage, register: Callable[[Path | str | InlineMedia, str], Awaitable[str]], *,
     backend: str, deadline: float, persist: bool,
-) -> tuple[HistoryPage, list[tuple[Path | InlineMedia, str]]]:
-    references: list[tuple[Path | InlineMedia, str]] = []
+) -> tuple[HistoryPage, list[Attachment]]:
+    applied: list[str] = []
+    attachments: dict[str, Attachment] = {}
     # Amp's page contains shared cache objects, and its cursor hashes their native text.
     page = page.model_copy(deep=True)
     destinations: list[dict[tuple[int, int], _Destination]] = []
@@ -255,30 +283,31 @@ async def _render(
     paths = dict.fromkeys(dest.source for spans in destinations for dest in spans.values())
     # Relative candidates must not exhaust the existing budget for explicit files.
     selected = sorted(paths, key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
-    links: dict[Path | AmpAttachment | InlineMedia, str] = {}
-    slots = asyncio.Semaphore(4)
 
-    async def register_one(path: Path | AmpAttachment | InlineMedia) -> None:
-        async with slots:
-            try:
-                source: Path | str | InlineMedia
-                if isinstance(path, AmpAttachment):
-                    # Copied Amp URLs retain their native owner.
-                    source, owner = path.url, "amp"
-                else:
-                    source, owner = path, backend
-                # Basename is display-only; fragments never reach the opaque attachment endpoint.
-                links[path] = f"{await register(source, owner)}#name={quote(path.name, safe='')}"
-            except FileFailure:
-                pass  # Optional attachments must not discard readable conversation text.
+    async def register_one(path: Path | AmpAttachment | InlineMedia) -> str:
+        if isinstance(path, AmpAttachment):
+            value = await register(path.url, "amp")
+        else:
+            value = await register(path, backend)
+        return value if persist else f"{value}#name={quote(path.name, safe='')}"
 
-    try:
-        async with asyncio.timeout_at(deadline):
-            async with asyncio.TaskGroup() as group:
-                for path in selected:
-                    group.create_task(register_one(path))
-    except TimeoutError:
-        pass  # Children have settled; retain already registered destinations.
+    links = await _resolve(selected, register_one, deadline)
+    markers: dict[str, str] = {}
+    if persist:
+        # Allocate in source order, independently of I/O completion and untrusted text.
+        reserved = set(_LOCAL_REF.findall(page.items[0].content.text))
+        index = 0
+        for path in paths:
+            if path in links:
+                handle = links[path]
+                if handle not in markers:
+                    while f"attachment:{index}" in reserved:
+                        index += 1
+                    marker = f"attachment:{index}"
+                    markers[handle] = marker
+                    media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+                    attachments[marker] = Attachment(handle, path.name, media_type, marker)
+                    index += 1
 
     # Each edit changes only one JSON string. Track its encoded delta and build the text once.
     remaining = MAX_LINKED_PAGE_BYTES - sum(len(item.model_dump_json().encode()) for item in page.items)
@@ -292,7 +321,7 @@ async def _render(
             path = dest.source
             if path not in links or end > cursor:
                 continue
-            link = links[path]
+            link = markers[links[path]] if persist else links[path]
             if dest.kind == "media" and item.kind == "message":
                 link = f"[音频]({link})" if text[start:end] == "[audio]" else f"![输入图片]({link})"
             elif dest.kind == "bare":
@@ -303,9 +332,47 @@ async def _render(
             remaining -= delta
             parts.extend((text[end:cursor], link))
             cursor = start
-            if persist and not isinstance(path, AmpAttachment):
-                references.append((path, links[path]))
+            if persist:
+                applied.append(markers[links[path]])
         if parts:
             parts.append(text[:cursor])
             item.content.text = "".join(reversed(parts))
-    return HistoryPage.model_validate(page.model_dump()), list(dict.fromkeys(reversed(references)))
+    return HistoryPage.model_validate(page.model_dump()), [attachments[key] for key in dict.fromkeys(reversed(applied))]
+
+
+async def publish_recorded_page(
+    page: HistoryPage, associations: list[list[Attachment]], publish: Callable[[str], Awaitable[str]], *, deadline: float,
+) -> HistoryPage:
+    """Resolve only stored, item-scoped references. Never interpret a message as a file handle."""
+    refs = []
+    for item, attachments in zip(page.items, associations, strict=True):
+        markers = set(_LOCAL_REF.findall(item.content.text))
+        refs.append({ref.link: ref for ref in attachments if ref.link in markers})
+    handles = dict.fromkeys(ref.handle for row in refs for ref in row.values())
+    links = await _resolve(handles, publish, deadline)
+    remaining = MAX_LINKED_PAGE_BYTES - sum(len(item.model_dump_json().encode()) for item in page.items)
+    for item, row in zip(page.items, refs, strict=True):
+        if not row:
+            continue
+
+        replacements = {}
+        for marker, ref in row.items():
+            link = links.get(ref.handle)
+            # Message destinations already have a label. Standalone tool output needs a name.
+            fallback = "#" if item.kind == "message" else ref.name
+            value = f"{link}#name={quote(ref.name, safe='')}" if link else fallback
+            replacements[marker] = (value, len(to_json(value)) - len(to_json(marker)))
+
+        def replace(match: re.Match[str], values: dict[str, tuple[str, int]] = replacements) -> str:
+            nonlocal remaining
+            marker = match[0]
+            if marker not in values:
+                return marker
+            value, delta = values[marker]
+            if delta > remaining:
+                return "#"
+            remaining -= delta
+            return value
+
+        item.content.text = _LOCAL_REF.sub(replace, item.content.text)
+    return page

@@ -9,16 +9,17 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.contracts.conversation import HistoryItem
+from app.contracts.conversation import HistoryItem, HistoryQuery
 from app.contracts.files import FileFailure
 from app.domain.models import CodingExecutionContext
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.codex.history import CodexHistory
 from app.worker.agents.codex.rollout import CodexRollouts
-from app.worker.agents.recording import HistoryRecorder
+from app.worker.agents.history_links import publish_recorded_page
+from app.worker.agents.recording import HistoryRecorder, recorded_page
 from app.worker.state.database import transaction
-from app.worker.state.history import HistoryStore
+from app.worker.state.history import Attachment, HistoryStore
 from app.worker.transfer import InlineMedia, WorkerFileService
 from tests.test_conversation_history import SESSION, message, rollout
 from tests.test_worker_workspaces import acquire, seeded_pool
@@ -31,9 +32,7 @@ async def recording(tmp_path, monkeypatch):
     binding = await acquire(pool, 42)
     files = WorkerFileService(root, lambda: pool)
     history = CodexHistory(CodexRollouts())
-    return CodexHistoryConverter(history, ("known-secret",)), HistoryRecorder(
-        HistoryStore(root), files, AsyncMock(return_value="/api/files/report"),
-    ), binding, pool
+    return CodexHistoryConverter(history, ("known-secret",)), HistoryRecorder(HistoryStore(root), files), binding, pool
 
 
 def event(item):
@@ -58,7 +57,6 @@ async def test_attempt_paging_and_replay(recording):
     assert store.page_attempt(42, 102, SESSION, 0, 10) == [three]
     assert store.page_attempt(43, 102, SESSION, 0, 10) == []
     assert b"known-secret" not in b"".join(store.export_jsonl(SESSION))
-    recorder.publish.assert_not_called()
 
 
 async def test_rollout_media_replay_restart_and_rollback(recording, tmp_path):
@@ -112,21 +110,19 @@ async def test_rollout_media_replay_restart_and_rollback(recording, tmp_path):
         await files.read(handles[0])
     lines = list(HistoryStore(root).export_jsonl(SESSION))
     assert len(lines) == 3 and all(line.endswith(b"\n") and b"base64" not in line for line in lines)
-    assert all("/api/files/" in HistoryItem.model_validate_json(line).content.text for line in lines)
+    assert all("attachment:0" in HistoryItem.model_validate_json(line).content.text for line in lines)
 
 
-async def test_import_and_live_projection_and_registration_failure(recording, tmp_path):
-    # A missing controller should preserve readable text without leaking absolute worker paths.
+async def test_import_and_live_projection_and_offline_export(recording, tmp_path):
+    # Import and offline export need only a local file handle.
     converter, recorder, binding, pool = recording
     body = "see [report](report.txt)"
     ((await pool.get(binding)).path / "report.txt").write_text("v1")
     path = rollout(tmp_path / "codex", [message("assistant", body)])
     live = event({"id": "m", "type": "agentMessage", "text": body})
     assert next(converter.convert(SESSION, path)).content == next(converter.convert(SESSION, live)).content
-    recorder.publish.side_effect = FileFailure("query_timeout")
     await recorder.append(SESSION, converter.convert(SESSION, path), binding=binding, attempt_id=2)
-    recorder.publish.assert_awaited_once()
-    assert recorder.store.page(SESSION, 0, 1)[0][1].content.text == body
+    assert recorder.store.page(SESSION, 0, 1)[0][1].content.text == "see [report](attachment:0)"
     with pytest.raises(ValueError, match="cannot mix"):
         await recorder.append(SESSION, converter.convert(SESSION, live), binding=binding, attempt_id=2)
 
@@ -197,7 +193,6 @@ async def test_import_and_download_cannot_read_reassigned_checkout(recording, tm
     body = "see [report](report.txt)"
     source = rollout(tmp_path / "codex", [message("assistant", body)])
     await recorder.append(SESSION, converter.convert(SESSION, source), binding=binding, attempt_id=1)
-    recorder.publish.assert_not_called()
     assert recorder.store.page(SESSION, 0, 1)[0][1].content.text == body
     with pytest.raises(FileFailure, match="file_not_found"):
         await recorder.files.read(handle)
@@ -288,33 +283,47 @@ async def test_bare_paths_are_literal_and_access_is_recorded(recording):
     assert len(accesses) == 1
 
 
-async def test_cancel_stalled_publication_preserves_batch_in_order(recording):
-    _, recorder, binding, pool = recording
+async def test_publication_after_restart_scopes_markers_and_deduplicates_handles(recording):
+    converter, recorder, binding, pool = recording
     ((await pool.get(binding)).path / "report").write_text("ok")
-    ready = asyncio.Event()
+    messages = ["[fake](attachment:0) [real](report)", "./report", "[fake](attachment:0)"]
+    for i, text in enumerate(messages):
+        items = converter.convert(SESSION, event({"type": "agentMessage", "id": str(i), "text": text}))
+        await recorder.append(SESSION, items, binding=binding, attempt_id=1)
+    store = HistoryStore(recorder.store.root)
+    before = list(store.export_jsonl(SESSION))
+    assert b"[real](attachment:1)" in before[0]
+    page, refs = recorded_page(store, HistoryQuery(session_id=SESSION), 0)
+    publish = AsyncMock(return_value="/api/files/report")
+    linked = await publish_recorded_page(page, refs, publish, deadline=asyncio.get_running_loop().time() + 3)
+    publish.assert_awaited_once_with(refs[0][0].handle)
+    assert [item.content.text for item in linked.items] == [
+        "[fake](attachment:0) [real](/api/files/report#name=report)",
+        "[report](/api/files/report#name=report)", messages[2],
+    ]
+    assert list(store.export_jsonl(SESSION)) == before
 
-    async def stalled(handle):
-        if recorder.publish.await_count == 4:
-            ready.set()
-        await asyncio.Event().wait()
 
-    recorder.publish.side_effect = stalled
-    agent = CodexAgent(recorder=recorder)
-    messages = [f"{i} ./report" for i in range(6)]
-
-    async def run():
-        context = CodingExecutionContext(history_owner=(binding, 1))
-        async with agent._recording(context, ()) as send:
-            for text in messages:
-                send(SESSION, event({"type": "agentMessage", "id": text, "text": text}))
-
-    task = asyncio.create_task(run())
-    await asyncio.wait_for(ready.wait(), 3)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, 3)
-    assert recorder.publish.await_count == 4
-    assert [item.content.text for _, item in recorder.store.page(SESSION, 0, 10)] == messages
+async def test_recorded_page_keeps_legacy_links_and_respects_page_boundary(recording):
+    converter, recorder, binding, pool = recording
+    legacy = "/api/files/" + "a" * 32 + "#name=report"
+    body = f"[report]({legacy})"
+    first = next(converter.convert(SESSION, event({"type": "agentMessage", "id": "old", "text": body})))
+    store = recorder.store
+    store.append(SESSION, [(first, [Attachment("old", "report", "text/plain", legacy)])],
+                 flow_id=binding.flow_id, attempt_id=1)
+    ((await pool.get(binding)).path / "report").write_text("ok")
+    items = converter.convert(SESSION, event({"type": "agentMessage", "id": "new", "text": "./report"}))
+    await recorder.append(SESSION, items, binding=binding, attempt_id=2)
+    query = HistoryQuery(session_id=SESSION, limit=1)
+    page, refs = recorded_page(store, query, 0)
+    publish = AsyncMock()
+    linked = await publish_recorded_page(page, refs, publish, deadline=asyncio.get_running_loop().time() + 3)
+    publish.assert_not_called()
+    assert linked.items[0].content.text == body and linked.has_more
+    after, _ = HistoryQuery(session_id=SESSION, cursor=linked.next_cursor).position
+    second, refs = recorded_page(store, query, after)
+    assert not second.has_more and refs[0][0].link == "attachment:0"
 
 
 async def test_access_log_failure_keeps_text(recording, monkeypatch):
@@ -327,7 +336,6 @@ async def test_access_log_failure_keeps_text(recording, monkeypatch):
     monkeypatch.setattr("app.worker.transfer.record_access", unavailable)
     items = converter.convert(SESSION, event({"type": "agentMessage", "text": "./.coverage"}))
     await recorder.append(SESSION, items, binding=binding, attempt_id=2)
-    recorder.publish.assert_not_awaited()
     assert recorder.store.page(SESSION, 0, 1)[0][1].content.text == "./.coverage"
 
 
@@ -337,9 +345,8 @@ async def test_repeated_links_share_attachment_and_keep_every_label(recording):
     body = " ".join(f"[报告 {i}](report)" for i in range(500))
     items = converter.convert(SESSION, event({"type": "agentMessage", "text": body}))
     await recorder.append(SESSION, items, binding=binding, attempt_id=1)
-    recorder.publish.assert_awaited_once()
     text = recorder.store.page(SESSION, 0, 1)[0][1].content.text
-    assert text == body.replace("(report)", "(/api/files/report#name=report)")
+    assert text == body.replace("(report)", "(attachment:0)")
     with transaction(recorder.store.root) as db:
         assert db.execute("SELECT count(*) FROM history_attachments").fetchone()[0] == 1
 
@@ -376,10 +383,11 @@ async def test_generated_image_uses_generation_artifacts(recording, tmp_path, li
             "type": "image_generation_call", "id": "img", "result": result,
         }}])
     await recorder.append(SESSION, converter.convert(SESSION, source), binding=binding, attempt_id=1)
-    recorder.publish.assert_awaited_once()
-    assert await recorder.files.read(recorder.publish.await_args.args[0]) == image
+    with transaction(recorder.store.root) as db:
+        handle, = db.execute("SELECT handle FROM history_attachments").fetchone()
+    assert await recorder.files.read(handle) == image
     directory = recorder.store.root / "artifacts" / binding.workspace / str(binding.generation)
     assert directory == pool.history_media(binding)
     assert [path.read_bytes() for path in directory.iterdir()] == [image]
     raw = b"".join(recorder.store.export_jsonl(SESSION))
-    assert b"/api/files/report" in raw and result.encode() not in raw
+    assert b"attachment:0" in raw and result.encode() not in raw

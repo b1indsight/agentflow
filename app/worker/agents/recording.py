@@ -1,20 +1,36 @@
-"""Publish authorized history files and append linked records outside the RPC reader."""
+"""Append history and local references without waiting for the controller."""
 
 import asyncio
-import mimetypes
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Iterable
+from contextlib import closing
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 
-from app.contracts.conversation import HistoryItem
+from app.contracts.conversation import HistoryItem, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
 from app.domain.models import WorkspaceBinding
+from app.worker.agents.history_file import MAX_LOCAL_FILES, MAX_PAGE, HistoryPageBuilder
 from app.worker.agents.history_links import link_record
 from app.worker.state.history import Attachment, HistoryStore
 from app.worker.transfer import InlineMedia, WorkerFileService
 
 _BATCH_ITEMS = 16
+
+
+def recorded_page(store: HistoryStore, query: HistoryQuery, after_seq: int) -> tuple[HistoryPage, list[list[Attachment]]]:
+    """Fit detached records after import has assigned their final source IDs."""
+    page = HistoryPageBuilder(query, MAX_PAGE)
+    associations: list[list[Attachment]] = []
+    handles: set[str] = set()
+    with closing(store.records(query.session_id, after_seq, query.limit + 1)) as rows:
+        for seq, item, refs in rows:
+            handles.update(ref.handle for ref in refs)
+            if (associations and len(handles) > MAX_LOCAL_FILES) or not page.try_append(item):
+                return page.finish(after_seq, "recorded", has_more=True), associations
+            associations.append(refs)
+            after_seq = seq
+    return page.finish(after_seq, "recorded", has_more=False), associations
 
 
 @dataclass(frozen=True)
@@ -23,56 +39,27 @@ class HistoryRecorder:
 
     store: HistoryStore
     files: WorkerFileService
-    publish: Callable[[str], Awaitable[str]]
 
     async def append(self, session_id: str, items: Iterable[HistoryItem], *,
-                     binding: WorkspaceBinding, attempt_id: int, stopping: asyncio.Event | None = None) -> None:
+                     binding: WorkspaceBinding, attempt_id: int) -> None:
         """Drain potentially blocking file conversion in bounded batches before closing an import."""
         iterator = iter(items)
         while batch := await asyncio.to_thread(list, islice(iterator, _BATCH_ITEMS)):
             pending = await asyncio.to_thread(self.store.pending, session_id, batch)
             if pending:
-                rows = await self._batch(session_id, pending, binding, stopping)
+                deadline = asyncio.get_running_loop().time() + 10
+                rows = []
+                for item in pending:
+                    rows.append(await self._link(session_id, item, binding, deadline))
                 await asyncio.to_thread(self.store.append, session_id, rows, flow_id=binding.flow_id, attempt_id=attempt_id)
             if len(batch) < _BATCH_ITEMS:
                 break
 
-    async def _batch(
-        self, session_id: str, items: list[HistoryItem], binding: WorkspaceBinding, stopping: asyncio.Event | None,
-    ) -> list[tuple[HistoryItem, list[Attachment]]]:
-        """Share four registrations and one deadline across the batch, retaining insertion order."""
-        if stopping and stopping.is_set():
-            return [(item, []) for item in items]
-        deadline = asyncio.get_running_loop().time() + 10
-        slots = asyncio.Semaphore(4)
-        async with asyncio.TaskGroup() as group:
-            tasks = [group.create_task(self._link(session_id, item, binding, slots, deadline)) for item in items]
-            if stopping is not None:
-                stop = group.create_task(stopping.wait())
-                pending = set(tasks)
-                while pending and not stop.done():
-                    done, _ = await asyncio.wait([*pending, stop], return_when=asyncio.FIRST_COMPLETED)
-                    pending.difference_update(done)
-                stop.cancel()
-                for task in pending:
-                    task.cancel()
-        return [(item, []) if task.cancelled() else task.result() for item, task in zip(items, tasks, strict=True)]
-
     async def _link(self, session_id: str, item: HistoryItem, binding: WorkspaceBinding,
-                    slots: asyncio.Semaphore, deadline: float) -> tuple[HistoryItem, list[Attachment]]:
-        handles: dict[Path | InlineMedia, str] = {}
-
+                    deadline: float) -> tuple[HistoryItem, list[Attachment]]:
         async def register(source: Path | str | InlineMedia, backend: str) -> str:
             if isinstance(source, str) or backend != "codex":
                 raise FileFailure("file_not_found")
-            async with slots:
-                handle = await self.files.register_history(source, binding)
-                handles[source] = handle
-                return await self.publish(handle)
+            return await self.files.register_history(source, binding)
 
-        linked, references = await link_record(session_id, item, register, deadline=deadline)
-        attachments = []
-        for source, link in references:
-            media_type = mimetypes.guess_type(source.name)[0] or "application/octet-stream"
-            attachments.append(Attachment(handles[source], source.name, media_type, link))
-        return linked, attachments
+        return await link_record(session_id, item, register, deadline=deadline)

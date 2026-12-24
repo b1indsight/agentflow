@@ -8,7 +8,7 @@
 | `executions` | 原 Flow journal 的全部字段 | 以 `flow_id` 为主键。Job ID、状态、ACK、摘要、代次等各占一列，终态、停止回执、修订调用列表和工作区绑定等复合值各自存为 JSON。 |
 | `file_links` | 文件句柄、注册后端和来源身份 | 以句柄为主键，按来源索引查重。旧链接继续使用原句柄。新交付使用 `shared` 快照和 `received` 副本，保存绑定、Attempt、绝对路径、大小、设备和 inode。旧 `workspace` 后端保持原绑定约束。`history` 保存工作区绑定、文件类别、相对路径、设备和 inode。控制台链接不能复用此句柄。跨仓授权只保存在 Controller，Worker 不缓存收件权限。 |
 | `history_items` | 脱敏、替换链接后的标准条目 | 按会话和序号追加，来源键在会话内唯一。按轮次分页使用 `(flow_id, attempt_id, session_id, seq)` 索引。 |
-| `history_attachments` | 展示名、媒体类型、句柄和控制端链接 | 按会话、条目序号和正文中的引用顺序关联。 |
+| `history_attachments` | 展示名、媒体类型、句柄和条目内引用（旧记录保留控制端链接） | 按会话、条目序号和正文中的引用顺序关联。 |
 
 数据库的事务范围是单次本地状态更新，进程锁仍覆盖整个 worker root。[数据库实现](../../app/worker/state/database.py)
 
@@ -20,7 +20,9 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 执行时，[Codex 适配器](../../app/worker/agents/codex/__init__.py)按当前分配固定 Flow 和 Attempt，顺序处理匹配的完成通知。[转换器](../../app/worker/agents/codex/converter.py)也接受原生 rollout，沿用原生会话检查和脱敏规则。文件输入只用于历史损坏后的恢复，由调用方按已确认的轮次分批提供原始 WorkspaceBinding 和 Attempt ID。执行、重连和控制台查询均不会自动导入。实时和文件输入统一在 `CodexHistory.response` 过滤私有记录并应用本次执行的脱敏凭据。实时事件与原生偏移使用不同的来源键，同一个会话只能选一种来源。
 
-[记录器](../../app/worker/agents/recording.py)通过[文件服务](../../app/worker/transfer.py)登记控制台链接，再由[历史存储](../../app/worker/state/history.py)在短事务内追加条目和附件关联。分配过期或注册失败时保留正文，数据库写入失败时回滚该批并停止本次记录。导出按需读取已提交的标准条目，控制台现有查询继续使用原生游标。
+[记录器](../../app/worker/agents/recording.py)只向[文件服务](../../app/worker/transfer.py)申请本地句柄。正文用 `attachment:0` 等条目内引用，避开原文已有的标记。私有句柄保存在关联表中。[历史存储](../../app/worker/state/history.py)在同一短事务内追加正文和附件关联。分配过期或本地校验失败时保留原文，写入失败则回滚该批并停止本次记录。写入、执行收尾、SQLite 分页和离线 JSONL 导出均无需控制端登记。
+
+[WorkerRuntime.read_recorded_page](../../app/worker/runtime.py) 在同一快照中读取页面和关联，关闭事务后按页去重登记句柄。只有本条记录关联的标记才能在返回副本中替换成控制端链接。旧记录已保存的链接原样返回。登记失败时保留 Markdown 展示名，下次在线读取重试。控制台原生查询和只读查询沿用原有流程，协议保持 v68。
 
 普通附件直接引用工作区原件。原地修改后可下载最新内容，删除或文件身份变化后返回 404。内嵌图片、音频和生成图片在 `artifacts/<workspace>/<generation>/` 内按内容去重。文件服务从 Worker 根目录逐级打开目录，使用同一目录描述符写入临时文件、发布和验证内容。该目录禁止通过正文路径注册。登记与下载均在工作区锁内校验绑定。工作区重新分配后旧链接失效，换代初始化时清除上一代媒体，即使磁盘用量低于回收阈值也会清除。历史正文和附件关联继续保留。
 

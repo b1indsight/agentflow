@@ -19,6 +19,10 @@ from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
 from app.worker.agents.codex import CodexAgent
+from app.worker.agents.codex.converter import CodexHistoryConverter
+from app.worker.agents.codex.history import CodexHistory
+from app.worker.agents.codex.rollout import CodexRollouts
+from app.worker.agents.history_file import MAX_PAGE
 from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
 from tests.test_conversation_history import AMP_SESSION, SESSION, message, rollout
@@ -479,3 +483,24 @@ async def test_absolute_checkout_link_requires_original_session(worker, tmp_path
     monkeypatch.setattr(worker, "register_file", register)
     page = await worker.read_history(HistoryQuery(session_id=SESSION, limit=1))
     assert page.items[0].content.text == text.replace(f"{cwd}/report", LINK + "#name=report")
+
+
+async def test_recorded_page_fits_imported_id_without_rewriting_history(worker, tmp_path):
+    # The recorded source key is longer than the native ID used to fit the rollout page.
+    path = rollout(tmp_path / "codex", [message("assistant", "x" * MAX_PAGE), message("assistant", "next")])
+    converter = CodexHistoryConverter(CodexHistory(CodexRollouts()))
+    store = worker.history_recorder.store
+    store.append(SESSION, [(item, []) for item in converter.convert(SESSION, path)], flow_id=42, attempt_id=1)
+    before = list(store.export_jsonl(SESSION))
+    assert len(before[0].rstrip(b"\n")) > MAX_PAGE
+
+    page = await worker.read_recorded_page(SESSION, after_seq=0, limit=10)
+    first, = page.items
+    assert len(first.model_dump_json().encode()) <= MAX_PAGE
+    assert first.truncated and page.has_more
+    after, _ = HistoryQuery(session_id=SESSION, cursor=page.next_cursor).position
+    assert after == 1
+    following = await worker.read_recorded_page(SESSION, after_seq=after, limit=10)
+    assert [item.content.text for item in following.items] == ["next"]
+    assert not following.has_more
+    assert list(store.export_jsonl(SESSION)) == before
