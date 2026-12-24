@@ -568,7 +568,7 @@ async def test_tool_image_follows_redacted_text_in_stored_history(server_runtime
                 await writer.append(CodexHistoryConverter(secrets).convert(SESSION, event))
         exported = b"".join(store.export_jsonl(1))
         assert b"turn-secret" not in exported and encoded.encode() not in exported
-        _, item = store.page_attempt(42, 1, 0, 10)[-1]
+        item = HistoryItem.model_validate_json(exported.splitlines()[-1])
         text, marker = item.content.text.splitlines()
         assert text == "see [REDACTED]"
         with transaction(store.root) as db:
@@ -584,7 +584,6 @@ async def test_attempt_history_is_independent_of_session_queries(worker, tmp_pat
     for attempt in (1, 2):
         async with store.recording(_BINDING, attempt) as writer:
             await writer.append([item, item])
-        assert store.page_attempt(42, attempt, 0, 10) == [(1, item)]
         assert list(store.export_jsonl(attempt)) == [item.model_dump_json().encode() + b"\n"]
     assert not list(store.export_jsonl(3))
     query = HistoryQuery(attempt_id=1, session_id=SESSION)
@@ -599,8 +598,8 @@ async def test_attempt_history_is_independent_of_session_queries(worker, tmp_pat
     path.unlink()
     with pytest.raises(ConversationFailure, match="history_unavailable"):
         await recovery.recover(path, (_BINDING, 1))
-    assert store.page_attempt(42, 1, 0, 10)[0][1].content.text == "native"
-    assert store.page_attempt(42, 2, 0, 10) == [(1, item)]
+    assert HistoryItem.model_validate_json(next(store.export_jsonl(1))).content.text == "native"
+    assert list(store.export_jsonl(2)) == [item.model_dump_json().encode() + b"\n"]
     assert (await worker.read_history(query)).items[0].content.text == "native"
     assert (await worker.read_history(HistoryQuery(attempt_id=3, session_id=SESSION))).status == "not_found"
 

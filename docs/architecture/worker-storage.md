@@ -20,7 +20,7 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 执行期间，[Codex 适配器](../../app/worker/agents/codex/__init__.py) 用 `store.recording(binding, attempt_id)` 打开写入器。`_Turn.event()` 将完成通知交给转换器，等待 `writer.append(items)` 提交后继续读 stdout。每批正文和附件关联在同一事务内提交。中断后已提交的批次保留。
 
-[HistoryStore](../../app/worker/agents/history_store.py) 用 `page_attempt(flow_id, attempt_id, after_seq, limit)` 分页，用 `export_jsonl(attempt_id)` 导出该轮快照。两者均保留本地引用。调用 `await writer.register_files(path)` 可取得本地句柄，调用 `await worker.publish_files(handle)` 向控制端登记并取得链接。
+[HistoryStore](../../app/worker/agents/history_store.py) 用 `export_jsonl(attempt_id)` 导出该轮快照，传入 `offset` 和 `limit` 可按记录分页。导出内容只保留本地引用。普通控制台查询用 `with_attachments=True` 在每行 JSONL 之外取得对应的附件列表。调用 `await writer.register_files(path)` 可取得本地句柄，调用 `await worker.publish_files(handle)` 向控制端登记并取得链接。
 
 控制台和只读请求都按 Attempt 调用 `export_jsonl()`，传入偏移量和条数上限。普通查询通过 `publish_files()` 发布已登记的附件，只读查询跳过发布。缺失记录需要显式恢复。版本 8 升级时移除旧会话视图、索引、映射和来源标记，保留条目序号和附件关联。
 

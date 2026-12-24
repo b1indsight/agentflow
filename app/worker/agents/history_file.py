@@ -121,7 +121,7 @@ def masked_message(item_id: str, timestamp: str | None = None) -> HistoryItem:
 class LocalFileItem(HistoryItem):
     """Only worker-generated spans may register files from non-Markdown content."""
 
-    file_spans: dict[tuple[int, int], Path | InlineMedia] = Field(exclude=True)
+    file_spans: dict[tuple[int, int], InlineMedia] = Field(exclude=True)
 
 
 def fit_history_item(item: HistoryItem, budget: int = MAX_PAGE) -> int:

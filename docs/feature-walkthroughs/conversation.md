@@ -161,7 +161,7 @@ uv run pytest -q -rs tests/test_conversation_proxy.py tests/test_conversation_e2
 
 ## 核对 Worker 留存的 Codex 历史
 
-1. 在执行结束前调用 `worker.history_store.page_attempt(flow_id, attempt_id, 0, 10)`，确认报告链接保存为本地引用。调用 `await writer.register_files(report)` 后，把句柄传给 `await worker.publish_files(handle)`，确认返回的链接可下载。[实时记录与下载演练](../../tests/test_codex_app_server.py)
+1. 在执行结束前调用 `worker.history_store.export_jsonl(attempt_id, limit=10)`，确认报告链接保存为本地引用。调用 `await writer.register_files(report)` 后，把句柄传给 `await worker.publish_files(handle)`，确认返回的链接可下载。[实时记录与下载演练](../../tests/test_codex_app_server.py)
 2. 续办后调用 `export_jsonl(attempt_id)`，确认每轮独立导出。移走原生文件后，控制台仍可从 SQLite 读取历史。
 3. 重建时只替换指定的 Attempt，同一 Flow 在重建期间不能续办。[恢复与脱敏验证](../../tests/test_history_file_links.py)
 

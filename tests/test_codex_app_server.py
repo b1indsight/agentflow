@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.conversation import HistoryQuery
+from app.contracts.conversation import HistoryItem, HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopFence
@@ -391,9 +391,9 @@ async def test_history_saved_before_turn_end_and_published_explicitly(server, se
         agent = CodexAgent(trusted_host=True, history_store=worker.history_store)
         run = asyncio.create_task(agent.start("task", workspace, context=CodingExecutionContext(history_owner=(binding, 101))))
         try:
-            await wait_until(lambda: bool(store.page_attempt(42, 101, 0, 1)) or run.done())
+            await wait_until(lambda: next(store.export_jsonl(101, limit=1), None) is not None or run.done())
             first, = store.export_jsonl(101)
-            (seq, item), = store.page_attempt(42, 101, 0, 10)
+            item = HistoryItem.model_validate_json(first)
             assert item.content.text == "See [report](attachment:0) [report.txt](attachment:0) `./out/code.txt`"
             publish.assert_not_awaited()
             query = HistoryQuery(session_id=SESSION, attempt_id=101)
@@ -405,7 +405,7 @@ async def test_history_saved_before_turn_end_and_published_explicitly(server, se
             url = page.items[0].content.text.split("](")[1].split("#")[0]
             assert page.items[0].content.text.count(url) == 2
             assert first == next(store.export_jsonl(101))
-            assert seq == 1 and url.startswith("/api/files/")
+            assert url.startswith("/api/files/")
             assert (await http.get(url)).content == b"v1"
             report.write_bytes(b"v2")
             assert (await http.get(url)).content == b"v2"
@@ -415,7 +415,11 @@ async def test_history_saved_before_turn_end_and_published_explicitly(server, se
             (workspace / "release").touch()
             result = await run
         assert result.last_message == "done"
-        following = store.page_attempt(42, 101, seq, 10)
-        assert [entry.content.text for _, entry in following] == ["done"]
+        following = store.export_jsonl(101, offset=1, limit=10)
+        assert [HistoryItem.model_validate_json(line).content.text for line in following] == ["done"]
         before, after = store.export_jsonl(101)
         assert before == first and b'"text":"done"' in after
+        (line, refs), tail = store.export_jsonl(101, offset=0, limit=2, with_attachments=True)
+        assert line == first and handle.encode() not in line
+        assert [ref.handle for ref in refs] == [handle]
+        assert tail == (after, [])

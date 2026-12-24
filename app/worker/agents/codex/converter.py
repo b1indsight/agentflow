@@ -10,7 +10,6 @@ import wave
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any
 
 from app.contracts.conversation import (
@@ -145,7 +144,7 @@ def _decode_audio(url: str) -> tuple[str, bytes]:
     return "mp3", data
 
 
-def _media(url: str, selected: dict[str, Path | InlineMedia]) -> Path | InlineMedia | None:
+def _media(url: str, selected: dict[str, InlineMedia]) -> InlineMedia | None:
     """Keep media in memory until the attempt registers it."""
     if len(url) > len("data:image/jpeg;base64,") + MAX_FILE_BASE64:
         return None
@@ -186,7 +185,7 @@ def visible_message(role: object, blocks: list, *, live: bool = False) -> bool:
     return role in _MESSAGE_ROLES and any(_block_text(b, live=live) is not None for b in blocks)
 
 
-def generated_image(data: str) -> tuple[str, dict[tuple[int, int], Path | InlineMedia]]:
+def generated_image(data: str) -> tuple[str, dict[tuple[int, int], InlineMedia]]:
     text = "[image]"
     image = _media("data:image/png;base64," + data, {})
     return text, {(0, len(text)): image} if image else {}
@@ -194,7 +193,7 @@ def generated_image(data: str) -> tuple[str, dict[tuple[int, int], Path | Inline
 
 def redact_blocks(
     blocks: list, secrets: tuple[str, ...], *, live: bool = False, role: str = "tool",
-) -> tuple[str, dict[tuple[int, int], Path | InlineMedia]]:
+) -> tuple[str, dict[tuple[int, int], InlineMedia]]:
     """Redact text before computing media spans. Composer uploads already have controller links."""
     if live:
         blocks = [block for block in blocks if isinstance(block, dict)]
@@ -202,12 +201,12 @@ def redact_blocks(
         r"^image:[a-f0-9]{64}$", _content_blocks(blocks, live=live), re.MULTILINE,
     )
     parts: list[str] = []
-    spans: dict[tuple[int, int], Path | InlineMedia] = {}
-    selected: dict[str, Path | InlineMedia] = {}
+    spans: dict[tuple[int, int], InlineMedia] = {}
+    selected: dict[str, InlineMedia] = {}
     start = position = 0
     for i, block in enumerate(blocks):
         url = _media_url(block, images=images, live=live)
-        if not url or (path := _media(url, selected)) is None:
+        if not url or (media := _media(url, selected)) is None:
             continue
         if start < i:
             body = _content_blocks(blocks[start:i], live=live)
@@ -215,7 +214,7 @@ def redact_blocks(
             position += len(parts[-1]) + 1
         placeholder = "[audio]" if url.startswith("data:audio/") else "[image]"
         parts.append(placeholder)
-        spans[position, position + len(placeholder)] = path
+        spans[position, position + len(placeholder)] = media
         position += len(placeholder) + 1
         start = i + 1
     if start < len(blocks):
@@ -244,7 +243,7 @@ def _tool_name(entry: object) -> str | None:
     return None
 
 
-def _compaction(row: dict) -> str:
+def _compaction(row: Mapping[str, Any]) -> str:
     # Only counters are public; a checkpoint may contain the entire private context.
     payload = row.get("payload", {})
     record = payload.get("latest_token_usage_record")
@@ -283,73 +282,69 @@ class CodexHistoryConverter:
         HistoryQuery(session_id=session_id)
         secrets = (*credential_values(os.environ), *self._secrets)
         if offset is not None:
-            row = dict(source)
             item_id = f"file:{offset}"
-            timestamp = redact_timestamp(row.get("timestamp"), secrets)
-            if row.get("type") == "compacted":
+            timestamp = redact_timestamp(source.get("timestamp"), secrets)
+            if source.get("type") == "compacted":
                 yield HistoryItem(id=item_id, timestamp=timestamp, role="system", kind="message",
-                                  content=ConversationContent(text=_compaction(row)))
+                                  content=ConversationContent(text=_compaction(source)))
                 return
-            item = row.get("payload") if row.get("type") == "response_item" else None
+            item = source.get("payload") if source.get("type") == "response_item" else None
             if not isinstance(item, dict):
                 yield masked_message(item_id, timestamp)
                 return
-            if not hidden(item):
-                try:
-                    for result in self._convert_item(item, item_id, timestamp, secrets):
+            entries: list[object] = [item]
+        else:
+            params = source.get("params")
+            if not isinstance(params, dict) or params.get("threadId") != session_id:
+                return
+            if source.get("method") == "item/completed":
+                turn_id = params.get("turnId")
+                entries = [params.get("item")]
+                counts = self.occurrences
+            elif source.get("method") == "turn/completed":
+                turn = params.get("turn")
+                if not isinstance(turn, dict) or not isinstance(turn.get("items"), list):
+                    return
+                turn_id = turn.get("id")
+                entries = turn["items"]
+                counts = Counter()
+            else:
+                return
+            if not isinstance(turn_id, str) or not turn_id:
+                return
+            received_at = source.get("received_at") or datetime.now(UTC).isoformat()
+        for item in entries:
+            if not isinstance(item, dict) or hidden(item):
+                continue
+            digest = None
+            if offset is None:
+                if item.get("id"):
+                    key = json.dumps([turn_id, item["id"]])
+                else:
+                    # Terminal summaries may include earlier items missed on the live stream.
+                    raw = json.dumps([turn_id, item], sort_keys=True)
+                    fingerprint = hashlib.sha256(raw.encode()).hexdigest()
+                    counts[fingerprint] += 1
+                    key = json.dumps([turn_id, fingerprint, counts[fingerprint]])
+                digest = hashlib.sha256(key.encode()).hexdigest()
+                item_id = f"live:{digest}:0"
+                raw_timestamp = item.get("timestamp") or received_at
+                completed = item.get("completedAtMs")
+                if isinstance(completed, int) and 0 <= completed < 253402300800000:
+                    instant = datetime.fromtimestamp(completed / 1000, UTC)
+                    raw_timestamp = instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                timestamp = redact_timestamp(raw_timestamp, secrets)
+            try:
+                for result in self._convert_item(item, item_id, timestamp, secrets, digest=digest):
+                    if offset is not None:
                         content = result.content
                         if sum(len(field.encode()) for field in (content.text, content.name, content.arguments)
                                if field) > MAX_LINE:
                             raise ConversationFailure("history_limit")
-                        fit_history_item(result)
-                        yield result
-                except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
-                    yield masked_message(item_id)
-            return
-        params = source.get("params")
-        if not isinstance(params, dict) or params.get("threadId") != session_id:
-            return
-        if source.get("method") == "item/completed":
-            turn_id = params.get("turnId")
-            entries = [params.get("item")]
-            counts = self.occurrences
-        elif source.get("method") == "turn/completed":
-            turn = params.get("turn")
-            if not isinstance(turn, dict) or not isinstance(turn.get("items"), list):
-                return
-            turn_id = turn.get("id")
-            entries = turn["items"]
-            counts = Counter()
-        else:
-            return
-        if not isinstance(turn_id, str) or not turn_id:
-            return
-        received_at = source.get("received_at") or datetime.now(UTC).isoformat()
-        for item in entries:
-            if not isinstance(item, dict) or hidden(item):
-                continue
-            if item.get("id"):
-                key = json.dumps([turn_id, item["id"]])
-            else:
-                # Terminal summaries may include earlier items missed on the live stream.
-                raw = json.dumps([turn_id, item], sort_keys=True)
-                fingerprint = hashlib.sha256(raw.encode()).hexdigest()
-                counts[fingerprint] += 1
-                key = json.dumps([turn_id, fingerprint, counts[fingerprint]])
-            digest = hashlib.sha256(key.encode()).hexdigest()
-            prefix = f"live:{digest}:"
-            raw_timestamp = item.get("timestamp") or received_at
-            completed = item.get("completedAtMs")
-            if isinstance(completed, int) and 0 <= completed < 253402300800000:
-                instant = datetime.fromtimestamp(completed / 1000, UTC)
-                raw_timestamp = instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-            try:
-                timestamp = redact_timestamp(raw_timestamp, secrets)
-                for result in self._convert_item(item, prefix + "0", timestamp, secrets, digest=digest):
                     fit_history_item(result)
                     yield result
-            except (KeyError, TypeError, ValueError, RecursionError, OverflowError, OSError):
-                yield masked_message(prefix + "masked")
+            except (AttributeError, KeyError, TypeError, ValueError, RecursionError, OverflowError, OSError):
+                yield masked_message(item_id if digest is None else f"live:{digest}:masked")
 
     @staticmethod
     def _convert_item(item: dict, item_id: str, timestamp: str | None, secrets: tuple[str, ...],
@@ -371,11 +366,8 @@ class CodexHistoryConverter:
                 return
             body, files = redact_blocks(blocks, secrets, role=role, live=live)
             content = ConversationContent(text=body)
-            if files:
-                yield LocalFileItem(id=item_id, timestamp=timestamp, role=role, kind="message",
-                                    content=content, file_spans=files)
-            else:
-                yield HistoryItem(id=item_id, timestamp=timestamp, role=role, kind="message", content=content)
+            yield LocalFileItem(id=item_id, timestamp=timestamp, role=role, kind="message",
+                                content=content, file_spans=files)
             return
         if kind == "contextCompaction":
             yield HistoryItem(id=item_id, timestamp=timestamp, role="system", kind="message",
@@ -396,7 +388,7 @@ class CodexHistoryConverter:
             if live or kind in results:
                 yield tool_summary(result_id, timestamp, result=True)
             return
-        spans: dict[tuple[int, int], Path | InlineMedia] = {}
+        spans: dict[tuple[int, int], InlineMedia] = {}
         args: object = None
         output: Any = item.get("output")
         name = item.get("tool") or kind
@@ -457,11 +449,8 @@ class CodexHistoryConverter:
             content = ConversationContent(name=redact_tool_name(name, secrets), arguments=redact_text(arguments, secrets))
             if spans and not live:
                 content.text = "[image]"
-                yield LocalFileItem(id=item_id, timestamp=timestamp, role="assistant", kind="tool_call",
-                                    call_id=call_id, content=content, file_spans=spans)
-            else:
-                yield HistoryItem(id=item_id, timestamp=timestamp, role="assistant", kind="tool_call",
-                                  call_id=call_id, content=content)
+            yield LocalFileItem(id=item_id, timestamp=timestamp, role="assistant", kind="tool_call",
+                                call_id=call_id, content=content, file_spans={} if live else spans)
             if not live:
                 return
         if output is None and live:
@@ -471,9 +460,5 @@ class CodexHistoryConverter:
         elif not spans:
             output = redact_text(output, secrets)
         content = ConversationContent(text=output)
-        if spans:
-            yield LocalFileItem(id=result_id, timestamp=timestamp, role="tool", kind="tool_result",
-                                call_id=call_id, content=content, file_spans=spans)
-        else:
-            yield HistoryItem(id=result_id, timestamp=timestamp, role="tool", kind="tool_result",
-                              call_id=call_id, content=content)
+        yield LocalFileItem(id=result_id, timestamp=timestamp, role="tool", kind="tool_result",
+                            call_id=call_id, content=content, file_spans=spans)

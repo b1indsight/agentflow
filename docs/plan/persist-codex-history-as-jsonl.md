@@ -19,7 +19,6 @@ event = {"method": "item/completed", "params": {
 async with store.recording(binding, 101) as writer:
     await writer.append(converter.convert(sid, event))
     registration.assert_not_called()
-    assert [seq for seq, _ in store.page_attempt(42, 101, after_seq=0, limit=10)] == [1]
     first, = store.export_jsonl(101)
     message = HistoryItem.model_validate_json(first)
     assert message.content.text == "见 [报告](attachment:0)"
@@ -82,10 +81,9 @@ class HistoryRecovery:
 class HistoryStore:
     def recording(self, binding: WorkspaceBinding, attempt_id: int) -> AsyncContextManager["HistoryStore"]: ...
     async def append(self, items: Iterable[HistoryItem]) -> None: ...
-    def page_attempt(self, flow_id: int, attempt_id: int,
-                     after_seq: int, limit: int) -> list[tuple[int, HistoryItem]]: ...
-    def export_jsonl(self, attempt_id: int, *, offset: int = 0, limit: int = -1,
-                     attachments: dict[str, list[Attachment]] | None = None) -> Iterator[bytes]: ...
+    def export_jsonl(self, attempt_id: int, *, offset: int = 0, limit: int = -1) -> Iterator[bytes]: ...
+    def export_jsonl(self, attempt_id: int, *, offset: int, limit: int,
+                     with_attachments: Literal[True]) -> Iterator[tuple[bytes, list[Attachment]]]: ...
 ```
 
 ### 控制端会话页

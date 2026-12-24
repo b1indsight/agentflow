@@ -126,16 +126,18 @@ class CodexAgent(CliCodingAgent):
             raise ConversationFailure("cursor_invalid")
         secrets = credential_values(os.environ)
         page = HistoryPageBuilder(query, MAX_PAGE)
-        refs: dict[str, list[Attachment]] = {}
         try:
-            rows = self._history_store.export_jsonl(query.attempt_id, offset=offset, limit=query.limit + 1,
-                                                    attachments=None if query.read_only else refs)
+            store = self._history_store
+            if not query.read_only:
+                rows = store.export_jsonl(query.attempt_id, offset=offset, limit=query.limit + 1, with_attachments=True)
+            else:
+                lines = store.export_jsonl(query.attempt_id, offset=offset, limit=query.limit + 1)
+                rows = ((line, []) for line in lines)
             with closing(rows):
-                for raw in rows:
+                for raw, saved in rows:
                     if page.at_limit:
                         return page.finish(offset, source, has_more=True)
                     item = HistoryItem.model_validate_json(raw)
-                    saved = refs.get(item.id, [])
                     item.id = f"{query.session_id}:recorded:{offset + 1}"
                     item.timestamp = redact_timestamp(item.timestamp, secrets)
                     if unsafe_call_id(item.call_id, secrets):

@@ -13,7 +13,7 @@ from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from tempfile import TemporaryFile
 from threading import Event
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, overload
 
 from loguru import logger
 
@@ -115,23 +115,20 @@ class HistoryStore:
                 pending.pop(key, None)
         return list(pending.values())
 
-    def page_attempt(self, flow_id: int, attempt_id: int, after_seq: int, limit: int) -> list[tuple[int, HistoryItem]]:
-        """Read the requested assignment in sequence order."""
-        with transaction(self.root) as db:
-            rows = db.execute("SELECT seq,item FROM history_items WHERE flow_id=? AND attempt_id=? "
-                              "AND seq>? ORDER BY seq LIMIT ?",
-                              (flow_id, attempt_id, after_seq, limit))
-            return [(seq, HistoryItem.model_validate_json(raw)) for seq, raw in rows]
+    @overload
+    def export_jsonl(self, attempt_id: int, *, offset: int = 0, limit: int = -1) -> Generator[bytes]: ...
 
-    def export_jsonl(
-        self, attempt_id: int, *, offset: int = 0, limit: int = -1,
-        attachments: dict[str, list[Attachment]] | None = None,
-    ) -> Generator[bytes]:
-        """Export a snapshot. Online readers request a slice and its private handles."""
+    @overload
+    def export_jsonl(self, attempt_id: int, *, offset: int, limit: int,
+                     with_attachments: Literal[True]) -> Generator[tuple[bytes, list[Attachment]]]: ...
+
+    def export_jsonl(self, attempt_id: int, *, offset: int = 0, limit: int = -1,
+                     with_attachments: bool = False) -> Generator[bytes | tuple[bytes, list[Attachment]]]:
+        """Export JSONL. Console pages can request private references alongside each line."""
         if type(attempt_id) is not int or attempt_id <= 0:
             raise ValueError("invalid history attempt")
         # A console page is consumed synchronously. Offline exports can pause between yields.
-        with TemporaryFile() if limit < 0 else nullcontext() as snapshot:
+        with TemporaryFile() if limit < 0 and not with_attachments else nullcontext() as snapshot:
             with transaction(self.root) as db:
                 count, flows = db.execute("SELECT count(*),count(DISTINCT flow_id) FROM history_items "
                                           "WHERE attempt_id=?", (attempt_id,)).fetchone()
@@ -139,16 +136,16 @@ class HistoryStore:
                     raise ConversationFailure("history_unavailable")
                 if offset > count:
                     raise ConversationFailure("cursor_invalid")
-                rows = db.execute("SELECT flow_id,seq,source_key,item FROM history_items WHERE attempt_id=? "
+                rows = db.execute("SELECT flow_id,seq,item FROM history_items WHERE attempt_id=? "
                                   "ORDER BY seq LIMIT ? OFFSET ?", (attempt_id, limit, offset))
-                for flow_id, seq, key, raw in rows:
-                    if attachments is not None:
+                for flow_id, seq, raw in rows:
+                    line = raw.encode() + b"\n"
+                    if with_attachments:
                         refs = db.execute("SELECT handle,name,media_type,link FROM history_attachments "
                                           "WHERE flow_id=? AND attempt_id=? AND seq=? ORDER BY position",
                                           (flow_id, attempt_id, seq))
-                        attachments[key] = [Attachment(*ref) for ref in refs]
-                    line = raw.encode() + b"\n"
-                    if snapshot is None:
+                        yield line, [Attachment(*ref) for ref in refs]
+                    elif snapshot is None:
                         yield line
                     else:
                         snapshot.write(line)
