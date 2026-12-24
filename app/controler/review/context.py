@@ -181,7 +181,7 @@ async def build_review_context(
         batch_id=batch.id, repo=flow.repo, issue_number=flow.issue_number, pr_number=pr_number,
         pull_request=pr, discussions=discussions, feedback=feedback,
         limitations=sorted(set(limitations)),
-    )
+    ).visible()
     # JSON bytes, not character count, bound the wire/journal size even for multibyte discussion.
     if len(snapshot.model_dump_json().encode()) > MAX_CONTEXT_BYTES:
         snapshot.limitations.append("context:truncated")

@@ -29,6 +29,7 @@ from app.github.models.comments import (
 )
 from app.github.pagination import next_cursor
 from app.github.repositories import Repository
+from app.github.text import visible_text
 
 
 class Observation(BaseModel):
@@ -182,6 +183,11 @@ def _code_excerpt(hunk: str, line: int | None, side: str | None) -> tuple[str, b
             rows.pop()
 
 
+def display_body(kind: str, value: str) -> str:
+    """Use the same text policy for newly collected and historical GitHub activity."""
+    return visible_text(value, kind="plain" if kind == "commit" else "markdown")
+
+
 def _object(
     repo: str, source: str, kind: str, node: dict, *, parent: str | None = None,
     comment: Comment | None = None,
@@ -236,6 +242,7 @@ def _object(
         metadata["labels"] = json.dumps(sorted(names), ensure_ascii=False)
     hunk = node.get("diff_hunk")
     if isinstance(hunk, str):
+        hunk = visible_text(hunk, kind="code")
         excerpt, truncated = _code_excerpt(
             hunk, node.get("original_line") or node.get("line"), node.get("side")
         )
@@ -257,12 +264,11 @@ def _object(
         occurred_at=occurred,
         updated_at=updated,
         author=author or "deleted-user",
-        title=node.get("title")
-        or node.get("name")
-        or node.get("event")
-        or node.get("context")
-        or "",
-        body=body if isinstance(body, str) else "",
+        title=visible_text(
+            node.get("title") or node.get("name") or node.get("event") or node.get("context") or "",
+            kind="plain",
+        ),
+        body=display_body(kind, body) if isinstance(body, str) else "",
         url=_url(url, repo),
         parent_key=parent,
         metadata=metadata,

@@ -114,6 +114,15 @@ def test_unauthorized_stop_cannot_cancel_dependency_chain(router, store, sender,
     assert store.flows.get_flow(child.id) == child
 
 
+@pytest.mark.parametrize("body", ["/fl\u200bow stop", "/flow<!-- hidden -->stop"])
+def test_cleaning_an_authorized_comment_cannot_create_a_command(router, store, body):
+    root = store.flows.create_flow("owner/repo", 7, 42)
+    payload = issue_event(action="created", sender="alice")
+    payload["comment"] = {"id": 77, "body": body, "user": {"login": "alice"}}
+    router.dispatch(normalize_webhook("issue_comment", "hidden-stop", payload))
+    assert store.flows.get_flow(root.id) == root
+
+
 def test_late_pr_events_cannot_reach_history_or_replacement(router, store, service):
     # PR conversation commands arrive as issue_comment. A missed PR lookup must
     # not be retried against an active Issue, even if its number would match.

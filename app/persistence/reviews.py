@@ -27,6 +27,7 @@ from app.domain.review_models import (
 )
 from app.domain.review_policy import decide_review_batch
 from app.github import ReviewThreads
+from app.github.text import visible_text
 from app.github.webhooks import Feedback, GitHubEvent, after_issue_cutoff
 from app.persistence.database import LIVE_FLOW_SQL, Repository, Row, required
 from app.persistence.flows import AttemptStore, FlowStore
@@ -174,13 +175,21 @@ class ReviewStore(Repository):
         Neither its delivery ID nor second-precision timestamp establishes which; observations
         may advance the frozen item version, but webhook replay must not guess.
         """
-        return self._db.exists(
-            "SELECT 1 FROM review_versions v LEFT JOIN review_versions p"
+        # Pre-filter versions still contain raw Markdown. Compare the same projection
+        # as the live webhook without rewriting the original evidence.
+        rows = self._db.all(
+            "SELECT v.content->>'body' AS body,p.content->>'body' AS previous,v.source_delivery"
+            " FROM review_versions v LEFT JOIN review_versions p"
             " ON p.item_id=v.item_id AND p.version=v.version-1"
-            " WHERE v.item_id=%s AND (v.content->>'updated_at')::timestamptz=%s"
-            " AND v.content->>'body'=%s AND (p.content->>'body'=%s"
-            " OR v.source_delivery IS NULL) LIMIT 1",
-            (item_id, update.updated_at, update.body, previous_body),
+            " WHERE v.item_id=%s AND (v.content->>'updated_at')::timestamptz=%s",
+            (item_id, update.updated_at),
+        )
+        return any(
+            visible_text(row["body"], kind="markdown") == update.body
+            and (row["source_delivery"] is None or (
+                row["previous"] is not None and visible_text(row["previous"], kind="markdown") == previous_body
+            ))
+            for row in rows
         )
 
     def observation_boundary(self) -> int:

@@ -43,7 +43,8 @@ class ReviewJudge:
 
     async def triage(self, context: ReviewContext) -> JudgeDecision:
         request = JudgeRequest(session_id=uuid4().hex, context=context)
-        if (context.limitations or len(context.model_dump_json().encode()) > MAX_CONTEXT_BYTES
+        evidence = context.visible().model_dump_json()
+        if (context.limitations or len(evidence.encode()) > MAX_CONTEXT_BYTES
                 or context.pull_request is None or context.pull_request.state != "open"
                 or context.pull_request.merged):
             return waiting(request, None, "incomplete-context")
@@ -53,7 +54,7 @@ class ReviewJudge:
             task = InferenceTask(
                 request_id=request.session_id,
                 messages=[InferenceMessage(role="system", content=SYSTEM_PROMPT),
-                          InferenceMessage(role="user", content=context.model_dump_json())],
+                          InferenceMessage(role="user", content=evidence)],
                 output_schema=schema, timeout_seconds=self.timeout,
             )
         except ValidationError:

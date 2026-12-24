@@ -411,6 +411,16 @@ async def test_head_changes_remain_explicit(remote):
     assert "pull_request:changed-during-read" in result.limitations
 
 
+async def test_clipped_code_is_canonical_before_freezing(remote):
+    # Clipping removes the closing backtick and turns literal code into a hidden comment.
+    repo, _, _ = remote
+    flow, batch = review_data()
+    batch.feedback[0] = batch.feedback[0].model_copy(update={"body": "`<!-- hidden -->" + "x" * 4000 + "`"})
+    snapshot = await build_review_context(repo, flow, batch, 17)
+    assert "hidden" not in snapshot.feedback[0].body
+    assert ReviewContext.model_validate_json(snapshot.model_dump_json()).digest == snapshot.digest
+
+
 def test_legacy_context_json_and_digest_are_not_rewritten():
     # Old stored contexts retain fields which new evidence selection deliberately leaves empty.
     old = review_context().model_dump()
@@ -419,8 +429,9 @@ def test_legacy_context_json_and_digest_are_not_rewritten():
                 "files": [{"path": "old.py", "status": "modified", "patch": "+old",
                            "previous_path": None, "limitations": []}],
                 "task_content": "Original task", "limitations": ["files:truncated"]})
-    original = ReviewContext.model_validate(old).model_dump_json()
+    original = ReviewContext.model_validate(old).model_dump_json().replace("Original body", "Original<!-- hidden -->body")
     loaded = ReviewContext.model_validate_json(original)
     assert loaded.model_dump_json() == original
+    assert "hidden" not in loaded.visible().model_dump_json()
     assert loaded.digest == hashlib.sha256(original.encode()).hexdigest()
     assert loaded.files[0].patch == "+old" and loaded.task_content == "Original task"

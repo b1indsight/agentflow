@@ -119,5 +119,5 @@ def build_revision_prompt(
         parts.append(_PROGRESS_INSTRUCTION)
     parts.append(_OUTPUT_INSTRUCTION)
     if context is not None:
-        parts.append(f"# Frozen PR context\n{context.model_dump_json()}")
+        parts.append(f"# Frozen PR context\n{context.visible().model_dump_json()}")
     return render_turn_message("\n".join(parts), instruction)
