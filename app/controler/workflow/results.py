@@ -10,7 +10,7 @@ from loguru import logger
 from pluggy import PluginManager
 
 from app.contracts.protocol.execution import (
-    AskReceipt,
+    AskResult,
     CodingResult,
     Failed,
     PreparationOutput,
@@ -88,7 +88,7 @@ def _coding_failure(job: Job, now: datetime) -> Observation:
         result = inbox.terminal.result
         if isinstance(result, WorkspaceInitResult):
             body = "Worker 已返回初始化结果，控制端无法确认工作区基线。"
-        elif isinstance(result, AskReceipt):
+        elif isinstance(result, AskResult):
             body = "Worker 已返回准备结果，控制端无法确认分支基线。"
         elif isinstance(result, CodingResult) and result.exit_code:
             author, body = "Worker", coding_failure_status(result)
@@ -107,7 +107,7 @@ def _ask_result(job: Job) -> PreparationOutput | None:
     terminal = decode_result_inbox(
         job.result_payload, job_id=job.id, assignment_token=job.assignment_token, result_digest=job.result_digest,
     ).terminal
-    if isinstance(terminal, Succeeded) and isinstance(terminal.result, AskReceipt):
+    if isinstance(terminal, Succeeded) and isinstance(terminal.result, AskResult):
         return terminal.result.output
     return None
 
@@ -469,7 +469,7 @@ class ResultApplication:
             return failed_plan(base, "result has no current attempt")
         if isinstance(result, WorkspaceInitResult):
             return base
-        if isinstance(result, AskReceipt):
+        if isinstance(result, AskResult):
             if delivery is None and (
                 not is_valid_flow_title(result.output.title) or not is_valid_branch_slug(result.output.branch_slug)
             ):

@@ -135,7 +135,7 @@ class AttemptService:
         frozen = (job.payload or {}).get("ask")
         if frozen is None:
             raise AttemptTaskUnavailable("Ask job has no prepared task")
-        task = AskTask.from_frozen(frozen)
+        task = AskTask.model_validate(frozen)
         if task.flow_id != flow.id or task.attempt_id != job.attempt_id or task.repo != flow.repo:
             raise AttemptTaskUnavailable("Ask task no longer matches its workspace")
         return task

@@ -504,7 +504,6 @@ def test_ask_task_and_result_protocol_contracts() -> None:
     wire = ask_task.model_dump(mode="json")
     assert wire["input"] == {"issue_number": None, "task_content": "Migrate orders table", "need_naming": True}
     flat = wire.pop("input")
-    assert execution.AskTask.from_frozen({**wire, **flat}) == ask_task
     with pytest.raises(ValidationError):
         execution.AskTask.model_validate({**wire, **flat})
 
@@ -513,11 +512,12 @@ def test_ask_task_and_result_protocol_contracts() -> None:
     assert execution.AskResult.model_validate_json(ask_result.model_dump_json()) == ask_result
     assert ask_result.model_dump(mode="json") == {"kind": "ask", "output": output.model_dump()}
 
-    # A Worker can reconnect with a pre-upgrade receipt whose digest covers the flat layout.
-    old = {"type": "succeeded", "job_id": 1, "assignment_token": "a", "result": {"kind": "ask", **output.model_dump()}}
-    replay = execution.Succeeded.model_validate(old)
-    assert replay.model_dump(mode="json") == old
-    assert execution.terminal_digest(replay) == execution.terminal_digest(old)
+    # The terminal union must reject flat Ask receipts even when all naming fields are valid.
+    with pytest.raises(ValidationError):
+        execution.Succeeded.model_validate({
+            "type": "succeeded", "job_id": 1, "assignment_token": "a",
+            "result": {"kind": "ask", **output.model_dump()},
+        })
     with pytest.raises(ValidationError, match="extra_forbidden"):
         execution.AssignmentArguments.model_validate({
             **IDENTITY, "flow_id": 3, **LOCATION, "task": TASK, "utility_model": "fast",

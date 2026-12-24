@@ -328,8 +328,6 @@ def test_reserved_or_malformed_branch_slugs(slug):
 @pytest.mark.parametrize("reply,cancelled,expected", [
     (ask_receipt(title="修复分页游标 😀", branch_slug="fix/cursor"), False, "修复分页游标 😀"),
     (ask_receipt(title="Title", branch_slug="custom/" + "x" * 41), False, "Title"),
-    # Reapply a flat receipt saved before the v69 upgrade after a controller restart.
-    (execution.HistoricalAskResult(kind="ask", title="Legacy", branch_slug="fix/legacy"), False, "Legacy"),
     (ask_receipt(title="Title", branch_slug="heads2/remove-login"), False, "Title"),
     (ask_receipt(title="Title", branch_slug="feat/heads-remove-login"), False, "Title"),
     (ask_receipt(title="   ", branch_slug="fix/cursor"), False, None),
@@ -431,11 +429,6 @@ async def test_failed_ask_blocks_flow_and_retry_reuses_workspace_without_reiniti
     assert store.attempts.get_delivery(flow.id) is None
     assert all(job.kind is not JobKind.CODING for job in store.jobs.list_jobs(flow.id))
 
-    # A failed job may predate the v69 upgrade. Retry must preserve its frozen input.
-    store.database.exec(
-        "UPDATE jobs SET payload=jsonb_set(payload, '{ask}', ((payload->'ask') - 'input') || (payload#>'{ask,input}'))"
-        " WHERE id=%s", (ask.id,),
-    )
     # Explicit retry retains the initialized workspace and starts one new Ask job without redoing INITIAL.
     assert service.retry(store.flows.get_flow(flow.id))
     initial = store.jobs.latest_initial(flow.required_attempt_id)
