@@ -392,8 +392,8 @@ async def test_history_saved_before_turn_end_and_published_on_read(server, serve
         agent = CodexAgent(trusted_host=True, history_store=worker.history_store, history_files=root / "history-files")
         run = asyncio.create_task(agent.start("task", workspace, context=CodingExecutionContext(history_owner=(binding, 101))))
         try:
-            await wait_until(lambda: bool(store.page(SESSION, 0, 1)) or run.done())
-            first, = store.export_jsonl(SESSION)
+            await wait_until(lambda: bool(store.page_attempt(42, 101, 0, 1)) or run.done())
+            first, = store.export_jsonl(101)
             (seq, item), = store.page_attempt(42, 101, 0, 10)
             assert item.content.text == "See [report](attachment:0) [report.txt](attachment:0) `./out/code.txt`"
             publish.assert_not_awaited()
@@ -425,5 +425,5 @@ async def test_history_saved_before_turn_end_and_published_on_read(server, serve
         assert result.last_message == "done"
         following = await read("worker-1", HistoryQuery(session_id=SESSION, cursor=page.next_cursor))
         assert [entry.content.text for entry in following.items] == ["done"]
-        before, after = store.export_jsonl(SESSION)
+        before, after = store.export_jsonl(101)
         assert before == first and b'"text":"done"' in after

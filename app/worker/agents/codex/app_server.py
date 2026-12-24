@@ -141,7 +141,8 @@ class _Turn:
             ):
                 raise _ProtocolError
             if self.history and self.session_id is None:
-                await self.history.start_session(sid)
+                # Publish an empty SQLite history before exposing the new thread to readers.
+                await self.history.append((), session_id=sid)
             self.session_id = sid
             if self.report:
                 self.report(sid)

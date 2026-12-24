@@ -66,24 +66,21 @@ class HistoryStore:
                 writer._attempt = None
                 await settle_history(writer._drain())
 
-    async def start_session(self, session_id: str) -> None:
-        """Mark a newly created thread as SQLite-backed before publishing its ID."""
-        async with self._writes:
-            if self._attempt is None or self._session is not None:
-                raise RuntimeError("history writer unavailable")
-            self._locks.enter_context(self._exclusive(session_id))
-            await settle_history(asyncio.to_thread(self._start_session, session_id))
-            self._session = session_id
-
     async def _drain(self) -> None:
         async with self._writes:
             pass
 
-    async def append(self, items: Iterable[HistoryItem]) -> None:
-        """Resolve only new events against the allocation fixed at recording startup."""
+    async def append(self, items: Iterable[HistoryItem], *, session_id: str | None = None) -> None:
+        """The first batch binds a new thread, even when it has no visible items yet."""
         async with self._writes:
-            if self._attempt is None or self._session is None:
+            if self._attempt is None or (session_id and self._session and session_id != self._session):
                 raise RuntimeError("history writer unavailable")
+            if self._session is None:
+                if session_id is None:
+                    raise RuntimeError("missing history session")
+                self._locks.enter_context(self._exclusive(session_id))
+                await settle_history(asyncio.to_thread(self._mark_source, session_id))
+                self._session = session_id
             session_id = self._session
             binding, attempt_id = self._attempt
             if self._failed:
@@ -118,10 +115,6 @@ class HistoryStore:
         deadline = asyncio.get_running_loop().time() + 10
         return [await link_record(item, register, deadline=deadline) for item in items]
 
-    @staticmethod
-    def _key(session_id: str) -> str:
-        return f"history/recorded/{session_id}"
-
     @contextmanager
     def _exclusive(self, session_id: str) -> Iterator[None]:
         """Exclude recovery and execution across worker instances, including legacy resumes."""
@@ -140,14 +133,14 @@ class HistoryStore:
         finally:
             os.close(fd)
 
-    def _start_session(self, session_id: str) -> None:
+    def _mark_source(self, session_id: str) -> None:
         """Choose SQLite once for a new thread. Resumes keep their original source."""
         with transaction(self.root, write=True) as db:
-            if self._source(db, session_id) is not None or db.execute(
+            if history_source(db, session_id) is not None or db.execute(
                 "SELECT 1 FROM session_items WHERE session_id=? LIMIT 1", (session_id,),
             ).fetchone():
                 raise ConversationFailure("history_unavailable")
-            db.execute("INSERT INTO kv(key,value) VALUES (?, 'sqlite')", (self._key(session_id),))
+            db.execute("INSERT INTO kv(key,value) VALUES (?, 'sqlite')", (_key(session_id),))
 
     async def _rebuild(
         self, session_id: str, rollout: Path, batches: AsyncIterator[RecoveryBatch],
@@ -194,20 +187,13 @@ class HistoryStore:
             db.execute("INSERT INTO main.kv SELECT * FROM staged.kv WHERE key GLOB 'attempt/*'")
             for table in ("history_items", "history_attachments"):
                 db.execute(f"INSERT INTO main.{table} SELECT * FROM staged.{table}")
-            KeyValue.set_many(db, {self._key(sid): f"recorded:{uuid4().hex}"})
+            KeyValue.set_many(db, {_key(sid): f"recorded:{uuid4().hex}"})
             current = rollout.stat()
             if (not os.path.samestat(original, current) or original.st_size != current.st_size
                     or original.st_mtime_ns != current.st_mtime_ns or original.st_ctime_ns != current.st_ctime_ns):
                 raise ConversationFailure("history_unavailable")
             if abort.is_set():
                 raise asyncio.CancelledError
-
-    def _source(self, db: Connection, session_id: str) -> str | None:
-        row = db.execute("SELECT value FROM kv WHERE key=?", (self._key(session_id),)).fetchone()
-        if row is None:
-            return None
-        # Older high-water marks and failure flags also identify the original SQLite source.
-        return row[0] if row[0].startswith("recorded:") else "recorded"
 
     def _pending(self, session_id: str, items: list[HistoryItem]) -> list[HistoryItem]:
         """Avoid publishing files again for already committed events, including turn summaries."""
@@ -224,46 +210,6 @@ class HistoryStore:
                 pending.pop(key, None)
         return list(pending.values())
 
-    def page(self, session_id: str, after_seq: int, limit: int) -> list[tuple[int, HistoryItem]]:
-        """Read a session in insertion order starting after the supplied sequence."""
-        with transaction(self.root) as db:
-            rows = db.execute("SELECT seq,item FROM session_items WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?",
-                              (session_id, after_seq, limit))
-            return [(seq, HistoryItem.model_validate_json(raw)) for seq, raw in rows]
-
-    @contextmanager
-    def records(
-        self, session_id: str, after_seq: int, limit: int,
-    ) -> Iterator[tuple[str, Iterator[tuple[int, HistoryItem, list[Attachment]]]] | None]:
-        """Select the source and read its page in one snapshot. None means native history."""
-        with transaction(self.root) as db:
-            source = self._source(db, session_id)
-            if source is None:
-                yield None
-                return
-            end = db.execute("SELECT coalesce(max(seq),0) FROM session_items WHERE session_id=?",
-                             (session_id,)).fetchone()[0]
-            if after_seq > end:
-                raise ConversationFailure("cursor_invalid")
-            yield source, self._rows(db, session_id, after_seq, min(limit, end - after_seq))
-
-    @staticmethod
-    def _rows(
-        db: Connection, session_id: str, after_seq: int, limit: int,
-    ) -> Iterator[tuple[int, HistoryItem, list[Attachment]]]:
-        rows = db.execute("SELECT seq,item,flow_id,attempt_id FROM session_items "
-                          "WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?",
-                          (session_id, after_seq, limit))
-        for expected in range(after_seq + 1, after_seq + limit + 1):
-            row = rows.fetchone()
-            if row is None or row[0] != expected:
-                raise ConversationFailure("history_unavailable")
-            refs = [Attachment(*ref) for ref in db.execute(
-                "SELECT handle,name,media_type,link FROM history_attachments "
-                "WHERE flow_id=? AND attempt_id=? AND seq=? ORDER BY position", (row[2], row[3], expected),
-            )]
-            yield expected, HistoryItem.model_validate_json(row[1]), refs
-
     def page_attempt(self, flow_id: int, attempt_id: int, after_seq: int, limit: int) -> list[tuple[int, HistoryItem]]:
         """Read only the requested assignment without renumbering session records."""
         with transaction(self.root) as db:
@@ -272,20 +218,44 @@ class HistoryStore:
                               (flow_id, attempt_id, after_seq, limit))
             return [(seq, HistoryItem.model_validate_json(raw)) for seq, raw in rows]
 
-    def export_jsonl(self, session_id: str) -> Iterator[bytes]:
-        """Stream a fixed prefix without holding a database lock across yields."""
+    def export_jsonl(self, attempt_id: int) -> Iterator[bytes]:
+        """Stream one attempt up to its initial high-water mark, releasing locks between batches."""
+        if type(attempt_id) is not int or attempt_id <= 0:
+            raise ValueError("invalid history attempt")
         with transaction(self.root) as db:
-            source = self._source(db, session_id)
-            end = db.execute("SELECT max(seq) FROM session_items WHERE session_id=?", (session_id,)).fetchone()[0]
+            owners = db.execute("""
+                SELECT flow_id, value, max(seq) FROM history_items
+                LEFT JOIN kv ON key='attempt/'||json_array(flow_id, attempt_id)
+                WHERE attempt_id=? GROUP BY flow_id
+            """, (attempt_id,)).fetchall()
+            if not owners:
+                return
+            if len(owners) != 1 or owners[0]["value"] is None:
+                raise ConversationFailure("history_unavailable")
+            flow_id, sid, end = owners[0]
+            source = history_source(db, sid)
         after = 0
-        while end and after < end:
+        while after < end:
             with transaction(self.root) as db:
-                rows = db.execute("SELECT seq,item FROM session_items WHERE session_id=? AND seq>? AND seq<=? "
-                                  "ORDER BY seq LIMIT 32", (session_id, after, end)).fetchall()
-                if not rows or self._source(db, session_id) != source:
+                rows = db.execute("SELECT seq,item FROM history_items WHERE flow_id=? AND attempt_id=? "
+                                  "AND seq>? AND seq<=? ORDER BY seq LIMIT 32", (flow_id, attempt_id, after, end)).fetchall()
+                if not rows or history_source(db, sid) != source:
                     raise ConversationFailure("history_unavailable")
             for after, raw in rows:
                 yield raw.encode() + b"\n"
+
+
+def _key(session_id: str) -> str:
+    return f"history/recorded/{session_id}"
+
+
+def history_source(db: Connection, session_id: str) -> str | None:
+    """Read the source identity in the current snapshot."""
+    row = db.execute("SELECT value FROM kv WHERE key=?", (_key(session_id),)).fetchone()
+    if row is None:
+        return None
+    # Older high-water marks and failure flags also identify the original SQLite source.
+    return row[0] if row[0].startswith("recorded:") else "recorded"
 
 
 def _insert(root: Path, session_id: str, batch: Sequence[tuple[HistoryItem, list[Attachment]]],

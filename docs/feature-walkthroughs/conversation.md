@@ -158,7 +158,7 @@ uv run pytest -q -rs tests/test_conversation_proxy.py tests/test_conversation_e2
 ## 核对 Worker 留存的 Codex 历史
 
 1. 在 Codex 执行中输出指向当前工作区报告的 Markdown 链接。在本轮结束前，用 `worker.history_store.page_attempt(flow_id, attempt_id, session_id, 0, 10)` 读取记录，确认正文含有 `attachment:0` 等本地引用，尚未请求控制端。调用 `await worker.read_history(HistoryQuery(session_id=session_id, limit=10))`，确认返回副本中的报告链接可下载。模拟登记超时，再次读取时应能重试。原地修改报告，下载应返回最新内容。删除报告后原链接应返回 404。[实时记录与下载演练](../../tests/test_codex_app_server.py)
-2. 续办同一会话，按 Attempt 检索时只返回该轮内容，会话序号继续增长。调用 `export_jsonl(session_id)` 逐行读取标准记录，重复完成通知不会增加行数。离线导出的本地引用不能直接下载，在线读取前后的导出内容保持一致。在控制台查询新会话时无需原生文件。原样传回 `next_cursor` 继续读取。未标记旧会话仍按原生文件分页。
+2. 续办同一会话，按 Attempt 检索时只返回该轮内容，会话序号继续增长。调用 `export_jsonl(attempt_id)` 逐行读取标准记录，重复完成通知不会增加行数。离线导出的本地引用不能直接下载，在线读取前后的导出内容保持一致。在控制台查询新会话时无需原生文件。原样传回 `next_cursor` 继续读取。未标记旧会话仍按原生文件分页。
 3. 历史损坏需要重建时，核实可信的原生文件和每轮分配后，调用 `HistoryRecovery.recover`。工作区已换代时，原有正文仍会入库，新分配下的同名文件不会注册。重建遇到半行会失败，补全文件后从头重试。同一代内相同媒体只存一份，换代后旧媒体目录被清除，旧链接失效。注册超时仍能读到正文。
 
 重建期间尝试续办同一会话，应提示会话忙，且不启动 App Server 或提交纠错提示。可以重建空会话、已有错误记录的会话或只剩续办后缀的会话。成功后，旧游标应返回 `cursor_invalid`。从头读取时，导入记录保留原生偏移量 ID。再次重建不会追加重复记录。[恢复切换和脱敏验证](../../tests/test_history_file_links.py)

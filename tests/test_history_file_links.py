@@ -504,17 +504,16 @@ async def test_live_and_recovered_history_share_visibility_and_redaction(worker,
         {"type": "commandExecution", "id": "cmd", "command": "echo turn-secret", "aggregatedOutput": "turn-secret"},
     ]
     async with store.recording(_BINDING, 1) as writer:
-        await writer.start_session(SESSION)
         for item in items:
             await writer.append(converter.convert(SESSION, {
                 "method": "item/completed", "params": {"threadId": SESSION, "turnId": "t", "item": item},
-            }))
+            }), session_id=SESSION)
         await writer.append(converter.convert(SESSION, {
             "method": "turn/completed", "params": {"threadId": SESSION, "turn": {"id": "t", "items": items}},
         }))
 
     def exported():
-        return [HistoryItem.model_validate_json(line).model_dump(exclude={"id"}) for line in store.export_jsonl(SESSION)]
+        return [HistoryItem.model_validate_json(line).model_dump(exclude={"id"}) for line in store.export_jsonl(1)]
 
     live = exported()
     assert [(row["kind"], row["call_id"]) for row in live] == [
@@ -561,9 +560,8 @@ async def test_tool_image_follows_redacted_text_in_stored_history(server_runtime
             ]}}
             event = {"method": "item/completed", "params": {"threadId": SESSION, "turnId": "t", "item": item}}
             async with store.recording(binding, 1) as writer:
-                await writer.start_session(SESSION)
-                await writer.append(CodexHistoryConverter(secrets).convert(SESSION, event))
-        exported = b"".join(store.export_jsonl(SESSION))
+                await writer.append(CodexHistoryConverter(secrets).convert(SESSION, event), session_id=SESSION)
+        exported = b"".join(store.export_jsonl(1))
         assert b"turn-secret" not in exported and encoded.encode() not in exported
         page = await worker.read_history(HistoryQuery(session_id=SESSION))
         text, link = page.items[-1].content.text.splitlines()
@@ -583,7 +581,7 @@ async def test_recorded_page_fits_imported_id_without_rewriting_history(worker, 
     binding = await acquire(worker.workspaces, 42)
     recovery = HistoryRecovery(worker.history_store, history)
     await recovery.recover(SESSION, path, [(binding, 1, None)])
-    before = list(store.export_jsonl(SESSION))
+    before = list(store.export_jsonl(1))
     # A cursor from before activation must never archive resumed turns under native IDs.
     with pytest.raises(ConversationFailure, match="cursor_invalid"):
         await worker.read_history(HistoryQuery(session_id=SESSION, cursor=old_cursor))
@@ -598,12 +596,15 @@ async def test_recorded_page_fits_imported_id_without_rewriting_history(worker, 
     following = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=page.next_cursor))
     assert [item.content.text for item in following.items] == ["next"]
     assert not following.has_more
-    assert list(store.export_jsonl(SESSION)) == before
+    assert list(store.export_jsonl(1)) == before
     with pytest.raises(ConversationFailure, match="history_unavailable"):
         await recovery.recover(SESSION, path, [(binding, 1, None)])
     resumed = HistoryItem(id="live:resumed", role="assistant", kind="message", content={"text": "resumed"})
     async with store.recording(_BINDING, 2, resume=SESSION) as writer:
         await writer.append([resumed])
+    assert list(store.export_jsonl(1)) == before
+    assert list(store.export_jsonl(2)) == [resumed.model_dump_json().encode() + b"\n"]
+    assert not list(store.export_jsonl(3))
     tail = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=following.next_cursor))
     assert [item.content.text for item in tail.items] == ["resumed"]
 
@@ -620,7 +621,7 @@ async def test_legacy_session_with_recorded_suffix_stays_native(worker, tmp_path
     assert (await worker.read_history(query)).items[0].content.text == "before"
     following = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
     assert following.items[0].content.text == "after"
-    assert len(store.page(SESSION, 0, 10)) == 1
+    assert len(store.page_attempt(42, 2, 0, 10)) == 1
     path.unlink()
     assert (await worker.read_history(query)).status == "not_found"
     with pytest.raises(ConversationFailure, match="cursor_invalid"):
@@ -630,7 +631,7 @@ async def test_legacy_session_with_recorded_suffix_stays_native(worker, tmp_path
 async def test_recorded_cursor_polls_empty_session_and_rejects_missing_history(worker, tmp_path):
     store = worker.history_store
     async with store.recording(_BINDING, 1) as writer:
-        await writer.start_session(SESSION)
+        await writer.append((), session_id=SESSION)
     query = HistoryQuery(session_id=SESSION, limit=1)
     first = await worker.read_history(query)
     assert first.status == "available" and first.items == [] and first.next_cursor
@@ -658,8 +659,7 @@ async def test_recorded_read_only_masks_legacy_links_and_tool_data(worker, monke
     tool = HistoryItem(id="live:2", role="tool", kind="tool_result", call_id="private",
                        content={"text": "private"})
     async with store.recording(_BINDING, 1) as writer:
-        await writer.start_session(SESSION)
-        await writer.append([message_item, tool])
+        await writer.append([message_item, tool], session_id=SESSION)
     monkeypatch.setenv("CODEX_API_KEY", "worker-secret-value")
     page = await worker.read_history(HistoryQuery(session_id=SESSION, read_only=True))
     assert "worker-secret-value" not in page.model_dump_json()
@@ -670,7 +670,7 @@ async def test_recorded_read_only_masks_legacy_links_and_tool_data(worker, monke
 
 async def test_configured_adapter_owns_recorded_history(worker):
     async with worker.history_store.recording(_BINDING, 1) as writer:
-        await writer.start_session(SESSION)
+        await writer.append((), session_id=SESSION)
     query = HistoryQuery(session_id=SESSION)
     agent = worker._agents["codex"]
     assert agent.read_history(query).status == "available"
@@ -698,7 +698,7 @@ async def test_legacy_import_key_is_read_without_rewriting_export(worker):
     with transaction(store.root) as db:
         assert tuple(db.execute("SELECT flow_id,attempt_id,seq FROM history_attachments").fetchone()) == (42, 1, 1)
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
-    assert HistoryItem.model_validate_json(next(store.export_jsonl(SESSION))) == item
+    assert HistoryItem.model_validate_json(next(store.export_jsonl(1))) == item
 
 
 @pytest.mark.parametrize("recorded", [False, True])
@@ -713,8 +713,7 @@ async def test_expanded_redactions_fit_history_contract(worker, tmp_path, monkey
         item = HistoryItem(id="live:tool", role="assistant", kind="tool_call", timestamp=timestamp,
                            call_id=normal_id, content={"name": tool, "arguments": secret})
         async with store.recording(_BINDING, 1) as writer:
-            await writer.start_session(SESSION)
-            await writer.append([item])
+            await writer.append([item], session_id=SESSION)
     else:
         rollout(tmp_path / "codex", [{"type": "response_item", "timestamp": timestamp, "payload": {
             "type": "function_call", "name": tool, "call_id": normal_id, "arguments": secret,
@@ -755,8 +754,7 @@ async def test_unsafe_tool_ids_have_only_fixed_summaries(worker, tmp_path, monke
                              kind=kind, call_id=key, content={"text": "private", "arguments": "private"})
                 for index, (key, kind) in enumerate(entries)]
         async with store.recording(_BINDING, 1) as writer:
-            await writer.start_session(SESSION)
-            await writer.append(rows)
+            await writer.append(rows, session_id=SESSION)
     else:
         rollout(tmp_path / "codex", [{"type": "response_item", "payload": {
             "type": "function_call" if kind == "tool_call" else "function_call_output",

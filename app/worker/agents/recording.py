@@ -14,6 +14,7 @@ from app.contracts.conversation import (
     MAX_HISTORY_TOOL_FIELD,
     Attachment,
     ConversationFailure,
+    HistoryItem,
     HistoryPage,
     HistoryQuery,
     native_history_id,
@@ -28,7 +29,8 @@ from app.worker.agents.history_file import (
     tool_summary,
     unsafe_call_id,
 )
-from app.worker.agents.history_store import BATCH_ITEMS, HistoryStore, RecoveryBatch
+from app.worker.agents.history_store import BATCH_ITEMS, HistoryStore, RecoveryBatch, history_source
+from app.worker.state.database import transaction
 from app.worker.state.history import import_offset, settle_history
 from app.worker.workspace.credentials import credential_values, redact_agent_text
 
@@ -45,16 +47,31 @@ def recorded_page(
     associations: list[list[Attachment]] = []
     handles: set[str] = set()
     secrets = credential_values(os.environ)
-    with store.records(query.session_id, after_seq, query.limit + 1) as snapshot:
-        if snapshot is None:
+    with transaction(store.root) as db:
+        source = history_source(db, query.session_id)
+        if source is None:
             if identity and identity.startswith("recorded"):
                 raise ConversationFailure("cursor_invalid")
             return None
-        source, rows = snapshot
         if identity not in (None, source):
             raise ConversationFailure("cursor_invalid")
+        end = db.execute("SELECT coalesce(max(seq),0) FROM session_items WHERE session_id=?",
+                         (query.session_id,)).fetchone()[0]
+        if after_seq > end:
+            raise ConversationFailure("cursor_invalid")
+        limit = min(query.limit + 1, end - after_seq)
+        rows = db.execute("SELECT seq,item,flow_id,attempt_id FROM session_items "
+                          "WHERE session_id=? AND seq>? ORDER BY seq LIMIT ?", (query.session_id, after_seq, limit))
         has_more = False
-        for seq, item, refs in rows:
+        for seq in range(after_seq + 1, after_seq + limit + 1):
+            row = rows.fetchone()
+            if row is None or row["seq"] != seq:
+                raise ConversationFailure("history_unavailable")
+            item = HistoryItem.model_validate_json(row["item"])
+            refs = [Attachment(*ref) for ref in db.execute(
+                "SELECT handle,name,media_type,link FROM history_attachments "
+                "WHERE flow_id=? AND attempt_id=? AND seq=? ORDER BY position", (row["flow_id"], row["attempt_id"], seq),
+            )]
             if item.id.startswith("file:"):
                 item.id = native_history_id(query.session_id, import_offset(item.id))
             else:
