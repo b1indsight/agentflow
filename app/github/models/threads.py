@@ -102,7 +102,8 @@ class ReviewThread(ObservedResource):
     async def refetch(self) -> ReviewThread:
         reader = ThreadReader(self.pull_request, auto_retry=True)
         with translate_errors("get_review_thread"):
-            return await reader.one(self.thread_id, root_comment_id=self.root_comment_id)
+            observed, _ = await reader.one(self.thread_id, root_comment_id=self.root_comment_id)
+            return observed
 
     async def fetch_comments(
         self, *, cursor: str | None = None, limit: int = 20, include_diff_hunk: bool = False,
@@ -136,7 +137,7 @@ class ReviewThread(ObservedResource):
             if (node["id"] != self.thread_id
                     or not belongs_to_pr(node, pr.repository.full_name, pr.number)):
                 raise ValueError("thread identity changed")
-            batch, valid = decode_comment_batch(node["comments"], cursor, limit)
+            batch, valid, _ = decode_comment_batch(node["comments"], cursor, limit)
             if not valid:
                 raise ValueError("missing or duplicate comment identity")
             return batch
@@ -144,11 +145,13 @@ class ReviewThread(ObservedResource):
     async def find_reply(self, marker: str) -> int | None:
         """Find an exact bot marker; incomplete coverage cannot prove absence."""
         bot_login = (await self.pull_request.repository.installation.app.resolve_bot_login()).casefold()
-        reader = ThreadReader(self.pull_request, auto_retry=True, reply_marker=(bot_login, marker))
+        reader = ThreadReader(self.pull_request, auto_retry=True)
         with translate_errors("get_review_thread"):
-            observed = await reader.one(self.thread_id, root_comment_id=self.root_comment_id)
-        if reader.reply_id is not None:
-            return reader.reply_id
+            observed, reply_id = await reader.one(
+                self.thread_id, root_comment_id=self.root_comment_id, reply_marker=(bot_login, marker),
+            )
+        if reply_id is not None:
+            return reply_id
         if not observed.complete:
             raise GitHubError(GitHubErrorKind.UNEXPECTED_RESPONSE, "find_review_reply")
         return None
@@ -250,14 +253,16 @@ def belongs_to_pr(node: dict[str, Any], repo: str, pr: int) -> bool:
 
 
 def decode_comment_batch(
-    connection: dict[str, Any], cursor: str | None, limit: int,
-) -> tuple[Batch[ReviewComment], bool]:
-    """Share decoding and integrity facts between strict queries and bounded evidence reads."""
+    connection: dict[str, Any], cursor: str | None, limit: int, *,
+    reply_marker: tuple[str, str] | None = None,
+) -> tuple[Batch[ReviewComment], bool, set[int]]:
+    """Return accepted comments, page integrity and matching bot IDs before display filtering."""
     raw_comments = connection["nodes"]
     if len(raw_comments) > limit:
         raise ValueError("invalid comment page size")
     comments: list[ReviewComment] = []
     ids: set[int] = set()
+    matches: set[int] = set()
     complete = True
     for raw in raw_comments:
         if raw is None:
@@ -276,21 +281,28 @@ def decode_comment_batch(
             continue
         ids.add(comment.github_id)
         comments.append(comment)
+        # Only the accepted node supplies the original text. Display filtering removes HTML markers.
+        if reply_marker and comment.is_bot:
+            login, marker = reply_marker
+            if comment.author.casefold() == login and marker in raw["body"].splitlines():
+                matches.add(comment.github_id)
     following = next_cursor(connection, cursor)
     if not raw_comments and following:
         raise ValueError("empty comment continuation")
-    return Batch[ReviewComment](items=tuple(comments), next_cursor=following), complete
+    return Batch[ReviewComment](items=tuple(comments), next_cursor=following), complete, matches
 
 
-def decode_thread(node: dict[str, Any], pull_request: PullRequest) -> ReviewThread:
+def decode_thread(
+    node: dict[str, Any], pull_request: PullRequest, *, reply_marker: tuple[str, str] | None = None,
+) -> tuple[ReviewThread, set[int]]:
     """Decode a thread's first comment batch; callers still establish coverage."""
-    comments, valid = decode_comment_batch(node["comments"], None, 20)
+    comments, valid, matches = decode_comment_batch(node["comments"], None, 20, reply_marker=reply_marker)
     return ReviewThread(
         pull_request, node["id"], path=node["path"],
         resolved=node["isResolved"], outdated=node["isOutdated"], comments=comments,
         complete=valid and bool(comments.items) and comments.next_cursor is None,
         fetched_at=datetime.now(UTC), limitations=() if valid else ("thread:invalid-comments",),
-    )
+    ), matches
 
 
 async def fetch_threads(
@@ -315,7 +327,7 @@ async def fetch_threads(
         for node in nodes:
             if node is None or not belongs_to_pr(node, repo.full_name, pr.number):
                 raise ValueError("missing or foreign thread")
-            thread = decode_thread(node, pr)
+            thread, _ = decode_thread(node, pr)
             if thread.limitations:
                 raise ValueError("missing or duplicate comment identity")
             threads.append(thread)
@@ -334,11 +346,7 @@ async def list_review_threads(pr: PullRequest) -> ReviewThreads:
 class ThreadReader:
     """One read budget shared by thread pages and each thread's independent comment pages."""
 
-    def __init__(
-        self, pull_request: PullRequest, *, auto_retry: bool, reply_marker: tuple[str, str] | None = None,
-    ) -> None:
-        self._reply_marker = reply_marker
-        self.reply_id: int | None = None
+    def __init__(self, pull_request: PullRequest, *, auto_retry: bool) -> None:
         self.pull_request = pull_request
         repo = pull_request.repository
         self.client = repo.installation._client(auto_retry=auto_retry)
@@ -377,12 +385,15 @@ class ThreadReader:
         seen.add(cursor)
         return cursor
 
-    async def _thread(self, node: dict[str, Any]) -> None:
+    async def _thread(
+        self, node: dict[str, Any], *, reply_marker: tuple[str, str] | None = None,
+    ) -> int | None:
         pull = node["pullRequest"]
         if not belongs_to_pr(node, self.snapshot.repo, self.snapshot.pr_number):
             self._limitations.append("thread:identity-mismatch")
-            return
-        thread = decode_thread(node, self.pull_request)
+            return None
+        thread, matches = decode_thread(node, self.pull_request, reply_marker=reply_marker)
+        reply_id = None
         fragment = thread
         comments = []
         seen: set[str] = set()
@@ -390,17 +401,14 @@ class ThreadReader:
         complete = not fragment.limitations
         page = node["comments"]
         while True:
-            for index, comment in enumerate(fragment.comments.items):
+            for comment in fragment.comments.items:
                 if comment.github_id in ids:
                     complete = False
                     continue
                 ids.add(comment.github_id)
                 comments.append(comment)
-                # Only a valid page has one raw node per decoded comment, in order.
-                if self._reply_marker and self.reply_id is None and comment.is_bot and not fragment.limitations:
-                    login, marker = self._reply_marker
-                    if comment.author.casefold() == login and marker in page["nodes"][index]["body"].splitlines():
-                        self.reply_id = comment.github_id
+                if reply_id is None and comment.github_id in matches:
+                    reply_id = comment.github_id
             cursor = self._cursor(page, seen)
             if cursor is None:
                 break
@@ -411,18 +419,22 @@ class ThreadReader:
                 complete = False
                 break
             page = follow["comments"]
-            fragment = decode_thread(follow, self.pull_request)
+            fragment, matches = decode_thread(follow, self.pull_request, reply_marker=reply_marker)
             complete &= not fragment.limitations
         self._threads.append(thread.model_copy(update={
             "comments": Batch[ReviewComment](items=tuple(comments)), "complete": complete and bool(comments),
         }))
+        return reply_id
 
-    async def one(self, thread_id: str, *, root_comment_id: int | None = None) -> ReviewThread:
-        """Read bounded evidence, checking a known root against all collected comments."""
+    async def one(
+        self, thread_id: str, *, root_comment_id: int | None = None, reply_marker: tuple[str, str] | None = None,
+    ) -> tuple[ReviewThread, int | None]:
+        """Return bounded evidence and the first matching reply ID after validating the root."""
         data = await self._read(_comments_query(), {"id": thread_id, "cursor": None, "limit": 20})
         node = data.get("node") if data else None
+        reply_id = None
         if node and node["id"] == thread_id:
-            await self._thread(node)
+            reply_id = await self._thread(node, reply_marker=reply_marker)
         else:
             self._limitations.append("thread:missing-node")
         observations = {"fetched_at": self.snapshot.fetched_at,
@@ -440,7 +452,7 @@ class ThreadReader:
         # The root can occur after the first comment page; bind only the final observation.
         observed._validate_root_comment_id(root_comment_id, observed.comments.items)
         observed._root_comment_id = root_comment_id
-        return observed
+        return observed, reply_id
 
     async def all(self) -> ReviewThreads:
         owner, name = self.snapshot.repo.split("/")
