@@ -55,20 +55,36 @@ def revision_output(**updates):
 
 
 @pytest.fixture
-async def revision_workspace(tmp_path, coding_seed, fast_server_poll, offline_gh, request):
+def revision_seed(tmp_path, coding_seed, request):
     root = tmp_path / "worker"
-    coding_seed(tmp_path, root, getattr(request, "param", "revision"))
-    pool = RepositoryWorkspaces(root, "w", limit=2)
+    remote = coding_seed(tmp_path, root, getattr(request, "param", "revision"))
+    repo = root / "repos/owner/repo"
+    sha = _git("rev-parse", "flow/1", cwd=repo)
+    task = CodingTask(flow_id=1, attempt_id=1, repo="owner/repo", issue_number=None,
+                      branch="flow/1", base_branch="main", pr_number=17, previous_head_sha=sha,
+                      resume_session_id="session-1", task_content="Fix the feedback")
+    return repo, remote, task
+
+
+@pytest.fixture
+def revision_checkout(revision_seed):
+    """VCS-only cases need a private checkout and remote, without a Worker or journal."""
+    repo, _, task = revision_seed
+    _git("checkout", task.branch, cwd=repo)
+    return repo, task
+
+
+@pytest.fixture
+async def revision_workspace(tmp_path, revision_seed, fast_server_poll, offline_gh):
+    root = tmp_path / "worker"
+    _, _, task = revision_seed
+    pool = RepositoryWorkspaces(root, "w", limit=1)
     await pool.provision("owner/repo")
     location = pool.inventory()[1]
     binding = models.WorkspaceBinding(repository="owner/repo", flow_id=1, workspace=location.workspace,
                                generation=location.generation)
     target = (await prepare_workspace(pool, binding)).path
     _git("checkout", "flow/1", cwd=target)
-    sha = _git("rev-parse", "HEAD", cwd=target)
-    task = CodingTask(flow_id=1, attempt_id=1, repo="owner/repo", issue_number=None,
-                      branch="flow/1", base_branch="main", pr_number=17, previous_head_sha=sha,
-                      resume_session_id="session-1", task_content="Fix the feedback")
     secret = models.PushCapability(
         repository="owner/repo", token=SecretStr("fresh-token"),
         expires_at=datetime.now(UTC) + timedelta(minutes=30),
@@ -84,11 +100,10 @@ async def revision_workspace(tmp_path, coding_seed, fast_server_poll, offline_gh
 
 
 @pytest.fixture
-def revision_collaborator(revision_workspace, tmp_path):
-    _, repo, task, _, _ = revision_workspace
-    remote = _git("remote", "get-url", "origin", cwd=repo)
+def revision_collaborator(revision_seed, tmp_path):
+    _, remote, task = revision_seed
     collaborator = tmp_path / "collaborator"
-    _git("clone", "--branch", task.branch, remote, str(collaborator), cwd=tmp_path)
+    _git("clone", "--branch", task.branch, str(remote), str(collaborator), cwd=tmp_path)
     _git("config", "user.name", "Collaborator", cwd=collaborator)
     _git("config", "user.email", "collaborator@example.test", cwd=collaborator)
     return collaborator
@@ -311,11 +326,11 @@ async def test_revision_accepts_local_work_published_only_in_new_history(
     ("directory", None), ("file", None), ("file", "ignored-file"), ("file", "ignored-symlink"),
 ])
 async def test_jj_baseline_path_transitions_preserve_retained_leaves(
-    revision_workspace, revision_collaborator, target_kind, retained,
+    revision_checkout, revision_collaborator, target_kind, retained,
 ):
     # A tracked file/directory may change shape, but an ignored leaf beside tracked content
     # must still block directory replacement. Warm-copy alignment must preserve those files.
-    _, repo, task, _, _ = revision_workspace
+    repo, task = revision_checkout
     path = repo / "shape"
     if target_kind == "file":
         (path / "nested").mkdir(parents=True)
@@ -476,7 +491,7 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, behavior,
 @pytest.mark.parametrize("behavior,success", [
     ("noop", True), ("dirty", True), ("unpushed", False), ("push", False),
 ])
-@pytest.mark.parametrize("revision_workspace", ["answer"], indirect=True)
+@pytest.mark.parametrize("revision_seed", ["answer"], indirect=True)
 async def test_answer_checks_only_local_commit(revision_workspace, behavior, success):
     # A clean, committed change must fail; an uncommitted edit is outside this check's scope.
     _, repo, task, _, _ = revision_workspace
@@ -806,10 +821,10 @@ async def test_revision_rejects_fabricated_or_conflicting_feedback(revision_cont
 
 
 @pytest.mark.parametrize("behavior", ["noop", "push", "unpushed", "dirty", "wrong_branch"])
-async def test_revision_checks_real_jj_repository(revision_workspace, behavior):
+async def test_revision_checks_real_jj_repository(revision_checkout, behavior):
     if shutil.which("jj") is None:
         pytest.skip("jj is not installed")
-    _, repo, task, _, _ = revision_workspace
+    repo, task = revision_checkout
     env = os.environ | {"JJ_USER": "AgentFlow Test", "JJ_EMAIL": "agentflow@example.test"}
     await _jj("git", "init", "--colocate", cwd=repo, env=env)
     await _jj("bookmark", "track", task.branch, "--remote=origin", cwd=repo, env=env)
@@ -858,10 +873,10 @@ async def test_answer_checks_real_jj_working_commit(revision_workspace, changed_
         assert result.commit_sha != task.previous_head_sha
 
 
-async def test_jj_sync_preserves_other_unpublished_changes(revision_workspace, revision_collaborator):
+async def test_jj_sync_preserves_other_unpublished_changes(revision_checkout, revision_collaborator):
     if shutil.which("jj") is None:
         pytest.skip("jj is not installed")
-    _, repo, task, _, _ = revision_workspace
+    repo, task = revision_checkout
     env = os.environ | {"JJ_USER": "AgentFlow Test", "JJ_EMAIL": "agentflow@example.test"}
     await _jj("git", "init", "--colocate", cwd=repo, env=env)
     await _jj("bookmark", "track", task.branch, "--remote=origin", cwd=repo, env=env)

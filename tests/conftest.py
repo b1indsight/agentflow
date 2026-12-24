@@ -191,17 +191,36 @@ def _schema(admin: Database) -> Iterator[Database]:
             connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(name))
 
 
+def _reset_sql(db: Database) -> sql.Composed:
+    """Build cleanup for this disposable schema only, before any test can change it."""
+    tables = db.all(
+        "SELECT schemaname, tablename FROM pg_tables WHERE schemaname = current_schema() "
+        "AND tablename <> 'flowtool_schema_version' ORDER BY tablename"
+    )
+    names = [sql.Identifier(row["schemaname"], row["tablename"]) for row in tables]
+    targets = sql.SQL(", ").join(names)
+    if not db.exists("SELECT 1 WHERE current_setting('is_superuser') = 'on'"):
+        return sql.SQL("TRUNCATE {} RESTART IDENTITY").format(targets)
+
+    # Rewriting every index on TRUNCATE dominates small tests. Delete under the same
+    # exclusive lock, suppressing cyclic FKs and evidence triggers only during cleanup.
+    sequences = db.all("SELECT schemaname, sequencename FROM pg_sequences WHERE schemaname = current_schema()")
+    return sql.SQL("; ").join([
+        sql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(targets),
+        sql.SQL("SET LOCAL session_replication_role = replica"),
+        *(sql.SQL("DELETE FROM {}").format(name) for name in names),
+        sql.SQL("SET LOCAL session_replication_role = origin"),
+        *(sql.SQL("ALTER SEQUENCE {} RESTART").format(sql.Identifier(row["schemaname"], row["sequencename"]))
+          for row in sequences),
+    ])
+
+
 @pytest.fixture(scope="session")
 def shared_schema(schema_admin: Database) -> Iterator[tuple[Database, sql.Composed]]:
     """Bootstrap once per pytest process and capture only its own application tables."""
     with _schema(schema_admin) as db:
         db.init_db()
-        tables = db.all(
-            "SELECT schemaname, tablename FROM pg_tables WHERE schemaname = current_schema() "
-            "AND tablename <> 'flowtool_schema_version'"
-        )
-        names = sql.SQL(", ").join(sql.Identifier(row["schemaname"], row["tablename"]) for row in tables)
-        yield db, sql.SQL("TRUNCATE {} RESTART IDENTITY").format(names)
+        yield db, _reset_sql(db)
 
 
 @pytest.fixture
@@ -209,13 +228,13 @@ def postgresql_url(
     request: pytest.FixtureRequest, schema_admin: Database, shared_schema: tuple[Database, sql.Composed],
 ) -> Iterator[str]:
     """Reset before handing out a schema so even failed tests cannot leak committed rows."""
-    shared, truncate = shared_schema
+    shared, reset = shared_schema
     isolated = request.node.get_closest_marker("isolated_schema")
     with _schema(schema_admin) if isolated else nullcontext(shared) as db:
         if not isolated:
             with db.connection() as connection:
                 connection.execute("SET LOCAL lock_timeout = '5s'")
-                connection.execute(truncate)
+                connection.execute(reset)
                 connection.execute("INSERT INTO runtime_settings(id) VALUES (1)")
         yield db.database_url
         if request.node.get_closest_marker("ledger_unverified") is None:

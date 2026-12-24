@@ -10,7 +10,7 @@ docker compose up -d postgres
 AGENTFLOW_TEST_DATABASE_URL=postgresql://agentflow:agentflow@127.0.0.1:5432/agentflow uv run pytest
 ```
 
-每个 pytest 进程在首次使用 PostgreSQL 时初始化一个独立的 schema。普通测试共用表结构，每例开始前清空业务表、重置所属序列并恢复默认设置。测试结束后仍从独立连接校验 Flow 账本。需要空 schema 或修改表、视图、索引等数据库结构的测试必须标注 `@pytest.mark.isolated_schema`。这些用例的 `postgresql_url` 指向独立空 schema，使用 `store` 夹具时会在其中初始化表结构。
+每个 pytest 进程在首次使用 PostgreSQL 时初始化一个独立的 schema。普通测试共用表结构，每例开始前清空业务表、重置所属序列并恢复默认设置。清理时，CI 的临时 PostgreSQL 超级用户在独占锁和事务内暂时停用普通触发器，删除测试行并重置序列，以减少重建索引的开销。普通账号使用 `TRUNCATE … RESTART IDENTITY`，无需提升权限。测试执行时触发器正常工作，结束后从独立连接校验 Flow 账本。需要空 schema 或修改表、视图、索引等数据库结构的测试必须标注 `@pytest.mark.isolated_schema`。这些用例的 `postgresql_url` 指向独立空 schema，使用 `store` 夹具时会在其中初始化表结构。
 
 未设置 `AGENTFLOW_TEST_DATABASE_URL` 时，数据库用例会跳过。本地 pytest 默认运行全量；[CI](../../.github/workflows/ci.yml) 将 pytest 按模块分成两片并行运行，用 testmon 缓存选择受影响的测试。缓存失效或手动触发时运行全量；路径判断、包边界、已安装 Worker CLI 和进程重连检查在第一片中运行，不依赖 testmon 选例。每次 pytest 调用在日志末尾列出最慢的 20 个阶段，区分夹具准备（setup）、用例执行（call）和清理（teardown）。
 
