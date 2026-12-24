@@ -175,6 +175,8 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 
 ## 迁移与验证
 
+[SQLite 升级到版本 6](../../app/worker/state/database.py)时，Worker 在启动扫描前将已确认的旧版 Ask 成功回执从 `terminal` 移至 `acknowledged_terminal`。原始内容、任务身份和摘要保持不变。启动时仍校验这些记录，但不会重放它们。未确认的旧版回执仍会阻止启动，升级协议 v69 前需结清旧 Ask。见[启动回归测试](../../tests/test_worker_sqlite.py)。
+
 脚本接受文件存储版写出的 `journals/flow-<id>.json`（v5）以及带有 `backend` 和 `source` 的文件映射。更早的单文件 journal、v4 记录或缺少后端的映射会使导入失败，原文件保留。
 
 使用旧文件的 worker 升级前，先停止该实例，备份原根目录，在本仓库运行以下命令，然后用同一根目录启动新版 worker。

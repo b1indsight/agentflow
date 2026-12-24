@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from app.contracts.protocol.execution import HistoricalArchiveResult, Succeeded
+from app.contracts.protocol.execution import HistoricalArchiveResult, Succeeded, terminal_digest
 from app.worker.errors import VcsVerificationError
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import ExecutionStateError, KeyValue, transaction
@@ -72,7 +72,7 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
             row = db.execute("SELECT * FROM executions WHERE flow_id=3").fetchone()
             assert row["job_id"] == journal["job_id"]
             assert json.loads(row["stopped"])["request_id"] == "stop-1"
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 6
         assert ExecutionState.scan(tmp_path) == [3]
         links.write_text("{}")
     finally:
@@ -127,6 +127,34 @@ def test_upgrade_only_retires_acknowledged_v42_receipts(tmp_path, kind, acknowle
         db.execute("PRAGMA user_version=3")
         db.execute("UPDATE executions SET state='succeeded',terminal=?,result_digest=?,acknowledged=?",
                    (json.dumps(receipt), digest, acknowledged))
+    if not acknowledged:
+        with pytest.raises(ExecutionStateError, match="invalid worker journal"):
+            ExecutionState.scan(tmp_path)
+        return
+    assert ExecutionState.scan(tmp_path) == [3]
+    record = state.load()
+    assert record.terminal is None and record.acknowledged_terminal == receipt and record.result_digest == digest
+    with pytest.raises(ExecutionStateError, match="settled assignment"):
+        state.record_received(assignment)
+    assert state.record_received(assignment_args(job_id=6)).job_id == 6
+
+
+@pytest.mark.parametrize("acknowledged", [True, False])
+def test_worker_startup_with_pre_v69_ask_receipt(tmp_path, acknowledged):
+    # A restart before the next assignment leaves the last Ask in the startup scan.
+    state = ExecutionState(tmp_path, 3)
+    assignment = assignment_args()
+    state.record_received(assignment)
+    receipt = {
+        "type": "succeeded", "job_id": assignment.job_id, "assignment_token": assignment.assignment_token,
+        "result": {"kind": "ask", "title": "Review", "branch_slug": "fix/review", "session_id": "s"},
+    }
+    digest = terminal_digest(receipt)
+    with transaction(tmp_path, write=True) as db:
+        db.execute("PRAGMA user_version=5")
+        db.execute("UPDATE executions SET state='succeeded',terminal=?,result_digest=?,acknowledged=?",
+                   (json.dumps(receipt), digest, acknowledged))
+
     if not acknowledged:
         with pytest.raises(ExecutionStateError, match="invalid worker journal"):
             ExecutionState.scan(tmp_path)
@@ -245,4 +273,4 @@ def test_upgrade_v4_to_v5_merges_selected_workspace_columns(tmp_path: Path) -> N
     with transaction(tmp_path) as db:
         columns = {row["name"] for row in db.execute("PRAGMA table_info(executions)")}
         assert "workspace_bound" in columns and not (columns & {"selected_repository", "selected_workspace", "selected_generation"})
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
