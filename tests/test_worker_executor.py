@@ -718,3 +718,22 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
     with pytest.raises(VcsVerificationError):
         await dirty_executor.execute(ask_named, None, tool_caller=RecordingToolCaller())
     assert (repo / "dirty.txt").exists()
+
+
+@pytest.mark.parametrize("detail,hint", [
+    ("local commit does not match the remote branch", "本地提交与远程分支的最新提交不一致"),
+    ("remote branch 'private' is missing", "未找到目标分支"),
+    ("remote branch 'private' is missing or ambiguous", "无法唯一确定远程分支"),
+    ("remote-ref query failed with exit 128", "查询远程分支失败"),
+    ("git command timed out after 30s", "校验命令超时"),
+    ("jj remote 'private' is not configured", "远程仓库配置未通过校验"),
+    ("remote-ref query failed with exit 128 https://private", "无法确认本地提交"),
+    (None, "无法确认本地提交"),
+])
+def test_push_failure_status_explains_verification_without_raw_details(detail, hint):
+    result = execution_rpc.CodingResult(
+        session_id=None, last_message="private", exit_code=65, failure_stage="push", failure_detail=detail,
+    )
+    status = coding_failure_status(result)
+    assert status.startswith("推送校验失败（push，退出码 65）。")
+    assert hint in status and "private" not in status

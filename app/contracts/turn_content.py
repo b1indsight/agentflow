@@ -16,16 +16,38 @@ _PUBLIC_DETAILS = {
     "finish or open_pr required",
     "finish conflicts with open_pr",
     "unregistered workspace unexpectedly exists", "repository has uncommitted changes",
-    "local commit does not match the remote branch", "coding workspace changed",
+    "coding workspace changed",
     "original coding session is unavailable", "invalid coding output", "Amp execution output exceeded byte limit",
     "Codex execution output exceeded byte limit", "Agy execution output exceeded byte limit",
 }
+
+
+def _push_failure_hint(detail: str) -> str:
+    # Branch names, URLs and command output must stay out of public messages.
+    if detail == "local commit does not match the remote branch":
+        return "本地提交与远程分支的最新提交不一致。请核对推送目标和两端的提交记录。"
+    if re.fullmatch(r"remote branch .+ is missing", detail):
+        return "远程仓库中未找到目标分支。请检查分支名，并确认已推送到该仓库。"
+    if re.fullmatch(r"remote branch .+ is missing or ambiguous", detail):
+        return "无法唯一确定远程分支。请核对远程分支名。"
+    if re.fullmatch(r"remote-ref query failed with exit -?[0-9]+", detail):
+        return "查询远程分支失败。请检查网络连接、远程仓库地址和读取权限。"
+    if re.fullmatch(r"(git|jj) command timed out after [0-9.]+s", detail):
+        return "校验命令超时。请检查网络连接和远程仓库的可用性。"
+    if detail in {
+        "remote URL must not contain embedded credentials", "file remote must be local",
+        "remote must use HTTPS or a local path", "configured remote changed during CodingAgent execution",
+    } or re.fullmatch(r"jj remote .+ is not configured", detail):
+        return "远程仓库配置未通过校验。请核对推送地址，使用不含凭据的 HTTPS 地址或本地路径。"
+    return "无法确认本地提交是否已推送到目标分支。请查看任务错误详情并核对远程分支。"
 
 
 def coding_failure_status(result: CodingResult) -> str:
     """Describe a coding outcome without copying command stderr, URLs or native final messages."""
     status = f"运行退出码 {result.exit_code}。"
     stage, detail = result.failure_stage, result.failure_detail or ""
+    if stage == "push":
+        return f"推送校验失败（push，退出码 {result.exit_code}）。{_push_failure_hint(detail)}"
     if stage is None or stage not in _PUBLIC_STAGES:
         return status
     if detail in _PUBLIC_DETAILS or re.fullmatch(

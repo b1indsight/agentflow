@@ -485,7 +485,9 @@ async def test_initial_failure_keeps_diagnostics_local(store, prepared_initial, 
     [failure] = ActivityStore(store.database).page(flow.id).items
     if stage:
         assert stage in failure.body
-    if detail and stage:
+    if stage == "push":
+        assert "本地提交与远程分支的最新提交不一致" in failure.body
+    elif detail and stage:
         assert detail in failure.body
     assert "ignored raw message" not in failure.body and "[REDACTED]" not in failure.body
 
