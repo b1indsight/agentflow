@@ -16,6 +16,8 @@ AGENTFLOW_TEST_DATABASE_URL=postgresql://agentflow:agentflow@127.0.0.1:5432/agen
 
 [路径判断](../../.github/workflows/scope.yml)只把 `docs/**`、根目录 `README.md` 和 `CHANGELOG.md` 视作文档。纯文档 PR 只做路径判断，合入 main 后跳过测试、打包和镜像发布。混合 PR 按非文档路径选择前后端检查，main 上的混合推送保留全部检查。路径不可用时运行全部检查。可用 [路径测试](../../tests/test_ci_scope.py) 验证两类事件。手动运行和版本标签不受文档过滤影响。
 
+CI 浏览器测试通过 Vite 开发服务器拦截源码模块以模拟加载故障，使用 Playwright 的 Chromium Headless Shell。生产构建和类型检查由 Build 任务中的 `scripts/build_console.py` 执行。只有 pytest 使用的临时 PostgreSQL 容器挂载 2 GiB 的 tmpfs，恢复验证和部署配置保持不变。
+
 ## 构建带控制台的发行包
 
 先用 Node 24 构建控制台，再从仓库根目录打包。安装构建好的发行包后，serve 不需要 Node。
