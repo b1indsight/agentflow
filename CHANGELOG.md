@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- 工作区 Ask 和独立推理统一任务及成功回执结构，命名和技能选择由工作区准备业务处理。升级前需结清旧工作区 Ask，再将 Controller 与 Worker 同步升级到协议 v70。Worker 本地数据库自动升级至版本 9。
+
 - Worker 在 Codex 执行期间将标准历史写入 SQLite，按 Flow 和 Attempt 分页，按 Attempt 导出 JSONL。支持从可信原生文件重建指定轮次。数据库升级至版本 8，移除会话映射，保留原有条目和附件关联。控制台和只读查询通过 `export_jsonl()` 读取 SQLite。Worker 协议升至 v69，控制端与 Worker 需一起升级。
 
 - 控制台提前对大文件差异启用虚拟滚动，输入补充要求时不再重新渲染整个详情区。

@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from app.contracts.protocol.execution import AskTask, CodingTask, WorkspaceInitTask
+from app.contracts.protocol.execution import (
+    AskTask,
+    CodingTask,
+    PreparationInput,
+    WorkspaceInitTask,
+)
 from app.contracts.turn import NotificationBatch, TurnContext
 from app.controler.workflow.preparation import AttemptTaskUnavailable, PreparationReads
 from app.domain.models import (
@@ -93,10 +98,10 @@ class AttemptService:
             flow_id=flow.id,
             attempt_id=attempt.id,
             repo=flow.repo,
-            issue_number=flow.issue_number,
-            task_content=task_content,
-            images=inputs.images_for(flow.id, task_content),
-            need_naming=need_naming,
+            input=PreparationInput(
+                issue_number=flow.issue_number, task_content=task_content,
+                images=inputs.images_for(flow.id, task_content), need_naming=need_naming,
+            ),
         )
         details: dict[str, object] = {"ask": task.model_dump(mode="json")}
         if initial.payload and "turn" in initial.payload:
@@ -121,7 +126,7 @@ class AttemptService:
         if isinstance(saved_issue, str):
             details["issue_content"] = saved_issue
         retry = self._jobs.enqueue_job(flow, JobKind.ASK, details)
-        if task.need_naming:
+        if task.input.need_naming:
             self._flows.set_title_job(flow.id, retry.id)
         return retry
 

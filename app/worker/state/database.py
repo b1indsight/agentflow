@@ -15,6 +15,8 @@ class ExecutionStateError(RuntimeError):
     """The persisted execution evidence cannot be interpreted safely."""
 
 
+_SCHEMA_VERSION = 9
+
 # Compound protocol values retain their typed JSON representation. Scalar fields
 # are ordinary SQL values so recovery queries can filter without decoding a journal.
 _COMPOUND = {"terminal", "acknowledged_terminal", "invocations", "archive_task", "root_identity", "workspace", "stopped"}
@@ -117,11 +119,12 @@ def _initialize_v5(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA user_version=5")
 
 
-def _initialize(db: sqlite3.Connection) -> None:
-    # Another connection may have finished migration while we waited for BEGIN IMMEDIATE.
-    version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 8:
-        return
+def _initialize_v8(db: sqlite3.Connection, version: int) -> None:
+    # The Ask branch also used version 6, with the v5 tables and no history yet.
+    if version == 6 and not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('history_items','history_attachments')"
+    ).fetchone():
+        version = 5
     if version == 7:
         db.execute("DROP VIEW IF EXISTS session_items")
         db.execute("DROP INDEX IF EXISTS history_sessions")
@@ -129,7 +132,7 @@ def _initialize(db: sqlite3.Connection) -> None:
     elif version == 6:
         for table in ("history_items", "history_attachments"):
             db.execute(f"ALTER TABLE {table} RENAME TO old_{table}")
-    else:
+    elif version != 5:
         _initialize_v5(db)
     db.execute("""CREATE TABLE IF NOT EXISTS history_items (
         flow_id INTEGER NOT NULL, attempt_id INTEGER NOT NULL, seq INTEGER NOT NULL,
@@ -152,7 +155,23 @@ def _initialize(db: sqlite3.Connection) -> None:
                       FROM old_history_attachments LEFT JOIN old_history_items USING(session_id,seq)""")
         db.execute("DROP TABLE old_history_attachments")
         db.execute("DROP TABLE old_history_items")
-    db.execute("PRAGMA user_version=8")
+
+
+def _initialize(db: sqlite3.Connection) -> None:
+    # Another connection may have finished migration while we waited for BEGIN IMMEDIATE.
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == _SCHEMA_VERSION:
+        return
+    if version != 8:
+        _initialize_v8(db, version)
+    # A settled pre-v70 Ask can still be the last journal entry at startup.
+    db.execute(
+        "UPDATE executions SET acknowledged_terminal=terminal, terminal=NULL"
+        " WHERE deleted=0 AND acknowledged=1 AND state='succeeded' AND archive_task IS NULL"
+        " AND acknowledged_terminal IS NULL AND json_extract(terminal,'$.result.kind')='ask'"
+        " AND json_type(terminal,'$.result.output') IS NULL"
+    )
+    db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
 
 
 WORKER_ID = "worker/id"
@@ -178,7 +197,7 @@ def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
     with closing(sqlite3.connect(path)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
-        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 8
+        initialize = db.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION
         db.execute("BEGIN IMMEDIATE" if initialize or write else "BEGIN")
         if initialize:
             _initialize(db)
