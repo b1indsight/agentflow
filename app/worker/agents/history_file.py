@@ -4,11 +4,12 @@ import os
 import stat
 from collections.abc import Iterator
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 from pydantic import Field
 
 from app.contracts.conversation import (
+    MAX_HISTORY_TOOL_FIELD,
     ConversationContent,
     ConversationFailure,
     HistoryItem,
@@ -16,6 +17,7 @@ from app.contracts.conversation import (
     HistoryQuery,
 )
 from app.worker.transfer import InlineMedia
+from app.worker.workspace.credentials import redact_agent_text
 from app.worker.workspace.prompts import history_text
 
 MAX_LINE = 256 * 1024
@@ -23,6 +25,25 @@ MAX_SCAN = 8 * 1024 * 1024
 MAX_PAGE = 256 * 1024
 MAX_LOCAL_FILES = 16
 MASKED = "[masked]"
+
+
+def unsafe_call_id(value: str | None, secrets: tuple[str, ...]) -> bool:
+    """A redaction placeholder cannot safely distinguish parallel calls."""
+    return bool(value and (len(value) > MAX_HISTORY_TOOL_FIELD or "[REDACTED]" in value
+                           or redact_agent_text(value, secrets) != value))
+
+
+def tool_summary(item_id: str, timestamp: str | None, *, result: bool) -> HistoryItem:
+    """Drop the unpairable ID and all payloads before constructing media or attachment links."""
+    kind: Literal["tool_call", "tool_result"] = "tool_result" if result else "tool_call"
+    return HistoryItem(id=item_id, timestamp=timestamp, role="tool" if result else "assistant",
+                       kind=kind, content=ConversationContent(text=kind))
+
+
+def redact_history_field(value: str, secrets: tuple[str, ...], limit: int) -> str:
+    """Redact the complete field before enforcing its wire limit, including expanded masks."""
+    redacted = redact_agent_text(value, secrets)
+    return redacted if len(redacted) <= limit else "[REDACTED]"
 
 
 def check_boundary(offset: int, preceding: bytes) -> None:

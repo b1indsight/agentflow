@@ -206,13 +206,8 @@ class ConsoleSynchronizer:
                 query="conversation",
                 arguments_available=item.content.arguments is not None,
             )
-        # Archive ties sort by key under C collation. Keep the public ID unchanged.
-        record_id = item.id
-        prefix, separator, seq = record_id.rpartition(":recorded:")
-        if separator and prefix == item.session_id and seq.isdecimal():
-            record_id = f"{prefix}:recorded:{seq.zfill(19)}"
         return Observation(
-            key=f"worker:{item.attempt_id}:{item.session_generation}:{record_id}",
+            key=item.archive_key,
             attempt_id=item.attempt_id,
             source="worker",
             kind=item.kind,

@@ -365,9 +365,9 @@ async def test_worker_availability_recovers_without_a_permanent_coverage_gap(
     assert after.limitations == [] and after.last_success_at is not None
 
 
-@pytest.mark.parametrize("status", ["not_found", "unsupported", "worker_unavailable"])
+@pytest.mark.parametrize("status", ["not_found", "unsupported", "worker_unavailable", "history_unavailable"])
 async def test_missing_session_recovers_only_after_that_session_is_reread(
-    store: Store, issue_flow, service, status: Literal["not_found", "unsupported", "worker_unavailable"]
+    store: Store, issue_flow, service, status: Literal["not_found", "unsupported", "worker_unavailable", "history_unavailable"]
 ) -> None:
     # A clean later session must not hide an earlier missing one, including after restart.
     register_worker(store, "old", repo=issue_flow.repo, epoch="first")
@@ -380,7 +380,7 @@ async def test_missing_session_recovers_only_after_that_session_is_reread(
     assert JobSchedulingService(store.database).assign_job("new", "second-job", "second")
     only_worker(store._db)
     sql_exec(store, "UPDATE console_sync SET dirty=FALSE")
-    first = session_history(issue_flow, status, reached_end=status != "worker_unavailable")
+    first = session_history(issue_flow, status, reached_end=status in ("not_found", "unsupported"))
     tail = conversation.ConversationPage(flow_id=issue_flow.id, sessions=[session_history(reopened, second=True)], next_cursor="eof")
 
     async def scan(session):

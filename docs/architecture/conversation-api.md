@@ -11,7 +11,9 @@
 - **Broker 和 Worker 传输层**负责一次有期限的问答。Broker 在 control 的已注册连接中找到指定 Worker；Worker 收到请求后交给自己的历史读取逻辑。连接上还可能有其他请求或业务结果，所以仅仅收到一个看起来像历史页的回复，并不代表能把它交给这次 GET。[发起请求](../../app/controler/workers/conversation.py) · [回包关联测试](../../tests/test_conversation_proxy.py)
 - **源记录读取器**在 Worker 进程一侧工作。Codex 新会话读取 Worker SQLite，未标记的旧会话读取本机 rollout，Amp 读取 worker 采集的公开事件，agy 读取本机 transcript。三个驱动都返回 [`HistoryPage`](../../app/contracts/conversation.py)。消费者应原样使用 `next_cursor`；条目 ID 不是文件行号。
 
-Codex 的 SQLite 游标使用会话内序号和 `recorded` 标识。实时记录的 ID 为 `<session_id>:recorded:<seq>`，恢复导入的记录保留原生偏移量 ID，避免控制台重复归档。实时事件缺少时间戳时使用接收时间，同一时间的实时记录按数字序号归档。空页和末页均保留续读位置。原生游标仍由原始文件读取器验证。详见[存储与恢复](worker-storage.md#codex-的标准历史)。
+Codex 的 SQLite 游标使用会话内序号和来源标识，初始为 `recorded`，每次重建后更新。实时记录的 ID 为 `<session_id>:recorded:<seq>`，恢复导入的记录保留原生偏移量 ID，避免控制台重复归档。实时事件缺少时间戳时使用接收时间，同一时间的实时记录按数字序号归档。录制中断后仍可读取已提交记录，无法从序号推断尚未提交的尾部。空页和末页均保留续读位置。未恢复的旧会话由原生读取器验证文件游标。重建成功后，之前的原生和 SQLite 游标均返回 `cursor_invalid`，从头查询时沿用原记录 ID。[会话契约](../../app/contracts/conversation.py)负责生成公开 ID 和归档键。详见[存储与恢复](worker-storage.md#codex-的标准历史)。
+
+[会话服务](../../app/controler/workers/conversation.py)遇到已存记录缺行的旧会话且还有后续会话时，返回空的 `items`、`sessions[0].status="history_unavailable"`、`reached_end=false` 和指向下一会话的游标。控制台保留该缺口，直到完整重读该段成功。末会话有缺口时仍返回错误，读者可原位重试。
 
 文件读取器通过 [history_file](../../app/worker/agents/history_file.py) 校验换行边界、按条数和字节数构建页，并将各自确认的续读位置编码成游标。Codex 和 Agy 共享实时扫描状态，按裁剪后的公开条目计费。扫描到半行时保留行首，整行条目全部处理完才推进偏移。Codex 可将超出剩余扫描预算的行留给下一页。Agy 一行可产生多条记录，游标还绑定已返回的行内条数。Amp 按检查点读取公开缓存，计费包含换行，检查点内缺换行视为缓存损坏。各后端自行验证文件身份或缓存代次，并按源格式决定 `has_more`。
 

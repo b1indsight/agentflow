@@ -6,6 +6,8 @@ from typing import Annotated, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
 
+MAX_HISTORY_TIMESTAMP = 64
+MAX_HISTORY_TOOL_FIELD = 256
 CODEX_THREAD_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
 AMP_THREAD_PATTERN = rf"^T-{CODEX_THREAD_ID}$"
 SessionId = Annotated[
@@ -60,23 +62,33 @@ class SessionHistory(ConversationModel):
     attempt_id: int = Field(gt=0)
     session_id: SessionId
     session_generation: int = Field(ge=0)
-    status: Literal["available", "not_found", "unsupported", "worker_unavailable"]
+    status: Literal["available", "not_found", "unsupported", "worker_unavailable", "history_unavailable"]
     starts_at_beginning: bool
     reached_end: bool
 
 
 class ConversationContent(ConversationModel):
     text: str = ""
-    name: str | None = Field(default=None, max_length=256)
+    name: str | None = Field(default=None, max_length=MAX_HISTORY_TOOL_FIELD)
     arguments: str | None = None
+
+
+def native_history_id(session_id: str, offset: int) -> str:
+    """An imported record retains the public identity of its native byte offset."""
+    return f"{session_id}:{offset}"
+
+
+def recorded_history_id(session_id: str, seq: int) -> str:
+    """Identify live records without exposing the worker's deduplication key."""
+    return f"{session_id}:recorded:{seq}"
 
 
 class HistoryItem(ConversationModel):
     id: str = Field(max_length=100)
-    timestamp: str | None = Field(default=None, max_length=64)
+    timestamp: str | None = Field(default=None, max_length=MAX_HISTORY_TIMESTAMP)
     role: Literal["user", "assistant", "tool", "system", "developer"]
     kind: Literal["message", "tool_call", "tool_result"]
-    call_id: str | None = Field(default=None, max_length=256)
+    call_id: str | None = Field(default=None, max_length=MAX_HISTORY_TOOL_FIELD)
     content: ConversationContent
     truncated: bool = False
 
@@ -102,6 +114,15 @@ class ConversationItem(HistoryItem):
     attempt_id: int = Field(gt=0)
     session_id: SessionId
     session_generation: int = Field(ge=0)
+
+    @property
+    def archive_key(self) -> str:
+        """Preserve existing observations and order equal timestamps by numeric SQLite sequence."""
+        record_id = self.id
+        prefix, separator, seq = record_id.rpartition(":recorded:")
+        if separator and prefix == self.session_id and seq.isdecimal():
+            record_id = f"{prefix}:recorded:{seq.zfill(19)}"
+        return f"worker:{self.attempt_id}:{self.session_generation}:{record_id}"
 
 
 class ConversationPage(ConversationModel):

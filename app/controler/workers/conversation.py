@@ -150,12 +150,14 @@ class ConversationService:
             except (ValueError, TypeError) as exc:
                 raise ConversationFailure("cursor_invalid") from exc
         window = attempts[index]
+        gap = None
         try:
             page = await window.read(inner_cursor, limit)
         except ConversationFailure as exc:
-            if exc.code != "worker_unavailable" or index + 1 == len(attempts):
+            if exc.code not in ("worker_unavailable", "history_unavailable") or index + 1 == len(attempts):
                 raise
             # Persist the historical gap and advance; the live tail retains its retry semantics.
+            gap = exc.code
             page = None
         # Only control attaches trusted Flow/Attempt attribution to worker records.
         attribution = window.identity._asdict()
@@ -179,7 +181,7 @@ class ConversationService:
                 SessionHistory.model_validate(
                     {
                         **attribution,
-                        "status": page.status if page else "worker_unavailable",
+                        "status": page.status if page else gap,
                         "starts_at_beginning": inner_cursor is None,
                         "reached_end": page is not None and not page.has_more,
                     }

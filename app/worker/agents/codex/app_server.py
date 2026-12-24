@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 
 from loguru import logger
@@ -61,8 +61,8 @@ class _Turn:
 
     def __init__(
         self, session_id: str | None, thread: dict, turn: dict,
-        report: Callable[[str], None] | None,
-        record: Callable[[str, dict], None] | None,
+        report: Callable[[str], Awaitable[None]] | None,
+        record: Callable[[str, dict], Awaitable[None]] | None,
     ):
         self.session_id = session_id
         self.thread = thread
@@ -96,7 +96,7 @@ class _Turn:
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def receive(self, chunk: bytes) -> None:
+    async def receive(self, chunk: bytes) -> None:
         self.buffer.extend(chunk)
         while not self.completed and (end := self.buffer.find(b"\n")) >= 0:
             line = self.buffer[:end]
@@ -106,13 +106,13 @@ class _Turn:
                 if not isinstance(message, dict):
                     raise _ProtocolError
                 if "id" in message:
-                    self.response(message)
+                    await self.response(message)
                 elif self.turn_id and message.get("method") in ("item/completed", "turn/completed"):
-                    self.event(message["method"], message["params"])
+                    await self.event(message["method"], message["params"])
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 raise _ProtocolError from None
 
-    def response(self, message: dict) -> None:
+    async def response(self, message: dict) -> None:
         # This noninteractive backend never grants server-initiated approval or tool requests.
         if "method" in message:
             raise _ProtocolError(f"Unexpected server request: {message['method']}")
@@ -139,7 +139,7 @@ class _Turn:
                 raise _ProtocolError
             self.session_id = sid
             if self.report:
-                self.report(sid)
+                await self.report(sid)
             self.pending = 3
             self.turn_submitted = True
             self.send("turn/start", {"threadId": sid, **self.turn})
@@ -149,19 +149,19 @@ class _Turn:
                 raise _ProtocolError
             self.pending = 0
 
-    def event(self, method: str, params: dict) -> None:
+    async def event(self, method: str, params: dict) -> None:
         if not isinstance(params, dict) or params["threadId"] != self.session_id:
             return
         if method == "item/completed":
             if params["turnId"] == self.turn_id:
                 if self.record:
-                    self.record(params["threadId"], {"method": method, "params": params})
+                    await self.record(params["threadId"], {"method": method, "params": params})
                 text = _extract_answer(params["item"])
                 if text is not None:
                     self.answer = text
         elif params["turn"]["id"] == self.turn_id:
             if self.record:
-                self.record(params["threadId"], {"method": method, "params": params})
+                await self.record(params["threadId"], {"method": method, "params": params})
             turn = params["turn"]
             if turn["status"] != "completed":
                 raise _ProtocolError(_turn_error_detail(turn))
@@ -191,8 +191,8 @@ async def run_app_server(
     model: str | None,
     timeout: float,
     max_output_bytes: int,
-    on_session_started: Callable[[str], None] | None,
-    record: Callable[[str, dict], None] | None = None,
+    on_session_started: Callable[[str], Awaitable[None]] | None,
+    record: Callable[[str, dict], Awaitable[None]] | None = None,
 ) -> CodingExecutionResult:
     """Execute one turn over stdio, retrying once only when startup fails before turn/start."""
     secret_values = tuple(secrets)

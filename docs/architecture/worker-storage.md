@@ -18,13 +18,17 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 ## Codex 的标准历史
 
-执行时，[Codex 适配器](../../app/worker/agents/codex/__init__.py)按当前分配固定 Flow 和 Attempt，顺序处理匹配的完成通知。[转换器](../../app/worker/agents/codex/converter.py)也接受原生 rollout，沿用原生会话检查和脱敏规则。文件输入只用于历史损坏后的恢复，由调用方按已确认的轮次分批提供原始 WorkspaceBinding 和 Attempt ID。执行、重连和控制台查询均不会自动导入。实时和文件输入统一在 `CodexHistory.response` 过滤私有记录并应用本次执行的脱敏凭据。实时事件与原生偏移使用不同的来源键。恢复时先向空会话导入，调用方核实覆盖范围和归属后，通过 `activate_recovery` 显式启用。此后只接受新的实时事件。
+执行时，[Codex 适配器](../../app/worker/agents/codex/__init__.py)按当前分配固定 Flow 和 Attempt，顺序处理匹配的完成通知。[转换器](../../app/worker/agents/codex/converter.py)也接受原生 rollout，沿用原生会话检查和脱敏规则。文件输入只用于历史损坏后的恢复，由调用方一次提供各轮的原始 WorkspaceBinding 和 Attempt ID。执行、重连和控制台查询均不会自动导入。实时和文件输入统一在 `CodexHistory.response` 过滤私有记录并应用本次执行的脱敏凭据。实时事件与原生偏移使用不同的来源键。通过 `async with store.recording(session_id, binding, attempt_id) as writer` 固定本轮归属，调用 `await writer.append(items)` 追加实时事件。新会话另传 `new=True`。显式重建使用 `HistoryRecovery.recover`，成功后续办从新历史末尾追加。
 
-[记录器](../../app/worker/agents/recording.py)只向[文件服务](../../app/worker/transfer.py)申请本地句柄。正文用 `attachment:0` 等条目内引用，避开原文已有的标记。同一条目中，句柄和展示名均相同的引用共用标记。指向同一文件的不同别名各自保留文件名和媒体类型。私有句柄保存在关联表中。[历史存储](../../app/worker/state/history.py)在同一短事务内追加正文和附件关联。分配过期或本地校验失败时保留原文，写入失败则回滚该批并停止本次记录。写入、执行收尾、SQLite 分页和离线 JSONL 导出均无需控制端登记。
+[写入器](../../app/worker/agents/recording.py)只向[文件服务](../../app/worker/transfer.py)申请本地句柄。正文用 `attachment:0` 等条目内引用，避开原文已有的标记。同一条目中，句柄和展示名均相同的引用共用标记。指向同一文件的不同别名各自保留文件名和媒体类型。私有句柄保存在关联表中。[历史存储](../../app/worker/state/history.py)在同一短事务内追加正文和附件关联。分配过期或本地校验失败时保留原文，写入失败则回滚该批并停止本次记录。写入、执行收尾、SQLite 分页和离线 JSONL 导出均无需控制端登记。
 
-新建 Codex 线程时，Worker 在报告会话 ID 前写入 `kv` 的 `history/recorded/<session_id>`，初始序号为 0。新建和续办已录制的会话时，在提交 `turn/start` 前同步写入该存储实例的 `/active` 标记。当前实例能读取已提交的记录，重启后残留标记表示录制中断。只有收到 `turn/completed` 并写完队列才清除标记。后续提交在条目事务中更新末尾序号。记录器捕获写入失败时将已启用的会话标为 `failed`。读取检测到失败标记、末尾序号不符或页内序号缺失时返回 `history_unavailable`。无标记的旧会话即使续办产生了 SQLite 记录也继续使用原生文件，避免仅展示续办部分。
+[HistoryStore](../../app/worker/agents/recording.py) 只在 `kv` 中保留 `history/recorded/<session_id>` 来源标记。新建 Codex 会话时，驱动等待后台线程完成首次写入，再报告会话 ID 并提交执行。续办不写标记。已标记的会话始终读 SQLite，忽略旧的失败值和遗留的 `/active`。序号从已提交条目取得。写入中断后已提交部分仍然可读，未提交的尾部可能丢失。检测到提交记录之间缺行时报告 `history_unavailable`。旧会话即使有续办后缀，也继续读原生文件。
 
-[WorkerRuntime.read_history](../../app/worker/runtime.py) 统一处理控制台和只读查询，由配置的 CodexAgent 选择数据源。读取时按当前凭据重新脱敏正文和附件名。新会话在同一 SQLite 快照中读取条目和附件，按最终展示 ID 控制页大小。关闭事务后，在线展示才按句柄去重登记。仅替换当前条目中有关联的标记，登记失败时下次读取重试。只读请求不登记附件，隐藏工具内容和文件链接。Amp、Agy 和协议 v68 保持原样。
+执行和显式恢复共用 Worker 根目录下的会话文件锁。写入器跨批次持锁，直到队列和在途写入处理完毕。退出后写入器拒绝追加。SQLite 写事务只覆盖单批，其他会话可在批次间写入。会话锁随描述符关闭而释放，锁文件存在本身不表示正在执行。调用方必须确认原生文件完整可信并核实原始归属。恢复期间同一会话的续办在启动 App Server 前被拒绝。恢复只开放 `HistoryRecovery.recover`，调用方无法直接提交暂存批次。Worker 在私有 `files/` 目录下创建临时库，按顺序处理所有批次。读到原生文件末尾且会话、偏移顺序和每轮条目数量通过校验后，才允许替换。临时库必须覆盖目标会话所有已知的 Flow 和 Attempt 组合。在同一事务中替换该会话的条目、附件关联及来源标记，提交前复核文件身份和修改时间。失败保留旧历史，未关联媒体随工作区换代清理。重建会删除原生文件中没有的旧记录，控制端已归档的活动不会自动改写。跨重建的 JSONL 导出若还需读取下一批，会报错，调用方应从头重试。
+
+导入键采用 `file:<offset>`，会话 ID 由数据库主键提供。旧的 `file:<digest>:<offset>` 继续可读，导出保留原键。原生游标仍校验文件身份。实时来源键仍用于事件重放去重。
+
+[WorkerRuntime.read_history](../../app/worker/runtime.py) 统一处理控制台和只读查询，由配置的 CodexAgent 选择数据源。读取时按当前凭据重新脱敏正文和附件名。时间戳和工具名脱敏后超长时显示为 `[REDACTED]`。工具调用 ID 含敏感信息、已有脱敏占位符或长度超限时清空配对键，只保留 `tool_call` 或 `tool_result` 摘要，省略参数、结果及附件。返回前校验公开页的字段和字节预算，失败时报告 `history_unreadable`。新会话在同一 SQLite 快照中读取条目和附件，按最终展示 ID 控制页大小。关闭事务后，在线展示才按句柄去重登记。仅替换当前条目中有关联的标记，登记失败时下次读取重试。只读请求不登记附件，隐藏工具内容和文件链接。Amp、Agy 和协议 v68 保持原样。
 
 普通附件直接引用工作区原件。原地修改后可下载最新内容，删除或文件身份变化后返回 404。内嵌图片、音频和生成图片在 `artifacts/<workspace>/<generation>/` 内按内容去重。文件服务从 Worker 根目录逐级打开目录，使用同一目录描述符写入临时文件、发布和验证内容。该目录禁止通过正文路径注册。登记与下载均在工作区锁内校验绑定。工作区重新分配后旧链接失效，换代初始化时清除上一代媒体，即使磁盘用量低于回收阈值也会清除。历史正文和附件关联继续保留。
 

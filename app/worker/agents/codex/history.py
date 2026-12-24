@@ -17,11 +17,14 @@ from typing import BinaryIO
 import ijson
 
 from app.contracts.conversation import (
+    MAX_HISTORY_TIMESTAMP,
+    MAX_HISTORY_TOOL_FIELD,
     ConversationContent,
     ConversationFailure,
     HistoryItem,
     HistoryPage,
     HistoryQuery,
+    native_history_id,
 )
 from app.contracts.files import MAX_FILE_BASE64, MAX_FILE_BYTES, FileFailure
 from app.contracts.input_images import decode_image
@@ -39,7 +42,11 @@ from app.worker.agents.history_file import (
     check_boundary,
     masked_message,
     open_history_file,
+    redact_history_field,
+    tool_summary,
+    unsafe_call_id,
 )
+from app.worker.state.history import import_key
 from app.worker.transfer import InlineMedia, save_history_file
 from app.worker.workspace.credentials import credential_values, redact_agent_text
 
@@ -310,13 +317,15 @@ class CodexHistory:
             with self._rollouts.reader(), open_history_file(self._rollouts.root, path) as file:
                 identity = self._seek_history(file, query)
                 page = self._read_page(file, query, identity)
-            prefix = hashlib.sha256(identity.encode()).hexdigest()
+                query = HistoryQuery(session_id=session_id, cursor=page.next_cursor)
+                # A live query can wait for the last newline. A replacement must reach EOF.
+                if not page.has_more and query.position[0] != os.fstat(file.fileno()).st_size:
+                    raise ConversationFailure("history_unavailable")
             for item in page.items:
-                item.id = f"file:{prefix}:{item.id.rsplit(':', 1)[-1]}"
+                item.id = import_key(int(item.id.rsplit(":", 1)[-1]))
                 yield item
             if not page.has_more:
                 return
-            query = HistoryQuery(session_id=session_id, cursor=page.next_cursor)
 
     def _read(self, query: HistoryQuery) -> HistoryPage:
         """Locate the source, validate its position, and read one bounded page."""
@@ -365,7 +374,7 @@ class CodexHistory:
                 accepted = item is None or page.try_append(item)
             except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
                 # The JSONL boundary and JSON are valid, but this record has an unfamiliar shape.
-                accepted = page.try_append(masked_message(f"{query.session_id}:{scan.offset}"))
+                accepted = page.try_append(masked_message(native_history_id(query.session_id, scan.offset)))
             if not accepted:
                 return page.finish(scan.offset, identity, has_more=True)
         return page.finish(scan.offset, identity, has_more=scan.has_more)
@@ -400,7 +409,7 @@ class CodexHistory:
         value = row.get("timestamp")
         if not isinstance(value, str):
             return None
-        return redact_agent_text(value, (*credential_values(os.environ), *self._secrets))
+        return redact_history_field(value, (*credential_values(os.environ), *self._secrets), MAX_HISTORY_TIMESTAMP)
 
     def _item(self, row: dict, session_id: str, offset: int, file: BinaryIO) -> HistoryItem | None:
         if row.get("type") == "compacted":
@@ -426,13 +435,13 @@ class CodexHistory:
                 if counts:
                     matched = payload.get("compaction_response_id") and payload["compaction_response_id"] == record.get("response_id")
                     body += ("本次压缩调用：" if matched else "最近一次用量：") + " · ".join(counts) + " tokens。"
-            return HistoryItem(id=f"{session_id}:{offset}", timestamp=self._timestamp(row), role="system",
+            return HistoryItem(id=native_history_id(session_id, offset), timestamp=self._timestamp(row), role="system",
                                kind="message", content=ConversationContent(text=body))
         if row.get("type") in _METADATA_ROWS:
             return None
         if row.get("type") != "response_item":
-            return masked_message(f"{session_id}:{offset}", self._timestamp(row))
-        return self.response(row, f"{session_id}:{offset}")
+            return masked_message(native_history_id(session_id, offset), self._timestamp(row))
+        return self.response(row, native_history_id(session_id, offset))
 
     def response(self, row: dict, item_id: str) -> HistoryItem | None:
         """Apply the same display and redaction rules to native and adapted response items."""
@@ -454,8 +463,13 @@ class CodexHistory:
 
         timestamp = self._timestamp(row)
         data: dict[str, object] = {"id": item_id, "timestamp": timestamp}
-        identifier = _call_id(payload)
-        call_id = text(identifier) if identifier else None
+        call_id = _call_id(payload)
+        if unsafe_call_id(call_id, secrets):
+            if kind in {"function_call_output", "custom_tool_call_output", "tool_search_output"}:
+                return tool_summary(item_id, timestamp, result=True)
+            if kind in {"function_call", "custom_tool_call", "local_shell_call", "web_search_call",
+                        "tool_search_call", "image_generation_call"}:
+                return tool_summary(item_id, timestamp, result=False)
 
         if kind == "contextCompaction":
             return HistoryItem(id=item_id, timestamp=timestamp, role="system", kind="message",
@@ -478,10 +492,13 @@ class CodexHistory:
             if files:
                 return LocalFileItem.model_validate({**data, "file_spans": files})
         elif kind in {"function_call", "custom_tool_call"}:
-            content = ConversationContent(name=text(payload["name"]), arguments=text(
+            if not isinstance(payload["name"], str) or not isinstance(payload["call_id"], str):
+                raise TypeError("non-text tool metadata")
+            tool_name = redact_history_field(payload["name"], secrets, MAX_HISTORY_TOOL_FIELD)
+            content = ConversationContent(name=tool_name, arguments=text(
                 payload["arguments"] if kind == "function_call" else payload["input"],
             ))
-            data.update(role="assistant", kind="tool_call", call_id=text(payload["call_id"]), content=content)
+            data.update(role="assistant", kind="tool_call", call_id=call_id, content=content)
         elif kind in {"function_call_output", "custom_tool_call_output"}:
             output = payload["output"]
             spans: dict[tuple[int, int], Path | InlineMedia] = {}

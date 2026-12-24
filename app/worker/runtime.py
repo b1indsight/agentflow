@@ -16,7 +16,7 @@ from tempfile import TemporaryDirectory
 from typing import IO, Protocol, cast
 
 from loguru import logger
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -85,9 +85,13 @@ from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.amp.archive import AmpThreadArchives
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
-from app.worker.agents.history_links import link_history, publish_recorded_page
+from app.worker.agents.history_links import (
+    MAX_LINKED_PAGE_BYTES,
+    link_history,
+    publish_recorded_page,
+)
 from app.worker.agents.model_catalog import CatalogUnavailable
-from app.worker.agents.recording import HistoryRecorder, RecordedHistoryPage
+from app.worker.agents.recording import HistoryStore, RecordedHistoryPage
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
@@ -95,7 +99,6 @@ from app.worker.health import HealthFile
 from app.worker.permissions import FULL_ACCESS
 from app.worker.state.database import WORKER_ID, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
-from app.worker.state.history import HistoryStore
 from app.worker.transfer import WorkerFileService, WorkspaceAccess
 from app.worker.transport.business import WorkerBusinessCallbacks
 from app.worker.transport.inference import InferenceProtocolError, WorkerInferenceCallbacks
@@ -236,9 +239,9 @@ class WorkerRuntime:
         return WorkerFileService(self.settings.worker_root, lambda: self.workspaces)
 
     @cached_property
-    def history_recorder(self) -> HistoryRecorder:
+    def history_store(self) -> HistoryStore:
         """Share attachment registration and the local history store across coding turns and imports."""
-        return HistoryRecorder(HistoryStore(self.settings.worker_root), self.files)
+        return HistoryStore(self.settings.worker_root, self.files)
 
     async def read_console_file(self, backend: str, source: dict[str, JsonValue]) -> bytes:
         agent = self._agents.get(backend)
@@ -277,7 +280,7 @@ class WorkerRuntime:
                             permissions=FULL_ACCESS, timeout=self.settings.agy_run_timeout_seconds),
             "codex": CodexAgent(trusted_host=self.settings.trusted_host_execution,
                                 permissions=FULL_ACCESS,
-                                recorder=self.history_recorder,
+                                history_store=self.history_store,
                                 history_files=self.settings.worker_root / "history-files",
                                 timeout=self.settings.codex_run_timeout_seconds),
             "amp": AmpCodingAgent(trusted_host=self.settings.trusted_host_execution,
@@ -440,11 +443,20 @@ class WorkerRuntime:
                     ))
                 if item.call_id:
                     item.call_id = hashlib.sha256(item.call_id.encode()).hexdigest()
+        elif isinstance(page, RecordedHistoryPage):
+            page = await publish_recorded_page(page, page.attachments, self._publish_history_handle, deadline=deadline)
+        else:
+            page = await self._publish_history(page, backend, query.session_id, deadline)
+        if backend != "codex":
             return page
-
-        if isinstance(page, RecordedHistoryPage):
-            return await publish_recorded_page(page, page.attachments, self._publish_history_handle, deadline=deadline)
-        return await self._publish_history(page, backend, query.session_id, deadline)
+        # Revalidate mutable projections after publication and strip all worker-only metadata.
+        try:
+            result = HistoryPage.model_validate(page.model_dump())
+        except ValidationError as error:
+            raise ConversationFailure("history_unreadable") from error
+        if sum(len(item.model_dump_json().encode()) for item in result.items) > MAX_LINKED_PAGE_BYTES:
+            raise ConversationFailure("history_unreadable")
+        return result
 
     def inference_capability(self) -> InferenceCapability | None:
         """Describe the authorized backend; actual execution checks native prerequisites."""

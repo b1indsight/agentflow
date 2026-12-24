@@ -408,6 +408,10 @@ class CodingExecutionResult:
     retry_after_seconds: float | None = None
 
 
+class SessionBusy(RuntimeError):
+    """The original session is occupied. No prompt was submitted."""
+
+
 class SessionUnavailable(RuntimeError):
     """Adapter proved resume was rejected before any model or tool execution."""
 

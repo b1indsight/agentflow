@@ -22,7 +22,7 @@ from app.worker.agents.codex import CodexAgent, app_server
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.state.execution import ExecutionState
-from app.worker.state.history import HistoryStore
+from app.worker.state.history import HistoryDatabase
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_conversation_history import SESSION
 from tests.test_file_links import connected_files
@@ -209,8 +209,8 @@ async def test_app_server_rejects_post_submit_failures_without_retrying(server, 
         receive = app_server._Turn.receive
         watchdog = cli_process.wait_for_inactivity
 
-        def observe(rpc, chunk):
-            receive(rpc, chunk)
+        async def observe(rpc, chunk):
+            await receive(rpc, chunk)
             if rpc.turn_id:
                 submitted.set()
 
@@ -374,7 +374,7 @@ async def test_history_saved_before_turn_end_and_published_on_read(server, serve
     # Only an online reader should contact the controller, even if publication fails.
     monkeypatch.setenv("CASE", "history")
     root, _ = managed_seed(tmp_path)
-    store = HistoryStore(root)
+    store = HistoryDatabase(root)
     async with connected_files(server_runtime, root) as (worker, runtime, http, _):
         publish = AsyncMock(wraps=worker._publish_handle)
         monkeypatch.setattr(worker, "_publish_handle", publish)
@@ -384,7 +384,7 @@ async def test_history_saved_before_turn_end_and_published_on_read(server, serve
         report.parent.mkdir(parents=True)
         report.write_bytes(b"v1")
         report.with_name("code.txt").write_bytes(b"private")
-        agent = CodexAgent(trusted_host=True, recorder=worker.history_recorder, history_files=root / "history-files")
+        agent = CodexAgent(trusted_host=True, history_store=worker.history_store, history_files=root / "history-files")
         run = asyncio.create_task(agent.start("task", workspace, context=CodingExecutionContext(history_owner=(binding, 101))))
         try:
             await wait_until(lambda: bool(store.page(SESSION, 0, 1)) or run.done())

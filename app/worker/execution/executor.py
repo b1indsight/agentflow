@@ -33,6 +33,7 @@ from app.domain.models import (
     CodingExecutionResult,
     CodingOutput,
     PushCapability,
+    SessionBusy,
     SessionUnavailable,
     VcsKind,
     utcnow,
@@ -417,6 +418,12 @@ class WorkerExecutor:
                         )
                     except SessionUnavailable:
                         return self._session_unavailable(session_id)
+        except SessionBusy:
+            return CodingResult(
+                session_id=run.session_id if run else task.resume_session_id,
+                last_message="Session busy. Retry when history recovery completes.",
+                exit_code=1, failure_stage="execution", failure_detail="session busy",
+            )
         except VcsVerificationError as error:
             return _vcs_failure(
                 run.session_id if run else None, run.last_message if run else "", error.stage, str(error),
