@@ -1,8 +1,8 @@
-# Worker 按会话追加 Codex 标准历史
+# Worker 按 Attempt 存储 Codex 标准历史
 
 ## 目标
 
-Codex 执行期间，Worker 将已完成的历史条目转换成现有 [HistoryItem](../../app/contracts/conversation.py#L74)，把正文、本地附件引用和 Flow、Attempt 归属追加到 `worker.sqlite3`。写入、执行收尾和离线导出均不请求控制端。只有在线读取需要展示附件时才登记文件，在返回副本中替换为公开链接。正常执行只追加。仅在显式修复时，允许以可信原生文件为准，完整替换指定会话的标准历史。普通附件直接引用工作区原件，内嵌图片和音频按工作区代次保存。原件被清理或原分配失效后，相关链接不可用。JSONL 按需导出，不维护第二份历史。实时转换器只处理 stdout 通知，恢复服务直接读取原生 rollout JSONL。Codex 的正常查询统一由 HistoryStore 提供数据，保留原生会话文件、续办、旧会话兼容和现有 Worker 协议。控制端在会话列表中区分历史缺失和 Worker 离线。会话查询用纯数据模型 `ConversationPage` 包装 Worker 返回的 `HistoryPage`，整页共用一份会话归属。
+Codex 执行期间，Worker 将已完成的历史条目转换成现有 [HistoryItem](../../app/contracts/conversation.py#L74)，把正文、本地附件引用和 Flow、Attempt 归属追加到 `worker.sqlite3`。条目表和附件表均按 Flow、Attempt 和序号定位，不存 `session_id` 列。写入、执行收尾和离线导出均不请求控制端。只有在线读取需要展示附件时才登记文件，在返回副本中替换为公开链接。正常执行只追加。仅在显式修复时，允许以可信原生文件为准，完整替换指定会话的标准历史。普通附件直接引用工作区原件，内嵌图片和音频按工作区代次保存。原件被清理或原分配失效后，相关链接不可用。JSONL 按需导出，不维护第二份历史。实时转换器只处理 stdout 通知，恢复服务直接读取原生 rollout JSONL。Codex 的正常查询统一由 HistoryStore 提供数据，保留原生会话文件、续办、旧会话兼容和现有 Worker 协议。控制端在会话列表中区分历史缺失和 Worker 离线。会话查询用纯数据模型 `ConversationPage` 包装 Worker 返回的 `HistoryPage`，整页共用一份会话归属。
 
 ## 方案
 
@@ -19,7 +19,7 @@ event = {"method": "item/completed", "params": {
 async with store.recording(sid, binding, 101, new=True) as writer:
     await writer.append(converter.convert(sid, event))
     registration.assert_not_called()
-    assert [seq for seq, _ in store.page_attempt(42, 101, sid, after_seq=0, limit=10)] == [1]
+    assert [seq for seq, _ in store.page_attempt(42, 101, after_seq=0, limit=10)] == [1]
     first, = store.export_jsonl(sid)
     message = HistoryItem.model_validate_json(first)
     assert message.content.text == "见 [报告](attachment:0)"
@@ -48,7 +48,9 @@ assert next(store.export_jsonl(sid)) == first
 - 为升级前的旧会话准备两轮原生历史，仅在 SQLite 保存续办的一轮。无游标查询仍能看到完整的原生历史。恢复切换前，旧原生游标按原文件位置续读。缺失原文件时不能把仅有的后缀当作完整会话。无可靠归属时查询不写入任何记录。
 - 对同一新会话分别验证在线查询和跨 Flow 只读查询。只读响应不登记附件，不泄露下载能力、工具原文、凭据或本地句柄。Amp 和 Agy 使用原有读取与游标逻辑。
 - 在实时示例中再完成一条消息。重新导出的首行与首次一致，共两行，每行独立通过模型校验。即使 turn 汇总再次包含两条消息，也只保存两条。续办同一会话继续追加，其他会话单独存储。
-- Flow 42 在 Attempt 101 写入上述两条消息后，用 Attempt 102 续办同一会话并写入第三条。按会话读取返回序号 1、2、3。按 Flow 42 和 Attempt 102 在该会话内分页只返回序号 3，换成 Flow 43 则为空。用 `EXPLAIN QUERY PLAN` 确认按 Attempt 分页命中联合索引，无需额外排序。
+- Flow 42 在 Attempt 101 写入上述两条消息后，用 Attempt 102 续办同一会话并写入第三条。按会话读取返回序号 1、2、3。按 Flow 42 和 Attempt 102 分页只返回序号 3，换成 Flow 43 则为空。用 `EXPLAIN QUERY PLAN` 确认按 Attempt 分页命中联合索引，无需额外排序。
+- 从旧版 SQLite 升级，检查两张历史表的列和索引均无 `session_id`，外键检查通过。用同一会话跨两轮、同一 Flow 下另一会话、空会话和未切换来源的旧会话验证迁移。升级前后的条目顺序、公开 ID、附件对应关系、游标和导出一致。模拟迁移中断后重试，不能丢失旧记录或重复导入。
+- 新建和续办都只创建一个绑定当前 Attempt 的写入器。暂停写入时，当前 stdout 读取等待，其他任务仍可执行。写入失败后继续处理最终回答，取消和异常退出后可以再次打开同一会话。
 - 普通命令的调用和结果按顺序生成 `tool_call`、`tool_result`，共享有效的 `call_id`。不因正文相同合并独立消息。分析内容、凭据、原始协议包和本地附件定位字段不能进入标准条目。
 - 独立验证换代场景。保留报告，让另一个 Flow 接管原槽位，在相同路径放入新报告。旧链接返回 404，即使原文件仍在也不可下载。导入旧 rollout 时仍可记录正文，不能登记新工作区的同名文件。仅替换文件身份时，旧链接也不能返回替换后的内容。
 - 同一代次中两条消息使用同一张内嵌图片，另有一段音频。只保存两个媒体文件，三处引用保留名称、类型和顺序。重启 Worker 后原分配仍有效时可下载。同代续办不清理媒体。换代后旧媒体链接立即失效，清理旧代次目录时不影响新代次的同内容媒体。导出和 SQLite 分页不读取附件字节，不包含内嵌媒体的 Base64。
@@ -78,7 +80,7 @@ assert page.model_dump(mode="json") == third.json()
 
 以下五项按顺序实施。每项先复现对应故障，完成后检查正常路径、失败路径和相邻调用方，确认通过再进入下一项。
 
-1. **来源标记和事务**。新建会话写入来源标记后才报告会话，续办不写录制标记。让其他连接持有 SQLite 写锁，确认 Worker 仍能响应请求，取消后不提交执行。模拟前 100 条已提交、第 101 条仍在队列时进程退出。重启后读到前 100 条，未提交的第 101 条可能丢失。单批事务失败不能隐藏此前成功提交的条目。
+1. **来源标记和事务**。新建会话写入来源标记后才报告会话，续办不写录制标记。让其他连接持有 SQLite 写锁，确认 Worker 仍能响应请求，取消后不提交执行。模拟前 100 条已提交、第 101 条仍在写入时进程退出。重启后读到前 100 条，未提交的第 101 条可能丢失。单批事务失败不能隐藏此前成功提交的条目。
 2. **转换和来源选择**。直接调用适配器、通过 Worker 查询及跨 Flow 只读查询，应选择同一来源。替换适配器验证其过滤规则仍生效。核对旧会话、仅有续办后缀、原生文件缺失、无效游标和已录制空会话。再用两个会话验证第一段已存历史缺行时能看到缺口并继续读取第二段，末段缺行时仍可重试。
 3. **完整重建**。先验证下面的最小场景，再验证失败回滚。原生文件会话不符、读取期间被替换、末行不完整、解析失败、归属缺失或数据库提交失败时，旧条目、附件关联和读取来源保持不变。失败后从头重试。执行和重建不能同时操作同一会话，其他会话可继续执行。
 4. **记录身份**。同一文件重复重建不会追加重复记录。导入条目按原生偏移定位，首条偏移为 84 时来源键为 `file:84`。校验重建前的游标失效，重建后从头读取，续办时只在新历史末尾追加。普通执行中，时间戳相同的 12 条实时记录按数字序号归档。
@@ -117,7 +119,7 @@ class HistoryStore:
                   new: bool = False) -> AsyncContextManager["HistoryStore"]: ...
     async def append(self, items: Iterable[HistoryItem]) -> None: ...
     def page(self, session_id: str, after_seq: int, limit: int) -> list[tuple[int, HistoryItem]]: ...
-    def page_attempt(self, flow_id: int, attempt_id: int, session_id: str,
+    def page_attempt(self, flow_id: int, attempt_id: int,
                      after_seq: int, limit: int) -> list[tuple[int, HistoryItem]]: ...
     def export_jsonl(self, session_id: str) -> Iterator[bytes]: ...
 ```
@@ -134,13 +136,15 @@ class HistoryStore:
 
    | 表 | 数据与约束 |
    | --- | --- |
-   | 已有 `kv` | 仅保留 Codex 会话的来源标记。已标记读 SQLite，未标记读原生文件。旧会话续办不改变来源。 |
-   | `history_items` | 非空整数 `flow_id` 和 `attempt_id`、会话 ID、递增序号、稳定来源键、标准 HistoryItem JSON。主键为 `(session_id, seq)`，会话内来源键唯一。新增非唯一联合索引 `history_items_by_attempt (flow_id, attempt_id, session_id, seq)`。 |
-   | `history_attachments` | 按会话、条目序号和附件序号关联展示名、媒体类型、文件句柄和本地引用。复用现有 `link` 列，兼容旧记录的公开链接。 |
+   | 已有 `kv` | 保留来源标记，并单独记录每个会话对应的 Flow 和有序 Attempt 列表，供只传会话 ID 的读取、恢复和导出使用。已标记读 SQLite，未标记读原生文件。旧会话续办不改变来源。 |
+   | `history_items` | 主键为 `(flow_id, attempt_id, seq)`，另存稳定来源键和标准 HistoryItem JSON。主键索引支持按 Attempt 分页。每轮内来源键唯一，跨轮重放沿用第一次写入的归属。 |
+   | `history_attachments` | 以 `(flow_id, attempt_id, seq)` 引用条目，附加附件序号组成主键，关联展示名、媒体类型、文件句柄和本地引用。复用现有 `link` 列，兼容旧记录的公开链接。 |
    | 已有 `file_links` | 为历史句柄保存原始工作区绑定、来源种类和文件身份，避免不同代次复用句柄。旧句柄仍按原规则读取。 |
 
+   升级在一个事务中重建两张表。从旧条目的归属生成映射，按原会话和序号将附件关联到对应条目。保留原序号、来源标记和文件句柄。若同一 Flow 和 Attempt 已归属不同会话，停止迁移并保留原库，避免合并无关数据。新写入和恢复也检查归属。更新映射与写入记录在同一事务完成，旧会话新增映射不改变其读取来源。
+
 5. 重放已入库的来源键时保留原 Flow 和 Attempt 归属。Worker 在事务外完成本地文件校验并取得私有句柄，在短事务中一起追加正文和附件关联。正文使用条目内的 `attachment:0` 等引用，重复使用同一附件时复用序号。句柄和文件定位信息只保存在本地表中。实时记录用 turn、条目标识和输出类别区分，同一来源缺少标识时用稳定的源内位置区分，导入记录用会话内的 `file:<offset>` 定位。实时追加入口拒绝文件条目。只有显式重建能替换已存历史。写入失败时报告错误并停止本次记录，未关联的媒体随所属代次清理。
-6. 存储层按会话和序号升序读取 `after_seq` 之后的条目，从 0 开始请求第一页。`page_attempt` 同时匹配 Flow、Attempt 和会话，沿用会话序号。联合索引以 Flow 和 Attempt 开头，支持按 Flow 查找或进一步限定 Attempt，同一 Attempt 可包含多条历史。导出按同一顺序逐行返回 UTF-8 JSON，行尾为换行符。控制台与只读业务查询共用以下入口，不自动回填旧会话。实现时更新 [Worker 存储说明](../architecture/worker-storage.md) 和 [会话演练](../feature-walkthroughs/conversation.md)，链接覆盖上述行为的测试。
+6. 会话查询先用已有 `kv` 映射定位各轮，在同一快照中按序号升序读取 `after_seq` 之后的条目，从 0 开始请求第一页。`page_attempt` 只传 Flow 和 Attempt 归属，沿用跨轮连续的会话序号。联合索引以 Flow 和 Attempt 开头，支持按 Flow 查找或进一步限定 Attempt，同一 Attempt 可包含多条历史。导出按同一顺序逐行返回 UTF-8 JSON，行尾为换行符。控制台与只读业务查询共用以下入口，不自动回填旧会话。实现时更新 [Worker 存储说明](../architecture/worker-storage.md) 和 [会话演练](../feature-walkthroughs/conversation.md)，链接覆盖上述行为的测试。
 
 ### 控制端会话页
 
@@ -153,8 +157,8 @@ class HistoryStore:
 ### 统一读取与兼容
 
 - [WorkerRuntime.read_history](../../app/worker/runtime.py) 是唯一业务入口。移除独立的 `read_recorded_page`，沿用 [HistoryQuery 和 HistoryPage](../../app/contracts/conversation.py)。[业务消息处理](../../app/worker/transport/business.py) 和控制端继续使用当前协议。Amp、Agy 路由保持原样。
-1. [HistoryStore](../../app/worker/agents/history_store.py) 管理会话锁、来源标记和批次事务。`recording` 用原始绑定和 Attempt ID 创建独立的 `HistoryStore` 实例，只有此实例能在上下文内追加条目。共享实例不保存当前执行的归属。续办在启动 App Server 前进入，新会话在取得会话 ID 后、发送 `turn/start` 前进入。无录制归属的纯推理不创建写入器。写入器和恢复共用按会话互斥的内部文件锁，持有到队列排空和在途写入结束。去重和追加都使用写入器固定的会话和归属，移除可绕开锁的独立实时写入入口。新会话首次写入来源，重建成功时更新来源标记以作废旧游标。移除每轮 `/active`、内存录制令牌和失败标记写入，不再逐批更新末尾序号。升级时已标记会话沿用 SQLite，忽略旧的录制状态。序号从条目表取得。阻塞 I/O 移出事件循环。取消优先于后台任务返回的启动结果，禁止取消后发送 `turn/start`。
-2. [CodexAgent](../../app/worker/agents/codex/__init__.py) 将匹配的通知交给转换器，向存储层报告执行事实，按会话来源选择读取器。未标记旧会话仍读原生文件，由原生读取器独占原生游标格式校验。已录制会话只读已提交的标准历史，允许缺少未提交的尾部。检测到已提交序号之间有缺口时返回 `history_unavailable`。[控制端会话服务](../../app/controler/workers/conversation.py) 在还有后续会话时将该状态作为 `SessionHistory.status` 返回，标明未读完并给出下一会话游标。[控制台](../../app/controler/web/ConversationSources.tsx) 展示历史缺口。末会话保留原错误和重试行为。
+1. [HistoryStore](../../app/worker/agents/history_store.py) 管理会话锁、来源标记和批次事务。`recording` 用原始绑定和 Attempt ID 创建独立的 `HistoryStore` 实例，只有此实例能在上下文内追加条目。共享实例不保存当前执行的归属。续办在启动 App Server 前进入，新会话在取得会话 ID 后、发送 `turn/start` 前进入。无录制归属的纯推理不创建写入器。写入器和恢复共用按会话互斥的内部文件锁，持有到在途写入结束。追加使用写入器固定的 Flow 和 Attempt，去重时在同一会话的各轮中查找来源键，移除可绕开锁的独立实时写入入口。新会话首次写入来源，重建成功时更新来源标记以作废旧游标。移除每轮 `/active`、内存录制令牌和失败标记写入，不再逐批更新末尾序号。升级时已标记会话沿用 SQLite，忽略旧的录制状态。序号从条目表取得。阻塞 I/O 移出事件循环。取消优先于后台任务返回的启动结果，禁止取消后发送 `turn/start`。
+2. [CodexAgent](../../app/worker/agents/codex/__init__.py) 删除 `_recording()`。由 `_run()` 管理 `HistoryStore.recording()` 上下文，新会话收到 ID 后打开写入器，续办在进程启动前打开。`_Turn.event()` 等待异步回调直接执行 `await writer.append(converter.convert(sid, event))`，删除录制队列、后台消费者和排空逻辑。保留事件接收时间和未启用录制的执行路径。按会话来源选择读取器。未标记旧会话仍读原生文件，由原生读取器独占原生游标格式校验。已录制会话只读已提交的标准历史，允许缺少未提交的尾部。检测到已提交序号之间有缺口时返回 `history_unavailable`。[控制端会话服务](../../app/controler/workers/conversation.py) 在还有后续会话时将该状态作为 `SessionHistory.status` 返回，标明未读完并给出下一会话游标。[控制台](../../app/controler/web/ConversationSources.tsx) 展示历史缺口。末会话保留原错误和重试行为。
 3. [恢复入口](../../app/worker/agents/recording.py)只提供一次调用 `recover`。在会话互斥范围内打开一个可信文件，从头转换并确认完整读到文件末尾。成功后由 HistoryStore 在一个 SQLite 事务内替换该会话的条目、附件关联和来源标记。空会话、已有实时记录或仅存后缀均可重建。提交前出错或取消保留原数据。调用方不传迭代器、不手动分批或激活。恢复期间禁止同会话续办，未提交执行的请求不能被当成执行失败改写为纠错提示。重建后旧原生和 SQLite 游标返回 `cursor_invalid`，调用方从头读取。此次不做自动迁移、增量拼接或通用分页重构。
 4. [共享会话契约](../../app/contracts/conversation.py) 统一定义公开记录身份及归档排序键。实时记录保留 `<session_id>:recorded:<seq>`，相同时间按数字序号排列。导入记录沿用原生 `<session_id>:<offset>`。控制端仅使用契约提供的键并附加可信归属，无需解析 Worker ID。SQLite 序号继续用于分页。Worker 集中生成和解析导入键，正常读取兼容既有 `file:<digest>:<offset>`，显式重建后导出完整新内容。
 5. 两条来源共用读取时脱敏和最终字段校验。普通工具 ID 保持原有规则。若 ID 含凭据、脱敏改变了 ID 或 ID 超过 256 字符，保留原角色和类型，清空 `call_id`，用 `tool_call` 或 `tool_result` 作为固定正文摘要，省略原参数、结果和附件。已有不可辨认的 `[REDACTED]` 配对键同样处理。先脱敏，再限制字段长度并按公开 ID 控制页大小。Runtime 保留只读限制和惰性登记，返回前检查最终响应，校验失败转为 `history_unreadable`。更新[会话接口说明](../architecture/conversation-api.md)及存储说明和演练。
@@ -166,6 +170,9 @@ class HistoryStore:
 - 沿用 [协议 v68](../../app/contracts/protocol/queries.py#L58) 的 `server.file_register(file_id)`。[控制端](../../app/controler/workers/files.py#L82) 从认证连接取得 Worker 身份，[映射存储](../../app/persistence/console.py#L483) 按 Worker 和文件句柄复用公开链接。下载时继续校验原工作区绑定和文件身份。沿用现有附件登记协议和跨仓交付流程。
 
 ### 取舍
+
+- 控制端仍按会话查询，一个会话可以跨多个 Attempt。把会话与 Attempt 的对应关系集中在已有 `kv` 中，避免在每条记录和每个附件上重复保存会话 ID。只按 Flow 聚合会混入其他会话，直接删除归属映射则无法处理跨轮查询。
+- 直接等待写入省去队列和独立消费者。代价是本地附件处理和数据库写入期间，当前进程的 stdout 读取会暂停。需要验证慢写入、超时和取消时的进程清理。
 
 - 同时保留顶层和内层条目会重复传输正文。给每条记录补写会话字段会使返回值无法按 `HistoryItem` 直接校验，也会干扰字段筛选。统一使用嵌套页，代价是现有 HTTP 客户端需要迁移。
 
