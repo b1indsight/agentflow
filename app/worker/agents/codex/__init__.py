@@ -8,6 +8,7 @@ import sqlite3
 import tempfile
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from itertools import chain
 from pathlib import Path
 
@@ -26,8 +27,9 @@ from app.worker.agents.codex.history import CodexHistory
 from app.worker.agents.codex.rollout import CodexRollouts
 from app.worker.agents.codex.usage import read_usage
 from app.worker.agents.model_catalog import read_model_catalog
-from app.worker.agents.recording import HistoryRecorder
+from app.worker.agents.recording import HistoryRecorder, RecordedHistoryPage, recorded_page
 from app.worker.permissions import FULL_ACCESS, PermissionProfile
+from app.worker.state.database import ExecutionStateError
 from app.worker.transfer import WorkerFileService, resolve_session_file
 from app.worker.workspace.credentials import (
     agent_environment,
@@ -108,7 +110,15 @@ class CodexAgent(CliCodingAgent):
             return await asyncio.to_thread(read_usage, self._rollouts, session_id)
 
     def read_history(self, query: HistoryQuery) -> HistoryPage:
-        """Read native rollout history independently of coding authorization."""
+        """Select the authoritative session source for direct and broker reads alike."""
+        if self._recorder:
+            try:
+                recorded = recorded_page(self._recorder.store, query)
+            except (sqlite3.Error, ExecutionStateError, OSError, ValueError) as error:
+                raise ConversationFailure("history_unreadable") from error
+            if recorded is not None:
+                page, refs = recorded
+                return RecordedHistoryPage(**page.model_dump(), attachments=refs)
         return self._history.query(query)
 
     async def register_file(
@@ -143,8 +153,8 @@ class CodexAgent(CliCodingAgent):
 
     @asynccontextmanager
     async def _recording(
-        self, context: CodingExecutionContext | None, secrets: tuple[str, ...],
-    ) -> AsyncIterator[Callable[[str, dict], None] | None]:
+        self, context: CodingExecutionContext | None, secrets: tuple[str, ...], *, resume: bool = False,
+    ) -> AsyncIterator[Callable[[str, dict | None], None] | None]:
         """Drain completed events in order, including on cancellation, outside synchronous RPC reads."""
         recorder = self._recorder
         if not recorder or not context or not context.history_owner:
@@ -153,12 +163,33 @@ class CodexAgent(CliCodingAgent):
         binding, attempt_id = context.history_owner
         converter = CodexHistoryConverter(self._history, secrets)
         # run_cli_process already bounds the entire stdout stream per turn.
-        queue: asyncio.Queue[tuple[str, dict] | None] = asyncio.Queue()
+        queue: asyncio.Queue[dict | None] = asyncio.Queue()
+        sid: str | None = None
+        complete = False
+
+        def record(thread: str, event: dict | None) -> None:
+            nonlocal sid, complete
+            sid = thread
+            if event is None:
+                # The synchronous RPC driver submits turn/start immediately after this callback.
+                try:
+                    recorder.store.start_session(thread, resume=resume)
+                except ConversationFailure:
+                    if not resume:
+                        raise
+                    # A previous interruption leaves history unavailable until explicit repair.
+                    logger.warning("Resuming Flow {} with unavailable history", binding.flow_id)
+                if context.on_session_started:
+                    context.on_session_started(thread)
+                return
+            if event.get("method") == "turn/completed":
+                complete = True
+            queue.put_nowait(dict(event, received_at=datetime.now(UTC).isoformat()))
 
         async def consume() -> None:
             try:
-                while entry := await queue.get():
-                    sid, event = entry
+                while event := await queue.get():
+                    assert sid is not None
                     # A single RPC driver owns one thread. Coalesce ready notifications without
                     # delaying an isolated message until another event arrives.
                     events = [event]
@@ -168,18 +199,27 @@ class CodexAgent(CliCodingAgent):
                         if following is None:
                             finished = True
                             break
-                        events.append(following[1])
-                    items = chain.from_iterable(converter.convert(sid, message) for message in events)
+                        events.append(following)
+                    thread = sid
+                    items = chain.from_iterable(converter.convert(thread, message) for message in events)
                     await recorder.append(sid, items, binding=binding, attempt_id=attempt_id)
                     if finished:
                         break
+                if sid is not None:
+                    finish = recorder.store.finish_turn if complete else recorder.store.recording_failed
+                    await asyncio.to_thread(finish, sid)
             except (ConversationFailure, OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                if sid is not None:
+                    try:
+                        await asyncio.to_thread(recorder.store.recording_failed, sid)
+                    except (OSError, ValueError, RuntimeError, sqlite3.Error):
+                        logger.error("Could not persist history failure for Flow {}", binding.flow_id)
                 logger.error("Stopped recording Codex history for Flow {} Attempt {} ({})",
                              binding.flow_id, attempt_id, type(error).__name__)
 
         consumer = asyncio.create_task(consume())
         try:
-            yield lambda sid, event: queue.put_nowait((sid, event))
+            yield record
         finally:
             queue.put_nowait(None)
             # A stop during the drain must not cancel the task owning the pending writes.
@@ -226,7 +266,13 @@ class CodexAgent(CliCodingAgent):
             logger.info("codex run started: resume={} output_schema={}",
                         session_id is not None, output_schema is not None)
             secrets = credential_values(environment)
-            async with self._recording(context, secrets) as record:
+            async with self._recording(context, secrets, resume=session_id is not None) as record:
+                def started(sid: str) -> None:
+                    if record is not None:
+                        record(sid, None)
+                    elif context and context.on_session_started:
+                        context.on_session_started(sid)
+
                 return await run_app_server(
                     args,
                     cwd=cwd,
@@ -239,5 +285,5 @@ class CodexAgent(CliCodingAgent):
                     model=model,
                     timeout=self.timeout,
                     max_output_bytes=max_output_bytes,
-                    on_session_started=context.on_session_started if context else None,
+                    on_session_started=started,
                 )

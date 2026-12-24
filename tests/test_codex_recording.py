@@ -5,12 +5,18 @@ import base64
 import hashlib
 import sqlite3
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.contracts.conversation import HistoryItem, HistoryQuery
+from app.contracts.conversation import (
+    ConversationFailure,
+    ConversationItem,
+    HistoryItem,
+    HistoryQuery,
+)
 from app.contracts.files import FileFailure
+from app.controler.console.sync import ConsoleSynchronizer
 from app.domain.models import CodingExecutionContext
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.codex.converter import CodexHistoryConverter
@@ -216,6 +222,21 @@ async def test_link_budget_is_per_item_and_distinct_files_retain_identity(record
     assert len({row[1] for row in records}) == 20
 
 
+async def test_recording_failure_does_not_expose_an_empty_or_native_page(recording):
+    _, recorder, binding, _ = recording
+    observed = []
+    context = CodingExecutionContext(history_owner=(binding, 1), on_session_started=observed.append)
+    with transaction(recorder.store.root, write=True) as db:
+        db.execute("""CREATE TRIGGER interrupt_history BEFORE INSERT ON history_items
+                      BEGIN SELECT RAISE(ABORT, 'interrupted'); END""")
+    async with CodexAgent(recorder=recorder)._recording(context, ()) as send:
+        send(SESSION, None)
+        send(SESSION, event({"type": "agentMessage", "text": "lost"}))
+    assert observed == [SESSION]
+    with pytest.raises(ConversationFailure, match="history_unavailable"):
+        recorded_page(HistoryStore(recorder.store.root), HistoryQuery(session_id=SESSION))
+
+
 async def test_cancel_during_drain_waits_for_queued_records(recording, monkeypatch):
     # Shutdown may arrive between the last RPC notification and its slow database commit.
     _, recorder, binding, _ = recording
@@ -285,15 +306,17 @@ async def test_bare_paths_are_literal_and_access_is_recorded(recording):
 
 async def test_publication_after_restart_scopes_markers_and_deduplicates_handles(recording):
     converter, recorder, binding, pool = recording
+    recorder.store.start_session(SESSION)
     ((await pool.get(binding)).path / "report").write_text("ok")
     messages = ["[fake](attachment:0) [real](report)", "./report", "[fake](attachment:0)"]
     for i, text in enumerate(messages):
         items = converter.convert(SESSION, event({"type": "agentMessage", "id": str(i), "text": text}))
         await recorder.append(SESSION, items, binding=binding, attempt_id=1)
+    recorder.store.finish_turn(SESSION)
     store = HistoryStore(recorder.store.root)
     before = list(store.export_jsonl(SESSION))
     assert b"[real](attachment:1)" in before[0]
-    page, refs = recorded_page(store, HistoryQuery(session_id=SESSION), 0)
+    page, refs = recorded_page(store, HistoryQuery(session_id=SESSION))
     publish = AsyncMock(return_value="/api/files/report")
     linked = await publish_recorded_page(page, refs, publish, deadline=asyncio.get_running_loop().time() + 3)
     publish.assert_awaited_once_with(refs[0][0].handle)
@@ -304,8 +327,9 @@ async def test_publication_after_restart_scopes_markers_and_deduplicates_handles
     assert list(store.export_jsonl(SESSION)) == before
 
 
-async def test_aliases_keep_display_metadata_but_publish_one_handle(recording):
+async def test_aliases_keep_display_metadata_but_publish_one_handle(recording, monkeypatch):
     converter, recorder, binding, pool = recording
+    recorder.store.start_session(SESSION)
     workspace = (await pool.get(binding)).path
     (workspace / "report.txt").write_text("ok")
     (workspace / "alias.html").symlink_to("report.txt")
@@ -313,10 +337,15 @@ async def test_aliases_keep_display_metadata_but_publish_one_handle(recording):
     items = converter.convert(SESSION, event({"type": "agentMessage", "text": body}))
     await recorder.append(SESSION, items, binding=binding, attempt_id=1)
 
-    page, refs = recorded_page(recorder.store, HistoryQuery(session_id=SESSION), 0)
+    page, refs = recorded_page(recorder.store, HistoryQuery(session_id=SESSION))
     assert [(ref.name, ref.media_type) for ref in refs[0]] == [
         ("report.txt", "text/plain"), ("alias.html", "text/html"),
     ]
+    monkeypatch.setenv("AGENTFLOW_PUSH_TOKEN", "alias.html")
+    masked, attachments = recorded_page(recorder.store, HistoryQuery(session_id=SESSION))
+    safe = await publish_recorded_page(masked, attachments, AsyncMock(return_value="/api/files/report"),
+                                       deadline=asyncio.get_running_loop().time() + 3)
+    assert "alias.html" not in safe.items[0].content.text
     assert refs[0][0].handle == refs[0][1].handle
     publish = AsyncMock(return_value="/api/files/report")
     linked = await publish_recorded_page(page, refs, publish, deadline=asyncio.get_running_loop().time() + 3)
@@ -329,6 +358,7 @@ async def test_aliases_keep_display_metadata_but_publish_one_handle(recording):
 
 async def test_recorded_page_keeps_legacy_links_and_respects_page_boundary(recording):
     converter, recorder, binding, pool = recording
+    recorder.store.start_session(SESSION)
     legacy = "/api/files/" + "a" * 32 + "#name=report"
     body = f"[report]({legacy})"
     first = next(converter.convert(SESSION, event({"type": "agentMessage", "id": "old", "text": body})))
@@ -339,13 +369,12 @@ async def test_recorded_page_keeps_legacy_links_and_respects_page_boundary(recor
     items = converter.convert(SESSION, event({"type": "agentMessage", "id": "new", "text": "./report"}))
     await recorder.append(SESSION, items, binding=binding, attempt_id=2)
     query = HistoryQuery(session_id=SESSION, limit=1)
-    page, refs = recorded_page(store, query, 0)
+    page, refs = recorded_page(store, query)
     publish = AsyncMock()
     linked = await publish_recorded_page(page, refs, publish, deadline=asyncio.get_running_loop().time() + 3)
     publish.assert_not_called()
     assert linked.items[0].content.text == body and linked.has_more
-    after, _ = HistoryQuery(session_id=SESSION, cursor=linked.next_cursor).position
-    second, refs = recorded_page(store, query, after)
+    second, refs = recorded_page(store, HistoryQuery(session_id=SESSION, cursor=linked.next_cursor))
     assert not second.has_more and refs[0][0].link == "attachment:0"
 
 
@@ -414,3 +443,40 @@ async def test_generated_image_uses_generation_artifacts(recording, tmp_path, li
     assert [path.read_bytes() for path in directory.iterdir()] == [image]
     raw = b"".join(recorder.store.export_jsonl(SESSION))
     assert b"attachment:0" in raw and result.encode() not in raw
+
+
+async def test_interrupted_turn_is_unavailable_after_restart_and_drain(recording):
+    _, recorder, binding, _ = recording
+    agent = CodexAgent(recorder=recorder)
+    context = CodingExecutionContext(history_owner=(binding, 1))
+    query = HistoryQuery(session_id=SESSION)
+    async with agent._recording(context, ()) as send:
+        send(SESSION, None)
+        send(SESSION, event({"type": "agentMessage", "text": "partial"}))
+    assert recorder.store.page(SESSION, 0, 1)
+    with pytest.raises(ConversationFailure, match="history_unavailable"):
+        recorded_page(HistoryStore(recorder.store.root), query)
+
+
+async def test_recorded_order(recording):
+    _, recorder, binding, _ = recording
+    agent = CodexAgent(recorder=recorder)
+    for attempt in (1, 2):
+        context = CodingExecutionContext(history_owner=(binding, attempt))
+        async with agent._recording(context, (), resume=attempt == 2) as send:
+            send(SESSION, None)
+            with pytest.raises(ConversationFailure, match="history_unavailable"):
+                recorded_page(HistoryStore(recorder.store.root), HistoryQuery(session_id=SESSION))
+            for i in range(6):
+                send(SESSION, event({"type": "agentMessage", "id": f"{attempt}-{i}", "text": str(i)}))
+            send(SESSION, {"method": "turn/completed", "params": {"threadId": SESSION,
+                           "turn": {"id": "t", "status": "completed", "items": []}}})
+    page, _ = recorded_page(HistoryStore(recorder.store.root), HistoryQuery(session_id=SESSION))
+    assert len(page.items) == 12 and all(item.timestamp for item in page.items)
+    assert page.items[6].timestamp >= page.items[5].timestamp
+    observations = []
+    for item in page.items:
+        item.timestamp = page.items[0].timestamp
+        attributed = ConversationItem(**item.model_dump(), attempt_id=1, session_id=SESSION, session_generation=0)
+        observations.append(ConsoleSynchronizer._worker(attributed, Mock()))
+    assert sorted(observations, key=lambda row: (row.occurred_at, row.key)) == observations

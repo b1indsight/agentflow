@@ -99,7 +99,7 @@ Content-Type: application/json
 | 读完旧会话 | 收到 `Fixed`，`reached_end=true`，但 Flow 页的 `has_more=true`。 | 继续翻页。即使某页 `items` 为空，只要还有下一页也要推进游标。 |
 | 进入新会话 | 收到 `Follow-up`，标有新 Attempt、新 session 和代次；`has_more=false`。 | 保留页尾游标，下次从这里查追加的完整记录。不要据此判断任务已结束。 |
 
-[HTTP 入口](../../app/controler/http/api.py#L157)调用 `ConversationService.read(flow_id, cursor, limit)`。会话服务解析外层游标，选出本页的 Attempt，再调用绑定这一轮的 [HistoryWindows.read](../../app/controler/workers/history.py)。窗口找到原 Worker，向 [ConversationBroker](../../app/controler/workers/conversation.py) 提交本轮会话和原生游标。[Worker](../../app/worker/runtime.py) 返回一页后，[会话服务](../../app/controler/workers/conversation.py)标注归属。若本轮已读完且还有下一轮，下一次 GET 才切换 Attempt。
+[HTTP 入口](../../app/controler/http/api.py#L157)调用 `ConversationService.read(flow_id, cursor, limit)`。会话服务解析外层游标，选出本页的 Attempt，再调用绑定这一轮的 [HistoryWindows.read](../../app/controler/workers/history.py)。窗口找到原 Worker，向 [ConversationBroker](../../app/controler/workers/conversation.py) 提交本轮会话和 Worker 游标。[Worker](../../app/worker/runtime.py) 返回一页后，[会话服务](../../app/controler/workers/conversation.py)标注归属。若本轮已读完且还有下一轮，下一次 GET 才切换 Attempt。
 
 可用 [Agy 续读用例](../../tests/test_agy_history.py#L32) 验证同一行内的分页。让 `finish` 工具调用携带答复摘要，以 `limit=1` 连读两页，依次收到工具调用和助手答复。随后追加一条尚未写入换行的用户消息，沿第二页游标轮询，确认空页保留原位置。补齐换行后沿空页游标再读，新消息只出现一次。
 
@@ -157,11 +157,11 @@ uv run pytest -q -rs tests/test_conversation_proxy.py tests/test_conversation_e2
 
 ## 核对 Worker 留存的 Codex 历史
 
-1. 在 Codex 执行中输出指向当前工作区报告的 Markdown 链接。在本轮结束前，用 `HistoryStore(worker_root).page_attempt(flow_id, attempt_id, session_id, 0, 10)` 读取记录，确认正文含有 `attachment:0` 等本地引用，尚未请求控制端。调用 `await worker.read_recorded_page(session_id, after_seq=0, limit=10)`，确认返回副本中的报告链接可下载。模拟登记超时，再次读取时应能重试。原地修改报告，下载应返回最新内容。删除报告后原链接应返回 404。[实时记录与下载演练](../../tests/test_codex_app_server.py)
-2. 续办同一会话，按 Attempt 检索时只返回该轮内容，会话序号继续增长。调用 `export_jsonl(session_id)` 逐行读取标准记录，重复完成通知不会增加行数。离线导出的本地引用不能直接下载，在线读取前后的导出内容保持一致。控制台仍从原生会话分页。
+1. 在 Codex 执行中输出指向当前工作区报告的 Markdown 链接。在本轮结束前，用 `HistoryStore(worker_root).page_attempt(flow_id, attempt_id, session_id, 0, 10)` 读取记录，确认正文含有 `attachment:0` 等本地引用，尚未请求控制端。调用 `await worker.read_history(HistoryQuery(session_id=session_id, limit=10))`，确认返回副本中的报告链接可下载。模拟登记超时，再次读取时应能重试。原地修改报告，下载应返回最新内容。删除报告后原链接应返回 404。[实时记录与下载演练](../../tests/test_codex_app_server.py)
+2. 续办同一会话，按 Attempt 检索时只返回该轮内容，会话序号继续增长。调用 `export_jsonl(session_id)` 逐行读取标准记录，重复完成通知不会增加行数。离线导出的本地引用不能直接下载，在线读取前后的导出内容保持一致。在控制台查询新会话时无需原生文件。原样传回 `next_cursor` 继续读取。未标记旧会话仍按原生文件分页。
 3. 历史损坏需要重建时，可用 `CodexHistoryConverter.convert` 读取原生文件，向 `HistoryRecorder.append` 提供原始工作区绑定和 Attempt ID。工作区已换代时，原有正文仍会入库，新分配下的同名文件不会注册。末尾半行留到下次处理。同一代内相同媒体只存一份，换代后旧媒体目录被清除，旧链接失效。注册超时仍能读到正文。[导入、重放和回滚演练](../../tests/test_codex_recording.py)
 
-此接口供显式恢复使用。当前支持向空会话重建历史，不能把文件记录直接插入已有实时历史的缺口。同一文件复制后重放也可能产生重复条目。导入时使用该 Worker 的原始分配记录。以下示例假定整个文件属于同一轮，`secrets` 是该轮需脱敏的凭据。
+此接口供显式恢复使用。所有批次提交后，核实会话完整性和每轮归属，再调用 `recorder.store.activate_recovery(session_id)` 让新查询使用重建记录。当前支持向空会话重建历史，不能把文件记录直接插入已有实时历史的缺口。同一文件复制后重放也可能产生重复条目。导入时使用该 Worker 的原始分配记录。以下示例假定整个文件属于同一轮，`secrets` 是该轮需脱敏的凭据。
 
 ```python
 recorder = worker.history_recorder

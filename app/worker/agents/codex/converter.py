@@ -116,7 +116,7 @@ class CodexHistoryConverter:
                 key = json.dumps([turn_id, fingerprint, counts[fingerprint]])
             digest = hashlib.sha256(key.encode()).hexdigest()
             prefix = f"live:{digest}:"
-            timestamp = item.get("timestamp")
+            timestamp = item.get("timestamp") or source.get("received_at")
             completed = item.get("completedAtMs")
             if isinstance(completed, int) and 0 <= completed < 253402300800000:
                 instant = datetime.fromtimestamp(completed / 1000, UTC)

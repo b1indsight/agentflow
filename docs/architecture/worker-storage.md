@@ -18,11 +18,13 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 ## Codex 的标准历史
 
-执行时，[Codex 适配器](../../app/worker/agents/codex/__init__.py)按当前分配固定 Flow 和 Attempt，顺序处理匹配的完成通知。[转换器](../../app/worker/agents/codex/converter.py)也接受原生 rollout，沿用原生会话检查和脱敏规则。文件输入只用于历史损坏后的恢复，由调用方按已确认的轮次分批提供原始 WorkspaceBinding 和 Attempt ID。执行、重连和控制台查询均不会自动导入。实时和文件输入统一在 `CodexHistory.response` 过滤私有记录并应用本次执行的脱敏凭据。实时事件与原生偏移使用不同的来源键，同一个会话只能选一种来源。
+执行时，[Codex 适配器](../../app/worker/agents/codex/__init__.py)按当前分配固定 Flow 和 Attempt，顺序处理匹配的完成通知。[转换器](../../app/worker/agents/codex/converter.py)也接受原生 rollout，沿用原生会话检查和脱敏规则。文件输入只用于历史损坏后的恢复，由调用方按已确认的轮次分批提供原始 WorkspaceBinding 和 Attempt ID。执行、重连和控制台查询均不会自动导入。实时和文件输入统一在 `CodexHistory.response` 过滤私有记录并应用本次执行的脱敏凭据。实时事件与原生偏移使用不同的来源键。恢复时先向空会话导入，调用方核实覆盖范围和归属后，通过 `activate_recovery` 显式启用。此后只接受新的实时事件。
 
 [记录器](../../app/worker/agents/recording.py)只向[文件服务](../../app/worker/transfer.py)申请本地句柄。正文用 `attachment:0` 等条目内引用，避开原文已有的标记。同一条目中，句柄和展示名均相同的引用共用标记。指向同一文件的不同别名各自保留文件名和媒体类型。私有句柄保存在关联表中。[历史存储](../../app/worker/state/history.py)在同一短事务内追加正文和附件关联。分配过期或本地校验失败时保留原文，写入失败则回滚该批并停止本次记录。写入、执行收尾、SQLite 分页和离线 JSONL 导出均无需控制端登记。
 
-[WorkerRuntime.read_recorded_page](../../app/worker/runtime.py) 在同一快照中读取页面和关联，关闭事务后按页去重登记句柄。只有本条记录关联的标记才能在返回副本中替换成控制端链接。旧记录已保存的链接原样返回。登记失败时保留 Markdown 展示名，下次在线读取重试。控制台原生查询和只读查询沿用原有流程，协议保持 v68。
+新建 Codex 线程时，Worker 在报告会话 ID 前写入 `kv` 的 `history/recorded/<session_id>`，初始序号为 0。新建和续办已录制的会话时，在提交 `turn/start` 前同步写入该存储实例的 `/active` 标记。当前实例能读取已提交的记录，重启后残留标记表示录制中断。只有收到 `turn/completed` 并写完队列才清除标记。后续提交在条目事务中更新末尾序号。记录器捕获写入失败时将已启用的会话标为 `failed`。读取检测到失败标记、末尾序号不符或页内序号缺失时返回 `history_unavailable`。无标记的旧会话即使续办产生了 SQLite 记录也继续使用原生文件，避免仅展示续办部分。
+
+[WorkerRuntime.read_history](../../app/worker/runtime.py) 统一处理控制台和只读查询，由配置的 CodexAgent 选择数据源。读取时按当前凭据重新脱敏正文和附件名。新会话在同一 SQLite 快照中读取条目和附件，按最终展示 ID 控制页大小。关闭事务后，在线展示才按句柄去重登记。仅替换当前条目中有关联的标记，登记失败时下次读取重试。只读请求不登记附件，隐藏工具内容和文件链接。Amp、Agy 和协议 v68 保持原样。
 
 普通附件直接引用工作区原件。原地修改后可下载最新内容，删除或文件身份变化后返回 404。内嵌图片、音频和生成图片在 `artifacts/<workspace>/<generation>/` 内按内容去重。文件服务从 Worker 根目录逐级打开目录，使用同一目录描述符写入临时文件、发布和验证内容。该目录禁止通过正文路径注册。登记与下载均在工作区锁内校验绑定。工作区重新分配后旧链接失效，换代初始化时清除上一代媒体，即使磁盘用量低于回收阈值也会清除。历史正文和附件关联继续保留。
 
@@ -146,7 +148,7 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 | 工作区库存，每个仓库槽位一条，另有一个可选推理槽位 | `workspace/slot/<id>`、`workspace/inference` | 复用时核对仓库、相对路径、槽位 ID、代次和 Flow 绑定。控制端确认原执行停止并释放绑定后，新分配使用更高代次。[槽位与复用逻辑](../../app/worker/workspace/workspaces.py) |
 | 文件句柄，每个已注册的不同来源一个条目 | `file_links` 的一行 | 客户端用原句柄重新打开文件。worker 保存后端及其验证过的来源身份，跨 Job 保留，在原位置替换文件也不能让旧链接指向新文件。[注册与查询](../../app/worker/transfer.py) |
 | 技能版本和安装记录，每个推理槽位按仓库记录版本，每个仓库槽位按技能记录链接 | `kv` 中的版本和链接记录，磁盘上的技能快照和实际链接 | 复用固定版本、识别 worker 安装的链接、回收已无引用的快照。恢复时需要核对真实链接目标。[技能安装与回收](../../app/worker/workspace/skill.py) |
-| 会话历史，按后端和会话增长 | Amp 在 `amp-history/` 按会话保存 JSONL 和检查点；Codex 和 agy 查询读取原生会话文件，Codex 另存上述标准历史 | 用于续读对话、分页和识别记录缺口。Amp 的检查点含大小、代次和完整性。agy 还只读其 CLI 的 SQLite 库定位工作目录，该库由 CLI 管理。Bub 当前不支持历史查询。[Amp](../../app/worker/agents/amp/history.py) · [Codex](../../app/worker/agents/codex/history.py) · [agy](../../app/worker/agents/agy/history.py) · [Bub](../../app/worker/agents/bub/__init__.py) |
+| 会话历史，按后端和会话增长 | Amp 在 `amp-history/` 按会话保存 JSONL 和检查点；Codex 新会话读取上述标准历史，旧会话和 agy 读取原生会话文件 | 用于续读对话、分页和识别记录缺口。Amp 的检查点含大小、代次和完整性。agy 还只读其 CLI 的 SQLite 库定位工作目录，该库由 CLI 管理。Bub 当前不支持历史查询。[Amp](../../app/worker/agents/amp/history.py) · [Codex](../../app/worker/agents/codex/history.py) · [agy](../../app/worker/agents/agy/history.py) · [Bub](../../app/worker/agents/bub/__init__.py) |
 | 仓库和执行现场，按仓库和槽位占用磁盘 | `repos/` 种子仓库、`workspaces/` 检出目录、`inference/` 推理目录 | 种子可从远端重新取得；活动工作区可能含未提交修改和本地 VCS 状态。继续修订依赖原目录及其身份，单独恢复库存记录无法恢复这些内容。[目录管理](../../app/worker/workspace/workspaces.py) |
 
 控制端 PostgreSQL 持有 Flow、分配和交付的业务事实。worker 本地只保存执行和恢复所需的证据。连接上的消息身份、活跃进程、短期推送凭据以及健康探针的 PID 和时间戳都无需导入恢复库；其中 assignment token 用于匹配分配，需要随执行记录持久化。[控制端与工作端分工](overview.md) · [执行状态](../../app/worker/state/execution.py) · [健康探针](../../app/worker/health.py)

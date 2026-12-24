@@ -1,34 +1,70 @@
 """Append history and local references without waiting for the controller."""
 
 import asyncio
+import os
+import re
 from collections.abc import Iterable
-from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path
 
-from app.contracts.conversation import HistoryItem, HistoryPage, HistoryQuery
+from pydantic import Field
+
+from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
 from app.domain.models import WorkspaceBinding
 from app.worker.agents.history_file import MAX_LOCAL_FILES, MAX_PAGE, HistoryPageBuilder
 from app.worker.agents.history_links import link_record
 from app.worker.state.history import Attachment, HistoryStore
 from app.worker.transfer import InlineMedia, WorkerFileService
+from app.worker.workspace.credentials import credential_values, redact_agent_text
 
 _BATCH_ITEMS = 16
 
 
-def recorded_page(store: HistoryStore, query: HistoryQuery, after_seq: int) -> tuple[HistoryPage, list[list[Attachment]]]:
-    """Fit detached records after import has assigned their final source IDs."""
+class RecordedHistoryPage(HistoryPage):
+    """Worker-only publication metadata, excluded from the wire response."""
+
+    attachments: list[list[Attachment]] = Field(exclude=True, repr=False)
+
+
+def recorded_page(
+    store: HistoryStore, query: HistoryQuery,
+) -> tuple[HistoryPage, list[list[Attachment]]] | None:
+    """Read a recorded session or leave a legacy session and its offsets to the native reader."""
+    after_seq, identity = query.position
+    if identity not in (None, "recorded"):
+        if not re.fullmatch(r"[0-9]+:[0-9]+:[0-9a-f]{64}", identity):
+            raise ConversationFailure("cursor_invalid")
+        return None  # The rollout reader validates the original file identity and byte boundary.
+
     page = HistoryPageBuilder(query, MAX_PAGE)
     associations: list[list[Attachment]] = []
     handles: set[str] = set()
-    with closing(store.records(query.session_id, after_seq, query.limit + 1)) as rows:
+    secrets = credential_values(os.environ)
+    with store.records(query.session_id, after_seq, query.limit + 1) as rows:
+        if rows is None:
+            if identity is not None:
+                raise ConversationFailure("cursor_invalid")
+            return None
         for seq, item, refs in rows:
+            # Preserve native observation identity across a verified rollout import.
+            suffix = item.id.rsplit(":", 1)[-1] if item.id.startswith("file:") else f"recorded:{seq}"
+            item.id = f"{query.session_id}:{suffix}"
+            content = item.content
+            content.text = redact_agent_text(content.text, secrets)
+            if content.arguments:
+                content.arguments = redact_agent_text(content.arguments, secrets)
+            if content.name:
+                content.name = redact_agent_text(content.name, secrets)
+            if item.call_id:
+                item.call_id = redact_agent_text(item.call_id, secrets)
+            if item.timestamp:
+                item.timestamp = redact_agent_text(item.timestamp, secrets)
             handles.update(ref.handle for ref in refs)
             if (associations and len(handles) > MAX_LOCAL_FILES) or not page.try_append(item):
                 return page.finish(after_seq, "recorded", has_more=True), associations
-            associations.append(refs)
+            associations.append([replace(ref, name=redact_agent_text(ref.name, secrets)) for ref in refs])
             after_seq = seq
     return page.finish(after_seq, "recorded", has_more=False), associations
 

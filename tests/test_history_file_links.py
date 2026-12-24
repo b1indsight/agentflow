@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import wave
@@ -11,7 +12,7 @@ from urllib.parse import quote
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
+from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.input_images import image_ref
 from app.contracts.turn_content import render_turn_message
@@ -25,6 +26,7 @@ from app.worker.agents.codex.rollout import CodexRollouts
 from app.worker.agents.history_file import MAX_PAGE
 from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
+from app.worker.state.database import transaction
 from tests.test_conversation_history import AMP_SESSION, SESSION, message, rollout
 from tests.test_file_links import connected_files
 from tests.test_remote_e2e import remote_connection
@@ -494,13 +496,90 @@ async def test_recorded_page_fits_imported_id_without_rewriting_history(worker, 
     before = list(store.export_jsonl(SESSION))
     assert len(before[0].rstrip(b"\n")) > MAX_PAGE
 
-    page = await worker.read_recorded_page(SESSION, after_seq=0, limit=10)
+    old_cursor = (await worker.read_history(HistoryQuery(session_id=SESSION, limit=1))).next_cursor
+    native = await worker.read_history(HistoryQuery(session_id=SESSION))
+    store.activate_recovery(SESSION)
+    legacy = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=old_cursor))
+    assert legacy.items[0].content.text == "next"
+    path.unlink()
+    page = await worker.read_history(HistoryQuery(session_id=SESSION, limit=10))
     first, = page.items
     assert len(first.model_dump_json().encode()) <= MAX_PAGE
+    assert first.id == native.items[0].id
     assert first.truncated and page.has_more
     after, _ = HistoryQuery(session_id=SESSION, cursor=page.next_cursor).position
     assert after == 1
-    following = await worker.read_recorded_page(SESSION, after_seq=after, limit=10)
+    following = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=page.next_cursor))
     assert [item.content.text for item in following.items] == ["next"]
     assert not following.has_more
     assert list(store.export_jsonl(SESSION)) == before
+    # Verified recovery establishes the boundary for future live turns.
+    resumed = HistoryItem(id="live:resumed", role="assistant", kind="message", content={"text": "resumed"})
+    store.append(SESSION, [(resumed, [])], flow_id=42, attempt_id=2)
+    tail = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=following.next_cursor))
+    assert [item.content.text for item in tail.items] == ["resumed"]
+
+
+async def test_legacy_session_with_recorded_suffix_stays_native(worker, tmp_path):
+    path = rollout(tmp_path / "codex", [message("assistant", "before"), message("assistant", "after")])
+    query = HistoryQuery(session_id=SESSION, limit=1)
+    first = await worker.read_history(query)
+    store = worker.history_recorder.store
+    suffix = first.items[0].model_copy(update={"id": "live:suffix"})
+    suffix.content.text = "after"
+    store.append(SESSION, [(suffix, [])], flow_id=42, attempt_id=2)
+    assert (await worker.read_history(query)).items[0].content.text == "before"
+    following = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
+    assert following.items[0].content.text == "after"
+    assert len(store.page(SESSION, 0, 10)) == 1
+    path.unlink()
+    assert (await worker.read_history(query)).status == "not_found"
+    with pytest.raises(ConversationFailure, match="cursor_invalid"):
+        await worker.read_history(HistoryQuery(session_id=SESSION, cursor=query.cursor_at(0, "recorded")))
+
+
+async def test_recorded_cursor_polls_empty_session_and_rejects_missing_history(worker, tmp_path):
+    store = worker.history_recorder.store
+    store.start_session(SESSION)
+    query = HistoryQuery(session_id=SESSION, limit=1)
+    first = await worker.read_history(query)
+    assert first.status == "available" and first.items == [] and first.next_cursor
+    for cursor in (query.cursor_at(1, "recorded"), query.cursor_at(0, "unknown")):
+        with pytest.raises(ConversationFailure, match="cursor_invalid"):
+            await worker.read_history(HistoryQuery(session_id=SESSION, cursor=cursor))
+
+    # Native content must not take over even when a recorded page is empty or unavailable.
+    rollout(tmp_path / "codex", [message("assistant", "native")])
+    item = HistoryItem(id="live:first", role="assistant", kind="message", content={"text": "new"})
+    store.append(SESSION, [(item, [])], flow_id=42, attempt_id=1)
+    following = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
+    assert following.items[0].content.text == "new"
+    with transaction(store.root, write=True) as db:
+        db.execute("DELETE FROM history_items WHERE session_id=?", (SESSION,))
+    with pytest.raises(ConversationFailure, match="history_unavailable"):
+        await worker.read_history(query)
+
+
+async def test_recorded_read_only_masks_legacy_links_and_tool_data(worker, monkeypatch):
+    store = worker.history_recorder.store
+    store.start_session(SESSION)
+    message_item = HistoryItem(id="live:1", role="assistant", kind="message",
+                               content={"text": f"worker-secret-value [file]({LINK}#name=data)"})
+    tool = HistoryItem(id="live:2", role="tool", kind="tool_result", call_id="private",
+                       content={"text": "private"})
+    store.append(SESSION, [(message_item, []), (tool, [])], flow_id=42, attempt_id=1)
+    monkeypatch.setenv("CODEX_API_KEY", "worker-secret-value")
+    page = await worker.read_history(HistoryQuery(session_id=SESSION, read_only=True))
+    assert "worker-secret-value" not in page.model_dump_json()
+    assert LINK not in page.model_dump_json() and "private" not in page.model_dump_json()
+    assert page.items[1].content.text == ""
+    assert page.items[1].call_id == hashlib.sha256(b"private").hexdigest()
+
+
+async def test_configured_adapter_owns_recorded_history(worker):
+    worker.history_recorder.store.start_session(SESSION)
+    query = HistoryQuery(session_id=SESSION)
+    agent = worker._agents["codex"]
+    assert agent.read_history(query).status == "available"
+    agent.read_history = Mock(return_value=HistoryPage(session_id=SESSION, status="unsupported"))
+    assert (await worker.read_history(query)).status == "unsupported"

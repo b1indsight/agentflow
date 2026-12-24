@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from pydantic import SecretStr
 
+from app.contracts.conversation import HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopFence
@@ -374,7 +375,7 @@ async def test_history_saved_before_turn_end_and_published_on_read(server, serve
     monkeypatch.setenv("CASE", "history")
     root, _ = managed_seed(tmp_path)
     store = HistoryStore(root)
-    async with connected_files(server_runtime, root) as (worker, _, http, _):
+    async with connected_files(server_runtime, root) as (worker, runtime, http, _):
         publish = AsyncMock(wraps=worker._publish_handle)
         monkeypatch.setattr(worker, "_publish_handle", publish)
         binding = await acquire(worker.workspaces, 42)
@@ -392,12 +393,17 @@ async def test_history_saved_before_turn_end_and_published_on_read(server, serve
             assert item.content.text == "See [report](attachment:0) [report.txt](attachment:0) `./out/code.txt`"
             publish.assert_not_awaited()
             publish.side_effect = FileFailure("query_timeout")
-            failed = await worker.read_recorded_page(SESSION, after_seq=0, limit=10)
+            query = HistoryQuery(session_id=SESSION, limit=10)
+            read = runtime.conversations.broker.query
+            masked = await read("worker-1", HistoryQuery(session_id=SESSION, read_only=True))
+            assert masked.items[0].id == f"{SESSION}:recorded:1"
+            publish.assert_not_awaited()
+            failed = await read("worker-1", query)
             assert "report.txt" in failed.items[0].content.text
             publish.assert_awaited_once()
             publish.side_effect = None
             publish.reset_mock()
-            page = await worker.read_recorded_page(SESSION, after_seq=0, limit=10)
+            page = await read("worker-1", query)
             publish.assert_awaited_once()
             item, = page.items
             url = item.content.text.split("](")[1].split("#")[0]
@@ -412,5 +418,7 @@ async def test_history_saved_before_turn_end_and_published_on_read(server, serve
             (workspace / "release").touch()
             result = await run
         assert result.last_message == "done"
+        following = await read("worker-1", HistoryQuery(session_id=SESSION, cursor=page.next_cursor))
+        assert [entry.content.text for entry in following.items] == ["done"]
         before, after = store.export_jsonl(SESSION)
         assert before == first and b'"text":"done"' in after

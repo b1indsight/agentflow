@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import os
 import random
+import re
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from functools import cached_property
@@ -86,7 +87,7 @@ from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.history_links import link_history, publish_recorded_page
 from app.worker.agents.model_catalog import CatalogUnavailable
-from app.worker.agents.recording import HistoryRecorder, recorded_page
+from app.worker.agents.recording import HistoryRecorder, RecordedHistoryPage
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
@@ -407,17 +408,8 @@ class WorkerRuntime:
         self.executions[assignment.flow_id] = execution
         return execution
 
-    async def read_recorded_page(self, session_id: str, *, after_seq: int, limit: int) -> HistoryPage:
-        """Publish local references only for an explicit online view of persisted records."""
-        query = HistoryQuery(session_id=session_id, limit=limit)
-        if not self.settings.execute:
-            return HistoryPage(session_id=session_id, status="unsupported")
-        deadline = asyncio.get_running_loop().time() + HISTORY_TIMEOUT
-        page, associations = await asyncio.to_thread(recorded_page, self.history_recorder.store, query, after_seq)
-        return await publish_recorded_page(page, associations, self._publish_history_handle, deadline=deadline)
-
     async def read_history(self, query: HistoryQuery) -> HistoryPage:
-        """Page native history first, then register destinations only in its outbound copy."""
+        """Choose a session source before applying the shared read-only or publication policy."""
         if not self.settings.execute:
             return HistoryPage(session_id=query.session_id, status="unsupported")
         deadline = asyncio.get_running_loop().time() + HISTORY_TIMEOUT
@@ -442,10 +434,16 @@ class WorkerRuntime:
             for item in page.items:
                 if item.public_role is None:
                     item.content = ConversationContent()
+                elif backend == "codex":
+                    item.content = ConversationContent(text=re.sub(
+                        r"/api/files/[0-9a-f]{32}(?:#name=[^\s)<>]*)?", "[file]", item.content.text,
+                    ))
                 if item.call_id:
                     item.call_id = hashlib.sha256(item.call_id.encode()).hexdigest()
             return page
 
+        if isinstance(page, RecordedHistoryPage):
+            return await publish_recorded_page(page, page.attachments, self._publish_history_handle, deadline=deadline)
         return await self._publish_history(page, backend, query.session_id, deadline)
 
     def inference_capability(self) -> InferenceCapability | None:
