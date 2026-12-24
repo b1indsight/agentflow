@@ -274,6 +274,7 @@ async def test_response_sha_must_match_merged_pr(incoming):
 
 
 @pytest.mark.parametrize("legacy", [True, False])
+@pytest.mark.isolated_schema
 async def test_existing_database_adds_merge_storage_once(incoming, store, legacy):
     db = store.database
     db.exec("DROP TABLE pr_merge_writes")

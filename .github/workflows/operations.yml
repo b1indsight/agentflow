@@ -3,7 +3,12 @@ on: [pull_request]
 permissions:
   contents: read
 jobs:
+  scope:
+    uses: ./.github/workflows/scope.yml
+
   recovery:
+    needs: scope
+    if: ${{ !cancelled() && (needs.scope.result != 'success' || needs.scope.outputs.only != 'docs') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     services:

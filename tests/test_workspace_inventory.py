@@ -22,6 +22,7 @@ from app.worker.state.database import INFERENCE, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.workspace.vcs import VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceBinding
+from tests.async_helpers import managed_tasks, wait_signal
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assignment_secret
 from tests.test_worker_workspaces import managed_seed
@@ -622,19 +623,24 @@ async def test_cancelled_executor_must_finish_its_writes_before_handoff(tmp_path
 
     first.executor = Executor()
     first.start()
-    await entered.wait()
-    stop = asyncio.create_task(first.stop(
-        StopFence(request_id="stop", flow_id=1, job_id=1, assignment_token="token-1"),
-    ))
     try:
-        await cancelling.wait()
-        assert first.lease() is None
-        with pytest.raises(WorkerProtocolError, match="execution"):
-            runtime.receive(init_assignment(2, target.workspace, generation=2))
-        assert first.state.load().stopped is None
-    finally:
+        assert first._execution is not None
+        await wait_signal(entered, first._execution)
+        fence = StopFence(request_id="stop", flow_id=1, job_id=1, assignment_token="token-1")
+        async with managed_tasks(first.stop(fence)) as (stop,):
+            try:
+                await wait_signal(cancelling, stop)
+                assert first.lease() is None
+                with pytest.raises(WorkerProtocolError, match="execution"):
+                    runtime.receive(init_assignment(2, target.workspace, generation=2))
+                assert first.state.load().stopped is None
+            finally:
+                finish.set()
+            await asyncio.wait_for(stop, 5)
+    except BaseException:
         finish.set()
-        await stop
+        await asyncio.wait_for(first.shutdown(), 5)
+        raise
     runtime.receive(init_assignment(2, target.workspace, generation=2))
     assert first.state.load().stopped is not None
 

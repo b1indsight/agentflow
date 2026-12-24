@@ -285,6 +285,7 @@ def test_outer_commit_controls_last_slot(store, service, rollback, operation):
     assert sql_all(store, "SELECT flow_id FROM jobs ORDER BY flow_id") == owners
 
 
+@pytest.mark.isolated_schema
 def test_upgrade_with_excess_flows_keeps_existing_work(store, service):
     store.flows.set_quota(23)
     existing = [store.flows.create_flow("owner/repo", n, 42) for n in range(1, 24)]

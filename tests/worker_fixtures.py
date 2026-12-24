@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Coroutine
-from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -51,28 +49,6 @@ async def call_mcp(client: httpx.AsyncClient, context, name: str, *, error=None,
         return
     assert not result.get("isError"), result
     return result.get("structuredContent")
-
-
-class ManagedTasks(list[asyncio.Task[Any]]):
-    """Task list owned by managed_tasks(); supports unpacking and dynamic spawning."""
-
-    def spawn(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
-        task = asyncio.create_task(coro)
-        self.append(task)
-        return task
-
-
-@asynccontextmanager
-async def managed_tasks(*coros: Coroutine[Any, Any, Any]) -> AsyncIterator[ManagedTasks]:
-    """Start background tasks and guarantee cancellation + await on exit."""
-    tasks = ManagedTasks(asyncio.create_task(coro) for coro in coros)
-    try:
-        yield tasks
-    finally:
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def worker_settings(

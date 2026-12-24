@@ -411,11 +411,20 @@ async def test_retry_unbound_flow_reassesses_once(store, service, monkeypatch):
     assert not service.retry(flow)
 
 
-def test_container_uses_quota_and_cgroup_usage(tmp_path, monkeypatch):
+def test_host_cpu_uses_busy_percentage(tmp_path, monkeypatch, worker_cpu):
+    from app.worker import resources
+
+    monkeypatch.setattr(resources, "CGROUP", tmp_path)
+    monkeypatch.setattr(resources.psutil, "cpu_percent", lambda interval: 25)
+    assert worker_cpu(8) == (8, 6)
+
+
+def test_container_uses_quota_and_cgroup_usage(tmp_path, monkeypatch, worker_cpu):
     from types import SimpleNamespace
 
     from app.worker import resources
 
+    monkeypatch.setattr(resources, "_cpu", worker_cpu)
     (tmp_path / "cpu.max").write_text("400000 100000")
     (tmp_path / "memory.max").write_text(str(8 * GiB))
     (tmp_path / "memory.current").write_text(str(3 * GiB))

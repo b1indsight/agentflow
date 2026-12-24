@@ -33,6 +33,7 @@ from app.worker.workspace.credentials import git_credential_environment
 from app.worker.workspace.vcs import VcsVerificationError, _required_stdout
 from app.worker.workspace.workspaces import Workspace
 from tests.access import AccessIssuer
+from tests.async_helpers import managed_tasks
 from tests.fakes import QueueSocket, queue_pair
 from tests.github import RecordingGitHub, record_open_pull_request
 from tests.test_vcs import _git, _git_fixture
@@ -41,7 +42,6 @@ from tests.test_workspace_dispatch import wait_until
 from tests.worker_fixtures import (
     StubInference,
     call_mcp,
-    managed_tasks,
     run_worker,
     serve_socket,
     worker_settings,
@@ -84,6 +84,7 @@ def remote_flow(
     class Agent(RecordingAgent):
         def __init__(self):
             super().__init__()
+            self.coding_started = asyncio.Event()
             self.models: list[str | None] = []
             self.efforts: list[str | None] = []
 
@@ -107,6 +108,7 @@ def remote_flow(
             self.models.append(model)
             self.efforts.append(effort)
             self.started.append((task, cwd))
+            self.coding_started.set()
             branch = store.attempts.get_delivery(flow.id).branch
             _git("checkout", "-b", branch, cwd=cwd)
             (cwd / "README.md").write_text("implemented\n")
@@ -914,8 +916,9 @@ async def test_running_worker_reconnects_to_new_controller_and_finishes_once(
             tasks.spawn(run_worker(client, new_conn))
             await asyncio.wait_for(issuing.wait(), 5)
             await wait_until(lambda: client._connected)
+            assert not agent.started
             proceed.set()
-            await wait_until(lambda: bool(agent.started))
+            await asyncio.wait_for(agent.coding_started.wait(), 5)
             (_, workspace), = agent.started
             installed = workspace / ".agents/skills/style/SKILL.md"
             assert installed.read_bytes() == (skill_repository / "style/SKILL.md").read_bytes()

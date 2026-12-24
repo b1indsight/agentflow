@@ -6,6 +6,7 @@ import pytest
 from app.communication.session import Session, SessionClosed, SessionOverflow, SessionTimeout
 from app.contracts.protocol import common
 from app.contracts.protocol.messages import Message
+from tests.async_helpers import managed_tasks, wait_signal
 from tests.fakes import Socket as Socket  # noqa: PLC0414
 
 
@@ -126,45 +127,49 @@ async def test_single_oversized_message_is_rejected_without_delivery(session, so
 async def test_consecutive_writes_stay_together_while_another_handler_sends(session, socket):
     socket.release_write.clear()
     first, second, other = (packet(event(value)) for value in ("inventory", "result", "other"))
-    group = asyncio.create_task(session.send(first, second))
-    await asyncio.wait_for(socket.write_started.wait(), 1)
-    sibling = asyncio.create_task(session.send(other))
-    socket.release_write.set()
-    assert all(await asyncio.gather(group, sibling))
+    async with managed_tasks(session.send(first, second)) as tasks:
+        await wait_signal(socket.write_started, *tasks)
+        tasks.spawn(session.send(other))
+        socket.release_write.set()
+        assert all(await asyncio.wait_for(asyncio.gather(*tasks), 5))
     assert [Packet.model_validate_json(socket.sent.get_nowait()) for _ in range(3)] == [
         first, second, other,
     ]
 
 
-async def test_serialized_send_checks_guard_at_actual_write_and_close_joins_without_canceling_caller(socket):
+async def test_serialized_send_checks_guard_at_actual_write_and_close_joins_without_canceling_caller(session, socket):
     socket.release_write.clear()
-    session = make_session(socket)
-    first = asyncio.create_task(session.send(packet(event("first"))))
-    await socket.write_started.wait()
     current = True
-    second = asyncio.create_task(
-        session.send(packet(event("cancelled")), is_current=lambda: current)
-    )
-    await asyncio.sleep(0)
-    await asyncio.sleep(0)
-    current = False
-    socket.release_write.set()
-    assert await first
-    assert not await second
-    assert Packet.model_validate_json(await socket.sent.get()).payload[0].value == "first"
-    assert socket.sent.empty()
+    queued = asyncio.Event()
+
+    async def guarded_send():
+        queued.set()
+        return await session.send(packet(event("cancelled")), is_current=lambda: current)
+
+    async with asyncio.timeout(5), managed_tasks(session.send(packet(event("first")))) as tasks:
+        first, = tasks
+        await wait_signal(socket.write_started, first)
+        second = tasks.spawn(guarded_send())
+        await wait_signal(queued, second)
+        assert not second.done()
+        current = False
+        socket.release_write.set()
+        assert await first
+        assert not await second
+        assert Packet.model_validate_json(await socket.sent.get()).payload[0].value == "first"
+        assert socket.sent.empty()
 
     socket.release_write.clear()
     socket.write_started.clear()
-    writing = asyncio.create_task(session.send(packet(event())))
-    await socket.write_started.wait()
-    waiting = asyncio.create_task(session.send(packet(event())))
-    await socket.incoming.put(packet(event("discard on close")).model_dump_json())
-    await session.close()
-    for task in (writing, waiting):
-        with pytest.raises(SessionClosed):
-            await task
-        assert not task.cancelled()
+    async with asyncio.timeout(5), managed_tasks(session.send(packet(event()))) as tasks:
+        await wait_signal(socket.write_started, *tasks)
+        tasks.spawn(session.send(packet(event())))
+        await socket.incoming.put(packet(event("discard on close")).model_dump_json())
+        await session.close()
+        for task in tasks:
+            with pytest.raises(SessionClosed):
+                await task
+            assert not task.cancelled()
     assert not socket.writing and not socket.reading
     with pytest.raises(SessionClosed):
         await session.next_event()
@@ -197,11 +202,12 @@ async def test_repeated_close_cancellation_still_joins_connection_cleanup():
     socket = Socket(on_close=on_close)
     session = make_session(socket)
     session.watch("observer", observe, consume)
-    await observing.wait()
-    close = asyncio.create_task(session.close())
+    close = None
     try:
-        await closing.wait()
-        await cleanup.wait()
+        await wait_signal(observing, session._watches["observer"])
+        close = asyncio.create_task(session.close())
+        await wait_signal(closing, close)
+        await wait_signal(cleanup, close)
         for _ in range(2):
             close.cancel()
             await asyncio.sleep(0)
@@ -218,21 +224,28 @@ async def test_repeated_close_cancellation_still_joins_connection_cleanup():
         release_close.set()
         release_cleanup.set()
         await session.close()
-        await asyncio.gather(close, return_exceptions=True)
+        if close is not None:
+            await asyncio.gather(close, return_exceptions=True)
 
 
-async def test_control_ack_fifo_piggyback_is_guarded_and_does_not_mutate_caller(socket):
-    session = make_session(socket)
+async def test_control_ack_fifo_piggyback_is_guarded_and_does_not_mutate_caller(session, socket):
     socket.release_write.clear()
-    first = asyncio.create_task(session.send(packet(event("blocking"))))
-    await socket.write_started.wait()
     outgoing = packet(event("business"))
-    rejected = asyncio.create_task(session.send(outgoing, is_current=lambda: False))
-    sent = asyncio.create_task(session.send(outgoing))
-    await asyncio.sleep(0)  # Both business sends join the lock before the ACK sender.
-    controls = [packet(control="heartbeat") for _ in range(2)]
-    controls[0] = controls[0].model_copy(update={"ack": True, "ack_id": "a" * 32})
-    try:
+    queued = asyncio.Event()
+
+    async def send_after_rejected():
+        queued.set()
+        return await session.send(outgoing)
+
+    async with asyncio.timeout(5), managed_tasks(session.send(packet(event("blocking")))) as tasks:
+        first, = tasks
+        await wait_signal(socket.write_started, first)
+        rejected = tasks.spawn(session.send(outgoing, is_current=lambda: False))
+        sent = tasks.spawn(send_after_rejected())
+        await wait_signal(queued, sent)
+        assert not sent.done() and not rejected.done()
+        controls = [packet(control="heartbeat") for _ in range(2)]
+        controls[0] = controls[0].model_copy(update={"ack": True, "ack_id": "a" * 32})
         for incoming in controls:
             await socket.incoming.put(incoming.model_dump_json())
             assert await session.next_event() == incoming
@@ -257,9 +270,6 @@ async def test_control_ack_fifo_piggyback_is_guarded_and_does_not_mutate_caller(
         await session.send(outbound_barrier)
         assert Packet.model_validate_json(await socket.sent.get()) == outbound_barrier
         assert socket.sent.empty()
-    finally:
-        await session.close()
-        await asyncio.gather(first, rejected, sent, return_exceptions=True)
 
 
 async def test_ack_fifo_counts_inflight_write_until_success_and_reader_keeps_progressing(socket):
@@ -271,7 +281,7 @@ async def test_ack_fifo_counts_inflight_write_until_success_and_reader_keeps_pro
             incoming = packet(control="heartbeat")
             await socket.incoming.put(incoming.model_dump_json())
             assert await asyncio.wait_for(session.next_event(), 1) == incoming
-        await socket.write_started.wait()
+        await asyncio.wait_for(socket.write_started.wait(), 5)
         response = packet(reply(query()))
         await socket.incoming.put(response.model_dump_json())
         assert await asyncio.wait_for(session.next_event(), 1) == response

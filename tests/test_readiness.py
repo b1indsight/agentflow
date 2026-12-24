@@ -10,6 +10,7 @@ from app.github import Batch
 from app.persistence import database
 from app.persistence.database import database_ready
 from app.worker.health import HealthFile, healthy
+from tests.async_helpers import managed_tasks, wait_signal
 
 
 async def test_database_failure_is_not_liveness_failure(monkeypatch, server_runtime):
@@ -69,8 +70,12 @@ async def test_shutdown_during_probe_cannot_return_ready(monkeypatch, server_run
     monkeypatch.setattr(type(runtime.coordinator.github), "fetch_installations",
                         AsyncMock(return_value=Batch()))
     runtime.startup()
-    task = asyncio.create_task(runtime.ready())
-    await entered.wait()
-    await runtime.shutdown()
-    release.set()
-    assert not await task
+    async with managed_tasks(runtime.ready()) as (task,):
+        try:
+            await wait_signal(entered, task)
+        finally:
+            try:
+                await asyncio.wait_for(runtime.shutdown(), 5)
+            finally:
+                release.set()
+        assert not await asyncio.wait_for(task, 5)

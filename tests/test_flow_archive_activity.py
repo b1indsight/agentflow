@@ -28,7 +28,6 @@ MERGE = PullRequestMerge(
 @pytest.fixture
 def store(postgresql_url):
     instance = Store(postgresql_url, clock=lambda: NOW)
-    instance.init_db()
     try:
         yield instance
     finally:

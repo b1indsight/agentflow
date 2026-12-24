@@ -356,6 +356,7 @@ def test_preflight_and_deployment_order(invoke_image_update, tmp_path, capsys, a
         ("legacy-drop", False),
     ],
 )
+@pytest.mark.isolated_schema
 def test_column_removal_is_rejected_before_replacement_but_additions_are_allowed(
     store, invoke_image_update, capsys, change, allowed
 ):

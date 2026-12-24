@@ -4,15 +4,13 @@ import shutil
 import subprocess
 import sys
 from collections.abc import Callable, Iterator
-from contextlib import closing
+from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
-from uuid import uuid4
 
 import pytest
 from psycopg import sql
-from psycopg.conninfo import make_conninfo
 
 from app.controler.config import ServerSettings
 from app.controler.runtime import ServerRuntime
@@ -27,10 +25,21 @@ from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore
 from app.persistence.store import Store
+from app.worker import resources
 from tests import github as github_fakes
+from tests.database_fixtures import reset_schema, reset_sql, temporary_schema
 from tests.flow_fixtures import enqueue_job, open_flow
 from tests.github import RecordingGitHub
+from tests.worker_cpu import fixed_cpu
 from tests.workspace_fixtures import register_worker, report_settled
+
+
+@pytest.fixture(autouse=True)
+def worker_cpu(monkeypatch):
+    """Sampler tests can restore the real calculation with synthetic inputs."""
+    original = resources._cpu
+    monkeypatch.setattr(resources, "_cpu", fixed_cpu)
+    return original
 
 
 def pytest_exception_interact(node, call, report):
@@ -175,28 +184,35 @@ def _assert_flow_ledgers(database: Database) -> None:
     assert not mismatches, f"Flow rows diverge from their ledger: {mismatches}"
 
 
+@pytest.fixture(scope="session")
+def shared_schema(schema_admin: Database) -> Iterator[tuple[Database, sql.Composed]]:
+    """Bootstrap once per pytest process and capture only its own application tables."""
+    with temporary_schema(schema_admin) as db:
+        db.init_db()
+        yield db, reset_sql(db)
+
+
 @pytest.fixture
-def postgresql_url(request: pytest.FixtureRequest, schema_admin: Database) -> Iterator[str]:
-    schema = f"test_{uuid4().hex}"
-    name = sql.Identifier(schema)
-    with schema_admin.connection() as connection:
-        connection.execute(sql.SQL("CREATE SCHEMA {}").format(name))
-    try:
-        yield make_conninfo(schema_admin.database_url, options=f"-c search_path={schema}")
+def postgresql_url(
+    request: pytest.FixtureRequest, schema_admin: Database, shared_schema: tuple[Database, sql.Composed],
+) -> Iterator[str]:
+    """Reset before handing out a schema so even failed tests cannot leak committed rows."""
+    shared, reset = shared_schema
+    isolated = request.node.get_closest_marker("isolated_schema")
+    with temporary_schema(schema_admin) if isolated else nullcontext(shared) as db:
+        if not isolated:
+            reset_schema(db, reset)
+        yield db.database_url
         if request.node.get_closest_marker("ledger_unverified") is None:
-            # Only the admin pool is shared. The search path expires with this transaction.
-            with schema_admin.transaction() as tx, tx.connection() as connection:
-                connection.execute(sql.SQL("SET LOCAL search_path TO {}").format(name))
+            with db.transaction() as tx:
                 _assert_flow_ledgers(tx)
-    finally:
-        with schema_admin.connection() as connection:
-            connection.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(name))
 
 
 @pytest.fixture
-def store(postgresql_url: str) -> Iterator[Store]:
+def store(postgresql_url: str, request: pytest.FixtureRequest) -> Iterator[Store]:
     with closing(Store(postgresql_url)) as instance:
-        instance.init_db()
+        if request.node.get_closest_marker("isolated_schema"):
+            instance.init_db()
         yield instance
 
 

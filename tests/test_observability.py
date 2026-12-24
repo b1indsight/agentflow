@@ -183,6 +183,8 @@ def test_snapshot_query_timeout_preserves_previous_facts(store, postgresql_url, 
     metrics = Metrics()
     metrics.accept(read_snapshot(postgresql_url))
     previous = metrics.snapshot
+    assert database_metrics.SNAPSHOT_TIMEOUT_MS == 2000
+    monkeypatch.setattr(database_metrics, 'SNAPSHOT_TIMEOUT_MS', 50)
     monkeypatch.setattr(database_metrics, 'SNAPSHOT_SQL', 'SELECT pg_sleep(10)')
     with pytest.raises(psycopg.errors.QueryCanceled): read_snapshot(postgresql_url)
     metrics.failed()

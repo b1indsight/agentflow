@@ -20,10 +20,11 @@ from app.contracts.protocol.queries import (
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.state.execution import ExecutionState, ExecutionStateError
+from tests.async_helpers import managed_tasks
 from tests.fakes import QueueConnection, StubExecutor
 from tests.test_conversation_history import SESSION, rollout
 from tests.wire import assignment_args, registered, server_message
-from tests.worker_fixtures import managed_tasks, run_worker, worker_runtime
+from tests.worker_fixtures import run_worker, worker_runtime
 
 
 @pytest.mark.parametrize("registered_first", [False, True])
