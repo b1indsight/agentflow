@@ -86,9 +86,9 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 工作区准备和独立推理共用[单轮 Ask 输入输出](../../app/domain/ask.py)。输入包含消息、可选的输出 Schema、字节预算和超时。输出通过请求 ID 和摘要关联输入，`parse_for` 检查字节数并按需严格解析 JSON，字段语义由调用方校验。[独立推理](../../app/domain/inference_models.py)要求有限超时。[工作区准备](../../app/worker/execution/preparation.py)根据本地技能快照组装提示词，使用[带图片和会话标识的扩展协议](../../app/contracts/protocol/ask.py)。两条路径在 Agent Worker 中共用[单轮执行入口](../../app/worker/execution/ask.py)，统一传递模型设置、输出上限和超时，并关联请求与结果。独立推理保留消息角色，不传工作区上下文。工作区准备使用原始提示词、图片和技能目录，临时 Schema 文件写在仓库外。
 
-协议 v69 中，工作区准备和独立推理共用[任务与回执结构](../../app/contracts/protocol/ask.py)。任务用 `kind` 标明业务类型，用 `input` 携带输入。成功回执用同一 `kind` 和 `output` 返回业务结果。失败仍由各自的作业通道传递。控制端与 Worker 需同步升级。
+协议 v70 中，工作区准备和独立推理共用[任务与回执结构](../../app/contracts/protocol/ask.py)。任务用 `kind` 标明业务类型，用 `input` 携带输入。成功回执用同一 `kind` 和 `output` 返回业务结果。失败仍由各自的作业通道传递。控制端与 Worker 需同步升级。
 
-- [工作区任务](../../app/contracts/protocol/execution.py)在外层保留 Flow、Attempt、仓库和后端绑定。[准备业务](../../app/worker/execution/preparation.py)读取 `PreparationInput`，决定是否调用模型，在本地校验并链接技能，返回 `PreparationOutput`。升级前的工作区 Ask 均已结清。[重试](../../app/controler/workflow/attempts.py)复用 v69 冻结的输入，[回执重放](../../app/controler/workflow/results.py)只接受 v69 的嵌套结构。
+- [工作区任务](../../app/contracts/protocol/execution.py)在外层保留 Flow、Attempt、仓库和后端绑定。[准备业务](../../app/worker/execution/preparation.py)读取 `PreparationInput`，决定是否调用模型，在本地校验并链接技能，返回 `PreparationOutput`。升级前的工作区 Ask 均已结清。[重试](../../app/controler/workflow/attempts.py)复用 v70 冻结的输入，[回执重放](../../app/controler/workflow/results.py)只接受 v70 的嵌套结构。
 - [独立推理](../../app/contracts/protocol/inference.py)在 `worker.infer` 的 `arguments` 与成功响应中分别携带任务和回执。[Worker](../../app/worker/transport/inference.py)只向推理接口传入内层任务。[控制端](../../app/persistence/assignments.py)在入库和计算摘要前还原原有结果格式，已有推理记录可以继续读取。
 
 共享 skill 由工作端后台同步，使用来源仓库单独的只读授权。`INITIAL` 阶段取当前来源最近成功发布的本地快照，固定该槽位的快照引用并立即链接不冲突的常驻项；随后同一工作区执行只读 `ASK` 准备作业（使用当前后端的工具模型设置，无推送凭据与 MCP），在同一回合内原地完成分支命名与可选 skill 选择并在本地建软链（已有分支且无可选 skill 时零模型调用短路）；`CODING` 阶段直接沿用已建好的链接，不再安装 skill 或调用选 skill 模型。同步时依据工作区链接、槽位固定引用和正在进行的安装回收旧版，至少保留一份快照，见[安装与回收逻辑](../../app/worker/workspace/skill.py)。

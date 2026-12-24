@@ -122,7 +122,7 @@ async def run_cli_process(
     grace: float | None = None, start_new_session: bool = True,
     observe_stdout: Callable[[bytes], None] | None = None,
     open_stdin: Callable[[asyncio.StreamWriter], None] | None = None,
-    stream_stdout: Callable[[bytes], None] | None = None,
+    stream_stdout: Callable[[bytes], Awaitable[None] | None] | None = None,
     on_cancel: Callable[[bytes], Awaitable[None]] | None = None,
 ) -> ProcessResult:
     """Read both pipes concurrently and reap the process group on every exit path."""
@@ -153,7 +153,9 @@ async def run_cli_process(
             available = limit - received
             received += len(chunk)
             if buffer is stdout and stream_stdout is not None:
-                stream_stdout(chunk[:available])
+                pending = stream_stdout(chunk[:available])
+                if pending is not None:
+                    await pending
             else:
                 buffer.extend(chunk[:available])
                 if buffer is stdout and observe_stdout is not None:

@@ -15,7 +15,7 @@ class ExecutionStateError(RuntimeError):
     """The persisted execution evidence cannot be interpreted safely."""
 
 
-_SCHEMA_VERSION = 6
+_SCHEMA_VERSION = 9
 
 # Compound protocol values retain their typed JSON representation. Scalar fields
 # are ordinary SQL values so recovery queries can filter without decoding a journal.
@@ -92,9 +92,9 @@ def _migrate_v4_to_v5(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA user_version=5")
 
 
-def _initialize(db: sqlite3.Connection) -> None:
+def _initialize_v5(db: sqlite3.Connection) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == _SCHEMA_VERSION:
+    if version == 5:
         return
     if version == 3:
         # Retain settled evidence and the assignment fence outside the replayable terminal.
@@ -108,16 +108,6 @@ def _initialize(db: sqlite3.Connection) -> None:
         version = 4
     if version == 4:
         _migrate_v4_to_v5(db)
-        version = 5
-    if version == 5:
-        # A settled pre-v69 Ask can still be the last journal entry at startup.
-        db.execute(
-            "UPDATE executions SET acknowledged_terminal=terminal, terminal=NULL"
-            " WHERE deleted=0 AND acknowledged=1 AND state='succeeded' AND archive_task IS NULL"
-            " AND acknowledged_terminal IS NULL AND json_extract(terminal,'$.result.kind')='ask'"
-            " AND json_type(terminal,'$.result.output') IS NULL"
-        )
-        db.execute("PRAGMA user_version=6")
         return
     if version != 0:
         raise RuntimeError("unsupported worker database version")
@@ -126,6 +116,61 @@ def _initialize(db: sqlite3.Connection) -> None:
     db.execute("CREATE INDEX executions_active ON executions(flow_id) WHERE deleted=0")
     db.execute("CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT NOT NULL, source TEXT NOT NULL)")
     db.execute("CREATE INDEX file_links_source ON file_links(source)")
+    db.execute("PRAGMA user_version=5")
+
+
+def _initialize_v8(db: sqlite3.Connection, version: int) -> None:
+    # The Ask branch also used version 6, with the v5 tables and no history yet.
+    if version == 6 and not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('history_items','history_attachments')"
+    ).fetchone():
+        version = 5
+    if version == 7:
+        db.execute("DROP VIEW IF EXISTS session_items")
+        db.execute("DROP INDEX IF EXISTS history_sessions")
+        db.execute("DELETE FROM kv WHERE key GLOB 'attempt/[[]*,*]'")
+    elif version == 6:
+        for table in ("history_items", "history_attachments"):
+            db.execute(f"ALTER TABLE {table} RENAME TO old_{table}")
+    elif version != 5:
+        _initialize_v5(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS history_items (
+        flow_id INTEGER NOT NULL, attempt_id INTEGER NOT NULL, seq INTEGER NOT NULL,
+        source_key TEXT NOT NULL, item TEXT NOT NULL,
+        PRIMARY KEY(flow_id, attempt_id, seq), UNIQUE(flow_id, attempt_id, source_key))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS history_attachments (
+        flow_id INTEGER NOT NULL, attempt_id INTEGER NOT NULL, seq INTEGER NOT NULL,
+        position INTEGER NOT NULL, name TEXT NOT NULL, media_type TEXT NOT NULL, handle TEXT NOT NULL, link TEXT NOT NULL,
+        PRIMARY KEY(flow_id, attempt_id, seq, position),
+        FOREIGN KEY(flow_id, attempt_id, seq) REFERENCES history_items ON DELETE CASCADE)""")
+    db.execute("CREATE INDEX history_items_attempt_seq ON history_items(attempt_id,seq)")
+    if version in (6, 7):
+        db.execute("DELETE FROM kv WHERE key GLOB 'history/recorded/*'")
+    if version == 6:
+        if db.execute("SELECT 1 FROM old_history_items GROUP BY flow_id,attempt_id "
+                      "HAVING count(DISTINCT session_id)>1 LIMIT 1").fetchone():
+            raise ExecutionStateError("conflicting history attempt")
+        db.execute("INSERT INTO history_items SELECT flow_id,attempt_id,seq,source_key,item FROM old_history_items")
+        db.execute("""INSERT INTO history_attachments SELECT flow_id,attempt_id,seq,position,name,media_type,handle,link
+                      FROM old_history_attachments LEFT JOIN old_history_items USING(session_id,seq)""")
+        db.execute("DROP TABLE old_history_attachments")
+        db.execute("DROP TABLE old_history_items")
+
+
+def _initialize(db: sqlite3.Connection) -> None:
+    # Another connection may have finished migration while we waited for BEGIN IMMEDIATE.
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == _SCHEMA_VERSION:
+        return
+    if version != 8:
+        _initialize_v8(db, version)
+    # A settled pre-v70 Ask can still be the last journal entry at startup.
+    db.execute(
+        "UPDATE executions SET acknowledged_terminal=terminal, terminal=NULL"
+        " WHERE deleted=0 AND acknowledged=1 AND state='succeeded' AND archive_task IS NULL"
+        " AND acknowledged_terminal IS NULL AND json_extract(terminal,'$.result.kind')='ask'"
+        " AND json_type(terminal,'$.result.output') IS NULL"
+    )
     db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
 
 
@@ -151,6 +196,7 @@ def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
         os.close(fd)
     with closing(sqlite3.connect(path)) as db, db:
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
         initialize = db.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION
         db.execute("BEGIN IMMEDIATE" if initialize or write else "BEGIN")
         if initialize:

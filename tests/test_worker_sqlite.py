@@ -72,7 +72,7 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
             row = db.execute("SELECT * FROM executions WHERE flow_id=3").fetchone()
             assert row["job_id"] == journal["job_id"]
             assert json.loads(row["stopped"])["request_id"] == "stop-1"
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 9
         assert ExecutionState.scan(tmp_path) == [3]
         links.write_text("{}")
     finally:
@@ -124,6 +124,8 @@ def test_upgrade_only_retires_acknowledged_v42_receipts(tmp_path, kind, acknowle
     digest = hashlib.sha256(json.dumps(legacy_content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     with transaction(tmp_path, write=True) as db:
         db.execute("ALTER TABLE executions DROP COLUMN acknowledged_terminal")
+        db.execute("DROP TABLE history_attachments")
+        db.execute("DROP TABLE history_items")
         db.execute("PRAGMA user_version=3")
         db.execute("UPDATE executions SET state='succeeded',terminal=?,result_digest=?,acknowledged=?",
                    (json.dumps(receipt), digest, acknowledged))
@@ -140,7 +142,8 @@ def test_upgrade_only_retires_acknowledged_v42_receipts(tmp_path, kind, acknowle
 
 
 @pytest.mark.parametrize("acknowledged", [True, False])
-def test_worker_startup_with_pre_v69_ask_receipt(tmp_path, acknowledged):
+@pytest.mark.parametrize("version", [5, 8])
+def test_worker_startup_with_pre_v70_ask_receipt(tmp_path, acknowledged, version):
     # A restart before the next assignment leaves the last Ask in the startup scan.
     state = ExecutionState(tmp_path, 3)
     assignment = assignment_args()
@@ -151,7 +154,10 @@ def test_worker_startup_with_pre_v69_ask_receipt(tmp_path, acknowledged):
     }
     digest = terminal_digest(receipt)
     with transaction(tmp_path, write=True) as db:
-        db.execute("PRAGMA user_version=5")
+        if version == 5:
+            db.execute("DROP TABLE history_attachments")
+            db.execute("DROP TABLE history_items")
+        db.execute(f"PRAGMA user_version={version}")
         db.execute("UPDATE executions SET state='succeeded',terminal=?,result_digest=?,acknowledged=?",
                    (json.dumps(receipt), digest, acknowledged))
 
@@ -273,4 +279,30 @@ def test_upgrade_v4_to_v5_merges_selected_workspace_columns(tmp_path: Path) -> N
     with transaction(tmp_path) as db:
         columns = {row["name"] for row in db.execute("PRAGMA table_info(executions)")}
         assert "workspace_bound" in columns and not (columns & {"selected_repository", "selected_workspace", "selected_generation"})
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+
+
+def test_upgrade_ask_only_v6_creates_history_tables(tmp_path):
+    # The Ask branch shipped v6 without the session-based history tables of main's v6.
+    with transaction(tmp_path, write=True) as db:
+        db.execute("DROP TABLE history_attachments")
+        db.execute("DROP TABLE history_items")
+        db.execute("PRAGMA user_version=6")
+    with transaction(tmp_path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert not db.execute("SELECT * FROM history_items").fetchall()
+        assert not db.execute("SELECT * FROM history_attachments").fetchall()
+
+
+def test_v7_drops_session_lookup_without_removing_attempt_history_or_vcs(tmp_path):
+    with transaction(tmp_path, write=True) as db:
+        db.execute("DROP INDEX history_items_attempt_seq")
+        db.execute("CREATE VIEW session_items AS SELECT * FROM history_items")
+        db.execute("CREATE INDEX history_sessions ON kv(value) WHERE key GLOB 'attempt/*'")
+        db.execute("INSERT INTO kv VALUES ('attempt/[42,1]','sid'),('history/recorded/sid','1'),('attempt/1/vcs','git')")
+        db.execute("INSERT INTO history_items VALUES (42,1,7,'key','{}')")
+        db.execute("PRAGMA user_version=7")
+    with transaction(tmp_path) as db:
+        assert [tuple(row) for row in db.execute("SELECT * FROM kv")] == [("attempt/1/vcs", "git")]
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('session_items','history_sessions')").fetchone()
+        assert tuple(db.execute("SELECT * FROM history_items").fetchone()) == (42, 1, 7, "key", "{}")

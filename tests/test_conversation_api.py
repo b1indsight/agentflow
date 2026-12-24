@@ -26,6 +26,12 @@ def runtime():
     )
 
 
+def test_conversation_openapi_includes_session_attribution(runtime):
+    schemas = create_app(runtime).openapi()["components"]["schemas"]
+    item = schemas["ConversationPage"]["properties"]["items"]["items"]
+    assert {"attempt_id", "session_id", "session_generation", "id", "content"} <= set(item["required"])
+
+
 def test_conversation_authentication_parameters_and_response(runtime) -> None:
     with TestClient(create_app(runtime)) as client:
         path = "/api/flows/42/conversation"

@@ -1,5 +1,6 @@
 import { ArchiveTree } from "./ArchiveTree";
 import {
+  Activity,
   Component,
   createRef,
   lazy,
@@ -61,7 +62,7 @@ import { CreateFlow } from "./CreateFlow";
 import { AttemptAgentSelect } from "./AttemptAgentSelect";
 import { agentLabels, type CodingAgent } from "./types";
 import { AgentUsage, UsageSnapshotContext, emptyUsage } from "./AgentUsage";
-import { AgentTaskInput } from "./AgentTaskInput";
+import { AgentTaskInput, type AgentTaskDraft } from "./AgentTaskInput";
 import { PaneLayout, minPaneWidth } from "./PaneDivider";
 import { FileTab, FileTabRow } from "./FileTab";
 import type { WorkerFile } from "./files";
@@ -73,7 +74,12 @@ import { SettingsPage } from "./SettingsPage";
 import { WorkspaceDiff } from "./WorkspaceDiff";
 import { Button } from "./components/ui/button";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "./components/ui/tabs";
-import { type ActivityRefresh, useConversation } from "./useConversation";
+import {
+  type ActivityRefresh,
+  CONVERSATION_CACHE_FLOWS,
+  useConversation,
+  useConversationCached,
+} from "./useConversation";
 import type {
   UsageSnapshot,
   FlowDetail,
@@ -475,6 +481,60 @@ function ResizableRail({
   );
 }
 
+// Keep the file-link context stable without retaining a detached panel's tab handlers.
+function conversationTarget() {
+  const target = {
+    host: document.createElement("div"),
+    handler: null as ((file: WorkerFile) => void) | null,
+    open: (file: WorkerFile) => target.handler?.(file),
+  };
+  return target;
+}
+
+type ConversationSlot = {
+  id: number;
+  target: ReturnType<typeof conversationTarget>;
+  content: ReactNode;
+};
+
+function ConversationPortal({
+  slot,
+  visible,
+}: {
+  slot: ConversationSlot;
+  visible: boolean;
+}) {
+  const cached = useConversationCached(slot.id);
+  // An oversized snapshot is usable only while it is on screen.
+  if (!visible && !cached) return null;
+  return (
+    <Activity mode={visible ? "visible" : "hidden"}>
+      {createPortal(slot.content, slot.target.host)}
+    </Activity>
+  );
+}
+
+/** Keep a stable portal target per Flow while the surrounding detail panel remounts. */
+function useConversationSlots(id: number, tab: Tab) {
+  const [slots, setSlots] = useState<ConversationSlot[]>([]);
+  const [active, setActive] = useState<ConversationSlot | null>(null);
+  useLayoutEffect(() => {
+    // Switching tabs still discards temporary disclosures and folds tool groups.
+    if (tab !== "conversation")
+      setSlots((previous) => previous.filter((slot) => slot.id !== id));
+  }, [id, tab]);
+  const show = useCallback((slot: ConversationSlot) => {
+    setSlots((previous) =>
+      [...previous.filter((other) => other.id !== slot.id), slot].slice(
+        -CONVERSATION_CACHE_FLOWS,
+      ),
+    );
+    setActive(slot);
+    return () => setActive(null);
+  }, []);
+  return { slots, active, show };
+}
+
 function Detail({
   actions,
   id,
@@ -502,6 +562,7 @@ function Detail({
   onChanged: (flow: FlowDetail) => void;
   onBack: () => void;
 }) {
+  const { slots, active, show } = useConversationSlots(id, tab);
   const [collapsed, setCollapsed] = useState(
       () => positions.get("collapsed") === 1,
     ),
@@ -666,6 +727,8 @@ function Detail({
         onClick={() => setNav(false)}
       />
       <DetailPanel
+        resident={slots.find((slot) => slot.id === id)?.target}
+        showConversation={show}
         key={id}
         id={id}
         summary={summary}
@@ -678,6 +741,13 @@ function Detail({
         nav={nav}
         onNav={() => setNav(true)}
       />
+      {slots.map((slot) => (
+        <ConversationPortal
+          key={slot.id}
+          slot={slot}
+          visible={slot.id === id && slot === active && tab === "conversation"}
+        />
+      ))}
     </div>
   );
 }
@@ -806,6 +876,8 @@ class SidebarList extends Component<SidebarListProps, {}, VisibleRows | null> {
 }
 
 function DetailPanel({
+  resident,
+  showConversation,
   id,
   summary,
   status,
@@ -826,6 +898,8 @@ function DetailPanel({
   onChanged: (flow: FlowDetail) => void;
   onBack: () => void;
   nav: boolean;
+  resident?: ConversationSlot["target"];
+  showConversation: ReturnType<typeof useConversationSlots>["show"];
   onNav: () => void;
 }) {
   const [freshFlow, setFlow] = useState<FlowDetail | null>(null),
@@ -839,7 +913,7 @@ function DetailPanel({
     "archive" | "resume" | "retry" | "agent-task" | null
   >(null);
   const reviewedPatches = useRef(new Map<string, string>());
-  const [instruction, setInstruction] = useState("");
+  const draft = useRef<AgentTaskDraft>(null);
   const [acceptedInputs, setAcceptedInputs] = useState(0);
   const [reopenChoice, setReopenChoice] = useState<{
     attempt: number;
@@ -1085,6 +1159,47 @@ function DetailPanel({
       positions.set(key, node.scrollTop);
     };
   }, [id, tab, Boolean(flow)]);
+  const historyOnly = flow?.history_only;
+  const [target] = useState(() => resident ?? conversationTarget());
+  useLayoutEffect(() => {
+    if (tab !== "conversation" || !mainFileHost) return;
+    mainFileHost.append(target.host);
+    return () => target.host.remove();
+  }, [target, mainFileHost, tab]);
+  useLayoutEffect(() => {
+    target.handler = openFile;
+    return () => {
+      target.handler = null;
+    };
+  }, [target, openFile]);
+  useLayoutEffect(() => {
+    if (tab !== "conversation" || !mainFileHost) return;
+    return showConversation({
+      id,
+      target,
+      content: (
+        <OpenWorkerFile value={historyOnly ? "history-only" : target.open}>
+          <Conversation
+            id={id}
+            root={detail}
+            refresh={
+              historyOnly ? null : { toolbar: refresh, inputs: acceptedInputs }
+            }
+            lastRefresh={lastActivityRefresh}
+          />
+        </OpenWorkerFile>
+      ),
+    });
+  }, [
+    showConversation,
+    target,
+    id,
+    tab,
+    mainFileHost,
+    historyOnly,
+    refresh,
+    acceptedInputs,
+  ]);
   const latestRead = useRef<AbortSignal | null>(null);
   const readDetail = useEffectEvent((signal: AbortSignal, sync: boolean) => {
     latestRead.current = signal;
@@ -1519,25 +1634,7 @@ function DetailPanel({
                             <SourceList sources={freshFlow.sources} />
                           </>
                         ),
-                        conversation: (
-                          <OpenWorkerFile
-                            value={
-                              flow.history_only ? "history-only" : openFile
-                            }
-                          >
-                            <Conversation
-                              key={id}
-                              id={id}
-                              root={detail}
-                              refresh={
-                                flow.history_only
-                                  ? null
-                                  : { toolbar: refresh, inputs: acceptedInputs }
-                              }
-                              lastRefresh={lastActivityRefresh}
-                            />
-                          </OpenWorkerFile>
-                        ),
+                        conversation: null,
                         jobs: (
                           <>
                             <InferenceNotices
@@ -1614,8 +1711,7 @@ function DetailPanel({
             </div>
             {freshFlow && !flow.history_only && (
               <AgentTaskInput
-                instruction={instruction}
-                setInstruction={setInstruction}
+                ref={draft}
                 hidden={selectedTab !== "conversation"}
                 busy={pending !== null}
                 mode={
@@ -1701,12 +1797,9 @@ function DetailPanel({
                           flow.lifecycle !== "archived" &&
                           pending === null
                             ? (quote) => {
-                                const next = instruction
-                                  ? instruction + "\n\n" + quote
-                                  : quote;
-                                if (next.length > 16000)
-                                  return "引用后超出输入框的 16000 字符上限，请缩短选区或草稿。";
-                                setInstruction(next);
+                                if (!draft.current) return "输入框暂不可用。";
+                                const error = draft.current.appendQuote(quote);
+                                if (error) return error;
                                 location.hash = `flow/${id}/conversation`;
                               }
                             : undefined

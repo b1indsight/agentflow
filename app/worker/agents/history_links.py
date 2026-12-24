@@ -1,23 +1,33 @@
 """Register actual Markdown destinations in an outbound copy, never in native history."""
 
 import asyncio
-from collections.abc import Awaitable, Callable
+import mimetypes
+import re
+from collections.abc import Awaitable, Callable, Iterable
+from contextlib import suppress
+from dataclasses import dataclass
+from itertools import accumulate, count
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote, unquote, urlsplit
 
 from markdown_it import MarkdownIt
 from markdown_it.rules_block import StateBlock, reference
 from markdown_it.rules_core import StateCore
 from markdown_it.rules_inline import StateInline, image, link
+from markdown_it.rules_inline.text import text as inline_text
 from mdit_py_plugins.footnote import footnote_plugin
+from pydantic_core import to_json
 
-from app.contracts.conversation import HistoryPage
+from app.contracts.conversation import Attachment, HistoryItem, HistoryPage
 from app.contracts.files import FileFailure
 from app.worker.agents.amp import AmpAttachment
 from app.worker.agents.history_file import MAX_LOCAL_FILES, LocalFileItem
+from app.worker.transfer import InlineMedia
 from app.worker.workspace.prompts import revision_markdown_parts
 
 MAX_LINKED_PAGE_BYTES = 256 * 1024
+_LOCAL_REF = re.compile(r"attachment:[0-9]+")
 
 
 def _local_path(destination: str) -> Path | None:
@@ -40,20 +50,25 @@ def _local_path(destination: str) -> Path | None:
     return None
 
 
-def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
-    """Use CommonMark rules to collect source spans, including used reference definitions.
+@dataclass(frozen=True)
+class _Destination:
+    source: Path | AmpAttachment | InlineMedia
+    kind: Literal["markdown", "bare", "media"] = "markdown"
 
-    markdown-it strips list/quote prefixes from inline tokens. Map those unchanged
-    content lines back to source, and retain CRLF offsets, rather than reserializing
-    Markdown (which would change labels, titles, whitespace and code).
-    """
+
+_BARE_START = re.compile(r"(?<!\S)(?:\./|/(?!/))")
+_BARE_PATH = re.compile(r"""(?:\./|/(?!/))[^\s<>\[\]()`"'\\，。；]+(?=\s|$)""")
+
+
+def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _Destination]:
+    """Keep original offsets for inline links and used references, even inside lists and quotes."""
     md = MarkdownIt("commonmark", {"store_labels": True, "inline_definitions": True})
     md.use(footnote_plugin, inline=False, move_to_end=False)
     validate = md.validateLink
     md.validateLink = lambda url: validate(url) or (  # type: ignore[method-assign]
         url.lower().startswith("file:") and _local_path(url) is not None
     )
-    spans: dict[tuple[int, int], Path | AmpAttachment] = {}
+    spans: dict[tuple[int, int], _Destination] = {}
     definitions: dict[str, tuple[int, int, Path | AmpAttachment]] = {}
     used: set[str] = set()
     inline_source = ""
@@ -62,6 +77,8 @@ def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
     def record(
         source: str, start: int, end: int, positions: list[int],
     ) -> tuple[int, int, Path | AmpAttachment] | None:
+        while start < end and source[start] in " \t\n":
+            start += 1
         result = md.helpers.parseLinkDestination(source, start, end)
         if not result.ok:
             return None
@@ -89,8 +106,6 @@ def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
         ]
         source = "".join(state.src[index] for index in positions)
         pos = len(token.meta["label"]) + 3  # [label]:
-        while pos < len(source) and source[pos] in " \t\n":
-            pos += 1
         destination = record(source, pos, len(source), positions)
         # Only the first definition of a reference is effective, even if it is external.
         if destination and state.env["references"][label]["map"] == token.map:
@@ -112,21 +127,16 @@ def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
         if label := token.meta.get("label"):
             used.add(label)
         elif label_end >= 0 and state.src[label_end + 1:label_end + 2] == "(":
-            pos = label_end + 2
-            while pos < state.pos and state.src[pos] in " \t\n":
-                pos += 1
-            found = record(state.src, pos, state.pos, inline_positions)
+            found = record(state.src, label_end + 2, state.pos, inline_positions)
             if found:
-                spans[found[:2]] = found[2]
+                spans[found[:2]] = _Destination(found[2])
         return True
 
     def inlines(state: StateCore) -> None:
         nonlocal inline_source, inline_positions
         # CommonMark counts only LF as a line break, unlike str.splitlines().
         lines = state.src.split("\n")
-        offsets = [0]
-        for line in lines:
-            offsets.append(offsets[-1] + len(line) + 1)
+        offsets = list(accumulate((len(line) + 1 for line in lines), initial=0))
         footnote = False
         footnote_ranges: list[tuple[int, int]] = []
         for token in state.tokens:
@@ -156,86 +166,179 @@ def _destinations(text: str) -> dict[tuple[int, int], Path | AmpAttachment]:
         for label in used:
             if ((found := definitions.get(label))
                     and not any(start <= found[0] < end for start, end in footnote_ranges)):
-                spans[found[:2]] = found[2]
+                spans[found[:2]] = _Destination(found[2])
 
+    def plain(state: StateInline, silent: bool) -> bool:
+        start = state.pos
+        accepted = inline_text(state, silent)
+        if accepted and not silent and not state.linkLevel and state.src is inline_source:
+            # Check the entire token even when the Markdown tokenizer splits it at punctuation.
+            for prefix in _BARE_START.finditer(state.src, start, state.pos):
+                match = _BARE_PATH.match(state.src, prefix.start())
+                if not match or match.end() > state.posMax:
+                    continue
+                name = match.group()
+                if len(name) > 1024 or name.endswith((".", ",", ";", ":")) or not name.isprintable():
+                    continue
+                span = inline_positions[match.start()], inline_positions[match.end() - 1] + 1
+                spans[span] = _Destination(Path(name), "bare")
+        return accepted
+
+    if bare:
+        md.inline.ruler.at("text", plain)
     md.block.ruler.at("reference", definition)
     md.inline.ruler.at("link", destination)
     md.inline.ruler.at("image", destination)
     md.core.ruler.at("inline", inlines)
     md.parse(text)
-    # The parser normalizes CRLF/CR before running rules. Convert only the collected
-    # offsets back; all bytes outside a destination remain exactly as authored.
-    raw_positions = []
-    index = 0
-    while index < len(text):
-        raw_positions.append(index)
-        index += 2 if text[index:index + 2] == "\r\n" else 1
+    if "\r\n" not in text:
+        return dict(sorted(spans.items()))
+    # Each CRLF occupies one position in MarkdownIt's normalized source.
+    raw_positions = [match.start() for match in re.finditer(r"\r\n|.", text, re.DOTALL)]
     return {(raw_positions[start], raw_positions[end - 1] + 1): path
             for (start, end), path in sorted(spans.items())}
+
+
+async def _resolve[T](
+    sources: Iterable[T], register: Callable[[T], Awaitable[str]], deadline: float,
+) -> dict[T, str]:
+    """Share the concurrency limit and preserve successes when an optional file is unavailable."""
+    resolved: dict[T, str] = {}
+    slots = asyncio.Semaphore(4)
+
+    async def one(source: T) -> None:
+        async with slots:
+            with suppress(FileFailure):
+                resolved[source] = await register(source)
+
+    # Prefer explicit files to relative candidates, preserving order within each group.
+    unique = dict.fromkeys(sources)
+    ordered = sorted(unique, key=lambda path: isinstance(path, Path) and not path.is_absolute())
+    with suppress(TimeoutError):
+        async with asyncio.timeout_at(deadline), asyncio.TaskGroup() as group:
+            for source in ordered[:MAX_LOCAL_FILES]:
+                group.create_task(one(source))
+    return resolved
+
+
+type _Source = Path | AmpAttachment | InlineMedia
+type _Spans = dict[tuple[int, int], _Destination]
+
+
+def _spans(item: HistoryItem, *, bare: bool = False) -> _Spans:
+    text = item.content.text
+    spans: _Spans = {}
+    if item.kind == "message" and item.role == "user":
+        spans = {(positions[start], positions[end - 1] + 1): path
+                 for part, positions in revision_markdown_parts(text)
+                 for (start, end), path in _destinations(part).items()}
+    elif item.kind == "message" and item.role == "assistant":
+        spans = _destinations(text, bare=bare)
+    if isinstance(item, LocalFileItem):
+        spans.update({span: _Destination(path, "media") for span, path in item.file_spans.items()
+                      if text[slice(*span)] in ("[image]", "[audio]")})
+    return spans
+
+
+def _replace(item: HistoryItem, spans: _Spans, links: dict[_Source, str], remaining: int) -> tuple[int, list[str]]:
+    """Apply non-overlapping edits within the encoded byte budget and return links in source order."""
+    text = item.content.text
+    cursor = len(text)
+    parts: list[str] = []
+    applied = []
+    for (start, end), dest in sorted(spans.items(), reverse=True):
+        path = dest.source
+        if path not in links or end > cursor:
+            continue
+        link = links[path]
+        if dest.kind == "media" and item.kind == "message":
+            link = f"[音频]({link})" if text[start:end] == "[audio]" else f"![输入图片]({link})"
+        elif dest.kind == "bare":
+            link = f"[{path.name}]({link})"
+        delta = len(to_json(link)) - len(to_json(text[start:end]))
+        if delta > remaining:
+            continue
+        remaining -= delta
+        parts.extend((text[end:cursor], link))
+        cursor = start
+        applied.append(links[path])
+    if parts:
+        parts.append(text[:cursor])
+        item.content.text = "".join(reversed(parts))
+    return remaining, list(dict.fromkeys(reversed(applied)))
+
+
+async def publish_attachments(
+    page: HistoryPage, publish: Callable[[str], Awaitable[str]], deadline: float,
+) -> HistoryPage:
+    """Publish only handles associated with the stored rows, never paths in their text."""
+    handles = (ref.handle for item in page.items for ref in item._attachments
+               if _LOCAL_REF.fullmatch(ref.link))
+    links = await _resolve(handles, publish, deadline)
+    remaining = MAX_LINKED_PAGE_BYTES - sum(len(item.model_dump_json().encode()) for item in page.items)
+    for item in page.items:
+        refs = {ref.link: ref for ref in item._attachments}
+
+        def replace(match: re.Match[str], refs: dict[str, Attachment] = refs) -> str:
+            nonlocal remaining
+            marker = match.group()
+            ref = refs.get(marker)
+            if ref is None or ref.handle not in links:
+                return marker
+            url = f"{links[ref.handle]}#name={quote(ref.name, safe='')}"
+            delta = len(url.encode()) - len(marker)
+            if delta > remaining:
+                return marker
+            remaining -= delta
+            return url
+
+        item.content.text = _LOCAL_REF.sub(replace, item.content.text)
+    return page
 
 
 async def link_history(
     page: HistoryPage, register: Callable[[Path | str, str], Awaitable[str]], *,
     backend: str, deadline: float,
 ) -> HistoryPage:
-    """Best-effort registration within the history request's remaining time and size budgets."""
-    # Amp's page contains shared cache objects, and its cursor hashes their native text.
+    """Publish native history without changing the cached items used by native cursors."""
+    async def publish(path: _Source) -> str:
+        if isinstance(path, InlineMedia):
+            raise FileFailure("file_unreadable")
+        value = await register(path.url, "amp") if isinstance(path, AmpAttachment) else await register(path, backend)
+        return f"{value}#name={quote(path.name, safe='')}"
+
     page = page.model_copy(deep=True)
-    destinations: list[dict[tuple[int, int], Path | AmpAttachment]] = []
-    for item in page.items:
-        text = item.content.text
-        if item.kind == "message" and item.role == "user":
-            destinations.append({(positions[start], positions[end - 1] + 1): path
-                                 for part, positions in revision_markdown_parts(text)
-                                 for (start, end), path in _destinations(part).items()})
-        else:
-            destinations.append(_destinations(text) if item.kind == "message" and item.role == "assistant" else {})
-        if isinstance(item, LocalFileItem):
-            destinations[-1].update({span: path for span, path in item.file_spans.items()
-                                     if text[slice(*span)] in ("[image]", "[audio]")})
-    paths = dict.fromkeys(path for spans in destinations for path in spans.values())
-    # Relative candidates must not exhaust the existing budget for explicit files.
-    selected = sorted(paths, key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
-    links: dict[Path | AmpAttachment, str] = {}
-    slots = asyncio.Semaphore(4)
-
-    async def register_one(path: Path | AmpAttachment) -> None:
-        async with slots:
-            try:
-                source: Path | str
-                if isinstance(path, AmpAttachment):
-                    # Copied Amp URLs retain their native owner.
-                    source, owner = path.url, "amp"
-                else:
-                    source, owner = path, backend
-                # Basename is display-only; fragments never reach the opaque attachment endpoint.
-                links[path] = f"{await register(source, owner)}#name={quote(path.name, safe='')}"
-            except FileFailure:
-                pass  # Optional attachments must not discard readable conversation text.
-
-    try:
-        async with asyncio.timeout_at(deadline):
-            async with asyncio.TaskGroup() as group:
-                for path in selected:
-                    group.create_task(register_one(path))
-    except TimeoutError:
-        pass  # Children have settled; retain already registered destinations.
-
-    size = sum(len(item.model_dump_json().encode()) for item in page.items)
+    destinations = [_spans(item) for item in page.items]
+    paths = (dest.source for spans in destinations for dest in spans.values())
+    links = await _resolve(paths, publish, deadline)
+    remaining = min(MAX_LINKED_PAGE_BYTES - sum(len(item.model_dump_json().encode()) for item in page.items),
+                    512 * 1024 - len(page.model_dump_json().encode()))
     for item, spans in zip(page.items, destinations, strict=True):
-        for (start, end), path in sorted(spans.items(), reverse=True):
-            if path not in links:
-                continue
-            previous = item.content.text
-            link = links[path]
-            if isinstance(item, LocalFileItem) and (start, end) in item.file_spans and item.kind == "message":
-                link = f"[音频]({link})" if previous[start:end] == "[audio]" else f"![输入图片]({link})"
-            text = previous[:start] + link + previous[end:]
-            before = len(item.model_dump_json().encode())
-            item.content.text = text
-            after = len(item.model_dump_json().encode())
-            if size + after - before > MAX_LINKED_PAGE_BYTES or len(page.model_dump_json().encode()) > 512 * 1024:
-                item.content.text = previous
-            else:
-                size += after - before
+        remaining, _ = _replace(item, spans, links, remaining)
     return HistoryPage.model_validate(page.model_dump())
+
+
+async def link_record(
+    item: HistoryItem, register: Callable[[_Source], Awaitable[str]], *, deadline: float,
+) -> tuple[HistoryItem, list[Attachment]]:
+    """Keep only references applied to this record, with distinct names for aliases."""
+    spans = _spans(item, bare=True)
+    paths = dict.fromkeys(dest.source for dest in spans.values())
+    handles = await _resolve(paths, register, deadline)
+    reserved = set(_LOCAL_REF.findall(item.content.text))
+    markers: dict[tuple[str, str], str] = {}
+    attachments = {}
+    links: dict[_Source, str] = {}
+    available = (f"attachment:{i}" for i in count() if f"attachment:{i}" not in reserved)
+    for path in paths:
+        if (handle := handles.get(path)) is None:
+            continue
+        key = (handle, path.name)
+        if key not in markers:
+            markers[key] = marker = next(available)
+            media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            attachments[marker] = Attachment(handle, path.name, media_type, marker)
+        links[path] = markers[key]
+    result = item.model_copy(deep=True)
+    _, applied = _replace(result, spans, links, MAX_LINKED_PAGE_BYTES - len(result.model_dump_json().encode()))
+    return HistoryItem.model_validate(result.model_dump()), [attachments[key] for key in applied]
