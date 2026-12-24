@@ -2,7 +2,7 @@
 
 ## 目标
 
-Codex 执行期间，Worker 将已完成的历史条目转换成现有 [HistoryItem](../../app/contracts/conversation.py#L74)，把正文中的本地文件引用注册到控制端，替换链接后按会话追加到 `worker.sqlite3`。普通附件、图片和音频按内容哈希保存在 Worker 私有目录。JSONL 按需导出，不维护第二份历史。同一转换接口也接受原生 rollout JSONL。只改 Codex 的历史生产过程，保留原生会话文件、续办、现有历史查询和分页协议。
+Codex 执行期间，Worker 将已完成的历史条目转换成现有 [HistoryItem](../../app/contracts/conversation.py#L74)，把正文中的本地文件引用注册到控制端，替换链接后按会话追加到 `worker.sqlite3`，支持按 Flow 和 Attempt 检索。普通附件、图片和音频按内容哈希保存在 Worker 私有目录。JSONL 按需导出，不维护第二份历史。同一转换接口也接受原生 rollout JSONL。只改 Codex 的历史生产过程，保留原生会话文件、续办、现有历史查询和分页协议。
 
 ## 方案
 
@@ -16,7 +16,8 @@ event = {"method": "item/completed", "params": {
     "threadId": sid, "turnId": "t1",
     "item": {"id": "m1", "type": "agentMessage", "phase": "commentary", "text": body},
 }}
-await recorder.append(sid, converter.convert(sid, event))
+await recorder.append(sid, converter.convert(sid, event), flow_id=42, attempt_id=101)
+assert [seq for seq, _ in store.page_attempt(42, 101, sid, after_seq=0, limit=10)] == [1]
 first, = store.export_jsonl(sid)
 message = HistoryItem.model_validate_json(first)
 assert message.content.text == f"见 [报告]({link}#name=report.txt)"
@@ -28,7 +29,7 @@ row = {"type": "response_item", "payload": {
 }}
 meta = {"type": "session_meta", "payload": {"id": sid, "cwd": str(workspace)}}
 rollout.write_text("".join(json.dumps(r) + "\n" for r in (meta, row)), encoding="utf-8")
-await importer.append(sid, converter.convert(sid, rollout))
+await importer.append(sid, converter.convert(sid, rollout), flow_id=42, attempt_id=101)
 assert HistoryItem.model_validate_json(next(import_store.export_jsonl(sid))).content == message.content
 
 (workspace / "out/report.txt").unlink()
@@ -36,6 +37,7 @@ assert await console.download(link) == b"v1"
 ```
 
 - 在实时示例中再完成一条消息。重新导出的首行与首次一致，共两行，每行独立通过模型校验。即使 turn 汇总再次包含两条消息，也只保存两条。续办同一会话继续追加，其他会话单独存储。
+- Flow 42 在 Attempt 101 写入上述两条消息后，用 Attempt 102 续办同一会话并写入第三条。按会话读取返回序号 1、2、3。按 Flow 42 和 Attempt 102 在该会话内分页只返回序号 3，换成 Flow 43 则为空。用 `EXPLAIN QUERY PLAN` 确认按 Attempt 分页命中联合索引，无需额外排序。
 - 同一命令的调用和结果按顺序生成 `tool_call`、`tool_result`，共享 `call_id`。不因正文相同合并独立消息。分析内容、凭据、原始协议包和本地附件定位字段不能进入标准条目。
 - 同一张图片在两条消息出现，另有一段音频。磁盘只增加两个内容文件，三处引用保留各自的名称、类型和顺序。重启 Worker 后原链接仍返回对应字节。导出和 SQLite 分页不读取附件内容，也不包含内嵌媒体的 Base64。
 - 重放同一完成事件或重新导入同一份文件，已提交的条目和引用均不增加。模拟批次写入失败，该批条目和关联一起回滚，既有历史和执行结果不变。
@@ -48,26 +50,29 @@ class CodexHistoryConverter:
     def convert(self, session_id: str, source: Mapping[str, object] | Path) -> Iterator[HistoryItem]: ...
 
 class HistoryRecorder:
-    async def append(self, session_id: str, items: Iterable[HistoryItem]) -> None: ...
+    async def append(self, session_id: str, items: Iterable[HistoryItem], *,
+                     flow_id: int, attempt_id: int) -> None: ...
 
 class HistoryStore:
     def page(self, session_id: str, after_seq: int, limit: int) -> list[tuple[int, HistoryItem]]: ...
+    def page_attempt(self, flow_id: int, attempt_id: int, session_id: str,
+                     after_seq: int, limit: int) -> list[tuple[int, HistoryItem]]: ...
     def export_jsonl(self, session_id: str) -> Iterator[bytes]: ...
 ```
 
 1. Codex 适配器负责识别输入，把稳定来源键编码为 HistoryItem.id。实时输入是解码后的 App Server 通知，沿用线程和 turn 匹配规则，接收已完成条目，跳过增量片段，汇总只补缺失条目。保留原有最终答案提取和错误处理。文件输入是受信任的 Worker 本地 rollout 路径，沿用 [原生历史](../../app/worker/agents/codex/history.py) 的目录、会话校验、字节偏移和大小限制。两端共用角色、工具、脱敏、媒体和未知记录处理规则，保留来源可提供的时间和稳定标识。压缩记录只公开可见统计。
-2. Worker 运行层拥有写入生命周期。执行中按会话有序消费完成通知，避免在同步协议读取中等待网络，结束或取消时收尾已接收的记录。复用 [正文链接处理](../../app/worker/agents/history_links.py#L177) 和 [文件注册](../../app/worker/runtime.py#L572)，在现有权限和预算内解析 Markdown 本地路径、相对工作区引用及提取的媒体。成功后只替换对应位置，保留展示名。助手正文中边界明确的绝对路径和显式相对路径（如 `./out/report.txt`）也按相同权限检查，成功后生成可点击链接。
+2. Worker 运行层在接收事件时绑定[本次分配](../../app/worker/execution/lifecycle.py#L316)的 `assignment.flow_id` 和 `assignment.task.attempt_id`，避免异步写入时误用续办后的身份。文件导入由调用方为每批提供已确认的归属，跨 Attempt 的文件按已知边界分批，归属不明时只转换、不入库。执行中按会话有序消费完成通知，避免在同步协议读取中等待网络，结束或取消时收尾已接收的记录。复用 [正文链接处理](../../app/worker/agents/history_links.py#L177) 和 [文件注册](../../app/worker/runtime.py#L572)，在现有权限和预算内解析 Markdown 本地路径、相对工作区引用及提取的媒体。成功后只替换对应位置，保留展示名。助手正文中边界明确的绝对路径和显式相对路径（如 `./out/report.txt`）也按相同权限检查，成功后生成可点击链接。
 3. [文件服务](../../app/worker/transfer.py#L277) 负责快照。先按会话工作区和现有控制台权限校验来源，在大小和数量限制内读取，复用 [内嵌媒体解码](../../app/worker/agents/codex/history.py#L122)。将已读字节按 SHA-256 原子发布到 Worker 私有的 `history-files/`，相同内容复用文件，不硬链接工作区原件。控制端登记快照句柄，沿用 [控制台链接权限](../../app/controler/workers/files.py#L82)。每次引用独立检查授权，哈希不能作为下载凭据。控制端已有的上传引用保持原样。
 4. [Worker 状态层](../../app/worker/state/database.py#L127) 迁移已有数据库，保留执行状态和旧文件句柄。新增以下数据，二进制内容留在文件系统。
 
    | 表 | 数据与约束 |
    | --- | --- |
-   | `history_items` | 会话 ID、递增序号、稳定来源键、标准 HistoryItem JSON。以会话和序号为主键，会话内来源键唯一。 |
+   | `history_items` | 非空整数 `flow_id` 和 `attempt_id`、会话 ID、递增序号、稳定来源键、标准 HistoryItem JSON。主键为 `(session_id, seq)`，会话内来源键唯一。新增非唯一联合索引 `history_items_by_attempt (flow_id, attempt_id, session_id, seq)`。 |
    | `history_blobs` | SHA-256 主键、字节数和私有存储位置。 |
    | `history_attachments` | 以会话、序号和引用顺序定位，关联内容哈希，保存原名、媒体类型、文件句柄和控制端链接。 |
 
-5. Worker 在事务外完成文件和网络操作，随后用短事务批量追加条目和附件索引。实时记录用 turn、条目标识和输出类别区分，同一来源缺少标识时用稳定的源内位置区分，文件记录按原生文件身份和字节偏移定位。文件导入使用独立会话历史，禁止向已有实时历史直接重放整份 rollout。写入失败时报告错误并停止本次记录，不删除可能已有引用的快照。未关联文件的自动回收留待后续处理。
-6. 存储层按会话和序号升序读取 `after_seq` 之后的条目，从 0 开始请求第一页。导出按同一顺序逐行返回 UTF-8 JSON，行尾为换行符。保留 [现有查询](../../app/worker/agents/codex/__init__.py#L104) 的原生读取入口和旧游标，首版不切换控制台查询数据源、不自动回填旧会话。实现时更新 [Worker 存储说明](../architecture/worker-storage.md) 和 [会话演练](../feature-walkthroughs/conversation.md)，链接覆盖上述行为的测试。
+5. 重放已入库的来源键时保留原 Flow 和 Attempt 归属。Worker 在事务外完成文件和网络操作，随后用短事务批量追加条目和附件索引。实时记录用 turn、条目标识和输出类别区分，同一来源缺少标识时用稳定的源内位置区分，文件记录按原生文件身份和字节偏移定位。文件导入使用独立会话历史，禁止向已有实时历史直接重放整份 rollout。写入失败时报告错误并停止本次记录，不删除可能已有引用的快照。未关联文件的自动回收留待后续处理。
+6. 存储层按会话和序号升序读取 `after_seq` 之后的条目，从 0 开始请求第一页。`page_attempt` 同时匹配 Flow、Attempt 和会话，沿用会话序号。联合索引以 Flow 和 Attempt 开头，支持按 Flow 查找或进一步限定 Attempt，同一 Attempt 可包含多条历史。导出按同一顺序逐行返回 UTF-8 JSON，行尾为换行符。保留 [现有查询](../../app/worker/agents/codex/__init__.py#L104) 的原生读取入口和旧游标，首版不切换控制台查询数据源、不自动回填旧会话。实现时更新 [Worker 存储说明](../architecture/worker-storage.md) 和 [会话演练](../feature-walkthroughs/conversation.md)，链接覆盖上述行为的测试。
 
 ### 取舍
 
