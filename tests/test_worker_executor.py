@@ -155,6 +155,21 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
     assert "invalid coding output" in result.last_message
 
 
+async def test_busy_session_does_not_consume_original_prompt(tmp_path, initial_workspace, monkeypatch):
+    # An occupied session has not received this request. A correction would omit the user input.
+    journal, pool = initial_workspace
+    task = journal.assignment.task
+    task.resume_session_id = "session-1"
+    agent = RecordingAgent()
+    resume = AsyncMock(side_effect=models.SessionBusy)
+    monkeypatch.setattr(agent, "resume", resume)
+    executor = WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool)
+    result = await executor.execute(task, assignment_secret(), tool_caller=RecordingToolCaller())
+    assert result.exit_code and result.failure_detail == "session busy"
+    assert result.session_id == task.resume_session_id and not agent.started
+    resume.assert_awaited_once()
+
+
 @pytest.mark.parametrize("batched", [False, True])
 async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path, initial_workspace, monkeypatch, batched):
     journal, pool = initial_workspace
@@ -404,7 +419,7 @@ async def test_initial_corrects_completion_in_original_session(
         assert "1/1" in result.last_message
 
 
-@pytest.mark.parametrize("boundary", ["no-session", "session-changed", "session-rejected",
+@pytest.mark.parametrize("boundary", ["no-session", "session-changed", "session-rejected", "session-busy",
                                       "assignment-lost", "lost-during-verification",
                                       "capability-expired", "cancelled"])
 async def test_initial_correction_does_not_cross_execution_authority(
@@ -441,6 +456,8 @@ async def test_initial_correction_does_not_cross_execution_authority(
 
         async def resume(self, session_id, prompt, **kwargs):
             self.resumed.append((session_id, prompt))
+            if boundary == "session-busy":
+                raise models.SessionBusy
             if boundary == "session-rejected":
                 raise models.SessionUnavailable("private adapter diagnostic")
             if boundary == "cancelled":
@@ -460,7 +477,7 @@ async def test_initial_correction_does_not_cross_execution_authority(
         assert result.exit_code != 0
         assert "push-token" not in result.model_dump_json()
     assert len(agent.started) == 1
-    assert len(agent.resumed) == (boundary in {"session-changed", "session-rejected", "cancelled"})
+    assert len(agent.resumed) == (boundary in {"session-changed", "session-rejected", "session-busy", "cancelled"})
 
 
 @pytest.mark.parametrize("problem", ["missing-gh", "expired", "mismatch", "clone-failure", "capacity"])

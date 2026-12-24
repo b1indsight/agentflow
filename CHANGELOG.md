@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Worker 在 Codex 执行期间将标准历史写入 SQLite，按 Flow 和 Attempt 分页，按 Attempt 导出 JSONL。支持从可信原生文件重建指定轮次。数据库升级至版本 8，移除会话映射，保留原有条目和附件关联。控制台和只读查询通过 `export_jsonl()` 读取 SQLite。Worker 协议升至 v69，控制端与 Worker 需一起升级。
+
 - 控制台提前对大文件差异启用虚拟滚动，输入补充要求时不再重新渲染整个详情区。
 
 - 控制台在切换 Flow 时复用最近五个会话的正文，暂停隐藏会话的读取，减少长篇 Markdown 的重复渲染。

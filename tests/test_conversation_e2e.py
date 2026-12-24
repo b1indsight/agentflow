@@ -10,7 +10,7 @@ from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.persistence.database import required
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
 from tests.access import AccessIssuer
-from tests.test_conversation_history import SESSION, message, rollout
+from tests.test_conversation_history import SESSION, import_attempt, message, rollout
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414 -- fixture re-export
 from tests.test_workspace_dispatch import wait_until
@@ -89,10 +89,22 @@ async def test_http_history_finishes_while_execution_is_paused(
             log.write_text("".join(json.dumps({"type": kind, "content": text}) + "\n" for kind, text in steps))
     # Real persisted metadata keeps the history cursor stable while execution moves
     # through preparation, tool dispatch and terminal application.
+    first_attempt = flow.required_attempt_id
     flow = await resume_with_history(store, service, worker, flow, session, backend)
     continuation = required(store.attempts.get_current_attempt(flow))
     continuation.codex_session_id, continuation.session_generation = other_session, 1
     store.attempts.update_attempt(continuation)
+    if backend == "codex":
+        from app.domain.models import WorkspaceBinding
+        from app.worker.agents.history_store import HistoryStore
+        binding = WorkspaceBinding(workspace="a" * 32, generation=1, repository=flow.repo, flow_id=flow.id)
+        async def register_files(self, source):
+            assert source == attachment
+            return await worker.files.register(source, "codex")
+        monkeypatch.setattr(HistoryStore, "register_files", register_files)
+        await import_attempt(worker, path, first_attempt, binding=binding)
+        await import_attempt(worker, path.with_name(path.name.replace(SESSION, OTHER_SESSION)), continuation.id,
+                             binding=binding)
     finish = agent.finish
 
     async def finish_session(context):

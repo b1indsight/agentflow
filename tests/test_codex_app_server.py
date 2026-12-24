@@ -7,11 +7,13 @@ import os
 import shutil
 import sys
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from pydantic import SecretStr
 
+from app.contracts.conversation import HistoryItem, HistoryQuery
+from app.contracts.files import FileFailure
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopFence
 from app.domain.models import CodingExecutionContext, SessionUnavailable
@@ -22,6 +24,9 @@ from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.state.execution import ExecutionState
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_conversation_history import SESSION
+from tests.test_file_links import connected_files
+from tests.test_worker_workspaces import acquire, managed_seed
+from tests.test_workspace_dispatch import wait_until
 from tests.wire import assignment_args
 
 
@@ -121,6 +126,18 @@ if case == "missing_answer":
          "item": {"type": "agentMessage", "text": "only commentary", "phase": "commentary"}})
     send(method="turn/completed", params={"threadId": SID, "turn": {"id": "t", "status": "completed", "items": []}})
     sys.exit(0)
+if case == "history":
+    item = {"type": "agentMessage", "id": "m1", "phase": "commentary",
+            "text": "See [report](out/report.txt) ./out/report.txt `./out/code.txt`"}
+    send(method="item/completed", params={"threadId": SID, "turnId": "t", "item": item})
+    while not pathlib.Path("release").exists():
+        time.sleep(0.01)
+    final = {"type": "agentMessage", "id": "m2", "phase": "final_answer", "text": "done"}
+    send(method="turn/completed", params={"threadId": SID, "turn": {
+        "id": "t", "status": "completed", "items": [item, final],
+    }})
+    assert not sys.stdin.read()
+    sys.exit(0)
 if case == "fallback_items":
     send(method="turn/completed", params={"threadId": SID, "turn": {
         "id": "t", "status": "completed", "items": [
@@ -191,8 +208,8 @@ async def test_app_server_rejects_post_submit_failures_without_retrying(server, 
         receive = app_server._Turn.receive
         watchdog = cli_process.wait_for_inactivity
 
-        def observe(rpc, chunk):
-            receive(rpc, chunk)
+        async def observe(rpc, chunk):
+            await receive(rpc, chunk)
             if rpc.turn_id:
                 submitted.set()
 
@@ -350,3 +367,59 @@ async def test_worker_rebinds_live_codex_turn_without_resubmission(server, tmp_p
     assert turns.read_text().splitlines() == [str(pgid)]
     with pytest.raises(ProcessLookupError):
         os.killpg(pgid, 0)
+
+
+async def test_history_saved_before_turn_end_and_published_explicitly(server, server_runtime, tmp_path, monkeypatch):
+    monkeypatch.setenv("CASE", "history")
+    root, _ = managed_seed(tmp_path)
+    async with connected_files(server_runtime, root) as (worker, _runtime, http, _):
+        store = worker.history_store
+        publish = AsyncMock(wraps=worker.publish_files)
+        monkeypatch.setattr(worker, "publish_files", publish)
+        binding = await acquire(worker.workspaces, 42)
+        workspace = (await worker.workspaces.get(binding)).path
+        report = workspace / "out/report.txt"
+        report.parent.mkdir(parents=True)
+        report.write_bytes(b"v1")
+        report.with_name("code.txt").write_bytes(b"private")
+        # Registration is local to the bound workspace. Publication is explicit.
+        async with store.recording(binding, 101) as writer:
+            handle = await writer.register_files(report)
+            assert await writer.register_files(report.relative_to(workspace)) == handle
+            with pytest.raises(FileFailure):
+                await writer.register_files(tmp_path / "codex")
+        agent = CodexAgent(trusted_host=True, history_store=worker.history_store)
+        run = asyncio.create_task(agent.start("task", workspace, context=CodingExecutionContext(history_owner=(binding, 101))))
+        try:
+            await wait_until(lambda: next(store.export_jsonl(101, limit=1), None) is not None or run.done())
+            first, = store.export_jsonl(101)
+            item = HistoryItem.model_validate_json(first)
+            assert item.content.text == "See [report](attachment:0) [report.txt](attachment:0) `./out/code.txt`"
+            publish.assert_not_awaited()
+            query = HistoryQuery(session_id=SESSION, attempt_id=101)
+            masked = await worker.read_history(query.model_copy(update={"read_only": True}))
+            assert handle not in masked.model_dump_json()
+            publish.assert_not_awaited()
+            page = await worker.read_history(query)
+            publish.assert_awaited_once_with(handle)
+            url = page.items[0].content.text.split("](")[1].split("#")[0]
+            assert page.items[0].content.text.count(url) == 2
+            assert first == next(store.export_jsonl(101))
+            assert url.startswith("/api/files/")
+            assert (await http.get(url)).content == b"v1"
+            report.write_bytes(b"v2")
+            assert (await http.get(url)).content == b"v2"
+            report.unlink()
+            assert (await http.get(url)).status_code == 404
+        finally:
+            (workspace / "release").touch()
+            result = await run
+        assert result.last_message == "done"
+        following = store.export_jsonl(101, offset=1, limit=10)
+        assert [HistoryItem.model_validate_json(line).content.text for line in following] == ["done"]
+        before, after = store.export_jsonl(101)
+        assert before == first and b'"text":"done"' in after
+        (line, refs), tail = store.export_jsonl(101, offset=0, limit=2, with_attachments=True)
+        assert line == first and handle.encode() not in line
+        assert [ref.handle for ref in refs] == [handle]
+        assert tail == (after, [])

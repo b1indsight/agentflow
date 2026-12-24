@@ -15,7 +15,7 @@ from app.worker.agents.codex import CodexAgent
 from app.worker.runtime import WorkerRuntime
 from tests.async_helpers import managed_tasks
 from tests.fakes import queue_pair
-from tests.test_conversation_history import SESSION, message, response_item, rollout
+from tests.test_conversation_history import SESSION, import_attempt, message, response_item, rollout
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_workspace_dispatch import wait_until
@@ -128,6 +128,7 @@ assert not sys.stdin.read()
             message("assistant", f"正在检查令牌{echoed}的请求头"),
             response_item("function_call", name="secret", arguments="secret", call_id="secret"),
         ])
+        await import_attempt(worker, path, target.required_attempt_id, flow_id=target.id)
         first = await read(limit=2)
         # Only the authorized live read may use an unconfirmed observation.
         assert (await server.conversations.read(target.id, None, 1)).unavailable_reason == "no_session"
@@ -147,6 +148,7 @@ assert not sys.stdin.read()
                 idle = await read(cursor=cursor)
                 assert idle["status"] == "no_updates" and not idle["items"] and idle["next_cursor"] == cursor
                 file.write("\n" + json.dumps(message("assistant", "Checked")) + "\n")
+            await import_attempt(worker, path, target.required_attempt_id, flow_id=target.id)
             delta = await read(cursor=cursor, limit=1)
             assert delta["items"] == [{**tool, "status": "completed"}] and delta["has_more"]
         assert activity() == before
@@ -169,7 +171,10 @@ assert not sys.stdin.read()
         assert "Ready" in reply.payload["instruction"]
         if separate:
             assert (await read(cursor=delta["next_cursor"]))["items"][0]["text"] == "Checked"
-            path.write_text("")
+            path.unlink()
+            assert (await read(cursor=delta["next_cursor"]))["items"][0]["text"] == "Checked"
+            shortened = rollout(tmp_path / "codex", [message("assistant", "shorter")])
+            await import_attempt(worker, shortened, target.required_attempt_id, flow_id=target.id)
             await read(cursor=cursor, error="cursor_invalid")
 
 

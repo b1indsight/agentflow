@@ -22,7 +22,7 @@ from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.worker.workspace.vcs import _required_stdout
 from tests.test_conversation_e2e import OTHER_SESSION, resume_with_history
-from tests.test_conversation_history import SESSION, message, rollout
+from tests.test_conversation_history import SESSION, import_attempt, message, rollout
 from tests.test_coordinator import claim_coding
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
@@ -39,6 +39,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
     listener = server.database.listener
     server._tasks.append(asyncio.create_task(listener.run(lambda _: None, lambda: None, server.gateway.wake_all)))
     # A resumed Flow has two sessions but only the new Attempt owns the live checkout.
+    previous = source.required_attempt_id
     source = await resume_with_history(store, service, worker, source, OTHER_SESSION, "codex")
     start = agent.start
     coding = asyncio.Queue()
@@ -69,6 +70,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         + json.dumps(message("user", "Obsolete CSV request")) + "\n"
     )
 
+    await import_attempt(worker, transcript.with_name(transcript.name.replace(SESSION, OTHER_SESSION)), previous, flow_id=source.id)
     async with remote_connection(server, worker), httpx.AsyncClient(trust_env=False) as client:
         with monkeypatch.context() as patch:
             if legacy:
@@ -82,6 +84,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         if not legacy:
             await fork(error="no_session")
         attempt = store.attempts.get_current_attempt(source)
+        await import_attempt(worker, transcript, attempt.id, flow_id=source.id)
         attempt.codex_session_id = SESSION
         store.attempts.update_attempt(attempt)
 
@@ -277,6 +280,7 @@ async def test_concurrent_forks_belong_to_callers_and_preserve_direct_children(s
 def conversation():
     service = ConversationService(AsyncMock(), database=Mock())
     service.attempts = Mock()
+    service.attempts.get_attempt.return_value.id = 1
     service.attempts.get_attempt.return_value.codex_session_id = SESSION
     return service
 

@@ -22,7 +22,7 @@ from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from tests.async_helpers import managed_tasks
 from tests.fakes import QueueConnection, StubExecutor
-from tests.test_conversation_history import SESSION, rollout
+from tests.test_conversation_history import SESSION, import_attempt, rollout
 from tests.wire import assignment_args, registered, server_message
 from tests.worker_fixtures import run_worker, worker_runtime
 
@@ -89,9 +89,10 @@ async def test_history_reply_masks_task_push_tokens_without_rewriting_rollout(tm
     source = rollout(tmp_path / "codex", [{"type": "response_item", "payload": {
         "type": "function_call_output", "call_id": "call", "output": "old=opaque-old new=opaque-renewed",
     }}])
+    await import_attempt(client, source)
     original = source.read_bytes()
     connection = QueueConnection()
-    query = ConversationQuery(**call_header(), method="worker.history", arguments=HistoryArguments(session_id=SESSION))
+    query = ConversationQuery(**call_header(), method="worker.history", arguments=HistoryArguments(session_id=SESSION, attempt_id=1))
     async with managed_tasks(run_worker(client, connection)):
         await connection.receive_message()  # Registration request.
         await connection.incoming.put(server_message(query, epoch="e1").model_dump_json())

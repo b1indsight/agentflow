@@ -62,7 +62,7 @@ from tests.flow_fixtures import (
 )
 from tests.github import RecordingGitHub
 from tests.test_cancel_drain import running
-from tests.test_conversation_history import SESSION, codex_agent, message, rollout
+from tests.test_conversation_history import SESSION, codex_agent, import_attempt, message, rollout
 from tests.test_coordinator import apply_result, coordinator
 from tests.test_merge import route_merge
 from tests.test_revision_delivery import revision_output, verified_result
@@ -1749,6 +1749,7 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     ]
     path = rollout(tmp_path, records)
     reader = codex_agent(tmp_path, monkeypatch)
+    await import_attempt(reader, path, attempt.id)
     seen_cursors: list[str | None] = []
 
     async def query(worker_id, request):
@@ -1792,6 +1793,7 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     with path.open("a") as file:
         file.write(json.dumps(stamped("assistant", "Final appended assistant reply", 100)) + "\n")
 
+    await import_attempt(reader, path, attempt.id)
     ConsoleStore(store._db).request_sync(issue_flow.id)
     only_worker_due()
     third_claim = sync.store.claim()

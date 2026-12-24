@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from threading import Lock
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
@@ -100,12 +103,14 @@ def _read_workspace(root: int, path: Path, expected: LocalFile | None = None) ->
 
 
 @contextmanager
-def _directory(root: Path, path: Path, *, create: bool = False) -> Iterator[int]:
+def open_directory(root: Path, path: Path, *, create: bool = False) -> Iterator[int]:
     """Anchor each private directory lookup to the previous open descriptor."""
     with ExitStack() as stack:
         fd = os.open(root, _DIRECTORY)
         stack.callback(os.close, fd)
         for name in path.relative_to(root).parts:
+            if name == "..":
+                raise ValueError("invalid directory")
             if create:
                 try:
                     os.mkdir(name, 0o700, dir_fd=fd)
@@ -130,7 +135,7 @@ async def _operate[T](pool: RepositoryWorkspaces, binding: WorkspaceBinding, ope
         return await pool.file_operation(binding, operation, active=active)
     except (FileNotFoundError, VcsVerificationError):
         raise FileFailure("file_not_found") from None
-    except (OSError, ValueError):
+    except (OSError, ValueError, sqlite3.Error):
         raise FileFailure("file_unreadable") from None
 
 
@@ -150,6 +155,51 @@ async def read_local_file(source: dict[str, JsonValue]) -> bytes:
         raise FileFailure("file_not_found") from None
     except (OSError, ValidationError):
         raise FileFailure("file_unreadable") from None
+
+
+@dataclass(frozen=True)
+class InlineMedia:
+    """Decoded Codex media held until the original workspace binding has been verified."""
+
+    name: str
+    data: bytes
+
+
+class HistoryFile(BaseModel):
+    """Console-only reference bound to the workspace that produced the history item."""
+
+    binding: WorkspaceBinding
+    file: LocalFile
+    media: bool
+
+
+# Only this worker owns the root. Concurrent native queries must reuse the same inode.
+_history_publication = Lock()
+
+
+def save_history_file(root: Path, folder: Path, media: InlineMedia) -> LocalFile:
+    """Write converter output under one verified directory, reusing identical files."""
+    name, data = media.name, media.data
+    if len(data) > MAX_FILE_BYTES or not re.fullmatch(r"[a-f0-9]{64}\.[a-z0-9]+", name):
+        raise FileFailure("file_unreadable")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with open_directory(root, folder, create=True) as directory, _history_publication:
+        try:
+            identity, saved = _read_workspace(directory, Path(name))
+        except FileNotFoundError:
+            staging = f".{uuid4().hex}.tmp"
+            fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+            try:
+                with os.fdopen(fd, "wb") as stream:
+                    stream.write(data)
+                os.replace(staging, name, src_dir_fd=directory, dst_dir_fd=directory)
+            except BaseException:
+                os.unlink(staging, dir_fd=directory)
+                raise
+            identity, saved = _read_workspace(directory, Path(name))
+    if saved != data:
+        raise FileFailure("file_changed")
+    return identity
 
 
 class WorkerFileService:
@@ -208,7 +258,7 @@ class WorkerFileService:
     def _publish(self, access: WorkspaceAccess, kind: str, content: bytes) -> tuple[str, Path]:
         directory = self._folder(kind, access.binding, access.attempt_id)
         path = directory / uuid4().hex
-        with _directory(self._root, directory, create=True) as fd:
+        with open_directory(self._root, directory, create=True) as fd:
             _require_access(directory, path, write=True)
             output = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
             try:
@@ -232,7 +282,7 @@ class WorkerFileService:
         if path.parent != directory:
             raise FileFailure("file_not_found")
         _require_access(directory, path)
-        with _directory(self._root, directory) as fd:
+        with open_directory(self._root, directory) as fd:
             expected = record.file.model_copy(update={"path": Path(path.name)})
             return _read_workspace(fd, expected.path, expected)[1]
 
@@ -253,9 +303,7 @@ class WorkerFileService:
                 raise FileFailure("file_not_found")
             content = self._stored(backend, record)
         else:
-            _require_access(directory, directory / path)
-            identity, content = _read_workspace(root, path)
-            record_access(self._root, access.binding, path, identity.device, identity.inode)
+            _, content = self._read_bound(root, directory, access.binding, path)
         return self._publish(access, "shared", content)[0]
 
     def _worker_entries(self, path: Path) -> set[str]:
@@ -279,7 +327,7 @@ class WorkerFileService:
         return not path.is_absolute() or "workspaces" in self._worker_entries(path)
 
     def _check_console(self, path: Path) -> None:
-        private = {"files", "worker.sqlite3", "worker.sqlite3-wal", "worker.sqlite3-shm",
+        private = {"artifacts", "files", "worker.sqlite3", "worker.sqlite3-wal", "worker.sqlite3-shm",
                    "worker.sqlite3-journal", "repos", "inference"}
         if ".." in path.parts or private.intersection(self._worker_entries(path)):
             raise FileFailure("file_not_found")
@@ -290,11 +338,54 @@ class WorkerFileService:
         if resolve_file_access(policy, PurePosixPath(path.absolute()), workspace=PurePosixPath(self._root)) == "deny":
             raise FileFailure("file_not_found")
 
+    def _read_bound(self, root: int, directory: Path, binding: WorkspaceBinding, path: Path,
+                    expected: LocalFile | None = None) -> tuple[LocalFile, bytes]:
+        """Read under the repository lock and include the access in artifact retention decisions."""
+        _require_access(directory, directory / path)
+        identity, content = _read_workspace(root, path, expected)
+        record_access(self._root, binding, path, identity.device, identity.inode)
+        return identity, content
+
+    async def register_history(self, source: Path | InlineMedia, binding: WorkspaceBinding) -> str:
+        """Register a live original or decoded media only while its generation owns the slot."""
+        pool = self._workspaces()
+
+        def collect(fd: int, directory: Path) -> str:
+            if isinstance(source, InlineMedia):
+                identity = save_history_file(self._root, pool.history_media(binding), source)
+            else:
+                target = resolve_session_file(directory, source)
+                self._check_console(target)
+                relative = target.relative_to(directory.resolve(strict=True))
+                identity, _ = self._read_bound(fd, directory, binding, relative)
+            record = HistoryFile(binding=binding, file=identity, media=isinstance(source, InlineMedia))
+            return self._register_source("history", record.model_dump(mode="json"))
+
+        return await _operate(pool, binding, collect)
+
+    async def _read_history(self, record: HistoryFile) -> bytes:
+        pool = self._workspaces()
+
+        def read(fd: int, directory: Path) -> bytes:
+            path = record.file.path
+            if not record.media:
+                return self._read_bound(fd, directory, record.binding, path, record.file)[1]
+            with open_directory(self._root, pool.history_media(record.binding)) as media_fd:
+                _, data = _read_workspace(media_fd, path, record.file)
+            if hashlib.sha256(data).hexdigest() != path.stem:
+                raise FileFailure("file_changed")
+            return data
+
+        return await _operate(pool, record.binding, read)
+
     def _register_console(self, source: Path | dict[str, JsonValue], backend: str) -> str:
         try:
             if isinstance(source, Path):
                 self._check_console(source)
-                identity, _ = _read(source.resolve(strict=True))
+                resolved = source.resolve(strict=True)
+                if resolved != source:
+                    self._check_console(resolved)
+                identity, _ = _read(resolved)
                 record = identity.model_dump(mode="json")
             else:
                 record = source
@@ -325,6 +416,8 @@ class WorkerFileService:
                 )
             if backend in {"workspace", "shared", "received"}:
                 raise FileFailure("file_not_found")
+            if backend == "history":
+                return await self._read_history(HistoryFile.model_validate(source))
             if isinstance(source.get("path"), str):
                 await asyncio.to_thread(self._check_console, Path(str(source["path"])))
             if read_console is not None:

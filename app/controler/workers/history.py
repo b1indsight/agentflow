@@ -138,21 +138,27 @@ class HistoryWindows:
 
     @property
     def archive_key(self) -> str | None:
-        """Duplicate formal sessions belong to the earliest Attempt in the HTTP archive."""
-        return self._query().session_id if self.identity.session_id else None
+        """Codex stores each attempt independently. Native backends share session files."""
+        if not self.identity.session_id:
+            return None
+        query = self._query()
+        if query.session_id.startswith(("T-", "agy-")):
+            return query.session_id
+        return f"attempt:{query.attempt_id}"
 
     def _query(self, cursor: str | None = None, limit: int = 100) -> HistoryQuery:
         if not self.identity.session_id:
             raise ConversationFailure("no_session")
         try:
             return HistoryQuery(
-                session_id=self.identity.session_id, cursor=cursor, limit=limit, read_only=self._read_only,
+                session_id=self.identity.session_id, attempt_id=self.identity.attempt_id,
+                cursor=cursor, limit=limit, read_only=self._read_only,
             )
         except ValidationError as exc:
             raise ConversationFailure("cursor_invalid" if cursor is not None else "history_unreadable") from exc
 
     async def read(self, cursor: str | None = None, limit: int = 100) -> HistoryPage:
-        """Read a native page. Only the live MCP binding permits provisional history."""
+        """Read a worker page. Only the live MCP binding permits provisional history."""
         query = self._query(cursor, limit)
         if self._worker_id is None:
             self._worker_id = await asyncio.to_thread(self._service.attempts.session_worker, self.identity.attempt_id)

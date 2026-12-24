@@ -90,7 +90,7 @@ def _migrate_v4_to_v5(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA user_version=5")
 
 
-def _initialize(db: sqlite3.Connection) -> None:
+def _initialize_v5(db: sqlite3.Connection) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version == 5:
         return
@@ -117,6 +117,44 @@ def _initialize(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA user_version=5")
 
 
+def _initialize(db: sqlite3.Connection) -> None:
+    # Another connection may have finished migration while we waited for BEGIN IMMEDIATE.
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == 8:
+        return
+    if version == 7:
+        db.execute("DROP VIEW IF EXISTS session_items")
+        db.execute("DROP INDEX IF EXISTS history_sessions")
+        db.execute("DELETE FROM kv WHERE key GLOB 'attempt/[[]*,*]'")
+    elif version == 6:
+        for table in ("history_items", "history_attachments"):
+            db.execute(f"ALTER TABLE {table} RENAME TO old_{table}")
+    else:
+        _initialize_v5(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS history_items (
+        flow_id INTEGER NOT NULL, attempt_id INTEGER NOT NULL, seq INTEGER NOT NULL,
+        source_key TEXT NOT NULL, item TEXT NOT NULL,
+        PRIMARY KEY(flow_id, attempt_id, seq), UNIQUE(flow_id, attempt_id, source_key))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS history_attachments (
+        flow_id INTEGER NOT NULL, attempt_id INTEGER NOT NULL, seq INTEGER NOT NULL,
+        position INTEGER NOT NULL, name TEXT NOT NULL, media_type TEXT NOT NULL, handle TEXT NOT NULL, link TEXT NOT NULL,
+        PRIMARY KEY(flow_id, attempt_id, seq, position),
+        FOREIGN KEY(flow_id, attempt_id, seq) REFERENCES history_items ON DELETE CASCADE)""")
+    db.execute("CREATE INDEX history_items_attempt_seq ON history_items(attempt_id,seq)")
+    if version in (6, 7):
+        db.execute("DELETE FROM kv WHERE key GLOB 'history/recorded/*'")
+    if version == 6:
+        if db.execute("SELECT 1 FROM old_history_items GROUP BY flow_id,attempt_id "
+                      "HAVING count(DISTINCT session_id)>1 LIMIT 1").fetchone():
+            raise ExecutionStateError("conflicting history attempt")
+        db.execute("INSERT INTO history_items SELECT flow_id,attempt_id,seq,source_key,item FROM old_history_items")
+        db.execute("""INSERT INTO history_attachments SELECT flow_id,attempt_id,seq,position,name,media_type,handle,link
+                      FROM old_history_attachments LEFT JOIN old_history_items USING(session_id,seq)""")
+        db.execute("DROP TABLE old_history_attachments")
+        db.execute("DROP TABLE old_history_items")
+    db.execute("PRAGMA user_version=8")
+
+
 WORKER_ID = "worker/id"
 POOL_ROOT = "workspace/root"
 INFERENCE = "workspace/inference"
@@ -139,7 +177,8 @@ def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
         os.close(fd)
     with closing(sqlite3.connect(path)) as db, db:
         db.row_factory = sqlite3.Row
-        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 5
+        db.execute("PRAGMA foreign_keys=ON")
+        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 8
         db.execute("BEGIN IMMEDIATE" if initialize or write else "BEGIN")
         if initialize:
             _initialize(db)

@@ -103,13 +103,13 @@ Content-Type: application/json
 | 读完旧会话 | 收到 `Fixed`，`reached_end=true`，但 Flow 页的 `has_more=true`。 | 继续翻页。即使某页 `items` 为空，只要还有下一页也要推进游标。 |
 | 进入新会话 | 收到 `Follow-up`，标有新 Attempt、新 session 和代次；`has_more=false`。 | 保留页尾游标，下次从这里查追加的完整记录。不要据此判断任务已结束。 |
 
-[HTTP 入口](../../app/controler/http/api.py#L157)调用 `ConversationService.read(flow_id, cursor, limit)`。会话服务解析外层游标，选出本页的 Attempt，再调用绑定这一轮的 [HistoryWindows.read](../../app/controler/workers/history.py)。窗口找到原 Worker，向 [ConversationBroker](../../app/controler/workers/conversation.py) 提交本轮会话和原生游标。[Worker](../../app/worker/runtime.py) 返回一页后，[会话服务](../../app/controler/workers/conversation.py)标注归属。若本轮已读完且还有下一轮，下一次 GET 才切换 Attempt。
+[HTTP 入口](../../app/controler/http/api.py#L157)调用 `ConversationService.read(flow_id, cursor, limit)`。会话服务解析外层游标，选出本页的 Attempt，再调用绑定这一轮的 [HistoryWindows.read](../../app/controler/workers/history.py)。窗口找到原 Worker，向 [ConversationBroker](../../app/controler/workers/conversation.py) 提交本轮会话和 Worker 游标。Codex 执行时按 Flow 和 Attempt 直接写入 SQLite，[Worker](../../app/worker/runtime.py) 调用 `export_jsonl()` 读取本轮记录。返回一页后，[会话服务](../../app/controler/workers/conversation.py)标注归属。若本轮已读完且还有下一轮，下一次 GET 才切换 Attempt。
 
 可用 [Agy 续读用例](../../tests/test_agy_history.py#L32) 验证同一行内的分页。让 `finish` 工具调用携带答复摘要，以 `limit=1` 连读两页，依次收到工具调用和助手答复。随后追加一条尚未写入换行的用户消息，沿第二页游标轮询，确认空页保留原位置。补齐换行后沿空页游标再读，新消息只出现一次。
 
 对照[双 Worker 用例](../../tests/test_conversation_proxy.py#L339)和[接口错误表](../architecture/conversation-api.md#错误与边界)。查询繁忙时稍后重读原页，未分配 Worker 或尚无正式会话时等状态改变后再读首屏。只为取回消息时，无需重启编码。
 
-旧会话缺失而后续会话可读时，保留旧页的缺口并读下一轮。末尾 Worker 离线或查询超时时，保留当前位置，恢复后重试同页。遇到 `409 cursor_invalid`，丢弃这次分页状态，不带游标从头读。
+模拟旧会话中间一条已提交的记录缺失，切换到新会话。确认旧页标记 `history_unavailable`，沿游标仍能读到下一轮。控制台应持续展示缺口，直到该段完整重读成功。[会话切换](../../tests/test_conversation_proxy.py) · [控制台同步](../../tests/test_console_sync.py)末尾 Worker 离线或查询超时时，保留当前位置，恢复后重试同页。遇到 `409 cursor_invalid`，丢弃这次分页状态，不带游标从头读。
 
 ## 四、从已有会话创建独立 Flow
 
@@ -158,3 +158,21 @@ uv run pytest -q -rs tests/test_conversation_proxy.py tests/test_conversation_e2
 ## 历史依据
 
 [重写前的说明](https://github.com/b1indsight/agentflow/blob/870a9bf35d6f2f4883f3f31d0f88108d96477d3b/docs/feature-walkthroughs/conversation.md)
+
+## 核对 Worker 留存的 Codex 历史
+
+1. 在执行结束前调用 `worker.history_store.export_jsonl(attempt_id, limit=10)`，确认报告链接保存为本地引用。调用 `await writer.register_files(report)` 后，把句柄传给 `await worker.publish_files(handle)`，确认返回的链接可下载。[实时记录与下载演练](../../tests/test_codex_app_server.py)
+2. 续办后调用 `export_jsonl(attempt_id)`，确认每轮独立导出。移走原生文件后，控制台仍可从 SQLite 读取历史。
+3. 重建时只替换指定的 Attempt，同一 Flow 在重建期间不能续办。[恢复与脱敏验证](../../tests/test_history_file_links.py)
+
+导入时使用该 Worker 的原始分配记录。以下示例假定整个文件属于同一轮，`secrets` 是该轮需脱敏的凭据。
+
+```python
+store = worker.history_store
+history = CodexHistory(CodexRollouts(), secrets=secrets)
+recovery = HistoryRecovery(store, history)
+attempt = (assignment.binding, assignment.task.attempt_id)
+await recovery.recover(rollout_path, attempt)
+```
+
+恢复会替换该轮所有记录。请确认原生文件仅包含这一个 Attempt。文件不完整、没有可见记录或写入失败时，原有记录保持不变。
