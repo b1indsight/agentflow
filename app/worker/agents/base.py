@@ -15,7 +15,7 @@ from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.protocol.execution import AgentUsage
-from app.domain.inference_models import InferenceMessage
+from app.domain.ask import AskMessage
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.permissions import (
@@ -26,7 +26,7 @@ from app.worker.permissions import (
 from app.worker.transfer import WorkerFileService, read_local_file
 from app.worker.workspace.credentials import redact_agent_text
 
-type AgentPrompt = str | list[InferenceMessage]
+type AgentPrompt = str | list[AskMessage]
 
 
 def cli_prompt(prompt: AgentPrompt) -> str:
