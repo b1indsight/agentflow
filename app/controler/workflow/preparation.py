@@ -102,4 +102,6 @@ class PreparationReads:
             issue = await self.read(job, Issue(repository, number).refetch)
         except GitHubError as exc:
             raise PreparationReadFailure(exc) from exc
+        if not issue.title.strip() and not issue.body.strip():
+            raise AttemptTaskUnavailable("GitHub Issue has no readable task content")
         return f"{issue.title}\n\n{issue.body}" if issue.body else issue.title

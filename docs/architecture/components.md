@@ -84,6 +84,8 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [执行器](../../app/worker/execution/executor.py)通过同一个[编码接口](../../app/worker/agents/base.py)启动或恢复 Codex、Amp、Agy。新会话使用本次任务指定的编码设置，恢复已有会话不会把后来的全局默认设置强加给它。
 
+工作区准备和独立推理共用[单轮 Ask 输入输出](../../app/domain/ask.py)。输入包含消息、可选的输出 Schema、字节预算和超时。输出通过请求 ID 和摘要关联输入，`parse_for` 检查字节数并按需严格解析 JSON，字段语义由调用方校验。[独立推理](../../app/domain/inference_models.py)要求有限超时。[工作区准备](../../app/worker/execution/preparation.py)根据本地技能快照组装提示词，使用[带图片和会话标识的扩展协议](../../app/contracts/protocol/ask.py)。控制端与 Worker 之间的 `AskTask` 和 `AskResult` 仍表示准备任务及其回执。
+
 共享 skill 由工作端后台同步，使用来源仓库单独的只读授权。`INITIAL` 阶段取当前来源最近成功发布的本地快照，固定该槽位的快照引用并立即链接不冲突的常驻项；随后同一工作区执行只读 `ASK` 准备作业（使用当前后端的工具模型设置，无推送凭据与 MCP），在同一回合内原地完成分支命名与可选 skill 选择并在本地建软链（已有分支且无可选 skill 时零模型调用短路）；`CODING` 阶段直接沿用已建好的链接，不再安装 skill 或调用选 skill 模型。同步时依据工作区链接、槽位固定引用和正在进行的安装回收旧版，至少保留一份快照，见[安装与回收逻辑](../../app/worker/workspace/skill.py)。
 
 只需要无工作区模型判断的工作走推理路径，比如判断 PR 评审评论是在提问还是要求修改，不需要占用原 Flow 的代码目录。[推理调度](../../app/controler/workflow/inference.py)将它们作为推理 Job 派发给可用执行者：符合条件时优先使用控制端托管的 bub 推理 worker，也可以由支持推理的 Agent Worker（含仅执行推理的原生 Worker）在独立会话中完成；Agent Worker 优先按该 Flow 当前 Attempt 的 `coding_agent` 选后端并读取对应工具模型设置，缺失或未授权时回退到 Worker 排名第一的后端。如何由判断变成下一轮编码，见[评审循环](review-loop.md)。

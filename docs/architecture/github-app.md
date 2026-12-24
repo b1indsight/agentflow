@@ -164,3 +164,11 @@ uv run pytest -q -rs tests/test_ingress.py tests/test_webhook_inbox.py tests/tes
 ## 历史依据
 
 [重写前的说明](https://github.com/b1indsight/agentflow/blob/870a9bf35d6f2f4883f3f31d0f88108d96477d3b/docs/architecture/github-app.md)
+
+## GitHub 文本何时可以进入任务？
+
+[文本处理模块](../../app/github/text.py)为 GitHub 资源提供三种可读文本。标题和提交消息用普通文本，正文与评论按 Markdown 区分注释和代码，差异片段用代码转义。评审版本和控制台读取旧记录时也应用这些规则。任务准备在清理后检查 Issue 是否还有可读内容。
+
+Webhook 验签和审计使用原始投递。适配层从原始评论提取停止请求，控制端核对事件类型、作者和权限。机器人回执也按原始行比对。可读文本仍可能包含恶意指令，不能据此授予权限。过滤范围和示例见[外部文本方案](../plan/sanitize-github-external-input.md)。
+
+评审上下文在裁剪后再过滤一次，避免截断的反引号改变注释含义。历史快照沿用入库时的内容计算摘要和核对失效条件。交给 Judge 和 Worker 的是可读副本，读取不会改写快照。

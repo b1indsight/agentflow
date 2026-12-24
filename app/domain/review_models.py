@@ -10,6 +10,7 @@ from app.domain.context_models import ReviewContext
 from app.domain.judge_models import JudgeDecision
 from app.domain.models import FeedbackRef, ReviewItemKind
 from app.github import ReviewThreads
+from app.github.text import CodeText, MarkdownText
 
 
 class FeedbackUpdate(BaseModel):
@@ -20,7 +21,7 @@ class FeedbackUpdate(BaseModel):
     kind: ReviewItemKind
     github_id: int = Field(gt=0)
     author: str
-    body: str
+    body: MarkdownText
     updated_at: AwareDatetime
     deleted: bool = False
     # Persistence-only invalidation; an edited command can later become ordinary feedback.
@@ -29,7 +30,7 @@ class FeedbackUpdate(BaseModel):
     submitted: bool = False
     path: str | None = None
     original_commit_id: str | None = None
-    diff_hunk: str | None = None
+    diff_hunk: CodeText | None = None
 
 
 class ReviewFeedback(FeedbackUpdate, FeedbackRef):

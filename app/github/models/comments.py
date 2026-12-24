@@ -7,6 +7,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from app.github.errors import translate_errors
 from app.github.pagination import Batch, next_cursor, validate_limit
+from app.github.text import CodeText, MarkdownText
 
 FeedbackSource = Literal["issue_comments", "pr_comments", "reviews"]
 
@@ -30,7 +31,7 @@ class Comment(BaseModel):
     node_id: str | None = None
     author: str | None
     is_bot: bool = False
-    body: str
+    body: MarkdownText
     updated_at: datetime | None
     created_at: AwareDatetime | None = Field(default=None, exclude_if=lambda value: value is None)
     url: str | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -60,7 +61,7 @@ class InlineComment(Comment):
     """Code location and reply identity when the source supplies them."""
 
     path: str | None = Field(default=None, exclude_if=lambda value: value is None)
-    diff_hunk: str | None = Field(default=None, exclude_if=lambda value: value is None)
+    diff_hunk: CodeText | None = Field(default=None, exclude_if=lambda value: value is None)
     reply_to_id: int | None = None
     original_commit_id: str | None = None
 

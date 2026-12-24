@@ -23,7 +23,8 @@ from app.contracts.turn import TurnContext
 from app.domain.flow_policy import ORIGIN_KINDS, FlowFact
 from app.domain.inference_models import InferenceSummary
 from app.domain.models import Flow
-from app.github.console import Observation
+from app.github.console import Observation, display_body
+from app.github.text import visible_text
 from app.persistence.console_page import Cursor, resolve_snapshot, slice_page, source_statuses
 from app.persistence.database import LIVE_FLOW_SQL, Repository, Row, required
 from app.persistence.job_activity import activity_alias, activity_keys, object_key_sql
@@ -108,7 +109,8 @@ _PREVIOUS = (
 )
 _SELECT = (
     "key,version,attempt_id,source,kind,occurred_at,updated_at,observed_at,author,title,"
-    f"left({_CURRENT_DISPLAY_BODY},2000) AS body,length({_CURRENT_DISPLAY_BODY}) AS body_length,"
+    f"CASE WHEN key LIKE 'github:%%' THEN {_CURRENT_DISPLAY_BODY} ELSE left({_CURRENT_DISPLAY_BODY},2000) END AS body,"
+    f"length({_CURRENT_DISPLAY_BODY}) AS body_length,"
     "url,parent_key,deleted,metadata,"
     "(source!='flow' AND source!='worker' AND occurred_at<%s) AS prior," + _PREVIOUS
 )
@@ -116,6 +118,18 @@ _SELECT = (
 
 def _digest(content: dict[str, object]) -> str:
     return hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _preview(row: Row) -> ActivityItem:
+    # A historical HTML comment can span the preview boundary. Filter before slicing.
+    if row["key"].startswith("github:"):
+        body = display_body(row["kind"], row["body"])
+        metadata = row["metadata"]
+        if isinstance(excerpt := metadata.get("code_excerpt"), str):
+            metadata = {**metadata, "code_excerpt": visible_text(excerpt, kind="code")}
+        row = {**row, "metadata": metadata, "title": visible_text(row["title"], kind="plain"), "body": body[:2000],
+               "body_length": len(body)}
+    return ActivityItem.model_validate(row)
 
 
 def _escape_nul(item: Observation) -> Observation:
@@ -366,7 +380,7 @@ class ActivityStore(Repository):
             next_cursor = encode(rows[-1])
         return ActivityPage(
             previous_cursor=previous,
-            items=[ActivityItem.model_validate(row) for row in rows],
+            items=[_preview(row) for row in rows],
             snapshot=snapshot,
             total=total,
             has_more=more,
@@ -421,7 +435,7 @@ class ActivityStore(Repository):
             )
         page, more = slice_page(rows, limit)
         return ActivityPage(
-            items=[ActivityItem.model_validate(row) for row in page],
+            items=[_preview(row) for row in page],
             snapshot=snapshot,
             total=total,
             has_more=more,
@@ -453,12 +467,16 @@ class ActivityStore(Repository):
             )
         body = _display_body("")
         row = self._db.one(
-            f"SELECT substring({body} FROM %s FOR %s) AS text,length({body}) AS n"
+            f"SELECT kind,CASE WHEN key LIKE 'github:%%' THEN {body} ELSE substring({body} FROM %s FOR %s) END AS text,"
+            f"length({body}) AS n"
             " FROM console_activity WHERE flow_id=%s AND key=ANY(%s) AND version=%s",
             (offset + 1, limit, flow_id, activity_keys(key), version),
         )
         if row is None:
             raise ConsoleFailure("content_not_found", 404)
+        if key.startswith("github:"):
+            text = display_body(row["kind"], row["text"])
+            row.update(text=text[offset:offset + limit], n=len(text))
         if offset > row["n"]:
             raise ConsoleFailure("offset_invalid", 422)
         end = offset + len(row["text"])
@@ -471,7 +489,7 @@ class ActivityStore(Repository):
         """Compare complete immutable text, with explicit CPU/input budgets, never a clipped diff."""
         with self._db.read_snapshot() as tx:
             current = tx.one(
-                f"SELECT left({_CURRENT_DISPLAY_BODY},65537) AS body,left(title,4097) AS title,{_PREVIOUS}"
+                f"SELECT kind,left({_CURRENT_DISPLAY_BODY},65537) AS body,left(title,4097) AS title,{_PREVIOUS}"
                 " FROM console_activity current WHERE flow_id=%s AND key=ANY(%s) AND version=%s",
                 (flow_id, activity_keys(key), version),
             )
@@ -481,13 +499,16 @@ class ActivityStore(Repository):
             if previous is None:
                 raise ConsoleFailure("previous_version_not_found", 404)
             old = required(tx.one(
-                f"SELECT left({_display_body('')},65537) AS body,left(title,4097) AS title"
+                f"SELECT kind,left({_display_body('')},65537) AS body,left(title,4097) AS title"
                 " FROM console_activity WHERE flow_id=%s AND key=ANY(%s) AND version=%s",
                 (flow_id, activity_keys(key), previous),
             ))
         for item in (old, current):
             if len(item["body"]) > 65536 or len(item["title"]) > 4096:
                 raise ConsoleFailure("diff_too_large", 422)
+            if key.startswith("github:"):
+                item["title"] = visible_text(item["title"], kind="plain")
+                item["body"] = display_body(item["kind"], item["body"])
         # Splitting on LF keeps trailing empty lines and CRLF changes visible.
         before = (old["title"] + "\n\n" + old["body"]).split("\n")
         after = (current["title"] + "\n\n" + current["body"]).split("\n")

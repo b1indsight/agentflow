@@ -58,7 +58,7 @@ class WorkspaceInitResult(ProtocolModel):
 
 
 class AskTask(ProtocolModel):
-    """Read-only workspace preparation run with utility model settings before initial coding."""
+    """Preparation assignment. The worker builds the model input from its local skill snapshot."""
 
     kind: Literal["ask"] = "ask"
     coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -72,6 +72,8 @@ class AskTask(ProtocolModel):
 
 
 class AskResult(ProtocolModel):
+    """Preparation receipt after local skill selection and naming validation."""
+
     kind: Literal["ask"] = "ask"
     title: str | None = Field(default=None, min_length=1, max_length=256)
     branch_slug: str | None = Field(default=None, min_length=3, max_length=48)

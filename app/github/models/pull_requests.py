@@ -21,6 +21,7 @@ from app.github.models.issues import (
 )
 from app.github.pagination import Batch
 from app.github.repositories import Repository, normalize_branch
+from app.github.text import visible_text
 
 if TYPE_CHECKING:
     from githubkit_schemas.latest.models import DiffEntry, PullRequestReviewComment
@@ -135,11 +136,13 @@ class PullRequest(ObservedResource):
             "number": data.number, "state": data.state, "head_branch": data.head.ref,
             "head_sha": data.head.sha, "base_branch": data.base.ref,
         }
-        for field in ("title", "merged", "merged_at", "merge_commit_sha"):
+        if full or _observed(data, "title"):
+            fields["title"] = visible_text(data.title, kind="plain")
+        for field in ("merged", "merged_at", "merge_commit_sha"):
             if full or _observed(data, field):
                 fields[field] = getattr(data, field)
         if full or _observed(data, "body"):
-            fields["body"] = data.body or ""
+            fields["body"] = visible_text(data.body or "", kind="markdown")
         if full or (_observed(data.base, "repo") and data.base.repo is not None):
             fields["repo"] = data.base.repo.full_name
         if full or _observed(data.base, "sha"):

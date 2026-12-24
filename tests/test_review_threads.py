@@ -99,6 +99,40 @@ async def test_invalid_thread_reads_never_look_complete(pr, monkeypatch, fault):
         assert result.limitations == ("thread:identity-mismatch",)
 
 
+@pytest.mark.parametrize("gap", [None, comment(1)], ids=["missing", "duplicate"])
+async def test_incomplete_page_can_prove_reply_presence_but_not_absence(pr, monkeypatch, gap):
+    # A missing sibling must not hide a posted reply when retrying an interrupted write.
+    marker = "<!-- MARK -->"
+    reply = comment(4, author="agentflow-bot[bot]", bot=True, body=marker, reply_to=1)
+
+    async def graphql(query, variables):
+        return {"node": thread(comments=[comment(1), gap, reply])}
+
+    github_fakes.patch_bot_app(monkeypatch)
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: SimpleNamespace(async_graphql=graphql))
+    resource = github.ReviewThread(pr, "T1", root_comment_id=1)
+    assert await resource.find_reply(marker) == 4
+    with pytest.raises(github.GitHubError) as error:
+        await resource.find_reply("<!-- other -->")
+    assert error.value.kind is github.GitHubErrorKind.UNEXPECTED_RESPONSE
+
+
+async def test_reply_recovery_ignores_cross_page_duplicate_with_marker(pr, monkeypatch):
+    # The first observation of an ID wins even if the later page claims a matching marker.
+    marker = "<!-- MARK -->"
+
+    async def graphql(query, variables):
+        if variables["cursor"] is None:
+            return {"node": thread(comments=[comment(1), comment(2, reply_to=1)], cursor="next")}
+        return {"node": thread(comments=[
+            comment(i, author="agentflow-bot[bot]", bot=True, body=marker, reply_to=1) for i in (2, 3)
+        ])}
+
+    github_fakes.patch_bot_app(monkeypatch)
+    github_fakes.install_client(monkeypatch, lambda _, **kwargs: SimpleNamespace(async_graphql=graphql))
+    assert await github.ReviewThread(pr, "T1", root_comment_id=1).find_reply(marker) == 3
+
+
 async def test_reply_uses_root_rest_endpoint_and_exact_app_marker(pr, monkeypatch):
     writes = []
 
@@ -107,17 +141,17 @@ async def test_reply_uses_root_rest_endpoint_and_exact_app_marker(pr, monkeypatc
         return SimpleNamespace(parsed_data=SimpleNamespace(id=900))
 
     async def graphql(query, variables):
-        return {"node": thread(comments=[comment(1), comment(2, body="MARK", reply_to=1),
-            comment(3, author="agentflow-bot[bot]", bot=True, body="prefix MARK", reply_to=1),
-            comment(5, author="agentflow[bot]", bot=True, body="MARK", reply_to=1),
-            comment(4, author="AgentFlow-bot[bot]", bot=True, body="note\nMARK", reply_to=1)])}
+        return {"node": thread(comments=[comment(1), comment(2, body="<!-- MARK -->", reply_to=1),
+            comment(3, author="agentflow-bot[bot]", bot=True, body="prefix <!-- MARK -->", reply_to=1),
+            comment(5, author="agentflow[bot]", bot=True, body="<!-- MARK -->", reply_to=1),
+            comment(4, author="AgentFlow-bot[bot]", bot=True, body="note\n<!-- MARK -->", reply_to=1)])}
 
     github_fakes.patch_bot_app(monkeypatch)
     client = SimpleNamespace(async_graphql=graphql, rest=SimpleNamespace(pulls=SimpleNamespace(
         async_create_reply_for_review_comment=reply)))
     github_fakes.install_client(monkeypatch, lambda _, **kwargs: client)
     resource = github.ReviewThread(pr, "T1", root_comment_id=1)
-    assert await resource.find_reply("MARK") == 4
+    assert await resource.find_reply("<!-- MARK -->") == 4
     assert await resource.reply("note") == 900
     assert writes == [(("owner", "repo", 17, 1), {"body": "note"})]
 

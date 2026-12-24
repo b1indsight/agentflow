@@ -10,6 +10,7 @@ import pytest
 from app import github as gh
 from app.controler.github_sync.dispatcher import GitHubSync
 from app.controler.github_sync.feedback import FeedbackService
+from app.controler.review.feedback import discussion_update
 from app.domain import models
 from app.domain.flow_policy import FlowEvent
 from app.github.models import threads as thread_api
@@ -264,6 +265,20 @@ async def test_repeated_review_does_not_downgrade_an_authorized_signal(store, gi
     await sync_feedback(store, github)
     item = store.reviews.pending(review_flow.id)[0]
     assert item.version == 1 and item.signal == "request_changes" and item.submitted
+
+
+async def test_hidden_command_in_review_keeps_independent_signal(
+    store, github, review_flow, clock, feedback_resources,
+):
+    # The review state still applies when its projected body looks like a command.
+    review = gh.RemoteFeedback(github_id=101, author="alice", body="/fl\u200bow stop",
+                               updated_at=clock.now, state="changes_requested")
+    update = discussion_update(models.ReviewItemKind.REVIEW_BODY, review, action="submitted", authorized=True)
+    assert ingest(store, review_flow, update)
+    github.pages["reviews", None] = gh.Batch(items=[review])
+    await sync_feedback(store, github)
+    item, = store.reviews.pending(review_flow.id)
+    assert item.signal == "request_changes" and item.body == ""
 
 
 async def test_observed_review_then_authorized_submission_preserves_request_changes(store, github, review_flow, clock, feedback_resources):

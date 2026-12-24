@@ -1,21 +1,24 @@
-"""Bounded, business-independent text inference requests, results and safe failures."""
+"""Text-only Ask calls with inference dispatch, retry and failure semantics."""
 
-import hashlib
-import json
 from datetime import datetime
-from typing import Annotated, Literal, Self
-from uuid import uuid4
+from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
+from app.domain.ask import (
+    MAX_INPUT_BYTES,
+    MAX_OUTPUT_BYTES,
+    AdapterVersion,
+    AskInput,
+    AskMessage,
+    AskOutput,
+    AskResponseError,
+    RequestId,
+)
 from app.domain.attempts import CodingBackend
-from app.domain.json import strict_json
 
-MAX_INPUT_BYTES = 128_000
-MAX_OUTPUT_BYTES = 64_000
+InferenceMessage = AskMessage
 LOCAL_BUB_WORKER_ID = "__local_bub__"
-RequestId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
-AdapterVersion = Annotated[str, Field(strict=True, pattern=r"^[a-zA-Z0-9._/-]{1,64}$")]
 FailureCode = Literal[
     "unavailable", "busy", "connection_closed", "rpc_timeout", "execution_timeout",
     "rate_limited", "backend_unavailable", "authentication", "configuration",
@@ -32,70 +35,18 @@ class InferenceModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
-class InferenceMessage(InferenceModel):
-    role: Literal["system", "user", "assistant"]
-    content: str = Field(strict=True, max_length=MAX_INPUT_BYTES)
+class InferenceTask(AskInput):
+    """Dispatched inference always requires a finite deadline."""
 
-
-class InferenceTask(InferenceModel):
-    version: Literal[1] = 1
-    request_id: RequestId = Field(default_factory=lambda: uuid4().hex)
-    messages: list[InferenceMessage] = Field(min_length=1, max_length=64)
-    output_schema: dict[str, JsonValue] | None = None
-    max_output_bytes: int = Field(default=MAX_OUTPUT_BYTES, strict=True, gt=0, le=MAX_OUTPUT_BYTES)
     timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
 
-    @model_validator(mode="after")
-    def _bounds(self) -> Self:
-        if len(self.model_dump_json().encode()) > MAX_INPUT_BYTES:
-            raise ValueError("inference input exceeds byte limit")
-        pending: list[tuple[JsonValue, int]] = [(self.output_schema, 0)]
-        while pending:
-            value, depth = pending.pop()
-            if depth > 32:
-                raise ValueError("inference schema exceeds nesting limit")
-            if isinstance(value, dict):
-                ref = value.get("$ref")
-                if isinstance(ref, str) and not ref.startswith("#"):
-                    raise ValueError("external schema references are not supported")
-                pending.extend((child, depth + 1) for child in value.values())
-            elif isinstance(value, list):
-                pending.extend((child, depth + 1) for child in value)
-        return self
 
-    @property
-    def digest(self) -> str:
-        canonical = json.dumps(self.model_dump(mode="json"), sort_keys=True,
-                               ensure_ascii=False, separators=(",", ":"))
-        return hashlib.sha256(canonical.encode()).hexdigest()
-
-
-class InferenceOutput(InferenceModel):
-    request_id: RequestId
-    request_digest: str = Field(strict=True, pattern=r"^[0-9a-f]{64}$")
-    text: str = Field(strict=True, max_length=MAX_OUTPUT_BYTES)
-    adapter_version: AdapterVersion
-    model: str | None = Field(default=None, strict=True, max_length=256)
-
-    @model_validator(mode="after")
-    def _bytes(self) -> Self:
-        if len(self.text.encode()) > MAX_OUTPUT_BYTES:
-            raise ValueError("inference output exceeds byte limit")
-        return self
-
+class InferenceOutput(AskOutput):
     def validate_for(self, task: InferenceTask) -> None:
-        """Correlate before parsing; schemas remain the caller's business contract."""
-        if self.request_id != task.request_id or self.request_digest != task.digest:
-            raise InferenceError(InferenceFailure(code="invalid_response"))
-        if len(self.text.encode()) > task.max_output_bytes:
-            raise InferenceError(InferenceFailure(code="output_limit"))
-        if not self.text.strip():
-            raise InferenceError(InferenceFailure(code="invalid_response"))
-        if task.output_schema is not None:
-            try:
-                strict_json(self.text)
-            except ValueError:
-                raise InferenceError(InferenceFailure(code="invalid_response")) from None
+        try:
+            self.parse_for(task)
+        except AskResponseError as error:
+            raise InferenceError(InferenceFailure(code=error.code)) from None
 
 
 class InferenceCapability(InferenceModel):
