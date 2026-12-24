@@ -62,7 +62,7 @@ class _Turn:
     def __init__(
         self, session_id: str | None, thread: dict, turn: dict,
         report: Callable[[str], Awaitable[None]] | None,
-        record: Callable[[dict], None] | None,
+        record: Callable[[dict], Awaitable[None]] | None,
     ):
         self.session_id = session_id
         self.thread = thread
@@ -108,7 +108,7 @@ class _Turn:
                 if "id" in message:
                     await self.response(message)
                 elif self.turn_id and message.get("method") in ("item/completed", "turn/completed"):
-                    self.event(message["method"], message["params"])
+                    await self.event(message["method"], message["params"])
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 raise _ProtocolError from None
 
@@ -149,7 +149,7 @@ class _Turn:
                 raise _ProtocolError
             self.pending = 0
 
-    def event(self, method: str, params: dict) -> None:
+    async def event(self, method: str, params: dict) -> None:
         if not isinstance(params, dict) or params["threadId"] != self.session_id:
             return
         item_completed = method == "item/completed"
@@ -157,7 +157,7 @@ class _Turn:
         if turn_id != self.turn_id:
             return
         if self.record:
-            self.record({"method": method, "params": params})
+            await self.record({"method": method, "params": params})
         if item_completed:
             text = _extract_answer(params["item"])
             if text is not None:
@@ -194,7 +194,7 @@ async def run_app_server(
     timeout: float,
     max_output_bytes: int,
     on_session_started: Callable[[str], Awaitable[None]] | None,
-    record: Callable[[dict], None] | None = None,
+    record: Callable[[dict], Awaitable[None]] | None = None,
 ) -> CodingExecutionResult:
     """Execute one turn over stdio, retrying once only when startup fails before turn/start."""
     secret_values = tuple(secrets)

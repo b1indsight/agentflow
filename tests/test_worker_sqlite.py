@@ -72,7 +72,7 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
             row = db.execute("SELECT * FROM executions WHERE flow_id=3").fetchone()
             assert row["job_id"] == journal["job_id"]
             assert json.loads(row["stopped"])["request_id"] == "stop-1"
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 7
         assert ExecutionState.scan(tmp_path) == [3]
         links.write_text("{}")
     finally:
@@ -124,6 +124,10 @@ def test_upgrade_only_retires_acknowledged_v42_receipts(tmp_path, kind, acknowle
     digest = hashlib.sha256(json.dumps(legacy_content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     with transaction(tmp_path, write=True) as db:
         db.execute("ALTER TABLE executions DROP COLUMN acknowledged_terminal")
+        db.execute("DROP VIEW session_items")
+        db.execute("DROP INDEX history_sessions")
+        db.execute("DROP TABLE history_attachments")
+        db.execute("DROP TABLE history_items")
         db.execute("PRAGMA user_version=3")
         db.execute("UPDATE executions SET state='succeeded',terminal=?,result_digest=?,acknowledged=?",
                    (json.dumps(receipt), digest, acknowledged))
@@ -245,4 +249,4 @@ def test_upgrade_v4_to_v5_merges_selected_workspace_columns(tmp_path: Path) -> N
     with transaction(tmp_path) as db:
         columns = {row["name"] for row in db.execute("PRAGMA table_info(executions)")}
         assert "workspace_bound" in columns and not (columns & {"selected_repository", "selected_workspace", "selected_generation"})
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 6
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 7

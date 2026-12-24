@@ -388,7 +388,7 @@ async def test_history_saved_before_turn_end_and_published_on_read(server, serve
         try:
             await wait_until(lambda: bool(store.page(SESSION, 0, 1)) or run.done())
             first, = store.export_jsonl(SESSION)
-            (seq, item), = store.page_attempt(42, 101, SESSION, 0, 10)
+            (seq, item), = store.page_attempt(42, 101, 0, 10)
             assert item.content.text == "See [report](attachment:0) [report.txt](attachment:0) `./out/code.txt`"
             publish.assert_not_awaited()
             publish.side_effect = FileFailure("query_timeout")

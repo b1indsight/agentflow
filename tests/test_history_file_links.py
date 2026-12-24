@@ -642,7 +642,7 @@ async def test_recorded_cursor_polls_empty_session_and_rejects_missing_history(w
     following = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
     assert following.items[0].content.text == "new"
     with transaction(store.root, write=True) as db:
-        db.execute("UPDATE history_items SET seq=2 WHERE session_id=?", (SESSION,))
+        db.execute("UPDATE history_items SET seq=2 WHERE attempt_id=1")
     with pytest.raises(ConversationFailure, match="history_unavailable"):
         await worker.read_history(query)
 
@@ -679,10 +679,22 @@ async def test_legacy_import_key_is_read_without_rewriting_export(worker):
     store = worker.history_store
     item = HistoryItem(id="file:" + "a" * 64 + ":84", role="assistant", kind="message", content={"text": "old"})
     with transaction(store.root, write=True) as db:
+        # Upgrade an existing session without changing its native identity or attachment ownership.
+        db.execute("DROP VIEW session_items")
+        db.execute("DROP INDEX history_sessions")
+        db.execute("DROP TABLE history_attachments")
+        db.execute("DROP TABLE history_items")
+        db.execute("CREATE TABLE history_items(session_id,seq,flow_id,attempt_id,source_key,item)")
+        db.execute("CREATE TABLE history_attachments(session_id,seq,position,name,media_type,handle,link)")
         db.execute("INSERT INTO history_items VALUES (?,1,42,1,?,?)", (SESSION, item.id, item.model_dump_json()))
+        db.execute("INSERT INTO history_attachments VALUES (?,1,0,'a','text/plain','h','link')", (SESSION,))
+        db.execute("PRAGMA user_version=6")
         db.execute("INSERT INTO kv VALUES (?, '1')", (f"history/recorded/{SESSION}",))
     page = await worker.read_history(HistoryQuery(session_id=SESSION))
     assert page.items[0].id == f"{SESSION}:84"
+    with transaction(store.root) as db:
+        assert tuple(db.execute("SELECT flow_id,attempt_id,seq FROM history_attachments").fetchone()) == (42, 1, 1)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
     assert HistoryItem.model_validate_json(next(store.export_jsonl(SESSION))) == item
 
 

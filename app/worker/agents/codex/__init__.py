@@ -6,10 +6,9 @@ import asyncio
 import json
 import sqlite3
 import tempfile
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import Mapping
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime
-from itertools import chain
 from pathlib import Path
 
 from loguru import logger
@@ -31,7 +30,6 @@ from app.worker.agents.model_catalog import read_model_catalog
 from app.worker.agents.recording import recorded_page
 from app.worker.permissions import FULL_ACCESS, PermissionProfile
 from app.worker.state.database import ExecutionStateError
-from app.worker.state.history import settle_history
 from app.worker.transfer import WorkerFileService, resolve_session_file
 from app.worker.workspace.credentials import (
     agent_environment,
@@ -152,67 +150,6 @@ class CodexAgent(CliCodingAgent):
                         effort = saved.effort
         return model, effort
 
-    @asynccontextmanager
-    async def _recording(
-        self, context: CodingExecutionContext | None, secrets: tuple[str, ...], *, session_id: str | None = None,
-    ) -> AsyncIterator[tuple[Callable[[str], Awaitable[None]], Callable[[dict], None] | None]]:
-        """Reserve a resume before launch, or open a new writer when Codex reports its ID."""
-        store = self._history_store
-        owner = context.history_owner if context else None
-        stack = AsyncExitStack()
-        queue: asyncio.Queue[dict | None] = asyncio.Queue()
-
-        def enqueue(event: dict) -> None:
-            queue.put_nowait(dict(event, received_at=datetime.now(UTC).isoformat()))
-
-        async def attach(thread: str, *, new: bool) -> None:
-            if not store or not owner:
-                return
-            binding, attempt_id = owner
-            try:
-                writer = await stack.enter_async_context(store.recording(thread, binding, attempt_id, new=new))
-            except ConversationFailure as error:
-                if error.code == "query_busy":
-                    raise SessionBusy(error.code) from error
-                raise
-
-            async def consume() -> None:
-                converter = CodexHistoryConverter(secrets)
-                try:
-                    while event := await queue.get():
-                        # Coalesce ready notifications without delaying an isolated message.
-                        events = [event]
-                        while not queue.empty():
-                            event = queue.get_nowait()
-                            if event is None:
-                                break
-                            events.append(event)
-                        await writer.append(chain.from_iterable(converter.convert(thread, msg) for msg in events))
-                        if event is None:
-                            break
-                except (ConversationFailure, OSError, ValueError, RuntimeError, sqlite3.Error) as error:
-                    logger.error("Stopped recording Codex history for Flow {} Attempt {} ({})",
-                                 binding.flow_id, attempt_id, type(error).__name__)
-
-            consumer = asyncio.create_task(consume())
-
-            async def drain() -> None:
-                queue.put_nowait(None)
-                await settle_history(consumer)
-
-            stack.push_async_callback(drain)
-
-        async def started(thread: str) -> None:
-            if session_id is None:
-                await attach(thread, new=True)
-            if context and context.on_session_started:
-                context.on_session_started(thread)
-
-        async with stack:
-            if session_id is not None:
-                await attach(session_id, new=False)
-            yield started, enqueue if store and owner else None
-
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
         output_schema: Path | None = None, context: CodingExecutionContext | None = None,
@@ -246,7 +183,40 @@ class CodexAgent(CliCodingAgent):
             logger.info("codex run started: resume={} output_schema={}",
                         session_id is not None, output_schema is not None)
             secrets = credential_values(environment)
-            async with self._recording(context, secrets, session_id=session_id) as (started, record):
+            store = self._history_store
+            owner = context.history_owner if context else None
+            writer: HistoryStore | None = None
+            converter = CodexHistoryConverter(secrets)
+
+            async def attach(sid: str) -> None:
+                nonlocal writer
+                if store and owner:
+                    try:
+                        writer = await stack.enter_async_context(store.recording(sid, *owner, new=session_id is None))
+                    except ConversationFailure as error:
+                        if error.code == "query_busy":
+                            raise SessionBusy(error.code) from error
+                        raise
+
+            async def started(sid: str) -> None:
+                if session_id is None:
+                    await attach(sid)
+                if context and context.on_session_started:
+                    context.on_session_started(sid)
+
+            async def record(event: dict) -> None:
+                nonlocal writer
+                if writer:
+                    event["received_at"] = datetime.now(UTC).isoformat()
+                    try:
+                        await writer.append(converter.convert(event["params"]["threadId"], event))
+                    except (ConversationFailure, OSError, TypeError, ValueError, RuntimeError, sqlite3.Error) as error:
+                        logger.error("Stopped recording Codex history ({})", type(error).__name__)
+                        writer = None
+
+            async with AsyncExitStack() as stack:
+                if session_id is not None:
+                    await attach(session_id)
                 return await run_app_server(
                     args,
                     cwd=cwd,

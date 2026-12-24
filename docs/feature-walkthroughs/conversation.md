@@ -99,7 +99,7 @@ Content-Type: application/json
 | 读完旧会话 | 收到 `Fixed`，`reached_end=true`，但 Flow 页的 `has_more=true`。 | 继续翻页。即使某页 `items` 为空，只要还有下一页也要推进游标。 |
 | 进入新会话 | 收到 `Follow-up`，标有新 Attempt、新 session 和代次；`has_more=false`。 | 保留页尾游标，下次从这里查追加的完整记录。不要据此判断任务已结束。 |
 
-[HTTP 入口](../../app/controler/http/api.py#L157)调用 `ConversationService.read(flow_id, cursor, limit)`。会话服务解析外层游标，选出本页的 Attempt，再调用绑定这一轮的 [HistoryWindows.read](../../app/controler/workers/history.py)。窗口找到原 Worker，向 [ConversationBroker](../../app/controler/workers/conversation.py) 提交本轮会话和 Worker 游标。[Worker](../../app/worker/runtime.py) 返回一页后，[会话服务](../../app/controler/workers/conversation.py)标注归属。若本轮已读完且还有下一轮，下一次 GET 才切换 Attempt。
+[HTTP 入口](../../app/controler/http/api.py#L157)调用 `ConversationService.read(flow_id, cursor, limit)`。会话服务解析外层游标，选出本页的 Attempt，再调用绑定这一轮的 [HistoryWindows.read](../../app/controler/workers/history.py)。窗口找到原 Worker，向 [ConversationBroker](../../app/controler/workers/conversation.py) 提交本轮会话和 Worker 游标。Codex 执行时按 Flow 和 Attempt 直接写入 SQLite，[Worker](../../app/worker/runtime.py) 用会话映射跨轮读取。返回一页后，[会话服务](../../app/controler/workers/conversation.py)标注归属。若本轮已读完且还有下一轮，下一次 GET 才切换 Attempt。
 
 可用 [Agy 续读用例](../../tests/test_agy_history.py#L32) 验证同一行内的分页。让 `finish` 工具调用携带答复摘要，以 `limit=1` 连读两页，依次收到工具调用和助手答复。随后追加一条尚未写入换行的用户消息，沿第二页游标轮询，确认空页保留原位置。补齐换行后沿空页游标再读，新消息只出现一次。
 
