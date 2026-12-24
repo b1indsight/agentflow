@@ -88,7 +88,7 @@ assert page.model_dump(mode="json") == third.json()
 
 ```python
 before_other = list(store.export_jsonl(other_sid))
-ownership = [HistoryOwner(binding=binding, attempt_id=101)]
+ownership = [(binding, 101, None)]
 await recovery.recover(sid, rollout, ownership)
 assert [item.content.text for _, item in store.page(sid, 0, 10)] == ["第一条", "第二条"]
 assert list(store.export_jsonl(other_sid)) == before_other
@@ -106,7 +106,7 @@ class CodexHistoryConverter:
     def convert(self, session_id: str, source: Mapping[str, object] | Path) -> Iterator[HistoryItem]: ...
 
 class HistoryRecovery:
-    async def recover(self, session_id: str, rollout: Path, ownership: Sequence[HistoryOwner]) -> None: ...
+    async def recover(self, session_id: str, rollout: Path, ownership: Sequence[tuple[WorkspaceBinding, int, int | None]]) -> None: ...
 
 class HistoryStore:
     def recording(self, session_id: str, binding: WorkspaceBinding, attempt_id: int, *,

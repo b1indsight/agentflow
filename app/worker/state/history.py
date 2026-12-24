@@ -1,9 +1,8 @@
-"""Shared history identifiers, attachment metadata and cancellation handling."""
+"""Shared history identifiers and cancellation handling."""
 
 import asyncio
 import re
 from collections.abc import Awaitable
-from dataclasses import dataclass
 from threading import Event
 
 from app.contracts.conversation import ConversationFailure
@@ -38,11 +37,3 @@ def import_offset(key: str) -> int:
     if not match:
         raise ConversationFailure("history_unavailable")
     return int(match[1])
-
-
-@dataclass(frozen=True)
-class Attachment:
-    handle: str
-    name: str
-    media_type: str
-    link: str

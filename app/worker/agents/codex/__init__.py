@@ -28,10 +28,7 @@ from app.worker.agents.codex.rollout import CodexRollouts
 from app.worker.agents.codex.usage import read_usage
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import read_model_catalog
-from app.worker.agents.recording import (
-    RecordedHistoryPage,
-    recorded_page,
-)
+from app.worker.agents.recording import recorded_page
 from app.worker.permissions import FULL_ACCESS, PermissionProfile
 from app.worker.state.database import ExecutionStateError
 from app.worker.state.history import settle_history
@@ -120,8 +117,7 @@ class CodexAgent(CliCodingAgent):
             try:
                 recorded = recorded_page(self._history_store, query)
                 if recorded is not None:
-                    page, refs = recorded
-                    return RecordedHistoryPage(**page.model_dump(), attachments=refs)
+                    return recorded
             except (sqlite3.Error, ExecutionStateError, OSError, ValueError) as error:
                 raise ConversationFailure("history_unreadable") from error
         return self._history.query(query)

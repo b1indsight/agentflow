@@ -17,11 +17,10 @@ from markdown_it.rules_inline.text import text as inline_text
 from mdit_py_plugins.footnote import footnote_plugin
 from pydantic_core import to_json
 
-from app.contracts.conversation import HistoryItem, HistoryPage
+from app.contracts.conversation import Attachment, HistoryItem, HistoryPage
 from app.contracts.files import FileFailure
 from app.worker.agents.amp import AmpAttachment
 from app.worker.agents.history_file import MAX_LOCAL_FILES, LocalFileItem
-from app.worker.state.history import Attachment
 from app.worker.transfer import InlineMedia
 from app.worker.workspace.prompts import revision_markdown_parts
 

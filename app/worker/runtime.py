@@ -92,7 +92,6 @@ from app.worker.agents.history_links import (
 )
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import CatalogUnavailable
-from app.worker.agents.recording import RecordedHistoryPage
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
@@ -444,8 +443,8 @@ class WorkerRuntime:
                     ))
                 if item.call_id:
                     item.call_id = hashlib.sha256(item.call_id.encode()).hexdigest()
-        elif isinstance(page, RecordedHistoryPage):
-            page = await publish_recorded_page(page, page.attachments, self._publish_history_handle, deadline=deadline)
+        elif page._attachments is not None:
+            page = await publish_recorded_page(page, page._attachments, self._publish_history_handle, deadline=deadline)
         else:
             page = await self._publish_history(page, backend, query.session_id, deadline)
         if backend != "codex":

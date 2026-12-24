@@ -16,12 +16,12 @@ from tempfile import TemporaryDirectory
 from threading import Event
 from uuid import uuid4
 
-from app.contracts.conversation import CODEX_THREAD_ID, ConversationFailure, HistoryItem
+from app.contracts.conversation import CODEX_THREAD_ID, Attachment, ConversationFailure, HistoryItem
 from app.contracts.files import FileFailure
 from app.domain.models import WorkspaceBinding
 from app.worker.agents.history_links import link_record
 from app.worker.state.database import KeyValue, transaction
-from app.worker.state.history import Attachment, import_offset, settle_history
+from app.worker.state.history import import_offset, settle_history
 from app.worker.transfer import InlineMedia, WorkerFileService
 
 BATCH_ITEMS = 16

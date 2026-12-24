@@ -25,7 +25,7 @@ from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.codex.history import CodexHistory
 from app.worker.agents.codex.rollout import CodexRollouts
 from app.worker.agents.history_file import MAX_PAGE
-from app.worker.agents.recording import HistoryOwner, HistoryRecovery
+from app.worker.agents.recording import HistoryRecovery
 from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import transaction
@@ -503,7 +503,7 @@ async def test_recorded_page_fits_imported_id_without_rewriting_history(worker, 
     native = await worker.read_history(HistoryQuery(session_id=SESSION))
     binding = await acquire(worker.workspaces, 42)
     recovery = HistoryRecovery(worker.history_store, converter)
-    await recovery.recover(SESSION, path, [HistoryOwner(binding, 1)])
+    await recovery.recover(SESSION, path, [(binding, 1, None)])
     before = list(store.export_jsonl(SESSION))
     # A cursor from before activation must never archive resumed turns under native IDs.
     with pytest.raises(ConversationFailure, match="cursor_invalid"):
@@ -521,7 +521,7 @@ async def test_recorded_page_fits_imported_id_without_rewriting_history(worker, 
     assert not following.has_more
     assert list(store.export_jsonl(SESSION)) == before
     with pytest.raises(ConversationFailure, match="history_unavailable"):
-        await recovery.recover(SESSION, path, [HistoryOwner(binding, 1)])
+        await recovery.recover(SESSION, path, [(binding, 1, None)])
     resumed = HistoryItem(id="live:resumed", role="assistant", kind="message", content={"text": "resumed"})
     async with store.recording(SESSION, _BINDING, 2) as writer:
         await writer.append([resumed])

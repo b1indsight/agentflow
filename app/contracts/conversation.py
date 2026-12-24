@@ -2,6 +2,7 @@
 
 import base64
 import json
+from dataclasses import dataclass
 from typing import Annotated, Literal, Self
 
 from pydantic import (
@@ -118,8 +119,19 @@ class HistoryItem(ConversationModel):
         return None
 
 
+@dataclass(frozen=True)
+class Attachment:
+    handle: str
+    name: str
+    media_type: str
+    link: str
+
+
 class HistoryPage(ConversationModel):
     """Worker response for one session; control adds Flow/Attempt attribution."""
+
+    # Local publication metadata never crosses the wire. An empty list still denotes a stored page.
+    _attachments: list[list[Attachment]] | None = PrivateAttr(default=None)
 
     session_id: SessionId
     items: list[HistoryItem] = Field(default_factory=list, max_length=500)

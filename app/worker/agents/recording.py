@@ -9,11 +9,10 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from pydantic import Field
-
 from app.contracts.conversation import (
     MAX_HISTORY_TIMESTAMP,
     MAX_HISTORY_TOOL_FIELD,
+    Attachment,
     ConversationFailure,
     HistoryPage,
     HistoryQuery,
@@ -30,22 +29,16 @@ from app.worker.agents.history_file import (
     unsafe_call_id,
 )
 from app.worker.agents.history_store import BATCH_ITEMS, HistoryStore, RecoveryBatch
-from app.worker.state.history import Attachment, import_offset, settle_history
+from app.worker.state.history import import_offset, settle_history
 from app.worker.workspace.credentials import credential_values, redact_agent_text
 
 if TYPE_CHECKING:
     from app.worker.agents.codex.converter import CodexHistoryConverter
 
 
-class RecordedHistoryPage(HistoryPage):
-    """Worker-only publication metadata, excluded from the wire response."""
-
-    attachments: list[list[Attachment]] = Field(exclude=True, repr=False)
-
-
 def recorded_page(
     store: HistoryStore, query: HistoryQuery,
-) -> tuple[HistoryPage, list[list[Attachment]]] | None:
+) -> HistoryPage | None:
     """Read a recorded session or leave a legacy session and its offsets to the native reader."""
     after_seq, identity = query.position
     page = HistoryPageBuilder(query, MAX_PAGE)
@@ -60,6 +53,7 @@ def recorded_page(
         source, rows = snapshot
         if identity not in (None, source):
             raise ConversationFailure("cursor_invalid")
+        has_more = False
         for seq, item, refs in rows:
             if item.id.startswith("file:"):
                 item.id = native_history_id(query.session_id, import_offset(item.id))
@@ -81,19 +75,13 @@ def recorded_page(
                 content.name = redact_history_field(content.name, secrets, MAX_HISTORY_TOOL_FIELD)
             handles.update(ref.handle for ref in refs)
             if (associations and len(handles) > MAX_LOCAL_FILES) or not page.try_append(item):
-                return page.finish(after_seq, source, has_more=True), associations
+                has_more = True
+                break
             associations.append([replace(ref, name=redact_agent_text(ref.name, secrets)) for ref in refs])
             after_seq = seq
-    return page.finish(after_seq, source, has_more=False), associations
-
-
-@dataclass(frozen=True)
-class HistoryOwner:
-    """Trusted allocation for a run of projected items. The last run extends to EOF."""
-
-    binding: WorkspaceBinding
-    attempt_id: int
-    count: int | None = None
+    result = page.finish(after_seq, source, has_more=has_more)
+    result._attachments = associations
+    return result
 
 
 @dataclass(frozen=True)
@@ -103,26 +91,29 @@ class HistoryRecovery:
     store: HistoryStore
     converter: "CodexHistoryConverter"
 
-    async def recover(self, session_id: str, rollout: Path, ownership: Sequence[HistoryOwner]) -> None:
-        """Replace only after the entire file converts and every supplied run is populated."""
+    async def recover(
+        self, session_id: str, rollout: Path, ownership: Sequence[tuple[WorkspaceBinding, int, int | None]],
+    ) -> None:
+        """Supply (binding, attempt_id, visible item count) per run, ending with None for EOF."""
         owners = tuple(ownership)
-        if (not owners or owners[-1].count is not None
-                or any(type(o.count) is not int or o.count <= 0 for o in owners[:-1])
-                or any(type(o.attempt_id) is not int or o.attempt_id <= 0
-                       or o.binding.flow_id != owners[0].binding.flow_id for o in owners)):
+        if not owners or owners[-1][2] is not None:
             raise ConversationFailure("history_unavailable")
+        for index, (binding, attempt_id, count) in enumerate(owners):
+            if (type(attempt_id) is not int or attempt_id <= 0 or binding.flow_id != owners[0][0].flow_id
+                    or (index < len(owners) - 1 and (type(count) is not int or count <= 0))):
+                raise ConversationFailure("history_unavailable")
 
         async def batches() -> AsyncIterator[RecoveryBatch]:
             # The last unbounded run forces the native reader to verify EOF.
             stream = self.converter.convert(session_id, rollout)
-            for owner in owners:
-                items = islice(stream, owner.count)
+            for binding, attempt_id, count in owners:
+                items = islice(stream, count)
                 consumed = 0
                 while batch := await settle_history(asyncio.to_thread(list, islice(items, BATCH_ITEMS))):
-                    rows = await self.store.link_batch(session_id, batch, owner.binding)
-                    yield RecoveryBatch(owner.binding.flow_id, owner.attempt_id, rows)
+                    rows = await self.store.link_batch(session_id, batch, binding)
+                    yield RecoveryBatch(binding.flow_id, attempt_id, rows)
                     consumed += len(batch)
-                if not consumed or owner.count is not None and consumed != owner.count:
+                if not consumed or count is not None and consumed != count:
                     raise ConversationFailure("history_unavailable")
 
         try:
