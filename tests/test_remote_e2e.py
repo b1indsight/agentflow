@@ -89,8 +89,9 @@ def remote_flow(
             self.efforts: list[str | None] = []
 
         async def start(self, task, cwd, *, output_schema=None, context=None, model=None,
-                        effort=None, max_output_bytes=None):
+                        effort=None, max_output_bytes=None, timeout_seconds=None):
             if context is None or context.github is None:
+                assert timeout_seconds is None
                 payload: dict[str, object] = {}
                 schema = (
                     json.loads(output_schema.read_text(encoding="utf-8"))
