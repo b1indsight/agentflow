@@ -1,5 +1,11 @@
 import { commandEvent } from "./commandSessions";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { getActivity } from "./api";
 import { jsonCacheBytes, SessionCache } from "./sessionCache";
 import type {
@@ -13,7 +19,7 @@ import type {
 } from "./types";
 
 export const ACTIVITY_CACHE_ROWS = 240;
-export const CONVERSATION_CACHE_FLOWS = 4;
+export const CONVERSATION_CACHE_FLOWS = 5;
 export const ACTIVITY_PROVENANCE_ROWS = 20;
 type Page = {
   cursor: string | null;
@@ -62,6 +68,19 @@ const cache = new SessionCache<number, ConversationState>(
       items: [...state.items],
     }),
 );
+
+const listeners = new Set<() => void>();
+function subscribe(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+/** Hidden views must release their component state when the snapshot leaves the LRU. */
+export function useConversationCached(id: number) {
+  return useSyncExternalStore(subscribe, () => cache.has(id));
+}
 
 /** Project only the fields needed for grouping, provenance boundaries and logical navigation. */
 export function activityIdentity(entry: ActivityItem): ActivityIdentity {
@@ -323,10 +342,14 @@ export function useConversation(
     controller = useRef<AbortController | null>(null),
     wanted = useRef(new Set<string>()),
     revisit = useRef(new Set<string>());
+  const pending = useRef<{ mode: Read; range?: Page } | null>(null);
   const put = (s: ConversationState) => {
     current.current = s;
     // Keep the completed snapshot during a pending read, without weighing its unchanged payload again.
-    if (!s.busy) cache.set(flowId, s);
+    if (!s.busy) {
+      cache.set(flowId, s);
+      for (const listener of listeners) listener();
+    }
     setState(s);
   };
   const read = useCallback(
@@ -334,6 +357,7 @@ export function useConversation(
       controller.current?.abort();
       const c = new AbortController();
       controller.current = c;
+      pending.current = { mode, range };
       const before = current.current;
       const backward = mode === "latest" || mode === "previous";
       let cursor = range ? range.cursor : before.next_cursor;
@@ -463,6 +487,7 @@ export function useConversation(
   );
   useEffect(fillViewport, [state, fillViewport]);
   useEffect(() => {
+    cache.get(flowId); // Promote retained sessions on reactivation too.
     // The detail owns this watermark: a send on another tab must refresh even a cached snapshot.
     // Don't consume it when a tab switch or StrictMode aborts the in-flight read.
     let mounted = true;
@@ -477,6 +502,12 @@ export function useConversation(
       ).then(() => {
         if (mounted) lastRefresh.current = { toolbar, inputs };
       });
+    } else if (
+      controller.current?.signal.aborted &&
+      current.current.busy &&
+      pending.current
+    ) {
+      void read(pending.current.mode, pending.current.range);
     } else if (current.current.snapshot === null) void read("next");
     return () => {
       mounted = false;

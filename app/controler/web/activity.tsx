@@ -8,6 +8,7 @@ import {
   type ComponentProps,
   type ReactNode,
   lazy,
+  memo,
   Suspense,
   useContext,
   useEffect,
@@ -287,7 +288,7 @@ export function numberFootnoteIdentifiers() {
 }
 
 /** Resolve archived destinations at their source; footnotes stay local to this body segment. */
-export function ActivityMarkdown({
+export const ActivityMarkdown = memo(function ActivityMarkdown({
   text,
   url: sourceUrl,
   onFileOpen,
@@ -439,7 +440,7 @@ export function ActivityMarkdown({
       </Markdown>
     </div>
   );
-}
+});
 
 function BodyReadError({ error, retry }: { error: string; retry: () => void }) {
   return (
@@ -1000,6 +1001,10 @@ function MessageHeader({
       },
     );
   };
+  useEffect(() => {
+    // React Activity disconnects the request on hide but preserves the disclosure.
+    if (open && busy) read();
+  }, []);
   const edited =
     flowId !== undefined && entry.previous_version != null && !entry.deleted;
 
@@ -1106,7 +1111,6 @@ function ThreadReplies({
     [error, setError] = useState("");
   const request = useAbortController();
   const read = () => {
-    if (busy) return;
     setBusy(true);
     setError("");
     const cursor = page?.has_more ? page.next_cursor : null;
@@ -1121,7 +1125,8 @@ function ThreadReplies({
     );
   };
   useEffect(() => {
-    read();
+    // Resume an interrupted page without advancing a completed thread on reveal.
+    if (!page || busy) read();
     return () => request.abort();
   }, []);
   const label = "线程回复";
