@@ -37,14 +37,8 @@ from app.worker.transfer import InlineMedia
 from app.worker.workspace.credentials import credential_values, redact_agent_text
 
 _IGNORED_RESPONSE_ITEMS = (
-    "reasoning",
-    "additional_tools",
-    "compaction",
-    "context_compaction",
-    "compaction_trigger",
-    "configuration_update",
+    "reasoning", "additional_tools", "compaction", "context_compaction", "compaction_trigger", "configuration_update",
 )
-
 _LIVE_TOOLS = (
     "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall",
     "webSearch", "imageView", "imageGeneration", "collabAgentToolCall",
@@ -52,21 +46,13 @@ _LIVE_TOOLS = (
 
 
 _MESSAGE_ROLES = ("user", "assistant", "system", "developer")
-_NON_TEXT_BLOCK_PLACEHOLDERS = {
-    "input_image": "[image]",
-    "input_audio": "[audio]",
-    "encrypted_content": "[encrypted_content]",
-}
+_AUDIO_HEADERS = tuple(f"data:audio/{kind};base64," for kind in ("wav", "mpeg", "mp3"))
 _IMAGE_HEADERS = tuple(f"data:image/{kind};base64," for kind in ("png", "jpeg", "webp"))
 
 
 def hidden(item: dict) -> bool:
     """Exclude private and internal items before inspecting any display fields."""
-    return (
-        item.get("type") in _IGNORED_RESPONSE_ITEMS
-        or item.get("phase") == "analysis"
-        or item.get("channel") == "analysis"
-    )
+    return item.get("type") in _IGNORED_RESPONSE_ITEMS or "analysis" in (item.get("phase"), item.get("channel"))
 
 
 def redact_text(value: object, secrets: tuple[str, ...]) -> str:
@@ -85,10 +71,18 @@ def redact_tool_name(value: object, secrets: tuple[str, ...]) -> str:
     return redact_history_field(value, secrets, MAX_HISTORY_TOOL_FIELD)
 
 
-def _media_url(block: object, *, images: bool, live: bool) -> str:
+def _block(block: object, live: bool) -> tuple[str | None, str]:
+    """Read a display value and optional media URL once, without exposing unknown payloads."""
     if not isinstance(block, dict):
-        return ""
+        return None, ""
     kind = block.get("type")
+    if kind in ("input_text", "output_text") or live and kind in ("text", "inputText"):
+        text = block.get("text")
+        return (text if isinstance(text, str) else None), ""
+    if kind == "encrypted_content":
+        return "[encrypted_content]", ""
+    if live and kind == "localImage":
+        return "[image]", ""
     if live and kind in ("inputImage", "inputAudio", "image", "audio"):
         image = kind in ("inputImage", "image")
         url = block.get("url") or block.get("imageUrl" if image else "audioUrl")
@@ -98,12 +92,10 @@ def _media_url(block: object, *, images: bool, live: bool) -> str:
         image = kind == "input_image"
         url = block.get("image_url" if image else "audio_url")
     else:
-        return ""
-    if not isinstance(url, str):
-        return ""
-    if image:
-        return url if images and url.startswith(_IMAGE_HEADERS) else ""
-    return url if url.startswith(("data:audio/wav;base64,", "data:audio/mpeg;base64,", "data:audio/mp3;base64,")) else ""
+        return None, ""
+    if not isinstance(url, str) or not url.startswith(_IMAGE_HEADERS if image else _AUDIO_HEADERS):
+        url = ""
+    return ("[image]" if image else "[audio]"), url
 
 
 def _decode_audio(url: str) -> tuple[str, bytes]:
@@ -151,38 +143,11 @@ def _media(url: str, selected: dict[str, InlineMedia]) -> InlineMedia | None:
     try:
         kind, data = _decode_audio(url) if url.startswith("data:audio/") else decode_image(url, max_bytes=MAX_FILE_BYTES)
         name = f"{hashlib.sha256(data).hexdigest()}.{kind}"
-        if name in selected:
-            return selected[name]
-        if len(selected) >= MAX_LOCAL_FILES:
-            return None
-        selected[name] = InlineMedia(name, data)
-        return selected[name]
+        if name not in selected and len(selected) < MAX_LOCAL_FILES:
+            selected[name] = InlineMedia(name, data)
+        return selected.get(name)
     except (FileFailure, ValueError, OSError, wave.Error, EOFError, RuntimeError):
         return None  # Preserve the media placeholder and the rest of the conversation.
-
-
-def _block_text(block: object, *, live: bool) -> str | None:
-    if not isinstance(block, dict):
-        return None
-    kind = block.get("type")
-    if live:
-        if kind in ("image", "inputImage", "localImage"):
-            return "[image]"
-        if kind in ("audio", "inputAudio"):
-            return "[audio]"
-    if kind in ("input_text", "output_text") or live and kind in ("text", "inputText"):
-        value = block.get("text")
-        return value if isinstance(value, str) else None
-    return _NON_TEXT_BLOCK_PLACEHOLDERS.get(kind) if isinstance(kind, str) else None
-
-
-def _content_blocks(blocks: list, *, live: bool) -> str:
-    """Keep known siblings, never echo a native block's unknown type or payload."""
-    return "\n".join(MASKED if (value := _block_text(block, live=live)) is None else value for block in blocks)
-
-
-def visible_message(role: object, blocks: list, *, live: bool = False) -> bool:
-    return role in _MESSAGE_ROLES and any(_block_text(b, live=live) is not None for b in blocks)
 
 
 def generated_image(data: str) -> tuple[str, dict[tuple[int, int], InlineMedia]]:
@@ -191,56 +156,42 @@ def generated_image(data: str) -> tuple[str, dict[tuple[int, int], InlineMedia]]
     return text, {(0, len(text)): image} if image else {}
 
 
+def _blocks(blocks: list, live: bool) -> list[tuple[str | None, str]]:
+    return [_block(b, live) for b in blocks if not live or isinstance(b, dict)]
+
+
 def redact_blocks(
-    blocks: list, secrets: tuple[str, ...], *, live: bool = False, role: str = "tool",
+    values: list[tuple[str | None, str]], secrets: tuple[str, ...], *, role: str = "tool",
 ) -> tuple[str, dict[tuple[int, int], InlineMedia]]:
     """Redact text before computing media spans. Composer uploads already have controller links."""
-    if live:
-        blocks = [block for block in blocks if isinstance(block, dict)]
-    images = role == "tool" or role == "user" and not re.search(
-        r"^image:[a-f0-9]{64}$", _content_blocks(blocks, live=live), re.MULTILINE,
-    )
+    texts = [text if text is not None else MASKED for text, _ in values]
+    images = role == "tool" or role == "user" and not re.search(r"^image:[a-f0-9]{64}$", "\n".join(texts), re.MULTILINE)
     parts: list[str] = []
     spans: dict[tuple[int, int], InlineMedia] = {}
     selected: dict[str, InlineMedia] = {}
     start = position = 0
-    for i, block in enumerate(blocks):
-        url = _media_url(block, images=images, live=live)
-        if not url or (media := _media(url, selected)) is None:
+    for i, (_, url) in enumerate(values):
+        if not url or (not images and texts[i] == "[image]") or not (media := _media(url, selected)):
             continue
         if start < i:
-            body = _content_blocks(blocks[start:i], live=live)
-            parts.append(redact_text(body, secrets))
+            parts.append(redact_text("\n".join(texts[start:i]), secrets))
             position += len(parts[-1]) + 1
-        placeholder = "[audio]" if url.startswith("data:audio/") else "[image]"
-        parts.append(placeholder)
-        spans[position, position + len(placeholder)] = media
-        position += len(placeholder) + 1
+        parts.append(texts[i])
+        spans[position, position + len(texts[i])] = media
+        position += len(texts[i]) + 1
         start = i + 1
-    if start < len(blocks):
-        body = _content_blocks(blocks[start:], live=live)
-        parts.append(redact_text(body, secrets))
+    if start < len(texts):
+        parts.append(redact_text("\n".join(texts[start:]), secrets))
     return "\n".join(parts), spans
 
 
-def _call_id(payload: dict) -> str | None:
-    for key in ("call_id", "id"):
-        value = payload.get(key)
-        if isinstance(value, str) and value:
-            return value
-    return None
-
-
-def _tool_name(entry: object) -> str | None:
-    if isinstance(entry, str) and entry:
-        return entry
-    if isinstance(entry, dict):
-        if isinstance(entry.get("name"), str) and entry["name"]:
-            return entry["name"]
-        function = entry.get("function")
-        if isinstance(function, dict) and isinstance(function.get("name"), str) and function["name"]:
-            return function["name"]
-    return None
+def _tool_name(entry: Any) -> Any:
+    match entry:
+        case {"name": str(name)} if name:
+            return name
+        case {"function": {"name": str(name)}} if name:
+            return name
+    return entry
 
 
 def _compaction(row: Mapping[str, Any]) -> str:
@@ -361,10 +312,11 @@ class CodexHistoryConverter:
                 author, recipient = item.get("author"), item.get("recipient")
                 if isinstance(blocks, list) and isinstance(author, str) and author and isinstance(recipient, str) and recipient:
                     blocks = [{"type": "output_text", "text": f"[{author} -> {recipient}]"}, *blocks]
-            if not isinstance(blocks, list) or not visible_message(role, blocks, live=live):
+            values = _blocks(blocks, live) if isinstance(blocks, list) else []
+            if role not in _MESSAGE_ROLES or not any(text is not None for text, _ in values):
                 yield masked_message(item_id, timestamp)
                 return
-            body, files = redact_blocks(blocks, secrets, role=role, live=live)
+            body, files = redact_blocks(values, secrets, role=role)
             content = ConversationContent(text=body)
             yield LocalFileItem(id=item_id, timestamp=timestamp, role=role, kind="message",
                                 content=content, file_spans=files)
@@ -380,7 +332,9 @@ class CodexHistoryConverter:
         if kind not in (_LIVE_TOOLS if live else calls + results):
             yield masked_message(item_id, timestamp)
             return
-        call_id = (item.get("id") or digest) if live else _call_id(item)
+        call_id = (item.get("id") or digest) if live else next(
+            (v for v in (item.get("call_id"), item.get("id")) if isinstance(v, str) and v), None,
+        )
         result_id = item_id[:-1] + "1" if live else item_id
         if (call_id is not None and not isinstance(call_id, str)) or unsafe_call_id(call_id, secrets):
             if kind not in results:
@@ -434,7 +388,7 @@ class CodexHistoryConverter:
             tools = item.get("tools")
             summary = {"status": item["status"]} if "status" in item else {}
             if tools is not None:
-                summary["tools"] = [_tool_name(t) or t for t in tools] if isinstance(tools, list) else tools
+                summary["tools"] = [_tool_name(t) for t in tools] if isinstance(tools, list) else tools
             output = json.dumps(summary, ensure_ascii=False) if summary else ""
         elif kind == "image_generation_call":
             name = "image_generation"
@@ -456,7 +410,7 @@ class CodexHistoryConverter:
         if output is None and live:
             output = item.get("status", "")
         if isinstance(output, list):
-            output, spans = redact_blocks(output, secrets, live=live)
+            output, spans = redact_blocks(_blocks(output, live), secrets)
         elif not spans:
             output = redact_text(output, secrets)
         content = ConversationContent(text=output)

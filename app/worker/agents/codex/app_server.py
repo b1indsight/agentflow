@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from loguru import logger
@@ -45,40 +46,33 @@ def _extract_answer(item: object) -> str | None:
 def _turn_error_detail(turn: dict) -> str:
     error = turn.get("error")
     if isinstance(error, dict):
-        message = error.get("message") if isinstance(error.get("message"), str) else ""
-        details = error.get("additionalDetails") if isinstance(error.get("additionalDetails"), str) else ""
-        if message and details and details not in message:
-            return f"{message} ({details})"
-        if message:
+        message, details = error.get("message"), error.get("additionalDetails")
+        if isinstance(message, str) and message:
+            if isinstance(details, str) and details and details not in message:
+                return f"{message} ({details})"
             return message
-        if details:
+        if isinstance(details, str) and details:
             return details
-    if turn.get("status") == "interrupted":
-        return "Turn interrupted"
-    return "Turn did not complete"
+    return "Turn interrupted" if turn.get("status") == "interrupted" else "Turn did not complete"
 
 
+@dataclass(repr=False)
 class _Turn:
     """Drive a single turn. Only the matching terminal event can commit its answer."""
 
-    def __init__(
-        self, session_id: str | None, thread: dict, turn: dict,
-        report: Callable[[str], None] | None,
-        history: HistoryStore | None, secrets: tuple[str, ...],
-    ):
-        self.session_id = session_id
-        self.thread = thread
-        self.turn = turn
-        self.report = report
-        self.history = history
-        self.converter = CodexHistoryConverter(secrets)
-        self.pending = 1
-        self.turn_submitted = False
-        self.turn_id: str | None = None
-        self.answer: str | None = None
-        self.completed = False
-        self.buffer = bytearray()
-        self.writer: asyncio.StreamWriter | None = None
+    session_id: str | None
+    thread: dict
+    turn: dict
+    report: Callable[[str], None] | None
+    history: HistoryStore | None
+    converter: CodexHistoryConverter
+    pending: int = 1
+    turn_submitted: bool = False
+    turn_id: str | None = None
+    answer: str | None = None
+    completed: bool = False
+    buffer: bytearray = field(default_factory=bytearray)
+    writer: asyncio.StreamWriter | None = None
 
     def connect(self, writer: asyncio.StreamWriter) -> None:
         self.writer = writer
@@ -171,13 +165,9 @@ class _Turn:
         turn = params["turn"]
         if turn["status"] != "completed":
             raise _ProtocolError(_turn_error_detail(turn))
-        if self.answer is None:
-            items = turn.get("items")
-            if isinstance(items, list):
-                for item in items:
-                    text = _extract_answer(item)
-                    if text is not None:
-                        self.answer = text
+        items = turn.get("items")
+        if self.answer is None and isinstance(items, list):
+            self.answer = next((text for item in reversed(items) if (text := _extract_answer(item)) is not None), None)
         if self.answer is None:
             raise _ProtocolError("Missing final agent message")
         self.completed = True
@@ -186,73 +176,43 @@ class _Turn:
 
 
 async def run_app_server(
-    args: list[str],
-    *,
-    cwd: Path,
-    environment: dict[str, str],
-    secrets: Iterable[str],
-    session_id: str | None,
-    thread: dict,
-    turn: dict,
-    model: str | None,
-    timeout: float,
-    max_output_bytes: int,
-    on_session_started: Callable[[str], None] | None,
-    history: HistoryStore | None = None,
+    args: list[str], *, cwd: Path, environment: dict[str, str], secrets: Iterable[str],
+    session_id: str | None, thread: dict, turn: dict, model: str | None, timeout: float,
+    max_output_bytes: int, on_session_started: Callable[[str], None] | None, history: HistoryStore | None = None,
 ) -> CodingExecutionResult:
     """Execute one turn over stdio, retrying once only when startup fails before turn/start."""
     secret_values = tuple(secrets)
     for attempt in range(2):
-        rpc = _Turn(session_id, thread, turn, on_session_started, history, secret_values)
+        rpc = _Turn(session_id, thread, turn, on_session_started, history, CodexHistoryConverter(secret_values))
         try:
             process = await run_cli_process(
                 args, cwd=cwd, env=environment, timeout=timeout, timeout_kind="idle",
                 grace=0, open_stdin=rpc.connect, stream_stdout=rpc.receive,
             )
         except _ProtocolError as exc:
-            detail = str(exc) or "Unexpected RPC message"
-            if not rpc.turn_submitted and attempt == 0:
+            code, reason, detail = 1, "Codex App Server", str(exc) or "Unexpected RPC message"
+        else:
+            if process.timed_out:
+                detail = f"Codex: no new stdout/stderr for {timeout:g}s; execution timed out"
+                logger.error(detail)
+                return CodingExecutionResult(rpc.session_id, "", 124, detail, "timeout")
+            answer = rpc.answer or ""
+            if process.overflow or len(answer.encode()) > max_output_bytes:
+                what = "execution output" if process.overflow else "final answer"
+                return CodingExecutionResult(rpc.session_id, "", 1, f"Codex {what} exceeded byte limit", "output_limit")
+            if rpc.completed and not process.exit_code:
+                return redact_execution_result(CodingExecutionResult(rpc.session_id, answer, 0, model=model), secret_values)
+            code = process.exit_code or 1
+            reason = ("Codex App Server exited unexpectedly" if rpc.completed
+                      else "Codex App Server disconnected after turn submission")
+            detail = process.stderr.decode(errors="replace").strip()
+        if not rpc.turn_submitted:
+            if attempt == 0:
                 logger.warning("codex app-server startup failed before turn submission; retrying once")
                 await asyncio.sleep(STARTUP_RETRY_DELAY)
                 continue
-            prefix = "Codex App Server startup failed" if not rpc.turn_submitted else "Codex App Server"
-            return redact_execution_result(
-                CodingExecutionResult(rpc.session_id, "", 1, f"{prefix}: {detail}"),
-                secret_values,
-            )
-        if process.timed_out:
-            timeout_detail = f"Codex: no new stdout/stderr for {timeout:g}s; execution timed out"
-            logger.error(timeout_detail)
-            return CodingExecutionResult(rpc.session_id, "", 124, timeout_detail, "timeout")
-        if process.overflow:
-            return CodingExecutionResult(
-                rpc.session_id, "", 1, "Codex execution output exceeded byte limit", "output_limit",
-            )
-        if len((rpc.answer or "").encode()) > max_output_bytes:
-            return CodingExecutionResult(
-                rpc.session_id, "", 1, "Codex final answer exceeded byte limit", "output_limit",
-            )
-        if not rpc.completed or process.exit_code:
-            stderr_text = process.stderr.decode(errors="replace").strip()
-            if not rpc.turn_submitted and attempt == 0:
-                logger.warning("codex app-server exited before turn submission (exit={}); retrying once",
-                               process.exit_code)
-                await asyncio.sleep(STARTUP_RETRY_DELAY)
-                continue
-            logger.error("codex exit={}", process.exit_code)
-            if not rpc.turn_submitted:
-                base = "Codex App Server startup failed"
-            elif not rpc.completed:
-                base = "Codex App Server disconnected after turn submission"
-            else:
-                base = "Codex App Server exited unexpectedly"
-            detail = f"{base}: {stderr_text}" if stderr_text else base
-            return redact_execution_result(
-                CodingExecutionResult(rpc.session_id, "", process.exit_code or 1, detail),
-                secret_values,
-            )
-        return redact_execution_result(
-            CodingExecutionResult(rpc.session_id, rpc.answer or "", 0, model=model),
-            secret_values,
-        )
+            reason = "Codex App Server startup failed"
+        logger.error("codex exit={}", code)
+        failure = f"{reason}: {detail}" if detail else reason
+        return redact_execution_result(CodingExecutionResult(rpc.session_id, "", code, failure), secret_values)
     raise AssertionError("unreachable")

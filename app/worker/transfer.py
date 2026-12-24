@@ -103,12 +103,14 @@ def _read_workspace(root: int, path: Path, expected: LocalFile | None = None) ->
 
 
 @contextmanager
-def _directory(root: Path, path: Path, *, create: bool = False) -> Iterator[int]:
+def open_directory(root: Path, path: Path, *, create: bool = False) -> Iterator[int]:
     """Anchor each private directory lookup to the previous open descriptor."""
     with ExitStack() as stack:
         fd = os.open(root, _DIRECTORY)
         stack.callback(os.close, fd)
         for name in path.relative_to(root).parts:
+            if name == "..":
+                raise ValueError("invalid directory")
             if create:
                 try:
                     os.mkdir(name, 0o700, dir_fd=fd)
@@ -181,7 +183,7 @@ def save_history_file(root: Path, folder: Path, media: InlineMedia) -> LocalFile
     if len(data) > MAX_FILE_BYTES or not re.fullmatch(r"[a-f0-9]{64}\.[a-z0-9]+", name):
         raise FileFailure("file_unreadable")
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with _directory(root, folder, create=True) as directory, _history_publication:
+    with open_directory(root, folder, create=True) as directory, _history_publication:
         try:
             identity, saved = _read_workspace(directory, Path(name))
         except FileNotFoundError:
@@ -256,7 +258,7 @@ class WorkerFileService:
     def _publish(self, access: WorkspaceAccess, kind: str, content: bytes) -> tuple[str, Path]:
         directory = self._folder(kind, access.binding, access.attempt_id)
         path = directory / uuid4().hex
-        with _directory(self._root, directory, create=True) as fd:
+        with open_directory(self._root, directory, create=True) as fd:
             _require_access(directory, path, write=True)
             output = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
             try:
@@ -280,7 +282,7 @@ class WorkerFileService:
         if path.parent != directory:
             raise FileFailure("file_not_found")
         _require_access(directory, path)
-        with _directory(self._root, directory) as fd:
+        with open_directory(self._root, directory) as fd:
             expected = record.file.model_copy(update={"path": Path(path.name)})
             return _read_workspace(fd, expected.path, expected)[1]
 
@@ -368,7 +370,7 @@ class WorkerFileService:
             path = record.file.path
             if not record.media:
                 return self._read_bound(fd, directory, record.binding, path, record.file)[1]
-            with _directory(self._root, pool.history_media(record.binding)) as media_fd:
+            with open_directory(self._root, pool.history_media(record.binding)) as media_fd:
                 _, data = _read_workspace(media_fd, path, record.file)
             if hashlib.sha256(data).hexdigest() != path.stem:
                 raise FileFailure("file_changed")

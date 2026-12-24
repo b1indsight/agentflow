@@ -57,33 +57,18 @@ def _codex_environment(
     return agent_environment(source, context, backend="codex")
 
 
-def _mcp_args(context: CodingExecutionContext | None) -> list[str]:
-    """Replace saved flow MCP configuration with this run's capability or disable it."""
-    url, _ = mcp_endpoint(context)
-    if url is None:
-        return ["-c", 'mcp_servers.flow={url="http://127.0.0.1", enabled=false}']
-    config = (
-        f'{{url={json.dumps(url)}, bearer_token_env_var="AGENTFLOW_MCP_TOKEN", '
-        f'tool_timeout_sec={FORK_TIMEOUT_SECONDS + 10}, '
-        f'enabled_tools={json.dumps(flow_tool_names())}, required=true, '
-        'default_tools_approval_mode="approve"}'
-    )
-    return ["-c", f"mcp_servers.flow={config}"]
-
-
 def _app_server_args(context: CodingExecutionContext | None = None) -> list[str]:
-    """Build the per-execution App Server command line with task-scoped MCP overrides."""
-    return [
-        CODEX_BIN,
-        "app-server",
-        *_mcp_args(context),
-        "-c",
-        'shell_environment_policy.inherit="all"',
-    ]
+    """Override the saved flow server with the current execution's capability."""
+    url, _ = mcp_endpoint(context)
+    config = ('{url="http://127.0.0.1", enabled=false}' if url is None else
+              f'{{url={json.dumps(url)}, bearer_token_env_var="AGENTFLOW_MCP_TOKEN", '
+              f'tool_timeout_sec={FORK_TIMEOUT_SECONDS + 10}, '
+              f'enabled_tools={json.dumps(flow_tool_names())}, required=true, default_tools_approval_mode="approve"}}')
+    return [CODEX_BIN, "app-server", "-c", f"mcp_servers.flow={config}", "-c", 'shell_environment_policy.inherit="all"']
 
 
 class CodexAgent(CliCodingAgent):
-    """Adapt Codex coding requests (via App Server) and native rollout history to CodingAgent."""
+    """Adapt Codex coding requests (via App Server) and SQLite history to CodingAgent."""
 
     backend = "codex"
     display_name = "Codex"
@@ -162,22 +147,6 @@ class CodexAgent(CliCodingAgent):
             return HistoryPage(session_id=query.session_id, status="not_found")
         return page.finish(offset, source, has_more=False)
 
-    async def _resume_settings(
-        self, session_id: str, model: str | None, effort: str | None,
-    ) -> tuple[str | None, str | None]:
-        if model is None:
-            try:
-                saved = await asyncio.to_thread(self._history.initial_model_settings, session_id)
-            except (ConversationFailure, OSError, ValueError, RecursionError):
-                # Let Codex handle unavailable/legacy history and classify missing sessions.
-                logger.warning("Could not read the original Codex model settings for resume")
-            else:
-                if saved is not None:
-                    model = saved.model
-                    if effort is None:
-                        effort = saved.effort
-        return model, effort
-
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
         output_schema: Path | None = None, context: CodingExecutionContext | None = None,
@@ -188,7 +157,14 @@ class CodexAgent(CliCodingAgent):
         with tempfile.TemporaryDirectory(prefix="agentflow-coding-") as directory:
             thread: dict = {"cwd": str(cwd), "approvalPolicy": "never", "sandbox": "danger-full-access"}
             if session_id is not None:
-                model, effort = await self._resume_settings(session_id, model, effort)
+                if model is None:
+                    try:
+                        saved = await asyncio.to_thread(self._history.initial_model_settings, session_id)
+                        if saved:
+                            model = saved.model
+                            effort = saved.effort if effort is None else effort
+                    except (ConversationFailure, OSError, ValueError, RecursionError):
+                        logger.warning("Could not read the original Codex model settings for resume")
                 thread["threadId"] = session_id
                 # Keep long histories out of the bounded RPC stream.
                 thread["excludeTurns"] = True
@@ -217,16 +193,8 @@ class CodexAgent(CliCodingAgent):
 
             async with recording as writer:
                 return await run_app_server(
-                    args,
-                    cwd=cwd,
-                    environment=environment,
-                    secrets=secrets,
-                    history=writer,
-                    session_id=session_id,
-                    thread=thread,
-                    turn=turn,
-                    model=model,
-                    timeout=self.timeout,
-                    max_output_bytes=max_output_bytes,
+                    args, cwd=cwd, environment=environment, secrets=secrets, history=writer,
+                    session_id=session_id, thread=thread, turn=turn, model=model,
+                    timeout=self.timeout, max_output_bytes=max_output_bytes,
                     on_session_started=context.on_session_started if context else None,
                 )

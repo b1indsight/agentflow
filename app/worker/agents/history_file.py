@@ -2,7 +2,6 @@
 
 import os
 import stat
-from collections.abc import Iterator
 from pathlib import Path
 from typing import BinaryIO, Literal
 
@@ -16,7 +15,7 @@ from app.contracts.conversation import (
     HistoryPage,
     HistoryQuery,
 )
-from app.worker.transfer import InlineMedia
+from app.worker.transfer import InlineMedia, open_directory
 from app.worker.workspace.credentials import redact_agent_text
 from app.worker.workspace.prompts import history_text
 
@@ -79,37 +78,6 @@ class HistoryPageBuilder:
                            next_cursor=self._query.cursor_at(offset, identity))
 
 
-class LiveScan:
-    """Iterate over complete rows, keeping the cursor on a row until the caller resumes."""
-
-    def __init__(self, file: BinaryIO, max_scan: int) -> None:
-        self._file = file
-        self.offset = file.tell()
-        self._stop = self.offset + max_scan
-        self.has_more = False
-
-    def rows(self, limit: int, *, limit_by_remaining: bool = False) -> Iterator[bytes]:
-        """Use a fixed per-row bound or deduct consumed bytes from a shared read budget."""
-        start = self.offset
-        while self.offset < self._stop:
-            bound = limit - (self.offset - start) if limit_by_remaining else limit
-            raw = self._file.readline(bound + 1)
-            if len(raw) > bound:
-                if limit_by_remaining and self.offset > start:
-                    # Retry this row with a fresh budget on the next page.
-                    self.has_more = True
-                    return
-                raise ConversationFailure("history_limit")
-            if not raw.endswith(b"\n"):
-                return
-            yield raw
-            self.offset += len(raw)
-
-        # A row beyond the full shared budget must surface as an error on the next page.
-        preview = self._file.readline(limit + 1)
-        self.has_more = preview.endswith(b"\n") or (limit_by_remaining and len(preview) > limit)
-
-
 def masked_message(item_id: str, timestamp: str | None = None) -> HistoryItem:
     """Preserve a record's position without attributing unknown content to a participant."""
     if not isinstance(timestamp, str) or len(timestamp) > 64:
@@ -156,18 +124,8 @@ def fit_history_item(item: HistoryItem, budget: int = MAX_PAGE) -> int:
 
 
 def open_history_file(root: Path, path: Path) -> BinaryIO:
-    # Resolve each component with no-follow opens: checking resolve() alone has a
-    # race if a writable directory is replaced by a symlink between check and open.
-    parts = path.relative_to(root).parts
-    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        for part in parts[:-1]:
-            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
-            os.close(directory)
-            directory = child
-        descriptor = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
-    finally:
-        os.close(directory)
+    with open_directory(root, path.parent) as directory:
+        descriptor = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     if not stat.S_ISREG(os.fstat(descriptor).st_mode):
         os.close(descriptor)
         raise ConversationFailure("history_unreadable")

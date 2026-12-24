@@ -4,7 +4,9 @@ import asyncio
 import mimetypes
 import re
 from collections.abc import Awaitable, Callable, Iterable
+from contextlib import suppress
 from dataclasses import dataclass
+from itertools import accumulate, count
 from pathlib import Path
 from typing import Literal
 from urllib.parse import quote, unquote, urlsplit
@@ -59,12 +61,7 @@ _BARE_PATH = re.compile(r"""(?:\./|/(?!/))[^\s<>\[\]()`"'\\，。；]+(?=\s|$)""
 
 
 def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _Destination]:
-    """Use CommonMark rules to collect source spans, including used reference definitions.
-
-    markdown-it strips list/quote prefixes from inline tokens. Map those unchanged
-    content lines back to source, and retain CRLF offsets, rather than reserializing
-    Markdown (which would change labels, titles, whitespace and code).
-    """
+    """Keep original offsets for inline links and used references, even inside lists and quotes."""
     md = MarkdownIt("commonmark", {"store_labels": True, "inline_definitions": True})
     md.use(footnote_plugin, inline=False, move_to_end=False)
     validate = md.validateLink
@@ -80,6 +77,8 @@ def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _De
     def record(
         source: str, start: int, end: int, positions: list[int],
     ) -> tuple[int, int, Path | AmpAttachment] | None:
+        while start < end and source[start] in " \t\n":
+            start += 1
         result = md.helpers.parseLinkDestination(source, start, end)
         if not result.ok:
             return None
@@ -107,8 +106,6 @@ def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _De
         ]
         source = "".join(state.src[index] for index in positions)
         pos = len(token.meta["label"]) + 3  # [label]:
-        while pos < len(source) and source[pos] in " \t\n":
-            pos += 1
         destination = record(source, pos, len(source), positions)
         # Only the first definition of a reference is effective, even if it is external.
         if destination and state.env["references"][label]["map"] == token.map:
@@ -130,10 +127,7 @@ def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _De
         if label := token.meta.get("label"):
             used.add(label)
         elif label_end >= 0 and state.src[label_end + 1:label_end + 2] == "(":
-            pos = label_end + 2
-            while pos < state.pos and state.src[pos] in " \t\n":
-                pos += 1
-            found = record(state.src, pos, state.pos, inline_positions)
+            found = record(state.src, label_end + 2, state.pos, inline_positions)
             if found:
                 spans[found[:2]] = _Destination(found[2])
         return True
@@ -142,9 +136,7 @@ def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _De
         nonlocal inline_source, inline_positions
         # CommonMark counts only LF as a line break, unlike str.splitlines().
         lines = state.src.split("\n")
-        offsets = [0]
-        for line in lines:
-            offsets.append(offsets[-1] + len(line) + 1)
+        offsets = list(accumulate((len(line) + 1 for line in lines), initial=0))
         footnote = False
         footnote_ranges: list[tuple[int, int]] = []
         for token in state.tokens:
@@ -199,13 +191,10 @@ def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _De
     md.inline.ruler.at("image", destination)
     md.core.ruler.at("inline", inlines)
     md.parse(text)
-    # The parser normalizes CRLF/CR before running rules. Convert only the collected
-    # offsets back; all bytes outside a destination remain exactly as authored.
-    raw_positions = []
-    index = 0
-    while index < len(text):
-        raw_positions.append(index)
-        index += 2 if text[index:index + 2] == "\r\n" else 1
+    if "\r\n" not in text:
+        return dict(sorted(spans.items()))
+    # Each CRLF occupies one position in MarkdownIt's normalized source.
+    raw_positions = [match.start() for match in re.finditer(r"\r\n|.", text, re.DOTALL)]
     return {(raw_positions[start], raw_positions[end - 1] + 1): path
             for (start, end), path in sorted(spans.items())}
 
@@ -219,18 +208,16 @@ async def _resolve[T](
 
     async def one(source: T) -> None:
         async with slots:
-            try:
+            with suppress(FileFailure):
                 resolved[source] = await register(source)
-            except FileFailure:
-                pass
 
-    try:
-        async with asyncio.timeout_at(deadline):
-            async with asyncio.TaskGroup() as group:
-                for source in sources:
-                    group.create_task(one(source))
-    except TimeoutError:
-        pass
+    # Prefer explicit files to relative candidates, preserving order within each group.
+    unique = dict.fromkeys(sources)
+    ordered = sorted(unique, key=lambda path: isinstance(path, Path) and not path.is_absolute())
+    with suppress(TimeoutError):
+        async with asyncio.timeout_at(deadline), asyncio.TaskGroup() as group:
+            for source in ordered[:MAX_LOCAL_FILES]:
+                group.create_task(one(source))
     return resolved
 
 
@@ -251,11 +238,6 @@ def _spans(item: HistoryItem, *, bare: bool = False) -> _Spans:
         spans.update({span: _Destination(path, "media") for span, path in item.file_spans.items()
                       if text[slice(*span)] in ("[image]", "[audio]")})
     return spans
-
-
-def _select[T: _Source](paths: Iterable[T]) -> list[T]:
-    # Relative candidates must not exhaust the existing budget for explicit files.
-    return sorted(paths, key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
 
 
 def _replace(item: HistoryItem, spans: _Spans, links: dict[_Source, str], remaining: int) -> tuple[int, list[str]]:
@@ -290,9 +272,9 @@ async def publish_attachments(
     page: HistoryPage, publish: Callable[[str], Awaitable[str]], deadline: float,
 ) -> HistoryPage:
     """Publish only handles associated with the stored rows, never paths in their text."""
-    handles = dict.fromkeys(ref.handle for item in page.items for ref in item._attachments
-                            if _LOCAL_REF.fullmatch(ref.link))
-    links = await _resolve(list(handles)[:MAX_LOCAL_FILES], publish, deadline)
+    handles = (ref.handle for item in page.items for ref in item._attachments
+               if _LOCAL_REF.fullmatch(ref.link))
+    links = await _resolve(handles, publish, deadline)
     remaining = MAX_LINKED_PAGE_BYTES - sum(len(item.model_dump_json().encode()) for item in page.items)
     for item in page.items:
         refs = {ref.link: ref for ref in item._attachments}
@@ -327,8 +309,8 @@ async def link_history(
 
     page = page.model_copy(deep=True)
     destinations = [_spans(item) for item in page.items]
-    paths = dict.fromkeys(dest.source for spans in destinations for dest in spans.values())
-    links = await _resolve(_select(paths), publish, deadline)
+    paths = (dest.source for spans in destinations for dest in spans.values())
+    links = await _resolve(paths, publish, deadline)
     remaining = min(MAX_LINKED_PAGE_BYTES - sum(len(item.model_dump_json().encode()) for item in page.items),
                     512 * 1024 - len(page.model_dump_json().encode()))
     for item, spans in zip(page.items, destinations, strict=True):
@@ -342,25 +324,20 @@ async def link_record(
     """Keep only references applied to this record, with distinct names for aliases."""
     spans = _spans(item, bare=True)
     paths = dict.fromkeys(dest.source for dest in spans.values())
-    handles = await _resolve(_select(paths), register, deadline)
+    handles = await _resolve(paths, register, deadline)
     reserved = set(_LOCAL_REF.findall(item.content.text))
     markers: dict[tuple[str, str], str] = {}
     attachments = {}
     links: dict[_Source, str] = {}
-    index = 0
+    available = (f"attachment:{i}" for i in count() if f"attachment:{i}" not in reserved)
     for path in paths:
-        if path not in handles:
+        if (handle := handles.get(path)) is None:
             continue
-        handle = handles[path]
         key = (handle, path.name)
         if key not in markers:
-            while f"attachment:{index}" in reserved:
-                index += 1
-            marker = f"attachment:{index}"
-            markers[key] = marker
+            markers[key] = marker = next(available)
             media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
             attachments[marker] = Attachment(handle, path.name, media_type, marker)
-            index += 1
         links[path] = markers[key]
     result = item.model_copy(deep=True)
     _, applied = _replace(result, spans, links, MAX_LINKED_PAGE_BYTES - len(result.model_dump_json().encode()))

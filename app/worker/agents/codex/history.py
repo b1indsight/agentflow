@@ -12,18 +12,11 @@ from typing import BinaryIO
 
 import ijson
 
-from app.contracts.conversation import (
-    ConversationFailure,
-    HistoryItem,
-)
+from app.contracts.conversation import ConversationFailure, HistoryItem
 from app.domain.models import AgentModelSettings
 from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.codex.rollout import CodexRollouts
-from app.worker.agents.history_file import (
-    MAX_LINE,
-    MAX_SCAN,
-    open_history_file,
-)
+from app.worker.agents.history_file import MAX_LINE, MAX_SCAN, open_history_file
 
 _METADATA_ROWS = ("event_msg", "turn_context", "session_meta", "token_usage_record", "world_state")
 
@@ -59,11 +52,7 @@ def _large_record(raw: bytes) -> dict:
 
 
 def _adjacent_context_tokens(file: BinaryIO, boundary: int, *, before: bool) -> int | None:
-    """Read the nearest context counter across checkpoint bookkeeping, never across another activity.
-
-    Positional reads leave the import position unchanged.
-    Discard partial edge records and omit the estimate if the bounded window is insufficient.
-    """
+    """Read a bounded window of complete rows without moving the import position."""
     size = min(MAX_LINE, boundary) if before else MAX_LINE
     start = boundary - size if before else boundary
     lines = os.pread(file.fileno(), size, start).split(b"\n")[:-1]
@@ -91,13 +80,7 @@ def _adjacent_context_tokens(file: BinaryIO, boundary: int, *, before: bool) -> 
 
 
 class CodexHistory:
-    """Read only explicit session IDs under the same CODEX_HOME used by Codex exec.
-
-    Rollout response_item records are canonical; event_msg duplicates, reasoning,
-    tool catalog metadata (additional_tools), and internal compaction/configuration
-    controls are deliberately excluded. Non-text blocks and unknown records map to
-    explicit placeholders. Each input line is bounded to 8 MiB.
-    """
+    """Read resume settings and import a verified rollout without serving online queries."""
 
     def __init__(self, rollouts: CodexRollouts, *, secrets: tuple[str, ...] = ()) -> None:
         self.converter = CodexHistoryConverter(secrets)
@@ -137,11 +120,8 @@ class CodexHistory:
         try:
             with self._rollouts.reader(), open_history_file(self._rollouts.root, path) as file:
                 self._rollouts.read_metadata(file, session_id)
-                while True:
-                    offset = file.tell()
-                    raw = file.readline(MAX_SCAN + 1)
-                    if not raw:
-                        return
+                while raw := file.readline(MAX_SCAN + 1):
+                    offset = file.tell() - len(raw)
                     if len(raw) > MAX_SCAN:
                         raise ConversationFailure("history_limit")
                     if not raw.endswith(b"\n"):

@@ -8,7 +8,7 @@ import os
 from collections.abc import AsyncIterator, Awaitable, Generator, Iterable, Sequence
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
-from itertools import islice
+from itertools import batched
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from tempfile import TemporaryFile
@@ -74,8 +74,8 @@ class HistoryStore:
             if self._failed:
                 return
             try:
-                iterator = iter(items)
-                while batch := await _settle(asyncio.to_thread(list, islice(iterator, BATCH_ITEMS))):
+                batches = batched(items, BATCH_ITEMS)
+                while batch := await _settle(asyncio.to_thread(next, batches, ())):
                     pending = await _settle(asyncio.to_thread(self._pending, binding.flow_id, attempt_id, batch))
                     if pending:
                         rows = await self._link_batch(pending)
@@ -100,7 +100,7 @@ class HistoryStore:
         deadline = asyncio.get_running_loop().time() + 10
         return [await link_record(item, self.register_files, deadline=deadline) for item in items]
 
-    def _pending(self, flow_id: int, attempt_id: int, items: list[HistoryItem]) -> list[HistoryItem]:
+    def _pending(self, flow_id: int, attempt_id: int, items: Sequence[HistoryItem]) -> list[HistoryItem]:
         """Avoid publishing files again for already committed events, including turn summaries."""
         pending: dict[str, HistoryItem] = {}
         for item in items:
@@ -108,10 +108,9 @@ class HistoryStore:
                 raise ValueError("file records require a complete rebuild")
             pending.setdefault(item.id, item)
         with transaction(self.root) as db:
-            for key, in db.execute(
-                "SELECT source_key FROM history_items WHERE flow_id=? AND attempt_id=? AND source_key IN ("
-                + ",".join("?" for _ in pending) + ")", (flow_id, attempt_id, *pending),
-            ):
+            params = ",".join("?" for _ in pending)
+            sql = f"SELECT source_key FROM history_items WHERE flow_id=? AND attempt_id=? AND source_key IN ({params})"
+            for key, in db.execute(sql, (flow_id, attempt_id, *pending)):
                 pending.pop(key, None)
         return list(pending.values())
 
@@ -167,9 +166,9 @@ class HistoryRecovery:
             async with self.store.recording(*attempt) as writer:
                 binding, attempt_id = attempt
                 original = path.stat()
-                items = self.history.from_file(path)
+                batches = batched(self.history.from_file(path), BATCH_ITEMS)
                 rows = []
-                while batch := await _settle(asyncio.to_thread(list, islice(items, BATCH_ITEMS))):
+                while batch := await _settle(asyncio.to_thread(next, batches, ())):
                     rows.extend(await writer._link_batch(batch))
                 if not rows:
                     raise ConversationFailure("history_unavailable")
