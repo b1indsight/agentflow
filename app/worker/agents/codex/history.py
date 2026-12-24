@@ -193,8 +193,11 @@ class CodexHistory:
                     break
         return None
 
-    def from_file(self, session_id: str, path: Path) -> Iterator[HistoryItem]:
+    def from_file(self, path: Path) -> Iterator[HistoryItem]:
         """Project complete records from a verified rollout without changing native query IDs."""
+        if not path.match("rollout-*.jsonl"):
+            raise ConversationFailure("history_unreadable")
+        session_id = path.stem[-36:]
         query = HistoryQuery(session_id=session_id)
         if ".." in path.parts or not any(path.is_relative_to(self._rollouts.root / folder)
                                          for folder in ("sessions", "archived_sessions")):

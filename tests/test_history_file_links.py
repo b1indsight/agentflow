@@ -527,7 +527,7 @@ async def test_live_and_recovered_history_share_visibility_and_redaction(worker,
         response_item("function_call_output", call_id="cmd", output="turn-secret"),
     ])
     history = CodexHistory(CodexRollouts(), secrets=secrets)
-    await HistoryRecovery(store, history).recover(SESSION, path, [(_BINDING, 1, None)])
+    await HistoryRecovery(store, history).recover(path, (_BINDING, 1))
     # Only the live stream supplies a receipt time for these untimestamped events.
     assert all(row["timestamp"] for row in live)
     assert exported() == [dict(row, timestamp=None) for row in live]
@@ -550,7 +550,7 @@ async def test_tool_image_follows_redacted_text_in_stored_history(server_runtime
                 ]),
             ])
             history = CodexHistory(CodexRollouts(), secrets=secrets)
-            await HistoryRecovery(store, history).recover(SESSION, path, [(binding, 1, None)])
+            await HistoryRecovery(store, history).recover(path, (binding, 1))
         else:
             item = {"type": "mcpToolCall", "id": "cmd", "tool": "render", "result": {"content": [
                 {"type": "text", "text": "see turn-secret"},
@@ -587,14 +587,29 @@ async def test_attempt_history_is_independent_of_session_queries(worker, tmp_pat
     recovery = HistoryRecovery(store, CodexHistory(CodexRollouts()))
     async with store.recording(_BINDING, 2):
         with pytest.raises(ConversationFailure, match="query_busy"):
-            await recovery.recover(SESSION, path, [(_BINDING, 1, None)])
-    await recovery.recover(SESSION, path, [(_BINDING, 1, None)])
+            await recovery.recover(path, (_BINDING, 1))
+    await recovery.recover(path, (_BINDING, 1))
     path.unlink()
     with pytest.raises(ConversationFailure, match="history_unavailable"):
-        await recovery.recover(SESSION, path, [(_BINDING, 1, None)])
+        await recovery.recover(path, (_BINDING, 1))
     assert store.page_attempt(42, 1, 0, 10)[0][1].content.text == "native"
     assert store.page_attempt(42, 2, 0, 10) == [(1, item)]
     assert (await worker.read_history(query)).status == "not_found"
+
+
+async def test_recovery_rolls_back_the_attempt_on_insert_failure(worker, tmp_path):
+    store = worker.history_store
+    recovery = HistoryRecovery(store, CodexHistory(CodexRollouts()))
+    path = rollout(tmp_path / "codex", [message("assistant", "old")])
+    await recovery.recover(path, (_BINDING, 1))
+    before = list(store.export_jsonl(1))
+    path = rollout(tmp_path / "codex", [message("assistant", "new"), message("assistant", "more")])
+    with transaction(store.root, write=True) as db:
+        db.execute("""CREATE TRIGGER fail_second BEFORE INSERT ON history_items WHEN NEW.seq=2
+                      BEGIN SELECT RAISE(ABORT, 'failed'); END""")
+    with pytest.raises(ConversationFailure, match="history_unavailable"):
+        await recovery.recover(path, (_BINDING, 1))
+    assert list(store.export_jsonl(1)) == before
 
 
 async def test_legacy_import_key_is_read_without_rewriting_export(worker):

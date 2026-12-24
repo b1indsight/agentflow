@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
-from tempfile import TemporaryDirectory, TemporaryFile
+from tempfile import TemporaryFile
 from threading import Event
 
 from loguru import logger
@@ -21,7 +21,7 @@ from app.contracts.files import FileFailure
 from app.domain.models import SessionBusy, WorkspaceBinding
 from app.worker.agents.history_links import link_record
 from app.worker.state.database import transaction
-from app.worker.state.history import import_offset, settle_history
+from app.worker.state.history import settle_history
 from app.worker.transfer import InlineMedia, WorkerFileService
 
 BATCH_ITEMS = 16
@@ -95,7 +95,7 @@ class HistoryStore:
 
     @contextmanager
     def _exclusive(self, flow_id: int) -> Iterator[None]:
-        """Recovery can replace multiple attempts of the same flow."""
+        """Prevent recovery during execution of the same flow."""
         self.root.mkdir(parents=True, exist_ok=True)
         path = self.root / f"history-flow-{flow_id}.lock"
         # Keep the inode stable across releases. Closing the descriptor releases the lock on exit.
@@ -109,52 +109,20 @@ class HistoryStore:
         finally:
             os.close(fd)
 
-    async def _rebuild(
-        self, flow_id: int, rollout: Path, batches: AsyncIterator[RecoveryBatch],
-    ) -> None:
-        """Consume the entire verified stream under lock without exposing a staging writer."""
-        with self._exclusive(flow_id):
-            original = rollout.stat()
-            # File registration and downloads exclude the worker's private files tree.
-            private = self.root / "files"
-            private.mkdir(mode=0o700, exist_ok=True)
-            if private.is_symlink():
-                raise ConversationFailure("history_unavailable")
-            with TemporaryDirectory(dir=private, prefix="history-recovery-") as directory:
-                stage = Path(directory)
-                offset = 0
-                writer = HistoryStore(stage, self.files)
-                async for batch in batches:
-                    for item in batch.items:
-                        current = import_offset(item.id)
-                        if current <= offset:
-                            raise ConversationFailure("history_unavailable")
-                        offset = current
-                    writer._attempt = batch.binding, batch.attempt_id
-                    rows = await writer._link_batch(batch.items)
-                    await settle_history(asyncio.to_thread(
-                        _insert, stage, rows, batch.binding.flow_id, batch.attempt_id,
-                    ))
-                if not offset:
-                    raise ConversationFailure("history_unavailable")
-                abort = Event()
-                publish = asyncio.to_thread(self._replace, stage, rollout, original, abort)
-                await settle_history(publish, abort=abort)
-
-    def _replace(self, stage: Path, rollout: Path, original: os.stat_result, abort: Event) -> None:
-        """Replace only the assignments explicitly supplied for recovery."""
-        with transaction(self.root, write=True) as db:
-            db.execute("ATTACH DATABASE ? AS staged", (str(stage / "worker.sqlite3"),))
-            db.execute("DELETE FROM main.history_items WHERE (flow_id, attempt_id) IN "
-                       "(SELECT flow_id, attempt_id FROM staged.history_items)")
-            for table in ("history_items", "history_attachments"):
-                db.execute(f"INSERT INTO main.{table} SELECT * FROM staged.{table}")
-            current = rollout.stat()
-            if (not os.path.samestat(original, current) or original.st_size != current.st_size
-                    or original.st_mtime_ns != current.st_mtime_ns or original.st_ctime_ns != current.st_ctime_ns):
-                raise ConversationFailure("history_unavailable")
-            if abort.is_set():
-                raise asyncio.CancelledError
+    async def _restore(self, path: Path, items: Iterator[HistoryItem]) -> None:
+        """Finish reading and linking before opening the replacement transaction."""
+        if self._attempt is None:
+            raise RuntimeError("history writer unavailable")
+        binding, attempt_id = self._attempt
+        original = path.stat()
+        rows = []
+        while batch := await settle_history(asyncio.to_thread(list, islice(items, BATCH_ITEMS))):
+            rows.extend(await self._link_batch(batch))
+        if not rows:
+            raise ConversationFailure("history_unavailable")
+        abort = Event()
+        write = asyncio.to_thread(_insert, self.root, rows, binding.flow_id, attempt_id, replace=(path, original, abort))
+        await settle_history(write, abort=abort)
 
     def _pending(self, flow_id: int, attempt_id: int, items: list[HistoryItem]) -> list[HistoryItem]:
         """Avoid publishing files again for already committed events, including turn summaries."""
@@ -195,8 +163,10 @@ class HistoryStore:
 
 
 def _insert(root: Path, batch: Sequence[tuple[HistoryItem, list[Attachment]]],
-            flow_id: int, attempt_id: int) -> None:
+            flow_id: int, attempt_id: int, *, replace: tuple[Path, os.stat_result, Event] | None = None) -> None:
     with transaction(root, write=True) as db:
+        if replace:
+            db.execute("DELETE FROM history_items WHERE flow_id=? AND attempt_id=?", (flow_id, attempt_id))
         seq = db.execute(
             "SELECT coalesce(max(seq),0) FROM history_items WHERE flow_id=? AND attempt_id=?", (flow_id, attempt_id),
         ).fetchone()[0]
@@ -209,10 +179,11 @@ def _insert(root: Path, batch: Sequence[tuple[HistoryItem, list[Attachment]]],
             for position, ref in enumerate(attachments):
                 db.execute("INSERT INTO history_attachments VALUES (?,?,?,?,?,?,?,?)",
                            (flow_id, attempt_id, seq, position, ref.name, ref.media_type, ref.handle, ref.link))
-
-
-@dataclass(frozen=True)
-class RecoveryBatch:
-    binding: WorkspaceBinding
-    attempt_id: int
-    items: list[HistoryItem]
+        if replace:
+            rollout, original, abort = replace
+            current = rollout.stat()
+            if (not os.path.samestat(original, current) or original.st_size != current.st_size
+                    or original.st_mtime_ns != current.st_mtime_ns or original.st_ctime_ns != current.st_ctime_ns):
+                raise ConversationFailure("history_unavailable")
+            if abort.is_set():
+                raise asyncio.CancelledError

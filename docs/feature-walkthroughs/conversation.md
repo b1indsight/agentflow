@@ -171,8 +171,8 @@ uv run pytest -q -rs tests/test_conversation_proxy.py tests/test_conversation_e2
 store = worker.history_store
 history = CodexHistory(CodexRollouts(), secrets=secrets)
 recovery = HistoryRecovery(store, history)
-owners = [(assignment.binding, assignment.task.attempt_id, None)]
-await recovery.recover(session_id, rollout_path, owners)
+attempt = (assignment.binding, assignment.task.attempt_id)
+await recovery.recover(rollout_path, attempt)
 ```
 
-若包含多轮，按顺序提供每轮的 `(binding, attempt_id, count)`。除末轮外，`count` 填写该轮转换后可见的标准条目数。末轮将 `count` 设为 `None` 并读到文件结束。各轮均须有记录。成功后，原生文件中没有的旧记录会被移除。提交前取消或失败，原有历史、附件关联保持不变。
+恢复会替换该轮所有记录。请确认原生文件仅包含这一个 Attempt。文件不完整、没有可见记录或写入失败时，原有记录保持不变。

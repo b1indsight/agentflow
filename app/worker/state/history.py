@@ -1,11 +1,8 @@
 """Shared history identifiers and cancellation handling."""
 
 import asyncio
-import re
 from collections.abc import Awaitable
 from threading import Event
-
-from app.contracts.conversation import ConversationFailure
 
 
 async def settle_history[T](work: Awaitable[T], *, abort: Event | None = None) -> T:
@@ -29,11 +26,3 @@ async def settle_history[T](work: Awaitable[T], *, abort: Event | None = None) -
 def import_key(offset: int) -> str:
     """Within a session, one verified rollout owns each native byte offset."""
     return f"file:{offset}"
-
-
-def import_offset(key: str) -> int:
-    """Accept compact keys and previously stored file-digest keys without rewriting exports."""
-    match = re.fullmatch(r"file:(?:[0-9a-f]{64}:)?([1-9][0-9]*)", key)
-    if not match:
-        raise ConversationFailure("history_unavailable")
-    return int(match[1])
