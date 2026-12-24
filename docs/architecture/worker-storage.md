@@ -20,9 +20,9 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 执行时，[Codex 适配器](../../app/worker/agents/codex/__init__.py)按当前分配固定 Flow 和 Attempt，启动回调等待写入器就绪后才提交请求。完成通知通过同步回调入队，后台按顺序转换并写入。[转换器](../../app/worker/agents/codex/converter.py)也接受原生 rollout，沿用原生会话检查和脱敏规则。文件输入只用于历史损坏后的恢复，由调用方一次提供各轮的原始 WorkspaceBinding 和 Attempt ID。执行、重连和控制台查询均不会自动导入。实时和文件输入统一在 `CodexHistory.response` 过滤私有记录并应用本次执行的脱敏凭据。实时事件与原生偏移使用不同的来源键。通过 `async with store.recording(session_id, binding, attempt_id) as writer` 固定本轮归属，调用 `await writer.append(items)` 追加实时事件。新会话另传 `new=True`。显式重建使用 `HistoryRecovery.recover`，成功后续办从新历史末尾追加。
 
-[写入器](../../app/worker/agents/recording.py)只向[文件服务](../../app/worker/transfer.py)申请本地句柄。正文用 `attachment:0` 等条目内引用，避开原文已有的标记。同一条目中，句柄和展示名均相同的引用共用标记。指向同一文件的不同别名各自保留文件名和媒体类型。私有句柄保存在关联表中。[历史存储](../../app/worker/state/history.py)在同一短事务内追加正文和附件关联。分配过期或本地校验失败时保留原文，写入失败则回滚该批并停止本次记录。写入、执行收尾、SQLite 分页和离线 JSONL 导出均无需控制端登记。
+`recording()` 返回独立的 [HistoryStore](../../app/worker/agents/history_store.py) 实例。共享实例和已退出录制的实例均拒绝 `append()`。录制期间只向[文件服务](../../app/worker/transfer.py)申请本地句柄。正文用 `attachment:0` 等条目内引用，避开原文已有的标记。同一条目中，句柄和展示名均相同的引用共用标记。指向同一文件的不同别名各自保留文件名和媒体类型。私有句柄保存在关联表中。`HistoryStore`在同一短事务内追加正文和附件关联。分配过期或本地校验失败时保留原文，写入失败则回滚该批并停止本次记录。写入、执行收尾、SQLite 分页和离线 JSONL 导出均无需控制端登记。
 
-[HistoryStore](../../app/worker/agents/recording.py) 只在 `kv` 中保留 `history/recorded/<session_id>` 来源标记。新建 Codex 会话时，驱动等待后台线程完成首次写入，再报告会话 ID 并提交执行。续办不写标记。已标记的会话始终读 SQLite，忽略旧的失败值和遗留的 `/active`。序号从已提交条目取得。写入中断后已提交部分仍然可读，未提交的尾部可能丢失。检测到提交记录之间缺行时报告 `history_unavailable`。旧会话即使有续办后缀，也继续读原生文件。
+`HistoryStore` 只在 `kv` 中保留 `history/recorded/<session_id>` 来源标记。新建 Codex 会话时，驱动等待后台线程完成首次写入，再报告会话 ID 并提交执行。续办不写标记。已标记的会话始终读 SQLite，忽略旧的失败值和遗留的 `/active`。序号从已提交条目取得。写入中断后已提交部分仍然可读，未提交的尾部可能丢失。检测到提交记录之间缺行时报告 `history_unavailable`。旧会话即使有续办后缀，也继续读原生文件。
 
 执行和显式恢复共用 Worker 根目录下的会话文件锁。写入器跨批次持锁，直到队列和在途写入处理完毕。退出后写入器拒绝追加。SQLite 写事务只覆盖单批，其他会话可在批次间写入。会话锁随描述符关闭而释放，锁文件存在本身不表示正在执行。调用方必须确认原生文件完整可信并核实原始归属。恢复期间同一会话的续办在启动 App Server 前被拒绝。恢复只开放 `HistoryRecovery.recover`，调用方无法直接提交暂存批次。Worker 在私有 `files/` 目录下创建临时库，按顺序处理所有批次。读到原生文件末尾且会话、偏移顺序和每轮条目数量通过校验后，才允许替换。临时库必须覆盖目标会话所有已知的 Flow 和 Attempt 组合。在同一事务中替换该会话的条目、附件关联及来源标记，提交前复核文件身份和修改时间。失败保留旧历史，未关联媒体随工作区换代清理。重建会删除原生文件中没有的旧记录，控制端已归档的活动不会自动改写。跨重建的 JSONL 导出若还需读取下一批，会报错，调用方应从头重试。
 

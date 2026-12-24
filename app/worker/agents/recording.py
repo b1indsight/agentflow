@@ -1,10 +1,9 @@
-"""Append history and local references without waiting for the controller."""
+"""Project recorded history and recover complete Codex sessions."""
 
 import asyncio
 import os
 import sqlite3
-from collections.abc import AsyncIterator, Iterable, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path
@@ -16,13 +15,11 @@ from app.contracts.conversation import (
     MAX_HISTORY_TIMESTAMP,
     MAX_HISTORY_TOOL_FIELD,
     ConversationFailure,
-    HistoryItem,
     HistoryPage,
     HistoryQuery,
     native_history_id,
     recorded_history_id,
 )
-from app.contracts.files import FileFailure
 from app.domain.models import WorkspaceBinding
 from app.worker.agents.history_file import (
     MAX_LOCAL_FILES,
@@ -32,21 +29,12 @@ from app.worker.agents.history_file import (
     tool_summary,
     unsafe_call_id,
 )
-from app.worker.agents.history_links import link_record
-from app.worker.state.history import (
-    Attachment,
-    HistoryDatabase,
-    RecoveryBatch,
-    import_offset,
-    settle_history,
-)
-from app.worker.transfer import InlineMedia, WorkerFileService
+from app.worker.agents.history_store import BATCH_ITEMS, HistoryStore, RecoveryBatch
+from app.worker.state.history import Attachment, import_offset, settle_history
 from app.worker.workspace.credentials import credential_values, redact_agent_text
 
 if TYPE_CHECKING:
     from app.worker.agents.codex.converter import CodexHistoryConverter
-
-_BATCH_ITEMS = 16
 
 
 class RecordedHistoryPage(HistoryPage):
@@ -56,7 +44,7 @@ class RecordedHistoryPage(HistoryPage):
 
 
 def recorded_page(
-    store: HistoryDatabase, query: HistoryQuery,
+    store: HistoryStore, query: HistoryQuery,
 ) -> tuple[HistoryPage, list[list[Attachment]]] | None:
     """Read a recorded session or leave a legacy session and its offsets to the native reader."""
     after_seq, identity = query.position
@@ -100,73 +88,6 @@ def recorded_page(
 
 
 @dataclass(frozen=True)
-class HistoryStore(HistoryDatabase):
-    """Bind a live writer to one allocation for the entire turn."""
-
-    files: WorkerFileService
-
-    @asynccontextmanager
-    async def recording(
-        self, session_id: str, binding: WorkspaceBinding, attempt_id: int, *, new: bool = False,
-    ) -> AsyncIterator["_HistoryWriter"]:
-        """Exclude recovery until all accepted batches have finished, including on cancellation."""
-        if type(attempt_id) is not int or attempt_id <= 0:
-            raise ValueError("invalid history attempt")
-        with self._exclusive(session_id):
-            if new:
-                await settle_history(asyncio.to_thread(self._start_session, session_id))
-            writer = _HistoryWriter(self, session_id, binding, attempt_id)
-            try:
-                yield writer
-            finally:
-                await settle_history(writer.close())
-
-    async def link_batch(
-        self, session_id: str, items: Sequence[HistoryItem], binding: WorkspaceBinding,
-    ) -> list[tuple[HistoryItem, list[Attachment]]]:
-        """Resolve live and rebuilt references with the same batch deadline and allocation."""
-        async def register(source: Path | str | InlineMedia, backend: str) -> str:
-            if isinstance(source, str) or backend != "codex":
-                raise FileFailure("file_not_found")
-            return await self.files.register_history(source, binding)
-
-        deadline = asyncio.get_running_loop().time() + 10
-        return [await link_record(session_id, item, register, deadline=deadline) for item in items]
-
-
-class _HistoryWriter:
-    """Serialize live batches and reject use outside the owning recording context."""
-
-    def __init__(self, store: HistoryStore, session_id: str, binding: WorkspaceBinding, attempt_id: int):
-        self._store = store
-        self._session_id = session_id
-        self._binding = binding
-        self._attempt_id = attempt_id
-        self._lock = asyncio.Lock()
-        self._closed = False
-
-    async def close(self) -> None:
-        self._closed = True
-        async with self._lock:
-            pass
-
-    async def append(self, items: Iterable[HistoryItem]) -> None:
-        """Filter replayed events before resolving files against the original workspace."""
-        async with self._lock:
-            if self._closed:
-                raise RuntimeError("history writer closed")
-            iterator = iter(items)
-            while batch := await settle_history(asyncio.to_thread(list, islice(iterator, _BATCH_ITEMS))):
-                pending = await settle_history(asyncio.to_thread(self._store._pending, self._session_id, batch))
-                if pending:
-                    rows = await self._store.link_batch(self._session_id, pending, self._binding)
-                    await settle_history(asyncio.to_thread(
-                        self._store._append, self._session_id, rows,
-                        flow_id=self._binding.flow_id, attempt_id=self._attempt_id,
-                    ))
-
-
-@dataclass(frozen=True)
 class HistoryOwner:
     """Trusted allocation for a run of projected items. The last run extends to EOF."""
 
@@ -197,7 +118,7 @@ class HistoryRecovery:
             for owner in owners:
                 items = islice(stream, owner.count)
                 consumed = 0
-                while batch := await settle_history(asyncio.to_thread(list, islice(items, _BATCH_ITEMS))):
+                while batch := await settle_history(asyncio.to_thread(list, islice(items, BATCH_ITEMS))):
                     rows = await self.store.link_batch(session_id, batch, owner.binding)
                     yield RecoveryBatch(owner.binding.flow_id, owner.attempt_id, rows)
                     consumed += len(batch)

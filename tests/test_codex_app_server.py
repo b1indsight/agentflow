@@ -22,7 +22,6 @@ from app.worker.agents.codex import CodexAgent, app_server
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.state.execution import ExecutionState
-from app.worker.state.history import HistoryDatabase
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_conversation_history import SESSION
 from tests.test_file_links import connected_files
@@ -374,8 +373,8 @@ async def test_history_saved_before_turn_end_and_published_on_read(server, serve
     # Only an online reader should contact the controller, even if publication fails.
     monkeypatch.setenv("CASE", "history")
     root, _ = managed_seed(tmp_path)
-    store = HistoryDatabase(root)
     async with connected_files(server_runtime, root) as (worker, runtime, http, _):
+        store = worker.history_store
         publish = AsyncMock(wraps=worker._publish_handle)
         monkeypatch.setattr(worker, "_publish_handle", publish)
         binding = await acquire(worker.workspaces, 42)

@@ -23,15 +23,13 @@ from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.codex.history import CodexHistory
 from app.worker.agents.codex.rollout import CodexRollouts
 from app.worker.agents.history_links import publish_recorded_page
+from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.recording import (
     HistoryOwner,
     HistoryRecovery,
-    HistoryStore,
-    _HistoryWriter,
     recorded_page,
 )
 from app.worker.state.database import transaction
-from app.worker.state.history import HistoryDatabase
 from app.worker.transfer import InlineMedia, WorkerFileService
 from tests.test_conversation_history import OTHER, SESSION, message, rollout
 from tests.test_worker_workspaces import acquire, seeded_pool
@@ -121,7 +119,7 @@ async def test_rollout_media_replay_restart_and_rollback(recording, tmp_path):
     assert next(pool.history_media(successor).iterdir()).read_bytes() == image
     with pytest.raises(FileFailure, match="file_not_found"):
         await files.read(handles[0])
-    lines = list(HistoryDatabase(root).export_jsonl(SESSION))
+    lines = list(HistoryStore(root, files).export_jsonl(SESSION))
     assert len(lines) == 3 and all(line.endswith(b"\n") and b"base64" not in line for line in lines)
     assert all("attachment:0" in HistoryItem.model_validate_json(line).content.text for line in lines)
 
@@ -252,7 +250,7 @@ async def test_recording_failure_keeps_committed_prefix(recording):
         await started(SESSION)
         send(event({"type": "agentMessage", "text": "lost"}))
     assert observed == [SESSION]
-    page, _ = recorded_page(HistoryDatabase(store.root), HistoryQuery(session_id=SESSION))
+    page, _ = recorded_page(HistoryStore(store.root, store.files), HistoryQuery(session_id=SESSION))
     assert page.status == "available" and page.items == []
 
 
@@ -261,14 +259,14 @@ async def test_cancel_during_drain_waits_for_queued_records(recording, monkeypat
     _, store, binding, _ = recording
     started, release = asyncio.Event(), asyncio.Event()
     agent = CodexAgent(history_store=store)
-    original = _HistoryWriter.append
+    original = HistoryStore.append
 
     async def slow(self, *args, **kwargs):
         started.set()
         await release.wait()
         await original(self, *args, **kwargs)
 
-    monkeypatch.setattr(_HistoryWriter, "append", slow)
+    monkeypatch.setattr(HistoryStore, "append", slow)
 
     async def run():
         context = CodingExecutionContext(history_owner=(binding, 1))
@@ -336,7 +334,7 @@ async def test_publication_after_restart_scopes_markers_and_deduplicates_handles
         items = converter.convert(SESSION, event({"type": "agentMessage", "id": str(i), "text": text}))
         async with store.recording(SESSION, binding, 1) as writer:
             await writer.append(items)
-    store = HistoryDatabase(store.root)
+    store = HistoryStore(store.root, store.files)
     before = list(store.export_jsonl(SESSION))
     assert b"[real](attachment:1)" in before[0]
     page, refs = recorded_page(store, HistoryQuery(session_id=SESSION))
@@ -493,7 +491,7 @@ async def test_interrupted_turn_keeps_committed_history_after_restart(recording)
         await started(SESSION)
         send(event({"type": "agentMessage", "text": "partial"}))
     assert store.page(SESSION, 0, 1)
-    page, _ = recorded_page(HistoryDatabase(store.root), query)
+    page, _ = recorded_page(HistoryStore(store.root, store.files), query)
     assert [item.content.text for item in page.items] == ["partial"]
     with transaction(store.root, write=True) as db:
         marker = f"history/recorded/{SESSION}"
@@ -501,7 +499,7 @@ async def test_interrupted_turn_keeps_committed_history_after_restart(recording)
         # Existing roots can have stale failure and interruption metadata from the earlier format.
         db.execute("UPDATE kv SET value='failed' WHERE key=?", (marker,))
         db.execute("INSERT INTO kv VALUES (?, 'stale')", (marker + "/active",))
-    assert recorded_page(HistoryDatabase(store.root), query)[0] == page
+    assert recorded_page(HistoryStore(store.root, store.files), query)[0] == page
 
 
 async def test_recorded_order(recording):
@@ -511,13 +509,13 @@ async def test_recorded_order(recording):
         context = CodingExecutionContext(history_owner=(binding, attempt))
         async with agent._recording(context, (), session_id=SESSION if attempt == 2 else None) as (started, send):
             await started(SESSION)
-            assert recorded_page(HistoryDatabase(store.root), HistoryQuery(session_id=SESSION))
+            assert recorded_page(HistoryStore(store.root, store.files), HistoryQuery(session_id=SESSION))
             for i in range(6):
                 send(event({"type": "agentMessage", "id": f"{attempt}-{i}", "text": str(i)}))
             send({"method": "turn/completed", "params": {
                 "threadId": SESSION, "turn": {"id": "t", "status": "completed", "items": []},
             }})
-    page, _ = recorded_page(HistoryDatabase(store.root), HistoryQuery(session_id=SESSION))
+    page, _ = recorded_page(HistoryStore(store.root, store.files), HistoryQuery(session_id=SESSION))
     assert len(page.items) == 12 and all(item.timestamp for item in page.items)
     assert page.items[6].timestamp >= page.items[5].timestamp
     observations = []
@@ -684,7 +682,10 @@ async def test_attempt_writer_excludes_rebuild_between_batches(recording, tmp_pa
     converter, store, binding, _ = recording
     path = rollout(tmp_path / "codex", [message("assistant", "replacement")])
     recovery = HistoryRecovery(store, converter)
+    with pytest.raises(RuntimeError, match="closed"):
+        await store.append([])
     async with store.recording(SESSION, binding, 101) as writer:
+        assert type(writer) is HistoryStore
         await writer.append(converter.convert(SESSION, event({"type": "agentMessage", "text": "first"})))
         with pytest.raises(ConversationFailure, match="query_busy"):
             await recovery.recover(SESSION, path, [HistoryOwner(binding, 101)])
@@ -692,7 +693,7 @@ async def test_attempt_writer_excludes_rebuild_between_batches(recording, tmp_pa
         with pytest.raises(ConversationFailure, match="query_busy"):
             async with peer.recording(SESSION, binding, 102):
                 pytest.fail("concurrent recording started")
-        async with peer.recording(OTHER, binding, 102) as other:
+        async with store.recording(OTHER, binding, 102) as other:
             await other.append([HistoryItem(id="live:other", role="assistant", kind="message", content={"text": "ok"})])
         assert peer.page_attempt(42, 102, OTHER, 0, 1)
         await writer.append(converter.convert(SESSION, event({"type": "agentMessage", "text": "last"})))

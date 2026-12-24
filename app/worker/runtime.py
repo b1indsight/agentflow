@@ -90,8 +90,9 @@ from app.worker.agents.history_links import (
     link_history,
     publish_recorded_page,
 )
+from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import CatalogUnavailable
-from app.worker.agents.recording import HistoryStore, RecordedHistoryPage
+from app.worker.agents.recording import RecordedHistoryPage
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
