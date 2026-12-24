@@ -12,9 +12,12 @@ from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
 from sqlite3 import Connection
+from sqlite3 import Error as SQLiteError
 from tempfile import TemporaryDirectory
 from threading import Event
 from uuid import uuid4
+
+from loguru import logger
 
 from app.contracts.conversation import CODEX_THREAD_ID, Attachment, ConversationFailure, HistoryItem
 from app.contracts.files import FileFailure
@@ -34,6 +37,7 @@ class HistoryStore:
     root: Path
     files: WorkerFileService
     _attempt: tuple[WorkspaceBinding, int] | None = field(default=None, init=False, repr=False)
+    _failed: bool = field(default=False, init=False, repr=False)
     _session: str | None = field(default=None, init=False, repr=False)
     _locks: ExitStack = field(default_factory=ExitStack, init=False, repr=False)
     _writes: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
@@ -82,14 +86,20 @@ class HistoryStore:
                 raise RuntimeError("history writer unavailable")
             session_id = self._session
             binding, attempt_id = self._attempt
-            iterator = iter(items)
-            while batch := await settle_history(asyncio.to_thread(list, islice(iterator, BATCH_ITEMS))):
-                pending = await settle_history(asyncio.to_thread(self._pending, session_id, batch))
-                if pending:
-                    rows = await self.link_batch(session_id, pending, binding)
-                    await settle_history(asyncio.to_thread(
-                        _insert, self.root, session_id, rows, binding.flow_id, attempt_id,
-                    ))
+            if self._failed:
+                return
+            try:
+                iterator = iter(items)
+                while batch := await settle_history(asyncio.to_thread(list, islice(iterator, BATCH_ITEMS))):
+                    pending = await settle_history(asyncio.to_thread(self._pending, session_id, batch))
+                    if pending:
+                        rows = await self.link_batch(session_id, pending, binding)
+                        await settle_history(asyncio.to_thread(
+                            _insert, self.root, session_id, rows, binding.flow_id, attempt_id,
+                        ))
+            except (ConversationFailure, OSError, TypeError, ValueError, RuntimeError, SQLiteError) as error:
+                self._failed = True
+                logger.error("Stopped recording history for attempt {} ({})", attempt_id, type(error).__name__)
 
     async def link_batch(
         self, session_id: str, items: Sequence[HistoryItem], binding: WorkspaceBinding,

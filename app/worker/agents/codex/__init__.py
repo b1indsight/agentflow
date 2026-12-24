@@ -8,7 +8,6 @@ import sqlite3
 import tempfile
 from collections.abc import Mapping
 from contextlib import nullcontext
-from datetime import UTC, datetime
 from pathlib import Path
 
 from loguru import logger
@@ -21,7 +20,6 @@ from app.contracts.protocol.tools import FORK_TIMEOUT_SECONDS, flow_tool_names
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.agents.base import AgentPrompt, CliCodingAgent, cli_prompt, mcp_endpoint
 from app.worker.agents.codex.app_server import run_app_server
-from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.codex.history import CodexHistory
 from app.worker.agents.codex.rollout import CodexRollouts
 from app.worker.agents.codex.usage import read_usage
@@ -185,20 +183,7 @@ class CodexAgent(CliCodingAgent):
             secrets = credential_values(environment)
             store = self._history_store
             owner = context.history_owner if context else None
-            converter = CodexHistoryConverter(secrets)
             recording = store.recording(*owner, resume=session_id) if store and owner else nullcontext(None)
-
-            writer: HistoryStore | None
-
-            async def record(event: dict) -> None:
-                nonlocal writer
-                if writer:
-                    event["received_at"] = datetime.now(UTC).isoformat()
-                    try:
-                        await writer.append(converter.convert(event["params"]["threadId"], event))
-                    except (ConversationFailure, OSError, TypeError, ValueError, RuntimeError, sqlite3.Error) as error:
-                        logger.error("Stopped recording Codex history ({})", type(error).__name__)
-                        writer = None
 
             async with recording as writer:
                 return await run_app_server(
@@ -206,7 +191,7 @@ class CodexAgent(CliCodingAgent):
                     cwd=cwd,
                     environment=environment,
                     secrets=secrets,
-                    record=record,
+                    history=writer,
                     session_id=session_id,
                     thread=thread,
                     turn=turn,
@@ -214,5 +199,4 @@ class CodexAgent(CliCodingAgent):
                     timeout=self.timeout,
                     max_output_bytes=max_output_bytes,
                     on_session_started=context.on_session_started if context else None,
-                    on_thread_created=writer.start_session if writer and session_id is None else None,
                 )

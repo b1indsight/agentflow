@@ -531,7 +531,9 @@ async def test_live_and_recovered_history_share_visibility_and_redaction(worker,
     ])
     history = CodexHistory(CodexRollouts(), secrets=secrets)
     await HistoryRecovery(store, history).recover(SESSION, path, [(_BINDING, 1, None)])
-    assert exported() == live
+    # Only the live stream supplies a receipt time for these untimestamped events.
+    assert all(row["timestamp"] for row in live)
+    assert exported() == [dict(row, timestamp=None) for row in live]
 
 
 @pytest.mark.parametrize("recover", [False, True])

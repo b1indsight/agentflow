@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 
 from loguru import logger
@@ -14,6 +14,8 @@ from app.contracts.conversation import CODEX_THREAD_ID
 from app.domain.models import CodingExecutionResult, SessionUnavailable
 from app.worker.agents.base import redact_execution_result
 from app.worker.agents.cli_process import run_cli_process
+from app.worker.agents.codex.converter import CodexHistoryConverter
+from app.worker.agents.history_store import HistoryStore
 
 # Suppress redundant per-token streaming deltas until live streaming is wired up,
 # keeping bounded RPC stdout volume comparable to `codex exec --json`.
@@ -62,15 +64,14 @@ class _Turn:
     def __init__(
         self, session_id: str | None, thread: dict, turn: dict,
         report: Callable[[str], None] | None,
-        created: Callable[[str], Awaitable[None]] | None,
-        record: Callable[[dict], Awaitable[None]] | None,
+        history: HistoryStore | None, secrets: tuple[str, ...],
     ):
         self.session_id = session_id
         self.thread = thread
         self.turn = turn
         self.report = report
-        self.created = created
-        self.record = record
+        self.history = history
+        self.converter = CodexHistoryConverter(secrets)
         self.pending = 1
         self.turn_submitted = False
         self.turn_id: str | None = None
@@ -110,7 +111,7 @@ class _Turn:
                 if "id" in message:
                     await self.response(message)
                 elif self.turn_id and message.get("method") in ("item/completed", "turn/completed"):
-                    await self.event(message["method"], message["params"])
+                    await self.event(message)
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 raise _ProtocolError from None
 
@@ -139,9 +140,9 @@ class _Turn:
                 self.session_id and sid != self.session_id
             ):
                 raise _ProtocolError
+            if self.history and self.session_id is None:
+                await self.history.start_session(sid)
             self.session_id = sid
-            if self.created:
-                await self.created(sid)
             if self.report:
                 self.report(sid)
             self.pending = 3
@@ -153,15 +154,16 @@ class _Turn:
                 raise _ProtocolError
             self.pending = 0
 
-    async def event(self, method: str, params: dict) -> None:
-        if not isinstance(params, dict) or params["threadId"] != self.session_id:
+    async def event(self, message: dict) -> None:
+        params = message["params"]
+        if not isinstance(params, dict) or not self.session_id or params["threadId"] != self.session_id:
             return
-        item_completed = method == "item/completed"
+        item_completed = message["method"] == "item/completed"
         turn_id = params["turnId"] if item_completed else params["turn"]["id"]
         if turn_id != self.turn_id:
             return
-        if self.record:
-            await self.record({"method": method, "params": params})
+        if self.history:
+            await self.history.append(self.converter.convert(self.session_id, message))
         if item_completed:
             text = _extract_answer(params["item"])
             if text is not None:
@@ -198,13 +200,12 @@ async def run_app_server(
     timeout: float,
     max_output_bytes: int,
     on_session_started: Callable[[str], None] | None,
-    on_thread_created: Callable[[str], Awaitable[None]] | None = None,
-    record: Callable[[dict], Awaitable[None]] | None = None,
+    history: HistoryStore | None = None,
 ) -> CodingExecutionResult:
     """Execute one turn over stdio, retrying once only when startup fails before turn/start."""
     secret_values = tuple(secrets)
     for attempt in range(2):
-        rpc = _Turn(session_id, thread, turn, on_session_started, on_thread_created, record)
+        rpc = _Turn(session_id, thread, turn, on_session_started, history, secret_values)
         try:
             process = await run_cli_process(
                 args, cwd=cwd, env=environment, timeout=timeout, timeout_kind="idle",

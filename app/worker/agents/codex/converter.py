@@ -258,6 +258,7 @@ class CodexHistoryConverter:
         if not isinstance(turn_id, str) or not turn_id:
             return
         secrets = (*credential_values(os.environ), *self._secrets)
+        received_at = source.get("received_at") or datetime.now(UTC).isoformat()
         for item in entries:
             if not isinstance(item, dict) or hidden(item):
                 continue
@@ -271,7 +272,7 @@ class CodexHistoryConverter:
                 key = json.dumps([turn_id, fingerprint, counts[fingerprint]])
             digest = hashlib.sha256(key.encode()).hexdigest()
             prefix = f"live:{digest}:"
-            timestamp = item.get("timestamp") or source.get("received_at")
+            timestamp = item.get("timestamp") or received_at
             completed = item.get("completedAtMs")
             if isinstance(completed, int) and 0 <= completed < 253402300800000:
                 instant = datetime.fromtimestamp(completed / 1000, UTC)
