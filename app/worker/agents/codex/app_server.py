@@ -61,13 +61,15 @@ class _Turn:
 
     def __init__(
         self, session_id: str | None, thread: dict, turn: dict,
-        report: Callable[[str], Awaitable[None]] | None,
+        report: Callable[[str], None] | None,
+        created: Callable[[str], Awaitable[None]] | None,
         record: Callable[[dict], Awaitable[None]] | None,
     ):
         self.session_id = session_id
         self.thread = thread
         self.turn = turn
         self.report = report
+        self.created = created
         self.record = record
         self.pending = 1
         self.turn_submitted = False
@@ -138,8 +140,10 @@ class _Turn:
             ):
                 raise _ProtocolError
             self.session_id = sid
+            if self.created:
+                await self.created(sid)
             if self.report:
-                await self.report(sid)
+                self.report(sid)
             self.pending = 3
             self.turn_submitted = True
             self.send("turn/start", {"threadId": sid, **self.turn})
@@ -193,13 +197,14 @@ async def run_app_server(
     model: str | None,
     timeout: float,
     max_output_bytes: int,
-    on_session_started: Callable[[str], Awaitable[None]] | None,
+    on_session_started: Callable[[str], None] | None,
+    on_thread_created: Callable[[str], Awaitable[None]] | None = None,
     record: Callable[[dict], Awaitable[None]] | None = None,
 ) -> CodingExecutionResult:
     """Execute one turn over stdio, retrying once only when startup fails before turn/start."""
     secret_values = tuple(secrets)
     for attempt in range(2):
-        rpc = _Turn(session_id, thread, turn, on_session_started, record)
+        rpc = _Turn(session_id, thread, turn, on_session_started, on_thread_created, record)
         try:
             process = await run_cli_process(
                 args, cwd=cwd, env=environment, timeout=timeout, timeout_kind="idle",

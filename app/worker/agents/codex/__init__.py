@@ -7,7 +7,7 @@ import json
 import sqlite3
 import tempfile
 from collections.abc import Mapping
-from contextlib import AsyncExitStack
+from contextlib import nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -18,7 +18,7 @@ from app.contracts.conversation import ConversationFailure, HistoryPage, History
 from app.contracts.files import FileFailure
 from app.contracts.protocol.execution import AgentUsage
 from app.contracts.protocol.tools import FORK_TIMEOUT_SECONDS, flow_tool_names
-from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionBusy
+from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.agents.base import AgentPrompt, CliCodingAgent, cli_prompt, mcp_endpoint
 from app.worker.agents.codex.app_server import run_app_server
 from app.worker.agents.codex.converter import CodexHistoryConverter
@@ -185,24 +185,10 @@ class CodexAgent(CliCodingAgent):
             secrets = credential_values(environment)
             store = self._history_store
             owner = context.history_owner if context else None
-            writer: HistoryStore | None = None
             converter = CodexHistoryConverter(secrets)
+            recording = store.recording(*owner, resume=session_id) if store and owner else nullcontext(None)
 
-            async def attach(sid: str) -> None:
-                nonlocal writer
-                if store and owner:
-                    try:
-                        writer = await stack.enter_async_context(store.recording(sid, *owner, new=session_id is None))
-                    except ConversationFailure as error:
-                        if error.code == "query_busy":
-                            raise SessionBusy(error.code) from error
-                        raise
-
-            async def started(sid: str) -> None:
-                if session_id is None:
-                    await attach(sid)
-                if context and context.on_session_started:
-                    context.on_session_started(sid)
+            writer: HistoryStore | None
 
             async def record(event: dict) -> None:
                 nonlocal writer
@@ -214,9 +200,7 @@ class CodexAgent(CliCodingAgent):
                         logger.error("Stopped recording Codex history ({})", type(error).__name__)
                         writer = None
 
-            async with AsyncExitStack() as stack:
-                if session_id is not None:
-                    await attach(session_id)
+            async with recording as writer:
                 return await run_app_server(
                     args,
                     cwd=cwd,
@@ -229,5 +213,6 @@ class CodexAgent(CliCodingAgent):
                     model=model,
                     timeout=self.timeout,
                     max_output_bytes=max_output_bytes,
-                    on_session_started=started,
+                    on_session_started=context.on_session_started if context else None,
+                    on_thread_created=writer.start_session if writer and session_id is None else None,
                 )

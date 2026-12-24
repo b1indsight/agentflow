@@ -16,7 +16,8 @@ event = {"method": "item/completed", "params": {
     "threadId": sid, "turnId": "t1",
     "item": {"id": "m1", "type": "agentMessage", "phase": "commentary", "text": body},
 }}
-async with store.recording(sid, binding, 101, new=True) as writer:
+async with store.recording(binding, 101) as writer:
+    await writer.start_session(sid)
     await writer.append(converter.convert(sid, event))
     registration.assert_not_called()
     assert [seq for seq, _ in store.page_attempt(42, 101, after_seq=0, limit=10)] == [1]
@@ -115,8 +116,9 @@ class HistoryRecovery:
     async def recover(self, session_id: str, rollout: Path, ownership: Sequence[tuple[WorkspaceBinding, int, int | None]]) -> None: ...
 
 class HistoryStore:
-    def recording(self, session_id: str, binding: WorkspaceBinding, attempt_id: int, *,
-                  new: bool = False) -> AsyncContextManager["HistoryStore"]: ...
+    def recording(self, binding: WorkspaceBinding, attempt_id: int, *,
+                  resume: str | None = None) -> AsyncContextManager["HistoryStore"]: ...
+    async def start_session(self, session_id: str) -> None: ...
     async def append(self, items: Iterable[HistoryItem]) -> None: ...
     def page(self, session_id: str, after_seq: int, limit: int) -> list[tuple[int, HistoryItem]]: ...
     def page_attempt(self, flow_id: int, attempt_id: int,
@@ -157,8 +159,8 @@ class HistoryStore:
 ### 统一读取与兼容
 
 - [WorkerRuntime.read_history](../../app/worker/runtime.py) 是唯一业务入口。移除独立的 `read_recorded_page`，沿用 [HistoryQuery 和 HistoryPage](../../app/contracts/conversation.py)。[业务消息处理](../../app/worker/transport/business.py) 和控制端继续使用当前协议。Amp、Agy 路由保持原样。
-1. [HistoryStore](../../app/worker/agents/history_store.py) 管理会话锁、来源标记和批次事务。`recording` 用原始绑定和 Attempt ID 创建独立的 `HistoryStore` 实例，只有此实例能在上下文内追加条目。共享实例不保存当前执行的归属。续办在启动 App Server 前进入，新会话在取得会话 ID 后、发送 `turn/start` 前进入。无录制归属的纯推理不创建写入器。写入器和恢复共用按会话互斥的内部文件锁，持有到在途写入结束。追加使用写入器固定的 Flow 和 Attempt，去重时在同一会话的各轮中查找来源键，移除可绕开锁的独立实时写入入口。新会话首次写入来源，重建成功时更新来源标记以作废旧游标。移除每轮 `/active`、内存录制令牌和失败标记写入，不再逐批更新末尾序号。升级时已标记会话沿用 SQLite，忽略旧的录制状态。序号从条目表取得。阻塞 I/O 移出事件循环。取消优先于后台任务返回的启动结果，禁止取消后发送 `turn/start`。
-2. [CodexAgent](../../app/worker/agents/codex/__init__.py) 删除 `_recording()`。由 `_run()` 管理 `HistoryStore.recording()` 上下文，新会话收到 ID 后打开写入器，续办在进程启动前打开。`_Turn.event()` 等待异步回调直接执行 `await writer.append(converter.convert(sid, event))`，删除录制队列、后台消费者和排空逻辑。保留事件接收时间和未启用录制的执行路径。按会话来源选择读取器。未标记旧会话仍读原生文件，由原生读取器独占原生游标格式校验。已录制会话只读已提交的标准历史，允许缺少未提交的尾部。检测到已提交序号之间有缺口时返回 `history_unavailable`。[控制端会话服务](../../app/controler/workers/conversation.py) 在还有后续会话时将该状态作为 `SessionHistory.status` 返回，标明未读完并给出下一会话游标。[控制台](../../app/controler/web/ConversationSources.tsx) 展示历史缺口。末会话保留原错误和重试行为。
+1. [HistoryStore](../../app/worker/agents/history_store.py) 管理会话锁、来源标记和批次事务。`recording` 用原始绑定和 Attempt ID 创建独立的 `HistoryStore` 实例，只有此实例能在上下文内追加条目。共享实例不保存当前执行的归属。新建和续办都在启动 App Server 前创建写入器。续办传入 `resume` 预留会话锁。新会话取得 ID 后调用 `writer.start_session(sid)` 加锁并标记来源，随后才上报 ID 和发送 `turn/start`。无录制归属的纯推理不创建写入器。写入器和恢复共用按会话互斥的内部文件锁，持有到在途写入结束。追加使用写入器固定的 Flow 和 Attempt，去重时在同一会话的各轮中查找来源键，移除可绕开锁的独立实时写入入口。新会话首次写入来源，重建成功时更新来源标记以作废旧游标。移除每轮 `/active`、内存录制令牌和失败标记写入，不再逐批更新末尾序号。升级时已标记会话沿用 SQLite，忽略旧的录制状态。序号从条目表取得。阻塞 I/O 移出事件循环。取消优先于后台任务返回的启动结果，禁止取消后发送 `turn/start`。
+2. [CodexAgent](../../app/worker/agents/codex/__init__.py) 删除 `_recording()`。由 `_run()` 管理 `HistoryStore.recording()` 上下文，直接传递执行层的会话上报回调。`_Turn.event()` 等待异步回调直接执行 `await writer.append(converter.convert(sid, event))`，删除录制队列、后台消费者和排空逻辑。保留事件接收时间和未启用录制的执行路径。按会话来源选择读取器。未标记旧会话仍读原生文件，由原生读取器独占原生游标格式校验。已录制会话只读已提交的标准历史，允许缺少未提交的尾部。检测到已提交序号之间有缺口时返回 `history_unavailable`。[控制端会话服务](../../app/controler/workers/conversation.py) 在还有后续会话时将该状态作为 `SessionHistory.status` 返回，标明未读完并给出下一会话游标。[控制台](../../app/controler/web/ConversationSources.tsx) 展示历史缺口。末会话保留原错误和重试行为。
 3. [恢复入口](../../app/worker/agents/recording.py)只提供一次调用 `recover`。在会话互斥范围内打开一个可信文件，从头转换并确认完整读到文件末尾。成功后由 HistoryStore 在一个 SQLite 事务内替换该会话的条目、附件关联和来源标记。空会话、已有实时记录或仅存后缀均可重建。提交前出错或取消保留原数据。调用方不传迭代器、不手动分批或激活。恢复期间禁止同会话续办，未提交执行的请求不能被当成执行失败改写为纠错提示。重建后旧原生和 SQLite 游标返回 `cursor_invalid`，调用方从头读取。此次不做自动迁移、增量拼接或通用分页重构。
 4. [共享会话契约](../../app/contracts/conversation.py) 统一定义公开记录身份及归档排序键。实时记录保留 `<session_id>:recorded:<seq>`，相同时间按数字序号排列。导入记录沿用原生 `<session_id>:<offset>`。控制端仅使用契约提供的键并附加可信归属，无需解析 Worker ID。SQLite 序号继续用于分页。Worker 集中生成和解析导入键，正常读取兼容既有 `file:<digest>:<offset>`，显式重建后导出完整新内容。
 5. 两条来源共用读取时脱敏和最终字段校验。普通工具 ID 保持原有规则。若 ID 含凭据、脱敏改变了 ID 或 ID 超过 256 字符，保留原角色和类型，清空 `call_id`，用 `tool_call` 或 `tool_result` 作为固定正文摘要，省略原参数、结果和附件。已有不可辨认的 `[REDACTED]` 配对键同样处理。先脱敏，再限制字段长度并按公开 ID 控制页大小。Runtime 保留只读限制和惰性登记，返回前检查最终响应，校验失败转为 `history_unreadable`。更新[会话接口说明](../architecture/conversation-api.md)及存储说明和演练。

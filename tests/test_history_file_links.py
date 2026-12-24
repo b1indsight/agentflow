@@ -503,7 +503,8 @@ async def test_live_and_recovered_history_share_visibility_and_redaction(worker,
         {"type": "userMessage", "content": [{"type": "inputText", "text": "run turn-secret"}]},
         {"type": "commandExecution", "id": "cmd", "command": "echo turn-secret", "aggregatedOutput": "turn-secret"},
     ]
-    async with store.recording(SESSION, _BINDING, 1, new=True) as writer:
+    async with store.recording(_BINDING, 1) as writer:
+        await writer.start_session(SESSION)
         for item in items:
             await writer.append(converter.convert(SESSION, {
                 "method": "item/completed", "params": {"threadId": SESSION, "turnId": "t", "item": item},
@@ -557,7 +558,8 @@ async def test_tool_image_follows_redacted_text_in_stored_history(server_runtime
                 {"type": "image", "mimeType": "image/png", "data": encoded},
             ]}}
             event = {"method": "item/completed", "params": {"threadId": SESSION, "turnId": "t", "item": item}}
-            async with store.recording(SESSION, binding, 1, new=True) as writer:
+            async with store.recording(binding, 1) as writer:
+                await writer.start_session(SESSION)
                 await writer.append(CodexHistoryConverter(secrets).convert(SESSION, event))
         exported = b"".join(store.export_jsonl(SESSION))
         assert b"turn-secret" not in exported and encoded.encode() not in exported
@@ -598,7 +600,7 @@ async def test_recorded_page_fits_imported_id_without_rewriting_history(worker, 
     with pytest.raises(ConversationFailure, match="history_unavailable"):
         await recovery.recover(SESSION, path, [(binding, 1, None)])
     resumed = HistoryItem(id="live:resumed", role="assistant", kind="message", content={"text": "resumed"})
-    async with store.recording(SESSION, _BINDING, 2) as writer:
+    async with store.recording(_BINDING, 2, resume=SESSION) as writer:
         await writer.append([resumed])
     tail = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=following.next_cursor))
     assert [item.content.text for item in tail.items] == ["resumed"]
@@ -611,7 +613,7 @@ async def test_legacy_session_with_recorded_suffix_stays_native(worker, tmp_path
     store = worker.history_store
     suffix = first.items[0].model_copy(update={"id": "live:suffix"})
     suffix.content.text = "after"
-    async with store.recording(SESSION, _BINDING, 2) as writer:
+    async with store.recording(_BINDING, 2, resume=SESSION) as writer:
         await writer.append([suffix])
     assert (await worker.read_history(query)).items[0].content.text == "before"
     following = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
@@ -625,8 +627,8 @@ async def test_legacy_session_with_recorded_suffix_stays_native(worker, tmp_path
 
 async def test_recorded_cursor_polls_empty_session_and_rejects_missing_history(worker, tmp_path):
     store = worker.history_store
-    async with store.recording(SESSION, _BINDING, 1, new=True):
-        pass
+    async with store.recording(_BINDING, 1) as writer:
+        await writer.start_session(SESSION)
     query = HistoryQuery(session_id=SESSION, limit=1)
     first = await worker.read_history(query)
     assert first.status == "available" and first.items == [] and first.next_cursor
@@ -637,7 +639,7 @@ async def test_recorded_cursor_polls_empty_session_and_rejects_missing_history(w
     # Native content must not take over even when a recorded page is empty or unavailable.
     rollout(tmp_path / "codex", [message("assistant", "native")])
     item = HistoryItem(id="live:first", role="assistant", kind="message", content={"text": "new"})
-    async with store.recording(SESSION, _BINDING, 1) as writer:
+    async with store.recording(_BINDING, 1, resume=SESSION) as writer:
         await writer.append([item])
     following = await worker.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
     assert following.items[0].content.text == "new"
@@ -649,13 +651,12 @@ async def test_recorded_cursor_polls_empty_session_and_rejects_missing_history(w
 
 async def test_recorded_read_only_masks_legacy_links_and_tool_data(worker, monkeypatch):
     store = worker.history_store
-    async with store.recording(SESSION, _BINDING, 1, new=True):
-        pass
     message_item = HistoryItem(id="live:1", role="assistant", kind="message",
                                content={"text": f"worker-secret-value [file]({LINK}#name=data)"})
     tool = HistoryItem(id="live:2", role="tool", kind="tool_result", call_id="private",
                        content={"text": "private"})
-    async with store.recording(SESSION, _BINDING, 1) as writer:
+    async with store.recording(_BINDING, 1) as writer:
+        await writer.start_session(SESSION)
         await writer.append([message_item, tool])
     monkeypatch.setenv("CODEX_API_KEY", "worker-secret-value")
     page = await worker.read_history(HistoryQuery(session_id=SESSION, read_only=True))
@@ -666,8 +667,8 @@ async def test_recorded_read_only_masks_legacy_links_and_tool_data(worker, monke
 
 
 async def test_configured_adapter_owns_recorded_history(worker):
-    async with worker.history_store.recording(SESSION, _BINDING, 1, new=True):
-        pass
+    async with worker.history_store.recording(_BINDING, 1) as writer:
+        await writer.start_session(SESSION)
     query = HistoryQuery(session_id=SESSION)
     agent = worker._agents["codex"]
     assert agent.read_history(query).status == "available"
@@ -707,11 +708,10 @@ async def test_expanded_redactions_fit_history_contract(worker, tmp_path, monkey
     timestamp = secret * 21
     if recorded:
         store = worker.history_store
-        async with store.recording(SESSION, _BINDING, 1, new=True):
-            pass
         item = HistoryItem(id="live:tool", role="assistant", kind="tool_call", timestamp=timestamp,
                            call_id=normal_id, content={"name": tool, "arguments": secret})
-        async with store.recording(SESSION, _BINDING, 1) as writer:
+        async with store.recording(_BINDING, 1) as writer:
+            await writer.start_session(SESSION)
             await writer.append([item])
     else:
         rollout(tmp_path / "codex", [{"type": "response_item", "timestamp": timestamp, "payload": {
@@ -749,12 +749,11 @@ async def test_unsafe_tool_ids_have_only_fixed_summaries(worker, tmp_path, monke
     entries = [(key, "tool_call") for key in ids] + [(key, "tool_result") for key in reversed(ids)]
     if recorded:
         store = worker.history_store
-        async with store.recording(SESSION, _BINDING, 1, new=True):
-            pass
         rows = [HistoryItem(id=f"live:{index}", role="assistant" if kind == "tool_call" else "tool",
                              kind=kind, call_id=key, content={"text": "private", "arguments": "private"})
                 for index, (key, kind) in enumerate(entries)]
-        async with store.recording(SESSION, _BINDING, 1) as writer:
+        async with store.recording(_BINDING, 1) as writer:
+            await writer.start_session(SESSION)
             await writer.append(rows)
     else:
         rollout(tmp_path / "codex", [{"type": "response_item", "payload": {

@@ -7,7 +7,7 @@ import fcntl
 import os
 import re
 from collections.abc import AsyncIterator, Iterable, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from app.contracts.conversation import CODEX_THREAD_ID, Attachment, ConversationFailure, HistoryItem
 from app.contracts.files import FileFailure
-from app.domain.models import WorkspaceBinding
+from app.domain.models import SessionBusy, WorkspaceBinding
 from app.worker.agents.history_links import link_record
 from app.worker.state.database import KeyValue, transaction
 from app.worker.state.history import import_offset, settle_history
@@ -33,27 +33,43 @@ class HistoryStore:
 
     root: Path
     files: WorkerFileService
-    _attempt: tuple[str, WorkspaceBinding, int] | None = field(default=None, init=False, repr=False)
+    _attempt: tuple[WorkspaceBinding, int] | None = field(default=None, init=False, repr=False)
+    _session: str | None = field(default=None, init=False, repr=False)
+    _locks: ExitStack = field(default_factory=ExitStack, init=False, repr=False)
     _writes: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
     @asynccontextmanager
     async def recording(
-        self, session_id: str, binding: WorkspaceBinding, attempt_id: int, *, new: bool = False,
+        self, binding: WorkspaceBinding, attempt_id: int, *, resume: str | None = None,
     ) -> AsyncIterator[HistoryStore]:
-        """Hold the session lock until the attempt stops accepting and finishes all writes."""
+        """Create the attempt writer before launch, reserving a known resume against recovery."""
         if type(attempt_id) is not int or attempt_id <= 0:
             raise ValueError("invalid history attempt")
-        with self._exclusive(session_id):
-            if new:
-                await settle_history(asyncio.to_thread(self._start_session, session_id))
-            writer = HistoryStore(self.root, self.files)
-            writer._attempt = session_id, binding, attempt_id
+        writer = HistoryStore(self.root, self.files)
+        writer._attempt = binding, attempt_id
+        with writer._locks:
+            if resume is not None:
+                try:
+                    writer._locks.enter_context(self._exclusive(resume))
+                except ConversationFailure as error:
+                    if error.code == "query_busy":
+                        raise SessionBusy(error.code) from error
+                    raise
+                writer._session = resume
             try:
                 yield writer
             finally:
                 writer._attempt = None
-                # Drain a concurrent append before releasing the cross-process lock.
                 await settle_history(writer._drain())
+
+    async def start_session(self, session_id: str) -> None:
+        """Mark a newly created thread as SQLite-backed before publishing its ID."""
+        async with self._writes:
+            if self._attempt is None or self._session is not None:
+                raise RuntimeError("history writer unavailable")
+            self._locks.enter_context(self._exclusive(session_id))
+            await settle_history(asyncio.to_thread(self._start_session, session_id))
+            self._session = session_id
 
     async def _drain(self) -> None:
         async with self._writes:
@@ -62,9 +78,10 @@ class HistoryStore:
     async def append(self, items: Iterable[HistoryItem]) -> None:
         """Resolve only new events against the allocation fixed at recording startup."""
         async with self._writes:
-            if self._attempt is None:
-                raise RuntimeError("history writer closed")
-            session_id, binding, attempt_id = self._attempt
+            if self._attempt is None or self._session is None:
+                raise RuntimeError("history writer unavailable")
+            session_id = self._session
+            binding, attempt_id = self._attempt
             iterator = iter(items)
             while batch := await settle_history(asyncio.to_thread(list, islice(iterator, BATCH_ITEMS))):
                 pending = await settle_history(asyncio.to_thread(self._pending, session_id, batch))
