@@ -38,6 +38,7 @@ from app.domain.models import (
     utcnow,
 )
 from app.worker.agents.base import CodingAgent
+from app.worker.execution.ask import ask_output_fields, run_ask
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
 from app.worker.execution.merge_check import JobMergeCheck
 from app.worker.execution.preparation import apply_preparation, preparation_request
@@ -207,20 +208,10 @@ class WorkerExecutor:
         except ValidationError as exc:
             raise VcsVerificationError("ask", "invalid ask preparation input") from exc
         head_before, jj_before = await _head_snapshot(workspace.path)
-        context = CodingExecutionContext(
-            images=tuple(request.images),
+        run = await run_ask(
+            agent, request, workspace.path, model=assignment.model, effort=assignment.effort,
             skill_dirs=skills.directories(),
-            keep_session=False,
         )
-        # Keep the preparation prompt verbatim. Message-list CLI prompts prohibit repository reads.
-        with tempfile.TemporaryDirectory(prefix="agentflow-ask-schema-") as schema_dir:
-            schema_path = Path(schema_dir) / "output-schema.json"
-            schema_path.write_text(json.dumps(request.output_schema, ensure_ascii=False, allow_nan=False), encoding="utf-8")
-            message, = request.messages
-            run = await agent.start(
-                message.content, workspace.path, output_schema=schema_path, context=context,
-                model=assignment.model, effort=assignment.effort, max_output_bytes=request.max_output_bytes,
-            )
         self.state.record_invocation(AgentInvocationRecord(
             mode="start", session_id=run.session_id, exit_code=run.exit_code, failure=run.failure_kind,
         ))
@@ -237,9 +228,7 @@ class WorkerExecutor:
 
         try:
             response = WorkspaceAskOutput(
-                request_id=request.request_id, request_digest=request.digest,
-                text=run.last_message, session_id=run.session_id,
-                adapter_version=agent.adapter_version, model=run.model,
+                **ask_output_fields(request, run, agent.adapter_version), session_id=run.session_id,
             )
             output = response.parse_for(request)
         except (AskResponseError, ValidationError) as exc:
