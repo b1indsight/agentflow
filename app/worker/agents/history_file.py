@@ -15,6 +15,7 @@ from app.contracts.conversation import (
     HistoryPage,
     HistoryQuery,
 )
+from app.worker.transfer import InlineMedia
 from app.worker.workspace.prompts import history_text
 
 MAX_LINE = 256 * 1024
@@ -99,7 +100,7 @@ def masked_message(item_id: str, timestamp: str | None = None) -> HistoryItem:
 class LocalFileItem(HistoryItem):
     """Only worker-generated spans may register files from non-Markdown content."""
 
-    file_spans: dict[tuple[int, int], Path] = Field(exclude=True)
+    file_spans: dict[tuple[int, int], Path | InlineMedia] = Field(exclude=True)
 
 
 def fit_history_item(item: HistoryItem, budget: int = MAX_PAGE) -> int:

@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import tempfile
-from collections.abc import Mapping
+from collections.abc import AsyncIterator, Callable, Mapping
+from contextlib import asynccontextmanager
+from itertools import chain
 from pathlib import Path
 
 from loguru import logger
@@ -18,10 +21,12 @@ from app.contracts.protocol.tools import FORK_TIMEOUT_SECONDS, flow_tool_names
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.agents.base import AgentPrompt, CliCodingAgent, cli_prompt, mcp_endpoint
 from app.worker.agents.codex.app_server import run_app_server
+from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.codex.history import CodexHistory
 from app.worker.agents.codex.rollout import CodexRollouts
 from app.worker.agents.codex.usage import read_usage
 from app.worker.agents.model_catalog import read_model_catalog
+from app.worker.agents.recording import HistoryRecorder
 from app.worker.permissions import FULL_ACCESS, PermissionProfile
 from app.worker.transfer import WorkerFileService, resolve_session_file
 from app.worker.workspace.credentials import (
@@ -76,11 +81,12 @@ class CodexAgent(CliCodingAgent):
 
     def __init__(self, *, trusted_host: bool = False, timeout: float = 1200.0,
                  max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS,
-                 history_files: Path | None = None):
+                 history_files: Path | None = None, recorder: HistoryRecorder | None = None):
         super().__init__(
             trusted_host=trusted_host, timeout=timeout,
             max_output_bytes=max_output_bytes, permissions=permissions,
         )
+        self._recorder = recorder
         self._rollouts = CodexRollouts()
         self._history = CodexHistory(self._rollouts, history_files=history_files)
 
@@ -135,6 +141,63 @@ class CodexAgent(CliCodingAgent):
                         effort = saved.effort
         return model, effort
 
+    @asynccontextmanager
+    async def _recording(
+        self, context: CodingExecutionContext | None, secrets: tuple[str, ...],
+    ) -> AsyncIterator[Callable[[str, dict], None] | None]:
+        """Drain completed events in order, including on cancellation, outside synchronous RPC reads."""
+        recorder = self._recorder
+        if not recorder or not context or not context.history_owner:
+            yield None
+            return
+        binding, attempt_id = context.history_owner
+        converter = CodexHistoryConverter(self._history, secrets)
+        stopping = asyncio.Event()
+        # run_cli_process already bounds the entire stdout stream per turn.
+        queue: asyncio.Queue[tuple[str, dict] | None] = asyncio.Queue()
+
+        async def consume() -> None:
+            try:
+                while entry := await queue.get():
+                    sid, event = entry
+                    # A single RPC driver owns one thread. Coalesce ready notifications without
+                    # delaying an isolated message until another event arrives.
+                    events = [event]
+                    finished = False
+                    while not queue.empty():
+                        following = queue.get_nowait()
+                        if following is None:
+                            finished = True
+                            break
+                        events.append(following[1])
+                    items = chain.from_iterable(converter.convert(sid, message) for message in events)
+                    await recorder.append(sid, items, binding=binding, attempt_id=attempt_id, stopping=stopping)
+                    if finished:
+                        break
+            except (ConversationFailure, OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+                logger.error("Stopped recording Codex history for Flow {} Attempt {} ({})",
+                             binding.flow_id, attempt_id, type(error).__name__)
+
+        consumer = asyncio.create_task(consume())
+        try:
+            yield lambda sid, event: queue.put_nowait((sid, event))
+        except asyncio.CancelledError:
+            stopping.set()
+            raise
+        finally:
+            queue.put_nowait(None)
+            # A stop during the drain must not cancel the task owning the pending writes.
+            cancelled = False
+            while not consumer.done():
+                try:
+                    await asyncio.shield(consumer)
+                except asyncio.CancelledError:
+                    stopping.set()
+                    cancelled = True
+            consumer.result()
+            if cancelled:
+                raise asyncio.CancelledError
+
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
         output_schema: Path | None = None, context: CodingExecutionContext | None = None,
@@ -167,16 +230,19 @@ class CodexAgent(CliCodingAgent):
                 turn["outputSchema"] = json.loads(output_schema.read_bytes())
             logger.info("codex run started: resume={} output_schema={}",
                         session_id is not None, output_schema is not None)
-            return await run_app_server(
-                args,
-                cwd=cwd,
-                environment=environment,
-                secrets=credential_values(environment),
-                session_id=session_id,
-                thread=thread,
-                turn=turn,
-                model=model,
-                timeout=self.timeout,
-                max_output_bytes=max_output_bytes,
-                on_session_started=context.on_session_started if context else None,
-            )
+            secrets = credential_values(environment)
+            async with self._recording(context, secrets) as record:
+                return await run_app_server(
+                    args,
+                    cwd=cwd,
+                    environment=environment,
+                    secrets=secrets,
+                    record=record,
+                    session_id=session_id,
+                    thread=thread,
+                    turn=turn,
+                    model=model,
+                    timeout=self.timeout,
+                    max_output_bytes=max_output_bytes,
+                    on_session_started=context.on_session_started if context else None,
+                )

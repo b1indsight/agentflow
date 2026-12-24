@@ -410,6 +410,7 @@ class WorkerExecutor:
                 context = CodingExecutionContext(
                     github=capability, mcp_url=mcp.url, mcp_token=mcp.token, images=tuple(task.images),
                     skill_dirs=skill_dirs,
+                    history_owner=(assignment.binding, task.attempt_id),
                     on_session_started=self.on_session_started if agent.backend == "codex" else None,
                 )
                 if task.resume_session_id:

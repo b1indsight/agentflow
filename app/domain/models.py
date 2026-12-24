@@ -423,6 +423,7 @@ class CodingExecutionContext:
     skill_dirs: tuple[Path, ...] = ()
     keep_session: bool = True
     on_session_started: Callable[[str], None] | None = None
+    history_owner: tuple[WorkspaceBinding, int] | None = None
 
 
 # ------------------------------------------------------------ 跨模型 JSON 契约（pydantic）

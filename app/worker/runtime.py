@@ -86,6 +86,7 @@ from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.history_links import link_history
 from app.worker.agents.model_catalog import CatalogUnavailable
+from app.worker.agents.recording import HistoryRecorder
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
@@ -93,6 +94,7 @@ from app.worker.health import HealthFile
 from app.worker.permissions import FULL_ACCESS
 from app.worker.state.database import WORKER_ID, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.state.history import HistoryStore
 from app.worker.transfer import WorkerFileService, WorkspaceAccess
 from app.worker.transport.business import WorkerBusinessCallbacks
 from app.worker.transport.inference import InferenceProtocolError, WorkerInferenceCallbacks
@@ -232,6 +234,11 @@ class WorkerRuntime:
     def files(self) -> WorkerFileService:
         return WorkerFileService(self.settings.worker_root, lambda: self.workspaces)
 
+    @cached_property
+    def history_recorder(self) -> HistoryRecorder:
+        """Share attachment registration and the local history store across coding turns and imports."""
+        return HistoryRecorder(HistoryStore(self.settings.worker_root), self.files, self._publish_history_handle)
+
     async def read_console_file(self, backend: str, source: dict[str, JsonValue]) -> bytes:
         agent = self._agents.get(backend)
         if agent is None:
@@ -269,6 +276,7 @@ class WorkerRuntime:
                             permissions=FULL_ACCESS, timeout=self.settings.agy_run_timeout_seconds),
             "codex": CodexAgent(trusted_host=self.settings.trusted_host_execution,
                                 permissions=FULL_ACCESS,
+                                recorder=self.history_recorder,
                                 history_files=self.settings.worker_root / "history-files",
                                 timeout=self.settings.codex_run_timeout_seconds),
             "amp": AmpCodingAgent(trusted_host=self.settings.trusted_host_execution,
@@ -576,12 +584,19 @@ class WorkerRuntime:
         async with self._registration() as connection:
             owner = backend or self.settings.coding_agent
             handle = await self._agents[owner].register_file(source, self.files, session_id=session_id)
-            call = FileRegister(**call_header(), method="server.file_register", file_id=handle)
-            result = await self._request_server(call, FileRegistered, timeout=10, registration=connection)
-            if result.error is not None:
-                raise FileFailure(result.error)
-            assert result.link is not None
-            return result.link
+            return await self._publish_handle(handle, connection)
+
+    async def _publish_history_handle(self, handle: str) -> str:
+        async with self._registration() as connection:
+            return await self._publish_handle(handle, connection)
+
+    async def _publish_handle(self, handle: str, connection: Registration[ServerMessageUnion, WorkerMessageUnion]) -> str:
+        call = FileRegister(**call_header(), method="server.file_register", file_id=handle)
+        result = await self._request_server(call, FileRegistered, timeout=10, registration=connection)
+        if result.error is not None:
+            raise FileFailure(result.error)
+        assert result.link is not None
+        return result.link
 
     async def _publish_history(self, page: HistoryPage, backend: str, session_id: str, deadline: float) -> HistoryPage:
         async def register(path: Path | str, owner: str) -> str:

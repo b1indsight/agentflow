@@ -90,7 +90,7 @@ def _migrate_v4_to_v5(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA user_version=5")
 
 
-def _initialize(db: sqlite3.Connection) -> None:
+def _initialize_v5(db: sqlite3.Connection) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version == 5:
         return
@@ -117,6 +117,26 @@ def _initialize(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA user_version=5")
 
 
+def _initialize(db: sqlite3.Connection) -> None:
+    # Another connection may have finished migration while we waited for BEGIN IMMEDIATE.
+    if db.execute("PRAGMA user_version").fetchone()[0] == 6:
+        return
+    _initialize_v5(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS history_items (
+        session_id TEXT NOT NULL, seq INTEGER NOT NULL, flow_id INTEGER NOT NULL,
+        attempt_id INTEGER NOT NULL, source_key TEXT NOT NULL, item TEXT NOT NULL,
+        PRIMARY KEY(session_id, seq), UNIQUE(session_id, source_key))""")
+    db.execute("""CREATE INDEX IF NOT EXISTS history_items_by_attempt
+        ON history_items(flow_id, attempt_id, session_id, seq)""")
+    db.execute("""CREATE TABLE IF NOT EXISTS history_attachments (
+        session_id TEXT NOT NULL, seq INTEGER NOT NULL, position INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        media_type TEXT NOT NULL, handle TEXT NOT NULL, link TEXT NOT NULL,
+        PRIMARY KEY(session_id, seq, position),
+        FOREIGN KEY(session_id, seq) REFERENCES history_items(session_id, seq))""")
+    db.execute("PRAGMA user_version=6")
+
+
 WORKER_ID = "worker/id"
 POOL_ROOT = "workspace/root"
 INFERENCE = "workspace/inference"
@@ -139,7 +159,7 @@ def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
         os.close(fd)
     with closing(sqlite3.connect(path)) as db, db:
         db.row_factory = sqlite3.Row
-        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 5
+        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 6
         db.execute("BEGIN IMMEDIATE" if initialize or write else "BEGIN")
         if initialize:
             _initialize(db)

@@ -19,8 +19,12 @@ from app.worker.agents.codex import CodexAgent
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.state.execution import ExecutionState
+from app.worker.state.history import HistoryStore
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_conversation_history import SESSION
+from tests.test_file_links import connected_files
+from tests.test_worker_workspaces import acquire, managed_seed
+from tests.test_workspace_dispatch import wait_until
 from tests.wire import assignment_args
 
 
@@ -119,6 +123,18 @@ if case == "missing_answer":
     send(method="item/completed", params={"threadId": SID, "turnId": "t",
          "item": {"type": "agentMessage", "text": "only commentary", "phase": "commentary"}})
     send(method="turn/completed", params={"threadId": SID, "turn": {"id": "t", "status": "completed", "items": []}})
+    sys.exit(0)
+if case == "history":
+    item = {"type": "agentMessage", "id": "m1", "phase": "commentary",
+            "text": "See [report](out/report.txt) ./out/report.txt `./out/code.txt`"}
+    send(method="item/completed", params={"threadId": SID, "turnId": "t", "item": item})
+    while not pathlib.Path("release").exists():
+        time.sleep(0.01)
+    final = {"type": "agentMessage", "id": "m2", "phase": "final_answer", "text": "done"}
+    send(method="turn/completed", params={"threadId": SID, "turn": {
+        "id": "t", "status": "completed", "items": [item, final],
+    }})
+    assert not sys.stdin.read()
     sys.exit(0)
 if case == "fallback_items":
     send(method="turn/completed", params={"threadId": SID, "turn": {
@@ -329,3 +345,37 @@ async def test_worker_rebinds_live_codex_turn_without_resubmission(server, tmp_p
     assert turns.read_text().splitlines() == [str(pgid)]
     with pytest.raises(ProcessLookupError):
         os.killpg(pgid, 0)
+
+
+async def test_history_published_before_turn_end(server, server_runtime, tmp_path, monkeypatch):
+    # Hold back the summary until an independent reader can see and download the report.
+    monkeypatch.setenv("CASE", "history")
+    root, _ = managed_seed(tmp_path)
+    store = HistoryStore(root)
+    async with connected_files(server_runtime, root) as (worker, _, http, _):
+        binding = await acquire(worker.workspaces, 42)
+        workspace = (await worker.workspaces.get(binding)).path
+        report = workspace / "out/report.txt"
+        report.parent.mkdir(parents=True)
+        report.write_bytes(b"v1")
+        report.with_name("code.txt").write_bytes(b"private")
+        agent = CodexAgent(trusted_host=True, recorder=worker.history_recorder, history_files=root / "history-files")
+        run = asyncio.create_task(agent.start("task", workspace, context=CodingExecutionContext(history_owner=(binding, 101))))
+        try:
+            await wait_until(lambda: bool(store.page(SESSION, 0, 1)) or run.done())
+            first, = store.export_jsonl(SESSION)
+            (seq, item), = store.page_attempt(42, 101, SESSION, 0, 10)
+            url = item.content.text.split("](")[1].split("#")[0]
+            assert seq == 1 and url.startswith("/api/files/")
+            assert item.content.text == f"See [report]({url}#name=report.txt) [report.txt]({url}#name=report.txt) `./out/code.txt`"
+            assert (await http.get(url)).content == b"v1"
+            report.write_bytes(b"v2")
+            assert (await http.get(url)).content == b"v2"
+            report.unlink()
+            assert (await http.get(url)).status_code == 404
+        finally:
+            (workspace / "release").touch()
+            result = await run
+        assert result.last_message == "done"
+        before, after = store.export_jsonl(SESSION)
+        assert before == first and b'"text":"done"' in after

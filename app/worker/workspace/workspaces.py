@@ -328,6 +328,18 @@ class RepositoryWorkspaces:
         await filesystem_operation(shutil.rmtree, path)
         self._save(self._owned(binding).model_copy(update={"directory_identity": None}))
 
+    def history_media(self, binding: WorkspaceBinding) -> Path:
+        """Private media belongs to one slot generation, independent of checkout disk budgets."""
+        return self._media_directory(binding.workspace, binding.generation)
+
+    def _media_directory(self, slot: str, generation: int) -> Path:
+        return self._managed(Path("artifacts", slot, str(generation)))
+
+    def _clear_history_media(self, slot: str, generation: int) -> None:
+        directory = self._media_directory(slot, generation)
+        if directory.exists():
+            shutil.rmtree(directory)
+
     async def _reclaim(self, target: WorkspaceBinding, previous: int,
                        authorize: Callable[[], None]) -> None:
         """Count all slots but reclaim only the checkout locked for this handover."""
@@ -452,6 +464,8 @@ class RepositoryWorkspaces:
                 authorize()
                 workspace = self._owned(target)
                 if workspace.previous_generation is not None:
+                    # Retain previous_generation until cleanup and initialization both finish.
+                    await filesystem_operation(self._clear_history_media, target.workspace, workspace.previous_generation)
                     # Concurrent initializations must not spend the same excess twice.
                     async with self._reclaim_lock:
                         authorize()

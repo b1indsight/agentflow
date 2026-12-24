@@ -154,3 +154,19 @@ uv run pytest -q -rs tests/test_conversation_proxy.py tests/test_conversation_e2
 ## 历史依据
 
 [重写前的说明](https://github.com/b1indsight/agentflow/blob/870a9bf35d6f2f4883f3f31d0f88108d96477d3b/docs/feature-walkthroughs/conversation.md)
+
+## 核对 Worker 留存的 Codex 历史
+
+1. 在 Codex 执行中输出指向当前工作区报告的 Markdown 链接。在本轮结束前，用 `HistoryStore(worker_root).page_attempt(flow_id, attempt_id, session_id, 0, 10)` 读取记录，确认正文已有控制端链接。原地修改报告，下载应返回最新内容。删除报告后原链接应返回 404。[实时记录与下载演练](../../tests/test_codex_app_server.py)
+2. 续办同一会话，按 Attempt 检索时只返回该轮内容，会话序号继续增长。调用 `export_jsonl(session_id)` 逐行读取标准记录，重复完成通知不会增加行数。控制台仍从原生会话分页，导出无需等待控制台同步。
+3. 历史损坏需要重建时，可用 `CodexHistoryConverter.convert` 读取原生文件，向 `HistoryRecorder.append` 提供原始工作区绑定和 Attempt ID。工作区已换代时，原有正文仍会入库，新分配下的同名文件不会注册。末尾半行留到下次处理。同一代内相同媒体只存一份，换代后旧媒体目录被清除，旧链接失效。注册超时仍能读到正文。[导入、重放和回滚演练](../../tests/test_codex_recording.py)
+
+此接口供显式恢复使用。当前支持向空会话重建历史，不能把文件记录直接插入已有实时历史的缺口。同一文件复制后重放也可能产生重复条目。导入时使用该 Worker 的原始分配记录。以下示例假定整个文件属于同一轮，`secrets` 是该轮需脱敏的凭据。
+
+```python
+recorder = worker.history_recorder
+history = CodexHistory(CodexRollouts())
+converter = CodexHistoryConverter(history, secrets)
+await recorder.append(session_id, converter.convert(session_id, rollout_path),
+                      binding=assignment.binding, attempt_id=assignment.task.attempt_id)
+```

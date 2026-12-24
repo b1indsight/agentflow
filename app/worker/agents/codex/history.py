@@ -9,10 +9,9 @@ import json
 import os
 import re
 import wave
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from typing import BinaryIO
 
 import ijson
@@ -41,6 +40,7 @@ from app.worker.agents.history_file import (
     masked_message,
     open_history_file,
 )
+from app.worker.transfer import InlineMedia, save_history_file
 from app.worker.workspace.credentials import credential_values, redact_agent_text
 
 _METADATA_ROWS = ("event_msg", "turn_context", "session_meta", "token_usage_record", "world_state")
@@ -119,30 +119,24 @@ def _decode_audio(url: str) -> tuple[str, bytes]:
     return "mp3", data
 
 
-def _save_media(directory: Path, url: str, selected: set[Path]) -> Path | None:
-    """Publish complete files once: repeated and concurrent reads must preserve the registered inode."""
+def _media(directory: Path | None, url: str, selected: dict[str, Path | InlineMedia]) -> Path | InlineMedia | None:
+    """Defer persistent media until registration. Native console queries still use their local cache."""
     if len(url) > len("data:image/jpeg;base64,") + MAX_FILE_BASE64:
         return None
     try:
         kind, data = _decode_audio(url) if url.startswith("data:audio/") else decode_image(url, max_bytes=MAX_FILE_BYTES)
-        path = directory / (hashlib.sha256(data).hexdigest() + f".{kind}")
-        if path in selected:
-            return path
+        name = f"{hashlib.sha256(data).hexdigest()}.{kind}"
+        if name in selected:
+            return selected[name]
         if len(selected) >= MAX_LOCAL_FILES:
             return None
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if directory.is_symlink() or path.is_symlink():
-            return None
-        if not path.exists():
-            with NamedTemporaryFile(dir=directory) as tmp:
-                tmp.write(data)
-                tmp.flush()
-                try:
-                    os.link(tmp.name, path)
-                except FileExistsError:
-                    pass  # Another reader published the same bytes first.
-        return path if path.is_file() else None
-    except (ValueError, OSError, wave.Error, EOFError, RuntimeError):
+        if directory is None:
+            selected[name] = InlineMedia(name, data)
+        else:
+            save_history_file(directory / name, data)
+            selected[name] = directory / name
+        return selected[name]
+    except (FileFailure, ValueError, OSError, wave.Error, EOFError, RuntimeError):
         return None  # Preserve the media placeholder and the rest of the conversation.
 
 
@@ -251,16 +245,23 @@ class CodexHistory:
     explicit placeholders. Each page scans at most 8 MiB of complete lines.
     """
 
-    def __init__(self, rollouts: CodexRollouts, *, history_files: Path | None = None) -> None:
+    def __init__(self, rollouts: CodexRollouts, *, history_files: Path | None = None,
+                 secrets: tuple[str, ...] = (), recording: bool = False) -> None:
+        self._recording = recording
+        self._secrets = secrets
         self._rollouts = rollouts
         self.history_files = history_files.absolute() if history_files is not None else None
+
+    def for_recording(self, secrets: tuple[str, ...]) -> CodexHistory:
+        """Share the rollout reader while keeping invocation credentials local to this conversion."""
+        return CodexHistory(self._rollouts, recording=True, secrets=(*self._secrets, *secrets))
 
     def query(self, query: HistoryQuery) -> HistoryPage:
         """Read one validated session query without blocking the event loop's caller."""
         with self._rollouts.reader():
             try:
                 if query.read_only and self.history_files is not None:
-                    return CodexHistory(self._rollouts)._read(query)
+                    return CodexHistory(self._rollouts, secrets=self._secrets)._read(query)
                 return self._read(query)
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
                 raise ConversationFailure("history_unreadable") from exc
@@ -298,6 +299,24 @@ class CodexHistory:
                         return AgentModelSettings(model=payload["model"], effort=payload.get("effort"))
                     break
         return None
+
+    def from_file(self, session_id: str, path: Path) -> Iterator[HistoryItem]:
+        """Project complete records from a verified rollout without changing native query IDs."""
+        query = HistoryQuery(session_id=session_id)
+        if ".." in path.parts or not any(path.is_relative_to(self._rollouts.root / folder)
+                                         for folder in ("sessions", "archived_sessions")):
+            raise ConversationFailure("history_unreadable")
+        while True:
+            with self._rollouts.reader(), open_history_file(self._rollouts.root, path) as file:
+                identity = self._seek_history(file, query)
+                page = self._read_page(file, query, identity)
+            prefix = hashlib.sha256(identity.encode()).hexdigest()
+            for item in page.items:
+                item.id = f"file:{prefix}:{item.id.rsplit(':', 1)[-1]}"
+                yield item
+            if not page.has_more:
+                return
+            query = HistoryQuery(session_id=session_id, cursor=page.next_cursor)
 
     def _read(self, query: HistoryQuery) -> HistoryPage:
         """Locate the source, validate its position, and read one bounded page."""
@@ -352,18 +371,17 @@ class CodexHistory:
         return page.finish(scan.offset, identity, has_more=scan.has_more)
 
     def _media_blocks(self, blocks: list, redact: Callable[[str], str], *,
-                      images: bool = True) -> tuple[str, dict[tuple[int, int], Path]]:
+                      images: bool = True) -> tuple[str, dict[tuple[int, int], Path | InlineMedia]]:
         """Render text between attachments normally; record spans only for files we wrote."""
         parts: list[str] = []
-        spans: dict[tuple[int, int], Path] = {}
-        selected: set[Path] = set()
+        spans: dict[tuple[int, int], Path | InlineMedia] = {}
+        selected: dict[str, Path | InlineMedia] = {}
         start = position = 0
         for i, block in enumerate(blocks):
             url = _audio_url(block) or (_image_url(block) if images else "")
-            if (self.history_files is None or not url
-                    or (path := _save_media(self.history_files, url, selected)) is None):
+            if ((self.history_files is None and not self._recording) or not url
+                    or (path := _media(self.history_files, url, selected)) is None):
                 continue
-            selected.add(path)
             if start < i:
                 body = _content_blocks(blocks[start:i])
                 parts.append(redact(body))
@@ -377,6 +395,12 @@ class CodexHistory:
             body = _content_blocks(blocks[start:])
             parts.append(redact(body))
         return "\n".join(parts), spans
+
+    def _timestamp(self, row: dict) -> str | None:
+        value = row.get("timestamp")
+        if not isinstance(value, str):
+            return None
+        return redact_agent_text(value, (*credential_values(os.environ), *self._secrets))
 
     def _item(self, row: dict, session_id: str, offset: int, file: BinaryIO) -> HistoryItem | None:
         if row.get("type") == "compacted":
@@ -402,12 +426,16 @@ class CodexHistory:
                 if counts:
                     matched = payload.get("compaction_response_id") and payload["compaction_response_id"] == record.get("response_id")
                     body += ("本次压缩调用：" if matched else "最近一次用量：") + " · ".join(counts) + " tokens。"
-            return HistoryItem(id=f"{session_id}:{offset}", timestamp=row.get("timestamp"), role="system",
+            return HistoryItem(id=f"{session_id}:{offset}", timestamp=self._timestamp(row), role="system",
                                kind="message", content=ConversationContent(text=body))
         if row.get("type") in _METADATA_ROWS:
             return None
         if row.get("type") != "response_item":
-            return masked_message(f"{session_id}:{offset}", row.get("timestamp"))
+            return masked_message(f"{session_id}:{offset}", self._timestamp(row))
+        return self.response(row, f"{session_id}:{offset}")
+
+    def response(self, row: dict, item_id: str) -> HistoryItem | None:
+        """Apply the same display and redaction rules to native and adapted response items."""
         payload = row.get("payload", {})
         kind = payload.get("type")
         if (
@@ -416,21 +444,28 @@ class CodexHistory:
             or payload.get("channel") == "analysis"
         ):
             return None
-        item_id = f"{session_id}:{offset}"
-        data = {"id": item_id, "timestamp": row.get("timestamp")}
+        secrets = (*credential_values(os.environ), *self._secrets)
 
         def text(value: str) -> str:
             if not isinstance(value, str):
                 raise TypeError("non-text history field")
             # Known runtime credentials and common token forms must not leak via tool text.
-            return redact_agent_text(value, credential_values(os.environ))
+            return redact_agent_text(value, secrets)
 
+        timestamp = self._timestamp(row)
+        data: dict[str, object] = {"id": item_id, "timestamp": timestamp}
+        identifier = _call_id(payload)
+        call_id = text(identifier) if identifier else None
+
+        if kind == "contextCompaction":
+            return HistoryItem(id=item_id, timestamp=timestamp, role="system", kind="message",
+                               content=ConversationContent(text="Codex 已压缩上下文。"))
         if kind in ("message", "agent_message"):
             role = payload.get("role") if kind == "message" else "assistant"
             blocks = payload.get("content")
             if (role not in _MESSAGE_ROLES or not isinstance(blocks, list)
                     or not any(_block_text(b) is not None for b in blocks)):
-                return masked_message(item_id, row.get("timestamp"))
+                return masked_message(item_id, timestamp)
             if kind == "agent_message":
                 author = payload.get("author")
                 recipient = payload.get("recipient")
@@ -443,18 +478,18 @@ class CodexHistory:
             if files:
                 return LocalFileItem.model_validate({**data, "file_spans": files})
         elif kind in {"function_call", "custom_tool_call"}:
-            content = ConversationContent(name=payload["name"], arguments=text(
+            content = ConversationContent(name=text(payload["name"]), arguments=text(
                 payload["arguments"] if kind == "function_call" else payload["input"],
             ))
-            data.update(role="assistant", kind="tool_call", call_id=payload["call_id"], content=content)
+            data.update(role="assistant", kind="tool_call", call_id=text(payload["call_id"]), content=content)
         elif kind in {"function_call_output", "custom_tool_call_output"}:
             output = payload["output"]
-            spans: dict[tuple[int, int], Path] = {}
+            spans: dict[tuple[int, int], Path | InlineMedia] = {}
             if isinstance(output, list):
                 output, spans = self._media_blocks(output, text)
             else:
                 output = text(output)
-            data.update(role="tool", kind="tool_result", call_id=_call_id(payload),
+            data.update(role="tool", kind="tool_result", call_id=call_id,
                         content=ConversationContent(text=output))
             if spans:
                 return LocalFileItem.model_validate({**data, "file_spans": spans})
@@ -478,7 +513,7 @@ class CodexHistory:
             data.update(
                 role="assistant",
                 kind="tool_call",
-                call_id=_call_id(payload),
+                call_id=call_id,
                 content=ConversationContent(name="local_shell", arguments=text(raw_args)),
             )
         elif kind == "web_search_call":
@@ -495,7 +530,7 @@ class CodexHistory:
             data.update(
                 role="assistant",
                 kind="tool_call",
-                call_id=_call_id(payload),
+                call_id=call_id,
                 content=ConversationContent(name="web_search", arguments=text(raw_args)),
             )
         elif kind == "tool_search_call":
@@ -509,7 +544,7 @@ class CodexHistory:
             data.update(
                 role="assistant",
                 kind="tool_call",
-                call_id=_call_id(payload),
+                call_id=call_id,
                 content=ConversationContent(name="tool_search", arguments=text(raw_args)),
             )
         elif kind == "tool_search_output":
@@ -531,7 +566,7 @@ class CodexHistory:
             data.update(
                 role="tool",
                 kind="tool_result",
-                call_id=_call_id(payload),
+                call_id=call_id,
                 content=ConversationContent(text=text(raw_output)),
             )
         elif kind == "image_generation_call":
@@ -544,12 +579,14 @@ class CodexHistory:
             if payload.get("result"):
                 summary["result"] = "[image]"
             raw_args = json.dumps(summary, ensure_ascii=False) if summary else "[image]"
-            data.update(
-                role="assistant",
-                kind="tool_call",
-                call_id=_call_id(payload),
-                content=ConversationContent(name="image_generation", arguments=text(raw_args)),
-            )
+            content = ConversationContent(name="image_generation", arguments=text(raw_args))
+            data.update(role="assistant", kind="tool_call", call_id=call_id, content=content)
+            result = payload.get("result")
+            if self._recording and isinstance(result, str) and result:
+                media = _media(None, "data:image/png;base64," + result, {})
+                if media is not None:
+                    content.text = "[image]"
+                    return LocalFileItem.model_validate({**data, "file_spans": {(0, len(content.text)): media}})
         else:
-            return masked_message(item_id, row.get("timestamp"))
+            return masked_message(item_id, timestamp)
         return HistoryItem.model_validate(data)
