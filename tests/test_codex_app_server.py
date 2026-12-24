@@ -183,7 +183,7 @@ async def test_app_server_rejects_post_submit_failures_without_retrying(server, 
     attempts = tmp_path / "attempts"
     monkeypatch.setenv("ATTEMPTS_PATH", str(attempts))
     monkeypatch.setenv("CASE", case)
-    server.timeout = 1 if case == "timeout" else 5
+    server.timeout = 0.4 if case == "timeout" else 5
 
     result = await server.start("task", tmp_path, max_output_bytes=2 if case == "limit" else 100)
 
@@ -193,7 +193,7 @@ async def test_app_server_rejects_post_submit_failures_without_retrying(server, 
     assert len((tmp_path / "turns").read_text().splitlines()) == 1
     if case == "timeout":
         assert result.failure_kind == "timeout"
-        assert "no new stdout/stderr for 1s" in (result.failure_detail or "")
+        assert "no new stdout/stderr for 0.4s" in (result.failure_detail or "")
     elif case == "limit":
         assert result.failure_kind == "output_limit"
     elif case == "eof":

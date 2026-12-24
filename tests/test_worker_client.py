@@ -22,11 +22,26 @@ from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, VcsVerific
 from tests import wire
 from tests.fakes import QueueConnection, ScriptedConnection, StubExecutor
 from tests.test_conversation_history import SESSION
-from tests.worker_fixtures import managed_tasks, run_worker, worker_runtime
+from tests.worker_fixtures import managed_tasks, run_worker, wait_signal, worker_runtime
 from tests.worker_storage import journal_json
 
 DELIVERY = PreparedDelivery(head_sha="abc", delivery_version=1)
 OUTCOME = VcsOutcome(backend=VcsKind.GIT, branch="flow/3", commit_sha="abc", remote_sha="abc")
+
+
+async def test_wait_signal_propagates_early_failure_and_cleans_up_missing_signal():
+    signal = asyncio.Event()
+
+    async def fail():
+        raise RuntimeError("dial failed")
+
+    async with managed_tasks(fail()) as (failed,):
+        with pytest.raises(RuntimeError, match="dial failed"):
+            await wait_signal(signal, failed)
+    async with managed_tasks(asyncio.Event().wait()) as (blocked,):
+        with pytest.raises(TimeoutError, match="waiting for signal"):
+            await wait_signal(signal, blocked, timeout=0.01)
+    assert blocked.cancelled()
 
 
 @pytest.fixture
@@ -89,11 +104,13 @@ async def test_stop_during_dial_skips_registration(owner, monkeypatch):
 
     monkeypatch.setattr("app.worker.runtime.connect", connect)
     client = await worker_runtime(worker_token="test", execution=owner)
-    running = asyncio.create_task(client._run_connections())
-    await dialing.wait()
-    client.stop()
-    release.set()
-    await asyncio.wait_for(running, 1)
+    async with managed_tasks(client._run_connections()) as (running,):
+        try:
+            await wait_signal(dialing, running)
+            client.stop()
+        finally:
+            release.set()
+        await asyncio.wait_for(running, 1)
     assert connection.sent == []
     recovery.assert_not_called()
     result.assert_not_called()
@@ -330,8 +347,8 @@ async def test_replacing_connection_preserves_running_executor_and_renews_lease(
 
     monkeypatch.setattr("app.worker.runtime.connect", connect)
     try:
-        async with managed_tasks(client._run_connections()):
-            await executor.started.wait()
+        async with managed_tasks(client._run_connections()) as (running,):
+            await wait_signal(executor.started, running)
             await asyncio.wait_for(disconnected.wait(), 1)
         assert executor.cancelled.is_set() is False
         heartbeat, release = asyncio.Event(), asyncio.Event()

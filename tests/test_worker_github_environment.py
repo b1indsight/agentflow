@@ -20,6 +20,7 @@ from app.worker.workspace.credentials import (
 from app.worker.workspace.vcs import VcsVerificationError
 from tests.fakes import FakeProcess
 from tests.test_conversation_history import SESSION
+from tests.worker_fixtures import managed_tasks, wait_signal
 
 
 def capability(token: str = "current-bot-secret") -> PushCapability:
@@ -159,11 +160,11 @@ async def test_expired_wrapper_refuses_to_exec_and_cancel_reaps_before_cleanup(t
 
     monkeypatch.setattr("app.worker.agents.cli_process.asyncio.create_subprocess_exec", spawn)
     monkeypatch.setattr("app.worker.agents.cli_process.os.killpg", lambda *_: None)
-    run = asyncio.create_task(CodexAgent(trusted_host=True).start(
+    async with managed_tasks(CodexAgent(trusted_host=True).start(
         "task", tmp_path, context=CodingExecutionContext(github=capability()),
-    ))
-    await entered.wait()
-    run.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await run
+    )) as (run,):
+        await wait_signal(entered, run)
+        run.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(run, 5)
     assert not seen[0].parent.exists()

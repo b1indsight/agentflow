@@ -5,16 +5,19 @@ import json
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
 from app.domain.inference_models import InferenceMessage
 from app.domain.models import CodingExecutionResult
+from app.worker.agents import base
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.codex import CodexAgent
 from tests.test_amp_driver import THREAD, stream
+from tests.worker_fixtures import wait_signal
 
 DRIVERS = {"codex": CodexAgent, "amp": AmpCodingAgent, "agy": AgyAgent}
 NATIVE = THREAD.removeprefix("T-")
@@ -121,6 +124,14 @@ async def test_total_budget_joins_child_cleanup_before_deleting_schema(monkeypat
     children = []
     schemas = []
     entered = asyncio.Event()
+    active = asyncio.Event()
+    budget = asyncio.timeout(30)
+
+    def total_timeout(seconds):
+        assert seconds == 30
+        return budget
+
+    monkeypatch.setattr(base, "asyncio", SimpleNamespace(timeout=total_timeout))
     existing = tmp_path / "existing"
     existing.write_text("keep")
 
@@ -133,21 +144,38 @@ async def test_total_budget_joins_child_cleanup_before_deleting_schema(monkeypat
                              f"assert Path({str(schema)!r}).is_file(); "
                              "os.write(2,b'.'); time.sleep(.01)"), **kwargs)
         children.append(child)
+        read = child.stderr.read
+        received = 0
+
+        async def observe(size):
+            nonlocal received
+            chunk = await read(size)
+            received += len(chunk)
+            if received >= 2:
+                active.set()
+            return chunk
+
+        monkeypatch.setattr(child.stderr, "read", observe)
         entered.set()
         return child
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", cli)
     agent = DRIVERS[backend](trusted_host=True, timeout=10)
-    options = {"output_schema": {"type": "object"}, "timeout_seconds": .3 if stop == "timeout" else 10}
+    options = {"output_schema": {"type": "object"}, "timeout_seconds": 30}
     running = asyncio.create_task(agent.start("Answer", tmp_path, **options))
     try:
         if stop == "cancel":
-            await asyncio.wait_for(entered.wait(), 1)
+            await wait_signal(entered, running)
             running.cancel()
             with pytest.raises(asyncio.CancelledError):
                 await running
         else:
+            deadline = budget.when()
+            await wait_signal(active, running)
+            assert budget.when() == deadline
+            budget.reschedule(asyncio.get_running_loop().time())
             result = await asyncio.wait_for(running, 5)
+            assert budget.expired()
             assert result.exit_code == 124 and result.failure_kind == "timeout"
     finally:
         running.cancel()

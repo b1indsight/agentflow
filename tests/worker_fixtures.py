@@ -75,6 +75,21 @@ async def managed_tasks(*coros: Coroutine[Any, Any, Any]) -> AsyncIterator[Manag
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
+async def wait_signal(signal: asyncio.Event, *producers: asyncio.Task[Any], timeout: float = 5) -> None:
+    """The caller owns the producers. Surface early failures before the stall deadline."""
+    async with managed_tasks(signal.wait()) as (waiting,):
+        done, _ = await asyncio.wait(
+            [waiting, *producers], timeout=timeout, return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in producers:
+            if task in done:
+                task.result()
+        if not signal.is_set():
+            if done:
+                raise AssertionError("producer finished without signalling")
+            raise TimeoutError("timed out waiting for signal")
+
+
 def worker_settings(
     worker_root: Path,
     *,

@@ -29,7 +29,7 @@ from tests.fakes import StubExecutor
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
 from tests.test_worker_workspaces import managed_seed
-from tests.worker_fixtures import worker_settings
+from tests.worker_fixtures import wait_signal, worker_settings
 from tests.worker_storage import journal_json, prepare_workspace
 
 
@@ -43,10 +43,16 @@ class ControlledWorker(WorkerRuntime):
             root, worker_id="worker-a", worker_token="test", worker_repo_workspace_limit=limit,
             worker_execution_limit=2 * limit,
         ))
+        self.progress = asyncio.Event()
         self.running: dict[int, Path] = {}
         self.finish: dict[int, asyncio.Event] = {}
 
+    async def wait_for_progress(self, *tasks: asyncio.Task) -> None:
+        self.progress.clear()
+        await wait_signal(self.progress, *tasks, timeout=10)
+
     def _create_execution(self, flow_id: int) -> WorkerExecution:
+        self.progress.set()
         state = ExecutionState(self.settings.worker_root, flow_id)
 
         async def execute(task, _secret, _tool_caller):
@@ -56,6 +62,7 @@ class ControlledWorker(WorkerRuntime):
             path = (await prepare_workspace(self.workspaces, binding)).path
             state.bind_workspace(binding)
             self.running[assignment.job_id] = path
+            self.progress.set()
             finish = self.finish.setdefault(assignment.job_id, asyncio.Event())
             try:
                 await finish.wait()
@@ -145,8 +152,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
             # Assignments can keep arriving while Git is still preparing the first workspace.
             # Restart the stall deadline on either milestone; require every claim before reconnecting.
             while len(worker.running) < 2 * limit:
-                progress = len(worker.executions), len(worker.running)
-                await wait_until(lambda previous=progress: (len(worker.executions), len(worker.running)) != previous)
+                await worker.wait_for_progress(worker_task, host_task)
             assert not host_task.done() and not worker_task.done()
             assert len(set(worker.running.values())) == 2 * limit
             assert len(worker.workspaces.inventory()) == 1 + 2 * limit
@@ -185,7 +191,8 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
                            expected_attempt_id=flow.required_attempt_id)
             assert required(store.flows.get_flow(flow.id)).title_job_id is None
             peers.wake_all()
-            await wait_until(lambda: bool(set(worker.running) - initial))
+            while not set(worker.running) - initial:
+                await worker.wait_for_progress(worker_task, host_task)
             assert set(siblings) <= set(worker.running)
             replacement = required(store.jobs.get_job(next(iter(set(worker.running) - initial))))
             assert replacement.workspace == stopped_job.workspace
@@ -259,7 +266,8 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
         host_task = asyncio.create_task(host(host_transport))
         worker_task = asyncio.create_task(worker._serve_connection(worker_transport))
         try:
-            await wait_until(lambda: good_job.id in worker.running or worker_task.done() or host_task.done())
+            while good_job.id not in worker.running:
+                await worker.wait_for_progress(worker_task, host_task)
             assert not worker_task.done() and not host_task.done()
             assert good_job.id in worker.running
             assert required(store.jobs.get_job(bad_job.id)).state is JobState.QUEUED

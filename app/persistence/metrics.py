@@ -8,6 +8,8 @@ from pydantic import BaseModel
 from app.persistence.database import stored_job_kind
 from app.persistence.github_sync import PR_RECONCILE_ELIGIBLE, PR_SOURCE
 
+SNAPSHOT_TIMEOUT_MS = 2000
+
 # One statement gives a consistent snapshot and one total SQL execution budget.
 SNAPSHOT_SQL = f"""
 WITH due_reconcile AS (
@@ -61,7 +63,7 @@ def read_snapshot(database_url: str) -> Snapshot:
     """Never borrow dispatcher pool slots; connect <=2s, SQL statement <=2s."""
     with psycopg.connect(database_url, connect_timeout=2) as conn:
         conn.read_only = True
-        conn.execute("SET LOCAL statement_timeout = '2s'")
+        conn.execute(f"SET LOCAL statement_timeout = {SNAPSHOT_TIMEOUT_MS}")
         rows = conn.execute(SNAPSHOT_SQL).fetchall()
     samples = []
     for family, first, second, value in rows:

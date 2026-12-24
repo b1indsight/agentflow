@@ -8,6 +8,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.worker.agents import cli_process
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.cli_process import wait_for_inactivity
@@ -164,3 +165,26 @@ async def test_idle_deadline_preserves_completed_results_and_pending_io(complete
         with pytest.raises(TimeoutError):
             await wait_for_inactivity(io, timeout=1, last_activity=lambda: last_activity)
         assert not io.done()
+
+
+async def test_activity_before_idle_deadline_renews_only_the_idle_window(monkeypatch):
+    io = asyncio.get_running_loop().create_future()
+    now = activity = 0
+    waits = []
+
+    async def advance(futures, *, timeout):
+        nonlocal now, activity
+        assert futures == {io}
+        waits.append(timeout)
+        if len(waits) == 1:
+            activity = 9
+            now = 11  # The watchdog wakes after the old deadline.
+        else:
+            assert len(waits) == 2
+            now = 20
+
+    clock = SimpleNamespace(time=lambda: now)
+    monkeypatch.setattr(cli_process, "asyncio", SimpleNamespace(get_running_loop=lambda: clock, wait=advance))
+    with pytest.raises(TimeoutError):
+        await wait_for_inactivity(io, timeout=10, last_activity=lambda: activity)
+    assert waits == [10, 8] and not io.done()

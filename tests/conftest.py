@@ -27,10 +27,20 @@ from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore
 from app.persistence.store import Store
+from app.worker import resources
 from tests import github as github_fakes
 from tests.flow_fixtures import enqueue_job, open_flow
 from tests.github import RecordingGitHub
+from tests.worker_cpu import fixed_cpu
 from tests.workspace_fixtures import register_worker, report_settled
+
+
+@pytest.fixture(autouse=True)
+def worker_cpu(monkeypatch):
+    """Sampler tests can restore the real calculation with synthetic inputs."""
+    original = resources._cpu
+    monkeypatch.setattr(resources, "_cpu", fixed_cpu)
+    return original
 
 
 def pytest_exception_interact(node, call, report):

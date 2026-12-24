@@ -226,11 +226,11 @@ jobs:
           token_b=$(uv run agentflow worker-token)
           AGENTFLOW_WORKER_TOKEN="$token_a" \
             AGENTFLOW_WORKER_ROOT=/tmp/agentflow-ci-worker-1 \
-            uv run agentflow worker > /tmp/agentflow-worker-1.log 2>&1 &
+            uv run python -m tests.worker_cpu worker > /tmp/agentflow-worker-1.log 2>&1 &
           worker_pid_a=$!
           AGENTFLOW_WORKER_TOKEN="$token_b" \
             AGENTFLOW_WORKER_ROOT=/tmp/agentflow-ci-worker-2 \
-            uv run agentflow worker > /tmp/agentflow-worker-2.log 2>&1 &
+            uv run python -m tests.worker_cpu worker > /tmp/agentflow-worker-2.log 2>&1 &
           worker_pid_b=$!
           for attempt in $(seq 1 20); do
             if grep --quiet "event=worker_connected" /tmp/agentflow-worker-1.log \
