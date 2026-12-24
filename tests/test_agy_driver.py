@@ -137,6 +137,7 @@ async def test_failed_turn_keeps_confirmed_id_and_redacts_job_credentials(tmp_pa
     assert config_root is not None and not config_root.exists()
 
 
+@pytest.mark.isolated_schema
 def test_existing_workers_can_register_agy_after_upgrade(store, postgresql_url):
     # Simulate a v3 installation from before agy, including an already registered worker.
     with psycopg.connect(postgresql_url) as conn:

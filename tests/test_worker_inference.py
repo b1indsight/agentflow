@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import timedelta
 from unittest.mock import AsyncMock, Mock
 
@@ -26,6 +26,7 @@ from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from tests import wire, worker_fixtures
+from tests.async_helpers import managed_tasks, wait_signal
 from tests.fakes import queue_pair
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
@@ -55,7 +56,7 @@ async def settled(store, job, state):
 async def connected(server, worker, *, shutdown: bool = True):
     sock, conn = queue_pair(worker.settings.worker_id)
     try:
-        async with worker_fixtures.managed_tasks(worker_fixtures.serve_socket(server, sock), worker_fixtures.run_worker(worker, conn)) as (serving, working):
+        async with managed_tasks(worker_fixtures.serve_socket(server, sock), worker_fixtures.run_worker(worker, conn)) as (serving, working):
             yield working, serving
     finally:
         if shutdown:
@@ -65,7 +66,7 @@ async def connected(server, worker, *, shutdown: bool = True):
 @asynccontextmanager
 async def raw_inference_worker(server):
     sock, conn = queue_pair()
-    async with worker_fixtures.managed_tasks(worker_fixtures.serve_socket(server, sock)) as (serving,):
+    async with managed_tasks(worker_fixtures.serve_socket(server, sock)) as (serving,):
         reg = wire.register_message(inference=inference_models.InferenceCapability(adapter_version="codex/v1"))
         await conn.outgoing.put(reg.model_dump_json())
         async with asyncio.timeout(3):
@@ -99,17 +100,36 @@ async def test_pending_ask_result_honors_retry_after_and_resumes_coding(store, r
         assert not working.done() and not serving.done()
 
 
-async def test_shared_listener_rechecks_commits_missed_before_listen(store):
+async def test_shared_listener_rechecks_commits_missed_before_listen(store, monkeypatch):
     # A completion can commit while the shared listener is disconnected.
     flow = store.flows.create_flow("owner/repo", 9, 42)
     job = store.inference.enqueue_inference(request(), flow_id=flow.id)
     other = store.inference.enqueue_inference(request())
     listener = store.database.listener
+    subscribe = listener.inference_finished
+    parked = {job.id: asyncio.Event(), other.id: asyncio.Event()}
+
+    @contextmanager
+    def observe_wait(job_id):
+        with subscribe(job_id) as changed:
+            wait = changed.wait
+
+            async def observed():
+                # The initial database read must already have missed the cancellation.
+                parked[job_id].set()
+                return await wait()
+
+            monkeypatch.setattr(changed, "wait", observed)
+            yield changed
+
+    monkeypatch.setattr(listener, "inference_finished", observe_wait)
     async with asyncio.timeout(5), asyncio.TaskGroup() as group:
         waiting = group.create_task(store.inference.wait_for_inference(job))
         unrelated = group.create_task(store.inference.wait_for_inference(other))
-        await wait_until(lambda: len(listener._inference) == 2)
+        for signal in parked.values():
+            await signal.wait()
         store.inference.cancel_flow_inference(flow.id)
+        assert not waiting.done() and not unrelated.done()
         task = group.create_task(listener.run(lambda _: None, lambda: None, lambda: None))
         assert (await waiting).state is JobState.FAILED
         assert not unrelated.done()
@@ -125,18 +145,18 @@ async def test_pending_inference_result_keeps_worker_connected(store, remote_flo
     flow, server, _github, worker, _agent = remote_flow
     infer_job = store.inference.enqueue_inference(request(), flow_id=flow.id)
     apply_result = server.results.apply
-    deferred = False
+    deferred = asyncio.Event()
 
     async def defer_once(job_id: int):
-        nonlocal deferred
-        if job_id == infer_job.id and not deferred:
-            deferred = True
+        if job_id == infer_job.id and not deferred.is_set():
+            deferred.set()
             raise ResultPending("deferred inference verification")
         return await apply_result(job_id)
 
     monkeypatch.setattr(server.results, "apply", defer_once)
     async with connected(server, worker) as (working, serving):
-        await wait_until(lambda: deferred and store.jobs.get_job(infer_job.id).result_received_at is not None)
+        await wait_signal(deferred, working, serving)
+        assert store.jobs.get_job(infer_job.id).result_received_at is not None
         assert store.jobs.get_job(infer_job.id).result_applied_at is None
         assert not working.done() and not serving.done()
         await server.results.recover_pending_results()

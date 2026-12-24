@@ -245,6 +245,7 @@ def test_rolled_back_claim_leaves_both_workers_eligible(store: Store) -> None:
     assert winner.assigned_worker_id == required(store.flows.get_flow_execution(flow_id)).worker_id
 
 
+@pytest.mark.isolated_schema
 def test_execution_limit_upgrade_and_reconnect(store: Store) -> None:
     connect(store, "a")
     sql_exec(store, "ALTER TABLE workers DROP COLUMN execution_limit")
@@ -611,6 +612,7 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
     assert expected and claimed == expected
 
 
+@pytest.mark.isolated_schema
 def test_legacy_app_server_rows_migrate_to_codex_and_claim(store: Store) -> None:
     connect(store, "a")
     provision(store, "a")

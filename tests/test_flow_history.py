@@ -13,12 +13,13 @@ from app.controler.workflow.service import ControlService
 from app.domain.models import JobState
 from app.worker.agents.codex import CodexAgent
 from app.worker.runtime import WorkerRuntime
+from tests.async_helpers import managed_tasks
 from tests.fakes import queue_pair
 from tests.test_conversation_history import SESSION, message, response_item, rollout
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_workspace_dispatch import wait_until
-from tests.worker_fixtures import call_mcp, managed_tasks, run_worker, serve_socket, worker_settings
+from tests.worker_fixtures import call_mcp, run_worker, serve_socket, worker_settings
 
 
 @pytest.mark.parametrize("separate", [True, False], ids=["two-workers", "same-worker"])

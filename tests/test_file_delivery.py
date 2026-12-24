@@ -193,6 +193,7 @@ def test_file_share_rules(monkeypatch):
         ServerSettings(database_url="test")
 
 
+@pytest.mark.isolated_schema
 async def test_upgrade_keeps_existing_links_private(store):
     files = FileLinkStore(store.database)
     existing = files.register("worker-a", "a" * 32)

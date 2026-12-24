@@ -106,8 +106,8 @@ async def test_http_history_finishes_while_execution_is_paused(
             if args[:2] == ["threads", "archive"]:
                 return AmpProcessResult(b"", b"", 0)
             if phase == "slow_export" and args[2] == session:
-                # Scale time 1:10: a valid 15s export must outlast the old 10s broker budget.
-                await asyncio.sleep(1.5)
+                # Scale time 1:50: a valid 15s export must outlast the old 10s broker budget.
+                await asyncio.sleep(0.3)
             entries = ([("user", "PR feedback"), ("assistant", "Fixed")]
                        if args[2] == session else [("assistant", "Follow-up")])
             messages = [{"role": role, "protocolMessageID": f"M-{index}",
@@ -118,7 +118,7 @@ async def test_http_history_finishes_while_execution_is_paused(
 
         monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
     broker = runtime.conversations.broker
-    broker.timeout = broker.timeout / 10 if phase == "slow_export" else 1
+    broker.timeout = broker.timeout / 50 if phase == "slow_export" else 1
     issuer = AccessIssuer()
     await runtime.access.close()
     monkeypatch.setattr(runtime, "access", issuer.auth)

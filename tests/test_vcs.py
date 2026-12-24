@@ -31,8 +31,13 @@ def _git_template(branch: str) -> Path:
     tmp_path = Path(template.name)
     remote = tmp_path / "remote.git"
     seed = tmp_path / "seed"
-    _git("init", "--bare", "-b", branch, str(remote), cwd=tmp_path)
-    _git("init", "-b", branch, str(seed), cwd=tmp_path)
+    # These tiny, short-lived repositories need neither sample hooks nor auto-GC.
+    _git("init", "--template=", "--bare", "-b", branch, str(remote), cwd=tmp_path)
+    _git("init", "--template=", "-b", branch, str(seed), cwd=tmp_path)
+    for repo in (seed, remote):
+        _git("config", "maintenance.auto", "false", cwd=repo)
+    (remote / "hooks").mkdir(exist_ok=True)
+    (seed / ".git/info").mkdir(exist_ok=True)
     _git("config", "user.name", "AgentFlow Test", cwd=seed)
     _git("config", "user.email", "agentflow@example.test", cwd=seed)
     (seed / "README.md").write_text("base\n")

@@ -13,13 +13,14 @@ from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.execution import ExecutionState
 from app.worker.workspace.workspaces import RepositoryWorkspaces
+from tests.async_helpers import managed_tasks
 from tests.fakes import StubExecutor, queue_pair
 from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub
 from tests.test_merge import route_merge
 from tests.test_vcs import _git_fixture
 from tests.test_workflow_transactions import accepted_coding
-from tests.worker_fixtures import managed_tasks, run_worker, serve_socket, worker_runtime
+from tests.worker_fixtures import run_worker, serve_socket, worker_runtime
 from tests.worker_storage import journal_json, prepare_workspace
 
 

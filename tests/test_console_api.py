@@ -761,7 +761,10 @@ async def test_flow_stream_notifies_committed_projection_changes(streaming_conso
         assert data["flow_id"] == sentinel.id and data["payload"]["status"]["lifecycle"] == "archived"
 
 
-async def test_flow_stream_isolates_schemas_and_resyncs_after_listener_loss(streaming_console, store, service):
+async def test_flow_stream_isolates_schemas_and_resyncs_after_listener_loss(streaming_console, store, service, monkeypatch):
+    clock = Mock(wraps=asyncio)
+    clock.sleep = AsyncMock()
+    monkeypatch.setattr("app.persistence.database.asyncio", clock)
     async with asyncio.timeout(10), aclosing(streaming_console.flow_events.frames(int(time.time()) + 60)) as stream:
         assert "event: ready" in await anext(stream)
         # A recovery schema in the same database uses the very same publication trigger.
@@ -784,6 +787,7 @@ async def test_flow_stream_isolates_schemas_and_resyncs_after_listener_loss(stre
             ).fetchall()
             assert terminated == [{"ok": True}]
         assert "event: ready" in await _next_event(stream, "ready")
+        clock.sleep.assert_awaited_once_with(1)
         service.cancel(flow)
         resumed = await _next_event(stream, "flow.detail.v1")
         assert json.loads(resumed.split("data: ")[1]) == {"flow_id": flow.id, "payload": {}}

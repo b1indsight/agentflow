@@ -30,6 +30,7 @@ from app.worker.runtime import WorkerRuntime
 from app.worker.state.execution import ExecutionState
 from app.worker.workspace.vcs import _run
 from tests import fakes, wire, worker_fixtures
+from tests.async_helpers import managed_tasks
 from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub
 from tests.test_vcs import _git
@@ -147,7 +148,7 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
     client = await worker_fixtures.worker_runtime(execution=owner)
     try:
         await asyncio.wait_for(executor.started.wait(), 1)
-        async with worker_fixtures.managed_tasks(worker_fixtures.run_worker(client, _ack_connection(request))):
+        async with managed_tasks(worker_fixtures.run_worker(client, _ack_connection(request))):
             await asyncio.wait_for(cleaning.wait(), 1)
         assert state.load().terminal is None and not state.load().acknowledged
         for field, wrong in (
@@ -159,7 +160,7 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
             with pytest.raises(WorkerProtocolError):
                 await owner.stop(request.model_copy(update={field: wrong}))
         connection = _ack_connection(request, epoch="new")
-        async with worker_fixtures.managed_tasks(worker_fixtures.run_worker(client, connection)) as (second,):
+        async with managed_tasks(worker_fixtures.run_worker(client, connection)) as (second,):
             release.set()
             with pytest.raises(ConnectionError, match="script complete"):
                 await asyncio.wait_for(second, 2)
@@ -253,14 +254,21 @@ async def test_stop_probe_failure_retries_while_another_workspace_finishes(tmp_p
         worker_id="w", executor=fakes.StubExecutor(), state=other, on_change=client.notify,
     )
     request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
-    failed = asyncio.Event()
-    loop = asyncio.get_running_loop()
+    from app.worker.transport import state
 
-    def started_at(pid):
-        assert pid == 123
-        loop.call_soon_threadsafe(failed.set)
-        raise PermissionError
+    retrying, resume = asyncio.Event(), asyncio.Event()
 
+    async def pause_retry(delay):
+        if delay != 1:
+            return await asyncio.sleep(delay)
+        retrying.set()
+        await resume.wait()
+
+    clock = Mock(wraps=asyncio)
+    clock.sleep = pause_retry
+    monkeypatch.setattr(state, "asyncio", clock)
+
+    started_at = Mock(side_effect=PermissionError)
     monkeypatch.setattr(process_identity, "_started_at", started_at)
     monkeypatch.setattr(os, "killpg", lambda group, sig: None)
 
@@ -269,12 +277,14 @@ async def test_stop_probe_failure_retries_while_another_workspace_finishes(tmp_p
             **call_header(execution_rpc.stop_call_id(request)), method="worker.stop", arguments=request,
         ))
         yield wire.registered(interval=0.02)
-        await failed.wait()
+        await retrying.wait()
+        started_at.assert_called_once_with(123)
         yield wire.assignment_message(work)
         await conn.result_ready.wait()
         assert not conn.stop_ready.is_set() and journal.load().stopped is None
         yield conn.accept_result()
         monkeypatch.setattr(os, "killpg", Mock(side_effect=ProcessLookupError))
+        resume.set()
         await conn.stop_ready.wait()
         call = next(item for item in conn.sent_items() if isinstance(item, execution_rpc.AcceptStop))
         yield wire.server_message(execution_rpc.StopAccepted(
@@ -466,7 +476,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
     sock, conn = fakes.queue_pair(conn_on_send=on_send)
     allocations = []
     try:
-        async with worker_fixtures.managed_tasks(worker_fixtures.serve_socket(handler, sock), worker_fixtures.run_worker(client, conn)) as (server, worker):
+        async with managed_tasks(worker_fixtures.serve_socket(handler, sock), worker_fixtures.run_worker(client, conn)) as (server, worker):
             async with asyncio.timeout(10):
                 for issue_number in (1, 2):
                     flow = service.create_flow("owner/repo", issue_number, 1, base_branch="trunk")
@@ -707,7 +717,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
             conn_after_send=after_worker_send if lose_ack else None,
             conn_on_recv=drop_stop_ack if lose_ack else None,
         )
-        return worker_fixtures.managed_tasks(worker_fixtures.serve_socket(handler, sock), worker_fixtures.run_worker(client, conn))
+        return managed_tasks(worker_fixtures.serve_socket(handler, sock), worker_fixtures.run_worker(client, conn))
 
     async with connect(lose_ack=True) as (server, worker):
         async with asyncio.timeout(5):

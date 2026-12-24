@@ -14,6 +14,7 @@ from app.persistence.schedules import ScheduleStore
 from tests.test_cancel_drain import queued_initial
 
 
+@pytest.mark.isolated_schema
 async def test_restart_coalesces_missed_runs_and_retries_only_checkpoint(postgresql_url, monkeypatch):
     start = datetime(2026, 1, 1, 12, tzinfo=UTC)
     with closing(Database(postgresql_url)) as db:

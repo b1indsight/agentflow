@@ -20,6 +20,7 @@ from app.persistence.console import ConsoleStore
 from app.persistence.database import required
 from app.persistence.workers import WorkerStore
 from tests import wire, worker_fixtures
+from tests.async_helpers import managed_tasks
 from tests.fakes import ScriptedSocket, Socket
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.test_conversation_history import SESSION
@@ -219,7 +220,7 @@ async def test_disconnected_predecessor_does_not_reject_replacement(store, serve
     peers = handler.gateway
     first = ScriptedSocket(wait_forever=True, on_close=fail_close)
     second = ScriptedSocket(wait_forever=True)
-    async with worker_fixtures.managed_tasks(
+    async with managed_tasks(
         worker_fixtures.serve_socket(handler, first, worker_id="worker-1")
     ) as tasks:
         await asyncio.wait_for(first.registered.wait(), 2)
@@ -267,7 +268,7 @@ async def test_overlapping_replacements_do_not_republish_old_route(store, server
             assert message.control is None and message.payload == [] and message.ack
 
     try:
-        async with worker_fixtures.managed_tasks(
+        async with managed_tasks(
             worker_fixtures.serve_socket(handler, first, worker_id="worker-1")
         ) as tasks:
             assert isinstance(await next_business(first), messages.Registered)
@@ -460,7 +461,7 @@ async def test_handler_cleanup_joins_communication_before_presence_and_propagate
     if failure == "sealed":
         peers.seal()
     try:
-        async with worker_fixtures.managed_tasks(
+        async with managed_tasks(
             worker_fixtures.serve_socket(handler, socket, worker_id="worker-1")
         ) as (running,):
             if failure != "sealed":

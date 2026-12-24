@@ -20,9 +20,10 @@ from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, VcsVerificationError
 from tests import wire
+from tests.async_helpers import managed_tasks, wait_signal
 from tests.fakes import QueueConnection, ScriptedConnection, StubExecutor
 from tests.test_conversation_history import SESSION
-from tests.worker_fixtures import managed_tasks, run_worker, worker_runtime
+from tests.worker_fixtures import run_worker, worker_runtime
 from tests.worker_storage import journal_json
 
 DELIVERY = PreparedDelivery(head_sha="abc", delivery_version=1)
@@ -89,11 +90,13 @@ async def test_stop_during_dial_skips_registration(owner, monkeypatch):
 
     monkeypatch.setattr("app.worker.runtime.connect", connect)
     client = await worker_runtime(worker_token="test", execution=owner)
-    running = asyncio.create_task(client._run_connections())
-    await dialing.wait()
-    client.stop()
-    release.set()
-    await asyncio.wait_for(running, 1)
+    async with managed_tasks(client._run_connections()) as (running,):
+        try:
+            await wait_signal(dialing, running)
+            client.stop()
+        finally:
+            release.set()
+        await asyncio.wait_for(running, 1)
     assert connection.sent == []
     recovery.assert_not_called()
     result.assert_not_called()
@@ -330,8 +333,8 @@ async def test_replacing_connection_preserves_running_executor_and_renews_lease(
 
     monkeypatch.setattr("app.worker.runtime.connect", connect)
     try:
-        async with managed_tasks(client._run_connections()):
-            await executor.started.wait()
+        async with managed_tasks(client._run_connections()) as (running,):
+            await wait_signal(executor.started, running)
             await asyncio.wait_for(disconnected.wait(), 1)
         assert executor.cancelled.is_set() is False
         heartbeat, release = asyncio.Event(), asyncio.Event()

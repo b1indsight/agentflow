@@ -80,6 +80,7 @@ def test_waiting_for_input_pauses_claim_and_inflight_triage(store, review_flow, 
 
 
 @pytest.mark.parametrize("legacy_column", [False, True])
+@pytest.mark.isolated_schema
 def test_legacy_frozen_context_keeps_digest_and_completed_decision(store, review_flow, clock, legacy_column):
     # Old snapshots lack task_content. Adding a serialized null would invalidate saved decisions.
     if legacy_column:
