@@ -10,7 +10,7 @@ from app.github import Batch
 from app.persistence import database
 from app.persistence.database import database_ready
 from app.worker.health import HealthFile, healthy
-from tests.worker_fixtures import managed_tasks, wait_signal
+from tests.async_helpers import managed_tasks, wait_signal
 
 
 async def test_database_failure_is_not_liveness_failure(monkeypatch, server_runtime):

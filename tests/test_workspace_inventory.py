@@ -22,13 +22,13 @@ from app.worker.state.database import INFERENCE, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.workspace.vcs import VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceBinding
+from tests.async_helpers import managed_tasks, wait_signal
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assignment_secret
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_claims import claim as claim_job
 from tests.test_workspace_claims import connect, finish, provision, queued
 from tests.wire import assignment_args
-from tests.worker_fixtures import managed_tasks, wait_signal
 from tests.worker_storage import journal_json, manifest_json, prepare_workspace
 
 

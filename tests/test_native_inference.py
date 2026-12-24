@@ -16,8 +16,8 @@ from app.worker.agents import base
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.codex import CodexAgent
+from tests.async_helpers import wait_signal
 from tests.test_amp_driver import THREAD, stream
-from tests.worker_fixtures import wait_signal
 
 DRIVERS = {"codex": CodexAgent, "amp": AmpCodingAgent, "agy": AgyAgent}
 NATIVE = THREAD.removeprefix("T-")

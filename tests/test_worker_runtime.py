@@ -26,11 +26,12 @@ from app.worker.runtime import WorkerRootLock, WorkerRuntime
 from app.worker.state.database import KeyValue
 from app.worker.workspace.credentials import environment_scope
 from app.worker.workspace.vcs import _run
+from tests.async_helpers import managed_tasks
 from tests.fakes import QueueConnection, QueueSocket, ScriptedConnection, StubExecutor
 from tests.test_remote_e2e import remote_connection
 from tests.test_workspace_dispatch import wait_until
 from tests.wire import assignment_args, assignment_message, registered, server_message
-from tests.worker_fixtures import managed_tasks, run_worker, worker_settings
+from tests.worker_fixtures import run_worker, worker_settings
 from tests.worker_storage import kv_text
 
 

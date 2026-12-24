@@ -25,11 +25,12 @@ from app.worker.execution.lifecycle import FlowToolCallError, WorkerExecution, W
 from app.worker.state.execution import ExecutionState
 from app.worker.workspace.vcs import VcsOutcome
 from tests import wire
+from tests.async_helpers import managed_tasks
 from tests.fakes import QueueConnection, Socket, StubExecutor
 from tests.test_conversation_history import SESSION
 from tests.test_worker_handler import queued_coding as queued_coding  # noqa: PLC0414
 from tests.test_workspace_dispatch import wait_until
-from tests.worker_fixtures import managed_tasks, run_worker, worker_runtime
+from tests.worker_fixtures import run_worker, worker_runtime
 
 ERROR = {"code": "validation_error", "message": "message payload failed validation"}
 pytestmark = pytest.mark.usefixtures("recording_resources")

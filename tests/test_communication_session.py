@@ -6,8 +6,8 @@ import pytest
 from app.communication.session import Session, SessionClosed, SessionOverflow, SessionTimeout
 from app.contracts.protocol import common
 from app.contracts.protocol.messages import Message
+from tests.async_helpers import managed_tasks, wait_signal
 from tests.fakes import Socket as Socket  # noqa: PLC0414
-from tests.worker_fixtures import managed_tasks, wait_signal
 
 
 class Call(common.ToolCall):

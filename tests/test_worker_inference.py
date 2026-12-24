@@ -26,6 +26,7 @@ from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from tests import wire, worker_fixtures
+from tests.async_helpers import managed_tasks, wait_signal
 from tests.fakes import queue_pair
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
@@ -55,7 +56,7 @@ async def settled(store, job, state):
 async def connected(server, worker, *, shutdown: bool = True):
     sock, conn = queue_pair(worker.settings.worker_id)
     try:
-        async with worker_fixtures.managed_tasks(worker_fixtures.serve_socket(server, sock), worker_fixtures.run_worker(worker, conn)) as (serving, working):
+        async with managed_tasks(worker_fixtures.serve_socket(server, sock), worker_fixtures.run_worker(worker, conn)) as (serving, working):
             yield working, serving
     finally:
         if shutdown:
@@ -65,7 +66,7 @@ async def connected(server, worker, *, shutdown: bool = True):
 @asynccontextmanager
 async def raw_inference_worker(server):
     sock, conn = queue_pair()
-    async with worker_fixtures.managed_tasks(worker_fixtures.serve_socket(server, sock)) as (serving,):
+    async with managed_tasks(worker_fixtures.serve_socket(server, sock)) as (serving,):
         reg = wire.register_message(inference=inference_models.InferenceCapability(adapter_version="codex/v1"))
         await conn.outgoing.put(reg.model_dump_json())
         async with asyncio.timeout(3):
@@ -154,7 +155,7 @@ async def test_pending_inference_result_keeps_worker_connected(store, remote_flo
 
     monkeypatch.setattr(server.results, "apply", defer_once)
     async with connected(server, worker) as (working, serving):
-        await worker_fixtures.wait_signal(deferred, working, serving)
+        await wait_signal(deferred, working, serving)
         assert store.jobs.get_job(infer_job.id).result_received_at is not None
         assert store.jobs.get_job(infer_job.id).result_applied_at is None
         assert not working.done() and not serving.done()

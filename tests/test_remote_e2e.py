@@ -33,6 +33,7 @@ from app.worker.workspace.credentials import git_credential_environment
 from app.worker.workspace.vcs import VcsVerificationError, _required_stdout
 from app.worker.workspace.workspaces import Workspace
 from tests.access import AccessIssuer
+from tests.async_helpers import managed_tasks
 from tests.fakes import QueueSocket, queue_pair
 from tests.github import RecordingGitHub, record_open_pull_request
 from tests.test_vcs import _git, _git_fixture
@@ -41,7 +42,6 @@ from tests.test_workspace_dispatch import wait_until
 from tests.worker_fixtures import (
     StubInference,
     call_mcp,
-    managed_tasks,
     run_worker,
     serve_socket,
     worker_settings,

@@ -18,9 +18,9 @@ from app.worker.workspace.credentials import (
     push_redactions,
 )
 from app.worker.workspace.vcs import VcsVerificationError
+from tests.async_helpers import managed_tasks, wait_signal
 from tests.fakes import FakeProcess
 from tests.test_conversation_history import SESSION
-from tests.worker_fixtures import managed_tasks, wait_signal
 
 
 def capability(token: str = "current-bot-secret") -> PushCapability:

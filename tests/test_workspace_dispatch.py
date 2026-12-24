@@ -25,11 +25,12 @@ from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.execution import ExecutionState
+from tests.async_helpers import wait_signal
 from tests.fakes import StubExecutor
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
 from tests.test_worker_workspaces import managed_seed
-from tests.worker_fixtures import wait_signal, worker_settings
+from tests.worker_fixtures import worker_settings
 from tests.worker_storage import journal_json, prepare_workspace
 
 
