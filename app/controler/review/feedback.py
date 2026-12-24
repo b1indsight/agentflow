@@ -27,7 +27,9 @@ def discussion_update(
     return FeedbackUpdate(
         kind=kind, github_id=comment.github_id, author=comment.author or "unknown",
         body="" if deleted else body, updated_at=updated_at,
-        deleted=deleted, submitted=submitted, inert=action is None and body.strip().startswith("/flow"),
+        deleted=deleted, submitted=submitted, inert=(
+            body.strip() == "/flow stop" or (action is None and body.strip().startswith("/flow"))
+        ),
         signal="request_changes" if authorized and submitted and state == "changes_requested" else "discussion",
         path=inline.path if inline else None,
         original_commit_id=inline.original_commit_id if inline else None,

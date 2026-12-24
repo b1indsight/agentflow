@@ -28,6 +28,7 @@ from app.contracts.console import (
 from app.domain.models import Flow, WorkspaceBinding
 from app.domain.prerequisites import BaselineRequest, Prerequisites, cycle_dependents
 from app.domain.scheduling.policy import evaluate
+from app.github.text import visible_text
 from app.persistence.assignments import AssignmentStore
 from app.persistence.console_page import Cursor, slice_page, source_statuses
 from app.persistence.database import Database, Repository, Row, required, stored_job_kind
@@ -117,6 +118,13 @@ _SUMMARY_FACT_FIELDS = tuple(
 )
 
 
+def _display_title(row: Row) -> str | None:
+    title = row["title"]
+    if title and row["github_title"]:
+        return visible_text(title, kind="plain")
+    return title
+
+
 def _summary(row: Row) -> FlowSummary:
     facts = row["facts"]
     repo, issue, pr = facts["repo"], facts["issue_number"], facts["pr_number"]
@@ -129,7 +137,7 @@ def _summary(row: Row) -> FlowSummary:
         "repo": repo,
         "issue_number": issue,
         "issue_url": f"https://github.com/{repo}/issues/{issue}" if issue is not None else None,
-        "title": row["title"],
+        "title": _display_title(row),
         "pr_number": pr,
         "pr_url": f"https://github.com/{repo}/pull/{pr}" if pr else None,
         "worker_historical": bool(facts["worker_historical"]),
@@ -303,7 +311,8 @@ class ConsoleStore(Repository):
             column = " AND facts->>'phase'=%s" if phase else ""
             rows = tx.all(
                 "SELECT flow_id,facts-'delivery_body'-'delivery_title' AS facts,"
-                "coalesce(facts->>'task_title',title,facts->>'delivery_title') AS title,state_version"
+                "coalesce(facts->>'task_title',title,facts->>'delivery_title') AS title,state_version,"
+                " (facts->>'task_title' IS NULL AND title IS NOT NULL) AS github_title"
                 f" FROM console_flows WHERE {where}{column} AND flow_id<=%s AND flow_id<%s"
                 " ORDER BY flow_id DESC LIMIT %s",
                 (*values, *((phase,) if phase else ()), position.ceiling, upper, limit + 1),
@@ -331,10 +340,11 @@ class ConsoleStore(Repository):
     def titles(self, ids: list[int]) -> dict[int, str]:
         """Use the same title precedence as the board without loading task bodies."""
         rows = self._db.all(
-            "SELECT flow_id, coalesce(facts->>'task_title',title,facts->>'delivery_title') AS title"
+            "SELECT flow_id, coalesce(facts->>'task_title',title,facts->>'delivery_title') AS title,"
+            " (facts->>'task_title' IS NULL AND title IS NOT NULL) AS github_title"
             " FROM console_flows WHERE flow_id=ANY(%s)", (ids,),
         )
-        return {row["flow_id"]: row["title"] for row in rows if row["title"]}
+        return {row["flow_id"]: title for row in rows if (title := _display_title(row))}
 
     def detail(self, flow_id: int) -> FlowDetail:
         with self._db.read_snapshot() as tx:
@@ -344,6 +354,7 @@ class ConsoleStore(Repository):
         row = self._db.one(
             "SELECT c.flow_id,c.facts-'delivery_body'-'delivery_title' AS facts,"
             "coalesce(c.facts->>'task_title',c.title,c.facts->>'delivery_title') AS title,"
+            "(c.facts->>'task_title' IS NULL AND c.title IS NOT NULL) AS github_title,"
             "c.state_version,f.task_content,a.coding_agent,"
             " (SELECT CASE WHEN counts.added IS NOT NULL THEN to_jsonb(counts) END FROM jobs j"
             " CROSS JOIN LATERAL jsonb_to_record(NULLIF(j.result_payload#>'{terminal,result,workspace_diff}',"

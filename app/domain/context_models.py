@@ -6,6 +6,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.github import Issue, PullRequest
+from app.github.text import CodeText, MarkdownText
 
 MAX_CONTEXT_BYTES = 96_000
 MAX_DISCUSSIONS = 60
@@ -26,13 +27,13 @@ class ContextDiscussion(BaseModel):
     kind: str
     github_id: int
     author: str
-    body: str
+    body: MarkdownText
     updated_at: datetime | None
     item_id: int | None = None
     version: int | None = None
     path: str | None = None
     original_commit_id: str | None = None
-    diff_hunk: str | None = None
+    diff_hunk: CodeText | None = None
     limitations: list[str] = Field(default_factory=list)
 
 

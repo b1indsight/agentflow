@@ -107,17 +107,17 @@ async def test_reply_uses_root_rest_endpoint_and_exact_app_marker(pr, monkeypatc
         return SimpleNamespace(parsed_data=SimpleNamespace(id=900))
 
     async def graphql(query, variables):
-        return {"node": thread(comments=[comment(1), comment(2, body="MARK", reply_to=1),
-            comment(3, author="agentflow-bot[bot]", bot=True, body="prefix MARK", reply_to=1),
-            comment(5, author="agentflow[bot]", bot=True, body="MARK", reply_to=1),
-            comment(4, author="AgentFlow-bot[bot]", bot=True, body="note\nMARK", reply_to=1)])}
+        return {"node": thread(comments=[comment(1), comment(2, body="<!-- MARK -->", reply_to=1),
+            comment(3, author="agentflow-bot[bot]", bot=True, body="prefix <!-- MARK -->", reply_to=1),
+            comment(5, author="agentflow[bot]", bot=True, body="<!-- MARK -->", reply_to=1),
+            comment(4, author="AgentFlow-bot[bot]", bot=True, body="note\n<!-- MARK -->", reply_to=1)])}
 
     github_fakes.patch_bot_app(monkeypatch)
     client = SimpleNamespace(async_graphql=graphql, rest=SimpleNamespace(pulls=SimpleNamespace(
         async_create_reply_for_review_comment=reply)))
     github_fakes.install_client(monkeypatch, lambda _, **kwargs: client)
     resource = github.ReviewThread(pr, "T1", root_comment_id=1)
-    assert await resource.find_reply("MARK") == 4
+    assert await resource.find_reply("<!-- MARK -->") == 4
     assert await resource.reply("note") == 900
     assert writes == [(("owner", "repo", 17, 1), {"body": "note"})]
 

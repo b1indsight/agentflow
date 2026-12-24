@@ -107,7 +107,7 @@ def feedback_trigger(ctx: ReceiptContext, fact: Feedback, event: GitHubEvent) ->
         ctx.webhook_store.reserve(event.audit, flow.id if flow else None)
         return None
     authorized = event.sender.login in ctx.settings.allowlist and event.sender.login == comment.author
-    if conversation and action == "created" and comment.body.strip() == "/flow stop":
+    if conversation and action == "created" and fact.stop_requested:
         if not ctx.webhook_store.reserve(event.audit, flow.id) or not authorized:
             return None
         cutoff = ctx.reviews.issue_comment_cutoff(flow) if fact.number == flow.issue_number else None

@@ -9,6 +9,7 @@ from pydantic.dataclasses import dataclass
 from app.github.console import ConsoleObservation, console_observation
 from app.github.models.checks import failed_check, failed_status
 from app.github.models.comments import Comment, InlineComment
+from app.github.text import MarkdownText
 
 _STRICT = ConfigDict(strict=True)
 
@@ -52,7 +53,8 @@ class Feedback:
     number: int | None
     on_pr: bool
     comment: Comment
-    previous_body: str | None
+    previous_body: MarkdownText | None
+    stop_requested: bool = False
 
 
 def after_issue_cutoff(created: datetime | None, cutoff: datetime | None) -> bool:
@@ -128,6 +130,7 @@ def normalize_webhook(event_type: str, delivery_id: str, payload: dict) -> GitHu
             fact = Feedback(
                 number, on_pr, comment,
                 ((payload.get("changes") or {}).get("body") or {}).get("from"),
+                stop_requested=(target.get("body") or "").strip() == "/flow stop",
             )
         case "check_run":
             target = check

@@ -21,6 +21,7 @@ from app.github.models.issues import (
 )
 from app.github.pagination import Batch
 from app.github.repositories import Repository, normalize_branch
+from app.github.text import MarkdownText, PlainText
 
 if TYPE_CHECKING:
     from githubkit_schemas.latest.models import DiffEntry, PullRequestReviewComment
@@ -86,8 +87,8 @@ class PullRequest(ObservedResource):
     head_sha: Annotated[str, unobserved_field()]
     base_branch: Annotated[str, unobserved_field()]
     repo: Annotated[str, unobserved_field()]
-    title: Annotated[str, unobserved_field()]
-    body: Annotated[str, unobserved_field()]
+    title: Annotated[PlainText, unobserved_field()]
+    body: Annotated[MarkdownText, unobserved_field()]
     base_sha: Annotated[str, unobserved_field()]
     head_repository: Annotated[str | None, unobserved_field()]
     merged: Annotated[bool, unobserved_field()]

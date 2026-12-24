@@ -23,6 +23,7 @@ class ReviewComment(InlineComment):
     """Remote comment identity and content version; node_id is never a thread ID."""
 
     github_id: int = Field(gt=0)
+    _bot_source: str = PrivateAttr(default="")
     node_id: str
     author: str
     is_bot: bool
@@ -70,6 +71,10 @@ class ReviewThread(ObservedResource):
             comments = Batch[ReviewComment].model_validate(
                 raw.model_dump() if isinstance(raw, Batch) else raw,
             )
+            if isinstance(raw, Batch):
+                for source, checked in zip(raw.items, comments.items, strict=True):
+                    if isinstance(source, ReviewComment):
+                        checked._bot_source = source._bot_source
             facts["comments"] = comments
         self._validate_root_comment_id(root_comment_id, comments.items if "comments" in facts else ())
         if thread_id is not None:
@@ -147,7 +152,7 @@ class ReviewThread(ObservedResource):
         observed = await self.refetch()
         for comment in observed.comments.items:
             if (comment.is_bot and comment.author.casefold() == bot_login
-                    and marker in comment.body.splitlines()):
+                    and marker in comment._bot_source.splitlines()):
                 return comment.github_id
         if not observed.complete:
             raise GitHubError(GitHubErrorKind.UNEXPECTED_RESPONSE, "find_review_reply")
@@ -271,6 +276,9 @@ def decode_comment_batch(
             reply_to_id=raw["replyTo"]["fullDatabaseId"] if raw["replyTo"] else None,
             original_commit_id=raw["originalCommit"]["oid"] if raw["originalCommit"] else None,
         )
+        if comment.is_bot:
+            # Recovery markers are HTML comments, excluded from the displayed body.
+            comment._bot_source = raw["body"]
         if comment.github_id in ids:
             complete = False
             continue
