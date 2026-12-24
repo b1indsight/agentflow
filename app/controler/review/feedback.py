@@ -24,6 +24,9 @@ def discussion_update(
     review = kind is ReviewItemKind.REVIEW_BODY
     deleted = action in {"deleted", "dismissed"} or (review and state in {"approved", "dismissed"})
     submitted = review and action == "submitted"
+    # A review state is independent of command-like text, including during polling.
+    if review and state == "changes_requested" and body.strip() == "/flow stop":
+        body = ""
     return FeedbackUpdate(
         kind=kind, github_id=comment.github_id, author=comment.author or "unknown",
         body="" if deleted else body, updated_at=updated_at,

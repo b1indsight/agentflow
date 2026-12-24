@@ -82,8 +82,9 @@ def _markdown(value: str) -> str:
         block = "\n".join(lines[first:end])
         if token.type in {"fence", "code_block"}:
             parts.append(_characters(block, code=True))
-        elif token.type == "html_block" and token.content.lstrip().startswith("<!--") and "-->" not in block:
-            parts.append(" ")
+        elif token.type == "html_block":
+            # Backticks and backslashes have no Markdown meaning inside raw HTML.
+            parts.append(_characters(re.sub(r"<!--.*?(?:-->|\Z)", " ", block, flags=re.DOTALL)))
         else:
             parts.append(_inline(block))
         start = end
@@ -106,6 +107,5 @@ def visible_text(value: str, *, kind: Literal["plain", "markdown", "code"]) -> s
     return ""
 
 
-PlainText = Annotated[str, AfterValidator(lambda value: visible_text(value, kind="plain"))]
 MarkdownText = Annotated[str, AfterValidator(lambda value: visible_text(value, kind="markdown"))]
 CodeText = Annotated[str, AfterValidator(lambda value: visible_text(value, kind="code"))]

@@ -217,6 +217,10 @@ async def test_changed_pr_rebuilds_judge_context_before_unstarted_revision(store
     batch = store.reviews.for_job(job)
     repo = gh.Repository(github.installation(flow.installation_id), flow.repo)
     context = await build_review_context(repo, flow, batch, task.pr_number)
+    # Legacy snapshots can contain hidden comments. Invalidation must compare the stored JSON.
+    context = context.model_copy(update={
+        "pull_request": context.pull_request.model_copy(update={"body": "PR<!-- legacy -->"}),
+    })
     verdict = models.TriageVerdict(verdict=models.Verdict.REVISE, confidence=1, instruction="Fix it")
     with store.transaction() as tx:
         tx.lock_workflow(flow.id)

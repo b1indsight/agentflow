@@ -23,7 +23,6 @@ class ReviewComment(InlineComment):
     """Remote comment identity and content version; node_id is never a thread ID."""
 
     github_id: int = Field(gt=0)
-    _bot_source: str = PrivateAttr(default="")
     node_id: str
     author: str
     is_bot: bool
@@ -71,10 +70,6 @@ class ReviewThread(ObservedResource):
             comments = Batch[ReviewComment].model_validate(
                 raw.model_dump() if isinstance(raw, Batch) else raw,
             )
-            if isinstance(raw, Batch):
-                for source, checked in zip(raw.items, comments.items, strict=True):
-                    if isinstance(source, ReviewComment):
-                        checked._bot_source = source._bot_source
             facts["comments"] = comments
         self._validate_root_comment_id(root_comment_id, comments.items if "comments" in facts else ())
         if thread_id is not None:
@@ -149,11 +144,11 @@ class ReviewThread(ObservedResource):
     async def find_reply(self, marker: str) -> int | None:
         """Find an exact bot marker; incomplete coverage cannot prove absence."""
         bot_login = (await self.pull_request.repository.installation.app.resolve_bot_login()).casefold()
-        observed = await self.refetch()
-        for comment in observed.comments.items:
-            if (comment.is_bot and comment.author.casefold() == bot_login
-                    and marker in comment._bot_source.splitlines()):
-                return comment.github_id
+        reader = ThreadReader(self.pull_request, auto_retry=True, reply_marker=(bot_login, marker))
+        with translate_errors("get_review_thread"):
+            observed = await reader.one(self.thread_id, root_comment_id=self.root_comment_id)
+        if reader.reply_id is not None:
+            return reader.reply_id
         if not observed.complete:
             raise GitHubError(GitHubErrorKind.UNEXPECTED_RESPONSE, "find_review_reply")
         return None
@@ -276,9 +271,6 @@ def decode_comment_batch(
             reply_to_id=raw["replyTo"]["fullDatabaseId"] if raw["replyTo"] else None,
             original_commit_id=raw["originalCommit"]["oid"] if raw["originalCommit"] else None,
         )
-        if comment.is_bot:
-            # Recovery markers are HTML comments, excluded from the displayed body.
-            comment._bot_source = raw["body"]
         if comment.github_id in ids:
             complete = False
             continue
@@ -342,7 +334,11 @@ async def list_review_threads(pr: PullRequest) -> ReviewThreads:
 class ThreadReader:
     """One read budget shared by thread pages and each thread's independent comment pages."""
 
-    def __init__(self, pull_request: PullRequest, *, auto_retry: bool) -> None:
+    def __init__(
+        self, pull_request: PullRequest, *, auto_retry: bool, reply_marker: tuple[str, str] | None = None,
+    ) -> None:
+        self._reply_marker = reply_marker
+        self.reply_id: int | None = None
         self.pull_request = pull_request
         repo = pull_request.repository
         self.client = repo.installation._client(auto_retry=auto_retry)
@@ -394,12 +390,17 @@ class ThreadReader:
         complete = not fragment.limitations
         page = node["comments"]
         while True:
-            for comment in fragment.comments.items:
+            for index, comment in enumerate(fragment.comments.items):
                 if comment.github_id in ids:
                     complete = False
                     continue
                 ids.add(comment.github_id)
                 comments.append(comment)
+                # Only a valid page has one raw node per decoded comment, in order.
+                if self._reply_marker and self.reply_id is None and comment.is_bot and not fragment.limitations:
+                    login, marker = self._reply_marker
+                    if comment.author.casefold() == login and marker in page["nodes"][index]["body"].splitlines():
+                        self.reply_id = comment.github_id
             cursor = self._cursor(page, seen)
             if cursor is None:
                 break

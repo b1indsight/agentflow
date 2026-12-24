@@ -124,7 +124,10 @@ def _preview(row: Row) -> ActivityItem:
     # A historical HTML comment can span the preview boundary. Filter before slicing.
     if row["key"].startswith("github:"):
         body = display_body(row["kind"], row["body"])
-        row = {**row, "title": visible_text(row["title"], kind="plain"), "body": body[:2000],
+        metadata = row["metadata"]
+        if isinstance(excerpt := metadata.get("code_excerpt"), str):
+            metadata = {**metadata, "code_excerpt": visible_text(excerpt, kind="code")}
+        row = {**row, "metadata": metadata, "title": visible_text(row["title"], kind="plain"), "body": body[:2000],
                "body_length": len(body)}
     return ActivityItem.model_validate(row)
 

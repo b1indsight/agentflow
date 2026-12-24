@@ -6,7 +6,7 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.github import Issue, PullRequest
-from app.github.text import CodeText, MarkdownText
+from app.github.text import visible_text
 
 MAX_CONTEXT_BYTES = 96_000
 MAX_DISCUSSIONS = 60
@@ -27,13 +27,13 @@ class ContextDiscussion(BaseModel):
     kind: str
     github_id: int
     author: str
-    body: MarkdownText
+    body: str
     updated_at: datetime | None
     item_id: int | None = None
     version: int | None = None
     path: str | None = None
     original_commit_id: str | None = None
-    diff_hunk: CodeText | None = None
+    diff_hunk: str | None = None
     limitations: list[str] = Field(default_factory=list)
 
 
@@ -66,6 +66,28 @@ class ReviewContext(BaseModel):
         if self.pull_request is not None and not required_pr.issubset(self.pull_request.model_fields_set):
             raise ValueError("review context requires complete pull-request facts")
         return self
+
+    def visible(self) -> "ReviewContext":
+        """Project frozen evidence for readers without changing stored identity or decision digests."""
+        def discussion(item: ContextDiscussion) -> ContextDiscussion:
+            return item.model_copy(update={
+                "body": visible_text(item.body, kind="markdown"),
+                "diff_hunk": visible_text(item.diff_hunk, kind="code") if item.diff_hunk else item.diff_hunk,
+            })
+
+        fields: dict[str, object] = {
+            "feedback": [discussion(item) for item in self.feedback],
+            "discussions": [discussion(item) for item in self.discussions],
+            "files": [item.model_copy(update={"patch": visible_text(item.patch, kind="code")})
+                      if item.patch else item for item in self.files],
+        }
+        for name, resource in (("issue", self.issue), ("pull_request", self.pull_request)):
+            if resource is not None:
+                fields[name] = resource.model_copy(update={
+                    "title": visible_text(resource.title, kind="plain"),
+                    "body": visible_text(resource.body, kind="markdown"),
+                })
+        return self.model_copy(update=fields)
 
     @property
     def digest(self) -> str:

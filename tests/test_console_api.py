@@ -1636,9 +1636,10 @@ def test_conversation_excludes_flow_audit_from_items_pagination_and_changes(clie
 def test_legacy_github_comment_is_filtered_before_paging(activity, issue_flow):
     # An old comment can cross the 2000-character preview cutoff inside hidden text.
     original = activity_record(issue_flow, "github:owner/repo:comment:7", "issue.comments", "comment", "owner",
-                               body="x" * 1990 + "<!-- hidden " + "a" * 200 + "-->end")
+                               metadata={"code_excerpt": "+a\u202eb"}, body="x" * 1990 + "<!-- hidden " + "a" * 200 + "-->end")
     activity.append(issue_flow.id, original)
     item = activity.versions(issue_flow.id, original.key).items[0]
+    assert item.metadata["code_excerpt"] == r"+a\u202eb"
     assert item.body == "x" * 1990 + " end"
     page = activity.content(issue_flow.id, original.key, item.version, 1990)
     assert page.text == " end" and page.total == item.body_length == 1994

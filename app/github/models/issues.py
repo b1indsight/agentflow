@@ -11,7 +11,7 @@ from app.github.errors import GitHubError, GitHubErrorKind, translate_errors
 from app.github.models.comments import RemoteFeedback, fetch_feedback_page
 from app.github.pagination import Batch
 from app.github.repositories import Repository
-from app.github.text import MarkdownText, PlainText
+from app.github.text import visible_text
 
 
 class _IssueTarget(Protocol):
@@ -141,8 +141,8 @@ class Issue(ObservedResource):
     """An immutable observed Issue, or a locally bound identity awaiting refetch."""
 
     number: int = Field(gt=0)
-    title: Annotated[PlainText, unobserved_field()]
-    body: Annotated[MarkdownText, unobserved_field()]
+    title: Annotated[str, unobserved_field()]
+    body: Annotated[str, unobserved_field()]
     state: Annotated[str, unobserved_field()]
     _repository: Repository | None = PrivateAttr(default=None)
 
@@ -175,7 +175,8 @@ class Issue(ObservedResource):
             if data.pull_request:
                 raise GitHubError(GitHubErrorKind.VALIDATION, "get_issue")
             return Issue(
-                repo, data.number, title=data.title, body=data.body or "", state=data.state,
+                repo, data.number, title=visible_text(data.title, kind="plain"),
+                body=visible_text(data.body or "", kind="markdown"), state=data.state,
             )
 
 
