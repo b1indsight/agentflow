@@ -23,7 +23,7 @@ from app.worker.agents.codex import CodexAgent
 from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.codex.history import CodexHistory
 from app.worker.agents.codex.rollout import CodexRollouts
-from app.worker.agents.recording import HistoryRecovery
+from app.worker.agents.history_store import HistoryRecovery
 from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import transaction

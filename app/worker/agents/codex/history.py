@@ -47,7 +47,6 @@ from app.worker.agents.history_file import (
     tool_summary,
     unsafe_call_id,
 )
-from app.worker.state.history import import_key
 from app.worker.transfer import InlineMedia
 from app.worker.workspace.credentials import credential_values
 
@@ -211,7 +210,7 @@ class CodexHistory:
                 if not page.has_more and query.position[0] != os.fstat(file.fileno()).st_size:
                     raise ConversationFailure("history_unavailable")
             for item in page.items:
-                item.id = import_key(int(item.id.rsplit(":", 1)[-1]))
+                item.id = "file:" + item.id.rsplit(":", 1)[-1]
                 yield item
             if not page.has_more:
                 return
