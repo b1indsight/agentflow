@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from app.communication.dispatch import Dispatcher
 from app.contracts.protocol.common import call_header, message_header, result_header
-from app.contracts.protocol.inference import InferenceRequest, InferenceResult
+from app.contracts.protocol.inference import InferenceDispatch, InferenceRequest, InferenceResult
 from app.contracts.protocol.messages import CancelJob, Heartbeat, Register, WorkerMessageUnion
 from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
@@ -88,7 +88,7 @@ class WorkerInferenceSlot:
                 model, effort = defaults.utility_model, defaults.utility_effort
         self.current = job
         request = InferenceRequest(
-            **call_header(task.request_id), method="worker.infer", arguments=task,
+            **call_header(task.request_id), method="worker.infer", arguments=InferenceDispatch(input=task),
             job_id=job.id, assignment_token=token, coding_agent=selected_agent,
             model=model, effort=effort,
         )

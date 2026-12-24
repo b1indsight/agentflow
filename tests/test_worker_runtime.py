@@ -11,7 +11,7 @@ from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import tools
 from app.contracts.protocol.common import ExecutionIdentity, StopFence, call_header, result_header
 from app.contracts.protocol.execution import Failed
-from app.contracts.protocol.inference import InferenceRequest, InferenceResult
+from app.contracts.protocol.inference import InferenceDispatch, InferenceRequest, InferenceResult
 from app.contracts.protocol.messages import Register, parse_worker_message
 from app.domain.inference_models import InferenceError, InferenceMessage, InferenceTask
 from app.domain.models import CodingExecutionResult
@@ -309,13 +309,16 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
             task = InferenceTask(messages=[InferenceMessage(**m) for m in messages], output_schema={"type": "string"},
                                  max_output_bytes=64, timeout_seconds=5)
             call = InferenceRequest(**call_header(task.request_id), method="worker.infer", job_id=job_id,
-                                    assignment_token="token", arguments=task, model=model, effort=effort)
+                                    assignment_token="token", arguments=InferenceDispatch(input=task), model=model, effort=effort)
             await conn.incoming.put(server_message(call).model_dump_json())
-            _, output = await _next_payload(conn, InferenceResult)
-            assert output.reply_to == call.message_id and output.assignment_token == "token"
-            assert output.output.adapter_version == f"{backend}/v1"
-            assert output.output.model == (model or "observed-model")
-            output.output.validate_for(task)
+            _, reply = await _next_payload(conn, InferenceResult)
+            assert reply.reply_to == call.message_id and reply.assignment_token == "token"
+            assert reply.output.kind == "inference"
+            output = reply.output.output
+            assert output.adapter_version == f"{backend}/v1"
+            assert output.model == (model or "observed-model")
+            output.validate_for(task)
+            assert reply.stored().model_dump()["output"] == output.model_dump()
             assert vars(agent) == original_fields
         assert calls == [(model_id, "low", {"type": "string"}, 64, 5), (None, None, {"type": "string"}, 64, 5)]
 
@@ -348,18 +351,19 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
         task = InferenceTask(messages=[InferenceMessage(role="user", content="Name this task")])
         call = InferenceRequest(
             **call_header(task.request_id), method="worker.infer", job_id=2, assignment_token="token-2",
-            arguments=task, coding_agent="codex", model="gpt-6-luna", effort="low",
+            arguments=InferenceDispatch(input=task), coding_agent="codex", model="gpt-6-luna", effort="low",
         )
         await conn.incoming.put(server_message(call).model_dump_json())
-        _, output = await _next_payload(conn, InferenceResult)
-        assert (output.output is not None and output.output.adapter_version == "codex/v1"
-                and output.output.model == "gpt-6-luna")
+        _, reply = await _next_payload(conn, InferenceResult)
+        assert reply.output is not None
+        output = reply.output.output
+        assert output.adapter_version == "codex/v1" and output.model == "gpt-6-luna"
         assert seen == [("codex", "gpt-6-luna", "low")]
 
         unauthorized_task = InferenceTask(messages=[InferenceMessage(role="user", content="Denied")])
         denied = InferenceRequest(
             **call_header(unauthorized_task.request_id), method="worker.infer", job_id=3,
-            assignment_token="token-3", arguments=unauthorized_task, coding_agent="amp",
+            assignment_token="token-3", arguments=InferenceDispatch(input=unauthorized_task), coding_agent="amp",
         )
         await conn.incoming.put(server_message(denied).model_dump_json())
         _, result = await _next_payload(conn, InferenceResult)

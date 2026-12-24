@@ -12,7 +12,7 @@ from uuid import uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol.inference import InferenceResult
+from app.contracts.protocol.inference import StoredInferenceResult
 from app.domain.inference_models import (
     InferenceError,
     InferenceFailure,
@@ -245,7 +245,7 @@ class InferenceStore(Repository):
     def complete_inference_result(self, job_id: int, *, failure: InferenceFailure | None = None) -> bool:
         """Apply caller validation to a durable result after worker cleanup, never before it.
 
-        The original InferenceResult JSON is retained for restart/replay. Validation
+        The original StoredInferenceResult JSON is retained for restart/replay. Validation
         failures override worker success; cancellation overrides either outcome. Retry
         budgeting, backoff, summary and batch notice publication share this transaction.
         """
@@ -260,7 +260,7 @@ class InferenceStore(Repository):
                 return False
             if not tx.exists("SELECT 1 FROM jobs WHERE id=%s AND " + CURRENT_WORKSPACE_SQL, (job.id,)):
                 return False
-            result = InferenceResult.model_validate(job.result_payload)
+            result = StoredInferenceResult.model_validate(job.result_payload)
             assert job.inference is not None
             current_task = job.inference.current_task
             if (result.job_id != job.id or result.assignment_token != job.assignment_token

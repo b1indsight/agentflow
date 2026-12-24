@@ -11,6 +11,7 @@ from pydantic import Discriminator, Field, Tag, model_validator
 
 from app.contracts.conversation import CODEX_THREAD_ID
 from app.contracts.input_images import InputImage
+from app.contracts.protocol.ask import Receipt, Task
 from app.contracts.protocol.common import (
     ExecutionIdentity,
     MessageId,
@@ -57,7 +58,14 @@ class WorkspaceInitResult(ProtocolModel):
     base_sha: _BaseSha = None
 
 
-class AskTask(ProtocolModel):
+class PreparationInput(ProtocolModel):
+    issue_number: int | None
+    task_content: str
+    images: list[InputImage] = Field(default_factory=list, exclude_if=lambda value: not value)
+    need_naming: bool = True
+
+
+class AskTask(Task[PreparationInput]):
     """Preparation assignment. The worker builds the model input from its local skill snapshot."""
 
     kind: Literal["ask"] = "ask"
@@ -65,19 +73,38 @@ class AskTask(ProtocolModel):
     flow_id: int = Field(gt=0)
     attempt_id: int
     repo: str
-    issue_number: int | None
-    task_content: str
-    images: list[InputImage] = Field(default_factory=list, exclude_if=lambda value: not value)
-    need_naming: bool = True
+
+    @classmethod
+    def from_frozen(cls, data: object) -> Self:
+        """Upgrade pre-v69 queued preparation jobs without rewriting their snapshots."""
+        if isinstance(data, dict) and "input" not in data:
+            fields = PreparationInput.model_fields
+            data = {**{k: v for k, v in data.items() if k not in fields},
+                    "input": {k: v for k, v in data.items() if k in fields}}
+        return cls.model_validate(data)
 
 
-class AskResult(ProtocolModel):
-    """Preparation receipt after local skill selection and naming validation."""
-
-    kind: Literal["ask"] = "ask"
+class PreparationOutput(ProtocolModel):
     title: str | None = Field(default=None, min_length=1, max_length=256)
     branch_slug: str | None = Field(default=None, min_length=3, max_length=48)
     session_id: str | None = None
+
+
+class AskResult(Receipt[PreparationOutput]):
+    kind: Literal["ask"] = "ask"
+
+
+class HistoricalAskResult(PreparationOutput):
+    """Keep pre-v69 flat receipts intact for terminal digest checks and replay."""
+
+    kind: Literal["ask"]
+
+    @property
+    def output(self) -> PreparationOutput:
+        return self
+
+
+AskReceipt = AskResult | HistoricalAskResult
 
 
 class CodingTask(ProtocolModel):
@@ -178,7 +205,7 @@ def execution_result_kind(value: object) -> str | None:
 
 ExecutionResult = Annotated[
     Annotated[WorkspaceInitResult, Tag("workspace_init")]
-    | Annotated[AskResult, Tag("ask")]
+    | Annotated[AskReceipt, Tag("ask")]
     | Annotated[CodingResult, Tag("coding")],
     Discriminator(execution_result_kind),
 ]

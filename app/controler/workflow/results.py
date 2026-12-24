@@ -10,14 +10,15 @@ from loguru import logger
 from pluggy import PluginManager
 
 from app.contracts.protocol.execution import (
-    AskResult,
+    AskReceipt,
     CodingResult,
     Failed,
+    PreparationOutput,
     Succeeded,
     WorkspaceInitResult,
     execution_result_kind,
 )
-from app.contracts.protocol.inference import InferenceResult
+from app.contracts.protocol.inference import StoredInferenceResult
 from app.contracts.receipts import MergeArchiveNotice, decode_result_inbox
 from app.contracts.result_models import (
     ResultPending,
@@ -87,7 +88,7 @@ def _coding_failure(job: Job, now: datetime) -> Observation:
         result = inbox.terminal.result
         if isinstance(result, WorkspaceInitResult):
             body = "Worker 已返回初始化结果，控制端无法确认工作区基线。"
-        elif isinstance(result, AskResult):
+        elif isinstance(result, AskReceipt):
             body = "Worker 已返回准备结果，控制端无法确认分支基线。"
         elif isinstance(result, CodingResult) and result.exit_code:
             author, body = "Worker", coding_failure_status(result)
@@ -100,14 +101,14 @@ def _coding_failure(job: Job, now: datetime) -> Observation:
     )
 
 
-def _ask_result(job: Job) -> AskResult | None:
+def _ask_result(job: Job) -> PreparationOutput | None:
     if job.result_payload is None or job.result_digest is None:
         return None
     terminal = decode_result_inbox(
         job.result_payload, job_id=job.id, assignment_token=job.assignment_token, result_digest=job.result_digest,
     ).terminal
-    if isinstance(terminal, Succeeded) and isinstance(terminal.result, AskResult):
-        return terminal.result
+    if isinstance(terminal, Succeeded) and isinstance(terminal.result, AskReceipt):
+        return terminal.result.output
     return None
 
 
@@ -177,7 +178,7 @@ class ResultApplication:
             raise ValueError("inference application requires a persisted assignment and result")
         failure = None
         try:
-            result = InferenceResult.model_validate(job.result_payload)
+            result = StoredInferenceResult.model_validate(job.result_payload)
             if result.output is not None:
                 result.output.validate_for(inference.current_task)
                 if inference.validation == "review":
@@ -247,7 +248,7 @@ class ResultApplication:
         if not failure and plan.review_summary:
             remote = await self._review_destination(job, plan)
         content = None
-        ask_result: AskResult | None = None
+        ask_result: PreparationOutput | None = None
         ask_existing_delivery: FlowDelivery | None = None
         ask_branch: str | None = None
         ask_branch_verified = False
@@ -468,8 +469,10 @@ class ResultApplication:
             return failed_plan(base, "result has no current attempt")
         if isinstance(result, WorkspaceInitResult):
             return base
-        if isinstance(result, AskResult):
-            if delivery is None and (not is_valid_flow_title(result.title) or not is_valid_branch_slug(result.branch_slug)):
+        if isinstance(result, AskReceipt):
+            if delivery is None and (
+                not is_valid_flow_title(result.output.title) or not is_valid_branch_slug(result.output.branch_slug)
+            ):
                 return failed_plan(base, "invalid ask naming result")
             return base
         if error := observed_session_error(job, message):

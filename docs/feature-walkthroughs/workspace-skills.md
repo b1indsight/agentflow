@@ -82,7 +82,9 @@ git status --porcelain
 
 如果选择器返回数据库指引，预期能看到写作规范和数据库指引的链接，看不到未选的前端指引。链接指向工作端取回的快照，不应作为本次业务改动出现在 Git 差异里。项目原本已有的同名项不会被覆盖。这里观察到的是“可供本次会话使用”；仅凭一个链接，无法证明模型已经阅读并采用该文件。
 
-[工作区选择测试](../../tests/test_workspace_skills.py#L20)、[Ask 只读与短路测试](../../tests/test_worker_executor.py#L612)与[端到端工具模型选 skill 测试](../../tests/test_remote_e2e.py#L637)固定了选择结果，分别验证常驻前置链接、可选幂等建链、拒绝目录外名字、只读工作区校验及工具模型路由。排查缺少的 skill 时，先核对控制台保存的来源，再看 `INITIAL` 固定了哪份快照，以及 `ASK` 回合识别和选中了哪些可选 skill。[工作端实现](../../app/worker/workspace/skill.py)与[执行器 `_ask`](../../app/worker/execution/executor.py)负责快照、固定引用、只读选择与本地建链，[控制端工作流](../../app/controler/workflow/attempts.py)负责串联 `INITIAL → ASK → CODING`。
+已有分支的任务用 `input.need_naming=false` 关闭命名。如果候选中只有 `review`，让模型返回 `{"skills":["review"]}`，应看到本地链接和带会话标识的成功回执，`output.title` 与 `output.branch_slug` 为空。加入不存在的名称后，整次选择失败，不新增任何链接。修正后可在同一工作区重试。没有候选时直接跳过模型。见[仅选择技能的测试](../../tests/test_worker_ask.py)和[重试测试](../../tests/test_coordinator.py)。
+
+[工作区选择测试](../../tests/test_workspace_skills.py#L20)、[Ask 只读与短路测试](../../tests/test_worker_executor.py#L683)与[端到端工具模型选 skill 测试](../../tests/test_remote_e2e.py#L663)固定了选择结果，分别验证常驻前置链接、可选幂等建链、拒绝目录外名字、只读工作区校验及工具模型路由。排查缺少的 skill 时，先核对控制台保存的来源，再看 `INITIAL` 固定了哪份快照，以及 `ASK` 回合识别和选中了哪些可选 skill。[工作端实现](../../app/worker/workspace/skill.py)与[执行器 `_ask`](../../app/worker/execution/executor.py)负责快照、固定引用、只读选择与本地建链，[控制端工作流](../../app/controler/workflow/attempts.py)负责串联 `INITIAL → ASK → CODING`。
 
 **核对项目是否会提交这些链接时，查看 Git 状态。** 在上面的测试里，选择器返回 `{"skills":["database"]}` 后，`git status --porcelain` 的输出为空。工作端在目标目录生成只覆盖本次安装项和忽略文件自身的 `.gitignore`；如果项目已经拥有这个忽略文件，安装器会报告 `project owns the skill ignore file`，不会改写项目规则。复用位置前，清理器读取安装收据，逐个比对链接现在的目标：若项目把某项换成普通文件或指向另一目录，清理器就保留它。因而不应手工清空整个 `.agents/skills/` 来模拟一次重新安装。[安装收据与清理条件](../../app/worker/workspace/skill.py)及[安装后的 Git 状态断言](../../tests/test_workspace_skills.py)
 

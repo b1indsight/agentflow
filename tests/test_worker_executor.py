@@ -668,8 +668,10 @@ async def test_late_job_cannot_follow_flow_to_another_checkout(tmp_path, initial
     agent = RecordingAgent()
     executor = WorkerExecutor(tmp_path, agent, worker_id=pool.worker_id, state=journal, workspaces=pool)
     if kind == "ask":
-        assignment.task = execution_rpc.AskTask(flow_id=target.flow_id, attempt_id=1, repo=target.repository, issue_number=None,
-                                  task_content="Name the branch", need_naming=True)
+        assignment.task = execution_rpc.AskTask(
+            flow_id=target.flow_id, attempt_id=1, repo=target.repository,
+            input=execution_rpc.PreparationInput(issue_number=None, task_content="Name the branch"),
+        )
         with pytest.raises(VcsVerificationError, match="ask workspace changed"):
             await executor.execute(assignment.task, None, tool_caller=RecordingToolCaller())
     else:
@@ -689,8 +691,8 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
     idle_agent = RecordingAgent()
     idle_agent.start = AsyncMock(side_effect=AssertionError("short-circuit should not invoke agent"))
     ask_short = execution_rpc.AskTask(
-        flow_id=journal.assignment.flow_id, attempt_id=1, repo="owner/repo", issue_number=None,
-        task_content="Reuse branch", need_naming=False,
+        flow_id=journal.assignment.flow_id, attempt_id=1, repo="owner/repo",
+        input=execution_rpc.PreparationInput(issue_number=None, task_content="Reuse branch", need_naming=False),
     )
     journal_short = ExecutionState(tmp_path / "short-state", flow_id=journal.assignment.flow_id)
     journal_short.record_received(assignment_args(
@@ -699,7 +701,8 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
     ).model_copy(update={"assignment_token": "ask-short", "task": ask_short, "secret": None}))
     journal_short.record_started()
     executor = WorkerExecutor(tmp_path, idle_agent, worker_id="worker-1", state=journal_short, workspaces=pool)
-    assert await executor.execute(ask_short, None, tool_caller=RecordingToolCaller()) == execution_rpc.AskResult()
+    result = await executor.execute(ask_short, None, tool_caller=RecordingToolCaller())
+    assert result == execution_rpc.AskResult(output=execution_rpc.PreparationOutput())
 
     # 2. Ask mode rejects dirty edits made to the workspace.
     class DirtyAskAgent(RecordingAgent):
@@ -707,7 +710,8 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
             (cwd / "dirty.txt").write_text("oops")
             return models.CodingExecutionResult("ask-dirty", '{"title":"Bad","branch_slug":"fix/dirty"}', 0)
 
-    ask_named = ask_short.model_copy(update={"need_naming": True})
+    ask_named = ask_short.model_copy(deep=True)
+    ask_named.input.need_naming = True
     journal_dirty = ExecutionState(tmp_path / "dirty-state", flow_id=journal.assignment.flow_id)
     journal_dirty.record_received(assignment_args(
         flow_id=journal.assignment.flow_id, job_id=11,

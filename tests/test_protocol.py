@@ -443,7 +443,7 @@ def test_inference_fences_and_cancel_control_are_required_and_directional() -> N
         "request_id": "a" * 32,
         "messages": [{"role": "user", "content": "Answer from supplied facts"}],
     }
-    request = {**call("worker.infer", task), **IDENTITY}
+    request = {**call("worker.infer", {"kind": "inference", "input": task}), **IDENTITY}
     response = result("worker.infer", **IDENTITY, failure={"code": "cancelled"})
     for parse, item in ((messages.parse_server_message, request), (messages.parse_worker_message, response)):
         assert parse(json.dumps(message([item]))).payload[0].method == "worker.infer"
@@ -497,15 +497,27 @@ def test_archive_notification_requires_complete_identity(flow, attempt):
 def test_ask_task_and_result_protocol_contracts() -> None:
     assert execution.WorkspaceInitResult().model_dump(mode="json") == {"kind": "workspace_init"}
     ask_task = execution.AskTask(
-        flow_id=3, attempt_id=7, repo="owner/repo", issue_number=None,
-        task_content="Migrate orders table", coding_agent="codex", need_naming=True,
+        flow_id=3, attempt_id=7, repo="owner/repo", coding_agent="codex",
+        input=execution.PreparationInput(issue_number=None, task_content="Migrate orders table"),
     )
     assert execution.AskTask.model_validate_json(ask_task.model_dump_json()) == ask_task
-    ask_result = execution.AskResult(title="Migrate orders", branch_slug="feat/migrate-orders", session_id="ask-1")
+    wire = ask_task.model_dump(mode="json")
+    assert wire["input"] == {"issue_number": None, "task_content": "Migrate orders table", "need_naming": True}
+    flat = wire.pop("input")
+    assert execution.AskTask.from_frozen({**wire, **flat}) == ask_task
+    with pytest.raises(ValidationError):
+        execution.AskTask.model_validate({**wire, **flat})
+
+    output = execution.PreparationOutput(title="Migrate orders", branch_slug="feat/migrate-orders", session_id="ask-1")
+    ask_result = execution.AskResult(output=output)
     assert execution.AskResult.model_validate_json(ask_result.model_dump_json()) == ask_result
-    assert execution.AskResult().model_dump(mode="json") == {
-        "kind": "ask", "title": None, "branch_slug": None, "session_id": None,
-    }
+    assert ask_result.model_dump(mode="json") == {"kind": "ask", "output": output.model_dump()}
+
+    # A Worker can reconnect with a pre-upgrade receipt whose digest covers the flat layout.
+    old = {"type": "succeeded", "job_id": 1, "assignment_token": "a", "result": {"kind": "ask", **output.model_dump()}}
+    replay = execution.Succeeded.model_validate(old)
+    assert replay.model_dump(mode="json") == old
+    assert execution.terminal_digest(replay) == execution.terminal_digest(old)
     with pytest.raises(ValidationError, match="extra_forbidden"):
         execution.AssignmentArguments.model_validate({
             **IDENTITY, "flow_id": 3, **LOCATION, "task": TASK, "utility_model": "fast",
@@ -575,14 +587,14 @@ def test_legacy_codex_app_server_wire_messages_normalize_to_codex() -> None:
     })
     assert coding.coding_agent == "codex"
     ask = execution.AskTask.model_validate({
-        "flow_id": 1, "attempt_id": 2, "repo": "owner/repo", "issue_number": None,
-        "task_content": "task", "coding_agent": "codex-app-server",
+        "flow_id": 1, "attempt_id": 2, "repo": "owner/repo",
+        "input": {"issue_number": None, "task_content": "task"}, "coding_agent": "codex-app-server",
     })
     assert ask.coding_agent == "codex"
     task = InferenceTask(messages=[InferenceMessage(role="user", content="hi")])
     infer = InferenceRequest.model_validate({
         **call_header(task.request_id), "method": "worker.infer", "job_id": 3, "assignment_token": "tok",
         "coding_agent": "codex-app-server",
-        "arguments": task.model_dump(mode="json"),
+        "arguments": {"kind": "inference", "input": task.model_dump(mode="json")},
     })
     assert infer.coding_agent == "codex"

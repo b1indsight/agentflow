@@ -9,7 +9,7 @@ from starlette.testclient import TestClient
 
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.execution import ExecutionStopped
-from app.contracts.protocol.inference import InferenceResult
+from app.contracts.protocol.inference import InferenceReceipt, InferenceResult
 from app.controler.http.api import create_app
 from app.controler.review.judge import ReviewJudge
 from app.controler.workflow.inference import InferencePending, JobInference
@@ -128,8 +128,8 @@ async def finish_inference(store, subject, reply: str | InferenceFailure):
     response = InferenceResult(
         **result_header(task.request_id), method="worker.infer",
         job_id=job.id, assignment_token=job.assignment_token,
-        output=InferenceOutput(request_id=task.request_id, request_digest=task.digest,
-            text=reply, adapter_version="codex/v1") if isinstance(reply, str) else None,
+        output=InferenceReceipt(output=InferenceOutput(request_id=task.request_id, request_digest=task.digest,
+            text=reply, adapter_version="codex/v1")) if isinstance(reply, str) else None,
         failure=reply if isinstance(reply, InferenceFailure) else None,
     )
     assert store.assignments.record_assignment_result(

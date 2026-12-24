@@ -11,7 +11,7 @@ import pytest
 from app.communication.inprocess import in_process_transport_pair
 from app.contracts.protocol import common, messages
 from app.contracts.protocol.execution import ExecuteRequest
-from app.contracts.protocol.inference import InferenceRequest, InferenceResult
+from app.contracts.protocol.inference import InferenceReceipt, InferenceRequest, InferenceResult
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.inference import InferencePending, JobInference
 from app.controler.workflow.job_scheduling import JobSchedulingService
@@ -411,13 +411,16 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
     server = server_runtime(github=github)
 
     def answer(call):
-        return InferenceResult(**common.result_header(call.message_id), method="worker.infer",
-            job_id=call.job_id, assignment_token=call.assignment_token,
-            output=inference_models.InferenceOutput(request_id=call.arguments.request_id,
-                request_digest=call.arguments.digest,
-                text='{"title":"Implement task","branch_slug":"feat/implement-task"}'
-                    if call.arguments.output_schema is not None else "Answer",
-                adapter_version="codex/v1"))
+        task = call.arguments.input
+        output = inference_models.InferenceOutput(
+            request_id=task.request_id, request_digest=task.digest, adapter_version="codex/v1",
+            text='{"title":"Implement task","branch_slug":"feat/implement-task"}'
+                if task.output_schema is not None else "Answer",
+        )
+        return InferenceResult(
+            **common.result_header(call.message_id), method="worker.infer",
+            job_id=call.job_id, assignment_token=call.assignment_token, output=InferenceReceipt(output=output),
+        )
 
     async with raw_inference_worker(server) as (outgoing, incoming, epoch, serving):
         async def next_call(model):
@@ -489,10 +492,13 @@ async def test_invalid_inference_exchange_fails_its_slot_and_keeps_the_connectio
                 InferenceRequest,
             ):
                 pass
-        item = InferenceResult(**common.result_header(call.message_id), method="worker.infer",
-            job_id=call.job_id, assignment_token=call.assignment_token,
-            output=inference_models.InferenceOutput(request_id=call.arguments.request_id,
-                request_digest=call.arguments.digest, text="Answer", adapter_version="codex/v1"),
+        output = inference_models.InferenceOutput(
+            request_id=call.arguments.input.request_id, request_digest=call.arguments.input.digest,
+            text="Answer", adapter_version="codex/v1",
+        )
+        item = InferenceResult(
+            **common.result_header(call.message_id), method="worker.infer",
+            job_id=call.job_id, assignment_token=call.assignment_token, output=InferenceReceipt(output=output),
         ).model_dump(mode="json")
         if defect == "malformed_reply":
             item["output"] = {"text": "missing identity"}
