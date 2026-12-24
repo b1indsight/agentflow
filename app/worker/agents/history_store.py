@@ -93,7 +93,7 @@ class HistoryStore:
                 while batch := await settle_history(asyncio.to_thread(list, islice(iterator, BATCH_ITEMS))):
                     pending = await settle_history(asyncio.to_thread(self._pending, session_id, batch))
                     if pending:
-                        rows = await self.link_batch(session_id, pending, binding)
+                        rows = await self._link_batch(pending)
                         await settle_history(asyncio.to_thread(
                             _insert, self.root, session_id, rows, binding.flow_id, attempt_id,
                         ))
@@ -101,17 +101,22 @@ class HistoryStore:
                 self._failed = True
                 logger.error("Stopped recording history for attempt {} ({})", attempt_id, type(error).__name__)
 
-    async def link_batch(
-        self, session_id: str, items: Sequence[HistoryItem], binding: WorkspaceBinding,
-    ) -> list[tuple[HistoryItem, list[Attachment]]]:
-        """Resolve live and rebuilt references with the same batch deadline and allocation."""
-        async def register(source: Path | str | InlineMedia, backend: str) -> str:
-            if isinstance(source, str) or backend != "codex":
-                raise FileFailure("file_not_found")
-            return await self.files.register_history(source, binding)
+    async def register_files(self, path: Path) -> str:
+        """Validate a file in this attempt's workspace and return its private handle."""
+        if self._attempt is None or not isinstance(path, Path):
+            raise FileFailure("file_not_found")
+        return await self.files.register_history(path, self._attempt[0])
+
+    async def _link_batch(self, items: Sequence[HistoryItem]) -> list[tuple[HistoryItem, list[Attachment]]]:
+        async def register(source: Path | InlineMedia) -> str:
+            if isinstance(source, InlineMedia) and self._attempt is not None:
+                return await self.files.register_history(source, self._attempt[0])
+            if isinstance(source, Path):
+                return await self.register_files(source)
+            raise FileFailure("file_not_found")
 
         deadline = asyncio.get_running_loop().time() + 10
-        return [await link_record(session_id, item, register, deadline=deadline) for item in items]
+        return [await link_record(item, register, deadline=deadline) for item in items]
 
     @staticmethod
     def _key(session_id: str) -> str:
@@ -158,14 +163,17 @@ class HistoryStore:
             with TemporaryDirectory(dir=private, prefix="history-recovery-") as directory:
                 stage = Path(directory)
                 offset = 0
+                writer = HistoryStore(stage, self.files)
                 async for batch in batches:
-                    for item, _ in batch.rows:
+                    for item in batch.items:
                         current = import_offset(item.id)
                         if current <= offset:
                             raise ConversationFailure("history_unavailable")
                         offset = current
+                    writer._attempt = batch.binding, batch.attempt_id
+                    rows = await writer._link_batch(batch.items)
                     await settle_history(asyncio.to_thread(
-                        _insert, stage, session_id, batch.rows, batch.flow_id, batch.attempt_id,
+                        _insert, stage, session_id, rows, batch.binding.flow_id, batch.attempt_id,
                     ))
                 if not offset:
                     raise ConversationFailure("history_unavailable")
@@ -303,6 +311,6 @@ def _insert(root: Path, session_id: str, batch: Sequence[tuple[HistoryItem, list
 
 @dataclass(frozen=True)
 class RecoveryBatch:
-    flow_id: int
+    binding: WorkspaceBinding
     attempt_id: int
-    rows: list[tuple[HistoryItem, list[Attachment]]]
+    items: list[HistoryItem]

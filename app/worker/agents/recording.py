@@ -110,8 +110,7 @@ class HistoryRecovery:
                 items = islice(stream, count)
                 consumed = 0
                 while batch := await settle_history(asyncio.to_thread(list, islice(items, BATCH_ITEMS))):
-                    rows = await self.store.link_batch(session_id, batch, binding)
-                    yield RecoveryBatch(binding.flow_id, attempt_id, rows)
+                    yield RecoveryBatch(binding, attempt_id, batch)
                     consumed += len(batch)
                 if not consumed or count is not None and consumed != count:
                     raise ConversationFailure("history_unavailable")

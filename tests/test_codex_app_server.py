@@ -375,14 +375,20 @@ async def test_history_saved_before_turn_end_and_published_on_read(server, serve
     root, _ = managed_seed(tmp_path)
     async with connected_files(server_runtime, root) as (worker, runtime, http, _):
         store = worker.history_store
-        publish = AsyncMock(wraps=worker._publish_handle)
-        monkeypatch.setattr(worker, "_publish_handle", publish)
+        publish = AsyncMock(wraps=worker.publish_files)
+        monkeypatch.setattr(worker, "publish_files", publish)
         binding = await acquire(worker.workspaces, 42)
         workspace = (await worker.workspaces.get(binding)).path
         report = workspace / "out/report.txt"
         report.parent.mkdir(parents=True)
         report.write_bytes(b"v1")
         report.with_name("code.txt").write_bytes(b"private")
+        # Registration is local to the bound workspace. Only an online read publishes the handle.
+        async with store.recording(binding, 101) as writer:
+            handle = await writer.register_files(report)
+            assert await writer.register_files(report.relative_to(workspace)) == handle
+            with pytest.raises(FileFailure):
+                await writer.register_files(tmp_path / "codex")
         agent = CodexAgent(trusted_host=True, history_store=worker.history_store, history_files=root / "history-files")
         run = asyncio.create_task(agent.start("task", workspace, context=CodingExecutionContext(history_owner=(binding, 101))))
         try:
@@ -399,11 +405,11 @@ async def test_history_saved_before_turn_end_and_published_on_read(server, serve
             publish.assert_not_awaited()
             failed = await read("worker-1", query)
             assert "report.txt" in failed.items[0].content.text
-            publish.assert_awaited_once()
+            publish.assert_awaited_once_with(handle)
             publish.side_effect = None
             publish.reset_mock()
             page = await read("worker-1", query)
-            publish.assert_awaited_once()
+            publish.assert_awaited_once_with(handle)
             item, = page.items
             url = item.content.text.split("](")[1].split("#")[0]
             assert seq == 1 and url.startswith("/api/files/")

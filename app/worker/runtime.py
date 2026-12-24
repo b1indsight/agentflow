@@ -444,7 +444,7 @@ class WorkerRuntime:
                 if item.call_id:
                     item.call_id = hashlib.sha256(item.call_id.encode()).hexdigest()
         elif page._attachments is not None:
-            page = await publish_recorded_page(page, page._attachments, self._publish_history_handle, deadline=deadline)
+            page = await publish_recorded_page(page, page._attachments, self.publish_files, deadline=deadline)
         else:
             page = await self._publish_history(page, backend, query.session_id, deadline)
         if backend != "codex":
@@ -605,7 +605,8 @@ class WorkerRuntime:
             handle = await self._agents[owner].register_file(source, self.files, session_id=session_id)
             return await self._publish_handle(handle, connection)
 
-    async def _publish_history_handle(self, handle: str) -> str:
+    async def publish_files(self, handle: str) -> str:
+        """Register one local handle with the controller and return its public link."""
         async with self._registration() as connection:
             return await self._publish_handle(handle, connection)
 

@@ -210,31 +210,6 @@ def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _De
             for (start, end), path in sorted(spans.items())}
 
 
-async def link_history(
-    page: HistoryPage, register: Callable[[Path | str, str], Awaitable[str]], *,
-    backend: str, deadline: float,
-) -> HistoryPage:
-    """Render a console page under the shared request budget, retaining native cursor semantics."""
-    async def publish(path: Path | str | InlineMedia, owner: str) -> str:
-        if isinstance(path, InlineMedia):
-            raise FileFailure("file_unreadable")
-        return await register(path, owner)
-
-    linked, _ = await _render(page, publish, backend=backend, deadline=deadline, persist=False)
-    return linked
-
-
-async def link_record(
-    session_id: str, item: HistoryItem, register: Callable[[Path | str | InlineMedia, str], Awaitable[str]],
-    *, deadline: float,
-) -> tuple[HistoryItem, list[Attachment]]:
-    """Render one Codex record with its own attachment budget. Return applied links in source order."""
-    page = HistoryPage(session_id=session_id, items=[item])
-    linked, references = await _render(page, register, backend="codex",
-                                       deadline=deadline, persist=True)
-    return linked.items[0], references
-
-
 async def _resolve[T](
     sources: Iterable[T], register: Callable[[T], Awaitable[str]], deadline: float,
 ) -> dict[T, str]:
@@ -259,87 +234,109 @@ async def _resolve[T](
     return resolved
 
 
-async def _render(
-    page: HistoryPage, register: Callable[[Path | str | InlineMedia, str], Awaitable[str]], *,
-    backend: str, deadline: float, persist: bool,
-) -> tuple[HistoryPage, list[Attachment]]:
-    applied: list[str] = []
-    attachments: dict[str, Attachment] = {}
-    # Amp's page contains shared cache objects, and its cursor hashes their native text.
-    page = page.model_copy(deep=True)
-    destinations: list[dict[tuple[int, int], _Destination]] = []
-    for item in page.items:
-        text = item.content.text
-        if item.kind == "message" and item.role == "user":
-            destinations.append({(positions[start], positions[end - 1] + 1): path
-                                 for part, positions in revision_markdown_parts(text)
-                                 for (start, end), path in _destinations(part).items()})
-        else:
-            destinations.append(_destinations(text, bare=persist) if item.kind == "message" and item.role == "assistant" else {})
-        if isinstance(item, LocalFileItem):
-            destinations[-1].update({span: _Destination(path, "media") for span, path in item.file_spans.items()
-                                     if text[slice(*span)] in ("[image]", "[audio]")})
-    paths = dict.fromkeys(dest.source for spans in destinations for dest in spans.values())
+type _Source = Path | AmpAttachment | InlineMedia
+type _Spans = dict[tuple[int, int], _Destination]
+
+
+def _spans(item: HistoryItem, *, bare: bool = False) -> _Spans:
+    text = item.content.text
+    spans: _Spans = {}
+    if item.kind == "message" and item.role == "user":
+        spans = {(positions[start], positions[end - 1] + 1): path
+                 for part, positions in revision_markdown_parts(text)
+                 for (start, end), path in _destinations(part).items()}
+    elif item.kind == "message" and item.role == "assistant":
+        spans = _destinations(text, bare=bare)
+    if isinstance(item, LocalFileItem):
+        spans.update({span: _Destination(path, "media") for span, path in item.file_spans.items()
+                      if text[slice(*span)] in ("[image]", "[audio]")})
+    return spans
+
+
+def _select[T: _Source](paths: Iterable[T]) -> list[T]:
     # Relative candidates must not exhaust the existing budget for explicit files.
-    selected = sorted(paths, key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
+    return sorted(paths, key=lambda path: isinstance(path, Path) and not path.is_absolute())[:MAX_LOCAL_FILES]
 
-    async def register_one(path: Path | AmpAttachment | InlineMedia) -> str:
-        if isinstance(path, AmpAttachment):
-            value = await register(path.url, "amp")
-        else:
-            value = await register(path, backend)
-        return value if persist else f"{value}#name={quote(path.name, safe='')}"
 
-    links = await _resolve(selected, register_one, deadline)
-    if persist:
-        # Aliases share a download handle but keep their own name and MIME type.
-        markers: dict[tuple[str, str], str] = {}
-        # Allocate in source order, independently of I/O completion and untrusted text.
-        reserved = set(_LOCAL_REF.findall(page.items[0].content.text))
-        index = 0
-        for path in paths:
-            if path in links:
-                handle = links[path]
-                key = (handle, path.name)
-                if key not in markers:
-                    while f"attachment:{index}" in reserved:
-                        index += 1
-                    marker = f"attachment:{index}"
-                    markers[key] = marker
-                    media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-                    attachments[marker] = Attachment(handle, path.name, media_type, marker)
-                    index += 1
-                links[path] = markers[key]
+def _replace(item: HistoryItem, spans: _Spans, links: dict[_Source, str], remaining: int) -> tuple[int, list[str]]:
+    """Apply non-overlapping edits within the encoded byte budget and return links in source order."""
+    text = item.content.text
+    cursor = len(text)
+    parts: list[str] = []
+    applied = []
+    for (start, end), dest in sorted(spans.items(), reverse=True):
+        path = dest.source
+        if path not in links or end > cursor:
+            continue
+        link = links[path]
+        if dest.kind == "media" and item.kind == "message":
+            link = f"[音频]({link})" if text[start:end] == "[audio]" else f"![输入图片]({link})"
+        elif dest.kind == "bare":
+            link = f"[{path.name}]({link})"
+        delta = len(to_json(link)) - len(to_json(text[start:end]))
+        if delta > remaining:
+            continue
+        remaining -= delta
+        parts.extend((text[end:cursor], link))
+        cursor = start
+        applied.append(links[path])
+    if parts:
+        parts.append(text[:cursor])
+        item.content.text = "".join(reversed(parts))
+    return remaining, list(dict.fromkeys(reversed(applied)))
 
-    # Each edit changes only one JSON string. Track its encoded delta and build the text once.
-    remaining = MAX_LINKED_PAGE_BYTES - sum(len(item.model_dump_json().encode()) for item in page.items)
-    if not persist:
-        remaining = min(remaining, 512 * 1024 - len(page.model_dump_json().encode()))
+
+async def link_history(
+    page: HistoryPage, register: Callable[[Path | str, str], Awaitable[str]], *,
+    backend: str, deadline: float,
+) -> HistoryPage:
+    """Publish native history without changing the cached items used by native cursors."""
+    async def publish(path: _Source) -> str:
+        if isinstance(path, InlineMedia):
+            raise FileFailure("file_unreadable")
+        value = await register(path.url, "amp") if isinstance(path, AmpAttachment) else await register(path, backend)
+        return f"{value}#name={quote(path.name, safe='')}"
+
+    page = page.model_copy(deep=True)
+    destinations = [_spans(item) for item in page.items]
+    paths = dict.fromkeys(dest.source for spans in destinations for dest in spans.values())
+    links = await _resolve(_select(paths), publish, deadline)
+    remaining = min(MAX_LINKED_PAGE_BYTES - sum(len(item.model_dump_json().encode()) for item in page.items),
+                    512 * 1024 - len(page.model_dump_json().encode()))
     for item, spans in zip(page.items, destinations, strict=True):
-        text = item.content.text
-        cursor = len(text)
-        parts: list[str] = []
-        for (start, end), dest in sorted(spans.items(), reverse=True):
-            path = dest.source
-            if path not in links or end > cursor:
-                continue
-            link = links[path]
-            if dest.kind == "media" and item.kind == "message":
-                link = f"[音频]({link})" if text[start:end] == "[audio]" else f"![输入图片]({link})"
-            elif dest.kind == "bare":
-                link = f"[{path.name}]({link})"
-            delta = len(to_json(link)) - len(to_json(text[start:end]))
-            if delta > remaining:
-                continue
-            remaining -= delta
-            parts.extend((text[end:cursor], link))
-            cursor = start
-            if persist:
-                applied.append(links[path])
-        if parts:
-            parts.append(text[:cursor])
-            item.content.text = "".join(reversed(parts))
-    return HistoryPage.model_validate(page.model_dump()), [attachments[key] for key in dict.fromkeys(reversed(applied))]
+        remaining, _ = _replace(item, spans, links, remaining)
+    return HistoryPage.model_validate(page.model_dump())
+
+
+async def link_record(
+    item: HistoryItem, register: Callable[[Path | InlineMedia], Awaitable[str]], *, deadline: float,
+) -> tuple[HistoryItem, list[Attachment]]:
+    """Keep only references applied to this record, with distinct names for aliases."""
+    spans = _spans(item, bare=True)
+    paths = dict.fromkeys(dest.source for dest in spans.values() if not isinstance(dest.source, AmpAttachment))
+    handles = await _resolve(_select(paths), register, deadline)
+    reserved = set(_LOCAL_REF.findall(item.content.text))
+    markers: dict[tuple[str, str], str] = {}
+    attachments = {}
+    links: dict[_Source, str] = {}
+    index = 0
+    for path in paths:
+        if path not in handles:
+            continue
+        handle = handles[path]
+        key = (handle, path.name)
+        if key not in markers:
+            while f"attachment:{index}" in reserved:
+                index += 1
+            marker = f"attachment:{index}"
+            markers[key] = marker
+            media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+            attachments[marker] = Attachment(handle, path.name, media_type, marker)
+            index += 1
+        links[path] = markers[key]
+    result = item.model_copy(deep=True)
+    _, applied = _replace(result, spans, links, MAX_LINKED_PAGE_BYTES - len(result.model_dump_json().encode()))
+    return HistoryItem.model_validate(result.model_dump()), [attachments[key] for key in applied]
 
 
 async def publish_recorded_page(
