@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.conversation import HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopFence
@@ -369,11 +368,10 @@ async def test_worker_rebinds_live_codex_turn_without_resubmission(server, tmp_p
         os.killpg(pgid, 0)
 
 
-async def test_history_saved_before_turn_end_and_published_on_read(server, server_runtime, tmp_path, monkeypatch):
-    # Only an online reader should contact the controller, even if publication fails.
+async def test_history_saved_before_turn_end_and_published_explicitly(server, server_runtime, tmp_path, monkeypatch):
     monkeypatch.setenv("CASE", "history")
     root, _ = managed_seed(tmp_path)
-    async with connected_files(server_runtime, root) as (worker, runtime, http, _):
+    async with connected_files(server_runtime, root) as (worker, _runtime, http, _):
         store = worker.history_store
         publish = AsyncMock(wraps=worker.publish_files)
         monkeypatch.setattr(worker, "publish_files", publish)
@@ -383,7 +381,7 @@ async def test_history_saved_before_turn_end_and_published_on_read(server, serve
         report.parent.mkdir(parents=True)
         report.write_bytes(b"v1")
         report.with_name("code.txt").write_bytes(b"private")
-        # Registration is local to the bound workspace. Only an online read publishes the handle.
+        # Registration is local to the bound workspace. Publication is explicit.
         async with store.recording(binding, 101) as writer:
             handle = await writer.register_files(report)
             assert await writer.register_files(report.relative_to(workspace)) == handle
@@ -397,23 +395,8 @@ async def test_history_saved_before_turn_end_and_published_on_read(server, serve
             (seq, item), = store.page_attempt(42, 101, 0, 10)
             assert item.content.text == "See [report](attachment:0) [report.txt](attachment:0) `./out/code.txt`"
             publish.assert_not_awaited()
-            publish.side_effect = FileFailure("query_timeout")
-            query = HistoryQuery(session_id=SESSION, limit=10)
-            read = runtime.conversations.broker.query
-            masked = await read("worker-1", HistoryQuery(session_id=SESSION, read_only=True))
-            assert masked.items[0].id == f"{SESSION}:recorded:1"
-            publish.assert_not_awaited()
-            failed = await read("worker-1", query)
-            assert "report.txt" in failed.items[0].content.text
-            publish.assert_awaited_once_with(handle)
-            publish.side_effect = None
-            publish.reset_mock()
-            page = await read("worker-1", query)
-            publish.assert_awaited_once_with(handle)
-            item, = page.items
-            url = item.content.text.split("](")[1].split("#")[0]
+            url = await worker.publish_files(handle)
             assert seq == 1 and url.startswith("/api/files/")
-            assert item.content.text == f"See [report]({url}#name=report.txt) [report.txt]({url}#name=report.txt) `./out/code.txt`"
             assert (await http.get(url)).content == b"v1"
             report.write_bytes(b"v2")
             assert (await http.get(url)).content == b"v2"
@@ -423,7 +406,7 @@ async def test_history_saved_before_turn_end_and_published_on_read(server, serve
             (workspace / "release").touch()
             result = await run
         assert result.last_message == "done"
-        following = await read("worker-1", HistoryQuery(session_id=SESSION, cursor=page.next_cursor))
-        assert [entry.content.text for entry in following.items] == ["done"]
+        following = store.page_attempt(42, 101, seq, 10)
+        assert [entry.content.text for _, entry in following] == ["done"]
         before, after = store.export_jsonl(101)
         assert before == first and b'"text":"done"' in after

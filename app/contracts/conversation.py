@@ -97,11 +97,6 @@ def native_history_id(session_id: str, offset: int) -> str:
     return f"{session_id}:{offset}"
 
 
-def recorded_history_id(session_id: str, seq: int) -> str:
-    """Identify live records without exposing the worker's deduplication key."""
-    return f"{session_id}:recorded:{seq}"
-
-
 class HistoryItem(ConversationModel):
     id: str = Field(max_length=100)
     timestamp: str | None = Field(default=None, max_length=MAX_HISTORY_TIMESTAMP)
@@ -129,9 +124,6 @@ class Attachment:
 
 class HistoryPage(ConversationModel):
     """Worker response for one session; control adds Flow/Attempt attribution."""
-
-    # Local publication metadata never crosses the wire. An empty list still denotes a stored page.
-    _attachments: list[list[Attachment]] | None = PrivateAttr(default=None)
 
     session_id: SessionId
     items: list[HistoryItem] = Field(default_factory=list, max_length=500)

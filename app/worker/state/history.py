@@ -9,7 +9,7 @@ from app.contracts.conversation import ConversationFailure
 
 
 async def settle_history[T](work: Awaitable[T], *, abort: Event | None = None) -> T:
-    """Keep the session lock and staging files alive until the owned work stops."""
+    """Keep the flow lock and staging files alive until the owned work stops."""
     task = asyncio.ensure_future(work)
     cancelled = False
     try:

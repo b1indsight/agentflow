@@ -9,9 +9,9 @@
 - **HTTP 入口**在 control 上。它识别 owner，校验 Flow ID 和分页参数，启动一次只读查询，把查不到 Flow、等待超时等结果译成 HTTP 状态。调用者只需要能访问 control，不需要知道执行机的地址，更不需要在浏览器里持有 Worker 的连接凭据。[入口实现](../../app/controler/http/api.py)
 - **归属与分页服务**把一个 Flow 下的多轮执行整理成有序的会话清单。Flow 是用户跟踪的任务，Attempt 是该任务的一轮执行；后端 session 是编码工具实际写对话的地方。三者不能互换：一轮尚未启动时可能还没有 session，重新开工后还是原来的 Flow，却可能要去另一台机器找另一份记录。[清单构造](../../app/controler/workers/conversation.py)
 - **Broker 和 Worker 传输层**负责一次有期限的问答。Broker 在 control 的已注册连接中找到指定 Worker；Worker 收到请求后交给自己的历史读取逻辑。连接上还可能有其他请求或业务结果，所以仅仅收到一个看起来像历史页的回复，并不代表能把它交给这次 GET。[发起请求](../../app/controler/workers/conversation.py) · [回包关联测试](../../tests/test_conversation_proxy.py)
-- **源记录读取器**在 Worker 进程一侧工作。Codex 新会话读取 Worker SQLite，未标记的旧会话读取本机 rollout，Amp 读取 worker 采集的公开事件，agy 读取本机 transcript。三个驱动都返回 [`HistoryPage`](../../app/contracts/conversation.py)。消费者应原样使用 `next_cursor`；条目 ID 不是文件行号。
+- **源记录读取器**在 Worker 进程一侧工作。Codex 读取本机 rollout，Amp 读取 worker 采集的公开事件，agy 读取本机 transcript。三个驱动都返回 [`HistoryPage`](../../app/contracts/conversation.py)。消费者应原样使用 `next_cursor`；条目 ID 不是文件行号。
 
-Codex 的 SQLite 游标使用会话内序号和来源标识，初始为 `recorded`，每次重建后更新。实时记录的 ID 为 `<session_id>:recorded:<seq>`，恢复导入的记录保留原生偏移量 ID，避免控制台重复归档。实时事件缺少时间戳时使用接收时间，同一时间的实时记录按数字序号归档。录制中断后仍可读取已提交记录，无法从序号推断尚未提交的尾部。空页和末页均保留续读位置。未恢复的旧会话由原生读取器验证文件游标。重建成功后，之前的原生和 SQLite 游标均返回 `cursor_invalid`，从头查询时沿用原记录 ID。[会话契约](../../app/contracts/conversation.py)负责生成公开 ID 和归档键。详见[存储与恢复](worker-storage.md#codex-的标准历史)。
+Codex 会话查询由原生读取器验证文件游标。按 Attempt 写入、导出和恢复的 SQLite 历史不参与会话查询。详见[存储与恢复](worker-storage.md#codex-的标准历史)。
 
 [会话服务](../../app/controler/workers/conversation.py)遇到已存记录缺行的旧会话且还有后续会话时，返回空的 `items`、`sessions[0].status="history_unavailable"`、`reached_end=false` 和指向下一会话的游标。控制台保留该缺口，直到完整重读该段成功。末会话有缺口时仍返回错误，读者可原位重试。
 

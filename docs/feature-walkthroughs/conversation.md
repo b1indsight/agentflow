@@ -157,11 +157,9 @@ uv run pytest -q -rs tests/test_conversation_proxy.py tests/test_conversation_e2
 
 ## 核对 Worker 留存的 Codex 历史
 
-1. 在 Codex 执行中输出指向当前工作区报告的 Markdown 链接。在本轮结束前，用 `worker.history_store.page_attempt(flow_id, attempt_id, session_id, 0, 10)` 读取记录，确认正文含有 `attachment:0` 等本地引用，尚未请求控制端。调用 `await worker.read_history(HistoryQuery(session_id=session_id, limit=10))`，确认返回副本中的报告链接可下载。模拟登记超时，再次读取时应能重试。原地修改报告，下载应返回最新内容。删除报告后原链接应返回 404。[实时记录与下载演练](../../tests/test_codex_app_server.py)
-2. 续办同一会话，按 Attempt 检索时只返回该轮内容，会话序号继续增长。调用 `export_jsonl(attempt_id)` 逐行读取标准记录，重复完成通知不会增加行数。离线导出的本地引用不能直接下载，在线读取前后的导出内容保持一致。在控制台查询新会话时无需原生文件。原样传回 `next_cursor` 继续读取。未标记旧会话仍按原生文件分页。
-3. 历史损坏需要重建时，核实可信的原生文件和每轮分配后，调用 `HistoryRecovery.recover`。工作区已换代时，原有正文仍会入库，新分配下的同名文件不会注册。重建遇到半行会失败，补全文件后从头重试。同一代内相同媒体只存一份，换代后旧媒体目录被清除，旧链接失效。注册超时仍能读到正文。
-
-重建期间尝试续办同一会话，应提示会话忙，且不启动 App Server 或提交纠错提示。可以重建空会话、已有错误记录的会话或只剩续办后缀的会话。成功后，旧游标应返回 `cursor_invalid`。从头读取时，导入记录保留原生偏移量 ID。再次重建不会追加重复记录。[恢复切换和脱敏验证](../../tests/test_history_file_links.py)
+1. 在执行结束前调用 `worker.history_store.page_attempt(flow_id, attempt_id, 0, 10)`，确认报告链接保存为本地引用。调用 `await writer.register_files(report)` 后，把句柄传给 `await worker.publish_files(handle)`，确认返回的链接可下载。[实时记录与下载演练](../../tests/test_codex_app_server.py)
+2. 续办后调用 `export_jsonl(attempt_id)`，确认每轮独立导出。控制台始终读取原生文件，原生文件缺失时无法通过会话接口读取 SQLite。
+3. 重建时只替换指定的 Attempt，同一 Flow 在重建期间不能续办。[恢复与脱敏验证](../../tests/test_history_file_links.py)
 
 导入时使用该 Worker 的原始分配记录。以下示例假定整个文件属于同一轮，`secrets` 是该轮需脱敏的凭据。
 
@@ -173,4 +171,4 @@ owners = [(assignment.binding, assignment.task.attempt_id, None)]
 await recovery.recover(session_id, rollout_path, owners)
 ```
 
-若包含多轮，按顺序提供每轮的 `(binding, attempt_id, count)`。除末轮外，`count` 填写该轮转换后可见的标准条目数。末轮将 `count` 设为 `None` 并读到文件结束。各轮均须有记录。成功后，原生文件中没有的旧记录会被移除。提交前取消或失败，原有历史、附件关联和游标保持有效。
+若包含多轮，按顺序提供每轮的 `(binding, attempt_id, count)`。除末轮外，`count` 填写该轮转换后可见的标准条目数。末轮将 `count` 设为 `None` 并读到文件结束。各轮均须有记录。成功后，原生文件中没有的旧记录会被移除。提交前取消或失败，原有历史、附件关联保持不变。

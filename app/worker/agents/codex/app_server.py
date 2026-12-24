@@ -109,13 +109,13 @@ class _Turn:
                 if not isinstance(message, dict):
                     raise _ProtocolError
                 if "id" in message:
-                    await self.response(message)
+                    self.response(message)
                 elif self.turn_id and message.get("method") in ("item/completed", "turn/completed"):
                     await self.event(message)
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 raise _ProtocolError from None
 
-    async def response(self, message: dict) -> None:
+    def response(self, message: dict) -> None:
         # This noninteractive backend never grants server-initiated approval or tool requests.
         if "method" in message:
             raise _ProtocolError(f"Unexpected server request: {message['method']}")
@@ -140,9 +140,6 @@ class _Turn:
                 self.session_id and sid != self.session_id
             ):
                 raise _ProtocolError
-            if self.history and self.session_id is None:
-                # Publish an empty SQLite history before exposing the new thread to readers.
-                await self.history.append((), session_id=sid)
             self.session_id = sid
             if self.report:
                 self.report(sid)

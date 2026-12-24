@@ -120,36 +120,39 @@ def _initialize_v5(db: sqlite3.Connection) -> None:
 def _initialize(db: sqlite3.Connection) -> None:
     # Another connection may have finished migration while we waited for BEGIN IMMEDIATE.
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 7:
+    if version == 8:
         return
-    if version == 6:
+    if version == 7:
+        db.execute("DROP VIEW IF EXISTS session_items")
+        db.execute("DROP INDEX IF EXISTS history_sessions")
+        db.execute("DELETE FROM kv WHERE key GLOB 'attempt/[[]*,*]'")
+    elif version == 6:
         for table in ("history_items", "history_attachments"):
             db.execute(f"ALTER TABLE {table} RENAME TO old_{table}")
     else:
         _initialize_v5(db)
-    db.execute("""CREATE TABLE history_items (
+    db.execute("""CREATE TABLE IF NOT EXISTS history_items (
         flow_id INTEGER NOT NULL, attempt_id INTEGER NOT NULL, seq INTEGER NOT NULL,
         source_key TEXT NOT NULL, item TEXT NOT NULL,
         PRIMARY KEY(flow_id, attempt_id, seq), UNIQUE(flow_id, attempt_id, source_key))""")
-    db.execute("""CREATE TABLE history_attachments (
+    db.execute("""CREATE TABLE IF NOT EXISTS history_attachments (
         flow_id INTEGER NOT NULL, attempt_id INTEGER NOT NULL, seq INTEGER NOT NULL,
         position INTEGER NOT NULL, name TEXT NOT NULL, media_type TEXT NOT NULL, handle TEXT NOT NULL, link TEXT NOT NULL,
         PRIMARY KEY(flow_id, attempt_id, seq, position),
         FOREIGN KEY(flow_id, attempt_id, seq) REFERENCES history_items ON DELETE CASCADE)""")
-    db.execute("CREATE INDEX history_sessions ON kv(value) WHERE key GLOB 'attempt/*'")
-    db.execute("""CREATE VIEW session_items AS SELECT value AS session_id, i.* FROM kv JOIN history_items i
-        ON flow_id=json_extract(substr(key,9),'$[0]') AND attempt_id=json_extract(substr(key,9),'$[1]')
-        WHERE key GLOB 'attempt/*'""")
+    db.execute("CREATE INDEX history_items_attempt_seq ON history_items(attempt_id,seq)")
+    if version in (6, 7):
+        db.execute("DELETE FROM kv WHERE key GLOB 'history/recorded/*'")
     if version == 6:
-        # A conflicting attempt must roll back the migration instead of mixing two sessions.
-        db.execute("""INSERT INTO kv SELECT DISTINCT 'attempt/'||json_array(flow_id,attempt_id), session_id
-                      FROM old_history_items""")
+        if db.execute("SELECT 1 FROM old_history_items GROUP BY flow_id,attempt_id "
+                      "HAVING count(DISTINCT session_id)>1 LIMIT 1").fetchone():
+            raise ExecutionStateError("conflicting history attempt")
         db.execute("INSERT INTO history_items SELECT flow_id,attempt_id,seq,source_key,item FROM old_history_items")
         db.execute("""INSERT INTO history_attachments SELECT flow_id,attempt_id,seq,position,name,media_type,handle,link
                       FROM old_history_attachments LEFT JOIN old_history_items USING(session_id,seq)""")
         db.execute("DROP TABLE old_history_attachments")
         db.execute("DROP TABLE old_history_items")
-    db.execute("PRAGMA user_version=7")
+    db.execute("PRAGMA user_version=8")
 
 
 WORKER_ID = "worker/id"
@@ -175,7 +178,7 @@ def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
     with closing(sqlite3.connect(path)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
-        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 7
+        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 8
         db.execute("BEGIN IMMEDIATE" if initialize or write else "BEGIN")
         if initialize:
             _initialize(db)
