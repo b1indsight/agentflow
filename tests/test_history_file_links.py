@@ -29,7 +29,8 @@ from app.worker.agents.recording import HistoryRecovery
 from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import transaction
-from tests.test_conversation_history import AMP_SESSION, SESSION, message, rollout
+from tests.flow_fixtures import PNG_IMAGE
+from tests.test_conversation_history import AMP_SESSION, SESSION, message, response_item, rollout
 from tests.test_file_links import connected_files
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
@@ -493,16 +494,90 @@ async def test_absolute_checkout_link_requires_original_session(worker, tmp_path
 _BINDING = WorkspaceBinding(workspace="a" * 32, generation=1, repository="owner/repo", flow_id=42)
 
 
+async def test_live_and_recovered_history_share_visibility_and_redaction(worker, tmp_path):
+    secrets = ("turn-secret",)
+    converter = CodexHistoryConverter(secrets)
+    store = worker.history_store
+    items = [
+        {"type": "agentMessage", "phase": "analysis", "text": "private"},
+        {"type": "userMessage", "content": [{"type": "inputText", "text": "run turn-secret"}]},
+        {"type": "commandExecution", "id": "cmd", "command": "echo turn-secret", "aggregatedOutput": "turn-secret"},
+    ]
+    async with store.recording(SESSION, _BINDING, 1, new=True) as writer:
+        for item in items:
+            await writer.append(converter.convert(SESSION, {
+                "method": "item/completed", "params": {"threadId": SESSION, "turnId": "t", "item": item},
+            }))
+        await writer.append(converter.convert(SESSION, {
+            "method": "turn/completed", "params": {"threadId": SESSION, "turn": {"id": "t", "items": items}},
+        }))
+
+    def exported():
+        return [HistoryItem.model_validate_json(line).model_dump(exclude={"id"}) for line in store.export_jsonl(SESSION)]
+
+    live = exported()
+    assert [(row["kind"], row["call_id"]) for row in live] == [
+        ("message", None), ("tool_call", "cmd"), ("tool_result", "cmd"),
+    ]
+    assert live[0]["content"]["text"] == "run [REDACTED]"
+    assert "turn-secret" not in json.dumps(live)
+    path = rollout(tmp_path / "codex", [
+        response_item("message", phase="analysis", role="assistant", content=[{"type": "output_text", "text": "private"}]),
+        message("user", "run turn-secret"),
+        response_item("function_call", call_id="cmd", name="commandExecution",
+                      arguments=json.dumps({"command": "echo turn-secret", "cwd": None})),
+        response_item("function_call_output", call_id="cmd", output="turn-secret"),
+    ])
+    history = CodexHistory(CodexRollouts(), secrets=secrets)
+    await HistoryRecovery(store, history).recover(SESSION, path, [(_BINDING, 1, None)])
+    assert exported() == live
+
+
+@pytest.mark.parametrize("recover", [False, True])
+async def test_tool_image_follows_redacted_text_in_stored_history(server_runtime, tmp_path, monkeypatch, recover):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    root, _ = managed_seed(tmp_path)
+    encoded = PNG_IMAGE.split(",", 1)[1]
+    secrets = ("turn-secret",)
+    async with connected_files(server_runtime, root) as (worker, _, http, _frames):
+        store = worker.history_store
+        binding = await acquire(worker.workspaces, 42)
+        if recover:
+            path = rollout(tmp_path / "codex", [
+                response_item("function_call_output", call_id="cmd", output=[
+                    {"type": "output_text", "text": "see turn-secret"},
+                    {"type": "input_image", "image_url": PNG_IMAGE},
+                ]),
+            ])
+            history = CodexHistory(CodexRollouts(), secrets=secrets)
+            await HistoryRecovery(store, history).recover(SESSION, path, [(binding, 1, None)])
+        else:
+            item = {"type": "mcpToolCall", "id": "cmd", "tool": "render", "result": {"content": [
+                {"type": "text", "text": "see turn-secret"},
+                {"type": "image", "mimeType": "image/png", "data": encoded},
+            ]}}
+            event = {"method": "item/completed", "params": {"threadId": SESSION, "turnId": "t", "item": item}}
+            async with store.recording(SESSION, binding, 1, new=True) as writer:
+                await writer.append(CodexHistoryConverter(secrets).convert(SESSION, event))
+        exported = b"".join(store.export_jsonl(SESSION))
+        assert b"turn-secret" not in exported and encoded.encode() not in exported
+        page = await worker.read_history(HistoryQuery(session_id=SESSION))
+        text, link = page.items[-1].content.text.splitlines()
+        assert text == "see [REDACTED]"
+        assert link.startswith("/api/files/")
+        assert (await http.get(link.split("#")[0])).content == base64.b64decode(encoded)
+
+
 async def test_recorded_page_fits_imported_id_without_rewriting_history(worker, tmp_path):
     # The public ID is longer than the compact imported key.
     managed_seed(tmp_path)
     path = rollout(tmp_path / "codex", [message("assistant", "x" * MAX_PAGE), message("assistant", "next")])
-    converter = CodexHistoryConverter(CodexHistory(CodexRollouts()))
+    history = CodexHistory(CodexRollouts())
     store = worker.history_store
     old_cursor = (await worker.read_history(HistoryQuery(session_id=SESSION, limit=1))).next_cursor
     native = await worker.read_history(HistoryQuery(session_id=SESSION))
     binding = await acquire(worker.workspaces, 42)
-    recovery = HistoryRecovery(worker.history_store, converter)
+    recovery = HistoryRecovery(worker.history_store, history)
     await recovery.recover(SESSION, path, [(binding, 1, None)])
     before = list(store.export_jsonl(SESSION))
     # A cursor from before activation must never archive resumed turns under native IDs.

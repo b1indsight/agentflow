@@ -33,7 +33,7 @@ from app.worker.state.history import import_offset, settle_history
 from app.worker.workspace.credentials import credential_values, redact_agent_text
 
 if TYPE_CHECKING:
-    from app.worker.agents.codex.converter import CodexHistoryConverter
+    from app.worker.agents.codex.history import CodexHistory
 
 
 def recorded_page(
@@ -89,7 +89,7 @@ class HistoryRecovery:
     """Rebuild one session from one trusted rollout, including all original assignments."""
 
     store: HistoryStore
-    converter: "CodexHistoryConverter"
+    history: "CodexHistory"
 
     async def recover(
         self, session_id: str, rollout: Path, ownership: Sequence[tuple[WorkspaceBinding, int, int | None]],
@@ -105,7 +105,7 @@ class HistoryRecovery:
 
         async def batches() -> AsyncIterator[RecoveryBatch]:
             # The last unbounded run forces the native reader to verify EOF.
-            stream = self.converter.convert(session_id, rollout)
+            stream = self.history.from_file(session_id, rollout)
             for binding, attempt_id, count in owners:
                 items = islice(stream, count)
                 consumed = 0

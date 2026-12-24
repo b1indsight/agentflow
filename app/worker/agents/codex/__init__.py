@@ -177,7 +177,7 @@ class CodexAgent(CliCodingAgent):
                 raise
 
             async def consume() -> None:
-                converter = CodexHistoryConverter(self._history, secrets)
+                converter = CodexHistoryConverter(secrets)
                 try:
                     while event := await queue.get():
                         # Coalesce ready notifications without delaying an isolated message.

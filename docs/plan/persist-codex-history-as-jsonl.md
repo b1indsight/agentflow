@@ -2,7 +2,7 @@
 
 ## 目标
 
-Codex 执行期间，Worker 将已完成的历史条目转换成现有 [HistoryItem](../../app/contracts/conversation.py#L74)，把正文、本地附件引用和 Flow、Attempt 归属追加到 `worker.sqlite3`。写入、执行收尾和离线导出均不请求控制端。只有在线读取需要展示附件时才登记文件，在返回副本中替换为公开链接。正常执行只追加。仅在显式修复时，允许以可信原生文件为准，完整替换指定会话的标准历史。普通附件直接引用工作区原件，内嵌图片和音频按工作区代次保存。原件被清理或原分配失效后，相关链接不可用。JSONL 按需导出，不维护第二份历史。同一转换接口也接受原生 rollout JSONL。Codex 的正常查询统一由 HistoryStore 提供数据，保留原生会话文件、续办、旧会话兼容和现有 Worker 协议。控制端在会话列表中区分历史缺失和 Worker 离线。会话查询用纯数据模型 `ConversationPage` 包装 Worker 返回的 `HistoryPage`，整页共用一份会话归属。
+Codex 执行期间，Worker 将已完成的历史条目转换成现有 [HistoryItem](../../app/contracts/conversation.py#L74)，把正文、本地附件引用和 Flow、Attempt 归属追加到 `worker.sqlite3`。写入、执行收尾和离线导出均不请求控制端。只有在线读取需要展示附件时才登记文件，在返回副本中替换为公开链接。正常执行只追加。仅在显式修复时，允许以可信原生文件为准，完整替换指定会话的标准历史。普通附件直接引用工作区原件，内嵌图片和音频按工作区代次保存。原件被清理或原分配失效后，相关链接不可用。JSONL 按需导出，不维护第二份历史。实时转换器只处理 stdout 通知，恢复服务直接读取原生 rollout JSONL。Codex 的正常查询统一由 HistoryStore 提供数据，保留原生会话文件、续办、旧会话兼容和现有 Worker 协议。控制端在会话列表中区分历史缺失和 Worker 离线。会话查询用纯数据模型 `ConversationPage` 包装 Worker 返回的 `HistoryPage`，整页共用一份会话归属。
 
 ## 方案
 
@@ -103,9 +103,13 @@ assert list(store.export_jsonl(sid)) == before
 
 ```python
 class CodexHistoryConverter:
-    def convert(self, session_id: str, source: Mapping[str, object] | Path) -> Iterator[HistoryItem]: ...
+    def convert(self, session_id: str, source: Mapping[str, object]) -> Iterator[HistoryItem]: ...
+
+class CodexHistory:
+    def from_file(self, session_id: str, path: Path) -> Iterator[HistoryItem]: ...
 
 class HistoryRecovery:
+    def __init__(self, store: HistoryStore, history: CodexHistory) -> None: ...
     async def recover(self, session_id: str, rollout: Path, ownership: Sequence[tuple[WorkspaceBinding, int, int | None]]) -> None: ...
 
 class HistoryStore:
@@ -123,7 +127,7 @@ class HistoryStore:
 3. [文件服务](../../app/worker/transfer.py#L307) 负责历史句柄，沿用[控制台链接权限](../../app/controler/workers/files.py#L82)。本地文件登记和下载都通过[工作区管理器](../../app/worker/workspace/workspaces.py#L375)核对原始 Flow、仓库、槽位和代次，持锁完成访问。分配失效后返回 `file_not_found`，不回退到按路径寻找当前文件。
 
    - 普通附件只登记相对路径、设备号和 inode，不复制文件。遵守现有路径、类型和大小限制，复用[工作区读取与访问登记](../../app/worker/transfer.py#L256)。原地修改后读到当前内容，文件删除或身份不匹配时拒绝读取。
-   - [内嵌媒体](../../app/worker/agents/codex/history.py#L122)经校验后存入按槽位和代次隔离的 Worker 私有目录，仅同代按内容去重。禁止通过正文路径直接登记该目录。控制端已有上传引用沿用原有生命周期。
+   - [内嵌媒体](../../app/worker/agents/codex/converter.py)经校验后存入按槽位和代次隔离的 Worker 私有目录，仅同代按内容去重。禁止通过正文路径直接登记该目录。控制端已有上传引用沿用原有生命周期。
    - [工作区换代](../../app/worker/workspace/workspaces.py#L453)负责清理旧代次媒体，独立于工作区产物的预算阈值。即使清理中断，旧绑定也不能访问文件。恢复清理时只处理已失效代次。保留历史正文和链接文本，下载失败不修改已提交的历史。跨仓交付的 `shared` 快照和 `received` 副本沿用原有规则。
 
 4. [Worker 状态层](../../app/worker/state/database.py#L127) 迁移已有数据库，保留执行状态和旧文件句柄。条目与附件引用保存在下列表中，二进制内容留在文件系统。

@@ -167,9 +167,8 @@ uv run pytest -q -rs tests/test_conversation_proxy.py tests/test_conversation_e2
 
 ```python
 store = worker.history_store
-history = CodexHistory(CodexRollouts())
-converter = CodexHistoryConverter(history, secrets)
-recovery = HistoryRecovery(store, converter)
+history = CodexHistory(CodexRollouts(), secrets=secrets)
+recovery = HistoryRecovery(store, history)
 owners = [(assignment.binding, assignment.task.attempt_id, None)]
 await recovery.recover(session_id, rollout_path, owners)
 ```
