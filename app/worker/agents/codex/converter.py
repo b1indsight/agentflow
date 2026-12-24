@@ -1,4 +1,4 @@
-"""Convert completed App Server events and share display rules with the rollout reader."""
+"""Convert completed App Server events and recovered rollout records to HistoryItem."""
 
 import base64
 import hashlib
@@ -11,12 +11,13 @@ from collections import Counter
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Literal
+from typing import Any
 
 from app.contracts.conversation import (
     MAX_HISTORY_TIMESTAMP,
     MAX_HISTORY_TOOL_FIELD,
     ConversationContent,
+    ConversationFailure,
     HistoryItem,
     HistoryQuery,
 )
@@ -24,6 +25,7 @@ from app.contracts.files import MAX_FILE_BASE64, MAX_FILE_BYTES, FileFailure
 from app.contracts.input_images import decode_image
 from app.worker.agents.history_file import (
     MASKED,
+    MAX_LINE,
     MAX_LOCAL_FILES,
     LocalFileItem,
     fit_history_item,
@@ -32,10 +34,8 @@ from app.worker.agents.history_file import (
     tool_summary,
     unsafe_call_id,
 )
-from app.worker.transfer import InlineMedia, save_history_file
+from app.worker.transfer import InlineMedia
 from app.worker.workspace.credentials import credential_values, redact_agent_text
-
-type MediaTarget = Path | Literal["inline"] | None
 
 _IGNORED_RESPONSE_ITEMS = (
     "reasoning",
@@ -145,8 +145,8 @@ def _decode_audio(url: str) -> tuple[str, bytes]:
     return "mp3", data
 
 
-def _media(target: Path | Literal["inline"], url: str, selected: dict[str, Path | InlineMedia]) -> Path | InlineMedia | None:
-    """Defer persistent media until registration. Native console queries still use their local cache."""
+def _media(url: str, selected: dict[str, Path | InlineMedia]) -> Path | InlineMedia | None:
+    """Keep media in memory until the attempt registers it."""
     if len(url) > len("data:image/jpeg;base64,") + MAX_FILE_BASE64:
         return None
     try:
@@ -156,12 +156,7 @@ def _media(target: Path | Literal["inline"], url: str, selected: dict[str, Path 
             return selected[name]
         if len(selected) >= MAX_LOCAL_FILES:
             return None
-        media = InlineMedia(name, data)
-        if target == "inline":
-            selected[name] = media
-        else:
-            save_history_file(target.parent, target, media)
-            selected[name] = target / name
+        selected[name] = InlineMedia(name, data)
         return selected[name]
     except (FileFailure, ValueError, OSError, wave.Error, EOFError, RuntimeError):
         return None  # Preserve the media placeholder and the rest of the conversation.
@@ -193,19 +188,16 @@ def visible_message(role: object, blocks: list, *, live: bool = False) -> bool:
 
 def generated_image(data: str) -> tuple[str, dict[tuple[int, int], Path | InlineMedia]]:
     text = "[image]"
-    image = _media("inline", "data:image/png;base64," + data, {})
+    image = _media("data:image/png;base64," + data, {})
     return text, {(0, len(text)): image} if image else {}
 
 
 def redact_blocks(
     blocks: list, secrets: tuple[str, ...], *, live: bool = False, role: str = "tool",
-    media: MediaTarget,
 ) -> tuple[str, dict[tuple[int, int], Path | InlineMedia]]:
     """Redact text before computing media spans. Composer uploads already have controller links."""
     if live:
         blocks = [block for block in blocks if isinstance(block, dict)]
-    if media is None:
-        return redact_text(_content_blocks(blocks, live=live), secrets), {}
     images = role == "tool" or role == "user" and not re.search(
         r"^image:[a-f0-9]{64}$", _content_blocks(blocks, live=live), re.MULTILINE,
     )
@@ -215,7 +207,7 @@ def redact_blocks(
     start = position = 0
     for i, block in enumerate(blocks):
         url = _media_url(block, images=images, live=live)
-        if not url or (path := _media(media, url, selected)) is None:
+        if not url or (path := _media(url, selected)) is None:
             continue
         if start < i:
             body = _content_blocks(blocks[start:i], live=live)
@@ -232,16 +224,88 @@ def redact_blocks(
     return "\n".join(parts), spans
 
 
+def _call_id(payload: dict) -> str | None:
+    for key in ("call_id", "id"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
+def _tool_name(entry: object) -> str | None:
+    if isinstance(entry, str) and entry:
+        return entry
+    if isinstance(entry, dict):
+        if isinstance(entry.get("name"), str) and entry["name"]:
+            return entry["name"]
+        function = entry.get("function")
+        if isinstance(function, dict) and isinstance(function.get("name"), str) and function["name"]:
+            return function["name"]
+    return None
+
+
+def _compaction(row: dict) -> str:
+    # Only counters are public; a checkpoint may contain the entire private context.
+    payload = row.get("payload", {})
+    record = payload.get("latest_token_usage_record")
+    usage = record.get("usage") if isinstance(record, dict) else None
+    body = "Codex 已压缩上下文。"
+    before = row.get("before")
+    after = row.get("after")
+    if before is not None or after is not None:
+        left = f"{before:,}" if before is not None else "未知"
+        right = f"{after:,}" if after is not None else "未知"
+        body += f"上下文估算：{left} → {right} tokens"
+        if before and after is not None and after != before:
+            direction = "减少" if after < before else "增加"
+            body += f"（{direction} {abs(after - before) / before:.1%}）"
+        body += "。"
+    if isinstance(usage, dict):
+        counts = [f"{label} {value:,}" for key, label in (
+            ("input_tokens", "输入"), ("output_tokens", "输出"), ("total_tokens", "合计"),
+        ) if type(value := usage.get(key)) is int and value >= 0]
+        if counts:
+            matched = payload.get("compaction_response_id") and payload["compaction_response_id"] == record.get("response_id")
+            body += ("本次压缩调用：" if matched else "最近一次用量：") + " · ".join(counts) + " tokens。"
+    return body
+
+
 class CodexHistoryConverter:
-    """Convert stdout notifications for a single Codex turn."""
+    """Convert live and imported Codex events with the same display rules."""
 
     def __init__(self, secrets: tuple[str, ...] = ()):
         self._secrets = secrets
         self.occurrences: Counter[str] = Counter()
 
-    def convert(self, session_id: str, source: Mapping[str, object]) -> Iterator[HistoryItem]:
-        """Yield finished items only. Match ID-less items by value and occurrence within each stream."""
+    def convert(self, session_id: str, source: Mapping[str, object], *,
+                offset: int | None = None) -> Iterator[HistoryItem]:
+        """An offset identifies an imported record. Live events use the turn and item IDs."""
         HistoryQuery(session_id=session_id)
+        secrets = (*credential_values(os.environ), *self._secrets)
+        if offset is not None:
+            row = dict(source)
+            item_id = f"file:{offset}"
+            timestamp = redact_timestamp(row.get("timestamp"), secrets)
+            if row.get("type") == "compacted":
+                yield HistoryItem(id=item_id, timestamp=timestamp, role="system", kind="message",
+                                  content=ConversationContent(text=_compaction(row)))
+                return
+            item = row.get("payload") if row.get("type") == "response_item" else None
+            if not isinstance(item, dict):
+                yield masked_message(item_id, timestamp)
+                return
+            if not hidden(item):
+                try:
+                    for result in self._convert_item(item, item_id, timestamp, secrets):
+                        content = result.content
+                        if sum(len(field.encode()) for field in (content.text, content.name, content.arguments)
+                               if field) > MAX_LINE:
+                            raise ConversationFailure("history_limit")
+                        fit_history_item(result)
+                        yield result
+                except (AttributeError, KeyError, RecursionError, TypeError, ValueError):
+                    yield masked_message(item_id)
+            return
         params = source.get("params")
         if not isinstance(params, dict) or params.get("threadId") != session_id:
             return
@@ -260,7 +324,6 @@ class CodexHistoryConverter:
             return
         if not isinstance(turn_id, str) or not turn_id:
             return
-        secrets = (*credential_values(os.environ), *self._secrets)
         received_at = source.get("received_at") or datetime.now(UTC).isoformat()
         for item in entries:
             if not isinstance(item, dict) or hidden(item):
@@ -275,88 +338,142 @@ class CodexHistoryConverter:
                 key = json.dumps([turn_id, fingerprint, counts[fingerprint]])
             digest = hashlib.sha256(key.encode()).hexdigest()
             prefix = f"live:{digest}:"
-            timestamp = item.get("timestamp") or received_at
+            raw_timestamp = item.get("timestamp") or received_at
             completed = item.get("completedAtMs")
             if isinstance(completed, int) and 0 <= completed < 253402300800000:
                 instant = datetime.fromtimestamp(completed / 1000, UTC)
-                timestamp = instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                raw_timestamp = instant.isoformat(timespec="milliseconds").replace("+00:00", "Z")
             try:
-                timestamp = redact_timestamp(timestamp, secrets)
-                kind = item.get("type")
-                item_id = prefix + "0"
-                if kind in ("agentMessage", "plan"):
-                    if not isinstance(item.get("text"), str):
-                        yield masked_message(item_id, timestamp)
-                        continue
-                    row = HistoryItem(id=item_id, timestamp=timestamp, role="assistant", kind="message",
-                                      content=ConversationContent(text=redact_text(item["text"], secrets)))
-                elif kind == "userMessage":
-                    blocks = item.get("content")
-                    if not isinstance(blocks, list) or not visible_message("user", blocks, live=True):
-                        yield masked_message(item_id, timestamp)
-                        continue
-                    body, files = redact_blocks(blocks, secrets, live=True, role="user", media="inline")
-                    content = ConversationContent(text=body)
-                    if files:
-                        row = LocalFileItem(id=item_id, timestamp=timestamp, role="user", kind="message",
-                                            content=content, file_spans=files)
-                    else:
-                        row = HistoryItem(id=item_id, timestamp=timestamp, role="user", kind="message", content=content)
-                elif kind == "contextCompaction":
-                    row = HistoryItem(id=item_id, timestamp=timestamp, role="system", kind="message",
-                                      content=ConversationContent(text="Codex 已压缩上下文。"))
-                elif kind in _LIVE_TOOLS:
-                    call_id = item.get("id") or digest
-                    if not isinstance(call_id, str) or unsafe_call_id(call_id, secrets):
-                        yield tool_summary(item_id, timestamp, result=False)
-                        yield tool_summary(prefix + "1", timestamp, result=True)
-                        continue
-                    spans: dict[tuple[int, int], Path | InlineMedia] = {}
-                    args: object
-                    if kind == "commandExecution":
-                        args = {"command": item.get("command"), "cwd": item.get("cwd")}
-                        output = item.get("aggregatedOutput")
-                    elif kind == "fileChange":
-                        args = item.get("changes")
-                        output = item.get("status")
-                    elif kind in ("mcpToolCall", "dynamicToolCall"):
-                        args = item.get("arguments")
-                        result = item.get("result")
-                        output = result.get("content") if isinstance(result, dict) else item.get("contentItems")
-                        error = item.get("error")
-                        if isinstance(error, dict) and isinstance(error.get("message"), str):
-                            output = error["message"]
-                    elif kind == "imageGeneration" and isinstance(item.get("result"), str):
-                        args = {"revisedPrompt": item.get("revisedPrompt")}
-                        output, spans = generated_image(item["result"])
-                    else:
-                        args = {k: item[k] for k in ("query", "path", "revisedPrompt", "tool") if k in item}
-                        output = "[image]" if kind == "imageGeneration" else item.get("status")
-                    call = HistoryItem(
-                        id=item_id, timestamp=timestamp, role="assistant", kind="tool_call", call_id=call_id,
-                        content=ConversationContent(
-                            name=redact_tool_name(item.get("tool") or kind, secrets),
-                            arguments=redact_text(json.dumps(args, ensure_ascii=False), secrets),
-                        ),
-                    )
-                    fit_history_item(call)
-                    yield call
-                    if output is None:
-                        output = item.get("status", "")
-                    if isinstance(output, list):
-                        output, spans = redact_blocks(output, secrets, live=True, media="inline")
-                    elif not spans:
-                        output = redact_text(output, secrets)
-                    content = ConversationContent(text=output)
-                    if spans:
-                        row = LocalFileItem(id=prefix + "1", timestamp=timestamp, role="tool", kind="tool_result",
-                                            call_id=call_id, content=content, file_spans=spans)
-                    else:
-                        row = HistoryItem(id=prefix + "1", timestamp=timestamp, role="tool", kind="tool_result",
-                                          call_id=call_id, content=content)
-                else:
-                    row = masked_message(item_id, timestamp)
-                fit_history_item(row)
-                yield row
+                timestamp = redact_timestamp(raw_timestamp, secrets)
+                for result in self._convert_item(item, prefix + "0", timestamp, secrets, digest=digest):
+                    fit_history_item(result)
+                    yield result
             except (KeyError, TypeError, ValueError, RecursionError, OverflowError, OSError):
                 yield masked_message(prefix + "masked")
+
+    @staticmethod
+    def _convert_item(item: dict, item_id: str, timestamp: str | None, secrets: tuple[str, ...],
+                      *, digest: str | None = None) -> Iterator[HistoryItem]:
+        live = digest is not None
+        kind = item.get("type")
+        if kind in (("agentMessage", "plan", "userMessage") if live else ("message", "agent_message")):
+            role: Any = ("user" if kind == "userMessage" else "assistant") if live else item.get("role")
+            blocks = item.get("content")
+            if kind in ("agentMessage", "plan"):
+                blocks = [{"type": "text", "text": item.get("text")}]
+            if kind == "agent_message":
+                role = "assistant"
+                author, recipient = item.get("author"), item.get("recipient")
+                if isinstance(blocks, list) and isinstance(author, str) and author and isinstance(recipient, str) and recipient:
+                    blocks = [{"type": "output_text", "text": f"[{author} -> {recipient}]"}, *blocks]
+            if not isinstance(blocks, list) or not visible_message(role, blocks, live=live):
+                yield masked_message(item_id, timestamp)
+                return
+            body, files = redact_blocks(blocks, secrets, role=role, live=live)
+            content = ConversationContent(text=body)
+            if files:
+                yield LocalFileItem(id=item_id, timestamp=timestamp, role=role, kind="message",
+                                    content=content, file_spans=files)
+            else:
+                yield HistoryItem(id=item_id, timestamp=timestamp, role=role, kind="message", content=content)
+            return
+        if kind == "contextCompaction":
+            yield HistoryItem(id=item_id, timestamp=timestamp, role="system", kind="message",
+                              content=ConversationContent(text="Codex 已压缩上下文。"))
+            return
+
+        results = ("function_call_output", "custom_tool_call_output", "tool_search_output")
+        calls = ("function_call", "custom_tool_call", "local_shell_call", "web_search_call",
+                 "tool_search_call", "image_generation_call")
+        if kind not in (_LIVE_TOOLS if live else calls + results):
+            yield masked_message(item_id, timestamp)
+            return
+        call_id = (item.get("id") or digest) if live else _call_id(item)
+        result_id = item_id[:-1] + "1" if live else item_id
+        if (call_id is not None and not isinstance(call_id, str)) or unsafe_call_id(call_id, secrets):
+            if kind not in results:
+                yield tool_summary(item_id, timestamp, result=False)
+            if live or kind in results:
+                yield tool_summary(result_id, timestamp, result=True)
+            return
+        spans: dict[tuple[int, int], Path | InlineMedia] = {}
+        args: object = None
+        output: Any = item.get("output")
+        name = item.get("tool") or kind
+        if live:
+            if kind == "commandExecution":
+                args = {"command": item.get("command"), "cwd": item.get("cwd")}
+                output = item.get("aggregatedOutput")
+            elif kind == "fileChange":
+                args = item.get("changes")
+                output = item.get("status")
+            elif kind in ("mcpToolCall", "dynamicToolCall"):
+                args = item.get("arguments")
+                result = item.get("result")
+                output = result.get("content") if isinstance(result, dict) else item.get("contentItems")
+                error = item.get("error")
+                if isinstance(error, dict) and isinstance(error.get("message"), str):
+                    output = error["message"]
+            elif kind == "imageGeneration" and isinstance(item.get("result"), str):
+                args = {"revisedPrompt": item.get("revisedPrompt")}
+                output, spans = generated_image(item["result"])
+            else:
+                args = {k: item[k] for k in ("query", "path", "revisedPrompt", "tool") if k in item}
+                output = "[image]" if kind == "imageGeneration" else item.get("status")
+        elif kind in ("function_call", "custom_tool_call"):
+            if not isinstance(item.get("call_id"), str):
+                raise TypeError("invalid call id")
+            name = item["name"]
+            args = item["arguments" if kind == "function_call" else "input"]
+            if not isinstance(args, str):
+                raise TypeError("invalid arguments")
+        elif kind in ("local_shell_call", "web_search_call"):
+            name = kind.removesuffix("_call")
+            args = item.get("action")
+            if isinstance(args, dict):
+                args = {key: value for key, value in args.items() if value is not None}
+                if isinstance(args.get("env"), dict):
+                    args["env"] = dict.fromkeys(args["env"], "[REDACTED]")
+            elif args is None:
+                args = {"status": item["status"]} if kind == "web_search_call" and "status" in item else ""
+        elif kind == "tool_search_call":
+            name, args = "tool_search", item.get("arguments") or ""
+        elif kind == "tool_search_output":
+            tools = item.get("tools")
+            summary = {"status": item["status"]} if "status" in item else {}
+            if tools is not None:
+                summary["tools"] = [_tool_name(t) or t for t in tools] if isinstance(tools, list) else tools
+            output = json.dumps(summary, ensure_ascii=False) if summary else ""
+        elif kind == "image_generation_call":
+            name = "image_generation"
+            summary = {key: item[key] for key in ("status", "revised_prompt") if item.get(key)}
+            if item.get("result"):
+                summary["result"] = "[image]"
+                if isinstance(item["result"], str):
+                    _, spans = generated_image(item["result"])
+            args = summary or "[image]"
+        if kind not in results:
+            arguments = args if not live and isinstance(args, str) else json.dumps(args, ensure_ascii=False)
+            content = ConversationContent(name=redact_tool_name(name, secrets), arguments=redact_text(arguments, secrets))
+            if spans and not live:
+                content.text = "[image]"
+                yield LocalFileItem(id=item_id, timestamp=timestamp, role="assistant", kind="tool_call",
+                                    call_id=call_id, content=content, file_spans=spans)
+            else:
+                yield HistoryItem(id=item_id, timestamp=timestamp, role="assistant", kind="tool_call",
+                                  call_id=call_id, content=content)
+            if not live:
+                return
+        if output is None and live:
+            output = item.get("status", "")
+        if isinstance(output, list):
+            output, spans = redact_blocks(output, secrets, live=live)
+        elif not spans:
+            output = redact_text(output, secrets)
+        content = ConversationContent(text=output)
+        if spans:
+            yield LocalFileItem(id=result_id, timestamp=timestamp, role="tool", kind="tool_result",
+                                call_id=call_id, content=content, file_spans=spans)
+        else:
+            yield HistoryItem(id=result_id, timestamp=timestamp, role="tool", kind="tool_result",
+                              call_id=call_id, content=content)

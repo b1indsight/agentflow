@@ -16,6 +16,7 @@ from app.domain.models import CodingBackend, WorkspaceBinding
 class HistoryArguments(ProtocolModel):
     # Cursor semantics stay in HistoryQuery, yielding a query error, not a disconnect.
     session_id: SessionId
+    attempt_id: int | None = Field(default=None, gt=0)
     cursor: str | None = Field(default=None, min_length=1, max_length=1024)
     read_only: bool = False
     limit: int = Field(default=100, ge=1, le=500)

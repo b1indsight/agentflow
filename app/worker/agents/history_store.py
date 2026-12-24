@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import os
-from collections.abc import AsyncIterator, Awaitable, Iterable, Iterator, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Generator, Iterable, Sequence
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
@@ -20,6 +20,7 @@ from loguru import logger
 from app.contracts.conversation import Attachment, ConversationFailure, HistoryItem
 from app.contracts.files import FileFailure
 from app.domain.models import SessionBusy, WorkspaceBinding
+from app.worker.agents.amp import AmpAttachment
 from app.worker.agents.history_links import link_record
 from app.worker.state.database import transaction
 from app.worker.transfer import InlineMedia, WorkerFileService
@@ -85,22 +86,19 @@ class HistoryStore:
                 self._failed = True
                 logger.error("Stopped recording history for attempt {} ({})", attempt_id, type(error).__name__)
 
-    async def register_files(self, path: Path) -> str:
+    async def register_files(self, path: Path | InlineMedia | AmpAttachment) -> str:
         """Validate a file in this attempt's workspace and return its private handle."""
-        if self._attempt is None or not isinstance(path, Path):
+        if self._attempt is None:
+            raise FileFailure("file_not_found")
+        if isinstance(path, AmpAttachment):
+            return await self.files.register(path.model_dump(mode="json"), "amp")
+        if not isinstance(path, (Path, InlineMedia)):
             raise FileFailure("file_not_found")
         return await self.files.register_history(path, self._attempt[0])
 
     async def _link_batch(self, items: Sequence[HistoryItem]) -> list[tuple[HistoryItem, list[Attachment]]]:
-        if self._attempt is None:
-            raise RuntimeError("history writer unavailable")
-        binding, _ = self._attempt
-
-        async def register(source: Path | InlineMedia) -> str:
-            return await self.files.register_history(source, binding)
-
         deadline = asyncio.get_running_loop().time() + 10
-        return [await link_record(item, register, deadline=deadline) for item in items]
+        return [await link_record(item, self.register_files, deadline=deadline) for item in items]
 
     def _pending(self, flow_id: int, attempt_id: int, items: list[HistoryItem]) -> list[HistoryItem]:
         """Avoid publishing files again for already committed events, including turn summaries."""
@@ -125,19 +123,38 @@ class HistoryStore:
                               (flow_id, attempt_id, after_seq, limit))
             return [(seq, HistoryItem.model_validate_json(raw)) for seq, raw in rows]
 
-    def export_jsonl(self, attempt_id: int) -> Iterator[bytes]:
-        """Snapshot one attempt without holding the worker database open across yields."""
+    def export_jsonl(
+        self, attempt_id: int, *, offset: int = 0, limit: int = -1,
+        attachments: dict[str, list[Attachment]] | None = None,
+    ) -> Generator[bytes]:
+        """Export a snapshot. Online readers request a slice and its private handles."""
         if type(attempt_id) is not int or attempt_id <= 0:
             raise ValueError("invalid history attempt")
-        with TemporaryFile() as snapshot:
+        # A console page is consumed synchronously. Offline exports can pause between yields.
+        with TemporaryFile() if limit < 0 else nullcontext() as snapshot:
             with transaction(self.root) as db:
-                if db.execute("SELECT 1 FROM history_items WHERE attempt_id=? GROUP BY flow_id LIMIT 1 OFFSET 1",
-                              (attempt_id,)).fetchone():
+                count, flows = db.execute("SELECT count(*),count(DISTINCT flow_id) FROM history_items "
+                                          "WHERE attempt_id=?", (attempt_id,)).fetchone()
+                if flows > 1:
                     raise ConversationFailure("history_unavailable")
-                rows = db.execute("SELECT item FROM history_items WHERE attempt_id=? ORDER BY seq", (attempt_id,))
-                snapshot.writelines(raw.encode() + b"\n" for raw, in rows)
-            snapshot.seek(0)
-            yield from snapshot
+                if offset > count:
+                    raise ConversationFailure("cursor_invalid")
+                rows = db.execute("SELECT flow_id,seq,source_key,item FROM history_items WHERE attempt_id=? "
+                                  "ORDER BY seq LIMIT ? OFFSET ?", (attempt_id, limit, offset))
+                for flow_id, seq, key, raw in rows:
+                    if attachments is not None:
+                        refs = db.execute("SELECT handle,name,media_type,link FROM history_attachments "
+                                          "WHERE flow_id=? AND attempt_id=? AND seq=? ORDER BY position",
+                                          (flow_id, attempt_id, seq))
+                        attachments[key] = [Attachment(*ref) for ref in refs]
+                    line = raw.encode() + b"\n"
+                    if snapshot is None:
+                        yield line
+                    else:
+                        snapshot.write(line)
+            if snapshot is not None:
+                snapshot.seek(0)
+                yield from snapshot
 
 
 @dataclass(frozen=True)

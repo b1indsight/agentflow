@@ -1,31 +1,44 @@
-"""Codex coding execution via App Server and read-only native rollout history."""
+"""Codex execution via App Server and attempt history from SQLite."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import os
+import sqlite3
 import tempfile
 from collections.abc import Mapping
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from pathlib import Path
 
 from loguru import logger
 
 from app.contracts.catalog import CatalogModel
-from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
-from app.contracts.files import FileFailure
+from app.contracts.conversation import (
+    Attachment,
+    ConversationFailure,
+    HistoryItem,
+    HistoryPage,
+    HistoryQuery,
+)
 from app.contracts.protocol.execution import AgentUsage
 from app.contracts.protocol.tools import FORK_TIMEOUT_SECONDS, flow_tool_names
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.agents.base import AgentPrompt, CliCodingAgent, cli_prompt, mcp_endpoint
 from app.worker.agents.codex.app_server import run_app_server
+from app.worker.agents.codex.converter import redact_text, redact_timestamp, redact_tool_name
 from app.worker.agents.codex.history import CodexHistory
 from app.worker.agents.codex.rollout import CodexRollouts
 from app.worker.agents.codex.usage import read_usage
+from app.worker.agents.history_file import (
+    MAX_PAGE,
+    HistoryPageBuilder,
+    tool_summary,
+    unsafe_call_id,
+)
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import read_model_catalog
 from app.worker.permissions import FULL_ACCESS, PermissionProfile
-from app.worker.transfer import WorkerFileService, resolve_session_file
 from app.worker.workspace.credentials import (
     agent_environment,
     credential_values,
@@ -78,14 +91,14 @@ class CodexAgent(CliCodingAgent):
 
     def __init__(self, *, trusted_host: bool = False, timeout: float = 1200.0,
                  max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS,
-                 history_files: Path | None = None, history_store: HistoryStore | None = None):
+                 history_store: HistoryStore | None = None):
         super().__init__(
             trusted_host=trusted_host, timeout=timeout,
             max_output_bytes=max_output_bytes, permissions=permissions,
         )
         self._history_store = history_store
         self._rollouts = CodexRollouts()
-        self._history = CodexHistory(self._rollouts, history_files=history_files)
+        self._history = CodexHistory(self._rollouts)
 
     async def discover_models(self) -> list[CatalogModel]:
         def parse(row: dict) -> CatalogModel | None:
@@ -105,21 +118,47 @@ class CodexAgent(CliCodingAgent):
             return await asyncio.to_thread(read_usage, self._rollouts, session_id)
 
     def read_history(self, query: HistoryQuery) -> HistoryPage:
-        return self._history.query(query)
-
-    async def register_file(
-        self, source: Path | str, files: WorkerFileService, *, session_id: str | None = None,
-    ) -> str:
-        """Resolve relative links against the Codex session before registering the file identity."""
-        if session_id is not None and isinstance(source, Path):
-            try:
-                root = await asyncio.to_thread(self._history.working_directory, session_id)
-            except FileNotFoundError:
-                raise FileFailure("file_not_found") from None
-            except (ConversationFailure, OSError, ValueError, RuntimeError):
-                raise FileFailure("file_unreadable") from None
-            source = await asyncio.to_thread(resolve_session_file, root, source)
-        return await super().register_file(source, files)
+        if not self._history_store or not query.attempt_id:
+            return HistoryPage(session_id=query.session_id, status="not_found")
+        offset, identity = query.position
+        source = f"attempt:{query.attempt_id}"
+        if identity is not None and identity != source:
+            raise ConversationFailure("cursor_invalid")
+        secrets = credential_values(os.environ)
+        page = HistoryPageBuilder(query, MAX_PAGE)
+        refs: dict[str, list[Attachment]] = {}
+        try:
+            rows = self._history_store.export_jsonl(query.attempt_id, offset=offset, limit=query.limit + 1,
+                                                    attachments=None if query.read_only else refs)
+            with closing(rows):
+                for raw in rows:
+                    if page.at_limit:
+                        return page.finish(offset, source, has_more=True)
+                    item = HistoryItem.model_validate_json(raw)
+                    saved = refs.get(item.id, [])
+                    item.id = f"{query.session_id}:recorded:{offset + 1}"
+                    item.timestamp = redact_timestamp(item.timestamp, secrets)
+                    if unsafe_call_id(item.call_id, secrets):
+                        item = tool_summary(item.id, item.timestamp, result=item.kind == "tool_result")
+                    else:
+                        content = item.content
+                        content.text = redact_text(content.text, secrets)
+                        if content.name:
+                            content.name = redact_tool_name(content.name, secrets)
+                        if content.arguments:
+                            content.arguments = redact_text(content.arguments, secrets)
+                        item._attachments = [Attachment(ref.handle, redact_text(ref.name, secrets), ref.media_type, ref.link)
+                                             for ref in saved if ref.link in content.text]
+                    if not page.try_append(item):
+                        if offset == query.position[0]:
+                            raise ConversationFailure("history_limit")
+                        return page.finish(offset, source, has_more=True)
+                    offset += 1
+        except (OSError, ValueError, TypeError, OverflowError, sqlite3.Error) as error:
+            raise ConversationFailure("history_unreadable") from error
+        if not offset and identity is None:
+            return HistoryPage(session_id=query.session_id, status="not_found")
+        return page.finish(offset, source, has_more=False)
 
     async def _resume_settings(
         self, session_id: str, model: str | None, effort: str | None,

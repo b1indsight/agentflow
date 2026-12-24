@@ -2,7 +2,7 @@
 
 ## 目标
 
-Worker 按 Flow 和 Attempt 保存 Codex 完成事件，按 Attempt 导出 JSONL。控制台和只读会话查询直接读取原生文件。原生文件缺失时不回退到 SQLite。存储结构和恢复约束见[存储说明](../architecture/worker-storage.md#codex-的标准历史)。
+Worker 按 Flow 和 Attempt 保存 Codex 完成事件，按 Attempt 导出 JSONL。控制台和只读会话查询按 Attempt 从 SQLite 读取。原生文件仅用于显式恢复历史。存储结构和恢复约束见[存储说明](../architecture/worker-storage.md#codex-的标准历史)。
 
 ## 方案
 
@@ -46,7 +46,7 @@ assert next(store.export_jsonl(101)) == first
 - 独立验证换代场景。保留报告，让另一个 Flow 接管原槽位，在相同路径放入新报告。旧链接返回 404，即使原文件仍在也不可下载。导入旧 rollout 时仍可记录正文，不能登记新工作区的同名文件。仅替换文件身份时，旧链接也不能返回替换后的内容。
 - 同一代次中两条消息使用同一张内嵌图片，另有一段音频。只保存两个媒体文件，三处引用保留名称、类型和顺序。重启 Worker 后原分配仍有效时可下载。同代续办不清理媒体。换代后旧媒体链接立即失效，清理旧代次目录时不影响新代次的同内容媒体。导出和 SQLite 分页不读取附件字节，不包含内嵌媒体的 Base64。
 - 重放同一完成事件或重新导入同一份文件，已提交的条目和引用均不增加。模拟批次写入失败，该批条目和关联一起回滚，既有历史和执行结果不变。
-- 本地校验失败保留已脱敏正文和原引用。外部 URL、代码示例、工具参数和结果里的路径不触发额外文件授权。原生在线读取遇到半行留待下次读取。完整重建遇到半行则失败，旧数据保持不变。
+- 本地校验失败保留已脱敏正文和原引用。外部 URL、代码示例、工具参数和结果里的路径不触发额外文件授权。完整重建遇到半行则失败，旧数据保持不变。
 
 #### 会话查询验收
 
@@ -64,13 +64,13 @@ assert page.history.items[0].content.text == "Follow-up"
 assert page.model_dump(mode="json") == third.json()
 ```
 
-仅选取条目 ID 导出时，每条记录只含 `id`。验证控制台跨页归档的归属和顺序不变。对比可读但没有记录的会话和无法读取的旧会话，前者返回 `history.items=[]`，后者返回 `history=null` 并保留缺口和下一会话游标。
+仅选取条目 ID 导出时，每条记录只含 `id`。验证控制台跨页归档的归属和顺序不变。没有 SQLite 记录的旧会话返回 `history=null` 并保留缺口和下一会话游标。
 
 ### 跨模块接口与行为
 
 ```python
 class CodexHistoryConverter:
-    def convert(self, session_id: str, source: Mapping[str, object]) -> Iterator[HistoryItem]: ...
+    def convert(self, session_id: str, source: Mapping[str, object], *, offset: int | None = None) -> Iterator[HistoryItem]: ...
 
 class CodexHistory:
     def from_file(self, path: Path) -> Iterator[HistoryItem]: ...
@@ -84,7 +84,8 @@ class HistoryStore:
     async def append(self, items: Iterable[HistoryItem]) -> None: ...
     def page_attempt(self, flow_id: int, attempt_id: int,
                      after_seq: int, limit: int) -> list[tuple[int, HistoryItem]]: ...
-    def export_jsonl(self, attempt_id: int) -> Iterator[bytes]: ...
+    def export_jsonl(self, attempt_id: int, *, offset: int = 0, limit: int = -1,
+                     attachments: dict[str, list[Attachment]] | None = None) -> Iterator[bytes]: ...
 ```
 
 ### 控制端会话页

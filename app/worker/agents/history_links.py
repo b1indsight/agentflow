@@ -286,6 +286,34 @@ def _replace(item: HistoryItem, spans: _Spans, links: dict[_Source, str], remain
     return remaining, list(dict.fromkeys(reversed(applied)))
 
 
+async def publish_attachments(
+    page: HistoryPage, publish: Callable[[str], Awaitable[str]], deadline: float,
+) -> HistoryPage:
+    """Publish only handles associated with the stored rows, never paths in their text."""
+    handles = dict.fromkeys(ref.handle for item in page.items for ref in item._attachments
+                            if _LOCAL_REF.fullmatch(ref.link))
+    links = await _resolve(list(handles)[:MAX_LOCAL_FILES], publish, deadline)
+    remaining = MAX_LINKED_PAGE_BYTES - sum(len(item.model_dump_json().encode()) for item in page.items)
+    for item in page.items:
+        refs = {ref.link: ref for ref in item._attachments}
+
+        def replace(match: re.Match[str], refs: dict[str, Attachment] = refs) -> str:
+            nonlocal remaining
+            marker = match.group()
+            ref = refs.get(marker)
+            if ref is None or ref.handle not in links:
+                return marker
+            url = f"{links[ref.handle]}#name={quote(ref.name, safe='')}"
+            delta = len(url.encode()) - len(marker)
+            if delta > remaining:
+                return marker
+            remaining -= delta
+            return url
+
+        item.content.text = _LOCAL_REF.sub(replace, item.content.text)
+    return page
+
+
 async def link_history(
     page: HistoryPage, register: Callable[[Path | str, str], Awaitable[str]], *,
     backend: str, deadline: float,
@@ -309,11 +337,11 @@ async def link_history(
 
 
 async def link_record(
-    item: HistoryItem, register: Callable[[Path | InlineMedia], Awaitable[str]], *, deadline: float,
+    item: HistoryItem, register: Callable[[_Source], Awaitable[str]], *, deadline: float,
 ) -> tuple[HistoryItem, list[Attachment]]:
     """Keep only references applied to this record, with distinct names for aliases."""
     spans = _spans(item, bare=True)
-    paths = dict.fromkeys(dest.source for dest in spans.values() if not isinstance(dest.source, AmpAttachment))
+    paths = dict.fromkeys(dest.source for dest in spans.values())
     handles = await _resolve(_select(paths), register, deadline)
     reserved = set(_LOCAL_REF.findall(item.content.text))
     markers: dict[tuple[str, str], str] = {}

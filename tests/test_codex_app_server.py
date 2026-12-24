@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from pydantic import SecretStr
 
+from app.contracts.conversation import HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopFence
@@ -387,7 +388,7 @@ async def test_history_saved_before_turn_end_and_published_explicitly(server, se
             assert await writer.register_files(report.relative_to(workspace)) == handle
             with pytest.raises(FileFailure):
                 await writer.register_files(tmp_path / "codex")
-        agent = CodexAgent(trusted_host=True, history_store=worker.history_store, history_files=root / "history-files")
+        agent = CodexAgent(trusted_host=True, history_store=worker.history_store)
         run = asyncio.create_task(agent.start("task", workspace, context=CodingExecutionContext(history_owner=(binding, 101))))
         try:
             await wait_until(lambda: bool(store.page_attempt(42, 101, 0, 1)) or run.done())
@@ -395,7 +396,15 @@ async def test_history_saved_before_turn_end_and_published_explicitly(server, se
             (seq, item), = store.page_attempt(42, 101, 0, 10)
             assert item.content.text == "See [report](attachment:0) [report.txt](attachment:0) `./out/code.txt`"
             publish.assert_not_awaited()
-            url = await worker.publish_files(handle)
+            query = HistoryQuery(session_id=SESSION, attempt_id=101)
+            masked = await worker.read_history(query.model_copy(update={"read_only": True}))
+            assert handle not in masked.model_dump_json()
+            publish.assert_not_awaited()
+            page = await worker.read_history(query)
+            publish.assert_awaited_once_with(handle)
+            url = page.items[0].content.text.split("](")[1].split("#")[0]
+            assert page.items[0].content.text.count(url) == 2
+            assert first == next(store.export_jsonl(101))
             assert seq == 1 and url.startswith("/api/files/")
             assert (await http.get(url)).content == b"v1"
             report.write_bytes(b"v2")

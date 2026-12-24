@@ -38,6 +38,7 @@ class HistoryQuery(ConversationModel):
     model_config = ConfigDict(frozen=True)
 
     session_id: SessionId
+    attempt_id: int | None = Field(default=None, gt=0)
     cursor: str | None = Field(default=None, min_length=1, max_length=1024)
     read_only: bool = False
     limit: int = Field(default=100, ge=1, le=500)
@@ -92,11 +93,6 @@ class ConversationContent(ConversationModel):
     arguments: str | None = None
 
 
-def native_history_id(session_id: str, offset: int) -> str:
-    """An imported record retains the public identity of its native byte offset."""
-    return f"{session_id}:{offset}"
-
-
 class HistoryItem(ConversationModel):
     id: str = Field(max_length=100)
     timestamp: str | None = Field(default=None, max_length=MAX_HISTORY_TIMESTAMP)
@@ -105,6 +101,7 @@ class HistoryItem(ConversationModel):
     call_id: str | None = Field(default=None, max_length=MAX_HISTORY_TOOL_FIELD)
     content: ConversationContent
     truncated: bool = False
+    _attachments: list["Attachment"] = PrivateAttr(default_factory=list)
 
     @property
     def public_role(self) -> Literal["user", "assistant"] | None:

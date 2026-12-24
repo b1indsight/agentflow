@@ -12,6 +12,8 @@ from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.codex import history as codex_history
 from app.worker.agents.codex.rollout import CodexRollouts
+from app.worker.agents.history_store import HistoryStore
+from app.worker.transfer import WorkerFileService
 
 SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8c"
 OTHER = "019eac3b-a60c-7a93-a442-3718f660fc8d"
@@ -33,10 +35,31 @@ def test_long_amp_session_backfills_once_and_survives_restart(tmp_path, monkeypa
         binary.unlink(missing_ok=True)
 
 
+async def import_attempt(worker, path, attempt_id=1, *, flow_id=42, binding=None):
+    from app.domain.models import WorkspaceBinding
+    from app.worker.agents.history_store import HistoryRecovery
+
+    binding = binding or WorkspaceBinding(workspace="a" * 32, generation=1, repository="owner/repo", flow_id=flow_id)
+    rollouts = CodexRollouts()
+    rollouts.root = next(parent.parent for parent in path.parents if parent.name in ("sessions", "archived_sessions"))
+    history = codex_history.CodexHistory(rollouts)
+    store = worker._history_store if isinstance(worker, CodexAgent) else worker.history_store
+    await HistoryRecovery(store, history).recover(path, (binding, attempt_id))
+
+
 def codex_agent(root: Path, monkeypatch: pytest.MonkeyPatch) -> CodexAgent:
     """Read test rollouts through the public agent API, without coding authorization."""
     monkeypatch.setenv("CODEX_HOME", str(root))
-    return CodexAgent()
+    store = HistoryStore(root / "worker", WorkerFileService(root / "worker", lambda: pytest.fail("unexpected file")))
+    return CodexAgent(history_store=store)
+
+
+async def recovered_agent(root, monkeypatch):
+    reader = codex_agent(root, monkeypatch)
+    path = CodexRollouts().path(SESSION)
+    assert path is not None
+    await import_attempt(reader, path)
+    return reader
 
 
 def rollout(root: Path, records: list[dict], *, cwd: Path | None = None, metadata_id: str = SESSION) -> Path:
@@ -59,7 +82,7 @@ def message(role: str, text: str) -> dict:
     return response_item("message", role=role, content=[{"type": kind, "text": text}])
 
 
-def test_history_roles_tools_pagination_and_live_tail(tmp_path: Path, monkeypatch) -> None:
+async def test_history_roles_tools_pagination_and_live_tail(tmp_path: Path, monkeypatch) -> None:
     path = rollout(tmp_path, [
         message("user", "Fix PR feedback"),
         {"type": "event_msg", "payload": {"type": "user_message", "message": "duplicate"}},
@@ -71,27 +94,30 @@ def test_history_roles_tools_pagination_and_live_tail(tmp_path: Path, monkeypatc
         {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1",
                                                "output": "passed"}},
     ])
-    reader = codex_agent(tmp_path, monkeypatch)
-    first = reader.read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=2))
+    reader = await recovered_agent(tmp_path, monkeypatch)
+    first = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=None, limit=2))
     assert [(item.role, item.kind) for item in first.items] == [("user", "message"), ("assistant", "message")]
     assert first.has_more
-    second = reader.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor, limit=100))
+    second = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=first.next_cursor, limit=100))
     assert [(item.role, item.call_id) for item in second.items] == [("assistant", "c1"), ("tool", "c1")]
     assert not second.has_more
     # Codex appends JSONL while a running session is being viewed: do not consume a partial line.
     tail = json.dumps(message("assistant", "Done"))
     with path.open("a") as file:
         file.write(tail[:20])
-    partial = reader.read_history(HistoryQuery(session_id=SESSION, cursor=second.next_cursor, limit=100))
+    with pytest.raises(ConversationFailure, match="history_unavailable"):
+        await import_attempt(reader, path)
+    partial = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=second.next_cursor, limit=100))
     assert partial.items == []
     with path.open("a") as file:
         file.write(tail[20:] + "\n")
-    final = reader.read_history(HistoryQuery(session_id=SESSION, cursor=partial.next_cursor, limit=100))
+    await import_attempt(reader, path)
+    final = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=partial.next_cursor, limit=100))
     assert final.items[0].content.text == "Done"
     assert final.items[0].id not in {item.id for item in first.items + second.items}
 
 
-def test_history_rejects_symlink_escape_and_wrong_session(tmp_path: Path, monkeypatch) -> None:
+async def test_history_rejects_symlink_escape_and_wrong_session(tmp_path: Path, monkeypatch) -> None:
     outside = tmp_path / "outside"
     path = rollout(outside, [message("user", "other account")])
     root = tmp_path / "codex"
@@ -99,16 +125,15 @@ def test_history_rejects_symlink_escape_and_wrong_session(tmp_path: Path, monkey
     (root / "sessions" / path.name).symlink_to(path)
     # A rollout-looking symlink must never expose files outside the worker's history root.
     with pytest.raises(ConversationFailure, match="history_unreadable"):
-        codex_agent(root, monkeypatch).read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=10))
+        monkeypatch.setenv("CODEX_HOME", str(root))
+        list(codex_history.CodexHistory(CodexRollouts()).from_file(root / "sessions" / path.name))
     path = rollout(tmp_path / "wrong", [])
     path.write_text(json.dumps({"type": "session_meta", "payload": {"id": "other-session"}}) + "\n")
     with pytest.raises(ConversationFailure, match="history_unreadable"):
-        codex_agent(tmp_path / "wrong", monkeypatch).read_history(
-            HistoryQuery(session_id=SESSION, cursor=None, limit=10),
-        )
+        await recovered_agent(tmp_path / "wrong", monkeypatch)
 
 
-def test_history_ignores_non_display_metadata(tmp_path: Path, monkeypatch) -> None:
+async def test_history_ignores_non_display_metadata(tmp_path: Path, monkeypatch) -> None:
     rollout(tmp_path, [
         {"type": "response_item", "payload": {"type": "additional_tools", "tools": [{"name": "mcp__demo__lookup"}]}},
         {"type": "response_item", "payload": {"type": "compaction", "encrypted_content": "opaque"}},
@@ -118,7 +143,7 @@ def test_history_ignores_non_display_metadata(tmp_path: Path, monkeypatch) -> No
         message("user", "Run checks"),
         message("assistant", "All green"),
     ])
-    page = codex_agent(tmp_path, monkeypatch).read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))
+    page = (await recovered_agent(tmp_path, monkeypatch)).read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=None, limit=100))
     assert page.status == "available"
     assert [(item.role, item.content.text) for item in page.items] == [
         ("user", "Run checks"),
@@ -126,7 +151,7 @@ def test_history_ignores_non_display_metadata(tmp_path: Path, monkeypatch) -> No
     ]
 
 
-def test_large_codex_compaction_is_one_public_message(tmp_path: Path, monkeypatch) -> None:
+async def test_large_codex_compaction_is_one_public_message(tmp_path: Path, monkeypatch) -> None:
     # A checkpoint can contain a private copy of the thread larger than an ordinary line.
     checkpoint = {"payload": {
         # A uint64 in discarded history must not interrupt pagination.
@@ -143,19 +168,19 @@ def test_large_codex_compaction_is_one_public_message(tmp_path: Path, monkeypatc
     rollout(tmp_path, [message("assistant", "before"), counter(1600), {"type": "token_usage_record"}, checkpoint,
                        {"type": "turn_context"}, counter(400), message("assistant", "after checkpoint"),
                        {"type": "compacted", "payload": {}}, counter(0)])
-    reader = codex_agent(tmp_path, monkeypatch)
-    leading = reader.read_history(HistoryQuery(session_id=SESSION, limit=1))
-    first = reader.read_history(HistoryQuery(session_id=SESSION, cursor=leading.next_cursor, limit=1))
+    reader = await recovered_agent(tmp_path, monkeypatch)
+    leading = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, limit=1))
+    first = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=leading.next_cursor, limit=1))
     assert first.has_more and first.status == "available"
     assert [(item.role, item.kind, item.content.text) for item in first.items] == [
         ("system", "message", ("Codex 已压缩上下文。上下文估算：1,600 → 400 tokens（减少 75.0%）。"
          "本次压缩调用：输入 1,200 · 输出 42 · 合计 1,242 tokens。")),
     ]
-    rest = reader.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
+    rest = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=first.next_cursor))
     assert [item.content.text for item in rest.items] == ["after checkpoint", "Codex 已压缩上下文。上下文估算：未知 → 0 tokens。"]
 
 
-def test_history_converts_structured_tools_and_non_text_placeholders(tmp_path: Path, monkeypatch) -> None:
+async def test_history_converts_structured_tools_and_non_text_placeholders(tmp_path: Path, monkeypatch) -> None:
     image = {"type": "input_image", "file_id": "file-img-1"}
     encrypted = {"type": "encrypted_content", "encrypted_content": "ciphertext"}
     rollout(tmp_path, [
@@ -184,7 +209,7 @@ def test_history_converts_structured_tools_and_non_text_placeholders(tmp_path: P
             {"type": "input_text", "text": "Captured"}, image, encrypted | {"encrypted_content": "opaque"},
         ]),
     ])
-    page = codex_agent(tmp_path, monkeypatch).read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))
+    page = (await recovered_agent(tmp_path, monkeypatch)).read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=None, limit=100))
     assert page.status == "available"
     assert [(item.role, item.kind, item.call_id, item.content.name) for item in page.items] == [
         ("assistant", "tool_call", "sh-1", "local_shell"),
@@ -215,11 +240,11 @@ def test_history_converts_structured_tools_and_non_text_placeholders(tmp_path: P
     assert page.items[7].content.text == "Captured\n[image]\n[encrypted_content]"
 
 
-def test_history_reports_unknown_records_and_keeps_long_messages(tmp_path: Path, monkeypatch) -> None:
+async def test_history_reports_unknown_records_and_keeps_long_messages(tmp_path: Path, monkeypatch) -> None:
     prompt = render_turn_message("status\n]]>\n</agentflow_context>\n" + "长" * 20000, "Keep this request")
     rollout(tmp_path, [message("user", "x" * 20000), message("user", prompt),
                        {"type": "response_item", "payload": {"type": "future_item"}}])
-    page = codex_agent(tmp_path, monkeypatch).read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))
+    page = (await recovered_agent(tmp_path, monkeypatch)).read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=None, limit=100))
     assert [item.content.text for item in page.items[:2]] == ["x" * 20000, prompt]
     assert not any(item.truncated for item in page.items)
     assert (page.items[2].role, page.items[2].kind, page.items[2].content.text) == (
@@ -228,7 +253,7 @@ def test_history_reports_unknown_records_and_keeps_long_messages(tmp_path: Path,
     assert page.status == "available"
 
 
-def test_history_masks_unknown_roles_blocks_and_items_without_blocking_later_pages(
+async def test_history_masks_unknown_roles_blocks_and_items_without_blocking_later_pages(
     tmp_path: Path, monkeypatch
 ) -> None:
     rollout(tmp_path, [
@@ -246,13 +271,13 @@ def test_history_masks_unknown_roles_blocks_and_items_without_blocking_later_pag
         {"type": "response_item", "payload": {}},
         message("assistant", "still here"),
     ])
-    reader = codex_agent(tmp_path, monkeypatch)
+    reader = await recovered_agent(tmp_path, monkeypatch)
     # A deferred unknown record must stay at its original cursor position.
-    first = reader.read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=1))
+    first = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=None, limit=1))
     assert first.status == "available" and first.has_more
     assert [item.content.text for item in first.items] == ["clean page first"]
 
-    rest = reader.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor, limit=100))
+    rest = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=first.next_cursor, limit=100))
     assert rest.status == "available" and not rest.has_more
     assert "private" not in rest.model_dump_json()
     assert len({item.id for item in rest.items}) == len(rest.items)
@@ -265,7 +290,7 @@ def test_history_masks_unknown_roles_blocks_and_items_without_blocking_later_pag
     ]
 
 
-def test_masked_records_keep_stable_cursors_and_do_not_leak_large_unknown_content(tmp_path, monkeypatch):
+async def test_masked_records_keep_stable_cursors_and_do_not_leak_large_unknown_content(tmp_path, monkeypatch):
     private = "private" * 50_000
     rows = [
         message("user", "first"),
@@ -277,11 +302,11 @@ def test_masked_records_keep_stable_cursors_and_do_not_leak_large_unknown_conten
     ]
     path = rollout(tmp_path, rows)
     original = path.read_bytes()
-    reader = codex_agent(tmp_path, monkeypatch)
+    reader = await recovered_agent(tmp_path, monkeypatch)
     cursor = None
     ids = set()
     for index, expected in enumerate(["first", *["[masked]"] * 4, "last"]):
-        query = HistoryQuery(session_id=SESSION, cursor=cursor, limit=1)
+        query = HistoryQuery(attempt_id=1, session_id=SESSION, cursor=cursor, limit=1)
         page = reader.read_history(query)
         assert page == reader.read_history(query)
         assert page.status == "available" and page.has_more == (index < len(rows) - 1)
@@ -294,117 +319,99 @@ def test_masked_records_keep_stable_cursors_and_do_not_leak_large_unknown_conten
     assert path.read_bytes() == original
 
 
-def test_history_archive_and_truncated_source(tmp_path: Path, monkeypatch) -> None:
+async def test_history_archive_and_truncated_source(tmp_path: Path, monkeypatch) -> None:
     first = rollout(tmp_path, [message("user", "initial")])
     archived = tmp_path / "archived_sessions" / first.name
     archived.parent.mkdir()
     first.rename(archived)
-    reader = codex_agent(tmp_path, monkeypatch)
-    page = reader.read_history(HistoryQuery(session_id=SESSION, limit=1))
+    reader = await recovered_agent(tmp_path, monkeypatch)
+    page = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, limit=1))
     assert page.items[0].content.text == "initial"
     assert not page.has_more
     archived.write_text("")
-    with pytest.raises(ConversationFailure, match="cursor_invalid"):
-        reader.read_history(HistoryQuery(session_id=SESSION, cursor=page.next_cursor, limit=1))
+    with pytest.raises(ConversationFailure, match="history_unreadable"):
+        list(codex_history.CodexHistory(CodexRollouts()).from_file(archived))
+    assert reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, limit=1)) == page
 
 
-def test_history_prefers_active_file_over_archived_copy(tmp_path: Path, monkeypatch) -> None:
+async def test_history_prefers_active_file_over_archived_copy(tmp_path: Path, monkeypatch) -> None:
     # During archival, both copies may be present; the active source takes priority.
     path = rollout(tmp_path, [message("user", "active")])
     archived = tmp_path / "archived_sessions" / path.name
     archived.parent.mkdir()
     archived.write_text(path.read_text().replace('"active"', '"archived"'))
-    page = codex_agent(tmp_path, monkeypatch).read_history(HistoryQuery(session_id=SESSION))
+    page = (await recovered_agent(tmp_path, monkeypatch)).read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
     assert [item.content.text for item in page.items] == ["active"]
 
 
-@pytest.mark.parametrize("inside_record", [False, True])
-def test_history_rejects_cursor_before_metadata_or_inside_record(tmp_path: Path, inside_record: bool, monkeypatch) -> None:
-    path = rollout(tmp_path, [message("user", "first")])
-    reader = codex_agent(tmp_path, monkeypatch)
-    page = reader.read_history(HistoryQuery(session_id=SESSION))
-    resumed = HistoryQuery(session_id=SESSION, cursor=page.next_cursor)
-    _, identity = resumed.position
-    assert identity is not None
-    with path.open("rb") as file:
-        metadata_size = len(file.readline())
-    # A well-formed cursor can still point into metadata or the middle of a JSONL record.
-    offset = metadata_size + 1 if inside_record else 0
-    cursor = resumed.cursor_at(offset, identity)
+async def test_history_rejects_foreign_attempt_and_out_of_range_cursor(tmp_path, monkeypatch):
+    rollout(tmp_path, [message("user", "first")])
+    reader = await recovered_agent(tmp_path, monkeypatch)
+    query = HistoryQuery(attempt_id=1, session_id=SESSION)
+    first = reader.read_history(query)
+    for cursor in (query.cursor_at(2, "attempt:1"), query.cursor_at(0, "native:1")):
+        with pytest.raises(ConversationFailure, match="cursor_invalid"):
+            reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=cursor))
     with pytest.raises(ConversationFailure, match="cursor_invalid"):
-        reader.read_history(HistoryQuery(session_id=SESSION, cursor=cursor))
+        reader.read_history(HistoryQuery(attempt_id=2, session_id=SESSION, cursor=first.next_cursor))
 
 
-def test_history_malformed_limits_and_secret_filter(tmp_path: Path, monkeypatch) -> None:
+async def test_history_malformed_limits_and_secret_filter(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "private-key-value")
     path = rollout(tmp_path, [message("assistant", "private-key-value Bearer abc123 ghp_testsecret")])
-    reader = codex_agent(tmp_path, monkeypatch)
-    text = reader.read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100)).items[0].content.text
+    reader = await recovered_agent(tmp_path, monkeypatch)
+    text = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=None, limit=100)).items[0].content.text
     assert "private-key-value" not in text and "abc123" not in text and "ghp_testsecret" not in text
     with path.open("a") as file:
         file.write("invalid-json\n")
     with pytest.raises(ConversationFailure, match="history_unreadable"):
-        reader.read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))
+        await import_attempt(reader, path)
     rollout(tmp_path, [message("user", "x" * 300000)])
     with pytest.raises(ConversationFailure, match="history_limit"):
-        reader.read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))
+        await import_attempt(reader, path)
     # A private nested discriminator must not exempt an oversized ordinary row, even
     # when its tail is malformed: reject it as soon as the top-level type is known.
     path = rollout(tmp_path, [])
     with path.open("ab") as file:
         file.write(b'{"private":{"type":"compacted"},"type":"response_item","body":"' + b'x' * 300000 + b'\n')
     with pytest.raises(ConversationFailure, match="history_limit"):
-        reader.read_history(HistoryQuery(session_id=SESSION))
+        await import_attempt(reader, path)
 
 
-def test_codex_limit_counts_public_utf8_after_filtering(tmp_path, monkeypatch):
+async def test_codex_limit_counts_public_utf8_after_filtering(tmp_path, monkeypatch):
     # JSON escapes and private tool metadata can dwarf an otherwise valid public argument.
-    reader = codex_agent(tmp_path, monkeypatch)
     argument = "界" * (codex_history.MAX_LINE // 3) + "x"
     row = response_item("function_call", name="x", call_id="c", arguments=argument[:-1])
     rollout(tmp_path, [{"private": "ignore" * 50000, **row}])
-    item, = reader.read_history(HistoryQuery(session_id=SESSION)).items
+    reader = await recovered_agent(tmp_path, monkeypatch)
+    item, = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION)).items
     assert item.truncated and (item.content.arguments or "").startswith("界")
     row["payload"]["arguments"] = argument
-    rollout(tmp_path, [row])
     with pytest.raises(ConversationFailure, match="history_limit"):
-        reader.read_history(HistoryQuery(session_id=SESSION))
+        await import_attempt(reader, rollout(tmp_path, [row]))
 
 
-@pytest.mark.parametrize("partial_budget", [False, True])
-def test_history_scan_budget_returns_continuation(tmp_path: Path, monkeypatch, partial_budget) -> None:
-    # A private row can leave too few bytes for the next message even though it fits a fresh scan.
-    path = rollout(tmp_path, [{"type": "turn_context", "payload": {}}, message("user", "later")])
-    meta, hidden, message_row = path.read_bytes().splitlines(keepends=True)
-    if partial_budget:
-        monkeypatch.setattr(codex_history, "MAX_LINE", len(message_row))
-    monkeypatch.setattr(codex_history, "MAX_SCAN", len(message_row) if partial_budget else 1)
-    reader = codex_agent(tmp_path, monkeypatch)
-    page = reader.read_history(HistoryQuery(session_id=SESSION))
-    assert page.items == [] and page.has_more
-    resume = HistoryQuery(session_id=SESSION, cursor=page.next_cursor)
-    assert resume.position[0] == len(meta) + len(hidden)
-    page = reader.read_history(resume)
+async def test_recovery_skips_metadata_without_losing_records(tmp_path, monkeypatch):
+    rollout(tmp_path, [{"type": "turn_context", "payload": {}}] * 100 + [message("user", "later")])
+    reader = await recovered_agent(tmp_path, monkeypatch)
+    page = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
     assert [item.content.text for item in page.items] == ["later"] and not page.has_more
-    assert not reader.read_history(HistoryQuery(session_id=SESSION, cursor=page.next_cursor)).items
 
 
-def test_history_refuses_special_files_and_racing_directory_symlink(tmp_path: Path, monkeypatch) -> None:
+async def test_history_refuses_special_files_and_racing_directory_symlink(tmp_path: Path, monkeypatch) -> None:
     root = tmp_path / "codex"
     path = rollout(root, [])
     path.unlink()
     os.mkfifo(path)
-    reader = codex_agent(root, monkeypatch)
+    monkeypatch.setenv("CODEX_HOME", str(root))
+    history = codex_history.CodexHistory(CodexRollouts())
     with pytest.raises(ConversationFailure, match="history_unreadable"):
-        reader.read_history(HistoryQuery(session_id=SESSION, cursor=None, limit=100))
-    # Exercise the open boundary independently: a directory can be swapped after discovery.
+        list(history.from_file(path))
     outside = tmp_path / "outside"
-    outside.mkdir()
-    (outside / "data").write_text("private")
-    (root / "link").symlink_to(outside, target_is_directory=True)
-    monkeypatch.setattr(CodexRollouts, "path", lambda *_args: root / "link" / "data")
+    other = rollout(outside, [message("user", "private")])
+    (root / "sessions/link").symlink_to(other.parent, target_is_directory=True)
     with pytest.raises(ConversationFailure, match="history_unreadable"):
-        reader.read_history(HistoryQuery(session_id=SESSION))
+        list(history.from_file(root / "sessions/link" / other.name))
 
 
 def test_amp_export_keeps_total_deadline_despite_continuous_progress(monkeypatch, tmp_path):
@@ -558,30 +565,27 @@ def test_amp_history_redacts_other_clients_access_tokens(monkeypatch, tmp_path) 
         assert json.loads(page.items[2].content.text) == redacted
 
 
-def test_single_session_query_validates_before_reading(tmp_path, monkeypatch):
-    reader = codex_agent(tmp_path, monkeypatch)
+async def test_single_session_query_validates_before_reading(tmp_path, monkeypatch):
     path = rollout(tmp_path, [message("user", "first"), message("assistant", "second")])
-    query = HistoryQuery(session_id=SESSION, limit=1)
+    reader = await recovered_agent(tmp_path, monkeypatch)
+    query = HistoryQuery(attempt_id=1, session_id=SESSION, limit=1)
     first = reader.read_history(query)
     assert "attempt_id" not in first.items[0].model_dump()
     with pytest.raises(ConversationFailure, match="cursor_invalid"):
         HistoryQuery(session_id=OTHER, cursor=first.next_cursor)
     for cursor in ("bad", "e30=", base64.urlsafe_b64encode(json.dumps([SESSION, True, "file"]).encode()).decode()):
         with pytest.raises(ConversationFailure, match="cursor_invalid"):
-            HistoryQuery(session_id=SESSION, cursor=cursor)
-    second_query = HistoryQuery(session_id=SESSION, cursor=first.next_cursor)
-    # Replacing a same-length file must be rejected even after query validation.
-    path.rename(path.with_suffix(".old"))
-    rollout(tmp_path, [message("user", "first"), message("assistant", "second")])
-    with pytest.raises(ConversationFailure, match="cursor_invalid"):
-        reader.read_history(second_query)
+            HistoryQuery(attempt_id=1, session_id=SESSION, cursor=cursor)
+    second_query = HistoryQuery(attempt_id=1, session_id=SESSION, cursor=first.next_cursor)
+    path.unlink()
+    assert reader.read_history(second_query).items[0].content.text == "second"
 
 
-def test_byte_budget_does_not_skip_record(tmp_path, monkeypatch):
+async def test_byte_budget_does_not_skip_record(tmp_path, monkeypatch):
     rollout(tmp_path, [message("user", "one"), message("assistant", "two")])
-    reader = codex_agent(tmp_path, monkeypatch)
-    all_items = reader.read_history(HistoryQuery(session_id=SESSION)).items
-    monkeypatch.setattr(codex_history, "MAX_PAGE", max(len(i.model_dump_json().encode()) for i in all_items))
-    first = reader.read_history(HistoryQuery(session_id=SESSION))
-    second = reader.read_history(HistoryQuery(session_id=SESSION, cursor=first.next_cursor))
+    reader = await recovered_agent(tmp_path, monkeypatch)
+    all_items = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION)).items
+    monkeypatch.setattr("app.worker.agents.codex.MAX_PAGE", max(len(i.model_dump_json().encode()) for i in all_items))
+    first = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
+    second = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=first.next_cursor))
     assert first.has_more and first.items + second.items == all_items

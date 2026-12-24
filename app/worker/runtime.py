@@ -85,7 +85,7 @@ from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.amp.archive import AmpThreadArchives
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
-from app.worker.agents.history_links import MAX_LINKED_PAGE_BYTES, link_history
+from app.worker.agents.history_links import MAX_LINKED_PAGE_BYTES, link_history, publish_attachments
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import CatalogUnavailable
 from app.worker.config import WorkerSettings
@@ -278,7 +278,6 @@ class WorkerRuntime:
             "codex": CodexAgent(trusted_host=self.settings.trusted_host_execution,
                                 permissions=FULL_ACCESS,
                                 history_store=self.history_store,
-                                history_files=self.settings.worker_root / "history-files",
                                 timeout=self.settings.codex_run_timeout_seconds),
             "amp": AmpCodingAgent(trusted_host=self.settings.trusted_host_execution,
                                   permissions=FULL_ACCESS,
@@ -417,8 +416,7 @@ class WorkerRuntime:
         if query.session_id.startswith("agy-"):
             backend = "agy"
         source = self._agents[backend]
-        # History requests identify a session, not an assignment. Mask every token the
-        # worker still holds without sharing mutable executor state with the reader thread.
+        # Mask tokens still held by running executions, including rotated credentials.
         scope = push_redactions.set({token for execution in self.executions.values()
                                      for token in execution.state.push_tokens}) if backend == "codex" else None
         try:
@@ -607,6 +605,9 @@ class WorkerRuntime:
         return result.link
 
     async def _publish_history(self, page: HistoryPage, backend: str, session_id: str, deadline: float) -> HistoryPage:
+        if backend == "codex":
+            return await publish_attachments(page, self.publish_files, deadline)
+
         async def register(path: Path | str, owner: str) -> str:
             if isinstance(path, Path) and await asyncio.to_thread(self.files.requires_session, path):
                 return await self.register_file(path, owner, session_id=session_id)

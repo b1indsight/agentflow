@@ -9,13 +9,13 @@
 - **HTTP 入口**在 control 上。它识别 owner，校验 Flow ID 和分页参数，启动一次只读查询，把查不到 Flow、等待超时等结果译成 HTTP 状态。调用者只需要能访问 control，不需要知道执行机的地址，更不需要在浏览器里持有 Worker 的连接凭据。[入口实现](../../app/controler/http/api.py)
 - **归属与分页服务**把一个 Flow 下的多轮执行整理成有序的会话清单。Flow 是用户跟踪的任务，Attempt 是该任务的一轮执行；后端 session 是编码工具实际写对话的地方。三者不能互换：一轮尚未启动时可能还没有 session，重新开工后还是原来的 Flow，却可能要去另一台机器找另一份记录。[清单构造](../../app/controler/workers/conversation.py)
 - **Broker 和 Worker 传输层**负责一次有期限的问答。Broker 在 control 的已注册连接中找到指定 Worker；Worker 收到请求后交给自己的历史读取逻辑。连接上还可能有其他请求或业务结果，所以仅仅收到一个看起来像历史页的回复，并不代表能把它交给这次 GET。[发起请求](../../app/controler/workers/conversation.py) · [回包关联测试](../../tests/test_conversation_proxy.py)
-- **源记录读取器**在 Worker 进程一侧工作。Codex 读取本机 rollout，Amp 读取 worker 采集的公开事件，agy 读取本机 transcript。三个驱动都返回 [`HistoryPage`](../../app/contracts/conversation.py)。消费者应原样使用 `next_cursor`；条目 ID 不是文件行号。
+- **源记录读取器**在 Worker 进程一侧工作。Codex 按 Attempt 读取本机 SQLite，Amp 读取 worker 采集的公开事件，agy 读取本机 transcript。三个驱动都返回 [`HistoryPage`](../../app/contracts/conversation.py)。消费者应原样使用 `next_cursor`；条目 ID 不是文件行号。
 
-Codex 会话查询由原生读取器验证文件游标。按 Attempt 写入、导出和恢复的 SQLite 历史不参与会话查询。详见[存储与恢复](worker-storage.md#codex-的标准历史)。
+Codex 游标绑定会话和 Attempt，按已返回的记录数续读。旧文件游标失效，客户端需从首页重新读取。详见[存储与恢复](worker-storage.md#codex-的标准历史)。
 
 [会话服务](../../app/controler/workers/conversation.py)遇到已存记录缺行的旧会话且还有后续会话时，返回空的 `items`、`sessions[0].status="history_unavailable"`、`reached_end=false` 和指向下一会话的游标。控制台保留该缺口，直到完整重读该段成功。末会话有缺口时仍返回错误，读者可原位重试。
 
-文件读取器通过 [history_file](../../app/worker/agents/history_file.py) 校验换行边界、按条数和字节数构建页，并将各自确认的续读位置编码成游标。Codex 和 Agy 共享实时扫描状态，按裁剪后的公开条目计费。扫描到半行时保留行首，整行条目全部处理完才推进偏移。Codex 可将超出剩余扫描预算的行留给下一页。Agy 一行可产生多条记录，游标还绑定已返回的行内条数。Amp 按检查点读取公开缓存，计费包含换行，检查点内缺换行视为缓存损坏。各后端自行验证文件身份或缓存代次，并按源格式决定 `has_more`。
+[HistoryPageBuilder](../../app/worker/agents/history_file.py) 按条数和字节数构建页。Codex 以 SQLite 记录数定位下一页，文件读取器按文件边界续读。
 
 ## 配置与请求
 
@@ -60,7 +60,7 @@ Amp 的例子展示了另一个区别。一条原生消息可以含多个块：�
 
 `ConversationService` 先查 Flow 和执行绑定，再按 Attempt 的创建时间、ID 排序，从 `codex_session_id` 取会话（该字段也承载 Amp 和 agy 会话 ID），对相同 session 保留首次归属，最多 128 个。读每一页前，[HistoryWindows](../../app/controler/workers/history.py) 按该 Attempt 最近一次有 Worker 的 `initial` / `revision` 作业选 Worker。于是即使重新开工时换了机器，也不会向新机器索取旧轮次的历史。[归属查询](../../app/persistence/flows.py) · [两台 Worker 的行为测试](../../tests/test_conversation_proxy.py)
 
-`ConversationBroker` 在这台 Worker 的在线连接上发送一次 `worker.history`：交给后端 `session_id`、`cursor`、`limit` 和可选的 `read_only`。回复要匹配本次调用和连接，Broker 还检查会话 ID、条目数、ID 前缀和续读位置。只有 control 能给结果附上 `attempt_id`、`session_id`、`session_generation`。断连不会把旧请求改投另一台机器；查询取消或超时会释放名额。[请求与回包校验](../../app/controler/workers/conversation.py) · [标注与翻页](../../app/controler/workers/conversation.py)
+`ConversationBroker` 在这台 Worker 的在线连接上发送一次 `worker.history`：交给后端 `attempt_id`、`session_id`、`cursor`、`limit` 和可选的 `read_only`。回复要匹配本次调用和连接，Broker 还检查会话 ID、条目数、ID 前缀和续读位置。只有 control 能给结果附上 `attempt_id`、`session_id`、`session_generation`。断连不会把旧请求改投另一台机器；查询取消或超时会释放名额。[请求与回包校验](../../app/controler/workers/conversation.py) · [标注与翻页](../../app/controler/workers/conversation.py)
 
 以开头的请求为例，假设 Attempt 3 在 `worker-a` 上执行。沿一次读取看，三处的“页”各有用途：
 
@@ -74,15 +74,15 @@ Amp 的例子展示了另一个区别。一条原生消息可以含多个块：�
 
 | Worker 上的读取器 | 读什么、何时返回不完整结果 |
 |---|---|
-| [Codex 旧会话](../../app/worker/agents/codex/history.py) | 在执行所用的 `CODEX_HOME`（默认 `~/.codex`）先查 `sessions` 再查 `archived_sessions`，验证 rollout 文件身份和 `session_meta.id`。按 JSONL 行提取公开 `response_item` 消息和工具操作，跳过重复事件及内部推理；末尾尚未写完的一行留待下次查询。目录最多检查 50,000 项，单页扫描预算 8 MiB。普通记录过滤后的有效内容上限 256 KiB；顶层 `compacted` 检查点可达 8 MiB，只传一条系统消息，不传历史副本或密文。消息用相邻 `token_count` 估算压缩前后上下文，另列输入、输出、总用量；仅当响应 ID 匹配时标为本次压缩调用。缺少一侧计数不计算降幅。 |
+| [Codex](../../app/worker/agents/codex/__init__.py) | 按控制端指定的 Attempt 调用 `HistoryStore.export_jsonl()`，按序组装 `HistoryPage`。没有记录时返回 `not_found`。旧会话需从可信 rollout 显式恢复，实时录制与恢复共用 `CodexHistoryConverter.convert()`。 |
 | [Amp](../../app/worker/agents/amp/history.py) | 编码首轮与续聊把输入、助手消息和工具活动脱敏后追加到 `worker_root/amp-history/`，按字节游标分页。旧会话没有文件、文件损坏或写入中断时，空闲 worker 用 `threads export` 流式回填；原始导出和候选文件各限 64 MiB，导出限时 20 秒。只有覆盖已知条目且没有并发续写才替换。回填后的旧游标返回 `cursor_invalid`；失败保留旧数据，可再次查询。正常分页不调用 Amp，不跟踪其他客户端的新增或编辑。 |
 | [Antigravity CLI](../../app/worker/agents/agy/history.py) | 按 `agy-<UUID>` 读取 `<app_data_dir>/brain/<UUID>/.system_generated/logs/transcript_full.jsonl`，仅当完整日志不存在时读取同目录的 `transcript.jsonl`。目录取 `ANTIGRAVITY_APP_DATA_DIR`，默认是 `~/.gemini/antigravity-cli`，其中 `~/.gemini` 可通过 `ANTIGRAVITY_GEMINI_DIR` 指定。用户请求、助手回复、工具调用和结果可分页查询。忽略内部推理和上下文摘要。CLI 已截短的记录会标记 `truncated`，文件未生成或已清理时返回 `not_found`。[Google 日志路径说明](https://antigravity.google/docs/hooks?tab=cli) · [CLI 日志格式样本](https://github.com/rimio-ai/rimz/blob/main/docs/externals/agent-adapter/antigravity-reference.md#transcripts) |
 
-Codex 旧会话登记会话内的相对 Markdown 文件链接时，从原始会话的 `session_meta.cwd` 把路径转为绝对路径。只有在该目录内实际存在的目标才会登记。链接处理不接收该目录，Worker 也不改写原始日志或游标。已经同步过的消息可通过控制台的会话刷新重新读取。agy 按会话 ID 只读查询本机 `conversation_summaries.db`，从 `workspace_uris` 的首项取得原始工作目录；后续附加目录用于本轮 MCP 和图片。两种后端都只登记解析后仍在原工作目录内的相对链接。Amp 和缺少可用工作目录的会话保留相对链接原文。
+Codex 录制和恢复时调用 `register_files()` 校验并登记文件，SQLite 保存本地句柄。查询时只对已有附件调用 `publish_files()`，不重新解析路径。只读请求不发布附件。
 
-Codex 原生文件在过滤和脱敏后按公开文本、工具名和参数的 UTF-8 字节数计算单条大小。图片和音频按占位符计入，原始载荷和忽略字段只占扫描预算。游标仍按原始字节定位。单条超过 256 KiB 返回 `history_limit`，序列化后的页预算另算。
+agy 从本机 `conversation_summaries.db` 的 `workspace_uris` 首项取得工作目录，只有解析后仍在该目录内的相对链接才能登记。Amp 和缺少可用工作目录的会话保留相对链接原文。
 
-Worker 按内容摘要将历史中的内嵌图片和 `input_audio.audio_url` 中的 WAV、MP3 保存到私有 `worker_root/history-files/`。仅登记成功的位置返回文件链接，损坏、超限或登记失败时保留占位符。清理目录会影响已有链接。普通文件、历史媒体和 Amp 附件共用 [2 MiB 文件限制](../../app/contracts/files.py#L8)，图片上传仍限 1 MiB。先升级控制端再升级 Worker，避免旧控制端拒收超过旧上限的文件回复。
+Worker 按内容摘要将历史中的内嵌图片和 `input_audio.audio_url` 中的 WAV、MP3 保存到 Worker 私有目录。仅登记成功的位置返回文件链接，损坏、超限或登记失败时保留占位符。清理目录会影响已有链接。普通文件、历史媒体和 Amp 附件共用 [2 MiB 文件限制](../../app/contracts/files.py#L8)，图片上传仍限 1 MiB。先升级控制端再升级 Worker，避免旧控制端拒收超过旧上限的文件回复。
 
 Amp 新采集的条目用工具调用 ID 区分调用与结果，普通文本的 ID 取最近工具锚点及段内序号。回填在两个已知锚点间按顺序匹配，保留已发布的 ID；补入中段的记录不会改变后续文本的序号。若有多种匹配，返回 `history_unreadable`，不替换本地文件。仅从 export 读取的旧会话继续使用原生条目 ID。见[回填验收测试](../../tests/test_amp_driver.py)。
 
@@ -116,7 +116,7 @@ Amp 新采集的条目用工具调用 ID 区分调用与结果，普通文本的
 
 实现消费者时，可以让一次页面处理同时保存四项：Flow 标识、本页条目、`sessions` 的覆盖说明和响应给出的续读游标。先处理完条目再确认进度：如果写入条目失败却提前推进游标，下次可能跳过整页；如果先保存条目、确认前断线，可以从原游标再读，并用条目 ID 在同一会话下识别重复。这里描述的是客户端的处理建议；GET 本身没有「已读回执」，也不会替读者记住读到了哪里。[服务构造返回页](../../app/controler/workers/conversation.py)
 
-不要用 `len(items) < limit` 结束循环。读取预算可能先于条数上限用完：测试把扫描预算缩小到读完一个不展示的 `turn_context`，第一页没有条目却给出 `has_more=true`，按游标继续才读到 `later`。反过来，Codex 在尾部碰到一条只写了一半的消息时，此次看不到新内容；等换行和剩余字节齐全，继续轮询才会读到完整的 `Done`。两种空页的操作分别是立即翻页和保留末尾游标稍后再查。[扫描预算用例](../../tests/test_conversation_history.py) · [半行追加用例](../../tests/test_conversation_history.py)
+不要用 `len(items) < limit` 结束循环。页字节预算可能先于条数上限用完。若 `has_more=true`，使用返回的游标继续翻页。轮询同一 Attempt 时保留末尾游标，后续提交的新记录从该位置开始返回。[历史分页用例](../../tests/test_conversation_history.py)
 
 ## 错误与边界
 

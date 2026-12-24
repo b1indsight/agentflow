@@ -25,7 +25,14 @@ from app.controler.workflow.service import ControlService
 from app.domain.models import JobKind
 from tests.fakes import Socket
 from tests.flow_fixtures import enqueue_job
-from tests.test_conversation_history import OTHER, SESSION, codex_agent, message, rollout
+from tests.test_conversation_history import (
+    OTHER,
+    SESSION,
+    codex_agent,
+    import_attempt,
+    message,
+    rollout,
+)
 from tests.wire import worker_message
 from tests.workspace_fixtures import register_worker
 
@@ -359,6 +366,8 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
     offline = set()
     failure = "worker_unavailable"
     reader = codex_agent(tmp_path, monkeypatch)
+    await import_attempt(reader, first_path, attempts[0].id)
+    await import_attempt(reader, second_path, attempts[1].id)
 
     async def query(worker_id, request):
         assert worker_id == ("worker-a" if request.session_id == SESSION else "worker-b")
@@ -383,6 +392,7 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
     assert len(second.sessions) == 1 and second.sessions[0].session_id == OTHER
     with second_path.open("a") as file:
         file.write(json.dumps(message("assistant", "tail")) + "\n")
+    await import_attempt(reader, second_path, attempts[1].id)
     tail = await service.read(flow.id, second.next_cursor, 100)
     assert [i.content.text for i in tail.items] == ["tail"]
     assert len(tail.next_cursor) <= 2048
@@ -406,6 +416,9 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
             await service.read(flow.id, live.next_cursor, 100)
         offline.clear()
     first_path.unlink()
+    assert (await service.read(flow.id, None, 100)).items == first.items
+    reader = codex_agent(tmp_path / "other-worker", monkeypatch)
+    await import_attempt(reader, second_path, attempts[1].id)
     missing = await service.read(flow.id, None, 100)
     assert missing.items == [] and missing.has_more
     assert missing.sessions[0].status == "not_found"
