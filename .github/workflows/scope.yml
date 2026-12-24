@@ -16,7 +16,7 @@ jobs:
       only: ${{ steps.paths.outputs.only }}
     steps:
       - name: Check out change history
-        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        if: github.event_name == 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 3
         continue-on-error: true
@@ -27,15 +27,13 @@ jobs:
       # Only code paths decide which suite a mixed PR needs.
       # Empty output (including unavailable history) keeps all checks enabled.
       - id: paths
-        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        if: github.event_name == 'pull_request'
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           paths="$RUNNER_TEMP/changed-paths"
-          range="$BASE...$HEAD_SHA"
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then range="$BASE..$HEAD_SHA"; fi
-          if ! git diff --no-renames --name-only -z "$range" -- > "$paths"; then
+          if ! git diff --no-renames --name-only -z "$BASE...$HEAD_SHA" -- > "$paths"; then
             echo "::warning::Cannot determine changed paths, running all checks"
             exit 0
           fi
@@ -52,10 +50,5 @@ jobs:
             if [[ -n "$only" && "$only" != "$side" ]]; then exit 0; fi
             only=$side
           done < "$paths"
-          # Main still runs both suites whenever any non-documentation file changed.
-          if [[ -z "$only" && "$docs" == true ]]; then
-            only=docs
-          elif [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            only=""
-          fi
+          if [[ -z "$only" && "$docs" == true ]]; then only=docs; fi
           echo "only=$only" >> "$GITHUB_OUTPUT"

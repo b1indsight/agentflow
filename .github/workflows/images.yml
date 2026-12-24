@@ -4,8 +4,6 @@ on:
   push:
     branches: [main]
     tags: ['v*']
-    # A successful main run must always have images for the update checker.
-    paths-ignore: ['docs/**', 'README.md', 'CHANGELOG.md']
   workflow_dispatch:
     inputs:
       publish:

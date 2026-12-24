@@ -41,18 +41,27 @@ def test_ci_scope(tmp_path, paths, expected):
     _git("add", ".", cwd=repo)
     _git("commit", "--allow-empty", "-m", "test PR", cwd=repo)
     output = tmp_path / "output"
-    for event in ("pull_request", "push"):
-        output.write_text("")
-        subprocess.run(
-            ["bash", "-e", "-c", selector["run"]], cwd=repo, check=True,
-            env={
-                **os.environ,
-                "GITHUB_EVENT_NAME": event,
-                "BASE": base,
-                "HEAD_SHA": "HEAD" if paths is not None else "missing",
-                "RUNNER_TEMP": str(tmp_path),
-                "GITHUB_OUTPUT": str(output),
-            },
-        )
-        result = expected if event == "pull_request" or expected == "docs" else ""
-        assert output.read_text().strip().removeprefix("only=") == result
+    subprocess.run(
+        ["bash", "-e", "-c", selector["run"]], cwd=repo, check=True,
+        env={
+            **os.environ,
+            "BASE": base,
+            "HEAD_SHA": "HEAD" if paths is not None else "missing",
+            "RUNNER_TEMP": str(tmp_path),
+            "GITHUB_OUTPUT": str(output),
+        },
+    )
+    result = output.read_text().strip().removeprefix("only=") if output.exists() else ""
+    assert result == expected
+
+
+def test_only_pull_requests_filter_documentation():
+    workflows = Path(__file__).parents[1] / ".github/workflows"
+    scope = yaml.safe_load((workflows / "scope.yml").read_text())
+    for step in scope["jobs"]["scope"]["steps"]:
+        assert step["if"] == "github.event_name == 'pull_request'"
+    for name in ("ci", "images"):
+        workflow = yaml.load((workflows / f"{name}.yml").read_text(), Loader=yaml.BaseLoader)
+        push = workflow["on"]["push"]
+        assert "main" in push["branches"]
+        assert "paths-ignore" not in push and "paths" not in push

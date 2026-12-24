@@ -165,9 +165,9 @@ jobs:
         with:
           path: .testmondata*
           # Do not reuse dependency data across changes to shared setup or external test inputs.
-          key: pytest-testmon-v1-${{ runner.os }}-py312-shard-${{ matrix.shard }}-of-2-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/workflows/ci.yml', '**/conftest.py', 'tests/fixtures/**', 'scripts/**', 'deploy/**', 'compose.yaml', 'Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: pytest-testmon-v1-${{ runner.os }}-py312-shard-${{ matrix.shard }}-of-2-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/workflows/ci.yml', '**/conftest.py', 'tests/database_fixtures.py', 'tests/fixtures/**', 'scripts/**', 'deploy/**', 'compose.yaml', 'Dockerfile') }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            pytest-testmon-v1-${{ runner.os }}-py312-shard-${{ matrix.shard }}-of-2-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/workflows/ci.yml', '**/conftest.py', 'tests/fixtures/**', 'scripts/**', 'deploy/**', 'compose.yaml', 'Dockerfile') }}-
+            pytest-testmon-v1-${{ runner.os }}-py312-shard-${{ matrix.shard }}-of-2-${{ hashFiles('uv.lock', 'pyproject.toml', '.github/workflows/ci.yml', '**/conftest.py', 'tests/database_fixtures.py', 'tests/fixtures/**', 'scripts/**', 'deploy/**', 'compose.yaml', 'Dockerfile') }}-
 
       - name: Run affected pytest tests
         run: |

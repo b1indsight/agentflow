@@ -15,7 +15,8 @@ from pydantic import SecretStr
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopFence
 from app.domain.models import CodingExecutionContext, SessionUnavailable
-from app.worker.agents.codex import CodexAgent
+from app.worker.agents import cli_process
+from app.worker.agents.codex import CodexAgent, app_server
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.state.execution import ExecutionState
@@ -184,15 +185,35 @@ async def test_app_server_rejects_post_submit_failures_without_retrying(server, 
     monkeypatch.setenv("ATTEMPTS_PATH", str(attempts))
     monkeypatch.setenv("CASE", case)
     server.timeout = 0.4 if case == "timeout" else 5
+    if case == "timeout":
+        # Start the idle expiry only after the child acknowledges turn/start.
+        submitted = asyncio.Event()
+        receive = app_server._Turn.receive
+        watchdog = cli_process.wait_for_inactivity
+
+        def observe(rpc, chunk):
+            receive(rpc, chunk)
+            if rpc.turn_id:
+                submitted.set()
+
+        async def expire_after_submit(io, *, timeout, last_activity):
+            await asyncio.wait_for(submitted.wait(), 5)
+            return await watchdog(io, timeout=timeout, last_activity=lambda: last_activity() - timeout)
+
+        monkeypatch.setattr(app_server._Turn, "receive", observe)
+        monkeypatch.setattr(cli_process, "wait_for_inactivity", expire_after_submit)
 
     result = await server.start("task", tmp_path, max_output_bytes=2 if case == "limit" else 100)
 
     assert result.exit_code != 0 and not result.last_message
     assert result.session_id == SESSION
     assert attempts.read_text() == "1"
-    assert len((tmp_path / "turns").read_text().splitlines()) == 1
+    pgid, = (tmp_path / "turns").read_text().splitlines()
     if case == "timeout":
-        assert result.failure_kind == "timeout"
+        assert submitted.is_set()
+        with pytest.raises(ProcessLookupError):
+            os.killpg(int(pgid), 0)
+        assert result.exit_code == 124 and result.failure_kind == "timeout"
         assert "no new stdout/stderr for 0.4s" in (result.failure_detail or "")
     elif case == "limit":
         assert result.failure_kind == "output_limit"

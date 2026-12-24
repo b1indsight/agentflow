@@ -1,12 +1,15 @@
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from threading import Barrier
+from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 from psycopg.errors import CheckViolation, ForeignKeyViolation, UniqueViolation
 from psycopg.types.json import Jsonb
 
@@ -18,7 +21,9 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.github.webhooks import Audit
 from app.persistence.console import ConsoleStore
+from app.persistence.database import Database
 from app.persistence.store import Store
+from tests.database_fixtures import reset_schema, reset_sql, temporary_schema
 from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec, sql_one
 from tests.workspace_fixtures import register_worker, report_settled
 
@@ -1080,3 +1085,55 @@ def test_upgrade_github_state_preserves_backoff_and_continuation(store, review_f
     assert state.feedback_get(flow_id, "threads").cursor == "next-page"
     assert state.feedback_get(flow_id, "reviews").pending
     assert sql_one(store, "SELECT to_regclass('reconcile_checks') AS old")["old"] is None
+
+
+@contextmanager
+def reset_test_database(admin, superuser):
+    privileged = admin.scalar("SHOW is_superuser") == "on"
+    if superuser and not privileged:
+        pytest.skip("superuser cleanup requires a privileged test database")
+    if privileged == superuser:
+        with temporary_schema(admin) as db:
+            yield db
+        return
+
+    # Exercise TRUNCATE under a real restricted owner even on the CI superuser connection.
+    role = f"reset_{uuid4().hex}"
+    name = sql.Identifier(role)
+    admin.exec(sql.SQL("CREATE ROLE {} NOLOGIN").format(name))
+    try:
+        with temporary_schema(admin) as schema:
+            path = schema.scalar("SELECT current_schema()")
+            schema.exec(sql.SQL("GRANT USAGE, CREATE ON SCHEMA {} TO {}").format(sql.Identifier(path), name))
+            url = make_conninfo(admin.database_url, options=f"-c search_path={path} -c role={role}")
+            with closing(Database(url)) as db:
+                yield db
+    finally:
+        admin.exec(sql.SQL("DROP ROLE {}").format(name))
+
+
+@pytest.mark.parametrize("superuser", [True, False], ids=["delete", "truncate"])
+def test_schema_reset_isolates_committed_state(schema_admin, superuser):
+    with reset_test_database(schema_admin, superuser) as db:
+        assert (db.scalar("SHOW is_superuser") == "on") is superuser
+        db.init_db()
+        reset = reset_sql(db)
+        table = db.scalar("SELECT 'flows'::regclass::oid")
+        storage = db.scalar("SELECT pg_relation_filenode('flows')")
+        defaults = db.one("SELECT * FROM runtime_settings")
+        with closing(Store(db.database_url)) as writer:
+            flow = writer.flows.create_flow("owner/repo", 1, 42)
+            writer.flows.set_quota(1234)
+        assert db.scalar("SELECT id FROM flows") == flow.id
+        assert db.one("SELECT * FROM runtime_settings") != defaults
+
+        reset_schema(db, reset)
+
+        assert db.scalar("SELECT 'flows'::regclass::oid") == table
+        # TRUNCATE replaces physical storage while DELETE preserves it.
+        assert (db.scalar("SELECT pg_relation_filenode('flows')") == storage) is superuser
+        assert db.all("SELECT * FROM runtime_settings") == [defaults]
+        assert not db.exists("SELECT 1 FROM flows")
+        assert db.scalar("SHOW session_replication_role") == "origin"
+        with closing(Store(db.database_url)) as reader:
+            assert reader.flows.create_flow("owner/repo", 1, 42).id == flow.id
