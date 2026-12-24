@@ -2,13 +2,13 @@
 
 ## 目标
 
-Codex 执行期间，Worker 将已完成的历史条目转换成现有 [HistoryItem](../../app/contracts/conversation.py#L74)，把正文、本地附件引用和 Flow、Attempt 归属追加到 `worker.sqlite3`。写入、执行收尾和离线导出均不请求控制端。只有在线读取需要展示附件时才登记文件，在返回副本中替换为公开链接。历史正文长期保留。普通附件直接引用工作区原件，内嵌图片和音频按工作区代次保存。原件被清理或原分配失效后，相关链接不可用。JSONL 按需导出，不维护第二份历史。同一转换接口也接受原生 rollout JSONL。复用现有附件登记协议，保留原生会话文件、续办、现有历史查询和分页协议。
+Codex 执行期间，Worker 将已完成的历史条目转换成现有 [HistoryItem](../../app/contracts/conversation.py#L74)，把正文、本地附件引用和 Flow、Attempt 归属追加到 `worker.sqlite3`。写入、执行收尾和离线导出均不请求控制端。只有在线读取需要展示附件时才登记文件，在返回副本中替换为公开链接。历史正文长期保留。普通附件直接引用工作区原件，内嵌图片和音频按工作区代次保存。原件被清理或原分配失效后，相关链接不可用。JSONL 按需导出，不维护第二份历史。同一转换接口也接受原生 rollout JSONL。Codex 的正常查询统一由 HistoryStore 提供数据，保留原生会话文件、续办、旧会话兼容和现有对外协议。
 
 ## 方案
 
 ### 验收示例
 
-[App Server](../../app/worker/agents/codex/app_server.py#L150) 发出完成通知时，暂停控制端的附件登记服务，保持执行连接可用。以下示例展示拟议行为。假设 `binding` 是 Flow 42 的原始工作区绑定，该工作区内有可读的 `out/report.txt`，报告内容为 `b"v1"`。测试在 turn 结束前从独立连接读取已提交记录。
+[App Server](../../app/worker/agents/codex/app_server.py#L150) 发出完成通知时，暂停控制端的附件登记服务，保持执行连接可用。以下示例展示拟议行为。假设 `binding` 是 Flow 42 的原始工作区绑定，该工作区内有可读的 `out/report.txt`，报告内容为 `b"v1"`。测试从新会话创建时开始记录，在 turn 结束前从独立连接读取已提交记录。
 
 ```python
 body = "见 [报告](out/report.txt)"
@@ -37,7 +37,9 @@ await turn.finish()
 await worker.restart()
 registration.assert_not_called()
 await registration.resume()
-page = await worker.read_recorded_page(sid, after_seq=0, limit=10)
+page = await worker.read_history(HistoryQuery(session_id=sid, limit=10))
+assert page.items[0].id == f"{sid}:recorded:1"
+assert page.next_cursor
 link = registration.returned_link
 assert page.items[0].content.text == f"见 [报告]({link}#name=report.txt)"
 assert next(store.export_jsonl(sid)) == first
@@ -50,6 +52,9 @@ assert (await http.get(link)).status_code == 404
 assert next(store.export_jsonl(sid)) == first
 ```
 
+- 通过控制端会话接口读取上述新会话。禁止访问原生文件时仍可读取 SQLite 中的记录并下载附件。验证空会话首页和末页的游标可用于继续轮询。再追加一条记录后，原样传回上一页的 `next_cursor`，只返回新增内容。跨会话、未知来源、越界或已失效的游标返回 `cursor_invalid`。
+- 为升级前的旧会话准备两轮原生历史，仅在 SQLite 保存续办的一轮。无游标查询仍能看到完整的原生历史。旧原生游标按原文件位置续读。缺失原文件时不能把仅有的后缀当作完整会话。无可靠归属时查询不写入任何记录。
+- 对同一新会话分别验证在线查询和跨 Flow 只读查询。只读响应不登记附件，不泄露下载能力、工具原文、凭据或本地句柄。Amp 和 Agy 使用原有读取与游标逻辑。
 - 在实时示例中再完成一条消息。重新导出的首行与首次一致，共两行，每行独立通过模型校验。即使 turn 汇总再次包含两条消息，也只保存两条。续办同一会话继续追加，其他会话单独存储。
 - Flow 42 在 Attempt 101 写入上述两条消息后，用 Attempt 102 续办同一会话并写入第三条。按会话读取返回序号 1、2、3。按 Flow 42 和 Attempt 102 在该会话内分页只返回序号 3，换成 Flow 43 则为空。用 `EXPLAIN QUERY PLAN` 确认按 Attempt 分页命中联合索引，无需额外排序。
 - 同一命令的调用和结果按顺序生成 `tool_call`、`tool_result`，共享 `call_id`。不因正文相同合并独立消息。分析内容、凭据、原始协议包和本地附件定位字段不能进入标准条目。
@@ -88,20 +93,31 @@ class HistoryStore:
 
    | 表 | 数据与约束 |
    | --- | --- |
+   | 已有 `kv` | 按 Codex 会话持久化从新建时开始记录的标记。旧会话续办不补发标记，已有条目不自动视为完整历史。 |
    | `history_items` | 非空整数 `flow_id` 和 `attempt_id`、会话 ID、递增序号、稳定来源键、标准 HistoryItem JSON。主键为 `(session_id, seq)`，会话内来源键唯一。新增非唯一联合索引 `history_items_by_attempt (flow_id, attempt_id, session_id, seq)`。 |
    | `history_attachments` | 按会话、条目序号和附件序号关联展示名、媒体类型、文件句柄和本地引用。复用现有 `link` 列，兼容旧记录的公开链接。 |
    | 已有 `file_links` | 为历史句柄保存原始工作区绑定、来源种类和文件身份，避免不同代次复用句柄。旧句柄仍按原规则读取。 |
 
 5. 重放已入库的来源键时保留原 Flow 和 Attempt 归属。Worker 在事务外完成本地文件校验并取得私有句柄，在短事务中一起追加正文和附件关联。正文使用条目内的 `attachment:0` 等引用，重复使用同一附件时复用序号。句柄和文件定位信息只保存在本地表中。实时记录用 turn、条目标识和输出类别区分，同一来源缺少标识时用稳定的源内位置区分，文件记录按原生文件身份和字节偏移定位。文件导入使用独立会话历史，禁止向已有实时历史直接重放整份 rollout。写入失败时报告错误并停止本次记录，未关联的媒体随所属代次清理。
-6. 存储层按会话和序号升序读取 `after_seq` 之后的条目，从 0 开始请求第一页。`page_attempt` 同时匹配 Flow、Attempt 和会话，沿用会话序号。联合索引以 Flow 和 Attempt 开头，支持按 Flow 查找或进一步限定 Attempt，同一 Attempt 可包含多条历史。导出按同一顺序逐行返回 UTF-8 JSON，行尾为换行符。保留 [现有查询](../../app/worker/agents/codex/__init__.py#L104) 的原生读取入口和旧游标，首版不切换控制台查询数据源、不自动回填旧会话。实现时更新 [Worker 存储说明](../architecture/worker-storage.md) 和 [会话演练](../feature-walkthroughs/conversation.md)，链接覆盖上述行为的测试。
+6. 存储层按会话和序号升序读取 `after_seq` 之后的条目，从 0 开始请求第一页。`page_attempt` 同时匹配 Flow、Attempt 和会话，沿用会话序号。联合索引以 Flow 和 Attempt 开头，支持按 Flow 查找或进一步限定 Attempt，同一 Attempt 可包含多条历史。导出按同一顺序逐行返回 UTF-8 JSON，行尾为换行符。控制台与只读业务查询共用以下入口，不自动回填旧会话。实现时更新 [Worker 存储说明](../architecture/worker-storage.md) 和 [会话演练](../feature-walkthroughs/conversation.md)，链接覆盖上述行为的测试。
 
-### 惰性登记与兼容
+### 统一读取与兼容
 
-- [Worker Runtime](../../app/worker/runtime.py) 提供按需展示已持久化历史的读取入口 `read_recorded_page`，从 SQLite 取得页面及对应附件，关闭事务后再发起登记。只处理当前条目中有对应关联的引用，写入时避开正文已有的同名标记。不能从正文取得文件句柄，也不重新解析工作区路径。旧记录的公开链接直接沿用。
-- 每页按句柄去重，复用现有并发和超时限制。仅在返回副本中替换成功登记的链接。暂时失败的附件保留可读名称，下次查询重新尝试。原生控制台查询继续使用原有读取和登记流程。只读查询、SQLite 原始分页和离线 JSONL 导出均不发起登记。
+- [WorkerRuntime.read_history](../../app/worker/runtime.py) 是唯一业务入口。移除独立的 `read_recorded_page`，沿用 [HistoryQuery 和 HistoryPage](../../app/contracts/conversation.py)。[业务消息处理](../../app/worker/transport/business.py) 和控制端继续使用当前协议。Amp、Agy 路由保持原样。
+- Codex 新建线程时，在对外报告会话可查询之前记录来源。已标记的会话从 [HistoryStore](../../app/worker/state/history.py) 读取已提交的条目和附件关联，允许暂时为空。工作区换代、Worker 重启和同会话续办不改变来源。写入中断或发现记录缺失时显式报告不可用，不能静默切换同一条游标的数据源。标记只说明何时开始记录，不能证明没有缺行。
+- 未标记的旧会话和旧原生游标沿用 [Codex 原生读取](../../app/worker/agents/codex/__init__.py)。续办旧会话仍可追加本地记录，但不能用部分记录覆盖原生历史。恢复仍是显式操作。只有调用方验证完整性和原始归属后才能将重建的会话切换到 HistoryStore。此次不做增量修复或自动迁移。
+- 在 Worker 返回副本中用 `<session_id>:recorded:<seq>` 作为稳定条目 ID，满足[控制端校验](../../app/controler/workers/conversation.py)，保留 SQLite 来源键和 JSONL 原文。分页沿用共享容量规则，按最终返回 ID 计算大小。沿用现有游标封装，区别 SQLite 序号与原生字节偏移，校验会话、来源和位置。末页也返回可续读的游标，不能在两种位置间换算。
+- 两条来源共用查询超时、凭据脱敏和只读限制。只读请求在附件登记前返回，保留现有工具字段清理、调用 ID 脱敏和跨 Flow 可见性规则，过滤历史中已有的附件能力。正常展示由 Runtime 负责惰性登记，HistoryStore 只读本地数据。
+
+### 惰性登记
+
+- 从 SQLite 取得页面及对应附件，关闭事务后再发起登记。只处理当前条目中有对应关联的引用，写入时避开正文已有的同名标记。不能从正文取得文件句柄，也不重新解析工作区路径。旧记录的公开链接直接沿用。
+- 每页按句柄去重，复用现有并发和超时限制。仅在返回副本中替换成功登记的链接。暂时失败的附件保留可读名称，下次查询重新尝试。旧会话的原生查询沿用现有登记流程。只读查询、SQLite 原始分页和离线 JSONL 导出均不发起登记。
 - 沿用 [协议 v68](../../app/contracts/protocol/queries.py#L58) 的 `server.file_register(file_id)`。[控制端](../../app/controler/workers/files.py#L82) 从认证连接取得 Worker 身份，[映射存储](../../app/persistence/console.py#L483) 按 Worker 和文件句柄复用公开链接。下载时继续校验原工作区绑定和文件身份。无需修改控制端、登记协议或跨仓交付流程。
 
 ### 取舍
+
+- 按 SQLite 是否存在任意一条记录切换，会在旧会话续办时隐藏较早的历史。按查询临时拼接两种来源也无法可靠去重。固定会话来源能保持分页顺序和完整的旧历史，代价是未标记的旧会话仍依赖原生文件。
 
 - 写入时同步登记会让网络故障拖延执行结束。预生成公开 ID 并异步登记需要协议变更和持久化重试任务。惰性登记沿用现有接口，代价是首次在线展示需要等待登记，离线导出中的本地引用无法直接下载。
 - 仅在查询时转换无法保证无人查看时已有持久化记录。执行结束后再解析 rollout 会丢失执行中的可见性。实时记录与独立导入分开使用，首版不承诺跨来源自动合并。
