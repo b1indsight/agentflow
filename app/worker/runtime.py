@@ -89,6 +89,7 @@ from app.worker.agents.history_links import MAX_LINKED_PAGE_BYTES, link_history
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import CatalogUnavailable
 from app.worker.config import WorkerSettings
+from app.worker.execution.ask import ask_output_fields, run_ask
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.health import HealthFile
@@ -477,21 +478,14 @@ class WorkerRuntime:
         with ExitStack() as cleanup:
             cwd = (self.workspaces.inference_path if self.settings.execute else
                    Path(cleanup.enter_context(TemporaryDirectory(prefix="agentflow-infer-"))))
-            result = await agent.start(
-                task.messages, cwd, output_schema=task.output_schema,
-                context=None, model=model, effort=effort,
-                max_output_bytes=task.max_output_bytes, timeout_seconds=task.timeout_seconds,
-            )
+            result = await run_ask(agent, task, cwd, model=model, effort=effort)
         if result.exit_code != 0 or result.failure_kind is not None:
             raise InferenceError(InferenceFailure(
                 code="execution_timeout" if result.failure_kind == "timeout"
                 else result.failure_kind or "backend_error",
                 retry_after_seconds=result.retry_after_seconds,
             ), backend=adapter_version)
-        return InferenceOutput(
-            request_id=task.request_id, request_digest=task.digest, text=result.last_message,
-            adapter_version=adapter_version, model=result.model,
-        )
+        return InferenceOutput(**ask_output_fields(task, result, adapter_version))
 
     async def _request_server[R: ToolResult](
         self,

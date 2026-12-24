@@ -1,0 +1,56 @@
+"""Agent call boundaries shared by preparation and standalone inference."""
+
+import asyncio
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.contracts.protocol.ask import WorkspaceAskInput, WorkspaceAskOutput
+from app.domain.ask import AskMessage
+from app.domain.inference_models import InferenceTask
+from app.domain.models import CodingExecutionContext, CodingExecutionResult
+from app.worker.execution.ask import ask_output_fields, run_ask
+from tests.flow_fixtures import PNG_IMAGE
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_workspace_ask_keeps_schema_outside_checkout_and_cleans_up(tmp_path, cancel):
+    skills = (tmp_path / "skills",)
+    request = WorkspaceAskInput(
+        messages=[AskMessage(role="user", content="Choose skills")], images=[PNG_IMAGE],
+        output_schema={"type": "object"}, max_output_bytes=123, timeout_seconds=12,
+    )
+
+    async def start(prompt, cwd, *, output_schema, context, **settings):
+        assert prompt == "Choose skills" and cwd == tmp_path
+        assert context == CodingExecutionContext(images=(PNG_IMAGE,), skill_dirs=skills, keep_session=False)
+        assert settings == {"model": "utility", "effort": "low", "max_output_bytes": 123, "timeout_seconds": 12}
+        assert not output_schema.is_relative_to(cwd)
+        assert json.loads(output_schema.read_text()) == request.output_schema
+        if cancel:
+            raise asyncio.CancelledError
+        return CodingExecutionResult("workspace-session", "{}", 0, model="actual")
+
+    agent = AsyncMock()
+    agent.start.side_effect = start
+    call = run_ask(agent, request, tmp_path, model="utility", effort="low", skill_dirs=skills)
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    else:
+        run = await call
+        output = WorkspaceAskOutput(**ask_output_fields(request, run, "test/v1"), session_id=run.session_id)
+        assert output.parse_for(request) == {}
+        assert output.session_id == "workspace-session" and output.model == "actual"
+    assert not agent.start.await_args.kwargs["output_schema"].parent.exists()
+
+
+async def test_single_message_inference_keeps_role_and_has_no_workspace_context(tmp_path):
+    request = InferenceTask(messages=[AskMessage(role="user", content="Summarize")])
+    agent = AsyncMock()
+    await run_ask(agent, request, tmp_path, model=None, effort=None)
+    agent.start.assert_awaited_once_with(
+        request.messages, tmp_path, context=None, output_schema=None, model=None, effort=None,
+        timeout_seconds=request.timeout_seconds, max_output_bytes=request.max_output_bytes,
+    )

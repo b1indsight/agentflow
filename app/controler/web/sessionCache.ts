@@ -22,6 +22,10 @@ export class SessionCache<K, V> {
       throw new RangeError("Cache limits must be positive safe integers");
   }
 
+  has(key: K): boolean {
+    return this.entries.has(key);
+  }
+
   get(key: K): V | undefined {
     const entry = this.entries.get(key);
     if (entry !== undefined) {

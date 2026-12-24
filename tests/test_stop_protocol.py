@@ -435,7 +435,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
 
     class Agent(RecordingAgent):
         async def start(self, task, path, *, output_schema=None, context=None, model=None,
-                        effort=None, max_output_bytes=None):
+                        effort=None, max_output_bytes=None, timeout_seconds=None):
             nonlocal repo
             repo = path
             assert (path / "README.md").read_text() == "base\n"
@@ -661,8 +661,9 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
 
     class Agent(RecordingAgent):
         async def start(self, task, cwd, *, output_schema=None, context=None, model=None,
-                        effort=None, max_output_bytes=None):
+                        effort=None, max_output_bytes=None, timeout_seconds=None):
             if context is None or context.github is None:
+                assert timeout_seconds is None
                 from app.domain.models import CodingExecutionResult
                 return CodingExecutionResult("ask-session", '{"title":"Task","branch_slug":"feat/task"}', 0)
             flow_id = next(item.flow_id for item in pool.inventory()

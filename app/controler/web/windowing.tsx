@@ -204,8 +204,10 @@ interface WindowProps {
   itemKey: (index: number) => RowKey;
   children: (index: number) => ReactNode;
   estimate?: number | ((index: number) => number);
-  /** Window expensive rows even when the list fits within the normal row budget. */
-  virtualize?: boolean;
+  /** Lower the windowing threshold for expensive rows without changing scroll anchoring. */
+  virtualizeAfter?: number;
+  /** Only the outer list should hold the end of a shared scroll pane. */
+  anchorEnd?: boolean;
   onRange?: (indexes: number[]) => void;
   onVisibleRange?: (keys: readonly RowKey[], anchorKey: RowKey | null) => void;
   /** Preserve a logical row across layout/remounts; resolve is called only for missing row keys. */
@@ -219,7 +221,8 @@ export function WindowList({
   itemKey,
   children,
   estimate = 180,
-  virtualize = false,
+  virtualizeAfter = MAX_ROWS,
+  anchorEnd = false,
   onRange,
   onVisibleRange,
   reading,
@@ -227,7 +230,7 @@ export function WindowList({
 }: WindowProps) {
   const memory = useContext(Memory);
   const preserveReadingAnchor = Boolean(reading);
-  const large = virtualize || count > MAX_ROWS;
+  const large = count > Math.min(virtualizeAfter, MAX_ROWS);
   const host = useRef<HTMLDivElement>(null);
   const measured = useRef(new Map<RowKey, number>());
   const [root, setRoot] = useState<HTMLElement | null>(null);
@@ -307,7 +310,7 @@ export function WindowList({
     // would cache zero and rewind the pane when a long file comes into view.
     enabled: large && root !== null,
     // Hold the end during late measurements without pulling an unscrolled list down.
-    anchorTo: virtualize && root?.scrollTop ? "end" : "start",
+    anchorTo: anchorEnd && root?.scrollTop ? "end" : "start",
     // Let React batch range updates instead of forcing layout changes during size delivery.
     useFlushSync: false,
     getScrollElement: () => (large ? root : null),
@@ -508,6 +511,8 @@ export function WindowList({
     }
   };
   useLayoutEffect(() => {
+    // A retained conversation reattaches to a new detail viewport on reveal.
+    if (reading) layout.current.restore = memory.bookmarks.get(reading.key);
     setRoot(host.current?.closest<HTMLElement>("[data-scroll-root]") ?? null);
   }, []);
   useLayoutEffect(settleLayout);
