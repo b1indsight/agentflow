@@ -2,7 +2,7 @@
 
 ## 目标
 
-Codex 执行期间，Worker 将已完成的历史条目转换成现有 [HistoryItem](../../app/contracts/conversation.py#L74)，把正文、本地附件引用和 Flow、Attempt 归属追加到 `worker.sqlite3`。写入、执行收尾和离线导出均不请求控制端。只有在线读取需要展示附件时才登记文件，在返回副本中替换为公开链接。正常执行只追加。仅在显式修复时，允许以可信原生文件为准，完整替换指定会话的标准历史。普通附件直接引用工作区原件，内嵌图片和音频按工作区代次保存。原件被清理或原分配失效后，相关链接不可用。JSONL 按需导出，不维护第二份历史。同一转换接口也接受原生 rollout JSONL。Codex 的正常查询统一由 HistoryStore 提供数据，保留原生会话文件、续办、旧会话兼容和现有 Worker 协议。控制端在会话列表中区分历史缺失和 Worker 离线。
+Codex 执行期间，Worker 将已完成的历史条目转换成现有 [HistoryItem](../../app/contracts/conversation.py#L74)，把正文、本地附件引用和 Flow、Attempt 归属追加到 `worker.sqlite3`。写入、执行收尾和离线导出均不请求控制端。只有在线读取需要展示附件时才登记文件，在返回副本中替换为公开链接。正常执行只追加。仅在显式修复时，允许以可信原生文件为准，完整替换指定会话的标准历史。普通附件直接引用工作区原件，内嵌图片和音频按工作区代次保存。原件被清理或原分配失效后，相关链接不可用。JSONL 按需导出，不维护第二份历史。同一转换接口也接受原生 rollout JSONL。Codex 的正常查询统一由 HistoryStore 提供数据，保留原生会话文件、续办、旧会话兼容和现有 Worker 协议。控制端在会话列表中区分历史缺失和 Worker 离线。会话查询用纯数据模型 `ConversationPage` 包装 Worker 返回的 `HistoryPage`，整页共用一份会话归属。
 
 ## 方案
 
@@ -55,6 +55,24 @@ assert next(store.export_jsonl(sid)) == first
 - 重放同一完成事件或重新导入同一份文件，已提交的条目和引用均不增加。模拟批次写入失败，该批条目和关联一起回滚，既有历史和执行结果不变。
 - 首次在线读取模拟登记超时，仍能读到正文。恢复后再次读取时得到可下载链接。重复引用同一文件只登记一次，控制端重复收到相同 Worker 和句柄时返回原链接。已有历史中的公开链接保持原样。伪造的引用、没有对应附件关联的文本和只读查询不能触发登记。
 - 本地校验失败保留已脱敏正文和原引用。外部 URL、代码示例、工具参数和结果里的路径不触发额外文件授权。原生在线读取遇到半行留待下次读取。完整重建遇到半行则失败，旧数据保持不变。
+
+#### 会话查询验收
+
+沿用[跨会话查询用例](../../tests/test_conversation_e2e.py)。第一段会话的最后一页返回 `Fixed`，第二段会话的第一页返回 `Follow-up`。客户端始终使用外层游标续读。
+
+```python
+data = second.json()
+assert data["history"]["items"][0]["content"]["text"] == "Fixed"
+assert not data["history"]["has_more"] and data["has_more"]
+third = await http.get(endpoint, params={"cursor": data["next_cursor"]})
+page = ConversationPage.model_validate_json(third.content)
+assert page.history.session_id == page.sessions[0].session_id == other_session
+assert page.sessions[0].attempt_id == continuation.id
+assert page.history.items[0].content.text == "Follow-up"
+assert page.model_dump(mode="json") == third.json()
+```
+
+仅选取条目 ID 导出时，每条记录只含 `id`。验证控制台跨页归档的归属和顺序不变。对比可读但没有记录的会话和无法读取的旧会话，前者返回 `history.items=[]`，后者返回 `history=null` 并保留缺口和下一会话游标。
 
 ### 分项验收
 
@@ -120,6 +138,14 @@ class HistoryStore:
 5. 重放已入库的来源键时保留原 Flow 和 Attempt 归属。Worker 在事务外完成本地文件校验并取得私有句柄，在短事务中一起追加正文和附件关联。正文使用条目内的 `attachment:0` 等引用，重复使用同一附件时复用序号。句柄和文件定位信息只保存在本地表中。实时记录用 turn、条目标识和输出类别区分，同一来源缺少标识时用稳定的源内位置区分，导入记录用会话内的 `file:<offset>` 定位。实时追加入口拒绝文件条目。只有显式重建能替换已存历史。写入失败时报告错误并停止本次记录，未关联的媒体随所属代次清理。
 6. 存储层按会话和序号升序读取 `after_seq` 之后的条目，从 0 开始请求第一页。`page_attempt` 同时匹配 Flow、Attempt 和会话，沿用会话序号。联合索引以 Flow 和 Attempt 开头，支持按 Flow 查找或进一步限定 Attempt，同一 Attempt 可包含多条历史。导出按同一顺序逐行返回 UTF-8 JSON，行尾为换行符。控制台与只读业务查询共用以下入口，不自动回填旧会话。实现时更新 [Worker 存储说明](../architecture/worker-storage.md) 和 [会话演练](../feature-walkthroughs/conversation.md)，链接覆盖上述行为的测试。
 
+### 控制端会话页
+
+[ConversationPage](../../app/contracts/conversation.py) 只声明字段，移除自定义校验、序列化和 OpenAPI 方法。保留外层 `flow_id`、`sessions`、`next_cursor`、`has_more`、`unavailable_reason`，用 `history: HistoryPage | None = None` 替换顶层 `items`。
+
+- [会话服务](../../app/controler/workers/conversation.py) 每次读取一个会话，将已核对会话 ID 的 Worker 页直接放入 `history`。存在历史页时，`sessions` 中只有对应的一个会话。没有 Worker 或会话时，`history` 为空，`sessions` 为空列表，保留不可用原因。旧会话不可读时仍保留该会话的状态，末会话失败沿用原错误处理。
+- [归档同步器](../../app/controler/console/sync.py) 从 `history.items` 读取条目，从 `sessions[0]` 取得可信归属。没有历史页时仍处理缺口和外层检查点。内层游标仅描述当前会话，外层游标用于 Flow 续读。
+- [HTTP 接口](../architecture/conversation-api.md) 的响应结构发生不兼容变化。客户端将 `items` 改为读取 `history.items`，将条目上的 `attempt_id`、`session_id`、`session_generation` 改为读取 `sessions[0]` 的对应字段。同步更新接口示例和 OpenAPI 测试。Worker 协议、SQLite 和 JSONL 格式不变。
+
 ### 统一读取与兼容
 
 - [WorkerRuntime.read_history](../../app/worker/runtime.py) 是唯一业务入口。移除独立的 `read_recorded_page`，沿用 [HistoryQuery 和 HistoryPage](../../app/contracts/conversation.py)。[业务消息处理](../../app/worker/transport/business.py) 和控制端继续使用当前协议。Amp、Agy 路由保持原样。
@@ -136,6 +162,8 @@ class HistoryStore:
 - 沿用 [协议 v68](../../app/contracts/protocol/queries.py#L58) 的 `server.file_register(file_id)`。[控制端](../../app/controler/workers/files.py#L82) 从认证连接取得 Worker 身份，[映射存储](../../app/persistence/console.py#L483) 按 Worker 和文件句柄复用公开链接。下载时继续校验原工作区绑定和文件身份。沿用现有附件登记协议和跨仓交付流程。
 
 ### 取舍
+
+- 同时保留顶层和内层条目会重复传输正文。给每条记录补写会话字段会使返回值无法按 `HistoryItem` 直接校验，也会干扰字段筛选。统一使用嵌套页，代价是现有 HTTP 客户端需要迁移。
 
 - 每批单独加锁会让重建在批次之间插入，覆盖已经提交的实时记录。整轮持有 SQLite 写事务又会阻塞其他会话写入和本地附件登记。按会话持锁、按批次提交能同时满足互斥和执行期间可读的要求。
 
