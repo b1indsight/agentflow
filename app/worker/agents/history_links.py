@@ -292,22 +292,25 @@ async def _render(
         return value if persist else f"{value}#name={quote(path.name, safe='')}"
 
     links = await _resolve(selected, register_one, deadline)
-    markers: dict[str, str] = {}
     if persist:
+        # Aliases share a download handle but keep their own name and MIME type.
+        markers: dict[tuple[str, str], str] = {}
         # Allocate in source order, independently of I/O completion and untrusted text.
         reserved = set(_LOCAL_REF.findall(page.items[0].content.text))
         index = 0
         for path in paths:
             if path in links:
                 handle = links[path]
-                if handle not in markers:
+                key = (handle, path.name)
+                if key not in markers:
                     while f"attachment:{index}" in reserved:
                         index += 1
                     marker = f"attachment:{index}"
-                    markers[handle] = marker
+                    markers[key] = marker
                     media_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
                     attachments[marker] = Attachment(handle, path.name, media_type, marker)
                     index += 1
+                links[path] = markers[key]
 
     # Each edit changes only one JSON string. Track its encoded delta and build the text once.
     remaining = MAX_LINKED_PAGE_BYTES - sum(len(item.model_dump_json().encode()) for item in page.items)
@@ -321,7 +324,7 @@ async def _render(
             path = dest.source
             if path not in links or end > cursor:
                 continue
-            link = markers[links[path]] if persist else links[path]
+            link = links[path]
             if dest.kind == "media" and item.kind == "message":
                 link = f"[音频]({link})" if text[start:end] == "[audio]" else f"![输入图片]({link})"
             elif dest.kind == "bare":
@@ -333,7 +336,7 @@ async def _render(
             parts.extend((text[end:cursor], link))
             cursor = start
             if persist:
-                applied.append(markers[links[path]])
+                applied.append(links[path])
         if parts:
             parts.append(text[:cursor])
             item.content.text = "".join(reversed(parts))

@@ -304,6 +304,29 @@ async def test_publication_after_restart_scopes_markers_and_deduplicates_handles
     assert list(store.export_jsonl(SESSION)) == before
 
 
+async def test_aliases_keep_display_metadata_but_publish_one_handle(recording):
+    converter, recorder, binding, pool = recording
+    workspace = (await pool.get(binding)).path
+    (workspace / "report.txt").write_text("ok")
+    (workspace / "alias.html").symlink_to("report.txt")
+    body = "[text](report.txt) [html](alias.html) [again](report.txt)"
+    items = converter.convert(SESSION, event({"type": "agentMessage", "text": body}))
+    await recorder.append(SESSION, items, binding=binding, attempt_id=1)
+
+    page, refs = recorded_page(recorder.store, HistoryQuery(session_id=SESSION), 0)
+    assert [(ref.name, ref.media_type) for ref in refs[0]] == [
+        ("report.txt", "text/plain"), ("alias.html", "text/html"),
+    ]
+    assert refs[0][0].handle == refs[0][1].handle
+    publish = AsyncMock(return_value="/api/files/report")
+    linked = await publish_recorded_page(page, refs, publish, deadline=asyncio.get_running_loop().time() + 3)
+    publish.assert_awaited_once_with(refs[0][0].handle)
+    assert linked.items[0].content.text == (
+        "[text](/api/files/report#name=report.txt) [html](/api/files/report#name=alias.html) "
+        "[again](/api/files/report#name=report.txt)"
+    )
+
+
 async def test_recorded_page_keeps_legacy_links_and_respects_page_boundary(recording):
     converter, recorder, binding, pool = recording
     legacy = "/api/files/" + "a" * 32 + "#name=report"
