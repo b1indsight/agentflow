@@ -156,10 +156,11 @@ def _media(target: Path | Literal["inline"], url: str, selected: dict[str, Path 
             return selected[name]
         if len(selected) >= MAX_LOCAL_FILES:
             return None
+        media = InlineMedia(name, data)
         if target == "inline":
-            selected[name] = InlineMedia(name, data)
+            selected[name] = media
         else:
-            save_history_file(target / name, data)
+            save_history_file(target.parent, target, media)
             selected[name] = target / name
         return selected[name]
     except (FileFailure, ValueError, OSError, wave.Error, EOFError, RuntimeError):
@@ -190,8 +191,10 @@ def visible_message(role: object, blocks: list, *, live: bool = False) -> bool:
     return role in _MESSAGE_ROLES and any(_block_text(b, live=live) is not None for b in blocks)
 
 
-def generated_image(data: str) -> Path | InlineMedia | None:
-    return _media("inline", "data:image/png;base64," + data, {})
+def generated_image(data: str) -> tuple[str, dict[tuple[int, int], Path | InlineMedia]]:
+    text = "[image]"
+    image = _media("inline", "data:image/png;base64," + data, {})
+    return text, {(0, len(text)): image} if image else {}
 
 
 def redact_blocks(
@@ -308,7 +311,7 @@ class CodexHistoryConverter:
                         yield tool_summary(item_id, timestamp, result=False)
                         yield tool_summary(prefix + "1", timestamp, result=True)
                         continue
-                    spans = {}
+                    spans: dict[tuple[int, int], Path | InlineMedia] = {}
                     args: object
                     if kind == "commandExecution":
                         args = {"command": item.get("command"), "cwd": item.get("cwd")}
@@ -325,10 +328,7 @@ class CodexHistoryConverter:
                             output = error["message"]
                     elif kind == "imageGeneration" and isinstance(item.get("result"), str):
                         args = {"revisedPrompt": item.get("revisedPrompt")}
-                        output = "[image]"
-                        media = generated_image(item["result"])
-                        if media:
-                            spans = {(0, len(output)): media}
+                        output, spans = generated_image(item["result"])
                     else:
                         args = {k: item[k] for k in ("query", "path", "revisedPrompt", "tool") if k in item}
                         output = "[image]" if kind == "imageGeneration" else item.get("status")

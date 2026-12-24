@@ -443,10 +443,10 @@ class CodexHistory:
             data.update(role="assistant", kind="tool_call", call_id=call_id, content=content)
             result = payload.get("result")
             if media == "inline" and isinstance(result, str) and result:
-                image = generated_image(result)
-                if image is not None:
-                    content.text = "[image]"
-                    return LocalFileItem.model_validate({**data, "file_spans": {(0, len(content.text)): image}})
+                text, spans = generated_image(result)
+                if spans:
+                    content.text = text
+                    return LocalFileItem.model_validate({**data, "file_spans": spans})
         else:
             return masked_message(item_id, timestamp)
         return HistoryItem.model_validate(data)

@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import sqlite3
 import stat
 from collections.abc import Awaitable, Callable, Iterator
@@ -174,9 +175,13 @@ class HistoryFile(BaseModel):
 _history_publication = Lock()
 
 
-def _publish_media(directory: int, name: str, data: bytes) -> LocalFile:
-    """Anchor staging, publication and verification to one open directory."""
-    with _history_publication:
+def save_history_file(root: Path, folder: Path, media: InlineMedia) -> LocalFile:
+    """Write converter output under one verified directory, reusing identical files."""
+    name, data = media.name, media.data
+    if len(data) > MAX_FILE_BYTES or not re.fullmatch(r"[a-f0-9]{64}\.[a-z0-9]+", name):
+        raise FileFailure("file_unreadable")
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with _directory(root, folder, create=True) as directory, _history_publication:
         try:
             identity, saved = _read_workspace(directory, Path(name))
         except FileNotFoundError:
@@ -193,14 +198,6 @@ def _publish_media(directory: int, name: str, data: bytes) -> LocalFile:
     if saved != data:
         raise FileFailure("file_changed")
     return identity
-
-
-def save_history_file(path: Path, data: bytes) -> None:
-    """Materialize a native query's media in its configured cache."""
-    root = path.parent.parent
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with _directory(root, path.parent, create=True) as directory:
-        _publish_media(directory, path.name, data)
 
 
 class WorkerFileService:
@@ -353,13 +350,7 @@ class WorkerFileService:
 
         def collect(fd: int, directory: Path) -> str:
             if isinstance(source, InlineMedia):
-                folder = pool.history_media(binding)
-                name = Path(source.name)
-                if (len(source.data) > MAX_FILE_BYTES or name.name != source.name
-                        or name.stem != hashlib.sha256(source.data).hexdigest()):
-                    raise FileFailure("file_unreadable")
-                with _directory(self._root, folder, create=True) as media_fd:
-                    identity = _publish_media(media_fd, name.name, source.data)
+                identity = save_history_file(self._root, pool.history_media(binding), source)
             else:
                 target = resolve_session_file(directory, source)
                 self._check_console(target)
