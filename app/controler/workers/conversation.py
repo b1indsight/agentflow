@@ -14,7 +14,6 @@ from app.communication.gateway import Gateway
 from app.communication.requests import BoundedQueryBroker
 from app.contracts.conversation import (
     ConversationFailure,
-    ConversationItem,
     ConversationPage,
     HistoryItem,
     HistoryPage,
@@ -173,10 +172,7 @@ class ConversationService:
         ).decode()
         return ConversationPage(
             flow_id=flow_id,
-            items=[
-                ConversationItem.model_validate({**item.model_dump(), **attribution})
-                for item in page.items
-            ] if page else [],
+            items=page.items if page else [],
             sessions=[
                 SessionHistory.model_validate(
                     {

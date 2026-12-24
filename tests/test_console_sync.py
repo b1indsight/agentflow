@@ -142,11 +142,8 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     assert attempt is not None
     only_worker(store._db)
     conversations = Mock(spec=ConversationService)
-    item = conversation.ConversationItem(
+    item = conversation.HistoryItem(
         id="record-1",
-        attempt_id=attempt.id,
-        session_id="12345678-1234-1234-1234-123456789abc",
-        session_generation=0,
         timestamp=(issue_flow.created_at + timedelta(days=1)).isoformat(),
         role="assistant",
         kind="message",
@@ -165,7 +162,8 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     )})
     conversations.read = AsyncMock(
         return_value=conversation.ConversationPage(
-            flow_id=issue_flow.id, items=[item, tool, result], next_cursor="eof-checkpoint"
+            flow_id=issue_flow.id, items=[item, tool, result], sessions=[session_history(issue_flow)],
+            next_cursor="eof-checkpoint"
         )
     )
     sync = ConsoleSynchronizer(Mock(spec=GitHubApp), conversations, database=store._db)

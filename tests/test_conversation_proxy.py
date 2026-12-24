@@ -410,7 +410,12 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
     assert missing.items == [] and missing.has_more
     assert missing.sessions[0].status == "not_found"
     resumed = await service.read(flow.id, missing.next_cursor, 100)
-    assert resumed.items[0].session_id == OTHER
+    assert resumed.sessions[0].session_id == OTHER
+    assert type(resumed.items[0]) is conversation.HistoryItem
+    assert resumed.model_dump(mode="json")["items"][0]["session_id"] == OTHER
+    for sessions in ([], [*missing.sessions, *resumed.sessions]):
+        with pytest.raises(ValueError, match="single session"):
+            conversation.ConversationPage(flow_id=flow.id, items=resumed.items, sessions=sessions)
     with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
         await service.read(flow.id, base64.urlsafe_b64encode(b'{"index":0}').decode(), 100)
 

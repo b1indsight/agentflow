@@ -11,9 +11,9 @@ import pytest
 
 from app.contracts.conversation import (
     ConversationFailure,
-    ConversationItem,
     HistoryItem,
     HistoryQuery,
+    SessionHistory,
 )
 from app.contracts.files import FileFailure
 from app.controler.console.sync import ConsoleSynchronizer
@@ -518,11 +518,14 @@ async def test_recorded_order(recording):
     page, _ = recorded_page(HistoryStore(store.root, store.files), HistoryQuery(session_id=SESSION))
     assert len(page.items) == 12 and all(item.timestamp for item in page.items)
     assert page.items[6].timestamp >= page.items[5].timestamp
+    session = SessionHistory(
+        attempt_id=1, session_id=SESSION, session_generation=0, status="available",
+        starts_at_beginning=True, reached_end=True,
+    )
     observations = []
     for item in page.items:
         item.timestamp = page.items[0].timestamp
-        attributed = ConversationItem(**item.model_dump(), attempt_id=1, session_id=SESSION, session_generation=0)
-        observations.append(ConsoleSynchronizer._worker(attributed, Mock()))
+        observations.append(ConsoleSynchronizer._worker(item, session, Mock()))
     assert sorted(observations, key=lambda row: (row.occurred_at, row.key)) == observations
     assert observations[0].key == f"worker:1:0:{SESSION}:recorded:0000000000000000001"
     assert observations[0].metadata["record_id"] == f"{SESSION}:recorded:1"

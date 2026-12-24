@@ -4,7 +4,18 @@ import base64
 import json
 from typing import Annotated, Literal, Self
 
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    GetJsonSchemaHandler,
+    PrivateAttr,
+    SerializerFunctionWrapHandler,
+    field_serializer,
+    model_validator,
+)
+from pydantic.json_schema import JsonSchemaValue
+from pydantic_core import CoreSchema
 
 MAX_HISTORY_TIMESTAMP = 64
 MAX_HISTORY_TOOL_FIELD = 256
@@ -66,6 +77,13 @@ class SessionHistory(ConversationModel):
     starts_at_beginning: bool
     reached_end: bool
 
+    def archive_key(self, record_id: str) -> str:
+        """Preserve existing observations and order equal timestamps by numeric SQLite sequence."""
+        prefix, separator, seq = record_id.rpartition(":recorded:")
+        if separator and prefix == self.session_id and seq.isdecimal():
+            record_id = f"{prefix}:recorded:{seq.zfill(19)}"
+        return f"worker:{self.attempt_id}:{self.session_generation}:{record_id}"
+
 
 class ConversationContent(ConversationModel):
     text: str = ""
@@ -110,28 +128,45 @@ class HistoryPage(ConversationModel):
     has_more: bool = False
 
 
-class ConversationItem(HistoryItem):
-    attempt_id: int = Field(gt=0)
-    session_id: SessionId
-    session_generation: int = Field(ge=0)
-
-    @property
-    def archive_key(self) -> str:
-        """Preserve existing observations and order equal timestamps by numeric SQLite sequence."""
-        record_id = self.id
-        prefix, separator, seq = record_id.rpartition(":recorded:")
-        if separator and prefix == self.session_id and seq.isdecimal():
-            record_id = f"{prefix}:recorded:{seq.zfill(19)}"
-        return f"worker:{self.attempt_id}:{self.session_generation}:{record_id}"
+_ATTRIBUTION = ("attempt_id", "session_id", "session_generation")
 
 
 class ConversationPage(ConversationModel):
     flow_id: int = Field(gt=0)
-    items: list[ConversationItem] = Field(default_factory=list, max_length=500)
+    items: list[HistoryItem] = Field(default_factory=list, max_length=500)
     sessions: list[SessionHistory] = Field(default_factory=list, max_length=128)
     next_cursor: str | None = Field(default=None, max_length=2048)
     has_more: bool = False
     unavailable_reason: Literal["no_worker", "no_session"] | None = None
+
+    @model_validator(mode="after")
+    def _check_session(self) -> Self:
+        if self.items and len(self.sessions) != 1:
+            raise ValueError("Records must belong to a single session")
+        return self
+
+    @field_serializer("items", mode="wrap", when_used="json")
+    def _serialize_items(self, items: list[HistoryItem], handler: SerializerFunctionWrapHandler):
+        """Keep attribution on each HTTP record without copying it into worker history."""
+        if not items:
+            return []
+        attribution = self.sessions[0].model_dump(include=set(_ATTRIBUTION))
+        return [row | attribution for row in handler(items)]
+
+    @classmethod
+    def __get_pydantic_json_schema__(cls, schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
+        """Describe the extra HTTP fields without changing the worker's HistoryItem schema."""
+        page = handler(schema)
+        if handler.mode == "serialization":
+            fields = page["properties"]
+            item = handler.resolve_ref_schema(fields["items"]["items"])
+            session = handler.resolve_ref_schema(fields["sessions"]["items"])
+            attribution = {key: session["properties"][key] for key in _ATTRIBUTION}
+            fields["items"]["items"] = {
+                **item, "properties": item["properties"] | attribution,
+                "required": [*item["required"], *_ATTRIBUTION],
+            }
+        return page
 
 
 ConversationError = Literal[
