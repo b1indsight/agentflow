@@ -410,6 +410,8 @@ test("reviews files and quotes selected diff lines into the existing draft", asy
   await ui.button("全部展开").click();
   // Expanding the virtual list mounts the diff after the card enters the viewport.
   await expect(latest.locator(".diff-code")).toHaveCount(2);
+  // Quoting must append to the latest local edit even when the diff stays mounted.
+  await draft.pressSequentially("补充");
   await latest.locator(".diff-code").evaluateAll((cells) => {
     const range = document.createRange();
     range.setStart(cells[0], 0);
@@ -420,7 +422,7 @@ test("reviews files and quotes selected diff lines into the existing draft", asy
   await within(latest).button("引用选中代码").click();
   await expect(draft).toBeVisible();
   await expect(draft).toHaveValue(
-    "已有草稿\n\nlatest.ts (新 L1–新 L2)\n```diff\n+first line\n+second line\n```",
+    "已有草稿补充\n\nlatest.ts (新 L1–新 L2)\n```diff\n+first line\n+second line\n```",
   );
 });
 
@@ -433,8 +435,8 @@ test("workspace diff scrolls continuously and mounts only nearby files", async (
     { ...blockedFlow, ...flow, workspace_diff: counts },
   ]);
   const patch = Array.from({ length: 100 }, (_, i) => {
-    // More than 60 groups of 32 lines mounts a second virtual list in the same scroll pane.
-    const lines = i === 50 ? 2100 : 1;
+    // Exactly 60 groups used to mount all 1,920 lines in the shared scroll pane.
+    const lines = i === 50 ? 1920 : 1;
     return (
       `diff --git a/f${i}.ts b/f${i}.ts\n--- a/f${i}.ts\n+++ b/f${i}.ts\n@@ -0,0 +1,${lines} @@\n` +
       `+const n = ${i};\n`.repeat(lines)
@@ -460,6 +462,8 @@ test("workspace diff scrolls continuously and mounts only nearby files", async (
     node.scrollTop = node.scrollHeight / 2;
   });
   await expect(file(50).getByRole("heading")).toBeInViewport();
+  await expect(file(50).locator(".diff-code").first()).toBeVisible();
+  expect(await file(50).locator(".diff-code").count()).toBeLessThan(512);
   // A scrollbar jump must reach the end without paging or keeping distant cards mounted.
   await pane.evaluate((node) => {
     node.scrollTop = node.scrollHeight;
@@ -4077,7 +4081,10 @@ test("returning to a cached flow keeps it resident when another flow is opened",
     await expect(page.locator(".refresh-boundary")).toBeEnabled();
   };
   await page.goto("/#board");
-  for (const id of [42, 43, 44, 45]) await visit(id);
+  await visit(42);
+  const first = await ui.exactText("会话 42").elementHandle();
+  for (const id of [43, 44, 45, 46]) await visit(id);
+  await expect(ui.exactText("会话 42")).toHaveCount(0);
   const initialReads = new Map(reads);
   // Revisiting a Flow without fetching must still promote it ahead of less recently read Flows.
   // Hold the mutable detail request: its latency must not hide an already loaded conversation.
@@ -4089,11 +4096,84 @@ test("returning to a cached flow keeps it resident when another flow is opened",
   await visit(42);
   release();
   expect(reads).toEqual(initialReads);
-  await visit(46);
+  // The sixth Flow must evict 43 while preserving the original Markdown DOM for 42.
+  await visit(47);
   await visit(42);
+  expect(await first!.evaluate((node) => node.isConnected)).toBe(true);
   expect(reads.get(42)).toBe(initialReads.get(42));
   await visit(43);
   expect(reads.get(43)).toBeGreaterThan(initialReads.get(43)!);
+});
+
+test("a hidden Flow resumes an interrupted diff only when visible again", async ({
+  page,
+  ui,
+}) => {
+  // Switch while a comparison is pending. The next panel owns all automatic detail reads.
+  await mockFlows(page, () => [flowDetail, flowItem({ id: 43 })]);
+  const { promise: started, resolve: hold } = deferred<Route>();
+  await page.route("**/api/flows/42/activity/content?**", hold, { times: 1 });
+  const { promise: events, resolve: stream } = deferred<Route>();
+  await page.route("**/api/flow-events", stream);
+  const projections: string[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.searchParams.get("sync") === "false")
+      projections.push(url.pathname);
+  });
+  await page.goto("/#flow/42/conversation");
+  await ui.exactButton("已编辑").click();
+  const pending = await started;
+  await page.evaluate(() => {
+    location.hash = "flow/43/conversation";
+  });
+  await expect(ui.exactButton("已编辑")).toHaveAttribute(
+    "aria-expanded",
+    "false",
+  );
+  await pending.abort();
+  const updated = page.waitForResponse("**/api/flows/43?sync=false");
+  await (
+    await events
+  ).fulfill({
+    contentType: "text/event-stream",
+    body: 'retry: 60000\nevent: flow.detail.v1\ndata: {"flow_id":42}\n\nevent: flow.detail.v1\ndata: {"flow_id":43}\n\n',
+  });
+  await updated;
+  expect(projections).toEqual(["/api/flows/43"]);
+  await page.evaluate(() => {
+    location.hash = "flow/42/conversation";
+  });
+  await expect(
+    ui.region("与上一版的差异").locator(".diff-code-delete"),
+  ).toHaveText("原来的活动正文");
+});
+
+test("returning immediately to a byte-evicted Flow reloads its conversation", async ({
+  page,
+  ui,
+}) => {
+  // Each snapshot fits alone but together they exceed the 16 MiB session budget.
+  const payload = "x".repeat(4.5 * 1024 * 1024);
+  await mockFlows(page, () => [flowDetail, flowItem({ id: 43 })]);
+  let version = 1;
+  await mockJson(page, /\/api\/flows\/\d+\/activity\?/, (url) => {
+    const body = `${url.pathname.split("/")[3]} revision ${version}`;
+    return singleActivityPage([
+      { ...activity, body, body_length: body.length, metadata: { payload } },
+    ]);
+  });
+  await page.goto("/#flow/42/conversation");
+  await expect(ui.exactText("42 revision 1")).toBeVisible();
+  await page.evaluate(() => {
+    location.hash = "flow/43/conversation";
+  });
+  await expect(ui.exactText("43 revision 1")).toBeVisible();
+  version++;
+  await page.evaluate(() => {
+    location.hash = "flow/42/conversation";
+  });
+  await expect(ui.exactText("42 revision 2")).toBeVisible();
 });
 
 test("an oversized refreshed conversation stays readable without retaining its old snapshot", async ({

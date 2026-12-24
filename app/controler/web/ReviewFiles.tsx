@@ -163,7 +163,8 @@ export default function ReviewFiles({
       {matches && matches.length > 0 && (
         <WindowList
           key={listVersion}
-          virtualize
+          virtualizeAfter={0}
+          anchorEnd
           label="差异文件"
           count={matches.length}
           itemKey={(row) => matches[row]}
@@ -384,6 +385,7 @@ function ContinuousFileDiff({
     );
     document.getSelection()?.removeAllRanges();
   }
+  // Two visible groups plus three overscan groups on each side fill a typical pane.
   const linesPerGroup = 32;
   const tokens = useDiffTokens(file);
   const groups = useMemo(() => {
@@ -400,6 +402,7 @@ function ContinuousFileDiff({
     <div ref={root} className="diff-window" aria-label="版本差异">
       <WindowList
         count={groups.length}
+        virtualizeAfter={8}
         itemKey={(i) => i}
         label="差异行组"
         estimate={linesPerGroup * 20}
