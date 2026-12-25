@@ -1,54 +1,74 @@
-# Codex 会话历史按字节续读
+# Codex 会话历史长行按字节续读
 
-让 Codex 会话历史的游标表示同一 Attempt 已消费的 JSONL 字节数。长行即使只显示预览，下一页也从完整记录之后开始。保留现有页面大小、条数限制和截断提示。本次不拆分单条消息，也不改变 rollout 导入限制、Amp 或 Agy。
+当一条公开消息、工具参数或工具输出超过单页容量时，调用方能用 `next_cursor` 继续读同一条记录，直到取完脱敏后的内容。单页大小仍受限。当前[转换器](../../app/worker/agents/codex/converter.py)在实时录制时会提前截短，恢复时还可能报 `history_limit`，所以写入和读取两端都要调整。
+
+范围包括 Codex 实时录制、可信 rollout 恢复、Worker 和 HTTP 会话分页，以及依赖完整记录的消费者。保留 Amp、Agy、跨 Flow 可见性和摘要策略。不恢复上游已经省略的内容。
 
 ## 方案
 
 ### 验收示例
 
-在同一 Worker 上，令 `agent` 使用 `store`。Attempt 1 的会话 `session` 依次存有两条消息，正文分别为 `"界" * 60000` 和 `"继续"`。通过现有接口执行以下示例，预期第一条的游标从当前的 1 变为第一行含换行符的 UTF-8 字节数。
+在空的 Attempt 1 中依次录制下列助手正文和一条“继续”消息。用同样内容从可信 rollout 恢复到空库，两种来源都要通过同一个示例。第一条正文的 UTF-8 大小超过 256 KiB，包含需要 JSON 转义的字符和唯一尾标。
 
 ```python
-first, second = store.export_jsonl(1)
+body = '界🙂"\n' * 60000 + "最后一字"
 
-def query(cursor=None):
-    return HistoryQuery(attempt_id=1, session_id=session, limit=1, cursor=cursor)
+def read(cursor=None):
+    return agent.read_history(HistoryQuery(
+        attempt_id=1, session_id=session, limit=1, cursor=cursor,
+    ))
 
-page = agent.read_history(query())
-assert page.has_more and len(page.items) == 1
-assert query(page.next_cursor).position[0] == len(first)
-tail = agent.read_history(query(page.next_cursor))
+page = read()
+first = page.items[0]
+parts = []
+while True:
+    item, = page.items
+    assert item.id == first.id and not item.truncated
+    assert item.fragment.offset == len("".join(parts).encode("utf-8"))
+    assert item.content.text
+    parts.append(item.content.text)
+    if item.fragment.final:
+        break
+    assert page.has_more
+    page = read(page.next_cursor)
+
+assert len(parts) > 1 and "".join(parts) == body
+tail = read(page.next_cursor)
 assert [item.content.text for item in tail.items] == ["继续"]
 assert not tail.has_more
-assert query(tail.next_cursor).position[0] == len(first) + len(second)
 ```
 
-- 用两条各自能放进空页、合计超过页面预算的消息再试，放宽条数限制。第一页停在第二条之前，下一页只返回第二条。若单条触发预览截断，仍按原始存储行的全部字节推进。
-- 在末尾追加第三条，用原末尾游标只读到新增记录。只读模式和普通模式的游标位置、条目 ID 一致，私有附件仍只在允许时读取。
-- 行内偏移（包括多字节字符内部）、越过末尾、跨会话、跨 Attempt 和旧行数游标均返回 `cursor_invalid`。按[会话读取流程](../feature-walkthroughs/conversation.md)从首页重读。
+- 通过 [HTTP 会话接口](../feature-walkthroughs/conversation.md)重复续读，确认每页独立可解析，按相同 ID 和字段拼接得到相同结果。每页满足现有序列化预算。普通短消息仍只返回一次，不带片段字段。
+- 覆盖工具参数和输出、正好装满一页、最后一条长消息读完后追加、同一游标重试。检查跨切点的凭据完整脱敏、附件可用、只读模式不发布私有引用。多字节字符内部、越界、错误来源或过期的游标返回 `cursor_invalid`。
+- 控制台只归档一条完整消息。中途重试不会重复或覆盖前半段。工具调用和结果分别只参与一次配对，分叉历史不会多出轮次。
 
 ### 模块接口与行为
 
-沿用[会话架构](../architecture/conversation-api.md)的分工。控制端继续透传 Worker 游标，HTTP 外层游标和 limit 的条数语义保持不变。实施时同步更新架构页和会话读取流程。
+沿用[会话架构](../architecture/conversation-api.md)的 Worker、控制端与客户端分层。实施时同步更新架构页、读取流程和接口示例。
 
-- [Worker 数据库](../../app/worker/state/database.py)为历史记录保存并索引每条记录的累计结束字节位置。升级时按 Flow、Attempt 分组并按 seq 顺序回填，保留原文、序号、去重键和附件关联。用已有数据库验证升级前后导出逐字节一致。
-- [HistoryStore](../../app/worker/agents/history_store.py)负责定位和验证记录边界。实时追加与恢复重建在写入事务内维护位置，每条计入持久化 item 的 UTF-8 字节和一个 LF，排除附件表。重复写入不推进。保留现有导出接口的行偏移语义，分页改用专门的字节入口，复用导出时的行编码及附件读取规则。
+**完整保存公开内容。** 转换器在完整字段上执行过滤、脱敏和工具身份检查。实时与恢复共用同一规则，取消写入前按页面截短和恢复时按 256 KiB 拒绝公开字段的逻辑。保留恢复原始行的 8 MiB 安全上限及私有字段过滤。建议将单条公开内容的 UTF-8 总量也限制在 8 MiB，超限明确报 `history_limit`。附件登记按完整记录处理，不能因记录超过一页就丢弃引用。已截短的库存记录保留 `truncated`，有完整可信源时可显式重新导入。
+
+**按记录定位，按字段字节续读。** [HistoryStore](../../app/worker/agents/history_store.py) 用已有 Attempt 和 seq 索引读取目标记录及其后继，保持来源唯一性检查、导出接口和数据库格式。Codex 使用 [HistoryQuery](../../app/contracts/conversation.py) 现有位置结构。来源标识带版本、Attempt、记录位置和字段，数值偏移表示该公开字段已消费的 UTF-8 字节数，从零开始。行内游标还绑定完整脱敏内容，内容变化时拒绝续读。末尾保存最后完成的记录位置，以便追加后接续。旧行数游标返回 `cursor_invalid`，客户端从首页重读。
+
+**返回可拼接的片段。** [CodexAgent](../../app/worker/agents/codex/__init__.py) 负责按完整 JSON 响应预算分页，计入转义、片段元数据和附件替换。普通条目能独占空页时保持完整。放不下的长记录从新页开始，每页只返回该记录的一个非空片段，切在 UTF-8 字符边界并保留完整附件标记。下一游标指向首个未读字节，最后一片之后才进入下一条。若有后续片段，`has_more` 必须为真。不能容纳最小片段时明确返回 `history_limit`，防止空转。
 
 ```python
-class HistoryRow:
-    seq: int
+class HistoryFragment:
+    field: Literal["text", "arguments"]
+    offset: int
     end_offset: int
-    line: bytes
-    attachments: list[Attachment]
+    final: bool
 
-class HistoryStore:
-    def read_page_rows(self, attempt_id: int, *, byte_offset: int,
-                       limit: int, with_attachments: bool) -> Iterator[HistoryRow]: ...
+class HistoryItem:
+    fragment: HistoryFragment | None = None
 ```
 
-- [CodexAgent.read_history](../../app/worker/agents/codex/__init__.py) 保留 [HistoryQuery](../../app/contracts/conversation.py) 的位置结构，来源标识改为 `attempt:<id>:bytes-v1`，防止旧行号恰好命中字节边界。零和已存行尾均可续读。保留来源冲突检查。条目 ID 仍用 `session:recorded:seq`，仅在页面接纳条目后提交其结束位置。预读不推进。空历史、末尾轮询和单条无法装页的错误语义保持不变。
+片段沿用同一个 `session:recorded:seq`、角色和工具身份。按 text、arguments 的顺序传输非空内容，每片只携带对应字段的本段值，换字段后偏移归零。半开区间 `[offset, end_offset)` 按发布附件链接前的脱敏字段计算，控制端以相邻区间验证连续性，客户端原样回传游标，按顺序拼接显示内容。只有整条记录结束时 `final` 才为真。`truncated` 仍表示源内容确实不完整。片段字段仅在分片时序列化，HTTP 和 Worker 消费者须先支持新结构再启用发送。
+
+**消费者按逻辑记录处理。** [控制端](../../app/controler/workers/history.py)提供有界的完整记录读取，校验来源、记录身份、字段顺序和片段连续性。HTTP 直接透传分片和不透明游标，`limit` 仍约束当页返回条数。[控制台同步](../../app/controler/console/sync.py)在收齐后才提交观察记录和续读位置，中断从该条开头重试。分叉和跨 Flow 查询在组装后执行现有可见性、摘要、计数和工具配对规则。保留原有调用次数和响应大小保护，无法完成时报告限制，不能把半条当作完整记录。
 
 ### 取舍
 
-- 继续用 SQL 行号分页无法表达长短不同的记录消耗的字节数。按展示文本计数又会随脱敏和截断变化，无法对应稳定的导出位置。
-- 每页从头累加长度可以省去迁移，但深分页会反复扫描先前的长行。选择索引行尾，承担一次回填和额外存储成本。
+- 仅累计整行 JSONL 字节并索引行尾，仍会跳过未展示的后半段。已有 seq 可定位记录，行内偏移即可续读，无需迁移数据库或回填累计行长。
+- 单纯提高页面上限会增加每次传输开销，遇到更长的记录仍会丢尾。按字段分片保留页面预算，代价是长消息需要多次请求，消费者需识别同一条记录的连续片段。
+- 直接切原始 JSONL 字节可能拆开字符或 JSON 转义，也会让调用方接触尚未完成过滤的内容。先处理完整公开字段，再返回独立有效的 JSON。
