@@ -175,7 +175,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
                     if callbacks.matches_current(entry.job_id, entry.token)} == initial
             assert all(journal_json(worker.executions[flow].state) == raw for flow, raw in before.items())
             for execution in worker.executions.values():
-                assert worker.receive(execution.state.assignment) is execution
+                assert worker.receive(execution.state.assignment)[0] is execution
             finished, stopped, *siblings = sorted(initial)
             worker.finish[finished].set()
             await wait_until(lambda: all(w.current_job_id != finished for w in store.workers.list_workspaces("worker-a")))

@@ -321,7 +321,7 @@ async def test_ready_triggers_terminal_replay_without_decision_and_fences_ack_ep
         register = await connection.receive_message()
         assert isinstance(register, Register) and register.payload == []
         assert register.inventory_complete and len(register.recoveries) == 1
-        terminal = state.replay()
+        terminal = owner.result_for_registration()
         receipt_header = message_header(None)
         receipt_header["ack"] = True
         receipt_header["ack_id"] = register.message_id

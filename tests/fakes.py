@@ -318,7 +318,7 @@ class StubExecutor:
         self.invocations, self.started, self.cancelled = 0, asyncio.Event(), asyncio.Event()
 
     async def execute(
-        self, task: execution.ExecutionTask, secret: Any = None, *, tool_caller: Any = None,
+        self, task: execution.ExecutionTask, secret: Any = None, *, context: Any, tool_caller: Any = None,
     ) -> execution.ExecutionResult:
         self.invocations += 1
         self.started.set()

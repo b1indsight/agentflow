@@ -15,7 +15,7 @@ from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import JobState, ReviewItemKind, VcsKind, utcnow
 from app.domain.review_models import ReviewFeedback
 from app.worker.agents.agy import AgyAgent
-from app.worker.execution.executor import WorkerExecutor
+from app.worker.execution.executor import ExecutionContext, WorkerExecutor
 from app.worker.workspace.vcs import VcsOutcome
 from tests.test_worker_executor import assignment_secret
 from tests.test_worker_executor import (
@@ -42,7 +42,7 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     )
     assignment.model = os.getenv("AGENTFLOW_TEST_AGY_MODEL")
     agent = AgyAgent(trusted_host=True)
-    executor = WorkerExecutor(tmp_path, agent, worker_id=pool.worker_id, state=journal, workspaces=pool)
+    executor = WorkerExecutor(agent, workspaces=pool)
     calls: list[tuple[str, str]] = []
 
     class Delivery(UnexpectedFlowTools):
@@ -64,7 +64,7 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     assert await _run(seed, "git", "remote", "get-url", "origin") == str(remote)
 
     async with asyncio.timeout(300):
-        first = await executor.execute(task, assignment_secret(), tool_caller=delivery)
+        first = await executor.execute(task, assignment_secret(), context=ExecutionContext(journal), tool_caller=delivery)
     assert isinstance(first, CodingResult)
     assert first.exit_code == 0, (first.failure_stage, first.failure_detail)
     assert first.session_id and first.session_id.startswith("agy-")
@@ -92,7 +92,7 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     }))
     journal.record_started()
     async with asyncio.timeout(300):
-        second = await executor.execute(revision, assignment_secret(), tool_caller=delivery)
+        second = await executor.execute(revision, assignment_secret(), context=ExecutionContext(journal), tool_caller=delivery)
     assert isinstance(second, CodingResult)
     assert second.exit_code == 0, (second.failure_stage, second.failure_detail)
     assert second.session_id == first.session_id

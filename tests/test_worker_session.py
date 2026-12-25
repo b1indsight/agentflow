@@ -73,8 +73,8 @@ def test_flow_records_preserve_previous_evidence_and_recover_current(tmp_path: P
 
     assert ExecutionState.scan(tmp_path) == [3, 4]
     restarted = ExecutionState(tmp_path, 4)
-    recovery = restarted.recovery(executor_active=False)
-    assert recovery is not None and recovery.job_id == 4
+    record = restarted.load()
+    assert record is not None and record.job_id == 4
     current = journal_json(restarted)
     with pytest.raises(ExecutionStateError, match="acknowledgement"):
         restarted.acknowledge(5, JobState.FAILED)
@@ -105,6 +105,40 @@ def test_pending_journal_cannot_be_replaced(tmp_path: Path, phase: str, flow_id:
     assert journal_json(journal) == before
 
 
+@pytest.mark.parametrize("snapshot", ["absent", "settled", "old_job", "old_ack", "old_stop", "altered"])
+def test_supplied_snapshot_cannot_replace_live_evidence(tmp_path, snapshot):
+    # An earlier delivery or ACK may carry a snapshot from before a stop or reassignment.
+    journal = ExecutionState(tmp_path, 3)
+    current = assignment_args()
+    journal.record_received(current)
+    journal.record_started()
+    terminal = journal.complete(RuntimeError("awaiting confirmation"))
+    next_job = assignment_args(job_id=6, assignment_token="next")
+    if snapshot in {"old_job", "old_ack"}:
+        journal.acknowledge(5, JobState.FAILED)
+        if snapshot == "old_ack":
+            terminal = journal.load()
+        current = next_job
+        journal.record_received(current)
+        journal.record_started()
+    elif snapshot == "old_stop":
+        journal.record_stopped(execution_rpc.ExecutionStopped(
+            request_id="cancel", flow_id=3, job_id=5, assignment_token=current.assignment_token,
+            execution_nonce=terminal.execution_nonce,
+        ))
+    elif snapshot == "altered":
+        terminal = terminal.model_copy(update={"execution_nonce": "forged"})
+    before = journal_json(journal)
+    with pytest.raises(ExecutionStateError):
+        if snapshot in {"absent", "settled"}:
+            previous = None if snapshot == "absent" else terminal.model_copy(update={"acknowledged": True})
+            journal.record_received(next_job, previous=previous)
+        else:
+            journal.acknowledge(5, JobState.FAILED, terminal)
+    assert journal_json(journal) == before
+    assert journal.assignment is current
+
+
 @pytest.mark.parametrize("has_previous", [False, True])
 def test_interrupted_flow_write_does_not_change_other_flow(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_previous: bool,
@@ -127,14 +161,14 @@ def test_interrupted_flow_write_does_not_change_other_flow(
     with pytest.raises(OSError, match="journal write interrupted"):
         ExecutionState(tmp_path, 4).record_received(assignment_args(job_id=6, flow_id=4))
     restarted = ExecutionState(tmp_path, 3)
-    recovery = restarted.recovery(executor_active=False)
-    assert (recovery.job_id if recovery else None) == (5 if has_previous else None)
+    record = restarted.load()
+    assert (record.job_id if record else None) == (5 if has_previous else None)
     monkeypatch.setattr(execution, "save_execution", write)
     restarted = ExecutionState(tmp_path, 4)
     restarted.record_received(assignment_args(job_id=6, flow_id=4))
     restarted.record_started()
-    recovery = ExecutionState(tmp_path, 4).recovery(executor_active=False)
-    assert recovery is not None and recovery.job_id == 6
+    record = ExecutionState(tmp_path, 4).load()
+    assert record is not None and record.job_id == 6
 
 
 async def test_owner_reuses_tool_future_and_matches_original_item(tmp_path: Path) -> None:
@@ -148,7 +182,8 @@ async def test_owner_reuses_tool_future_and_matches_original_item(tmp_path: Path
         return execution_rpc.CodingResult(session_id="s", last_message="done", exit_code=0)
 
     executor.execute.side_effect = execute
-    owner = WorkerExecution(worker_id="worker", executor=executor, state=state)
+    changed = asyncio.Event()
+    owner = WorkerExecution(worker_id="worker", executor=executor, state=state, on_change=changed.set)
     owner.receive(assignment_args())
     owner.start()
     outcome = VcsOutcome(backend=VcsKind.GIT, branch="flow/3", commit_sha="abc", remote_sha="abc")
@@ -157,11 +192,14 @@ async def test_owner_reuses_tool_future_and_matches_original_item(tmp_path: Path
     )
     second: asyncio.Task[DeliveryReceipt] | None = None
     try:
-        pending = await asyncio.wait_for(owner.next_tool_call(), 1)
+        await asyncio.wait_for(changed.wait(), 1)
+        changed.clear()
+        pending = owner.pending_tool_call()
+        assert pending is not None
         assert UUID(hex=pending.request.message_id).version == 4
         assert pending.request.reply_to is None
         owner.resume(execution_rpc.RecoveryDecision(action="resume", job_id=5, assignment_token="assignment-1"))
-        assert await owner.next_tool_call() is pending
+        assert owner.pending_tool_call() is pending
         receipt = PreparedDelivery(head_sha="abc", delivery_version=1)
         response = FlowToolResponse(
             type="tool_result",
@@ -179,14 +217,17 @@ async def test_owner_reuses_tool_future_and_matches_original_item(tmp_path: Path
             with pytest.raises(WorkerProtocolError, match="does not match"):
                 owner.finish_tool_call(pending, response.model_copy(update={field: value}))
             assert not pending.future.done()
-            assert await owner.next_tool_call() is pending
+            assert owner.pending_tool_call() is pending
         first.cancel()
         with pytest.raises(asyncio.CancelledError):
             await first
         second = asyncio.create_task(
             owner.call_tool("flow.open_pr", {}, call_id="call", vcs_outcome=outcome)
         )
-        retry = await asyncio.wait_for(owner.next_tool_call(), 1)
+        await asyncio.wait_for(changed.wait(), 1)
+        changed.clear()
+        retry = owner.pending_tool_call()
+        assert retry is not None
         assert retry.request.message_id != pending.request.message_id
         assert retry.request.arguments.call_id == pending.request.arguments.call_id
         owner.finish_tool_call(pending, response)
@@ -230,7 +271,7 @@ async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path
     try:
         await asyncio.wait_for(joining.wait(), 1)
         record = state.load()
-        assert record is not None and record.stopped is None and owner.may_modify_workspace()
+        assert record is not None and record.stopped is None and owner.may_modify_workspace(record)
         observer.cancel()
         with pytest.raises(asyncio.CancelledError):
             await observer
@@ -246,7 +287,7 @@ async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path
         assert await owner.stop(fence) is receipt
         executor.execute.assert_awaited_once()
         record = state.load()
-        assert record is not None and record.stopped == receipt and not owner.may_modify_workspace()
+        assert record is not None and record.stopped == receipt and not owner.may_modify_workspace(record)
         restarted = WorkerExecution(
             worker_id="worker", executor=executor, state=ExecutionState(tmp_path, 3)
         )

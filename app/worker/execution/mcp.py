@@ -95,7 +95,6 @@ class WorkerMCP:
         self.vcs_context = vcs_context
         self.token = new_mcp_token()
         self.url = ""
-        self.last_call_id: str | None = None
         self.last_result: DeliveryReceipt | None = None
         self.last_vcs_outcome: VcsOutcome | None = None
         self._delivery_lock = asyncio.Lock()
@@ -263,7 +262,7 @@ class WorkerMCP:
                     raise ValueError(f"Retry flow.open_pr after resolving and pushing. {prompt}")
             call_id = uuid4().hex
             result = await self.caller.call_tool("flow.open_pr", arguments, call_id=call_id, vcs_outcome=outcome)
-            self.last_call_id, self.last_result, self.last_vcs_outcome = call_id, result, outcome
+            self.last_result, self.last_vcs_outcome = result, outcome
         elif outcome != self.last_vcs_outcome:
             raise ValueError("VCS outcome changed after flow.open_pr")
         return self.last_result

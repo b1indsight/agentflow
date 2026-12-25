@@ -206,7 +206,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     assert isinstance(task, CodingTask)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "first", "epoch")
     state = ExecutionState(root, flow.id)
-    executor = WorkerExecutor(root, RecordingAgent(), worker_id="worker-a", state=state, workspaces=pool)
+    executor = WorkerExecutor(RecordingAgent(), workspaces=pool)
     state.record_received(
         AssignmentArguments(
             flow_id=flow.id,
@@ -227,7 +227,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     (workspace / "unfinished.txt").write_text("untracked old-round changes")
     terminal = state.complete(
         CodingResult(session_id=None, last_message="failed", exit_code=1)
-    )
+    ).terminal
     assert (
         store.assignments.record_assignment_result(job.id, "worker-a", "first", "epoch", terminal)
         == "pending"

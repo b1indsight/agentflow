@@ -111,7 +111,7 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
             "params": {"name": "open_pr", "arguments": {"title": "Changed", "body": "Again"}},
         }) for request_id in (3, 4)))
         assert all(response.json()["result"] == called["result"] for response in repeats)
-        assert len(deliveries) == 1 and server.last_call_id == deliveries[0]
+        assert len(deliveries) == 1
         assert server.last_vcs_outcome == outcome
         # After delivery the guard must win even when the arguments are invalid.
         for name in ("get_flow_info", "register_file", "share_file", "read_file", "merge_pr"):
