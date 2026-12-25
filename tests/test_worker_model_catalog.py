@@ -17,14 +17,14 @@ from app.worker.agents.codex import CodexAgent
 
 @pytest.fixture
 def cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[str, str], None]:
-    spawn = model_catalog.anyio.open_process
+    spawn = model_catalog.run_cli_process
 
     def install(name: str, code: str) -> None:
         async def run(command, **kwargs):
             assert Path(command[0]).name == name
             return await spawn([sys.executable, "-c", textwrap.dedent(code), *command[1:]], **kwargs)
 
-        monkeypatch.setattr(model_catalog.anyio, "open_process", run)
+        monkeypatch.setattr(model_catalog, "run_cli_process", run)
 
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -62,6 +62,7 @@ async def test_refresh_projects_only_coding_models(
         from pathlib import Path
         assert sys.argv[1:] == {args!r} and 'AGENTFLOW_WORKER_TOKEN' not in os.environ
         {check}
+        sys.stderr.write("x" * 5000000)
         print((Path.home() / 'response').read_text())
     """)
     response = tmp_path / "response"
@@ -98,7 +99,10 @@ async def test_interrupted_discovery_reaps_cli(
     cli("amp", f"""
         import os, pathlib, time
         pathlib.Path({str(pidfile)!r}).write_text(str(os.getpid()))
-        time.sleep(30)
+        for _ in range(60):
+            print(" ", flush=True)
+            time.sleep(0.05)
+        print('{{"models": []}}')
     """)
     monkeypatch.setattr(model_catalog, "_TIMEOUT", 10 if cancel else 0.5)
     task = asyncio.create_task(AmpCodingAgent().discover_models())
@@ -111,6 +115,27 @@ async def test_interrupted_discovery_reaps_cli(
         await task
     with pytest.raises(ProcessLookupError):
         os.kill(int(pidfile.read_text()), 0)
+
+
+async def test_successful_launcher_reaps_background_group(cli, tmp_path):
+    # A successful launcher may detach its pipes while leaving a child in the same group.
+    pidfile = tmp_path / "pid"
+    cli("codex", f"""
+        import pathlib, subprocess, sys
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        pathlib.Path({str(pidfile)!r}).write_text(str(child.pid))
+        print('{{"models": []}}')
+    """)
+    assert await CodexAgent().discover_models() == []
+    async with asyncio.timeout(3):
+        while True:
+            try:
+                os.kill(int(pidfile.read_text()), 0)
+            except ProcessLookupError:
+                break
+            await asyncio.sleep(0.01)
+
 
 async def test_agy_catalog_groups_available_variants_and_keeps_fixed_models(cli):
     cli("agy", """

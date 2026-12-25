@@ -8,8 +8,6 @@ from tempfile import TemporaryDirectory
 
 from pydantic import BaseModel, Field, JsonValue, SecretStr
 
-from app.contracts.catalog import CatalogModel
-from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.domain.inference_models import (
     MAX_INPUT_BYTES,
     MAX_OUTPUT_BYTES,
@@ -59,15 +57,6 @@ class BubCodingAgent(CodingAgent):
         except PackageNotFoundError:
             return InferenceFailure(code="configuration")
         return None
-
-    async def discover_models(self) -> list[CatalogModel]:
-        return []  # No model selection or discovery; the host pins the model at startup.
-
-    async def read_usage(self, session_id: str) -> None:
-        return None
-
-    def read_history(self, query: HistoryQuery) -> HistoryPage:
-        return HistoryPage(session_id=query.session_id, status="unsupported")
 
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None,

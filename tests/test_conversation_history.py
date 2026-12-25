@@ -11,7 +11,7 @@ from app.contracts.turn_content import render_turn_message
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.codex import history as codex_history
-from app.worker.agents.codex.rollout import CodexRollouts
+from app.worker.agents.codex.history import CodexRollouts
 from app.worker.agents.history_store import HistoryStore
 from app.worker.transfer import WorkerFileService
 
@@ -590,3 +590,14 @@ async def test_byte_budget_does_not_skip_record(tmp_path, monkeypatch):
     first = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
     second = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=first.next_cursor))
     assert first.has_more and first.items + second.items == all_items
+
+
+def test_rollout_reader_capacity_is_local_and_released_after_failure(tmp_path, monkeypatch):
+    # Recovery and usage share this limit, even if an async caller stopped waiting.
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    first, other = CodexRollouts(), CodexRollouts()
+    with first.reads.reader(), first.reads.reader():
+        assert codex_history.read_usage(other, SESSION) is None
+        with pytest.raises(ConversationFailure, match="query_busy"):
+            codex_history.read_usage(first, SESSION)
+    assert codex_history.read_usage(first, SESSION) is None

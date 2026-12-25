@@ -24,7 +24,11 @@ from app.worker.permissions import (
     require_supported_permissions,
 )
 from app.worker.transfer import WorkerFileService, read_local_file
-from app.worker.workspace.credentials import redact_agent_text
+from app.worker.workspace.credentials import (
+    credential_values,
+    github_environment,
+    redact_agent_text,
+)
 
 type AgentPrompt = str | list[AskMessage]
 
@@ -163,13 +167,14 @@ class CodingAgent(Protocol):
 
     async def discover_models(self) -> list[CatalogModel]:
         """Return native candidates (possibly empty); raise CatalogUnavailable on failure."""
-        ...
+        return []
 
     async def read_usage(self, session_id: str) -> AgentUsage | None:
         """Read a bounded usage snapshot after coding, or return None when unavailable."""
-        ...
+        return None
 
-    def read_history(self, query: HistoryQuery) -> HistoryPage: ...
+    def read_history(self, query: HistoryQuery) -> HistoryPage:
+        return HistoryPage(session_id=query.session_id, status="unsupported")
 
     async def register_file(
         self, source: Path | str, files: WorkerFileService, *, session_id: str | None = None,
@@ -224,3 +229,22 @@ class CliCodingAgent(CodingAgent):
             raise RuntimeError(
                 f"{self.trusted_host_requirement} requires AGENTFLOW_TRUSTED_HOST_EXECUTION=true"
             )
+
+    @staticmethod
+    def _prepare_environment(
+        environment: dict[str, str], context: CodingExecutionContext | None, directory: Path,
+    ) -> tuple[str, ...]:
+        """Install invocation-local GitHub credentials before collecting redactions."""
+        if context and context.github:
+            environment.update(github_environment(context.github, directory, environment))
+        return credential_values(environment)
+
+    @staticmethod
+    def idle_timeout(name: str, session_id: str | None, timeout: float) -> CodingExecutionResult:
+        detail = f"{name}: no new stdout/stderr for {timeout:g}s; execution timed out"
+        return CodingExecutionResult(session_id, "", 124, detail, "timeout")
+
+    @staticmethod
+    def output_limit(name: str, session_id: str | None, exit_code: int = 1) -> CodingExecutionResult:
+        return CodingExecutionResult(session_id, "", exit_code, f"{name} execution output exceeded byte limit",
+                                     "output_limit")

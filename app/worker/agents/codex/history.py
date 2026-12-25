@@ -1,4 +1,4 @@
-"""Read Codex rollouts for explicit recovery and resume settings."""
+"""Read verified Codex rollouts for recovery, usage and resume settings."""
 
 from __future__ import annotations
 
@@ -7,24 +7,27 @@ import json
 import os
 import re
 from collections.abc import Iterator
+from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import BinaryIO
 
-import ijson
-from ijson.backends import python as python_json
+from pydantic import ValidationError
 
 from app.contracts.conversation import ConversationFailure, HistoryItem
+from app.contracts.protocol.execution import AgentUsage, TokenUsage, UsageWindow
 from app.domain.models import AgentModelSettings
 from app.worker.agents.codex.converter import CodexHistoryConverter
-from app.worker.agents.codex.rollout import CodexRollouts
-from app.worker.agents.history_file import MAX_LINE, MAX_SCAN, open_history_file
+from app.worker.agents.history_file import MAX_LINE, MAX_SCAN, HistoryReaders, open_history_file
 
 _METADATA_ROWS = ("event_msg", "turn_context", "session_meta", "token_usage_record", "world_state")
 
 
 def _large_record(raw: bytes) -> dict:
     """Skip private trees before allocation, including checkpoints with the discriminator last."""
+    import ijson
+    from ijson.backends import python as python_json
+
     payload_fields = {
         "type", "phase", "channel", "role", "content", "author", "recipient", "id", "call_id",
         "name", "arguments", "input", "output", "action", "status", "tools", "revised_prompt",
@@ -84,6 +87,102 @@ def _adjacent_context_tokens(file: BinaryIO, boundary: int, *, before: bool) -> 
     return None
 
 
+class CodexRollouts:
+    def __init__(self) -> None:
+        self.root = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).resolve()
+        self.reads = HistoryReaders()
+
+    @contextmanager
+    def open_verified(self, path: Path, session_id: str) -> Iterator[BinaryIO]:
+        with open_history_file(self.root, path) as file:
+            self.read_metadata(file, session_id)
+            yield file
+
+    def path(self, session_id: str) -> Path | None:
+        # Prefer the active copy during archival; opening validates the candidate.
+        count = 0
+        for directory in (self.root / "sessions", self.root / "archived_sessions"):
+            if not directory.exists():
+                continue
+            if directory.is_symlink():
+                # followlinks=False does not protect the walk's starting directory.
+                raise ConversationFailure("history_unreadable")
+            for parent, dirs, names in os.walk(directory, followlinks=False, onerror=self._walk_error):
+                count += len(dirs) + len(names)
+                if count > 50000:
+                    raise ConversationFailure("history_limit")
+                for name in names:
+                    if name.startswith("rollout-") and name.endswith(f"{session_id}.jsonl"):
+                        return Path(parent) / name
+        return None
+
+    @staticmethod
+    def _walk_error(error: OSError) -> None:
+        raise error
+
+    @staticmethod
+    def read_metadata(file: BinaryIO, session_id: str) -> None:
+        raw = file.readline(MAX_LINE + 1)
+        if len(raw) > MAX_LINE or not raw.endswith(b"\n"):
+            raise ConversationFailure("history_unreadable")
+        match json.loads(raw):
+            case {"type": "session_meta", "payload": {"id": sid}} if sid == session_id:
+                return
+        raise ConversationFailure("history_unreadable")
+
+
+def read_usage(rollouts: CodexRollouts, session_id: str) -> AgentUsage | None:
+    with rollouts.reads.reader():
+        path = rollouts.path(session_id)
+        if path is None:
+            return None
+        with rollouts.open_verified(path, session_id) as file:
+            return _latest_usage(file)
+
+
+def _latest_usage(file: BinaryIO) -> AgentUsage | None:
+    """Read only complete rows in a bounded tail of a verified rollout."""
+    end = file.seek(0, os.SEEK_END)
+    file.seek(max(0, end - MAX_SCAN))
+    tail = file.read(MAX_SCAN)
+    # Search backwards without allocating every row. Require both newline boundaries.
+    tokens = None
+    windows: list[UsageWindow] = []
+    stop = tail.rfind(b"\n")
+    while stop > 0:
+        start = tail.rfind(b"\n", 0, stop)
+        if start < 0:
+            break
+        begin, end = start + 1, stop
+        stop = start
+        if end - begin > MAX_LINE or tail.find(b'"token_count"', begin, end) < 0:
+            continue
+        raw = tail[begin:end]
+        try:
+            row = json.loads(raw)
+            payload = row["payload"]
+            if row["type"] != "event_msg" or payload["type"] != "token_count":
+                continue
+        except (ValueError, KeyError, TypeError, RecursionError):
+            continue
+        info = payload.get("info")
+        if tokens is None and isinstance(info, dict):
+            try:
+                tokens = TokenUsage.model_validate(info.get("total_token_usage"), extra="ignore")
+            except ValidationError:
+                pass
+        limits = payload.get("rate_limits")
+        if not windows and isinstance(limits, dict) and limits.get("limit_id") in (None, "codex"):
+            for name in ("primary", "secondary"):
+                try:
+                    windows.append(UsageWindow.model_validate(limits.get(name), extra="ignore"))
+                except ValidationError:
+                    continue
+        if windows and tokens:
+            break
+    return AgentUsage(quota_group="codex", windows=windows, tokens=tokens) if windows or tokens else None
+
+
 class CodexHistory:
     """Read resume settings and import a verified rollout without serving online queries."""
 
@@ -96,8 +195,7 @@ class CodexHistory:
         path = self._rollouts.path(session_id)
         if path is None:
             return None
-        with open_history_file(self._rollouts.root, path) as file:
-            self._rollouts.read_metadata(file, session_id)
+        with self._rollouts.open_verified(path, session_id) as file:
             # The first turn can follow a large tool catalog. Bound the whole prefix
             # independently of transcript length and ignore incomplete final records.
             while (remaining := MAX_SCAN - file.tell()) > 0:
@@ -123,8 +221,7 @@ class CodexHistory:
                                          for folder in ("sessions", "archived_sessions")):
             raise ConversationFailure("history_unreadable")
         try:
-            with self._rollouts.reader(), open_history_file(self._rollouts.root, path) as file:
-                self._rollouts.read_metadata(file, session_id)
+            with self._rollouts.reads.reader(), self._rollouts.open_verified(path, session_id) as file:
                 while raw := file.readline(MAX_SCAN + 1):
                     offset = file.tell() - len(raw)
                     if len(raw) > MAX_SCAN:

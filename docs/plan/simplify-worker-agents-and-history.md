@@ -59,7 +59,7 @@ async def archive_session(self, session_id: str) -> bool: ...
 # agents/history_links.py
 async def read_history(
     query: HistoryQuery, agents: Mapping[str, CodingAgent], *,
-    push_tokens: set[str], deadline: float,
+    push_tokens: set[SecretStr], deadline: float,
     register: Callable[[Path | str, str], Awaitable[str]],
     publish: Callable[[str], Awaitable[str]],
 ) -> HistoryPage: ...
@@ -71,7 +71,7 @@ async def run_cli_process(command: list[str], *, cwd: Path | None, env: dict[str
 - 共享入口用同一截止时间在线程中调用同步读取器并完成发布，读取超时映射为 `query_timeout`。仅 Codex 在读期间设置凭据脱敏上下文，退出时恢复。只读投影在返回边界再次执行，不能委托给可替换的读取器。普通 Codex 页发布已有句柄，两种视图都重新验证结构、清除内部元数据并检查链接后字节上限。Amp 和 Agy 走原链接登记流程，Runtime 提供绑定本次会话的登记操作，保留相对路径的授权检查。
 - `history_file.AmpAttachmentURL` 只持有不可变的规范 URL 和派生文件名。共享链接和存储都使用它，保留两种路径、片段剥离、长度、编码和危险文件名检查。保存的来源仍是原 URL 对象，所有者仍为 Amp。`agents.amp.AmpAttachment` 继承该模型并保留 `.read(worker_root)`。Codex 仅在解析大 rollout 记录时加载自身所需的 `ijson`，保留跳过私有子树和孤立代理码处理。
 - 共用非阻塞读取门控，保留各自的 `BoundedSemaphore(2)` 作用域和原受限操作。名额随同步读取结束释放，避免外层超时提前释放。Codex 普通分页仍读 SQLite，保留字节偏移、现有游标校验与失效规则和尝试隔离。
-- Amp 的捕获、导出、JSON 脱敏和分页由 `amp/history.py` 的 `AmpHistory` 统一拥有。驱动通过历史对象开启捕获，不访问内部 store。移除向 `AmpTranscript` 回传投影与导出方法的路径，保留检查点、恢复和消息 ID 对齐。Agy 的 transcript 读取并入自身历史模块，保留锚点及分段游标。
+- Amp 的捕获、导出、JSON 脱敏和分页由 `amp/history.py` 的 `AmpHistory` 统一拥有。驱动通过历史对象开启捕获，不访问内部 store。移除 `AmpTranscript` 和投影回调。仅原生导出命令由驱动提供，历史模块按需消费导出流，保留检查点、恢复和消息 ID 对齐。Agy 的 transcript 读取并入自身历史模块，保留锚点及分段游标。
 - Codex 的 rollout 定位和用量读取并入 `codex/history.py`。恢复、初始模型设置和用量共用安全打开与会话元数据核验上下文，保留各入口的路径限制、扫描上限及缺失处理。保留 `HistoryRecovery` 和 `HistoryStore.export_jsonl`。转换器分开提取实时事件与 rollout 字段，共用输出投影，接收原 `history_file.tool_summary`。当前 `unsafe_call_id` 和 `redact_history_field` 位于 `worker/history_redaction.py`，`state/history.py` 也在调用。两者留在共享层，保证落库和读取使用同一规则，避免 state 反向导入 agents。
 
 **驱动和子进程。** 保留 `CodingAgent` Protocol，默认 `discover_models` 返回空列表，`read_usage` 返回 None，`read_history` 返回原会话的 unsupported 页。保留 Bub 两个入口的子进程隔离，以及 `permissions.py` 和 `permissions=FULL_ACCESS`。由 `CliCodingAgent` 共用环境与凭据组装、超时与输出超限结果构造，保留各端 MCP、GitHub 和模型参数差异。按原退出码、失败类型和精确文案验证 `turn_content.py` 允许展示的诊断。
@@ -79,7 +79,7 @@ async def run_cli_process(command: list[str], *, cwd: Path | None, env: dict[str
 - 目录查询复用 `run_cli_process`，丢弃 stderr 时直连 DEVNULL，不创建读取任务。保留空 stdin、15 秒总时限、4 MiB stdout 上限和原目录错误语义。移除 agents 内的 anyio 及重复清理，成功退出也清理启动器遗留进程。保留独立进程组与单进程的信号差异，统一最终有界等待，补齐宽限期后强杀分支的 TimeoutError 处理。
 - `AmpCodingAgent._run` 已知会话来源和持久性，通过现有 stdout 观察接口同时保留首行线程标识和历史捕获。子进程清理后，新建线程遭取消时即使要求持久化也尝试归档，再传播取消。普通超时、溢出或非零退出仅补归档新建的非持久线程。无有效初始化标识或续跑时不补归档。删除命令行参数推断和通用 `on_cancel` 钩子。
 
-**文档与验证。** 实现时同步[组件边界](../architecture/components.md)、[依赖审计](../architecture/import-direction-audit.md)、[Worker 存储](../architecture/worker-storage.md)和[会话演练](../feature-walkthroughs/conversation.md)，更新恢复示例和行为测试链接，在 A、B 方案补回链。对照现有会话、驱动、清理和恢复测试验证上述示例，保持 `tests/test_boundaries.py` 的依赖方向。
+**文档与验证。** 实现时同步[组件边界](../architecture/components.md)、[依赖审计](../architecture/import-direction-audit.md)、[Worker 存储](../architecture/worker-storage.md)和[会话演练](../feature-walkthroughs/conversation.md)，更新恢复示例和行为测试链接，与 A、B 方案互链。对照现有会话、驱动、清理和恢复测试验证上述示例，保持 `tests/test_boundaries.py` 的依赖方向。
 
 ### 未采用的方案
 

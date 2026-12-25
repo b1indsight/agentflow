@@ -1,11 +1,16 @@
 """Bounded pagination and no-follow file access for conversation history."""
 
 import os
+import re
 import stat
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import BinaryIO
+from urllib.parse import unquote, urlsplit
 
-from pydantic import Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
 from app.contracts.conversation import (
     ConversationContent,
@@ -33,16 +38,52 @@ def read_only_item(item: HistoryItem, *, codex: bool) -> HistoryItem:
         content = ConversationContent(text=FILE_URL.sub(lambda m: "*" * len(m.group()), content.text))
     visible = HistoryItem(id=item.id, role=item.role, kind=item.kind, timestamp=item.timestamp,
                           truncated=item.truncated, call_id=item.anonymous_id, content=content)
-    # Codex sizes this view before Runtime applies the same policy at the output boundary.
+    # Codex sizes this view before the history reader applies the same policy at the output boundary.
     visible._anonymous_id = visible.call_id
     return visible
 
 
-def tool_summary(item_id: str, timestamp: str | None, *, result: bool) -> HistoryItem:
-    """Drop the unpairable ID and all payloads before constructing media or attachment links."""
-    kind: Literal["tool_call", "tool_result"] = "tool_result" if result else "tool_call"
-    return HistoryItem(id=item_id, timestamp=timestamp, role="tool" if result else "assistant",
-                       kind=kind, content=ConversationContent(text=kind))
+class AmpAttachmentURL(BaseModel):
+    """A remote file identity; media-source fragments never grant local file access."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    url: str
+
+    @field_validator("url")
+    @classmethod
+    def canonical_url(cls, value: str) -> str:
+        url = value.split("#", 1)[0]
+        match = re.fullmatch(
+            r"https://ampcode\.com/user-content/(?:attachments|temporary-files)/[0-9a-f]{64}-"
+            r"((?:[A-Za-z0-9._~-]|%[0-9A-Fa-f]{2})+)", url,
+        )
+        if len(url) > 1024 or match is None:
+            raise ValueError("invalid Amp attachment URL")
+        name = unquote(match[1], errors="strict")
+        if name in {".", ".."} or re.search(r"[/\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]", name):
+            raise ValueError("invalid Amp attachment name")
+        return url
+
+    @property
+    def name(self) -> str:
+        return unquote(urlsplit(self.url).path.rsplit("/", 1)[1][65:])
+
+
+class HistoryReaders:
+    """Hold each permit in the I/O thread even when the caller cancels to_thread."""
+
+    def __init__(self) -> None:
+        self._slots = threading.BoundedSemaphore(2)
+
+    @contextmanager
+    def reader(self) -> Iterator[None]:
+        if not self._slots.acquire(blocking=False):
+            raise ConversationFailure("query_busy")
+        try:
+            yield
+        finally:
+            self._slots.release()
 
 
 def check_boundary(offset: int, preceding: bytes) -> None:

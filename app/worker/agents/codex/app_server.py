@@ -13,7 +13,7 @@ from loguru import logger
 
 from app.contracts.conversation import CODEX_THREAD_ID
 from app.domain.models import CodingExecutionResult, SessionUnavailable
-from app.worker.agents.base import redact_execution_result
+from app.worker.agents.base import CliCodingAgent, redact_execution_result
 from app.worker.agents.cli_process import run_cli_process
 from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.history_store import HistoryStore
@@ -193,13 +193,14 @@ async def run_app_server(
             code, reason, detail = 1, "Codex App Server", str(exc) or "Unexpected RPC message"
         else:
             if process.timed_out:
-                detail = f"Codex: no new stdout/stderr for {timeout:g}s; execution timed out"
-                logger.error(detail)
-                return CodingExecutionResult(rpc.session_id, "", 124, detail, "timeout")
+                timed_out = CliCodingAgent.idle_timeout("Codex", rpc.session_id, timeout)
+                logger.error(timed_out.failure_detail)
+                return timed_out
             answer = rpc.answer or ""
-            if process.overflow or len(answer.encode()) > max_output_bytes:
-                what = "execution output" if process.overflow else "final answer"
-                return CodingExecutionResult(rpc.session_id, "", 1, f"Codex {what} exceeded byte limit", "output_limit")
+            if process.overflow:
+                return CliCodingAgent.output_limit("Codex", rpc.session_id)
+            if len(answer.encode()) > max_output_bytes:
+                return CodingExecutionResult(rpc.session_id, "", 1, "Codex final answer exceeded byte limit", "output_limit")
             if rpc.completed and not process.exit_code:
                 return redact_execution_result(CodingExecutionResult(rpc.session_id, answer, 0, model=model), secret_values)
             code = process.exit_code or 1

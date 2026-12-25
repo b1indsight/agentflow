@@ -15,6 +15,7 @@ import pytest
 @pytest.mark.parametrize("operation", [
     "import app.communication.gateway",
     "import app.worker.runtime",
+    "import app.worker.agents.codex",
     "from app.worker.agents.bub import BubCodingAgent",
     "import app.cli",
     """
@@ -40,7 +41,7 @@ original = ('{"repository":{"full_name":"octo/repo"},"issue":{"number":7},'
             '"options":{"todo":"T","in_progress":"W","in_review":"R","blocked":"B","done":"D"}}}')
 assert Document.model_validate_json(original).model_dump_json() == original
 """,
-], ids=["gateway", "worker-startup", "bub-adapter", "cli-entrypoint", "resource-json-restoration"])
+], ids=["gateway", "worker-startup", "codex-adapter", "bub-adapter", "cli-entrypoint", "resource-json-restoration"])
 def test_worker_data_paths_do_not_load_control_plane_dependencies(operation: str) -> None:
     # Shared logging previously pulled SQL stores into worker startup transitively.
     # A fresh interpreter observes real imports without pytest's loaded modules.
@@ -52,6 +53,8 @@ def test_worker_data_paths_do_not_load_control_plane_dependencies(operation: str
     modules = set(json.loads(result.stdout))
     # The public entry point includes binding types; restoring facts needs no SDK or authentication.
     forbidden = {"app.controler", "app.persistence", "psycopg", "githubkit", "bub"}
+    if operation == "import app.worker.agents.codex":
+        forbidden |= {"app.worker.agents.amp", "ijson"}
     if operation.startswith("import app.communication."):
         forbidden |= {"app.worker", "fastapi", "starlette", "websockets"}
     assert not contains_forbidden(modules, forbidden), sorted(
@@ -130,7 +133,7 @@ _SERVER_ONLY = {"app.controler", "app.worker", "app.persistence", "app.telemetry
                       "app.worker.transport", "fastapi"}),
     ("worker/workspace", {"app.worker.agents", "app.worker.execution", "app.worker.transport",
                           "fastapi"}),
-    ("worker/agents", {"app.worker.execution", "app.worker.transport", "fastapi"}),
+    ("worker/agents", {"app.communication", "anyio", "app.worker.execution", "app.worker.transport", "fastapi"}),
     *((backend.removeprefix("app.").replace(".", "/"), {"fastapi"} | (_CODING_BACKENDS - {backend}))
       for backend in sorted(_CODING_BACKENDS)),
     ("worker/execution", {"app.worker.transport"} | _CODING_BACKENDS),

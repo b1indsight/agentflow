@@ -4,7 +4,6 @@ import hashlib
 import json
 import os
 import sqlite3
-import threading
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
@@ -13,14 +12,15 @@ from urllib.parse import unquote, urlsplit
 
 from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
-from app.worker.agents.agy.transcript import data_directory, open_transcript
 from app.worker.agents.history_file import (
     MAX_LINE,
     MAX_PAGE,
     MAX_SCAN,
     HistoryPageBuilder,
+    HistoryReaders,
     check_boundary,
     masked_message,
+    open_history_file,
 )
 from app.worker.workspace.credentials import credential_values, redact_agent_text
 
@@ -32,7 +32,23 @@ _TOOL_STEPS = {
 }
 _PUBLIC_STEPS = _TOOL_STEPS | {"USER_INPUT", "PLANNER_RESPONSE"}
 # Cancelling an asyncio.to_thread caller cannot interrupt an in-progress file read.
-_READS = threading.BoundedSemaphore(2)
+_READS = HistoryReaders()
+
+
+def data_directory() -> Path:
+    gemini = Path(os.environ.get("ANTIGRAVITY_GEMINI_DIR") or Path.home() / ".gemini")
+    return Path(os.environ.get("ANTIGRAVITY_APP_DATA_DIR") or gemini / "antigravity-cli")
+
+
+def open_transcript(native_id: str, *, prefer_compact: bool) -> tuple[BinaryIO, bool]:
+    root = data_directory()
+    logs = root / "brain" / native_id / ".system_generated" / "logs"
+    compact = logs / "transcript.jsonl"
+    full = logs / "transcript_full.jsonl"
+    try:
+        return open_history_file(root, compact if prefer_compact else full), prefer_compact
+    except FileNotFoundError:
+        return open_history_file(root, full if prefer_compact else compact), not prefer_compact
 
 
 def _items(row: dict, sid: str, offset: int, secrets: tuple[str, ...], *, compact: bool) -> Iterator[HistoryItem]:
@@ -183,17 +199,14 @@ def read_agy_history(query: HistoryQuery) -> HistoryPage:
     """Read the requested agy UUID using the worker account's CLI data directory."""
     if not query.session_id.startswith("agy-"):
         return HistoryPage(session_id=query.session_id, status="unsupported")
-    if not _READS.acquire(blocking=False):
-        raise ConversationFailure("query_busy")
     try:
-        file, compact = open_transcript(query.session_id[4:], prefer_compact=False)
-        with file:
-            return _page(file, query, compact=compact)
+        with _READS.reader():
+            file, compact = open_transcript(query.session_id[4:], prefer_compact=False)
+            with file:
+                return _page(file, query, compact=compact)
     except FileNotFoundError:
         if query.cursor is not None:
             raise ConversationFailure("cursor_invalid") from None
         return HistoryPage(session_id=query.session_id, status="not_found")
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
         raise ConversationFailure("history_unreadable") from None
-    finally:
-        _READS.release()

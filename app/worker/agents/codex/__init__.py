@@ -23,15 +23,17 @@ from app.contracts.protocol.tools import FORK_TIMEOUT_SECONDS, flow_tool_names
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.agents.base import AgentPrompt, CliCodingAgent, cli_prompt, mcp_endpoint
 from app.worker.agents.codex.app_server import run_app_server
-from app.worker.agents.codex.converter import redact_text, redact_timestamp, redact_tool_name
-from app.worker.agents.codex.history import CodexHistory
-from app.worker.agents.codex.rollout import CodexRollouts
-from app.worker.agents.codex.usage import read_usage
+from app.worker.agents.codex.converter import (
+    redact_text,
+    redact_timestamp,
+    redact_tool_name,
+    tool_summary,
+)
+from app.worker.agents.codex.history import CodexHistory, CodexRollouts, read_usage
 from app.worker.agents.history_file import (
     MAX_PAGE,
     HistoryPageBuilder,
     read_only_item,
-    tool_summary,
 )
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import read_model_catalog
@@ -40,7 +42,6 @@ from app.worker.permissions import FULL_ACCESS, PermissionProfile
 from app.worker.workspace.credentials import (
     agent_environment,
     credential_values,
-    github_environment,
     write_images,
 )
 
@@ -171,10 +172,9 @@ class CodexAgent(CliCodingAgent):
             args = _app_server_args(context)
             environment = _codex_environment(context=context)
             root = Path(directory)
+            secrets = self._prepare_environment(environment, context, root)
             inputs: list[dict] = [{"type": "text", "text": cli_prompt(prompt)}]
             if context:
-                if context.github is not None:
-                    environment.update(github_environment(context.github, root, environment))
                 inputs.extend({"type": "localImage", "path": str(path)}
                               for path in write_images(context.images, root))
             turn: dict = {"input": inputs}
@@ -184,7 +184,6 @@ class CodexAgent(CliCodingAgent):
                 turn["outputSchema"] = json.loads(output_schema.read_bytes())
             logger.info("codex run started: resume={} output_schema={}",
                         session_id is not None, output_schema is not None)
-            secrets = credential_values(environment)
             store = self._history_store
             owner = context.history_owner if context else None
             recording = store.recording(*owner) if store and owner else nullcontext(None)

@@ -7,7 +7,7 @@ from datetime import datetime
 from uuid import UUID
 
 from app.contracts.protocol.execution import AgentUsage, TokenUsage, UsageWindow
-from app.worker.agents.agy.transcript import open_transcript
+from app.worker.agents.agy.history import open_transcript
 from app.worker.agents.cli_process import run_cli_process
 from app.worker.agents.history_file import MAX_LINE, MAX_SCAN
 from app.worker.workspace.credentials import agent_environment

@@ -28,8 +28,6 @@ from app.worker.agents.model_catalog import CatalogUnavailable, read_catalog_out
 from app.worker.transfer import WorkerFileService, resolve_session_file
 from app.worker.workspace.credentials import (
     agent_environment,
-    credential_values,
-    github_environment,
     write_images,
 )
 
@@ -55,10 +53,9 @@ def _result(process: ProcessResult, expected: str | None, *, schema: bool, timeo
     except (ValueError, RecursionError):
         pass  # A truncated init cannot establish a new session on failure.
     if process.timed_out:
-        detail = f"Agy: no new stdout/stderr for {timeout:g}s; execution timed out"
-        return CodingExecutionResult(session, "", 124, detail, "timeout")
+        return CliCodingAgent.idle_timeout("Agy", session, timeout)
     if process.overflow:
-        return CodingExecutionResult(session, "", 1, "Agy execution output exceeded byte limit", "output_limit")
+        return CliCodingAgent.output_limit("Agy", session)
     if process.exit_code:
         detail = process.stderr.decode(errors="replace").strip() or "agy exited unsuccessfully"
         # Only agy's single pre-init, zero-turn rejection proves the executor may safely
@@ -174,7 +171,7 @@ class AgyAgent(CliCodingAgent):
         text = cli_prompt(prompt)
         with tempfile.TemporaryDirectory(prefix="agentflow-agy-") as directory:
             run = Path(directory)
-            secrets = list(credential_values(environment))
+            secrets = list(self._prepare_environment(environment, context, run))
             url, token = mcp_endpoint(context)
             # Supply the reserved server for every turn, including answer-only inference.
             # Keep its token out of argv, the checkout and the user's permanent configuration.
@@ -187,9 +184,6 @@ class AgyAgent(CliCodingAgent):
             (config / "mcp_config.json").write_text(json.dumps({"mcpServers": {"flow": flow}}))
             args.extend(["--add-dir", str(config.parent)])
             if context:
-                if context.github:
-                    environment.update(github_environment(context.github, run, environment))
-                    secrets.append(context.github.token.get_secret_value())
                 if context.images:
                     images = run / "images"
                     images.mkdir()

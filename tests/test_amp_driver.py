@@ -209,7 +209,7 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
             "shell_command", "skill", "tool_search", "code_exec", "mcp__example__lookup",
         ]), b"", 0)
 
-    monkeypatch.setattr("app.worker.agents.amp.github_environment", github)
+    monkeypatch.setattr("app.worker.agents.base.github_environment", github)
     monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
     agent = AmpCodingAgent(trusted_host=True)
     result = (await agent.resume(THREAD, render_turn_message("retry", "task"), cwd=tmp_path, output_schema=schema, context=context,
@@ -433,3 +433,38 @@ async def test_download_quota_bounds_files_not_just_process_output(monkeypatch, 
     assert result.exit_code != 0
     assert (tmp_path / "attachment").stat().st_size == 1025
     assert not result.overflow and not result.timed_out
+
+
+@pytest.mark.parametrize(("resume", "persistent", "cancel", "expected"), [
+    (False, True, True, [THREAD]),
+    (True, True, True, []),
+    (False, False, True, [THREAD]),
+    (False, True, False, []),
+    (False, False, False, [THREAD]),
+])
+async def test_archive_split_init_once(monkeypatch, tmp_path, resume, persistent, cancel, expected):
+    # A cancelled command has no result, and init can straddle several pipe reads.
+    archived = []
+
+    async def run(args, **kwargs):
+        if args[:2] == ["threads", "archive"]:
+            archived.append(args[2])
+            return AmpProcessResult(b"", b"", 0)
+        data = stream()
+        for chunk in (data[:10], data[10:42], data[42:]):
+            kwargs["observe_stdout"](chunk)
+        if cancel:
+            raise asyncio.CancelledError
+        return AmpProcessResult(data, b"", 1)
+
+    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(run))
+    agent = AmpCodingAgent(trusted_host=True, history_root=tmp_path / "history")
+    context = CodingExecutionContext(keep_session=persistent)
+    call = (agent.resume(THREAD, "continue", cwd=tmp_path, context=context) if resume
+            else agent.start("start", tmp_path, context=context))
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    else:
+        assert (await call).exit_code == 1
+    assert archived == expected

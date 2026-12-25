@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 from typing import IO, Protocol, cast
 
 from loguru import logger
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -23,11 +23,7 @@ from app.communication.gateway import Gateway, Registration
 from app.communication.requests import ReplyRejected, request_reply
 from app.communication.session import Session, SessionClosed, Transport
 from app.contracts.catalog import CatalogModel
-from app.contracts.conversation import (
-    ConversationFailure,
-    HistoryPage,
-    HistoryQuery,
-)
+from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure, decode_file
 from app.contracts.protocol.common import (
     ExecutionIdentity,
@@ -78,11 +74,9 @@ from app.domain.inference_models import (
 from app.domain.models import CODING_BACKENDS, CodingBackend, PushCapability
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
-from app.worker.agents.amp.archive import AmpThreadArchives
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
-from app.worker.agents.history_file import read_only_item
-from app.worker.agents.history_links import MAX_LINKED_PAGE_BYTES, link_history, publish_attachments
+from app.worker.agents.history_links import read_history
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import CatalogUnavailable
 from app.worker.config import WorkerSettings
@@ -98,7 +92,7 @@ from app.worker.transfer import WorkerFileService, WorkspaceAccess
 from app.worker.transport.business import WorkerBusinessCallbacks
 from app.worker.transport.inference import InferenceProtocolError, WorkerInferenceCallbacks
 from app.worker.transport.state import WorkerStateCallbacks, control_ack
-from app.worker.workspace.credentials import environment_scope, push_redactions
+from app.worker.workspace.credentials import environment_scope
 from app.worker.workspace.skill import SkillService
 from app.worker.workspace.vcs import VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceOwnershipError
@@ -410,40 +404,23 @@ class WorkerRuntime:
         return execution, record
 
     async def read_history(self, query: HistoryQuery) -> HistoryPage:
-        """Choose a session source before applying the shared read-only or publication policy."""
+        """Supply the shared history reader with the current credentials and file operations."""
         if not self.settings.execute:
             return HistoryPage(session_id=query.session_id, status="unsupported")
         deadline = asyncio.get_running_loop().time() + HISTORY_TIMEOUT
-        backend = "amp" if query.session_id.startswith("T-") else "codex"
-        if query.session_id.startswith("agy-"):
-            backend = "agy"
-        source = self._agents[backend]
-        # Mask tokens still held by running executions, including rotated credentials.
-        scope = push_redactions.set({token for execution in self.executions.values()
-                                     for token in execution.state.push_tokens}) if backend == "codex" else None
-        try:
-            async with asyncio.timeout_at(deadline):
-                page = await asyncio.to_thread(source.read_history, query)
-        except TimeoutError:
-            raise ConversationFailure("query_timeout") from None
-        finally:
-            if scope is not None:
-                push_redactions.reset(scope)
-        if query.read_only:
-            # A backend name never guarantees that an injected reader filtered its response.
-            page.items = [read_only_item(item, codex=backend == "codex") for item in page.items]
-        else:
-            page = await self._publish_history(page, backend, query.session_id, deadline)
-        if backend != "codex":
-            return page
-        # Revalidate mutable projections after publication and strip all worker-only metadata.
-        try:
-            result = HistoryPage.model_validate(page.model_dump())
-        except ValidationError as error:
-            raise ConversationFailure("history_unreadable") from error
-        if sum(len(item.model_dump_json().encode()) for item in result.items) > MAX_LINKED_PAGE_BYTES:
-            raise ConversationFailure("history_unreadable")
-        return result
+
+        async def register(path: Path | str, owner: str) -> str:
+            if isinstance(path, Path) and await asyncio.to_thread(self.files.requires_session, path):
+                return await self.register_file(path, owner, session_id=query.session_id)
+            return await self.register_file(path, owner)
+
+        return await read_history(
+            query, self._agents, deadline=deadline, register=register, publish=self.publish_files,
+            push_tokens={token for execution in self.executions.values() for token in execution.state.push_tokens},
+        )
+
+    async def archive_session(self, session_id: str) -> bool:
+        return await AmpCodingAgent.archive_thread(session_id)
 
     def inference_capability(self) -> InferenceCapability | None:
         """Describe the authorized backend; actual execution checks native prerequisites."""
@@ -598,17 +575,6 @@ class WorkerRuntime:
         assert result.link is not None
         return result.link
 
-    async def _publish_history(self, page: HistoryPage, backend: str, session_id: str, deadline: float) -> HistoryPage:
-        if backend == "codex":
-            return await publish_attachments(page, self.publish_files, deadline)
-
-        async def register(path: Path | str, owner: str) -> str:
-            if isinstance(path, Path) and await asyncio.to_thread(self.files.requires_session, path):
-                return await self.register_file(path, owner, session_id=session_id)
-            return await self.register_file(path, owner)
-
-        return await link_history(page, register, backend=backend, deadline=deadline)
-
     async def _transfer_file(
         self, identity: ExecutionIdentity, query: ReadFile | RegisterFile | ShareFile,
     ) -> dict[str, object]:
@@ -738,8 +704,7 @@ class WorkerRuntime:
                     business = WorkerBusinessCallbacks(
                         session=session, runtime=self, ready=lambda: state.ready,
                     )
-                    archives = AmpThreadArchives(session, ready=lambda: state.ready)
-                    callbacks.extend((business, archives))
+                    callbacks.append(business)
                     cleanup.push_async_callback(business.aclose)
                 cleanup.push_async_callback(inference.aclose)
                 cleanup.push_async_callback(state.aclose)

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import base64
+import re
 from collections.abc import Callable, Coroutine
 from functools import partial
 from typing import TYPE_CHECKING, Any
 
+from loguru import logger
+
 from app.communication.dispatch import Dispatcher
-from app.communication.session import Session
+from app.communication.session import Session, SessionOverflow
 from app.communication.tasks import ConnectionTaskPool
-from app.contracts.conversation import ConversationFailure, HistoryQuery
+from app.contracts.conversation import AMP_THREAD_PATTERN, ConversationFailure, HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.protocol.common import message_header, result_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessage, WorkerMessageUnion
@@ -23,7 +26,12 @@ from app.contracts.protocol.queries import (
     FileResult,
 )
 from app.contracts.protocol.tools import FlowToolResponse
-from app.contracts.protocol.workspace import WorkspaceDiffQuery, WorkspaceDiffResult
+from app.contracts.protocol.workspace import (
+    FlowArchived,
+    SessionArchiveResult,
+    WorkspaceDiffQuery,
+    WorkspaceDiffResult,
+)
 from app.worker.errors import VcsVerificationError, WorkerProtocolError
 from app.worker.execution.lifecycle import PendingToolCall, WorkerExecution
 
@@ -55,9 +63,35 @@ class WorkerBusinessCallbacks:
         routes.register("worker.model_catalog", CatalogQuery, self.on_catalog)
         routes.register("worker.workspace_diff", WorkspaceDiffQuery, self.on_workspace_diff)
         routes.register("worker.file_read", FileQuery, self.on_file_read)
+        routes.register("worker.flow_archived", FlowArchived, self.on_flow_archived)
         routes.before_wait(self.prepare)
 
-    async def _send_result(self, result: _QueryResult | FileResult, epoch: str | None) -> None:
+    async def on_flow_archived(self, call: FlowArchived, message: ServerMessageUnion) -> None:
+        if not self.ready():
+            raise WorkerProtocolError("thread archival requires completed registration")
+        if call.session_id and re.fullmatch(AMP_THREAD_PATTERN, call.session_id):
+            try:
+                self.session.watch(call.message_id, partial(self._archive, call.session_id),
+                                   partial(self._reply_archive, call))
+            except SessionOverflow:
+                await self._reply_archive(call, False)
+        else:
+            await self._reply_archive(call, True)
+
+    async def _archive(self, session_id: str) -> bool:
+        # An independent cleanup failure must settle its job without closing the worker connection.
+        try:
+            return await self.runtime.archive_session(session_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("session archive failed")
+            return False
+
+    async def _reply_archive(self, call: FlowArchived, ok: bool) -> None:
+        result = SessionArchiveResult(**result_header(call.message_id), method=call.method,
+                                      error_message=None if ok else "worker could not archive session")
+        await self._send_result(result, self.session.epoch)
+
+    async def _send_result(self, result: _QueryResult | FileResult | SessionArchiveResult, epoch: str | None) -> None:
         await self.session.send(WorkerMessage(**message_header(epoch), control=None, payload=[result]))
 
     async def _start_query(

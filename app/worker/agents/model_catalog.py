@@ -2,15 +2,10 @@
 
 import asyncio
 import json
-import os
-import signal
-import subprocess
 from collections.abc import Callable
-from contextlib import suppress
-
-import anyio
 
 from app.contracts.catalog import CatalogModel
+from app.worker.agents.cli_process import run_cli_process
 
 _TIMEOUT = 15
 _MAX_BYTES = 4 * 1024 * 1024  # Codex includes long instructions for each model.
@@ -20,27 +15,16 @@ class CatalogUnavailable(Exception):
     """The CLI did not return a complete, readable catalog within worker limits."""
 
 
-async def read_catalog_output(command: list[str], env: dict[str, str]) -> bytearray:
+async def read_catalog_output(command: list[str], env: dict[str, str]) -> bytes:
     async with asyncio.timeout(_TIMEOUT):
-        async with await anyio.open_process(
-            command, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        ) as proc:
-            try:
-                assert proc.stdout is not None
-                data = bytearray()
-                async for chunk in proc.stdout:
-                    if len(data) + len(chunk) > _MAX_BYTES:
-                        raise CatalogUnavailable("catalog output exceeded byte limit")
-                    data.extend(chunk)
-                if await proc.wait() != 0:
-                    raise CatalogUnavailable("catalog command failed")
-                return data
-            finally:
-                # The executable may be a launcher. Kill its group before closing
-                # pipes and reaping, even when its child outlives the launcher.
-                with suppress(ProcessLookupError):
-                    os.killpg(proc.pid, signal.SIGKILL)
+        result = await run_cli_process(
+            command, cwd=None, env=env, max_stdout=_MAX_BYTES, discard_stderr=True, grace=0,
+        )
+    if result.overflow:
+        raise CatalogUnavailable("catalog output exceeded byte limit")
+    if result.exit_code:
+        raise CatalogUnavailable("catalog command failed")
+    return result.stdout
 
 
 async def read_model_catalog(command: list[str], env: dict[str, str],
