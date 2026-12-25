@@ -256,31 +256,17 @@ def insert_history_row(db: sqlite3.Connection, flow: int, attempt: int, offset: 
     return offset + len(raw) + 1
 
 
-def _index_jsonl(db: sqlite3.Connection, version: int) -> None:
-    """Rebuild both keys from finalized JSON, staging old keys to avoid collisions."""
-    # Both writers used v9. Main appended at previous seq + 1 (first row 1).
-    # The byte writer used the previous *original* JSONL end (first row 0).
-    # A revision can switch writers inside an attempt. Classify before rewriting.
-    db.execute("""
-        CREATE TEMP TABLE old_items AS
-        WITH positions AS (
-            SELECT flow_id, attempt_id, seq,
-                   ? = 9 AND seq = lag(seq + length(CAST(item AS BLOB)) + 1, 1, 0)
-                       OVER (PARTITION BY flow_id, attempt_id ORDER BY seq) AS finalized
-            FROM history_items
-        )
-        SELECT h.*, p.finalized FROM history_items h JOIN positions p USING(flow_id,attempt_id,seq)
-        WHERE (flow_id,attempt_id) IN (SELECT flow_id,attempt_id FROM positions WHERE NOT finalized)
-    """, (version,))
-    db.execute("CREATE TEMP TABLE old_refs AS SELECT * FROM history_attachments "
-               "WHERE (flow_id,attempt_id) IN (SELECT flow_id,attempt_id FROM old_items)")
+def _index_jsonl(db: sqlite3.Connection) -> None:
+    """Rekey main's ordinal history, staging both tables to avoid offset collisions."""
+    db.execute("CREATE TEMP TABLE old_items AS SELECT * FROM history_items")
+    db.execute("CREATE TEMP TABLE old_refs AS SELECT * FROM history_attachments")
     db.execute("CREATE INDEX old_refs_lookup ON old_refs(flow_id,attempt_id,seq,position)")
-    db.execute("DELETE FROM history_attachments WHERE (flow_id,attempt_id) IN (SELECT flow_id,attempt_id FROM old_items)")
-    db.execute("DELETE FROM history_items WHERE (flow_id,attempt_id) IN (SELECT flow_id,attempt_id FROM old_items)")
+    db.execute("DELETE FROM history_attachments")
+    db.execute("DELETE FROM history_items")
     previous = None
     offset = 0
     rows = db.execute("SELECT * FROM old_items ORDER BY flow_id,attempt_id,seq")
-    for flow, attempt, seq, key, raw, finalized in rows:
+    for flow, attempt, seq, key, raw in rows:
         if previous != (flow, attempt):
             previous = flow, attempt
             offset = 0
@@ -288,8 +274,7 @@ def _index_jsonl(db: sqlite3.Connection, version: int) -> None:
             "SELECT handle,name,media_type,link FROM old_refs WHERE flow_id=? AND attempt_id=? AND seq=? "
             "ORDER BY position", (flow, attempt, seq),
         )]
-        record = (raw.encode(), refs) if finalized else _upgrade_record(raw, refs)
-        offset = insert_history_row(db, flow, attempt, offset, key, *record)
+        offset = insert_history_row(db, flow, attempt, offset, key, *_upgrade_record(raw, refs))
     db.execute("DROP TABLE old_refs")
     db.execute("DROP TABLE old_items")
 
@@ -299,17 +284,18 @@ def _initialize(db: sqlite3.Connection) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version == _SCHEMA_VERSION:
         return
-    if version not in (8, 9):
-        _initialize_v8(db, version)
-    # A settled pre-v70 Ask can still be the last journal entry at startup.
-    db.execute(
-        "UPDATE executions SET acknowledged_terminal=terminal, terminal=NULL"
-        " WHERE deleted=0 AND acknowledged=1 AND state='succeeded' AND archive_task IS NULL"
-        " AND acknowledged_terminal IS NULL AND json_extract(terminal,'$.result.kind')='ask'"
-        " AND json_type(terminal,'$.result.output') IS NULL"
-    )
+    if version != 9:
+        if version != 8:
+            _initialize_v8(db, version)
+        # A settled pre-v70 Ask can still be the last journal entry at startup.
+        db.execute(
+            "UPDATE executions SET acknowledged_terminal=terminal, terminal=NULL"
+            " WHERE deleted=0 AND acknowledged=1 AND state='succeeded' AND archive_task IS NULL"
+            " AND acknowledged_terminal IS NULL AND json_extract(terminal,'$.result.kind')='ask'"
+            " AND json_type(terminal,'$.result.output') IS NULL"
+        )
     if version in (6, 7, 8, 9):
-        _index_jsonl(db, version)
+        _index_jsonl(db)
     db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
 
 

@@ -142,7 +142,7 @@ def test_upgrade_only_retires_acknowledged_v42_receipts(tmp_path, kind, acknowle
 
 
 @pytest.mark.parametrize("acknowledged", [True, False])
-@pytest.mark.parametrize("version", [5, 8, 9])
+@pytest.mark.parametrize("version", [5, 8])
 def test_worker_startup_with_pre_v70_ask_receipt(tmp_path, acknowledged, version):
     # A restart before the next assignment leaves the last Ask in the startup scan.
     state = ExecutionState(tmp_path, 3)
@@ -308,7 +308,8 @@ def test_v7_drops_session_lookup_without_removing_attempt_history_or_vcs(tmp_pat
         assert tuple(db.execute("SELECT * FROM history_items").fetchone()) == (42, 1, 0, "key", "{}")
 
 
-def test_v8_rekeys_history_and_attachments_by_exported_bytes(tmp_path):
+@pytest.mark.parametrize("version", [8, 9])
+def test_rekeys_history_and_attachments_by_exported_bytes(tmp_path, version):
     # New offsets can collide with old ordinals. Preserve exact stored JSON, including spaces.
     raw = '{"text": "界\\n"}'
     end = len(raw.encode()) + 1
@@ -317,7 +318,7 @@ def test_v8_rekeys_history_and_attachments_by_exported_bytes(tmp_path):
             db.execute("INSERT INTO history_items VALUES (42,?,?,?,?)", (attempt, seq, str(seq), raw))
             db.execute("INSERT INTO history_attachments VALUES (42,?,?,0,'a','text/plain',?,'link')",
                        (attempt, seq, str(seq)))
-        db.execute("PRAGMA user_version=8")
+        db.execute(f"PRAGMA user_version={version}")
     with transaction(tmp_path) as db:
         rows = db.execute("SELECT attempt_id,seq,item,handle FROM history_items JOIN history_attachments "
                           "USING(flow_id,attempt_id,seq) ORDER BY attempt_id,seq")
@@ -326,7 +327,8 @@ def test_v8_rekeys_history_and_attachments_by_exported_bytes(tmp_path):
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
 
 
-def test_v8_finalizes_links_and_anonymous_ids_before_assigning_offsets(tmp_path):
+@pytest.mark.parametrize("version", [8, 9])
+def test_finalizes_links_and_anonymous_ids_before_assigning_offsets(tmp_path, version):
     handle = "b" * 32
     old = {"id": "file:1", "role": "tool", "kind": "tool_result", "call_id": "c",
            "content": {"text": "attachment:1\nattachment:10"}}
@@ -339,8 +341,9 @@ def test_v8_finalizes_links_and_anonymous_ids_before_assigning_offsets(tmp_path)
         # A stale association must not survive when its marker is absent from the final body.
         db.execute("INSERT INTO history_attachments VALUES (42,1,2,0,'old','image/png',?,'attachment:2')",
                    (handle,))
-        db.execute("PRAGMA user_version=8")
+        db.execute(f"PRAGMA user_version={version}")
     with transaction(tmp_path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
         first, tail = db.execute("SELECT seq,item FROM history_items ORDER BY seq")
         assert not db.execute("SELECT 1 FROM history_attachments WHERE seq=?", (tail[0],)).fetchone()
         assert first[0] == 0 and tail[0] == len(first[1].encode()) + 1
@@ -367,36 +370,3 @@ def test_v8_repeated_marker_growth_cannot_block_upgrade(tmp_path, monkeypatch):
     with transaction(tmp_path) as db:
         item, = db.execute("SELECT item FROM history_items").fetchone()
         assert json.loads(item)["content"]["text"] == f"/api/files/{'b' * 32}#name=a.png [file] end"
-
-
-@pytest.mark.parametrize("ordinal_first", [True, False])
-def test_v9_switching_writers_within_an_attempt(tmp_path, ordinal_first):
-    # A revision can resume the same attempt after switching between the two v9 builds.
-    handle = "b" * 32
-    old = json.dumps({"id": "file:1", "role": "assistant", "kind": "message",
-                      "content": {"text": "[图](attachment:0)"}}, ensure_ascii=False)
-    ready = json.dumps({"id": "file:2", "role": "tool", "kind": "tool_result", "call_id": "c",
-                        "anonymous_id": "a" * 64, "content": {"text": "done"}})
-    old_seq = 1
-    ready_seq = old_seq + len(old.encode()) + 1 if ordinal_first else 0
-    with transaction(tmp_path, write=True) as db:
-        db.execute("INSERT INTO history_items VALUES (42,1,?,'old',?)", (old_seq, old))
-        db.execute("INSERT INTO history_items VALUES (42,1,?,'ready',?)", (ready_seq, ready))
-        db.execute("INSERT INTO history_attachments VALUES (42,1,?,0,'a.png','image/png',?,'attachment:0')",
-                   (old_seq, handle))
-        # Another attempt already has byte offsets and must not be staged or rewritten.
-        db.execute("INSERT INTO history_items VALUES (42,2,0,'ready',?)", (ready,))
-        db.execute("""CREATE TRIGGER preserve_finalized BEFORE DELETE ON history_items WHEN OLD.attempt_id=2
-                      BEGIN SELECT RAISE(ABORT,'rewrote finalized history'); END""")
-        db.execute("PRAGMA user_version=9")
-    with transaction(tmp_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
-        assert db.execute("SELECT item FROM history_items WHERE attempt_id=2").fetchone()[0] == ready
-        rows = list(db.execute("SELECT seq,item FROM history_items WHERE attempt_id=1 ORDER BY seq"))
-        assert [row[0] for row in rows] == [0, len(rows[0][1].encode()) + 1]
-        converted, preserved = rows if ordinal_first else rows[::-1]
-        assert preserved[1] == ready
-        link = f"/api/files/{handle}#name=a.png"
-        assert json.loads(converted[1])["content"]["text"] == f"[图]({link})"
-        assert tuple(db.execute("SELECT seq,link FROM history_attachments").fetchone()) == (converted[0], link)
-        assert not db.execute("PRAGMA foreign_key_check").fetchall()

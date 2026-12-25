@@ -22,7 +22,7 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 [HistoryStore](../../app/worker/agents/history_store.py) 用 `export_jsonl(attempt_id)` 导出该轮快照，传入 `offset` 和 `limit` 可按记录分页。导出内容只保留本地引用。普通控制台查询用 `with_attachments=True` 在每行 JSONL 之外取得对应的附件列表。调用 `await writer.register_files(path)` 可取得本地句柄，调用 `await worker.publish_files(handle)` 向控制端登记并取得链接。
 
-控制台和只读请求都按 Attempt 调用 `export_jsonl()`，传入偏移量和条数上限。普通查询通过 `publish_files()` 发布已登记的附件，只读查询跳过发布。缺失记录需要显式恢复。导出接口的 `offset` 仍按条数计算。版本 10 升级在同一事务内转换原有附件标记，按最终 JSONL 顺序重算正文和附件的 `seq`，保留去重键。两个版本 9 的写入器可能交替写入同一 Attempt。迁移按上一行原始 JSONL 末尾识别已定稿的行，首行从 0 开始。仅将需要重建的 Attempt 的正文和附件暂存到临时表，保留已定稿行的原始字节。
+控制台和只读请求都按 Attempt 调用 `export_jsonl()`，传入偏移量和条数上限。普通查询通过 `publish_files()` 发布已登记的附件，只读查询跳过发布。缺失记录需要显式恢复。导出接口的 `offset` 仍按条数计算。版本 10 升级在同一事务内转换原有附件标记，按最终 JSONL 顺序重算正文和附件的 `seq`，保留去重键。版本 9 以已部署的 main 为准，Ask 回执已迁移，历史仍按行号排序。升级时暂存正文和附件两张表，每个 Attempt 的首行从字节 0 开始。
 
 [HistoryRecovery.recover](../../app/worker/agents/history_store.py) 接收原生文件路径和一个 Attempt 的原始分配 `(binding, attempt_id)`。调用方确认该文件只属于这一轮。读取器核对文件名和元数据中的会话 ID，复用实时录制的 `CodexHistoryConverter.convert()` 转换。完成附件处理后，在同一个 SQLite 事务中删除该轮旧数据并插入全部新记录。转换结果暂存在内存中。写入和恢复在同一 Flow 内互斥，提交失败保留旧数据。
 
@@ -189,7 +189,7 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 
 ## 迁移与验证
 
-[SQLite 升级到版本 10](../../app/worker/state/database.py)时，Worker 在启动扫描前将已确认的旧版 Ask 成功回执从 `terminal` 移至 `acknowledged_terminal`。原始内容、任务身份和摘要保持不变。启动时仍校验这些记录，但不会重放它们。未确认的旧版回执仍会阻止启动，升级协议 v70 前需结清旧 Ask。见[启动回归测试](../../tests/test_worker_sqlite.py)。
+[SQLite 升级到版本 9](../../app/worker/state/database.py)时，Worker 在启动扫描前将已确认的旧版 Ask 成功回执从 `terminal` 移至 `acknowledged_terminal`。原始内容、任务身份和摘要保持不变。启动时仍校验这些记录，但不会重放它们。未确认的旧版回执仍会阻止启动，升级协议 v70 前需结清旧 Ask。见[启动回归测试](../../tests/test_worker_sqlite.py)。
 
 脚本接受文件存储版写出的 `journals/flow-<id>.json`（v5）以及带有 `backend` 和 `source` 的文件映射。更早的单文件 journal、v4 记录或缺少后端的映射会使导入失败，原文件保留。
 
