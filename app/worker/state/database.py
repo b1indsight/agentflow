@@ -33,6 +33,8 @@ class ExecutionStateError(RuntimeError):
     """The persisted execution evidence cannot be interpreted safely."""
 
 
+_SCHEMA_VERSION = 10
+
 # Compound protocol values retain their typed JSON representation. Scalar fields
 # are ordinary SQL values so recovery queries can filter without decoding a journal.
 _COMPOUND = {"terminal", "acknowledged_terminal", "invocations", "archive_task", "root_identity", "workspace", "stopped"}
@@ -135,14 +137,12 @@ def _initialize_v5(db: sqlite3.Connection) -> None:
     db.execute("PRAGMA user_version=5")
 
 
-def _initialize(db: sqlite3.Connection) -> None:
-    # Another connection may have finished migration while we waited for BEGIN IMMEDIATE.
-    version = db.execute("PRAGMA user_version").fetchone()[0]
-    if version == 9:
-        return
-    if version == 8:
-        _index_jsonl(db)
-        return
+def _initialize_v8(db: sqlite3.Connection, version: int) -> None:
+    # The Ask branch also used version 6, with the v5 tables and no history yet.
+    if version == 6 and not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name IN ('history_items','history_attachments')"
+    ).fetchone():
+        version = 5
     if version == 7:
         db.execute("DROP VIEW IF EXISTS session_items")
         db.execute("DROP INDEX IF EXISTS history_sessions")
@@ -150,7 +150,7 @@ def _initialize(db: sqlite3.Connection) -> None:
     elif version == 6:
         for table in ("history_items", "history_attachments"):
             db.execute(f"ALTER TABLE {table} RENAME TO old_{table}")
-    else:
+    elif version != 5:
         _initialize_v5(db)
     db.execute("""CREATE TABLE IF NOT EXISTS history_items (
         flow_id INTEGER NOT NULL, attempt_id INTEGER NOT NULL, seq INTEGER NOT NULL,
@@ -173,10 +173,6 @@ def _initialize(db: sqlite3.Connection) -> None:
                       FROM old_history_attachments LEFT JOIN old_history_items USING(session_id,seq)""")
         db.execute("DROP TABLE old_history_attachments")
         db.execute("DROP TABLE old_history_items")
-    if version in (6, 7):
-        _index_jsonl(db)
-    else:
-        db.execute("PRAGMA user_version=9")
 
 
 _LEGACY_LINK = re.compile(r"attachment:[0-9]+|" + FILE_URL.pattern)
@@ -260,16 +256,31 @@ def insert_history_row(db: sqlite3.Connection, flow: int, attempt: int, offset: 
     return offset + len(raw) + 1
 
 
-def _index_jsonl(db: sqlite3.Connection) -> None:
+def _index_jsonl(db: sqlite3.Connection, version: int) -> None:
     """Rebuild both keys from finalized JSON, staging old keys to avoid collisions."""
-    db.execute("CREATE TEMP TABLE old_items AS SELECT * FROM history_items")
-    db.execute("CREATE TEMP TABLE old_refs AS SELECT * FROM history_attachments")
+    # Both writers used v9. Main appended at previous seq + 1 (first row 1).
+    # The byte writer used the previous *original* JSONL end (first row 0).
+    # A revision can switch writers inside an attempt. Classify before rewriting.
+    db.execute("""
+        CREATE TEMP TABLE old_items AS
+        WITH positions AS (
+            SELECT flow_id, attempt_id, seq,
+                   ? = 9 AND seq = lag(seq + length(CAST(item AS BLOB)) + 1, 1, 0)
+                       OVER (PARTITION BY flow_id, attempt_id ORDER BY seq) AS finalized
+            FROM history_items
+        )
+        SELECT h.*, p.finalized FROM history_items h JOIN positions p USING(flow_id,attempt_id,seq)
+        WHERE (flow_id,attempt_id) IN (SELECT flow_id,attempt_id FROM positions WHERE NOT finalized)
+    """, (version,))
+    db.execute("CREATE TEMP TABLE old_refs AS SELECT * FROM history_attachments "
+               "WHERE (flow_id,attempt_id) IN (SELECT flow_id,attempt_id FROM old_items)")
     db.execute("CREATE INDEX old_refs_lookup ON old_refs(flow_id,attempt_id,seq,position)")
-    db.execute("DELETE FROM history_attachments")
-    db.execute("DELETE FROM history_items")
+    db.execute("DELETE FROM history_attachments WHERE (flow_id,attempt_id) IN (SELECT flow_id,attempt_id FROM old_items)")
+    db.execute("DELETE FROM history_items WHERE (flow_id,attempt_id) IN (SELECT flow_id,attempt_id FROM old_items)")
     previous = None
     offset = 0
-    for flow, attempt, seq, key, raw in db.execute("SELECT * FROM old_items ORDER BY flow_id,attempt_id,seq"):
+    rows = db.execute("SELECT * FROM old_items ORDER BY flow_id,attempt_id,seq")
+    for flow, attempt, seq, key, raw, finalized in rows:
         if previous != (flow, attempt):
             previous = flow, attempt
             offset = 0
@@ -277,10 +288,29 @@ def _index_jsonl(db: sqlite3.Connection) -> None:
             "SELECT handle,name,media_type,link FROM old_refs WHERE flow_id=? AND attempt_id=? AND seq=? "
             "ORDER BY position", (flow, attempt, seq),
         )]
-        offset = insert_history_row(db, flow, attempt, offset, key, *_upgrade_record(raw, refs))
+        record = (raw.encode(), refs) if finalized else _upgrade_record(raw, refs)
+        offset = insert_history_row(db, flow, attempt, offset, key, *record)
     db.execute("DROP TABLE old_refs")
     db.execute("DROP TABLE old_items")
-    db.execute("PRAGMA user_version=9")
+
+
+def _initialize(db: sqlite3.Connection) -> None:
+    # Another connection may have finished migration while we waited for BEGIN IMMEDIATE.
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == _SCHEMA_VERSION:
+        return
+    if version not in (8, 9):
+        _initialize_v8(db, version)
+    # A settled pre-v70 Ask can still be the last journal entry at startup.
+    db.execute(
+        "UPDATE executions SET acknowledged_terminal=terminal, terminal=NULL"
+        " WHERE deleted=0 AND acknowledged=1 AND state='succeeded' AND archive_task IS NULL"
+        " AND acknowledged_terminal IS NULL AND json_extract(terminal,'$.result.kind')='ask'"
+        " AND json_type(terminal,'$.result.output') IS NULL"
+    )
+    if version in (6, 7, 8, 9):
+        _index_jsonl(db, version)
+    db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
 
 
 WORKER_ID = "worker/id"
@@ -306,7 +336,7 @@ def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
     with closing(sqlite3.connect(path)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
-        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 9
+        initialize = db.execute("PRAGMA user_version").fetchone()[0] != _SCHEMA_VERSION
         db.execute("BEGIN IMMEDIATE" if initialize or write else "BEGIN")
         if initialize:
             _initialize(db)

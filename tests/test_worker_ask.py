@@ -2,15 +2,19 @@
 
 import asyncio
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from app.contracts.protocol.ask import WorkspaceAskInput, WorkspaceAskOutput
+from app.contracts.protocol.execution import PreparationInput, PreparationOutput
 from app.domain.ask import AskMessage
 from app.domain.inference_models import InferenceTask
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.execution.ask import ask_output_fields, run_ask
+from app.worker.execution.preparation import apply_preparation, preparation_request
+from app.worker.workspace.skill import SkillMetadata, WorkspaceSkills
+from app.worker.workspace.vcs import VcsVerificationError
 from tests.flow_fixtures import PNG_IMAGE
 
 
@@ -54,3 +58,20 @@ async def test_single_message_inference_keeps_role_and_has_no_workspace_context(
         request.messages, tmp_path, context=None, output_schema=None, model=None, effort=None,
         timeout_seconds=request.timeout_seconds, max_output_bytes=request.max_output_bytes,
     )
+
+
+def test_existing_branch_preparation_only_selects_local_candidates():
+    task = PreparationInput(issue_number=None, task_content="Check changes", need_naming=False)
+    candidates = [SkillMetadata(name="review", description="Review code")]
+    skills = Mock(spec=WorkspaceSkills)
+    request = preparation_request(task, candidates)
+    assert request is not None and request.output_schema is not None
+    assert request.output_schema["required"] == ["skills"]
+
+    # A hallucinated name must not leave even the valid part of the selection linked.
+    with pytest.raises(VcsVerificationError, match="invalid skill selection"):
+        apply_preparation(task, candidates, skills, {"skills": ["review", "unknown"]}, "session")
+    skills.link_selected.assert_not_called()
+    result = apply_preparation(task, candidates, skills, {"skills": ["review"]}, "session")
+    skills.link_selected.assert_called_once_with(["review"])
+    assert result == PreparationOutput(session_id="session")

@@ -419,7 +419,7 @@ export function subscribeFlowEvents({
   isWaitingFor: (id: number) => boolean;
   refreshList: () => void;
   invalidateList: (unknownId?: number) => void;
-  refreshDetail: () => void;
+  refreshDetail: (reason: "ready" | "change") => void;
   onUsage: (usage: UsageSnapshot) => void;
   applyStatus: (id: number, status: FlowStatus) => void;
 }) {
@@ -464,7 +464,7 @@ export function subscribeFlowEvents({
     };
     onUsage(usage);
     snapshot();
-    if (openFlowId() !== null) refreshDetail();
+    if (openFlowId() !== null) refreshDetail("ready");
   });
   events.onerror = () => {
     if (!initialized) snapshot(); // Keep the initial list usable without SSE.
@@ -485,7 +485,8 @@ export function subscribeFlowEvents({
   events.addEventListener("flow.detail.v1", (event: MessageEvent<string>) => {
     const { flow_id }: { flow_id: number } = JSON.parse(event.data);
     invalidateList();
-    if (flow_id === openFlowId() || isWaitingFor(flow_id)) refreshDetail();
+    if (flow_id === openFlowId() || isWaitingFor(flow_id))
+      refreshDetail("change");
   });
   return events;
 }

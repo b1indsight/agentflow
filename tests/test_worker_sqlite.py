@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from app.contracts.protocol.execution import HistoricalArchiveResult, Succeeded
+from app.contracts.protocol.execution import HistoricalArchiveResult, Succeeded, terminal_digest
 from app.worker.errors import VcsVerificationError
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import ExecutionStateError, KeyValue, transaction
@@ -72,7 +72,7 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
             row = db.execute("SELECT * FROM executions WHERE flow_id=3").fetchone()
             assert row["job_id"] == journal["job_id"]
             assert json.loads(row["stopped"])["request_id"] == "stop-1"
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 10
         assert ExecutionState.scan(tmp_path) == [3]
         links.write_text("{}")
     finally:
@@ -129,6 +129,38 @@ def test_upgrade_only_retires_acknowledged_v42_receipts(tmp_path, kind, acknowle
         db.execute("PRAGMA user_version=3")
         db.execute("UPDATE executions SET state='succeeded',terminal=?,result_digest=?,acknowledged=?",
                    (json.dumps(receipt), digest, acknowledged))
+    if not acknowledged:
+        with pytest.raises(ExecutionStateError, match="invalid worker journal"):
+            ExecutionState.scan(tmp_path)
+        return
+    assert ExecutionState.scan(tmp_path) == [3]
+    record = state.load()
+    assert record.terminal is None and record.acknowledged_terminal == receipt and record.result_digest == digest
+    with pytest.raises(ExecutionStateError, match="settled assignment"):
+        state.record_received(assignment)
+    assert state.record_received(assignment_args(job_id=6)).job_id == 6
+
+
+@pytest.mark.parametrize("acknowledged", [True, False])
+@pytest.mark.parametrize("version", [5, 8, 9])
+def test_worker_startup_with_pre_v70_ask_receipt(tmp_path, acknowledged, version):
+    # A restart before the next assignment leaves the last Ask in the startup scan.
+    state = ExecutionState(tmp_path, 3)
+    assignment = assignment_args()
+    state.record_received(assignment)
+    receipt = {
+        "type": "succeeded", "job_id": assignment.job_id, "assignment_token": assignment.assignment_token,
+        "result": {"kind": "ask", "title": "Review", "branch_slug": "fix/review", "session_id": "s"},
+    }
+    digest = terminal_digest(receipt)
+    with transaction(tmp_path, write=True) as db:
+        if version == 5:
+            db.execute("DROP TABLE history_attachments")
+            db.execute("DROP TABLE history_items")
+        db.execute(f"PRAGMA user_version={version}")
+        db.execute("UPDATE executions SET state='succeeded',terminal=?,result_digest=?,acknowledged=?",
+                   (json.dumps(receipt), digest, acknowledged))
+
     if not acknowledged:
         with pytest.raises(ExecutionStateError, match="invalid worker journal"):
             ExecutionState.scan(tmp_path)
@@ -247,7 +279,19 @@ def test_upgrade_v4_to_v5_merges_selected_workspace_columns(tmp_path: Path) -> N
     with transaction(tmp_path) as db:
         columns = {row["name"] for row in db.execute("PRAGMA table_info(executions)")}
         assert "workspace_bound" in columns and not (columns & {"selected_repository", "selected_workspace", "selected_generation"})
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+
+
+def test_upgrade_ask_only_v6_creates_history_tables(tmp_path):
+    # The Ask branch shipped v6 without the session-based history tables of main's v6.
+    with transaction(tmp_path, write=True) as db:
+        db.execute("DROP TABLE history_attachments")
+        db.execute("DROP TABLE history_items")
+        db.execute("PRAGMA user_version=6")
+    with transaction(tmp_path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert not db.execute("SELECT * FROM history_items").fetchall()
+        assert not db.execute("SELECT * FROM history_attachments").fetchall()
 
 
 def test_v7_drops_session_lookup_without_removing_attempt_history_or_vcs(tmp_path):
@@ -323,3 +367,36 @@ def test_v8_repeated_marker_growth_cannot_block_upgrade(tmp_path, monkeypatch):
     with transaction(tmp_path) as db:
         item, = db.execute("SELECT item FROM history_items").fetchone()
         assert json.loads(item)["content"]["text"] == f"/api/files/{'b' * 32}#name=a.png [file] end"
+
+
+@pytest.mark.parametrize("ordinal_first", [True, False])
+def test_v9_switching_writers_within_an_attempt(tmp_path, ordinal_first):
+    # A revision can resume the same attempt after switching between the two v9 builds.
+    handle = "b" * 32
+    old = json.dumps({"id": "file:1", "role": "assistant", "kind": "message",
+                      "content": {"text": "[图](attachment:0)"}}, ensure_ascii=False)
+    ready = json.dumps({"id": "file:2", "role": "tool", "kind": "tool_result", "call_id": "c",
+                        "anonymous_id": "a" * 64, "content": {"text": "done"}})
+    old_seq = 1
+    ready_seq = old_seq + len(old.encode()) + 1 if ordinal_first else 0
+    with transaction(tmp_path, write=True) as db:
+        db.execute("INSERT INTO history_items VALUES (42,1,?,'old',?)", (old_seq, old))
+        db.execute("INSERT INTO history_items VALUES (42,1,?,'ready',?)", (ready_seq, ready))
+        db.execute("INSERT INTO history_attachments VALUES (42,1,?,0,'a.png','image/png',?,'attachment:0')",
+                   (old_seq, handle))
+        # Another attempt already has byte offsets and must not be staged or rewritten.
+        db.execute("INSERT INTO history_items VALUES (42,2,0,'ready',?)", (ready,))
+        db.execute("""CREATE TRIGGER preserve_finalized BEFORE DELETE ON history_items WHEN OLD.attempt_id=2
+                      BEGIN SELECT RAISE(ABORT,'rewrote finalized history'); END""")
+        db.execute("PRAGMA user_version=9")
+    with transaction(tmp_path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert db.execute("SELECT item FROM history_items WHERE attempt_id=2").fetchone()[0] == ready
+        rows = list(db.execute("SELECT seq,item FROM history_items WHERE attempt_id=1 ORDER BY seq"))
+        assert [row[0] for row in rows] == [0, len(rows[0][1].encode()) + 1]
+        converted, preserved = rows if ordinal_first else rows[::-1]
+        assert preserved[1] == ready
+        link = f"/api/files/{handle}#name=a.png"
+        assert json.loads(converted[1])["content"]["text"] == f"[图]({link})"
+        assert tuple(db.execute("SELECT seq,link FROM history_attachments").fetchone()) == (converted[0], link)
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()

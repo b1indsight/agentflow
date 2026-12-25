@@ -1,6 +1,6 @@
 # Worker 需要持久化哪些数据？SQLite 适合存什么？
 
-每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库版本 9 包含以下表。
+每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库版本 10 包含以下表。
 
 | 表 | 保存内容 | 读写单位 |
 |---|---|---|
@@ -22,7 +22,7 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 [HistoryStore](../../app/worker/agents/history_store.py) 用 `export_jsonl(attempt_id)` 导出该轮快照，传入 `offset` 和 `limit` 可按记录分页。导出内容只保留本地引用。普通控制台查询用 `with_attachments=True` 在每行 JSONL 之外取得对应的附件列表。调用 `await writer.register_files(path)` 可取得本地句柄，调用 `await worker.publish_files(handle)` 向控制端登记并取得链接。
 
-控制台和只读请求都按 Attempt 调用 `export_jsonl()`，传入偏移量和条数上限。普通查询通过 `publish_files()` 发布已登记的附件，只读查询跳过发布。缺失记录需要显式恢复。导出接口的 `offset` 仍按条数计算。版本 9 升级在同一事务内转换原有附件标记，按最终 JSONL 顺序重算正文和附件的 `seq`，保留去重键。升级临时复制两张历史表，需要预留空间。
+控制台和只读请求都按 Attempt 调用 `export_jsonl()`，传入偏移量和条数上限。普通查询通过 `publish_files()` 发布已登记的附件，只读查询跳过发布。缺失记录需要显式恢复。导出接口的 `offset` 仍按条数计算。版本 10 升级在同一事务内转换原有附件标记，按最终 JSONL 顺序重算正文和附件的 `seq`，保留去重键。两个版本 9 的写入器可能交替写入同一 Attempt。迁移按上一行原始 JSONL 末尾识别已定稿的行，首行从 0 开始。仅将需要重建的 Attempt 的正文和附件暂存到临时表，保留已定稿行的原始字节。
 
 [HistoryRecovery.recover](../../app/worker/agents/history_store.py) 接收原生文件路径和一个 Attempt 的原始分配 `(binding, attempt_id)`。调用方确认该文件只属于这一轮。读取器核对文件名和元数据中的会话 ID，复用实时录制的 `CodexHistoryConverter.convert()` 转换。完成附件处理后，在同一个 SQLite 事务中删除该轮旧数据并插入全部新记录。转换结果暂存在内存中。写入和恢复在同一 Flow 内互斥，提交失败保留旧数据。
 
@@ -188,6 +188,8 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 **测量条件。** 在同一台 Apple M5 的本地磁盘上，用 Python 3.12.13、SQLite 3.50.4 对比 JSON 版 `13c3829` 和 SQLite 版 `543534c`。两版运行同一组串行调用，三轮各用新目录，轮换版本运行顺序。每轮查询已有句柄、重复注册同一来源，再新增一个来源，共 100 次循环；合成来源包含路径、设备号和 inode。Flow 测试通过执行状态接口创建 100 个不同的 Flow，每个启动、读取各一次，再扫描全表 30 次。库存包含一个推理槽位和两个仓库槽位。P95 取三轮合并样本的第 95 百分位，包含正常的连接、序列化及提交开销。结果反映本机热缓存下的存储延迟；生产磁盘、并发写入和整项任务耗时需要分别测量。
 
 ## 迁移与验证
+
+[SQLite 升级到版本 10](../../app/worker/state/database.py)时，Worker 在启动扫描前将已确认的旧版 Ask 成功回执从 `terminal` 移至 `acknowledged_terminal`。原始内容、任务身份和摘要保持不变。启动时仍校验这些记录，但不会重放它们。未确认的旧版回执仍会阻止启动，升级协议 v70 前需结清旧 Ask。见[启动回归测试](../../tests/test_worker_sqlite.py)。
 
 脚本接受文件存储版写出的 `journals/flow-<id>.json`（v5）以及带有 `backend` 和 `source` 的文件映射。更早的单文件 journal、v4 记录或缺少后端的映射会使导入失败，原文件保留。
 

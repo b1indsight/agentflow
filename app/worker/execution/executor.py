@@ -23,6 +23,7 @@ from app.contracts.protocol.execution import (
     CodingTask,
     ExecutionResult,
     ExecutionTask,
+    PreparationOutput,
     WorkspaceInitResult,
     WorkspaceInitTask,
 )
@@ -201,11 +202,10 @@ class WorkerExecutor:
         """Run read-only workspace preparation with utility model settings."""
         skills = self.skills.for_workspace(workspace)
         candidates = skills.optional_candidates()
-        if not task.need_naming and not candidates:
-            return AskResult()
-
         try:
-            request = preparation_request(task, candidates)
+            request = preparation_request(task.input, candidates)
+            if request is None:
+                return AskResult(output=PreparationOutput())
         except ValidationError as exc:
             raise VcsVerificationError("ask", "invalid ask preparation input") from exc
         head_before, jj_before = await _head_snapshot(workspace.path)
@@ -234,7 +234,7 @@ class WorkerExecutor:
             output = response.parse_for(request)
         except (AskResponseError, ValidationError) as exc:
             raise VcsVerificationError("ask", "invalid ask response JSON") from exc
-        return apply_preparation(task, candidates, skills, output, response.session_id)
+        return AskResult(output=apply_preparation(task.input, candidates, skills, output, response.session_id))
 
     async def _credentials(
         self, secret: PushCapability | None, repository: str, assignment: AssignmentArguments,

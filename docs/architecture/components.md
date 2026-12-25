@@ -84,7 +84,12 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [执行器](../../app/worker/execution/executor.py)通过同一个[编码接口](../../app/worker/agents/base.py)启动或恢复 Codex、Amp、Agy。新会话使用本次任务指定的编码设置，恢复已有会话不会把后来的全局默认设置强加给它。
 
-工作区准备和独立推理共用[单轮 Ask 输入输出](../../app/domain/ask.py)。输入包含消息、可选的输出 Schema、字节预算和超时。输出通过请求 ID 和摘要关联输入，`parse_for` 检查字节数并按需严格解析 JSON，字段语义由调用方校验。[独立推理](../../app/domain/inference_models.py)要求有限超时。[工作区准备](../../app/worker/execution/preparation.py)根据本地技能快照组装提示词，使用[带图片和会话标识的扩展协议](../../app/contracts/protocol/ask.py)。两条路径在 Agent Worker 中共用[单轮执行入口](../../app/worker/execution/ask.py)，统一传递模型设置、输出上限和超时，并关联请求与结果。独立推理保留消息角色，不传工作区上下文。工作区准备使用原始提示词、图片和技能目录，临时 Schema 文件写在仓库外。控制端与 Worker 之间的 `AskTask` 和 `AskResult` 仍表示准备任务及其回执。
+工作区准备和独立推理共用[单轮 Ask 输入输出](../../app/domain/ask.py)。输入包含消息、可选的输出 Schema、字节预算和超时。输出通过请求 ID 和摘要关联输入，`parse_for` 检查字节数并按需严格解析 JSON，字段语义由调用方校验。[独立推理](../../app/domain/inference_models.py)要求有限超时。[工作区准备](../../app/worker/execution/preparation.py)根据本地技能快照组装提示词，使用[带图片和会话标识的扩展协议](../../app/contracts/protocol/ask.py)。两条路径在 Agent Worker 中共用[单轮执行入口](../../app/worker/execution/ask.py)，统一传递模型设置、输出上限和超时，并关联请求与结果。独立推理保留消息角色，不传工作区上下文。工作区准备使用原始提示词、图片和技能目录，临时 Schema 文件写在仓库外。
+
+协议 v70 中，工作区准备和独立推理共用[任务与回执结构](../../app/contracts/protocol/ask.py)。任务用 `kind` 标明业务类型，用 `input` 携带输入。成功回执用同一 `kind` 和 `output` 返回业务结果。失败仍由各自的作业通道传递。控制端与 Worker 需同步升级。
+
+- [工作区任务](../../app/contracts/protocol/execution.py)在外层保留 Flow、Attempt、仓库和后端绑定。[准备业务](../../app/worker/execution/preparation.py)读取 `PreparationInput`，决定是否调用模型，在本地校验并链接技能，返回 `PreparationOutput`。升级前的工作区 Ask 均已结清。[重试](../../app/controler/workflow/attempts.py)复用 v70 冻结的输入，[回执重放](../../app/controler/workflow/results.py)只接受 v70 的嵌套结构。
+- [独立推理](../../app/contracts/protocol/inference.py)在 `worker.infer` 的 `arguments` 与成功响应中分别携带任务和回执。[Worker](../../app/worker/transport/inference.py)只向推理接口传入内层任务。[控制端](../../app/persistence/assignments.py)在入库和计算摘要前还原原有结果格式，已有推理记录可以继续读取。
 
 共享 skill 由工作端后台同步，使用来源仓库单独的只读授权。`INITIAL` 阶段取当前来源最近成功发布的本地快照，固定该槽位的快照引用并立即链接不冲突的常驻项；随后同一工作区执行只读 `ASK` 准备作业（使用当前后端的工具模型设置，无推送凭据与 MCP），在同一回合内原地完成分支命名与可选 skill 选择并在本地建软链（已有分支且无可选 skill 时零模型调用短路）；`CODING` 阶段直接沿用已建好的链接，不再安装 skill 或调用选 skill 模型。同步时依据工作区链接、槽位固定引用和正在进行的安装回收旧版，至少保留一份快照，见[安装与回收逻辑](../../app/worker/workspace/skill.py)。
 
@@ -151,7 +156,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 ### 一个 Flow 为什么在首轮编码前先跑 `INITIAL` 和 `ASK`？
 
-工作区初始化（`INITIAL`）负责检出目标分支与链接常驻 skill；随后的只读准备作业（`ASK`）在同一工作区目录中为首轮编码确定标题、分支名和可选 skill 链接。沿着[单次 Ask 命名与派发测试](../../tests/test_coordinator.py)看完整链路：`INITIAL` 完成后控制端优先复用首次调度时冻结的任务正文，无快照时读取正文，再入队 `JobKind.ASK`（需要命名时记入 `flow.title_job_id`），以该后端的工具模型设置且不附带推送凭据下发给同一工作区。Worker 在本地读取可选 skill 候选，必要时运行只读 Ask 回合产出标题、`branch_slug` 及选中的 `skills` 并在本地建链，随后仅把 `AskResult(title, branch_slug, session_id)` 回传控制端。控制端校验远端分支可用性后原子写入标题并入队 `CODING`。若 `ASK` 失败，[失败重试测试](../../tests/test_coordinator.py)验证 Flow 转入 `blocked`，显式重试直接基于同一工作区重跑 `ASK` 而无需重建工作区。
+工作区初始化（`INITIAL`）负责检出目标分支与链接常驻 skill；随后的只读准备作业（`ASK`）在同一工作区目录中为首轮编码确定标题、分支名和可选 skill 链接。沿着[单次 Ask 命名与派发测试](../../tests/test_coordinator.py)看完整链路：`INITIAL` 完成后控制端优先复用首次调度时冻结的任务正文，无快照时读取正文，再入队 `JobKind.ASK`（需要命名时记入 `flow.title_job_id`），以该后端的工具模型设置且不附带推送凭据下发给同一工作区。Worker 在本地读取可选 skill 候选，必要时运行只读 Ask 回合产出标题、`branch_slug` 及选中的 `skills` 并在本地建链，随后仅把 `AskResult.output` 回传控制端。控制端校验远端分支可用性后原子写入标题并入队 `CODING`。若 `ASK` 失败，[失败重试测试](../../tests/test_coordinator.py)验证 Flow 转入 `blocked`，显式重试直接基于同一工作区重跑 `ASK` 而无需重建工作区。
 
 ## 从本地提交，到 GitHub 上的一张 PR
 

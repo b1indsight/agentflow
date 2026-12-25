@@ -1,6 +1,6 @@
 """Submit/read inference jobs without owning workers, retries or a second scheduler."""
 
-from app.contracts.protocol.inference import InferenceResult
+from app.contracts.protocol.inference import StoredInferenceResult
 from app.controler.tasks import database_work
 from app.domain.inference_models import (
     InferenceError,
@@ -54,6 +54,6 @@ class JobInference:
             raise InferenceError(
                 InferenceFailure(code=summary.last_failure_code), backend=summary.backend,
             )
-        result = InferenceResult.model_validate(job.result_payload)
+        result = StoredInferenceResult.model_validate(job.result_payload)
         assert result.output is not None
         return result.output

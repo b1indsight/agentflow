@@ -5,7 +5,7 @@ from xml.sax.saxutils import escape
 from pydantic import JsonValue
 
 from app.contracts.protocol.ask import WorkspaceAskInput
-from app.contracts.protocol.execution import AskResult, AskTask
+from app.contracts.protocol.execution import PreparationInput, PreparationOutput
 from app.domain.ask import AskMessage
 from app.domain.branches import BRANCH_SLUG_SHAPE, is_valid_branch_slug, is_valid_flow_title
 from app.worker.workspace.skill import SkillMetadata, WorkspaceSkills
@@ -15,8 +15,11 @@ ASK_INPUT_LIMIT = 12_000
 
 
 def preparation_request(
-    task: AskTask, candidates: list[SkillMetadata],
-) -> WorkspaceAskInput:
+    task: PreparationInput, candidates: list[SkillMetadata],
+) -> WorkspaceAskInput | None:
+    """Skip the model when neither naming nor optional selection is needed."""
+    if not task.need_naming and not candidates:
+        return None
     instructions = [
         "Read-only Ask preparation mode. Inspect the repository as needed, but do not modify files, commit, or push.",
     ]
@@ -73,9 +76,10 @@ def preparation_request(
 
 
 def apply_preparation(
-    task: AskTask, candidates: list[SkillMetadata], skills: WorkspaceSkills,
+    task: PreparationInput, candidates: list[SkillMetadata], skills: WorkspaceSkills,
     output: object, session_id: str | None,
-) -> AskResult:
+) -> PreparationOutput:
+    """Validate the entire answer before changing links in the prepared workspace."""
     expected_keys: set[str] = set()
     if task.need_naming:
         expected_keys |= {"title", "branch_slug"}
@@ -101,4 +105,4 @@ def apply_preparation(
             raise VcsVerificationError("ask", "invalid skill selection")
         skills.link_selected(list(dict.fromkeys(raw_skills)))
 
-    return AskResult(title=title, branch_slug=branch_slug, session_id=session_id)
+    return PreparationOutput(title=title, branch_slug=branch_slug, session_id=session_id)
