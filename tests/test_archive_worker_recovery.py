@@ -68,7 +68,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
     owner = None
     try:
         pool, binding, other = await matching_pool(store, root, flow, monkeypatch)
-        repo, other_repo = (await pool.get(binding)).path, (await pool.get(other)).path
+        repo, other_repo = pool.get(binding).path, pool.get(other).path
         baseline = (repo / "README.md").read_bytes()
         (repo / "README.md").write_text("unfinished tracked edit")
         dirty = repo / "coding-output"
@@ -105,7 +105,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
             task=execution.CodingTask.model_validate(job.payload["coding"]),
         ))
         async def execute(task, _secret, _tool_caller):
-            assert (await pool.get(binding)).path == repo
+            assert pool.get(binding).path == repo
             journal.bind_workspace(binding)
             await asyncio.Event().wait()
 
@@ -183,12 +183,12 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
             reused = WorkspaceBinding(repository=flow.repo, flow_id=successor.id, workspace=replacement.workspace,
                                       generation=replacement.generation)
             assert (await prepare_workspace(pool, reused)).path == repo
-            assert (await pool.get(reused)).path == repo
+            assert pool.get(reused).path == repo
             assert repo.exists() and not dirty.exists()
             assert (repo / "README.md").read_bytes() == baseline
             assert sibling_file.read_text() == "keep this work" and journal_json(sibling) == sibling_bytes
             assert next(item for item in pool.inventory() if item.workspace == other.workspace) == sibling_inventory
-            assert (await pool.get(other)).path == other_repo
+            assert pool.get(other).path == other_repo
             assert store.flows.get_flow_execution(other.flow_id) == sibling_binding
             assert store.jobs.get_job(sibling_job.id) == sibling_job
     finally:

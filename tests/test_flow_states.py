@@ -257,7 +257,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     assert (workspace / "README.md").read_text() == "unfinished old-round changes"
     assert (workspace / "unfinished.txt").exists()
-    assert (await pool.get(binding)).path == workspace
+    assert pool.get(binding).path == workspace
     assert next(w for w in store.workers.list_workspaces("worker-a")
                 if w.workspace == job.workspace).generation == binding.generation + 1
     owner.on_stop_accepted(stop.fence())

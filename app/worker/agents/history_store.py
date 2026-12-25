@@ -103,7 +103,7 @@ class HistoryStore:
         if self._attempt is None:
             raise FileFailure("file_not_found")
         if isinstance(path, AmpAttachment):
-            return await self.files.register(path.model_dump(mode="json"), "amp")
+            return await self.files.register_console(path.model_dump(mode="json"), "amp")
         if not isinstance(path, (Path, InlineMedia)):
             raise FileFailure("file_not_found")
         return await self.files.register_history(path, self._attempt[0])

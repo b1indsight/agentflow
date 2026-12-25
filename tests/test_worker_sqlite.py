@@ -200,10 +200,10 @@ async def test_concurrent_first_registrations_share_a_handle(tmp_path: Path) -> 
     path = tmp_path / "report"
     path.write_bytes(b"report")
     files = WorkerFileService(tmp_path, lambda: pytest.fail("workspace accessed"))
-    handles = await asyncio.gather(*(files.register(path, "codex") for _ in range(12)))
+    handles = await asyncio.gather(*(files.register_console(path, "codex") for _ in range(12)))
     assert len(set(handles)) == 1
     restarted = WorkerFileService(tmp_path, lambda: pytest.fail("workspace accessed"))
-    assert await restarted.register(path, "amp") == handles[0]
+    assert await restarted.register_console(path, "amp") == handles[0]
     assert await restarted.read(handles[0]) == b"report"
 
 

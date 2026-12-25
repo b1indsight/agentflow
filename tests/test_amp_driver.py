@@ -15,8 +15,8 @@ from app.contracts.conversation import ConversationFailure, HistoryQuery
 from app.contracts.turn_content import render_turn_message
 from app.domain.models import CodingExecutionContext, PushCapability
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult, amp_environment
+from app.worker.execution.prompts import build_initial_prompt
 from app.worker.workspace.git_identity import configure_git_identity
-from app.worker.workspace.prompts import build_initial_prompt
 from tests.fakes import python_cli
 from tests.flow_fixtures import PNG_IMAGE
 

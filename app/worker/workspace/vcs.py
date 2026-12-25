@@ -15,18 +15,15 @@ import signal
 import tempfile
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field, replace
-from functools import partial
 from pathlib import Path
+from typing import Literal
 from urllib.parse import urlparse
 
 from app.domain.models import PushCapability, VcsKind
 from app.domain.vcs import is_commit_sha
 from app.worker.errors import VcsVerificationError
 from app.worker.workspace.credentials import git_credential_environment, redact_agent_text
-
-
-class PendingLocalWork(VcsVerificationError):
-    """Local work that the original coding session can reconcile without moving refs."""
+from app.worker.workspace.filesystem import filesystem_operation
 
 
 @dataclass(frozen=True)
@@ -74,6 +71,34 @@ def _vcs_environment(source: Mapping[str, str] | None = None) -> dict[str, str]:
     return environment
 
 
+async def _kill_group(proc: asyncio.subprocess.Process) -> None:
+    """Stop descendants and drain buffered output before waiting for pipe closure."""
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin may report EPERM for a process group that has already exited.
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+    drain = asyncio.create_task(proc.communicate())
+    try:
+        await asyncio.shield(drain)
+    except asyncio.CancelledError:
+        while not drain.done():
+            try:
+                await asyncio.shield(drain)
+            except asyncio.CancelledError:
+                continue
+        drain.result()
+        raise
+
+
 async def _run(
     *args: str,
     cwd: Path | None = None,
@@ -84,6 +109,7 @@ async def _run(
     proc = await asyncio.create_subprocess_exec(
         *args,
         cwd=str(cwd) if cwd else None,
+        stdin=asyncio.subprocess.DEVNULL,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         env=environment if environment is not None else _vcs_environment(),
@@ -92,11 +118,7 @@ async def _run(
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except (TimeoutError, asyncio.CancelledError) as error:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        await proc.wait()
+        await _kill_group(proc)
         if isinstance(error, asyncio.CancelledError):
             raise
         raise VcsVerificationError(stage, f"{args[0]} command timed out after {timeout:g}s") from error
@@ -110,23 +132,6 @@ def require_repository(repo_path: Path) -> None:
     git, jj = repo_path / ".git", repo_path / ".jj"
     if git.is_symlink() or jj.is_symlink() or not (git.exists() or jj.is_dir()):
         raise VcsVerificationError("workspace", "repository has no owned Git/jj metadata")
-
-
-async def filesystem_operation[**P, T](
-    function: Callable[P, T], *args: P.args, **kwargs: P.kwargs,
-) -> T:
-    """Hold the worker root lock until a filesystem thread stops, even on cancellation."""
-    operation = asyncio.get_running_loop().run_in_executor(None, partial(function, *args, **kwargs))
-    try:
-        return await asyncio.shield(operation)
-    except asyncio.CancelledError:
-        while not operation.done():
-            try:
-                await asyncio.shield(operation)
-            except asyncio.CancelledError:
-                continue
-        operation.result()
-        raise
 
 
 def verify_checkout(revision: str | None, expected: str | None, *, stage: str = "bootstrap") -> None:
@@ -148,22 +153,14 @@ async def ensure_seed(
     environment.update(git_credential_environment(push_token))
     if seed.exists() and any(seed.iterdir()):
         await require_idle_repository(seed)
-        if (seed / ".jj").exists():
-            source_git = await _required_stdout(
-                "bootstrap", "jj", "--ignore-working-copy", "git", "root", cwd=seed,
-            )
-        else:
-            source_git = await _required_stdout(
-                "bootstrap", "git", "rev-parse", "--absolute-git-dir", cwd=seed,
-            )
+        source_git = str(await git_dir(seed, stage="bootstrap", prefer_jj=True))
         url = await _required_stdout(
             "bootstrap", "git", "--git-dir", source_git, "remote", "get-url", remote, cwd=seed,
         )
         url = _canonical_remote_url(url, seed)
         source = base_sha or f"refs/heads/{base_branch}"
         code, _, _ = await _run(
-            "git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false",
-            "-c", "protocol.ext.allow=never", "--git-dir", source_git,
+            *git_args(allow_credentials=True), "--git-dir", source_git,
             "fetch", "--no-tags", "--no-recurse-submodules", "--no-auto-maintenance",
             "--no-write-fetch-head", "--refmap=", "--", url,
             f"+{source}:refs/agentflow/base",
@@ -182,8 +179,7 @@ async def ensure_seed(
         # Clone outside any checkout. Local Git configuration must not rewrite the fixed URL.
         with tempfile.TemporaryDirectory(prefix="agentflow-clone-cwd-") as directory:
             code, _, _ = await _run(
-                "git", "-c", f"core.hooksPath={os.devnull}", "-c", "core.fsmonitor=false",
-                "-c", "protocol.ext.allow=never", "clone", "--no-hardlinks",
+                *git_args(allow_credentials=True), "clone", "--no-hardlinks",
                 "--branch", base_branch, "--origin", remote, "--",
                 f"https://github.com/{repository}.git", str(temporary),
                 cwd=Path(directory), stage="bootstrap", environment=environment,
@@ -208,10 +204,8 @@ async def require_idle_repository(repo: Path) -> None:
     """Reject unsettled operations, tracked edits and unknown files; ignored caches may stay."""
     require_repository(repo)
     if (repo / ".git").exists():
-        git_dir = Path(await _required_stdout(
-            "workspace", "git", "rev-parse", "--absolute-git-dir", cwd=repo,
-        ))
-        if any((git_dir / name).exists() for name in (
+        metadata = await git_dir(repo)
+        if any((metadata / name).exists() for name in (
             "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply",
             "sequencer", "index.lock", "HEAD.lock",
         )):
@@ -305,18 +299,6 @@ async def prepare_vcs_context(
         git_base_sha=git_base,
         jj_base_sha=jj_base,
         jj_ancestor_sha=jj_ancestor,
-    )
-
-
-def agent_guidance(branch: str, *, remote: str = "origin") -> str:
-    """Tell CodingAgent the VCS completion contract without preselecting Git or jj."""
-
-    return (
-        "When delivering repository changes, inspect the repository conventions and actual VCS metadata, "
-        "then choose the repository's native Git or Jujutsu (jj) workflow. "
-        f"Start from the current checkout, create or reuse the exact branch or bookmark `{branch}`, "
-        f"make at least one new commit, and push it to `{remote}`. "
-        "Leave no uncommitted changes."
     )
 
 
@@ -482,9 +464,9 @@ async def verify_revision_outcome(
     context: VcsExecutionContext, backend: VcsKind,
 ) -> VcsOutcome:
     """Verify a revision's descendant or explicit no-op without demanding a new commit."""
+    outcome = await verify_vcs_outcome(replace(context, require_new_commit=False), backend)
     if backend is VcsKind.GIT:
-        return await _verify_git(context, require_new=False)
-    outcome = await _verify_jj(context, require_new=False)
+        return outcome
     working = await _required_stdout(
         "branch", "jj", "log", "-r", "@", "--no-graph", "-T", "commit_id",
         cwd=context.repo_path,
@@ -505,7 +487,7 @@ def _require_new_commit(commit: str, base: str) -> None:
 async def _require_git_descendant(repo_path: Path, base: str, commit: str) -> None:
     _require_new_commit(commit, base)
     code, _, _ = await _run(
-        *_git_args("merge-base", "--is-ancestor", base, commit), cwd=repo_path, stage="commit"
+        *git_args("merge-base", "--is-ancestor", base, commit), cwd=repo_path, stage="commit"
     )
     if code == 1:
         raise VcsVerificationError("commit", "target commit does not descend from the captured base")
@@ -532,7 +514,7 @@ async def _require_jj_descendant(repo_path: Path, base: str, commit: str) -> Non
 async def _require_clean(*args: str, cwd: Path) -> None:
     changes = await _required_stdout("workspace", *args, cwd=cwd)
     if changes:
-        raise PendingLocalWork("workspace", "repository has uncommitted changes")
+        raise VcsVerificationError("workspace", "repository has uncommitted changes")
 
 
 async def _jj_remote_url(repo_path: Path, remote: str) -> str:
@@ -597,7 +579,7 @@ async def merge_conflict(
                 env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = json.dumps(objects, ensure_ascii=False)
             fetch_env = env | git_credential_environment(context.push_token)
             code, _, _ = await _run(
-                "git", "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.ext.allow=never",
+                *git_args(allow_credentials=True),
                 "fetch", "--no-tags", "--no-recurse-submodules", "--", remote,
                 f"refs/heads/{base_branch}:refs/heads/target", head,
                 cwd=repo, environment=fetch_env, stage="merge",
@@ -608,7 +590,7 @@ async def merge_conflict(
             env["GIT_ATTR_SOURCE"] = base
             env["LC_ALL"] = "C"
             code, output, _ = await _run(
-                *_git_args("merge-tree", "--write-tree", "--messages", "--name-only", "-z", base, head),
+                *git_args("merge-tree", "--write-tree", "--messages", "--name-only", "-z", base, head),
                 cwd=repo, environment=env, stage="merge",
             )
     except (OSError, VcsVerificationError):
@@ -685,7 +667,7 @@ def _outcome(backend: VcsKind, branch: str, commit: str, remote: str) -> VcsOutc
 
 async def _optional_stdout(*args: str, cwd: Path) -> str | None:
     try:
-        command = _git_args(*args[1:]) if args and args[0] == "git" else args
+        command = git_args(*args[1:]) if args and args[0] == "git" else args
         code, stdout, _ = await _run(*command, cwd=cwd)
     except FileNotFoundError:
         return None
@@ -694,7 +676,7 @@ async def _optional_stdout(*args: str, cwd: Path) -> str | None:
 
 async def _required_stdout(stage: str, *args: str, cwd: Path) -> str:
     try:
-        command = _git_args(*args[1:]) if args and args[0] == "git" else args
+        command = git_args(*args[1:]) if args and args[0] == "git" else args
         code, stdout, _ = await _run(*command, cwd=cwd, stage=stage)
     except FileNotFoundError as error:
         raise VcsVerificationError(stage, f"required executable is unavailable: {args[0]}") from error
@@ -703,7 +685,7 @@ async def _required_stdout(stage: str, *args: str, cwd: Path) -> str:
     return stdout.strip()
 
 
-def _git_args(*args: str) -> tuple[str, ...]:
+def git_args(*args: str, allow_credentials: bool = False) -> tuple[str, ...]:
     """Disable repository-controlled Git hooks, helpers, and external protocols."""
 
     return (
@@ -712,8 +694,7 @@ def _git_args(*args: str) -> tuple[str, ...]:
         f"core.hooksPath={os.devnull}",
         "-c",
         "core.fsmonitor=false",
-        "-c",
-        "credential.helper=",
+        *(() if allow_credentials else ("-c", "credential.helper=")),
         "-c",
         "protocol.ext.allow=never",
         *args,
@@ -727,14 +708,14 @@ async def ignored_files(directory: Path, relative: Path = Path(".")) -> set[Path
     # A linked worktree has its own index outside .git. Git treats absence as
     # an empty index, which would classify tracked outputs as untracked.
     code, location, _ = await _run(
-        *_git_args("rev-parse", "--path-format=absolute", "--git-path", "index"), cwd=directory,
+        *git_args("rev-parse", "--path-format=absolute", "--git-path", "index"), cwd=directory,
     )
     index = Path(location.removesuffix("\n"))
     if code or not index.is_absolute() or not index.is_file() or index.is_symlink():
         return set()
     before = index.stat()
     code, output, _ = await _run(
-        *_git_args("--literal-pathspecs", "ls-files", "--others", "--ignored", "--exclude-standard",
+        *git_args("--literal-pathspecs", "ls-files", "--others", "--ignored", "--exclude-standard",
                    "-z", "--", str(relative)), cwd=directory,
     )
     if code or "\ufffd" in output:
@@ -743,3 +724,60 @@ async def ignored_files(directory: Path, relative: Path = Path(".")) -> set[Path
     if not os.path.samestat(before, after) or before.st_ctime_ns != after.st_ctime_ns:
         return set()
     return {Path(name) for name in output.split("\0") if name}
+
+
+async def git_dir(repo: Path, *, stage: str = "workspace", prefer_jj: bool = False) -> Path:
+    """Locate Git metadata without snapshotting a jj working copy."""
+    if not (repo / ".git").exists() or (prefer_jj and (repo / ".jj").exists()):
+        return Path(await _required_stdout(stage, "jj", "--ignore-working-copy", "git", "root", cwd=repo))
+    return Path(await _required_stdout(stage, "git", "rev-parse", "--absolute-git-dir", cwd=repo))
+
+
+async def head_snapshot(
+    workspace: Path, *, check_git: bool = True, check_jj: bool = True,
+) -> tuple[str | None, str | None]:
+    """Capture selected local revisions before or after a read-only ASK."""
+    git_head = (
+        await _required_stdout("ask", "git", "rev-parse", "--verify", "HEAD", cwd=workspace)
+        if check_git and (workspace / ".git").exists() else None
+    )
+    jj_head = (
+        await _required_stdout("ask", "jj", "log", "-r", "@", "--no-graph", "-T", "commit_id", cwd=workspace)
+        if check_jj and (workspace / ".jj").exists() else None
+    )
+    return git_head, jj_head
+
+
+async def require_copy_seed(seed: Path) -> None:
+    """A full copy must own its Git metadata."""
+    await require_idle_repository(seed)
+    if (seed / ".git").is_file():
+        raise VcsVerificationError("workspace", "linked seed cannot be fully copied")
+
+
+async def prepare_checkout(kind: Literal["copy", "worktree"], path: Path, seed: Path, revision: str) -> None:
+    """Align a populated copy or create or reuse a linked worktree under the repository lock."""
+    if kind == "copy":
+        if (path / ".git").is_file():
+            raise VcsVerificationError("workspace", "full copy has external Git metadata")
+        await clean_repository(path)
+        await align_repository(path, seed, revision)
+    else:
+        if not (seed / ".git").is_dir():
+            raise VcsVerificationError("workspace", "overflow requires a standalone Git seed")
+        if not any(path.iterdir()):
+            await _required_stdout("workspace", "git", "worktree", "add", "--detach",
+                                   str(path), revision, cwd=seed)
+        else:
+            await _verify_worktree(path, seed)
+            await clean_repository(path)
+            await _required_stdout("workspace", "git", "checkout", "--no-overwrite-ignore",
+                                   "--detach", revision, cwd=path)
+
+
+async def _verify_worktree(path: Path, seed: Path) -> None:
+    common = await _required_stdout(
+        "workspace", "git", "rev-parse", "--path-format=absolute", "--git-common-dir", cwd=path,
+    )
+    if Path(common) != seed / ".git" or not await worktree_registered(seed, path):
+        raise VcsVerificationError("workspace", "worktree ownership does not match seed")

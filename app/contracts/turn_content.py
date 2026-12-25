@@ -57,13 +57,15 @@ def coding_failure_status(result: CodingResult) -> str:
     return status + stage
 
 
-_PROGRESS_INSTRUCTION = (
+INITIAL_START = "# VCS guidance\n"
+TASK_SEPARATOR = "\n\n# Task\n"
+PROGRESS_INSTRUCTION = (
     "At milestones during coding, briefly tell the user in the conversation what you found, "
     "how far you got, and what you will do next."
 )
 
 # 修订轮要 codex 回的结构化产出（--output-schema 对应 models.CodingOutput）
-_OUTPUT_INSTRUCTION = (
+OUTPUT_INSTRUCTION = (
     "Return JSON with summary, addressed and deferred lists (empty when no feedback is assigned), "
     "and an optional input_request containing any outstanding question."
 )
@@ -138,8 +140,52 @@ def build_revision_prompt(
         "and ask concrete clarification questions. Prior conversation may be unavailable."),
     ]
     if purpose == "code":
-        parts.append(_PROGRESS_INSTRUCTION)
-    parts.append(_OUTPUT_INSTRUCTION)
+        parts.append(PROGRESS_INSTRUCTION)
+    parts.append(OUTPUT_INSTRUCTION)
     if context is not None:
         parts.append(f"# Frozen PR context\n{context.visible().model_dump_json()}")
     return render_turn_message("\n".join(parts), instruction)
+
+
+def revision_markdown_parts(prompt: str) -> list[tuple[str, range | list[int]]]:
+    """Return each rendered Markdown document and its character positions in the native prompt."""
+    if not prompt.startswith(_CONTEXT_START):
+        return [(prompt, range(len(prompt)))]
+    context, end, request = prompt[len(_CONTEXT_START):].partition(_CONTEXT_END)
+    if not end:
+        return [(prompt, range(len(prompt)))]
+    # A quoted ]]> spans two CDATA nodes. Drop the intervening XML, not its literal characters.
+    parts = context.split("]]]]><![CDATA[>")
+    positions: list[int] = []
+    offset = len(_CONTEXT_START)
+    for index, part in enumerate(parts):
+        if index:
+            positions.extend((offset, offset + 1, offset + len("]]]]><![CDATA[")))
+            offset += len("]]]]><![CDATA[>")
+        positions.extend(range(offset, offset + len(part)))
+        offset += len(part)
+    return [("]]>".join(parts), positions), (request, range(len(prompt) - len(request), len(prompt)))]
+
+
+def add_backend_instructions(prompt: str, extra: str) -> str:
+    """Keep backend-specific instructions before the initial task or revision request."""
+    if prompt.startswith(INITIAL_START):
+        guidance, separator, task = prompt.partition(TASK_SEPARATOR)
+        if separator:
+            return guidance + extra + separator + task
+    if prompt.startswith(_CONTEXT_START):
+        context, end, request = prompt.partition(_CONTEXT_END)
+        if end:
+            return context + _context_text(extra) + end + request
+    return prompt + extra
+
+
+def history_text(value: str, limit: int, *, user_message: bool) -> str:
+    """Bound native history fields, reserving room for a revision's current request."""
+    if user_message and value.startswith(_CONTEXT_START):
+        context, end, request = value.partition(_CONTEXT_END)
+        if end:
+            keep = max(len(_CONTEXT_START), limit - len(end) - len(request) - 1)
+            if keep < len(context):
+                value = context[:keep] + "…" + end + request
+    return value[:limit]

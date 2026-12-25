@@ -18,8 +18,8 @@ from tests.worker_storage import prepare_workspace
 async def test_only_reused_checkout_reclaims_by_priority_and_last_use(tmp_path, older):
     root, _, _, pool = seeded_pool(tmp_path)
     first, second = await acquire(pool, 1), await acquire(pool, 2)
-    directory = (await pool.get(first)).path
-    sibling = (await pool.get(second)).path
+    directory = pool.get(first).path
+    sibling = pool.get(second).path
     unit = 1024**2
     for path in (directory, sibling):
         (path / "build/test-results").mkdir(parents=True)
@@ -46,7 +46,7 @@ async def test_missing_worktree_index_protects_tracked_outputs(tmp_path):
     # Without its index Git reports even tracked outputs as ignored and untracked.
     _, _, _, pool = seeded_pool(tmp_path)
     binding = await acquire(pool, 1)
-    directory = (await pool.get(binding)).path
+    directory = pool.get(binding).path
     report = directory / ".coverage"
     report.write_text("tracked")
     _git("add", ".coverage", cwd=directory)
@@ -62,8 +62,8 @@ async def test_missing_worktree_index_protects_tracked_outputs(tmp_path):
 async def test_missing_slot_does_not_block_mixed_directory(tmp_path, monkeypatch):
     _, _, _, pool = seeded_pool(tmp_path)
     first, second = await acquire(pool, 1), await acquire(pool, 2)
-    missing = (await pool.get(first)).path
-    directory = (await pool.get(second)).path
+    missing = pool.get(first).path
+    directory = pool.get(second).path
     missing.rename(missing.with_suffix(".detached"))
     pool.budget_bytes = 0
     build = directory / "build"
@@ -88,7 +88,7 @@ async def test_lost_initialization_authority_stops_removal_and_retry_rescans(tmp
     root, _, _, pool = seeded_pool(tmp_path)
     pool.budget_bytes = 0
     previous = await acquire(pool, 1)
-    directory = (await pool.get(previous)).path
+    directory = pool.get(previous).path
     build = directory / "build"
     build.mkdir()
     output = build / "old.o"
@@ -107,7 +107,7 @@ async def test_lost_initialization_authority_stops_removal_and_retry_rescans(tmp
     with monkeypatch.context() as patch:
         patch.setattr(workspaces, "ignored_files", lose_authority)
         with pytest.raises(WorkspaceOwnershipError, match="target changed"):
-            await pool.get(target, initial_target=lambda: current, base_branch="main", skills=SkillService.for_pool(pool))
+            await pool.prepare(target, current_target=lambda: current, base_branch="main", skills=SkillService.for_pool(pool))
     assert output.exists()
     output.rename(build / "keep.c")
     (build / "new.o").write_bytes(b"new")
@@ -122,7 +122,7 @@ async def test_partial_removal_counts_successful_unlinks(tmp_path, monkeypatch, 
     # A later failure must not cause the next candidate to be deleted after reaching budget.
     _, _, _, pool = seeded_pool(tmp_path, limit=1)
     binding = await acquire(pool, 1)
-    directory = (await pool.get(binding)).path
+    directory = pool.get(binding).path
     build = directory / "build/target"
     build.mkdir(parents=True)
     (build / "a.o").write_bytes(b"a" * 100)

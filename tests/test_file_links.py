@@ -242,7 +242,7 @@ async def test_registration_rejects_unreadable_or_unbounded_files(tmp_path, kind
     elif kind == "unreadable":
         path.touch(mode=0)
     with pytest.raises(FileFailure) as error:
-        await WorkerRuntime(worker_settings(tmp_path / "worker")).files.register(path, "codex")
+        await WorkerRuntime(worker_settings(tmp_path / "worker")).files.register_console(path, "codex")
     assert str(path) not in str(error.value)
 
 

@@ -18,8 +18,8 @@ from app.domain.models import CodingExecutionContext, PushCapability, SessionUna
 from app.worker.agents.agy import AgyAgent, _result
 from app.worker.agents.cli_process import ProcessResult
 from app.worker.config import WorkerSettings
+from app.worker.execution.prompts import build_initial_prompt
 from app.worker.runtime import WorkerRuntime
-from app.worker.workspace.prompts import build_initial_prompt
 from tests.flow_fixtures import PNG_IMAGE
 
 NATIVE_ID = "055a398f-db14-4c5f-abbb-1bf03f8120a7"

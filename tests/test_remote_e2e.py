@@ -28,10 +28,11 @@ from app.github.models import pull_requests as pr_api
 from app.persistence.database import required
 from app.persistence.workers import SettingsStore, TextSetting
 from app.worker.runtime import WorkerRuntime
+from app.worker.state.database import KeyValue
 from app.worker.workspace import skill
 from app.worker.workspace.credentials import git_credential_environment
 from app.worker.workspace.vcs import VcsVerificationError, _required_stdout
-from app.worker.workspace.workspaces import Workspace
+from app.worker.workspace.workspaces import WorkspaceCheckout
 from tests.access import AccessIssuer
 from tests.async_helpers import managed_tasks
 from tests.fakes import QueueSocket, queue_pair
@@ -616,7 +617,7 @@ async def test_install_uses_local_skills_and_sync_retains_the_last_snapshot(tmp_
         await refresh  # No symlink yet: the selector alone keeps A alive.
         assert (a / "style/SKILL.md").read_text() == original
         receipt = skill.SkillLinks(tmp_path, "slot-pin-test")
-        receipt.pin(a.name)
+        KeyValue(tmp_path, skill.pin_key("slot-pin-test")).set(a.name)
 
     # Restart through an alias of the parent (e.g. /var vs /private/var on macOS).
     alias = tmp_path / "worker-path-alias"
@@ -626,7 +627,7 @@ async def test_install_uses_local_skills_and_sync_retains_the_last_snapshot(tmp_
     # Persisted slot pin keeps A alive across restarts and syncs even without symlinks yet.
     assert a.is_dir()
     (links / "style").symlink_to(a / "style")
-    receipt.unpin()
+    receipt.clear(workspace)
     with pytest.raises(VcsVerificationError, match="read credential unavailable"):
         await cache.sync(source.model_copy(update={"token": None}))
     async with cache.acquire() as b:
@@ -723,16 +724,16 @@ async def test_skill_selection_uses_utility_model_independently_of_coding_model(
 async def test_workspace_failure_retries_initialization_before_coding(store, remote_flow, monkeypatch):
     # A failed checkout must not start ask or coding; retry can reuse the reserved slot.
     flow, server, _, worker, agent = remote_flow
-    get = worker.workspaces.get
+    prepare = worker.workspaces.prepare
     with monkeypatch.context() as patch:
-        patch.setattr(worker.workspaces, "get", AsyncMock(side_effect=OSError("checkout failed")))
+        patch.setattr(worker.workspaces, "prepare", AsyncMock(side_effect=OSError("checkout failed")))
         async with remote_connection(server, worker):
             await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.BLOCKED)
             initial, = store.jobs.list_jobs(flow.id)
             assert initial.state is models.JobState.FAILED
             assert not agent.started
             await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
-            patch.setattr(worker.workspaces, "get", get)
+            patch.setattr(worker.workspaces, "prepare", prepare)
             assert server.service.retry(store.flows.get_flow(flow.id))
             await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)
             jobs = store.jobs.list_jobs(flow.id)
@@ -763,7 +764,7 @@ async def test_relocated_worker_recovers_unacknowledged_result(store, service, r
     record = worker.executions[flow.id].state.load()
     assert record.result_digest and not record.acknowledged
     binding = record.workspace
-    ((await worker.workspaces.get(binding)).path / "local.txt").write_text("pending edits")
+    (worker.workspaces.get(binding).path / "local.txt").write_text("pending edits")
     inventory = worker.workspaces.inventory()
     worker.root_lock.release()
     root = shutil.copytree(worker.settings.worker_root, tmp_path / "restored", symlinks=True)
@@ -779,7 +780,7 @@ async def test_relocated_worker_recovers_unacknowledged_result(store, service, r
             assert state.load().result_digest == record.result_digest
             assert len(agent.started) == 1
             assert state.load().workspace == binding
-            checkout = (await restored.workspaces.get(binding)).path
+            checkout = restored.workspaces.get(binding).path
             assert (checkout / "local.txt").read_text() == "pending edits"
             (checkout / "local.txt").unlink()
             resume = AsyncMock(wraps=agent.resume)
@@ -877,7 +878,7 @@ async def test_running_worker_reconnects_to_new_controller_and_finishes_once(
     SettingsStore(store.database).set_value(TextSetting.SKILL_REPOSITORY, "owner/skills", expected=None)
     started, proceed = asyncio.Event(), asyncio.Event()
     issuing, issue = asyncio.Event(), asyncio.Event()
-    configure = Workspace.configure_git_identity
+    configure = WorkspaceCheckout.configure_git_identity
     read_token = github.repository_read_token
 
     async def paused(*args, **kwargs):
@@ -890,7 +891,7 @@ async def test_running_worker_reconnects_to_new_controller_and_finishes_once(
         await issue.wait()
         return await read_token(repository)
 
-    monkeypatch.setattr(Workspace, "configure_git_identity", paused)
+    monkeypatch.setattr(WorkspaceCheckout, "configure_git_identity", paused)
     try:
         async with managed_tasks() as tasks:
             old_sock, old_conn = queue_pair(close_error=True)

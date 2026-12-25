@@ -30,6 +30,7 @@ from app.contracts.conversation import (
     HistoryPage,
 )
 from app.contracts.files import FileFailure
+from app.contracts.turn_content import revision_markdown_parts
 from app.worker.agents.amp import AmpAttachment
 from app.worker.agents.history_file import MAX_LOCAL_FILES, LocalFileItem
 from app.worker.history_redaction import (
@@ -39,7 +40,6 @@ from app.worker.history_redaction import (
 )
 from app.worker.transfer import InlineMedia
 from app.worker.workspace.credentials import credential_values, redact_agent_text
-from app.worker.workspace.prompts import revision_markdown_parts
 
 MAX_LINKED_PAGE_BYTES = 256 * 1024
 

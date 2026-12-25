@@ -3,16 +3,19 @@
 import asyncio
 from contextlib import AsyncExitStack
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import Mock
 
 import httpx
 import pytest
 
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
+from app.contracts.protocol.common import ExecutionIdentity
+from app.contracts.protocol.execution import CodingTask
 from app.contracts.protocol.tools import ShareFile, ShareOutcome
 from app.controler.config import FileShareRule, ServerSettings
 from app.controler.workflow.service import ControlService
 from app.persistence.console import FileLinkStore
+from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from app.worker.transfer import WorkerFileService, WorkspaceAccess
 from tests.test_remote_e2e import remote_connection
@@ -211,8 +214,8 @@ async def workspace_report(tmp_path):
     access = WorkspaceAccess(binding, 1, lambda: True)
     files = WorkerFileService(root, lambda: pool)
     received = await files.receive(access, b"report")
-    handle = await files.register(received["path"], access)
-    return files, access, (await pool.get(binding)).path, received["path"], handle
+    handle = await files.register_workspace(received["path"], access)
+    return files, access, pool.get(binding).path, received["path"], handle
 
 
 async def test_file_service_without_runtime(workspace_report):
@@ -223,32 +226,41 @@ async def test_file_service_without_runtime(workspace_report):
     Path(path).rename(Path(path).with_suffix(".old"))
     Path(path).write_bytes(b"replacement")
     with pytest.raises(FileFailure, match="file_changed"):
-        await files.register(path, access)
+        await files.register_workspace(path, access)
     with pytest.raises(FileFailure, match="file_not_found"):
-        await files.register(Path(path), "codex")
+        await files.register_console(Path(path), "codex")
     with pytest.raises(FileFailure, match="file_not_found"):
-        await files.register(path, WorkspaceAccess(binding, 2, lambda: True))
+        await files.register_workspace(path, WorkspaceAccess(binding, 2, lambda: True))
     report = workspace / "report"
     report.write_bytes(b"new")
-    console = await files.register(report, "codex")
+    console = await files.register_console(report, "codex")
     stale = binding.model_copy(update={"generation": binding.generation + 1})
     for key, scope in ((handle, None), (console, binding), (handle, stale)):
         with pytest.raises(FileFailure, match="file_not_found"):
             await files.read(key, scope)
 
-    grant = ShareFile(file_ref="a" * 32, target_flow_id=2)
-    authorize = AsyncMock(return_value=ShareOutcome(target_flow_id=2, granted=True))
-    assert (await files.share(access, grant, authorize)).granted
     with pytest.raises(FileFailure, match="file_too_large"):
         await files.receive(access, b"x" * (MAX_FILE_BYTES + 1))
     access = WorkspaceAccess(binding, 1, lambda: False)
     with pytest.raises(FileFailure, match="file_not_found"):
-        await files.share(access, grant, authorize)
-    authorize.assert_awaited_once_with(grant)
-    with pytest.raises(FileFailure, match="file_not_found"):
         await files.receive(access, b"late")
     with pytest.raises(FileFailure, match="file_not_found"):
-        await files.register(path, access)
+        await files.register_workspace(path, access)
+
+
+async def test_share_checks_lease_before_controller_authorization(workspace_report):
+    _, access, *_ = workspace_report
+    runtime = Mock(spec=WorkerRuntime)
+    assignment = Mock(binding=access.binding, task=CodingTask.model_construct(attempt_id=1))
+    runtime.lookup_execution.return_value.lease.side_effect = [assignment, assignment, assignment, None]
+    identity = ExecutionIdentity(job_id=1, assignment_token="token")
+    grant = ShareFile(file_ref="a" * 32, target_flow_id=2)
+    runtime._flow_request.return_value.outcome = ShareOutcome(target_flow_id=2, granted=True)
+    assert (await WorkerRuntime._transfer_file(runtime, identity, grant))["granted"]
+    with pytest.raises(WorkerProtocolError, match="file_not_found"):
+        await WorkerRuntime._transfer_file(runtime, identity, grant)
+    runtime._flow_request.assert_awaited_once()
+    assert runtime._flow_request.await_args.args[0].query == grant
 
 
 async def test_workspace_rejects_unsafe_paths(workspace_report):
@@ -256,16 +268,16 @@ async def test_workspace_rejects_unsafe_paths(workspace_report):
     report = workspace / relative
     (workspace / "alias").hardlink_to(report)
     with pytest.raises(FileFailure, match="file_unreadable"):
-        await files.register("alias", access)
+        await files.register_workspace("alias", access)
     (workspace / "alias").unlink()
     report.parent.rename(workspace / "saved")
     report.parent.symlink_to(workspace / "saved")
     for path in ("../outside", str(workspace / "saved" / report.name)):
         with pytest.raises(FileFailure, match="file_not_found"):
-            await files.register(path, access)
+            await files.register_workspace(path, access)
     for path in (relative, ".git/config", "https://example.org/a"):
         with pytest.raises(FileFailure, match="file_unreadable"):
-            await files.register(path, access)
+            await files.register_workspace(path, access)
     assert await files.read(handle, access.binding) == b"report"
     with pytest.raises(FileFailure, match="file_unreadable"):
         await files.receive(access, b"unsafe")
@@ -362,7 +374,7 @@ async def test_console_rejects_case_aliases_of_private_files(workspace_report):
     checkout = root / "WORKSPACES" / workspace.relative_to(root / "workspaces")
     assert files.requires_session(checkout / "report")
     with pytest.raises(FileFailure, match="file_not_found"):
-        await files.register(alias, "codex")
+        await files.register_console(alias, "codex")
     if alias.exists():
         identity = alias.stat()
         handle = files._register_source("codex", {"path": str(alias), "device": identity.st_dev,

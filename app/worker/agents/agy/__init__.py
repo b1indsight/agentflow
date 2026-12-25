@@ -11,6 +11,7 @@ from pydantic import JsonValue
 from app.contracts.catalog import MODEL_EFFORTS, CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol.execution import AgentUsage
+from app.contracts.turn_content import add_backend_instructions
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
 from app.worker.agents.agy.history import agy_working_directory, read_agy_history
@@ -31,7 +32,6 @@ from app.worker.workspace.credentials import (
     github_environment,
     write_images,
 )
-from app.worker.workspace.prompts import add_backend_instructions
 
 
 def _conversation_id(value: object) -> str:

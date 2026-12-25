@@ -177,7 +177,7 @@ class CodingAgent(Protocol):
         """Only the native backend may resolve a session-relative link."""
         if not isinstance(source, Path) or (session_id is not None and not source.is_absolute()):
             raise FileFailure("file_unreadable")
-        return await files.register(source, self.backend)
+        return await files.register_console(source, self.backend)
 
     async def read_file(self, source: dict[str, JsonValue], *, root: Path) -> bytes:
         return await read_local_file(source)

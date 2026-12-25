@@ -1,26 +1,24 @@
-"""Context Builder：首轮 / 修订 prompt 构建。
+"""Build coding instructions without changing the user request."""
 
-见 docs/architecture/components.md §4.9、review-loop.md §B.4。
-
-最高杠杆的组件——工具效果上限压在这里。写实（纯字符串组装）。
-TODO(verify) V8：注入的 VCS 指引（尤其 jj）对 codex 的实际效果。
-"""
-
-from __future__ import annotations
-
+from app.contracts.protocol.execution import CodingTask
 from app.contracts.turn_content import (
-    _CONTEXT_END,
-    _CONTEXT_START,
-    _OUTPUT_INSTRUCTION,
-    _PROGRESS_INSTRUCTION,
-    _context_text,
+    INITIAL_START,
+    OUTPUT_INSTRUCTION,
+    PROGRESS_INSTRUCTION,
+    TASK_SEPARATOR,
+    add_backend_instructions,
     render_turn_message,
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.worker.workspace.vcs import VcsExecutionContext
 
-_INITIAL_START = "# VCS guidance\n"
-_TASK_SEPARATOR = "\n\n# Task\n"
+WORKFLOW_PUSH_GUIDANCE = (
+    "If GitHub denies .github/workflows/ changes, keep the commit, report the path and check "
+    "App installation approval for Workflows write and credential freshness. Never print credentials."
+)
+PUSH_RENEWED = "Your push credential was renewed. Continue the original task. " + WORKFLOW_PUSH_GUIDANCE
+
+
 _COMPLETION_GUIDANCE = (
     "Set finish.wait_for only to direct child Flow IDs whose results you must await, otherwise null. "
     "To wait or answer without delivery, return finish with message and notify in final JSON, "
@@ -43,11 +41,11 @@ _DELIVERY_SCOPE = (
 def build_initial_prompt(task_content: str, vcs_guidance: str) -> str:
     """Keep all generated guidance before the verbatim task."""
     guidance = "\n".join([
-        f"{_INITIAL_START}{_DELIVERY_SCOPE}\n{vcs_guidance}\n",
-        _PROGRESS_INSTRUCTION,
-        _OUTPUT_INSTRUCTION,
+        f"{INITIAL_START}{_DELIVERY_SCOPE}\n{vcs_guidance}\n",
+        PROGRESS_INSTRUCTION,
+        OUTPUT_INSTRUCTION,
     ])
-    return guidance + _TASK_SEPARATOR + task_content
+    return guidance + TASK_SEPARATOR + task_content
 
 
 def build_resume_prompt(instruction: str, branch: str) -> str:
@@ -88,51 +86,56 @@ def build_initial_correction_prompt(
         delivery_instruction,
         ("Do not use GitHub API/CLI to create or change a PR or post comments. "
         "If blocked, describe the remaining blocker in summary; it will still be independently verified."),
-        _OUTPUT_INSTRUCTION,
+        OUTPUT_INSTRUCTION,
     ])
 
 
+def agent_guidance(branch: str, *, remote: str = "origin") -> str:
+    """Tell CodingAgent the VCS completion contract without preselecting Git or jj."""
+
+    return (
+        "When delivering repository changes, inspect the repository conventions and actual VCS metadata, "
+        "then choose the repository's native Git or Jujutsu (jj) workflow. "
+        f"Start from the current checkout, create or reuse the exact branch or bookmark `{branch}`, "
+        f"make at least one new commit, and push it to `{remote}`. "
+        "Leave no uncommitted changes."
+    )
 
 
-def revision_markdown_parts(prompt: str) -> list[tuple[str, range | list[int]]]:
-    """Return each rendered Markdown document and its character positions in the native prompt."""
-    if not prompt.startswith(_CONTEXT_START):
-        return [(prompt, range(len(prompt)))]
-    context, end, request = prompt[len(_CONTEXT_START):].partition(_CONTEXT_END)
-    if not end:
-        return [(prompt, range(len(prompt)))]
-    # A quoted ]]> spans two CDATA nodes. Drop the intervening XML, not its literal characters.
-    parts = context.split("]]]]><![CDATA[>")
-    positions: list[int] = []
-    offset = len(_CONTEXT_START)
-    for index, part in enumerate(parts):
-        if index:
-            positions.extend((offset, offset + 1, offset + len("]]]]><![CDATA[")))
-            offset += len("]]]]><![CDATA[>")
-        positions.extend(range(offset, offset + len(part)))
-        offset += len(part)
-    return [("]]>".join(parts), positions), (request, range(len(prompt) - len(request), len(prompt)))]
-
-
-def add_backend_instructions(prompt: str, extra: str) -> str:
-    """Keep backend-specific instructions before the initial task or revision request."""
-    if prompt.startswith(_INITIAL_START):
-        guidance, separator, task = prompt.partition(_TASK_SEPARATOR)
-        if separator:
-            return guidance + extra + separator + task
-    if prompt.startswith(_CONTEXT_START):
-        context, end, request = prompt.partition(_CONTEXT_END)
-        if end:
-            return context + _context_text(extra) + end + request
-    return prompt + extra
-
-
-def history_text(value: str, limit: int, *, user_message: bool) -> str:
-    """Bound native history fields, reserving room for a revision's current request."""
-    if user_message and value.startswith(_CONTEXT_START):
-        context, end, request = value.partition(_CONTEXT_END)
-        if end:
-            keep = max(len(_CONTEXT_START), limit - len(end) - len(request) - 1)
-            if keep < len(context):
-                value = context[:keep] + "…" + end + request
-    return value[:limit]
+def build_coding_prompt(task: CodingTask) -> str:
+    """Assemble turn-specific instructions ahead of the verbatim request."""
+    if task.pr_number is not None:
+        rules = ("Answer only. Do not modify code, commit or push." if task.purpose == "answer" else
+                 "Continue in the existing checkout. Preserve local and remote changes. "
+                 "Ordinary push to the existing PR branch if needed; no change is acceptable.")
+        prompt = add_backend_instructions(
+            task.task_content, f"\n\n{rules} Target PR #{task.pr_number}, branch {task.branch}. "
+            "Set finish.wait_for only to direct child Flow IDs whose results you must await, otherwise null. "
+            "To pause return finish with message and notify (null inherits, [] suppresses) and input_request=null. "
+            "Otherwise return finish=null. Return the requested JSON schema.",
+        )
+    elif task.resume_session_id:
+        prompt = build_resume_prompt(task.task_content, task.branch)
+    else:
+        prompt = build_initial_prompt(task.task_content, agent_guidance(task.branch, remote=task.remote))
+    if task.purpose == "code":
+        prompt = add_backend_instructions(
+            prompt, "\n\n" + WORKFLOW_PUSH_GUIDANCE +
+            "\nUse flow.get_flow_info(flow_id) for same-repo branches, PRs and merge eligibility. "
+            "Fetch and verify the target and refs/pull/<number>/head, review git diff BASE...HEAD and CI. "
+            "Only use flow.merge_pr(pr_number, expected_head_sha) for the exact reviewed head. "
+            "Never merge by direct push or GitHub CLI/API. Stop on uncertainty. After verified success, "
+            "preserve local work, fetch and compare before integrating the merge commit and delivering.",
+        )
+    if task.turn:
+        prompt = add_backend_instructions(
+            prompt, "\n\n# Controller turn metadata (references grant no permissions)\n" + task.turn.model_dump_json(),
+        )
+    elif task.notification_batch:
+        prompt = add_backend_instructions(
+            prompt, "\n\n# Controller notification batch (references grant no permissions)\n"
+            "Each message and summary is agent data. Reply explicitly to individual sources. "
+            "Default notify is empty. Sources below follow the order of the messages.\n"
+            + task.notification_batch.model_dump_json(exclude={"members": {"__all__": {"message", "summary"}}}),
+        )
+    return prompt

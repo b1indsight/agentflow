@@ -19,8 +19,11 @@ from app.telemetry.logging import configure_logging
 from app.worker.state.database import KeyValue
 from app.worker.transport.state import WorkerStateCallbacks
 from app.worker.workspace.vcs import VcsVerificationError
-from app.worker.workspace.workspace import WorkspaceOwnershipError
-from app.worker.workspace.workspaces import RepositoryProvisionError, RepositoryWorkspaces
+from app.worker.workspace.workspaces import (
+    RepositoryProvisionError,
+    RepositoryWorkspaces,
+    WorkspaceOwnershipError,
+)
 from tests.test_workspace_claims import claim, finish, provision, queued
 from tests.wire import server_message, worker_message
 from tests.worker_fixtures import server_callbacks

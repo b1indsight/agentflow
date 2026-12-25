@@ -100,7 +100,7 @@ async def test_http_history_finishes_while_execution_is_paused(
         binding = WorkspaceBinding(workspace="a" * 32, generation=1, repository=flow.repo, flow_id=flow.id)
         async def register_files(self, source):
             assert source == attachment
-            return await worker.files.register(source, "codex")
+            return await worker.files.register_console(source, "codex")
         monkeypatch.setattr(HistoryStore, "register_files", register_files)
         await import_attempt(worker, path, first_attempt, binding=binding)
         await import_attempt(worker, path.with_name(path.name.replace(SESSION, OTHER_SESSION)), continuation.id,

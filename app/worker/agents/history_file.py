@@ -14,9 +14,10 @@ from app.contracts.conversation import (
     HistoryPage,
     HistoryQuery,
 )
+from app.contracts.turn_content import history_text
 from app.worker.history_redaction import FILE_URL
-from app.worker.transfer import InlineMedia, open_directory
-from app.worker.workspace.prompts import history_text
+from app.worker.transfer import InlineMedia
+from app.worker.workspace.filesystem import open_directory
 
 MAX_LINE = 256 * 1024
 MAX_SCAN = 8 * 1024 * 1024

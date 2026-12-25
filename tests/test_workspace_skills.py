@@ -7,11 +7,7 @@ from app.worker.state.database import KeyValue
 from app.worker.workspace.skill import (
     SkillLinks,
     SkillService,
-    clear_skill_links,
-    link_always_on_skills,
-    link_selected_skills,
-    list_optional_skills,
-    skill_link_dirs,
+    pin_key,
 )
 from app.worker.workspace.vcs import VcsVerificationError, _required_stdout
 from tests.test_vcs import _git_fixture
@@ -35,9 +31,9 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
     await _required_stdout("workspace", "git", "commit", "-m", "track repo skill", cwd=workspace)
 
     receipt = SkillLinks(tmp_path, "test-slot")
-    assert skill_link_dirs(workspace, receipt) == ()
-    assert link_always_on_skills(checkout, workspace, receipt) == ["style"]
-    candidates = list_optional_skills(checkout, workspace, receipt)
+    assert receipt.directories(workspace) == ()
+    assert receipt.install_always_on(workspace, checkout) == ["style"]
+    candidates = receipt.optional_candidates(checkout, workspace)
     assert [item.name for item in candidates] == ["database", "ui"]
     assert "<skill><name>database</name><description>For database tasks &amp; reviews</description><allowed-tools>Read Grep</allowed-tools></skill>" == candidates[0].selection_entry()
     assert "PRIVATE" not in candidates[0].selection_entry()
@@ -46,14 +42,14 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
     assert not (links / "database").exists() and not (links / "ui").exists()
     assert not (links / "local-owned").is_symlink()
 
-    link_selected_skills(checkout, workspace, ["database"], receipt)
+    receipt.link_selected(checkout, workspace, ["database"])
     # Re-selecting on an Ask retry replaces stale optional links while preserving always-on skills.
-    link_selected_skills(checkout, workspace, ["ui"], receipt)
+    receipt.link_selected(checkout, workspace, ["ui"])
     assert not (links / "database").exists() and (links / "ui").resolve() == checkout / "ui"
-    link_selected_skills(checkout, workspace, ["database"], receipt)
+    receipt.link_selected(checkout, workspace, ["database"])
     assert (links / "database").resolve() == checkout / "database"
     assert not (links / "ui").exists()
-    assert skill_link_dirs(workspace, receipt) == (
+    assert receipt.directories(workspace) == (
         (checkout / "style").resolve(),
         (checkout / "database").resolve(),
     )
@@ -63,20 +59,19 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
     outside.mkdir()
     (links / "database").unlink()
     (links / "database").symlink_to(outside, target_is_directory=True)
-    assert skill_link_dirs(workspace, receipt) == ((checkout / "style").resolve(),)
+    assert receipt.directories(workspace) == ((checkout / "style").resolve(),)
     (links / "database").unlink()
-    clear_skill_links(workspace, receipt)
+    receipt.clear(workspace)
     assert sorted(p.name for p in links.iterdir()) == ["local-owned"]
-    assert skill_link_dirs(workspace, receipt) == ()
-
-    KeyValue(tmp_path, receipt.prefix + "../invalid").set("target")
-    with pytest.raises(VcsVerificationError):
-        skill_link_dirs(workspace, receipt)
-    receipt.delete()
+    assert receipt.directories(workspace) == ()
 
     # Unknown names and traversal paths are rejected locally, never passed to symlink().
     with pytest.raises(VcsVerificationError, match="invalid skill selection"):
-        link_selected_skills(checkout, workspace, ["../outside"], receipt)
+        receipt.link_selected(checkout, workspace, ["../outside"])
+
+    KeyValue(tmp_path, receipt.prefix + "../invalid").set("target")
+    with pytest.raises(VcsVerificationError):
+        receipt.directories(workspace)
 
 
 def pin_style_skill(root: Path, inference: Path, slot: str, sha: str) -> Path:
@@ -86,7 +81,7 @@ def pin_style_skill(root: Path, inference: Path, slot: str, sha: str) -> Path:
     (checkout / ".git/shallow").write_text(sha + "\n")
     (checkout / "style").mkdir()
     (checkout / "style/SKILL.md").write_text("---\nname: style\ndescription: Code style\n---\n")
-    SkillLinks(root, slot).pin(sha)
+    KeyValue(root, pin_key(slot)).set(sha)
     return (checkout / "style").resolve()
 
 
@@ -105,8 +100,121 @@ def test_ask_selection_stays_with_the_snapshot_shown_to_each_turn(tmp_path: Path
     style = pin_style_skill(tmp_path, tmp_path, "slot", "b" * 40)
     assert [item.name for item in current.optional_candidates()] == ["style"]
     current.link_selected(["style"])
-    assert current.directories() == (style,)
+    assert snapshots.directories(allocation) == (style,)
     with pytest.raises(VcsVerificationError, match="pinned skill snapshot changed"):
         earlier.link_selected([])
-    assert current.directories() == (style,)
+    assert snapshots.directories(allocation) == (style,)
     assert receipt.pinned() == "b" * 40
+
+
+@pytest.fixture
+def installed_skills(tmp_path):
+    workspace = tmp_path / "project"
+    receipt = SkillLinks(tmp_path, "slot")
+    checkout = tmp_path / ("a" * 40)
+    for name in ("style", "optional", "new"):
+        (checkout / name).mkdir(parents=True)
+        (checkout / name / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: Example\nalways_on: {str(name == 'style').lower()}\n---\n"
+        )
+    receipt.install_always_on(workspace, checkout)
+    receipt.link_selected(checkout, workspace, ["optional"])
+    links = workspace / ".agents/skills"
+    return workspace, receipt, checkout, links
+
+
+@pytest.mark.parametrize("failure", ["unknown", "invalid-pin", "project-ignore", "optional-ignore"])
+def test_rejected_skill_update_preserves_installed_links_and_pin(tmp_path, installed_skills, failure):
+    # A failed ASK retry or INITIAL must not unlink files whose receipt survives rollback.
+    workspace, receipt, checkout, links = installed_skills
+    ignore = links / ".gitignore"
+    if failure.endswith("-ignore"):
+        ignore.write_text("project rules\n")
+    original = ignore.read_bytes()
+    entries = receipt.entries()
+    if failure == "unknown":
+        with pytest.raises(VcsVerificationError, match="invalid skill selection"):
+            receipt.link_selected(checkout, workspace, ["unknown"])
+    elif failure == "optional-ignore":
+        with pytest.raises(VcsVerificationError, match="project owns"):
+            receipt.link_selected(checkout, workspace, [])
+    elif failure == "invalid-pin":
+        invalid = tmp_path / "invalid"
+        invalid.mkdir()
+        with pytest.raises(VcsVerificationError, match="invalid skill snapshot pin"):
+            receipt.install_always_on(workspace, invalid)
+    else:
+        with pytest.raises(VcsVerificationError, match="project owns"):
+            receipt.install_always_on(workspace, checkout)
+    assert receipt.entries() == entries
+    assert receipt.pinned() == checkout.name
+    assert ignore.read_bytes() == original
+    for name in ("style", "optional"):
+        assert (links / name).readlink() == checkout / name
+
+
+def test_interrupted_clear_keeps_receipts_until_disk_cleanup(tmp_path, installed_skills, monkeypatch):
+    # Slot reuse can stop after the first unlink, before the remaining links and ignore file.
+    workspace, receipt, checkout, links = installed_skills
+    previous = receipt.entries()
+    unlink = Path.unlink
+
+    def interrupt(path):
+        unlink(path)
+        raise OSError("interrupted clear")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", interrupt)
+        with pytest.raises(OSError, match="interrupted clear"):
+            receipt.clear(workspace)
+
+    restarted = SkillLinks(tmp_path, "slot")
+    assert restarted.entries() == previous
+    assert restarted.pinned() == checkout.name
+    assert (links / "optional").is_symlink()
+    assert (links / ".gitignore").is_file()
+    restarted.clear(workspace)
+    assert not list(links.iterdir())
+    assert restarted.entries() == {}
+    assert restarted.pinned() is None
+
+
+@pytest.mark.parametrize("failure", ["unlink", "ignore"])
+def test_interrupted_selection_keeps_both_receipts_until_publication(tmp_path, installed_skills, monkeypatch, failure):
+    # The old ignore file can still list the previous choice even after its link is gone.
+    workspace, receipt, checkout, links = installed_skills
+    original = (links / ".gitignore").read_bytes()
+    with monkeypatch.context() as patch:
+        operation = "_unlink_matching_links" if failure == "unlink" else "write_private_record"
+        patch.setattr(f"app.worker.workspace.skill.{operation}", Mock(side_effect=OSError("interrupted selection")))
+        with pytest.raises(OSError, match="interrupted selection"):
+            receipt.link_selected(checkout, workspace, ["new"])
+
+    restarted = SkillLinks(tmp_path, "slot")
+    assert set(restarted.entries()) == {"style", "optional", "new"}
+    assert (links / "optional").is_symlink() == (failure == "unlink")
+    assert (links / ".gitignore").read_bytes() == original
+    restarted.link_selected(checkout, workspace, ["new"])
+    assert restarted.entries() == {name: str(checkout / name) for name in ("style", "new")}
+    assert restarted.pinned() == checkout.name
+    assert not (links / "optional").is_symlink()
+    assert (links / "new").readlink() == checkout / "new"
+    assert (links / ".gitignore").read_text().splitlines()[2:] == ["/style", "/new"]
+
+
+def test_interrupted_snapshot_change_retains_the_old_target(tmp_path, installed_skills, monkeypatch):
+    # Two snapshots use the same receipt key for the same always-on name.
+    workspace, receipt, checkout, links = installed_skills
+    replacement = tmp_path / ("b" * 40)
+    (replacement / "style").mkdir(parents=True)
+    (replacement / "style/SKILL.md").write_bytes((checkout / "style/SKILL.md").read_bytes())
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", Mock(side_effect=OSError("interrupted switch")))
+        with pytest.raises(OSError, match="interrupted switch"):
+            receipt.install_always_on(workspace, replacement)
+    restarted = SkillLinks(tmp_path, "slot")
+    assert restarted.entries()["style"] == str((links / "style").readlink())
+    restarted.install_always_on(workspace, replacement)
+    assert (links / "style").readlink() == replacement / "style"
+    assert restarted.entries() == {"style": str(replacement / "style")}
+    assert restarted.pinned() == replacement.name

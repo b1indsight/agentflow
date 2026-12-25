@@ -30,9 +30,9 @@
 - **工作端 `app/worker/`**：
   - `errors.py`：共享异常叶子模块（无内部依赖）
   - `state/`：纯本地 SQLite 存储与持久化记录（仅依赖 `worker.errors`）
-  - `workspace/`：工作区槽位、VCS、凭据、Git 身份、Skill、Diff 与提示词（仅依赖 `worker.errors`、`worker.state`）
+  - `workspace/`：工作区清单和实时句柄、VCS、凭据、Git 身份、Skill、Diff 和目录描述符遍历（仅依赖 `worker.errors`、`worker.state`）
   - `agents/`：编码 Agent 抽象接口、CLI 进程/权限/模型目录/历史工具及相互隔离的 `agy`、`amp`、`bub`、`codex` 后端（仅依赖 `worker.errors`、`worker.state`、`worker.workspace`）
-  - `execution/`：任务执行编排、生命周期与本地 MCP 工具服务（仅依赖 `worker.errors`、`worker.state`、`worker.workspace`、`worker.agents.base`，不依赖具体后端与 `transport`）
+  - `execution/`：任务执行编排、编码提示词、生命周期与本地 MCP 工具服务（仅依赖 `worker.errors`、`worker.state`、`worker.workspace`、`worker.agents.base`，不依赖具体后端与 `transport`）
   - `transport/`：控制端-工作端会话回调（`state.py`、`business.py`、`inference.py`，不依赖 `worker.agents`）
   - 顶层装配与进程入口：`runtime.py`、`local_inference.py`、`config.py`、`health.py`、`self_update.py`、`cli.py`。
 
@@ -40,6 +40,7 @@
 
 - **GitHub 资源与领域层**：`PushCapability` 与 `ProjectStatus` 归入 `app/github`（`domain.models` 保留 `PushCapability` 领域重导出），`review_threads.py` 并入 `threads.py`，消除了 `domain ↔ github` 双向包依赖以及 `review_threads ↔ threads` 模块循环。
 - **本地推理与工作端**：原 `app/inference/` 拆解并归位：`transport.py` 移入 `app/worker/transport/inference.py`，`local.py` 移入 `app/worker/local_inference.py`，消除了 `inference ↔ worker` 双向依赖。
+- **消息与文件边界**：编码后端和历史工具直接使用 `contracts.turn_content` 的 CDATA 操作。工作区包不依赖编码模板。文件传输、历史附件和产物清理共用 `workspace.filesystem.open_directory`。
 - **工作端内部回引**：提取 `app/worker/errors.py` 并拆分 `workspace/` 与 `agents/`，将 `history_links.py` 移出 `state/`、将 `mcp.py` 移入 `execution/`，消除了 `credentials → inventory → vcs → credentials` 三模块运行时循环及 4 对子包双向依赖。
 - **控制端控制台 HTTP 回引**：将 `api.py` 与 `console/api.py` 统一收归 `app/controler/http/`，消除了 `console ↔ runtime` 双向依赖。
 - **跨进程协议按子协议拆包**：原单文件 `app/contracts/protocol.py` 拆分为三层无环包 `app/contracts/protocol/`（`common` → 相互隔离的 `execution`、`tools`、`inference`、`workspace`、`queries` → 顶层消息封包与联合解析 `messages`），`__init__.py` 保持轻量，调用方按需直连子协议模块。

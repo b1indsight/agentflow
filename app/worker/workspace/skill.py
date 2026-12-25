@@ -1,5 +1,7 @@
 """Worker-owned skill snapshots and the links installed for one Flow."""
 
+from __future__ import annotations
+
 import asyncio
 import re
 import shutil
@@ -19,16 +21,17 @@ from app.contracts.protocol.workspace import SkillRepositorySource
 from app.domain.vcs import is_commit_sha
 from app.worker.state.database import KeyValue, transaction, write_private_record
 from app.worker.workspace.credentials import repository_credential_environment
+from app.worker.workspace.filesystem import filesystem_operation
 from app.worker.workspace.vcs import (
     VcsVerificationError,
     _required_stdout,
     _run,
     _vcs_environment,
-    filesystem_operation,
+    git_args,
 )
 
 if TYPE_CHECKING:
-    from app.worker.workspace.workspaces import RepositoryWorkspaces, Workspace
+    from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceCheckout
 
 SkillName = Annotated[str, Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)]
 SKILL_LINKS = TypeAdapter(dict[SkillName, str])
@@ -62,17 +65,8 @@ class SkillLinks:
 
     def entries(self) -> dict[str, str]:
         with transaction(self.root) as db:
-            rows = db.execute("SELECT key,value FROM kv WHERE key>=? AND key<? ORDER BY rowid",
-                              self.bounds)
+            rows = db.execute("SELECT key,value FROM kv WHERE key>=? AND key<? ORDER BY rowid", self.bounds)
             return SKILL_LINKS.validate_python({key[len(self.prefix):]: value for key, value in rows})
-
-    def update(self, entries: dict[str, str]) -> None:
-        with transaction(self.root, write=True) as db:
-            KeyValue.set_many(db, {self.prefix + name: target for name, target in entries.items()})
-
-    def delete(self) -> None:
-        with transaction(self.root, write=True) as db:
-            db.execute("DELETE FROM kv WHERE key>=? AND key<?", self.bounds)
 
     def pinned(self) -> str | None:
         sha = KeyValue(self.root, self.pin_entry).get()
@@ -80,14 +74,125 @@ class SkillLinks:
             raise VcsVerificationError("bootstrap", "invalid skill snapshot pin")
         return sha
 
-    def pin(self, sha: str) -> None:
-        if not is_commit_sha(sha):
-            raise VcsVerificationError("bootstrap", "invalid skill snapshot pin")
-        KeyValue(self.root, self.pin_entry).set(sha)
+    def directories(self, workspace: Path) -> tuple[Path, ...]:
+        """Return verified real target directories for worker-installed skill links."""
+        try:
+            entries = self.entries()
+        except ValueError as error:
+            raise VcsVerificationError("bootstrap", "invalid skill link receipt") from error
+        links = workspace / ".agents/skills"
+        if _unsafe_links(links):
+            return ()
+        directories: list[Path] = []
+        for name, target in entries.items():
+            path = links / name
+            if _matches(path, target):
+                destination = Path(target)
+                if destination.is_absolute() and not destination.is_symlink() and destination.is_dir():
+                    directories.append(destination.resolve())
+        return tuple(dict.fromkeys(directories))
 
-    def unpin(self) -> None:
+    def optional_candidates(self, checkout: Path, workspace: Path) -> list[SkillMetadata]:
+        """Return optional skills eligible for Ask selection (excluding always-on and project-owned entries)."""
+        catalog = _catalog(checkout)
+        links = workspace / ".agents/skills"
+        if _unsafe_links(links):
+            raise VcsVerificationError("bootstrap", "skill destination is a symlink")
+        installed = self.entries()
+        return [
+            skill for name, (_, skill) in catalog.items()
+            if not skill.always_on and (
+                name in installed or (not (links / name).exists() and not (links / name).is_symlink())
+            )
+        ]
+
+    def link_selected(self, checkout: Path, workspace: Path, selected: list[str]) -> None:
+        """Replace optional links while retaining the installed always-on entries."""
+        self._replace(workspace, checkout, selected)
+
+    def clear(self, workspace: Path) -> None:
+        """Forget this slot and remove only links still owned by the worker."""
+        previous = self.entries()
+        links = workspace / ".agents/skills"
+        if previous and not _unsafe_links(links):
+            _unlink_matching_links(links, previous)
+            _unlink_generated_ignore(links, previous)
         with transaction(self.root, write=True) as db:
+            db.execute("DELETE FROM kv WHERE key>=? AND key<?", self.bounds)
             db.execute("DELETE FROM kv WHERE key=?", (self.pin_entry,))
+
+    def install_always_on(self, workspace: Path, checkout: Path | None) -> list[str]:
+        """Replace the slot pin and always-on links, or clear a disabled source."""
+        if checkout is None:
+            self.clear(workspace)
+            return []
+        if not is_commit_sha(checkout.name):
+            raise VcsVerificationError("bootstrap", "invalid skill snapshot pin")
+        return self._replace(workspace, checkout, None)
+
+    def _replace(self, workspace: Path, checkout: Path, selected: list[str] | None) -> list[str]:
+        links = workspace / ".agents/skills"
+        if _unsafe_links(links):
+            raise VcsVerificationError("bootstrap", "skill destination is a symlink")
+        catalog = _catalog(checkout)
+        previous = self.entries()
+        if selected is None:
+            names = [name for name, (_, skill) in catalog.items() if skill.always_on]
+            retained: dict[str, str] = {}
+        else:
+            names = selected
+            retained = {
+                name: target for name, target in previous.items()
+                if (entry := catalog.get(name)) is not None and entry[1].always_on
+            }
+        stale = {name: target for name, target in previous.items() if name not in retained}
+        pending: dict[str, str] = {}
+        for name in dict.fromkeys(names):
+            entry = catalog.get(name)
+            if entry is None:
+                raise VcsVerificationError("bootstrap", "invalid skill selection")
+            target = str(entry[0])
+            link = links / name
+            if name in retained:
+                if retained[name] == target and _matches(link, target):
+                    continue
+                if link.exists() or link.is_symlink():
+                    raise VcsVerificationError("bootstrap", "skill link destination conflict")
+            elif (link.exists() or link.is_symlink()) and not (name in stale and _matches(link, stale[name])):
+                continue  # A project-owned entry survives removal of the old worker links.
+            pending[name] = target
+
+        final = retained | pending
+        ignore = links / ".gitignore"
+        if final and (ignore.is_symlink() or ignore.exists()) and not _is_generated_ignore(ignore, previous):
+            raise VcsVerificationError("bootstrap", "project owns the skill ignore file")
+
+        # Keep both sets of names until the old ignore file and links are gone.
+        # A name shared by two snapshots can hold only one target. Keep the old
+        # target until unlink succeeds, then record its replacement before linking.
+        changed = {name: target for name, target in pending.items() if name in stale and stale[name] != target}
+        if pending or selected is None:
+            with transaction(self.root, write=True) as db:
+                KeyValue.set_many(db, {self.prefix + name: target for name, target in pending.items()
+                                       if name not in changed})
+                if selected is None:
+                    KeyValue.set_many(db, {self.pin_entry: checkout.name})
+
+        _unlink_matching_links(links, stale)
+        if changed:
+            with transaction(self.root, write=True) as db:
+                KeyValue.set_many(db, {self.prefix + name: target for name, target in changed.items()})
+        if final:
+            write_private_record(ignore, _ignore_text(list(final)))
+        elif previous:
+            _unlink_generated_ignore(links, previous)
+        for name, target in pending.items():
+            (links / name).symlink_to(target, target_is_directory=True)
+        obsolete = stale.keys() - final.keys()
+        if obsolete:
+            with transaction(self.root, write=True) as db:
+                db.executemany("DELETE FROM kv WHERE key=?", ((self.prefix + name,) for name in obsolete))
+        return list(pending)
 
 
 class SkillMetadata(BaseModel):
@@ -117,9 +222,7 @@ async def clone_skills(inference: Path, source: SkillRepositorySource) -> Path:
     with tempfile.TemporaryDirectory(dir=snapshots) as temporary:
         checkout = Path(temporary) / "checkout"
         code, _, _ = await _run(
-            "git",
-            "-c",
-            "core.hooksPath=/dev/null",
+            *git_args(allow_credentials=True),
             "clone",
             "--depth=1",
             "--single-branch",
@@ -168,25 +271,23 @@ class SkillService:
         self.pending: asyncio.Task[None] | None = None
 
     @classmethod
-    def for_pool(cls, pool: "RepositoryWorkspaces") -> "SkillService":
-        return cls(pool.root, lambda: pool.inference_path, pool._registered_paths)
+    def for_pool(cls, pool: RepositoryWorkspaces) -> SkillService:
+        return cls(pool.root, lambda: pool.inference_path, pool.registered_paths)
 
-    def for_workspace(self, workspace: "Workspace") -> "WorkspaceSkills":
+    def for_workspace(self, workspace: WorkspaceCheckout) -> WorkspaceSkills:
         """Keep each ASK selection local even when two calls share a slot."""
         return WorkspaceSkills(self, workspace)
 
+    def directories(self, workspace: WorkspaceCheckout) -> tuple[Path, ...]:
+        """Expose only verified links of the live checkout."""
+        return SkillLinks(self.root, workspace.binding.workspace).directories(workspace.path)
+
     def clear(self, slot: str, workspace: Path) -> None:
-        receipt = SkillLinks(self.root, slot)
-        clear_skill_links(workspace, receipt)
-        receipt.unpin()
+        SkillLinks(self.root, slot).clear(workspace)
 
     def install_always_on(self, slot: str, workspace: Path, checkout: Path | None) -> None:
         """Repair interrupted installs under the caller's checkout lock and snapshot pin."""
-        self.clear(slot, workspace)
-        if checkout is not None:
-            receipt = SkillLinks(self.root, slot)
-            link_always_on_skills(checkout, workspace, receipt)
-            receipt.pin(checkout.name)
+        SkillLinks(self.root, slot).install_always_on(workspace, checkout)
 
     def _checkout(self, sha: str) -> Path:
         checkout = self._inference() / "skill-repositories" / sha
@@ -283,7 +384,7 @@ class SkillService:
                 keep.add(root / sha)
         for workspace in self._workspaces():
             links = workspace / ".agents/skills"
-            if links.is_symlink() or links.parent.is_symlink():
+            if _unsafe_links(links):
                 return  # Cannot account for these links without traversing a project symlink.
             if links.is_dir():
                 for link in links.iterdir():
@@ -308,7 +409,7 @@ class SkillService:
 class WorkspaceSkills:
     """Use the same pinned snapshot throughout one ASK turn."""
 
-    def __init__(self, snapshots: SkillService, workspace: "Workspace") -> None:
+    def __init__(self, snapshots: SkillService, workspace: WorkspaceCheckout) -> None:
         self._snapshots = snapshots
         self._workspace = workspace
         self._receipt = SkillLinks(snapshots.root, workspace.binding.workspace)
@@ -321,7 +422,7 @@ class WorkspaceSkills:
         if sha is None:
             return []
         checkout = self._snapshots._checkout(sha)
-        candidates = list_optional_skills(checkout, workspace, self._receipt)
+        candidates = self._receipt.optional_candidates(checkout, workspace)
         self._selection = checkout
         return candidates
 
@@ -331,16 +432,13 @@ class WorkspaceSkills:
         if self._selection is None or self._receipt.pinned() != self._selection.name:
             raise VcsVerificationError("bootstrap", "pinned skill snapshot changed")
         checkout = self._snapshots._checkout(self._selection.name)
-        link_selected_skills(checkout, workspace, selected, self._receipt)
-
-    def directories(self) -> tuple[Path, ...]:
-        return skill_link_dirs(self._workspace.path, self._receipt)
+        self._receipt.link_selected(checkout, workspace, selected)
 
 
 def _catalog(checkout: Path) -> dict[str, tuple[Path, SkillMetadata]]:
     nested = checkout / ".agents/skills"
     root = nested if nested.is_dir() else checkout
-    if checkout.is_symlink() or (checkout / ".agents").is_symlink() or nested.is_symlink():
+    if checkout.is_symlink() or _unsafe_links(nested):
         raise VcsVerificationError("bootstrap", "skill directory is a symlink")
     catalog = {}
     for folder in sorted(root.iterdir()):
@@ -364,149 +462,31 @@ def _ignore_text(names: list[str]) -> str:
     return "# FlowTool workspace links\n/.gitignore\n" + "".join(f"/{name}\n" for name in names)
 
 
-def _is_generated_ignore(text: str, allowed: Iterable[str]) -> bool:
+def _is_generated_ignore(ignore: Path, allowed: Mapping[str, str]) -> bool:
+    if not allowed or ignore.is_symlink() or not ignore.is_file():
+        return False
+    text = ignore.read_text()
     names = [line.removeprefix("/") for line in text.splitlines()[2:]]
     return set(names) <= set(allowed) and text == _ignore_text(names)
+
+
+def _matches(path: Path, target: str) -> bool:
+    return path.is_symlink() and str(path.readlink()) == target
+
+
+def _unsafe_links(links: Path) -> bool:
+    return links.parent.is_symlink() or links.is_symlink()
 
 
 def _unlink_matching_links(links: Path, entries: Mapping[str, str]) -> None:
     for name, target in entries.items():
         path = links / name
-        if path.is_symlink() and str(path.readlink()) == target:
+        if _matches(path, target):
             path.unlink()
 
 
-def _unlink_generated_ignore(links: Path, allowed: Iterable[str]) -> None:
+def _unlink_generated_ignore(links: Path, allowed: Mapping[str, str]) -> None:
     ignore = links / ".gitignore"
-    if not ignore.is_symlink() and ignore.is_file() and _is_generated_ignore(ignore.read_text(), allowed):
+    if _is_generated_ignore(ignore, allowed):
         # A crash may have recorded the optional choices before replacing the old ignore file.
         ignore.unlink()
-
-
-def clear_skill_links(workspace: Path, receipt: SkillLinks) -> None:
-    """Before slot reuse, remove only entries still matching the worker's installation."""
-    entries = receipt.entries()
-    if not entries:
-        return
-    links = workspace / ".agents/skills"
-    if not (workspace / ".agents").is_symlink() and not links.is_symlink():
-        _unlink_matching_links(links, entries)
-        _unlink_generated_ignore(links, entries)
-    receipt.delete()
-
-
-def skill_link_dirs(workspace: Path, receipt: SkillLinks) -> tuple[Path, ...]:
-    """Return verified real target directories for worker-installed skill links."""
-    try:
-        entries = receipt.entries()
-    except ValueError as error:
-        raise VcsVerificationError("bootstrap", "invalid skill link receipt") from error
-    links = workspace / ".agents/skills"
-    if (workspace / ".agents").is_symlink() or links.is_symlink():
-        return ()
-    directories: list[Path] = []
-    for name, target in entries.items():
-        path = links / name
-        if path.is_symlink() and str(path.readlink()) == target:
-            destination = Path(target)
-            if destination.is_absolute() and not destination.is_symlink() and destination.is_dir():
-                directories.append(destination.resolve())
-    return tuple(dict.fromkeys(directories))
-
-
-def _sync_worker_links(
-    workspace: Path,
-    catalog: dict[str, tuple[Path, SkillMetadata]],
-    names: list[str],
-    receipt: SkillLinks,
-    *,
-    replace_optional: bool = False,
-) -> None:
-    links = workspace / ".agents/skills"
-    if (workspace / ".agents").is_symlink() or links.is_symlink():
-        raise VcsVerificationError("bootstrap", "skill destination is a symlink")
-    installed = receipt.entries()
-    if replace_optional:
-        # On an Ask retry, keep always-on links and clear only prior optional worker links.
-        stale = {
-            name: target for name, target in installed.items()
-            if (entry := catalog.get(name)) is None or not entry[1].always_on
-        }
-        if stale:
-            _unlink_matching_links(links, stale)
-            remaining = {name: target for name, target in installed.items() if name not in stale}
-            receipt.delete()
-            if remaining:
-                receipt.update(remaining)
-                ignore = links / ".gitignore"
-                if not ignore.is_symlink() and ignore.is_file():
-                    write_private_record(ignore, _ignore_text(list(remaining)))
-            else:
-                _unlink_generated_ignore(links, installed)
-            installed = remaining
-
-    to_install: dict[str, str] = {}
-    for name in dict.fromkeys(names):
-        entry = catalog.get(name)
-        if entry is None:
-            raise VcsVerificationError("bootstrap", "invalid skill selection")
-        target = str(entry[0])
-        link = links / name
-        if name in installed:
-            if installed[name] == target and link.is_symlink() and str(link.readlink()) == target:
-                continue
-            if link.exists() or link.is_symlink():
-                raise VcsVerificationError("bootstrap", "skill link destination conflict")
-            to_install[name] = target
-            continue
-        if link.exists() or link.is_symlink():
-            continue  # Preserve project-owned entries instead of overwriting them.
-        to_install[name] = target
-    if not to_install:
-        return
-    links.mkdir(parents=True, exist_ok=True)
-    ignore = links / ".gitignore"
-    if ignore.is_symlink():
-        raise VcsVerificationError("bootstrap", "project owns the skill ignore file")
-    if ignore.exists() and (not installed or not _is_generated_ignore(ignore.read_text(), installed)):
-        raise VcsVerificationError("bootstrap", "project owns the skill ignore file")
-    updated = {**installed, **to_install}
-    receipt.update(to_install)
-    write_private_record(ignore, _ignore_text(list(updated)))
-    for name, target in to_install.items():
-        (links / name).symlink_to(target, target_is_directory=True)
-
-
-def link_always_on_skills(checkout: Path, workspace: Path, receipt: SkillLinks) -> list[str]:
-    """Validate snapshot skills and eagerly link all non-colliding always-on entries."""
-    catalog = _catalog(checkout)
-    links = workspace / ".agents/skills"
-    always_on = [
-        name for name, (_, skill) in catalog.items()
-        if skill.always_on and not (links / name).exists() and not (links / name).is_symlink()
-    ]
-    _sync_worker_links(workspace, catalog, always_on, receipt)
-    return always_on
-
-
-def list_optional_skills(checkout: Path, workspace: Path, receipt: SkillLinks) -> list[SkillMetadata]:
-    """Return optional skills eligible for Ask selection (excluding always-on and project-owned entries)."""
-    catalog = _catalog(checkout)
-    links = workspace / ".agents/skills"
-    if (workspace / ".agents").is_symlink() or links.is_symlink():
-        raise VcsVerificationError("bootstrap", "skill destination is a symlink")
-    installed = receipt.entries()
-    return [
-        skill for name, (_, skill) in catalog.items()
-        if not skill.always_on and (
-            name in installed or (not (links / name).exists() and not (links / name).is_symlink())
-        )
-    ]
-
-
-def link_selected_skills(
-    checkout: Path, workspace: Path, selected: list[str], receipt: SkillLinks,
-) -> None:
-    """Link validated optional skills alongside always-on entries installed during INITIAL."""
-    catalog = _catalog(checkout)
-    _sync_worker_links(workspace, catalog, selected, receipt, replace_optional=True)
