@@ -107,13 +107,12 @@ def test_ask_selection_stays_with_the_snapshot_shown_to_each_turn(tmp_path: Path
     assert receipt.pinned() == "b" * 40
 
 
-@pytest.mark.parametrize("failure", ["unknown", "invalid-pin", "project-ignore", "optional-ignore"])
-def test_rejected_skill_update_preserves_installed_links_and_pin(tmp_path, failure):
-    # A failed ASK retry or INITIAL must not unlink files whose receipt survives rollback.
+@pytest.fixture
+def installed_skills(tmp_path):
     workspace = tmp_path / "project"
     receipt = SkillLinks(tmp_path, "slot")
     checkout = tmp_path / ("a" * 40)
-    for name in ("style", "optional"):
+    for name in ("style", "optional", "new"):
         (checkout / name).mkdir(parents=True)
         (checkout / name / "SKILL.md").write_text(
             f"---\nname: {name}\ndescription: Example\nalways_on: {str(name == 'style').lower()}\n---\n"
@@ -121,6 +120,13 @@ def test_rejected_skill_update_preserves_installed_links_and_pin(tmp_path, failu
     receipt.install_always_on(workspace, checkout)
     receipt.link_selected(checkout, workspace, ["optional"])
     links = workspace / ".agents/skills"
+    return workspace, receipt, checkout, links
+
+
+@pytest.mark.parametrize("failure", ["unknown", "invalid-pin", "project-ignore", "optional-ignore"])
+def test_rejected_skill_update_preserves_installed_links_and_pin(tmp_path, installed_skills, failure):
+    # A failed ASK retry or INITIAL must not unlink files whose receipt survives rollback.
+    workspace, receipt, checkout, links = installed_skills
     ignore = links / ".gitignore"
     if failure.endswith("-ignore"):
         ignore.write_text("project rules\n")
@@ -145,3 +151,70 @@ def test_rejected_skill_update_preserves_installed_links_and_pin(tmp_path, failu
     assert ignore.read_bytes() == original
     for name in ("style", "optional"):
         assert (links / name).readlink() == checkout / name
+
+
+def test_interrupted_clear_keeps_receipts_until_disk_cleanup(tmp_path, installed_skills, monkeypatch):
+    # Slot reuse can stop after the first unlink, before the remaining links and ignore file.
+    workspace, receipt, checkout, links = installed_skills
+    previous = receipt.entries()
+    unlink = Path.unlink
+
+    def interrupt(path):
+        unlink(path)
+        raise OSError("interrupted clear")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", interrupt)
+        with pytest.raises(OSError, match="interrupted clear"):
+            receipt.clear(workspace)
+
+    restarted = SkillLinks(tmp_path, "slot")
+    assert restarted.entries() == previous
+    assert restarted.pinned() == checkout.name
+    assert (links / "optional").is_symlink()
+    assert (links / ".gitignore").is_file()
+    restarted.clear(workspace)
+    assert not list(links.iterdir())
+    assert restarted.entries() == {}
+    assert restarted.pinned() is None
+
+
+@pytest.mark.parametrize("failure", ["unlink", "ignore"])
+def test_interrupted_selection_keeps_both_receipts_until_publication(tmp_path, installed_skills, monkeypatch, failure):
+    # The old ignore file can still list the previous choice even after its link is gone.
+    workspace, receipt, checkout, links = installed_skills
+    original = (links / ".gitignore").read_bytes()
+    with monkeypatch.context() as patch:
+        operation = "_unlink_matching_links" if failure == "unlink" else "write_private_record"
+        patch.setattr(f"app.worker.workspace.skill.{operation}", Mock(side_effect=OSError("interrupted selection")))
+        with pytest.raises(OSError, match="interrupted selection"):
+            receipt.link_selected(checkout, workspace, ["new"])
+
+    restarted = SkillLinks(tmp_path, "slot")
+    assert set(restarted.entries()) == {"style", "optional", "new"}
+    assert (links / "optional").is_symlink() == (failure == "unlink")
+    assert (links / ".gitignore").read_bytes() == original
+    restarted.link_selected(checkout, workspace, ["new"])
+    assert restarted.entries() == {name: str(checkout / name) for name in ("style", "new")}
+    assert restarted.pinned() == checkout.name
+    assert not (links / "optional").is_symlink()
+    assert (links / "new").readlink() == checkout / "new"
+    assert (links / ".gitignore").read_text().splitlines()[2:] == ["/style", "/new"]
+
+
+def test_interrupted_snapshot_change_retains_the_old_target(tmp_path, installed_skills, monkeypatch):
+    # Two snapshots use the same receipt key for the same always-on name.
+    workspace, receipt, checkout, links = installed_skills
+    replacement = tmp_path / ("b" * 40)
+    (replacement / "style").mkdir(parents=True)
+    (replacement / "style/SKILL.md").write_bytes((checkout / "style/SKILL.md").read_bytes())
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", Mock(side_effect=OSError("interrupted switch")))
+        with pytest.raises(OSError, match="interrupted switch"):
+            receipt.install_always_on(workspace, replacement)
+    restarted = SkillLinks(tmp_path, "slot")
+    assert restarted.entries()["style"] == str((links / "style").readlink())
+    restarted.install_always_on(workspace, replacement)
+    assert (links / "style").readlink() == replacement / "style"
+    assert restarted.entries() == {"style": str(replacement / "style")}
+    assert restarted.pinned() == replacement.name

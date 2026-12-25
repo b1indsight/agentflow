@@ -113,13 +113,13 @@ class SkillLinks:
     def clear(self, workspace: Path) -> None:
         """Forget this slot and remove only links still owned by the worker."""
         previous = self.entries()
-        with transaction(self.root, write=True) as db:
-            db.execute("DELETE FROM kv WHERE key>=? AND key<?", self.bounds)
-            db.execute("DELETE FROM kv WHERE key=?", (self.pin_entry,))
         links = workspace / ".agents/skills"
         if previous and not _unsafe_links(links):
             _unlink_matching_links(links, previous)
             _unlink_generated_ignore(links, previous)
+        with transaction(self.root, write=True) as db:
+            db.execute("DELETE FROM kv WHERE key>=? AND key<?", self.bounds)
+            db.execute("DELETE FROM kv WHERE key=?", (self.pin_entry,))
 
     def install_always_on(self, workspace: Path, checkout: Path | None) -> list[str]:
         """Replace the slot pin and always-on links, or clear a disabled source."""
@@ -167,21 +167,31 @@ class SkillLinks:
         if final and (ignore.is_symlink() or ignore.exists()) and not _is_generated_ignore(ignore, previous):
             raise VcsVerificationError("bootstrap", "project owns the skill ignore file")
 
-        # The slot stays on the event loop without yielding. Commit before touching
-        # links so validation or SQLite rollback cannot revive removed receipts.
-        with transaction(self.root, write=True) as db:
-            db.execute("DELETE FROM kv WHERE key>=? AND key<?", self.bounds)
-            KeyValue.set_many(db, {self.prefix + name: target for name, target in final.items()})
-            if selected is None:
-                KeyValue.set_many(db, {self.pin_entry: checkout.name})
+        # Keep both sets of names until the old ignore file and links are gone.
+        # A name shared by two snapshots can hold only one target. Keep the old
+        # target until unlink succeeds, then record its replacement before linking.
+        changed = {name: target for name, target in pending.items() if name in stale and stale[name] != target}
+        if pending or selected is None:
+            with transaction(self.root, write=True) as db:
+                KeyValue.set_many(db, {self.prefix + name: target for name, target in pending.items()
+                                       if name not in changed})
+                if selected is None:
+                    KeyValue.set_many(db, {self.pin_entry: checkout.name})
 
         _unlink_matching_links(links, stale)
+        if changed:
+            with transaction(self.root, write=True) as db:
+                KeyValue.set_many(db, {self.prefix + name: target for name, target in changed.items()})
         if final:
             write_private_record(ignore, _ignore_text(list(final)))
         elif previous:
             _unlink_generated_ignore(links, previous)
         for name, target in pending.items():
             (links / name).symlink_to(target, target_is_directory=True)
+        obsolete = stale.keys() - final.keys()
+        if obsolete:
+            with transaction(self.root, write=True) as db:
+                db.executemany("DELETE FROM kv WHERE key=?", ((self.prefix + name,) for name in obsolete))
         return list(pending)
 
 

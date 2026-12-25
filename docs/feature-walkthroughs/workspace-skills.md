@@ -62,7 +62,7 @@ allowed-tools: Read Grep
 2. [控制端排入 ASK](../../app/controler/workflow/attempts.py#L64)，[下发工具模型设置](../../app/controler/workflow/coordinator.py)。[执行器](../../app/worker/execution/executor.py)列出可选项，已有分支且没有候选时跳过模型调用。只读回合结束后，执行器检查目录洁净、Git `HEAD` 和 jj `@` 未移动，并核对所选名称。
 3. 链接前，`WorkspaceSkills` 再次比较候选来源和当前固定的提交号。即使工作区仍属同一次分配，快照已换时也会[拒绝迟到的选择并保留新链接](../../tests/test_workspace_skills.py)。正常重试只替换可选链接，保留常驻项。[CODING](../../app/worker/execution/executor.py) 通过 `SkillService.directories(checkout)` 读取目标仍与回执相符的目录。
 
-**安装记录已经存在，为什么还要重试？** [建链时](../../app/worker/workspace/skill.py)先登记再写入软链接。进程可能在两步之间退出。工作端只在服务成功返回且工作区复核通过后才记录整体完成。[重启测试](../../tests/test_worker_workspaces.py)分别在创建软链接和写入完成状态时注入故障。重试会补齐链接，保留仓库编辑和项目自有项。完成后再重连直接使用原快照。
+**安装记录已经存在，为什么还要重试？** [建链时](../../app/worker/workspace/skill.py)先登记再写入软链接。进程可能在两步之间退出。工作端只在服务成功返回且工作区复核通过后才记录整体完成。[重启测试](../../tests/test_worker_workspaces.py)分别在创建软链接和写入完成状态时注入故障。重试会补齐链接，保留仓库编辑和项目自有项。[清理与替换中断测试](../../tests/test_workspace_skills.py)还会在删链和写入 `.gitignore` 时模拟失败。重试后旧链接应清除，新链接与回执一致。完成后再重连直接使用原快照。
 
 ## 用工作区里的链接判断结果
 
