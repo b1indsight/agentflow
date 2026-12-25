@@ -37,7 +37,7 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 | Worker 已保存终态，控制端尚未收妥 | 原 Worker 重传同一结果。检查是否沿用原分配与结果身份。 |
 | 控制端已经保存结果 | 检查结果应用和远端操作。必要时重放确认，避免再次启动编码。 |
 
-[控制端替换测试](../../tests/test_remote_e2e.py#L845)在准备工作区时断开连接。恢复后原任务只完成一次。判断依据见[恢复期限](../plan/remove-unused-recovery-deadlines.md)。
+[控制端替换测试](../../tests/test_remote_e2e.py)在准备工作区时断开连接。恢复后原任务只完成一次。判断依据见[恢复期限](../plan/remove-unused-recovery-deadlines.md)。
 
 断线后，两边各自掌握一部分证据。新控制端启动时[调用 `recover_abandoned_assignments`](../../app/controler/runtime.py)，[在数据库事务内](../../app/persistence/workers.py)把 worker 标为离线，并为可能已经执行的[作业记录恢复期限](../../app/persistence/workers.py)。工作区绑定没有独立的恢复期限。即使作业超时，[控制端仍保留绑定](../../app/persistence/assignments.py)，直到确认可以安全释放。原 worker 重新注册时，[`WorkerExecution.recovery()`](../../app/worker/execution/lifecycle.py)先收集刚刚结束的执行，再从本地记录生成恢复说明，包括执行器是否还在；[注册消息](../../app/worker/transport/state.py)只带上尚未获确认的记录。断开网络没有删除这些记录。[同一场景的断言](../../tests/test_remote_e2e.py)检查断线时执行器仍活着，重连后原结果获确认，编码调用总数仍是一。
 
@@ -73,7 +73,7 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 - **日志记录启动，但重连时找不到活进程。** 对普通编码 Job，工作端无法交出原执行器，又没有最终结果。控制端[保留这次分配](../../app/controler/workers/callbacks.py)，不会用相同的任务描述启动一个新进程来代替旧的。排查时请保留原日志、工作区和分支，以便核对是否已经产生提交或远端写入。恢复期限告诉控制端什么时候标记问题，不能告诉它磁盘上发生过什么。
 - **控制端已经接收结果，却没有标记应用完成。** 此时检查同一 Job 的远端操作。例如 GitHub 收下了修订评论，连接恰好在回传响应时断开。第一次应用留下状态 `uncertain`；稍后控制端查询原 PR，找到那条评论，补全记录，Job 才变成 `done`。[丢失评论响应的用例](../../tests/test_result_recovery.py)记录到的调用依次是查找、发表评论、再次查找，最终只有一条评论。若一直查不到，又不能证明请求遭到拒绝，重复扫描会保留待处理结果；[三轮扫描的断言](../../tests/test_result_recovery.py)只数到一次发送。
 
-还可以用两个独立信号核对场景一是否真的结束。控制端的 `result_received_at` 说明结果已入库；工作端日志的 `acknowledged` 说明它已收到控制端的业务确认，之后不必再上报这份终态。若数据库已经应用、只是确认没回来，原 worker 可凭相同摘要重放结果。回到[更换控制端的测试末尾](../../tests/test_remote_e2e.py#L845)，核对本地收据的提交 SHA 与交付记录相同，同时观察 `released_at` 仍为空：本轮编码已经结束，Flow 还要保留这个位置接评审后的修改。不要把“释放工作区”当作重连成功的验收条件。
+还可以用两个独立信号核对场景一是否真的结束。控制端的 `result_received_at` 说明结果已入库；工作端日志的 `acknowledged` 说明它已收到控制端的业务确认，之后不必再上报这份终态。若数据库已经应用、只是确认没回来，原 worker 可凭相同摘要重放结果。回到[更换控制端的测试末尾](../../tests/test_remote_e2e.py)，核对本地收据的提交 SHA 与交付记录相同，同时观察 `released_at` 仍为空：本轮编码已经结束，Flow 还要保留这个位置接评审后的修改。不要把“释放工作区”当作重连成功的验收条件。
 
 ### 合并后如何回收工作区
 
@@ -87,7 +87,7 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 
 **再次收到任务时，旧编辑会保留吗？** 可以按接单时的仓库、Flow、位置和代次区分三种情况。
 
-- 同一绑定已经成功初始化。重启后再次领取，分支、基线、已跟踪修改和未跟踪草稿都保留。[完整副本和 worktree 测试](../../tests/test_worker_workspaces.py#L353)分别验证两种目录。
+- 同一绑定已经成功初始化。重启后再次领取，分支、基线、已跟踪修改和未跟踪草稿都保留。[完整副本和 worktree 测试](../../tests/test_worker_workspaces.py)分别验证两种目录。
 - 控制端释放了旧绑定，下一代 INITIAL 领取原位置。Worker 在准备目录时清除旧修改，保留与新基线无冲突的忽略缓存。相邻位置仍可继续执行。[停止与复用测试](../../tests/test_archive_worker_recovery.py)核对原目录和相邻任务。
 - Flow 已移到另一个位置。迟到的 ASK 或 CODING 仍携带原目标，打开失败，agent 不会启动。[迟到任务测试](../../tests/test_worker_executor.py)核对错误、工作区清单和新目录里的草稿。
 
@@ -97,16 +97,16 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 
 **接单时会清理目录吗？** 不会。[工作区管理类](../../app/worker/workspace/workspaces.py) 根据派发的绑定查找已登记的工作区。位置未知、[扩容只登记了 ID](../../tests/test_workspace_provision.py) 或 CODING 请求更高代次时，Worker 会在[写入接单日志前拒绝](../../tests/test_workspace_inventory.py)。即使新一代 INITIAL 已接单，[原库存和目录仍保留](../../tests/test_workspace_inventory.py)。任务启动后，INITIAL 才能在仓库锁内按最新库存确认目标并准备目录。任务只打开一次工作区，哪怕[编码结果校验失败](../../tests/test_worker_executor.py)，附带的差异仍来自原对象。查询失败会省略差异，保留编码结果。
 
-**旧对象还在等锁时发生换代怎么办？** 假设差异查询已打开第 6 代工作区，但第 7 代 INITIAL 先取得仓库锁并完成交接。旧对象拿到锁后会[再次核对绑定](../../app/worker/workspace/workspace.py)，[查询返回 `workspace_unavailable`](../../app/worker/transport/business.py)。旧对象也无法更改新目录的 Git 身份和 Skill 链接。已取出的路径无法自行失效，因此原执行退出检查仍是交接的前提。见[两种目录的交接测试](../../tests/test_worker_workspaces.py)。
+**旧对象还在等锁时发生换代怎么办？** 假设差异查询已打开第 6 代工作区，但第 7 代 INITIAL 先取得仓库锁并完成交接。旧对象拿到锁后会[再次核对绑定](../../app/worker/workspace/workspaces.py)，[查询返回 `workspace_unavailable`](../../app/worker/transport/business.py)。旧对象也无法更改新目录的 Git 身份和 Skill 链接。已取出的路径无法自行失效，因此原执行退出检查仍是交接的前提。见[两种目录的交接测试](../../tests/test_worker_workspaces.py)。
 
-**INITIAL 中断后，从哪里重试？** Worker 在 SQLite 的[工作区记录](../../app/worker/workspace/workspace.py)里保存 `preparing` 和 `baseline`。同代次的 ASK、CODING 和差异查询在准备完成前都拿不到工作区。只有[已获授权的 INITIAL](../../app/worker/workspace/workspaces.py) 能继续准备。初始化权限只在本次调用中生效。若[刷新仓库期间执行授权改变](../../tests/test_worker_workspaces.py)，Worker 会在写入新绑定前终止，保留原绑定和编辑。[同一任务中的嵌套读取和子任务](../../tests/test_worker_workspaces.py) 都不能借用该权限。
+**INITIAL 中断后，从哪里重试？** Worker 在 SQLite 的[工作区记录](../../app/worker/workspace/workspaces.py)里保存 `preparing` 和 `baseline`。同代次的 ASK、CODING 和差异查询在准备完成前都拿不到工作区。只有[已获授权的 INITIAL](../../app/worker/workspace/workspaces.py) 能继续准备。初始化权限只在本次调用中生效。若[刷新仓库期间执行授权改变](../../tests/test_worker_workspaces.py)，Worker 会在写入新绑定前终止，保留原绑定和编辑。[同一任务中的嵌套读取和子任务](../../tests/test_worker_workspaces.py) 都不能借用该权限。
 
 | 重启前最后一次成功写入 | 同一绑定再次执行 INITIAL |
 |---|---|
 | 已标记准备中，基线为空 | 重新清理并对齐仓库。[完整副本与 Git worktree](../../tests/test_worker_workspaces.py) 都会清除上一代的修改并保留无冲突的忽略缓存。若[缓存与目标提交冲突](../../tests/test_worker_workspaces.py)，重试仍会报错。 |
-| 已标记准备中，基线已写入 | [仅重试常驻 Skill 安装](../../tests/test_worker_workspaces.py#L466)，保留已对齐的目录。安装成功后再核对绑定、目录与仓库，清除准备标记并持久化。 |
+| 已标记准备中，基线已写入 | [仅重试常驻 Skill 安装](../../tests/test_worker_workspaces.py)，保留已对齐的目录。安装成功后再核对绑定、目录与仓库，清除准备标记并持久化。 |
 | 没有准备标记，基线存在 | 核对后直接复用。旧版本的此类记录也按已交付处理，无法据此还原当时的安装结果。 |
-| 没有准备标记，基线为空 | [历史非空目录](../../tests/test_worker_workspaces.py#L528) 可能有未交付的编辑，Worker 报错并保留现场。已登记的空目录仍能继续准备。 |
+| 没有准备标记，基线为空 | [历史非空目录](../../tests/test_worker_workspaces.py) 可能有未交付的编辑，Worker 报错并保留现场。已登记的空目录仍能继续准备。 |
 
 `preparing` 只在准备期间写入本地记录，不随库存消息上报。旧版 Worker 会拒绝含此字段的清单。回退版本前，应使用当前版本完成中断的初始化，保留原始记录和目录。
 
@@ -117,7 +117,7 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 3. 使用原身份、凭据和新根目录启动唯一实例。确认工作区标识、代次与原任务一致。目录为空或身份不符时，停止操作并核对备份。
 4. 若旧结果已经生成且原分配仍有效，应看到同一份结果完成确认。保留未提交文件，核对后续修订进入恢复后的目录。[迁移验证](../plan/worker-restart-machine-id-check.md)
 
-核对时可以对照[目录迁移测试](../../tests/test_remote_e2e.py#L717)和[换卷测试](../../tests/test_workspace_inventory.py#L365)。前者模拟确认丢失后恢复原结果，后者改变底层卷并检查执行证据。验收时还要检查未提交文件、会话目录和后续修订实际使用的位置。若需要回退，先停止新实例及其子进程，避免两份副本同时写入。
+核对时可以对照[目录迁移测试](../../tests/test_remote_e2e.py)和[换卷测试](../../tests/test_workspace_inventory.py#L365)。前者模拟确认丢失后恢复原结果，后者改变底层卷并检查执行证据。验收时还要检查未提交文件、会话目录和后续修订实际使用的位置。若需要回退，先停止新实例及其子进程，避免两份副本同时写入。
 
 ## 场景二：准备维护，先停止接新任务
 
@@ -140,7 +140,7 @@ agentflow flow show 42
 
 取消走的是 [`ControlService.cancel` → `finish`](../../app/controler/workflow/service.py)：以当前 Attempt 请求放弃，在[保存结论时登记停止请求](../../app/controler/workflow/service.py)。worker 返回 `ExecutionStopped` 后，[`StopStore.confirm`](../../app/persistence/stops.py#L98)还要在锁内逐项核对请求 ID、当前连接、Job 和分配令牌，首次确认还要匹配工作区代次。[确认测试](../../tests/test_cancel_drain.py)先用旧连接提交回执，得到 `False`；换回当前连接才成功，重复提交同一回执也能得到确认。
 
-若取消发生在授权派发与 Worker 接单之间，Worker 返回 `not_received`，包括首次回答前正常重启的情况。检查控制端只发一次 stop、同一连接可启动另一项任务，见[丢失派发的双端测试](../../tests/test_remote_e2e.py#L262)。
+若取消发生在授权派发与 Worker 接单之间，Worker 返回 `not_received`，包括首次回答前正常重启的情况。检查控制端只发一次 stop、同一连接可启动另一项任务，见[丢失派发的双端测试](../../tests/test_remote_e2e.py)。
 
 [两个工作区的恢复测试](../../tests/test_stop_protocol.py)模拟 Worker 无法读取原进程的启动时间。第一个工作区等待停止确认时，第二个工作区在同一连接上接单并交付。原进程组退出后，Worker 自动返回停止回执。
 

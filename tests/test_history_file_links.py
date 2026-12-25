@@ -244,7 +244,7 @@ async def test_only_message_markdown_destinations_are_registered(worker, tmp_pat
 async def test_codex_relative_file_links_use_session_workspace_on_each_page(worker, tmp_path, monkeypatch):
     managed_seed(tmp_path)
     binding = await acquire(worker.workspaces, 42)
-    cwd = (await worker.workspaces.get(binding)).path
+    cwd = worker.workspaces.get(binding).path
     target = cwd / "local notes.md"
     target.write_text("inside")
     outside = tmp_path / "outside.md"
@@ -441,7 +441,7 @@ async def test_uploaded_history_and_refresh_use_real_registered_files(
         await wait_until(lambda: store.flows.get_flow(flow.id).state.value == "review"
                          and worker.executions[flow.id].state.load().acknowledged)
         binding = worker.executions[flow.id].state.load().workspace
-        path = (await worker.workspaces.get(binding)).path / "report.md"
+        path = worker.workspaces.get(binding).path / "report.md"
         path.write_text("# 报告\n\n内容 100%\n")
         await import_attempt(worker, source, flow.required_attempt_id, binding=binding)
         publish = worker.publish_files
@@ -483,7 +483,7 @@ async def test_absolute_checkout_link_requires_original_session(worker, tmp_path
     # Absolute links in a transcript must not expose another managed checkout.
     managed_seed(tmp_path)
     binding = await acquire(worker.workspaces, 42)
-    cwd = (await worker.workspaces.get(binding)).path
+    cwd = worker.workspaces.get(binding).path
     other = tmp_path / "other"
     other.mkdir()
     for directory in (cwd, other):

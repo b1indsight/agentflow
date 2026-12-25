@@ -133,10 +133,10 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         # A new Attempt must be forkable without reopening the source checkout.
         get_workspace = worker.workspaces.get
 
-        async def only_new_workspace(binding, **kwargs):
+        def only_new_workspace(binding):
             if binding.flow_id == source.id:
                 raise OSError("source checkout unavailable")
-            return await get_workspace(binding, **kwargs)
+            return get_workspace(binding)
 
         with monkeypatch.context() as patch:
             patch.setattr(worker.workspaces, "get", only_new_workspace)

@@ -28,6 +28,7 @@ from app.contracts.conversation import (
     SessionId,
 )
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
+from app.contracts.turn_content import add_backend_instructions
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.agents.amp.history import MAX_RECOVERY, AmpTranscript, Capture
 from app.worker.agents.base import (
@@ -51,7 +52,6 @@ from app.worker.workspace.credentials import (
     write_images,
 )
 from app.worker.workspace.git_identity import disables_amp_coauthor
-from app.worker.workspace.prompts import add_backend_instructions
 
 _SESSION_ID = TypeAdapter(SessionId)
 AMP_BIN = "amp"
@@ -198,7 +198,7 @@ class AmpCodingAgent(CliCodingAgent):
             return await super().register_file(source, files, session_id=session_id)
         try:
             attachment = AmpAttachment(url=source)
-            return await files.register(attachment.model_dump(mode="json"), self.backend)
+            return await files.register_console(attachment.model_dump(mode="json"), self.backend)
         except ValidationError:
             raise FileFailure("file_unreadable") from None
 

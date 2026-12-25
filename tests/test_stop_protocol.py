@@ -492,7 +492,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
                             worker.result()
                         await asyncio.sleep(0.01)
                     binding = session.load().workspace
-                    path = (await pool.get(binding)).path
+                    path = pool.get(binding).path
                     allocations.append((binding, path.stat().st_ino))
                     service.cancel(flow)
                     while not session.load().acknowledged:
@@ -511,7 +511,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
             assert reused.stat().st_ino == allocations[0][1] == allocations[1][1]
             assert (root / "repos/owner/repo/README.md").read_text() == "base\n"
             if unrelated is not None:
-                assert (await pool.get(unrelated)).path == other_path
+                assert pool.get(unrelated).path == other_path
     finally:
         await asyncio.gather(*(execution.shutdown() for execution in client.executions.values()))
 
@@ -744,7 +744,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
         assert successor_dispatched.is_set()
         assert store.stops.pending_for_worker("worker-1") == []
         manifest = manifest_json(pool)
-        writer = (await pool.get(next_state.load().workspace)).path / "writer"
+        writer = (pool.get(next_state.load().workspace)).path / "writer"
         assert writer.read_text() == str(flows[1].id)
         assert store.flows.get_flow(flows[0].id).state is FlowState.ARCHIVED
     try:

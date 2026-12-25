@@ -133,7 +133,7 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
                               workspaces=pool)
 
     # Even a failed turn should display the diff from the checkout it ran in.
-    lookup = AsyncMock(wraps=pool.get)
+    lookup = Mock(wraps=pool.get)
     monkeypatch.setattr(pool, "get", lookup)
     result = await executor.execute(
         execution_rpc.CodingTask(
@@ -148,7 +148,7 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
 
     assert isinstance(result, execution_rpc.CodingResult)
     assert result.exit_code == 65
-    lookup.assert_awaited_once_with(journal.load().workspace)
+    lookup.assert_called_once_with(journal.load().workspace)
     assert result.workspace_diff is not None
     assert result.failure_stage == "result"
     assert result.failure_detail == "invalid coding output"
@@ -606,7 +606,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     )
     assert isinstance(result, execution_rpc.CodingResult)
     assert len(agent.started) == len(agent.resumed) == 1
-    assert agent.started[0][1] == (await pool.get(journal.load().workspace)).path
+    assert agent.started[0][1] == (pool.get(journal.load().workspace)).path
     guidance, separator, task = agent.started[0][0].partition("\n\n# Task\n")
     assert guidance.startswith("# VCS guidance\n")
     assert "flow/issue-8" in guidance and ".github/workflows/" in guidance
@@ -651,7 +651,7 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     result = await executor.execute(received.task, assignment_secret(), tool_caller=RecordingToolCaller())
     journal.complete(result)
     binding = journal.load().workspace
-    repo = (await pool.get(binding)).path
+    repo = pool.get(binding).path
     before = manifest_json(pool)
     owner = WorkerExecution(worker_id="worker-1", executor=executor, state=journal)
     fence = StopFence(request_id="stop", flow_id=received.flow_id, job_id=received.job_id,
@@ -660,13 +660,13 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     assert journal.load().stopped == receipt
     owner.on_stop_accepted(fence)
     assert manifest_json(pool) == before
-    assert (await pool.get(binding)).path == repo
+    assert pool.get(binding).path == repo
     assert (repo / "README.md").read_text() == "stopped tracked edit"
     assert (repo / "untracked").read_text() == "stopped untracked edit"
 
     newer = binding.model_copy(update={"generation": binding.generation + 1})
     assert (await prepare_workspace(pool, newer)).path == repo
-    assert (await pool.get(newer)).path == repo
+    assert pool.get(newer).path == repo
     assert (repo / "README.md").read_text() == "base\n"
     assert not (repo / "untracked").exists()
 
@@ -702,7 +702,7 @@ async def test_late_job_cannot_follow_flow_to_another_checkout(tmp_path, initial
 async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits(tmp_path, initial_workspace):
     journal, pool = initial_workspace
     binding = journal.workspace_target(journal.assignment)
-    repo = (await pool.get(binding)).path
+    repo = pool.get(binding).path
 
     # 1. Existing-branch Ask with no optional skills short-circuits with zero agent calls.
     idle_agent = RecordingAgent()

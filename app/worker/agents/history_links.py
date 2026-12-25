@@ -21,10 +21,10 @@ from pydantic_core import to_json
 
 from app.contracts.conversation import Attachment, HistoryItem, HistoryPage
 from app.contracts.files import FileFailure
+from app.contracts.turn_content import revision_markdown_parts
 from app.worker.agents.amp import AmpAttachment
 from app.worker.agents.history_file import MAX_LOCAL_FILES, LocalFileItem
 from app.worker.transfer import InlineMedia
-from app.worker.workspace.prompts import revision_markdown_parts
 
 MAX_LINKED_PAGE_BYTES = 256 * 1024
 _LOCAL_REF = re.compile(r"attachment:[0-9]+")

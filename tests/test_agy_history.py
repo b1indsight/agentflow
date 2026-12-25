@@ -203,7 +203,7 @@ async def test_register_and_read_links_from_primary_workspace(tmp_path, monkeypa
     files = worker.files
     agent = worker._agents["agy"]
     relative = await agent.register_file(Path("report"), files, session_id=SESSION)
-    assert await files.register(checkout / "report", "agy") == relative
+    assert await files.register_console(checkout / "report", "agy") == relative
     owner, _ = files._lookup(relative)
     assert owner == "agy" and await WorkerRuntime(worker_settings(tmp_path)).files.read(relative) == b"report"
     with pytest.raises(FileFailure):

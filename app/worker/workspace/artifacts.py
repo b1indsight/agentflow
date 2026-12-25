@@ -3,7 +3,6 @@
 import os
 import stat
 import time
-from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -11,8 +10,8 @@ from loguru import logger
 
 from app.domain.models import WorkspaceBinding
 from app.worker.state.database import KeyValue, transaction
+from app.worker.workspace.filesystem import DirectoryChanged, open_directory
 
-_DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _PROTECTED = {".git", ".jj", "received", ".venv", "node_modules", "fixtures", "snapshots"}
 _OUTPUTS = {"__pycache__", "test-results", "build", "dist", "target"}
 
@@ -104,19 +103,10 @@ def remove(directory: Path, identity: tuple[int, int], item: Artifact) -> int:
     """Unlink only inspected inodes, never recursively remove a directory."""
     freed = 0
     try:
-        with ExitStack() as stack:
-            fd = os.open(directory, _DIRECTORY)
-            stack.callback(os.close, fd)
-            current = os.fstat(fd)
-            if (current.st_dev, current.st_ino) != identity:
-                return 0
-            parent = fd
-            for part in item.directory.parts:
-                parent = fd
-                fd = os.open(part, _DIRECTORY, dir_fd=fd)
-                stack.callback(os.close, fd)
-                if os.fstat(fd).st_dev != current.st_dev:
-                    return 0
+        with (
+            open_directory(directory, directory / item.directory.parent, identity=identity, same_device=True) as parent,
+            open_directory(parent, Path(item.directory.name), same_device=True) as fd,
+        ):
             if item.whole and set(os.listdir(fd)) != item.files.keys():
                 return 0
             for name, expected in item.files.items():
@@ -129,6 +119,8 @@ def remove(directory: Path, identity: tuple[int, int], item: Artifact) -> int:
                 freed += info.st_size
             if item.whole:
                 os.rmdir(item.directory.name, dir_fd=parent)
+    except DirectoryChanged:
+        return 0
     except OSError:
         if not freed:
             raise

@@ -68,7 +68,6 @@ from app.contracts.protocol.tools import (
     ShareFile,
     ShareFileCall,
     ShareFileResult,
-    ShareOutcome,
 )
 from app.contracts.protocol.workspace import RenewPushCredential, RenewPushCredentialResult
 from app.contracts.validation import parse_server_input
@@ -625,19 +624,17 @@ class WorkerRuntime:
             raise WorkerProtocolError("inactive coding assignment")
         access = WorkspaceAccess(assignment.binding, assignment.task.attempt_id, lambda: execution.lease() is assignment)
 
-        async def authorize(request: ShareFile) -> ShareOutcome:
-            call = ShareFileCall(**call_header(), arguments=identity, method="flow.share_file", query=request)
-            shared = await self._flow_request(call, ShareFileResult)
-            assert shared.outcome is not None
-            return shared.outcome
-
         try:
             if isinstance(query, ShareFile):
-                outcome = await self.files.share(access, query, authorize)
-                return outcome.model_dump(exclude_none=True)
+                if not access.active():
+                    raise FileFailure("file_not_found")
+                share = ShareFileCall(**call_header(), arguments=identity, method="flow.share_file", query=query)
+                shared = await self._flow_request(share, ShareFileResult)
+                assert shared.outcome is not None
+                return shared.outcome.model_dump(exclude_none=True)
             if isinstance(query, RegisterFile):
                 async with self._registration() as connection:
-                    handle = await self.files.register(query.path, access)
+                    handle = await self.files.register_workspace(query.path, access)
                     register = RegisterFileCall(**call_header(), arguments=identity, method="flow.register_file",
                                                 file_id=handle)
                     result = await self._request_server(register, RegisterFileResult, timeout=10, registration=connection)

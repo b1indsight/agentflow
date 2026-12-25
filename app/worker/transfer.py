@@ -9,8 +9,7 @@ import os
 import re
 import sqlite3
 import stat
-from collections.abc import Awaitable, Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from threading import Lock
@@ -19,12 +18,12 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, JsonValue, TypeAdapter, ValidationError
 
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
-from app.contracts.protocol.tools import ShareFile, ShareOutcome
 from app.domain.models import WorkspaceBinding
 from app.worker.errors import VcsVerificationError
 from app.worker.permissions import PathRule, RestrictedFileSystem, resolve_file_access
 from app.worker.state.database import transaction
 from app.worker.workspace.artifacts import record_access
+from app.worker.workspace.filesystem import open_directory
 from app.worker.workspace.workspaces import RepositoryWorkspaces
 
 _FILE_SOURCE = TypeAdapter(dict[str, JsonValue])
@@ -79,46 +78,21 @@ def _read_descriptor(
         return identity, content
 
 
-_DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
-
-
 class RegisteredFile(BaseModel):
+    model_config = ConfigDict(extra="ignore")  # Older snapshots included size_bytes.
+
     binding: WorkspaceBinding
     attempt_id: int
     file: LocalFile
-    size_bytes: int | None = None
 
 
 def _read_workspace(root: int, path: Path, expected: LocalFile | None = None) -> tuple[LocalFile, bytes]:
     if (path.is_absolute() or not path.parts
             or any(part.casefold() in {"..", ".git", ".jj"} for part in path.parts)):
         raise FileFailure("file_unreadable")
-    with ExitStack() as stack:
-        directory = root
-        for part in path.parts[:-1]:
-            directory = os.open(part, _DIRECTORY, dir_fd=directory)
-            stack.callback(os.close, directory)
+    with open_directory(root, path.parent) as directory:
         fd = os.open(path.name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=directory)
         return _read_descriptor(fd, path, expected)
-
-
-@contextmanager
-def open_directory(root: Path, path: Path, *, create: bool = False) -> Iterator[int]:
-    """Anchor each private directory lookup to the previous open descriptor."""
-    with ExitStack() as stack:
-        fd = os.open(root, _DIRECTORY)
-        stack.callback(os.close, fd)
-        for name in path.relative_to(root).parts:
-            if name == "..":
-                raise ValueError("invalid directory")
-            if create:
-                try:
-                    os.mkdir(name, 0o700, dir_fd=fd)
-                except FileExistsError:
-                    pass
-            fd = os.open(name, _DIRECTORY, dir_fd=fd)
-            stack.callback(os.close, fd)
-        yield fd
 
 
 def _require_access(directory: Path, path: Path, *, write: bool = False) -> None:
@@ -236,21 +210,17 @@ class WorkerFileService:
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             raise FileFailure("file_unreadable") from None
 
-    async def register(
-        self, source: Path | dict[str, JsonValue] | str, owner: str | WorkspaceAccess,
-    ) -> str:
-        """Return a local handle. Workspace sources always use the bound directory."""
-        if isinstance(owner, WorkspaceAccess):
-            if not isinstance(source, str):
-                raise FileFailure("file_unreadable")
-            return await _operate(
-                self._workspaces(), owner.binding,
-                lambda root, directory: self._register_workspace(root, directory, owner, source),
-                active=owner.active,
-            )
-        if isinstance(source, str):
-            raise FileFailure("file_unreadable")
-        return await asyncio.to_thread(self._register_console, source, owner)
+    async def register_workspace(self, source: str, access: WorkspaceAccess) -> str:
+        """Resolve only within the active assignment's bound directory."""
+        return await _operate(
+            self._workspaces(), access.binding,
+            lambda root, directory: self._register_workspace(root, directory, access, source),
+            active=access.active,
+        )
+
+    async def register_console(self, source: Path | dict[str, JsonValue], backend: str) -> str:
+        """Register a console attachment by backend."""
+        return await asyncio.to_thread(self._register_console, source, backend)
 
     def _folder(self, kind: str, binding: WorkspaceBinding, attempt: int) -> Path:
         return self._root / "files" / kind / str(binding.flow_id) / str(attempt)
@@ -270,7 +240,7 @@ class WorkerFileService:
                     raise FileFailure("file_not_found")
                 identity = LocalFile(path=path, device=metadata.st_dev, inode=metadata.st_ino)
                 record = RegisteredFile(binding=access.binding, attempt_id=access.attempt_id,
-                                        file=identity, size_bytes=len(content))
+                                        file=identity)
                 return self._register_source(kind, record.model_dump(mode="json"), handle=path.name), path
             except (OSError, FileFailure):
                 os.unlink(path.name, dir_fd=fd)
@@ -437,11 +407,3 @@ class WorkerFileService:
             lambda root, directory: self._publish(access, "received", content), active=access.active,
         )
         return {"path": str(path), "size_bytes": len(content)}
-
-    async def share(
-        self, access: WorkspaceAccess, query: ShareFile, authorize: Callable[[ShareFile], Awaitable[ShareOutcome]],
-    ) -> ShareOutcome:
-        """Only the Controller can grant or revoke access to an existing reference."""
-        if not access.active():
-            raise FileFailure("file_not_found")
-        return await authorize(query)

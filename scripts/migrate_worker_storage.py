@@ -32,8 +32,7 @@ from app.worker.workspace.skill import (
     version_key,
 )
 from app.worker.workspace.vcs import VcsVerificationError
-from app.worker.workspace.workspace import Workspace
-from app.worker.workspace.workspaces import RepositoryWorkspaces
+from app.worker.workspace.workspaces import RepositoryWorkspaces, Workspace
 
 
 class _LegacyManifest(BaseModel, extra="forbid"):

@@ -461,7 +461,7 @@ async def test_revision_verifies_real_git_delivery(revision_workspace, behavior,
     # A successful process can leave unpushed or dirty work; neither closes review feedback.
     root, repo, task, secret, pool = revision_workspace
     binding = ExecutionState(root, task.flow_id).load().workspace
-    assert (await pool.get(binding)).path == repo
+    assert pool.get(binding).path == repo
     before = manifest_json(pool)
     probe = AsyncMock(wraps=vcs.merge_conflict)
     monkeypatch.setattr(vcs, "merge_conflict", probe)

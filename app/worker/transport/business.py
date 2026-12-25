@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import base64
-import subprocess
 from collections.abc import Callable, Coroutine
 from functools import partial
 from typing import TYPE_CHECKING, Any
@@ -89,11 +88,11 @@ class WorkerBusinessCallbacks:
 
     async def _read_workspace_diff(self, call: WorkspaceDiffQuery) -> WorkspaceDiffResult:
         try:
-            workspace = await self.runtime.workspaces.get(call.binding)
+            workspace = self.runtime.workspaces.get(call.binding)
             counts, patch = await workspace.diff(previous=call.previous)
             return WorkspaceDiffResult(**result_header(call.message_id), method=call.method,
                                        counts=counts, patch=bytes(patch))
-        except (OSError, VcsVerificationError, subprocess.CalledProcessError):
+        except (OSError, VcsVerificationError):
             # Ownership and filesystem failures are local to this read.
             pass
         return WorkspaceDiffResult(**result_header(call.message_id), method=call.method, error="workspace_unavailable")

@@ -377,7 +377,7 @@ async def test_history_saved_before_turn_end_and_published_explicitly(server, se
         publish = AsyncMock(wraps=worker.publish_files)
         monkeypatch.setattr(worker, "publish_files", publish)
         binding = await acquire(worker.workspaces, 42)
-        workspace = (await worker.workspaces.get(binding)).path
+        workspace = worker.workspaces.get(binding).path
         report = workspace / "out/report.txt"
         report.parent.mkdir(parents=True)
         report.write_bytes(b"v1")

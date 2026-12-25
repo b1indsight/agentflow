@@ -6,18 +6,17 @@ from app.domain.models import PushCapability, WorkspaceBinding
 from app.worker.state.database import SLOTS, WORKER_ID, KeyValue, transaction
 from app.worker.state.execution import ExecutionState
 from app.worker.workspace.skill import SkillService
-from app.worker.workspace.workspace import Workspace
-from app.worker.workspace.workspaces import RepositoryWorkspaces
+from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceCheckout
 
 
 async def prepare_workspace(
     pool: RepositoryWorkspaces, binding: WorkspaceBinding, *,
     base_branch: str = "main", remote: str = "origin", push_token: PushCapability | None = None,
     skills: SkillService | None = None,
-) -> Workspace:
+) -> WorkspaceCheckout:
     """Run the manager lookup with an INITIAL task's authority."""
-    return await pool.get(
-        binding, initial_target=lambda: binding, base_branch=base_branch, remote=remote,
+    return await pool.prepare(
+        binding, current_target=lambda: binding, base_branch=base_branch, remote=remote,
         push_token=push_token, skills=skills or SkillService.for_pool(pool),
     )
 
