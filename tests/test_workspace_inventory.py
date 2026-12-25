@@ -3,11 +3,13 @@
 import asyncio
 import json
 import shutil
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from psycopg.types.json import Jsonb
 from pydantic import SecretStr
 
+from app.communication.dispatch import Dispatcher
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopFence
 from app.controler.workflow.job_scheduling import JobSchedulingService
@@ -21,6 +23,8 @@ from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import INFERENCE, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.transport.business import WorkerBusinessCallbacks
+from app.worker.transport.state import WorkerStateCallbacks
 from app.worker.workspace.credentials import push_redactions
 from app.worker.workspace.vcs import VcsOutcome, VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceBinding
@@ -294,20 +298,30 @@ async def test_shared_executor_isolates_concurrent_assignments(tmp_path, monkeyp
         assert calls == {targets[0].workspace: ("amp", "model-1", "effort-1", (image,)),
                          targets[1].workspace: ("codex", "model-2", "effort-2", ())}
         assert runtime.coding_agent.backend == "amp"
-        # The same MCP call ID may be active in two independent sessions.
+        session = Mock(epoch="epoch-1", closed=False, send=AsyncMock(return_value=True))
+        callbacks = WorkerBusinessCallbacks(runtime=runtime, session=session, ready=lambda: True)
+        routes = Dispatcher()
+        WorkerStateCallbacks(worker_id=runtime.worker_id, runtime=runtime, session=session,
+                             on_ready=Mock(), inference=None, inference_callbacks=Mock()).bind(routes)
+        callbacks.bind(routes)
+        routes.freeze()
         outcome = VcsOutcome(backend=models.VcsKind.GIT, branch="test", commit_sha="abc", remote_sha="abc")
-        async with managed_tasks(*(
-            owner.call_tool("flow.open_pr", {}, call_id="same", vcs_outcome=outcome) for owner in owners
+        async with asyncio.timeout(5), managed_tasks(*(
+            owner.call_tool("flow.open_pr", {}, call_id=f"call-{job}", vcs_outcome=outcome)
+            for job, owner in enumerate(owners, 1)
         )) as calls_in_flight:
-            async with asyncio.timeout(2):
-                while any(owner.pending_tool_call() is None for owner in owners):
-                    await runtime.wait_changed()
-            for index in (1, 0):
-                call = owners[index].pending_tool_call()
-                receipt = PreparedDelivery(head_sha="abc", delivery_version=index + 1)
-                reply = tool_response_message(call.request, receipt).payload[0]
-                owners[index].finish_tool_call(call, reply)
-                assert await calls_in_flight[index] == receipt
+            while any(owner.pending_tool_call() is None for owner in owners):
+                await runtime.wait_changed()
+            await callbacks.prepare()
+            requests = [sent.args[0].payload[0] for sent in session.send.await_args_list]
+            assert [request.arguments.job_id for request in requests] == [1, 2]
+            for request in reversed(requests):
+                job = request.arguments.job_id
+                receipt = PreparedDelivery(head_sha="abc", delivery_version=job)
+                await routes.route(tool_response_message(request, receipt)).run()
+                assert await calls_in_flight[job - 1] == receipt
+                if job == 2:
+                    assert not calls_in_flight[0].done()
     finally:
         finish.set()
         async with asyncio.timeout(5):

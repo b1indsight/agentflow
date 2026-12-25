@@ -23,6 +23,7 @@ from app.worker.state.database import (
     KeyValue,
     save_execution,
     transaction,
+    validate_worker_id,
 )
 from app.worker.state.inventory import Workspace, decode_inference, index_workspaces
 from app.worker.state.legacy import normalize_execution, normalize_slot, workspace_name
@@ -89,7 +90,7 @@ def _import_kv(db: sqlite3.Connection, root: Path) -> None:
     values: dict[str, str] = {}
     worker_id = _read_file(root / ".worker-id")
     if worker_id is not None:
-        values[WORKER_ID] = worker_id.strip()
+        values[WORKER_ID] = validate_worker_id(worker_id.strip())
     raw = _read_file(root / "workspace-pool.json")
     if raw is not None:
         stat = root.stat()
@@ -105,7 +106,7 @@ def _import_kv(db: sqlite3.Connection, root: Path) -> None:
             raise VcsVerificationError("workspace", "workspace manifest belongs to another root")
         if WORKER_ID in values and values[WORKER_ID] != manifest.worker_id:
             raise VcsVerificationError("workspace", "workspace manifest belongs to another worker")
-        values[WORKER_ID] = manifest.worker_id
+        values[WORKER_ID] = validate_worker_id(manifest.worker_id)
         values[POOL_ROOT] = json.dumps(manifest.root_identity)
         for workspace in index_workspaces(inference_id, manifest.slots).values():
             values[SLOTS + workspace.id] = workspace.model_dump_json()

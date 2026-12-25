@@ -9,13 +9,42 @@ import pytest
 from app.contracts.protocol.execution import HistoricalArchiveResult, Succeeded, terminal_digest
 from app.worker.errors import VcsVerificationError
 from app.worker.runtime import WorkerRootLock
-from app.worker.state.database import ExecutionStateError, KeyValue, transaction
+from app.worker.state.database import ExecutionStateError, KeyValue, load_execution, transaction
 from app.worker.state.execution import ExecutionState
 from app.worker.state.record import AgentInvocationRecord
 from app.worker.transfer import WorkerFileService
 from scripts.migrate_worker_storage import migrate
 from tests.wire import assignment_args
 from tests.worker_storage import legacy_executions, prepare_workspace
+
+
+@pytest.mark.parametrize("worker_id", ["", " \t\n"])
+@pytest.mark.parametrize("source", [".worker-id", "workspace-pool.json"])
+def test_blank_import_identity_allows_retry(tmp_path: Path, source: str, worker_id: str) -> None:
+    stat = tmp_path.stat()
+
+    def write_identity(value: str) -> None:
+        (tmp_path / source).write_text(value if source == ".worker-id" else json.dumps({
+            "worker_id": value, "root_identity": [str(tmp_path.resolve()), stat.st_dev, stat.st_ino],
+        }))
+
+    write_identity(worker_id)
+    with pytest.raises(VcsVerificationError, match="empty worker identity"):
+        migrate(tmp_path)
+    assert not (tmp_path / "worker.sqlite3").exists()
+    write_identity("worker")
+    migrate(tmp_path)
+    assert KeyValue(tmp_path, "worker/id").get() == "worker"
+
+
+def test_editing_invocations_does_not_mutate_validated_snapshot(tmp_path: Path) -> None:
+    state = ExecutionState(tmp_path, 3)
+    snapshot = state.record_received(assignment_args())
+    with transaction(tmp_path, write=True) as db:
+        current = load_execution(db, 3, snapshot)
+        assert current is not None
+        current.invocations.append(AgentInvocationRecord(mode="start", session_id="s", exit_code=0))
+        assert current != snapshot and not snapshot.invocations
 
 
 def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path) -> None:
@@ -336,9 +365,11 @@ def test_upgrade_ask_only_v6_creates_history_tables(tmp_path):
         assert not db.execute("SELECT * FROM history_attachments").fetchall()
 
 
-def test_v7_drops_session_lookup_without_removing_attempt_history_or_vcs(tmp_path):
+@pytest.mark.parametrize("has_index", [False, True])
+def test_v7_drops_session_lookup_without_removing_attempt_history_or_vcs(tmp_path, has_index):
     with transaction(tmp_path, write=True) as db:
-        db.execute("DROP INDEX history_items_attempt_seq")
+        if not has_index:
+            db.execute("DROP INDEX history_items_attempt_seq")
         db.execute("CREATE VIEW session_items AS SELECT * FROM history_items")
         db.execute("CREATE INDEX history_sessions ON kv(value) WHERE key GLOB 'attempt/*'")
         db.execute("INSERT INTO kv VALUES ('attempt/[42,1]','sid'),('history/recorded/sid','1'),('attempt/1/vcs','git')")

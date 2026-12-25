@@ -85,7 +85,7 @@ def load_execution(
     # Reuse a decoded snapshot only when all persisted evidence still matches.
     if row is None or dict(row) != _execution_values(snapshot):
         raise ExecutionStateError("execution journal changed during transition")
-    return snapshot.model_copy()
+    return snapshot.model_copy(deep=True)
 
 
 def _create_tables(db: sqlite3.Connection) -> None:
@@ -132,7 +132,7 @@ def _create_history(db: sqlite3.Connection) -> None:
         position INTEGER NOT NULL, name TEXT NOT NULL, media_type TEXT NOT NULL, handle TEXT NOT NULL, link TEXT NOT NULL,
         PRIMARY KEY(flow_id, attempt_id, seq, position),
         FOREIGN KEY(flow_id, attempt_id, seq) REFERENCES history_items ON DELETE CASCADE)""")
-    db.execute("CREATE INDEX history_items_attempt_seq ON history_items(attempt_id,seq)")
+    db.execute("CREATE INDEX IF NOT EXISTS history_items_attempt_seq ON history_items(attempt_id,seq)")
 
 
 def _upgrade_execution_storage(db: sqlite3.Connection) -> None:
@@ -161,13 +161,19 @@ def _upgrade_execution_storage(db: sqlite3.Connection) -> None:
 _ROOT_IDENTITY = TypeAdapter(tuple[str, int, int])
 
 
+def validate_worker_id(value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise VcsVerificationError("workspace", "empty worker identity")
+    return value
+
+
 def read_inventory(
     rows: dict[str, str], owner: sqlite3.Row | None,
 ) -> tuple[tuple[str, bool] | None, dict[str, Workspace]]:
     """Consume the full workspace manifest using the same checks at upgrade and startup."""
     try:
-        if owner is not None and (not isinstance(owner[0], str) or not owner[0].strip()):
-            raise ValueError("empty worker identity")
+        if owner is not None:
+            validate_worker_id(owner[0])
         if not rows:
             return None, {}
         if owner is None:

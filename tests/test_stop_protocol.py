@@ -263,7 +263,14 @@ async def test_result_ack_during_another_jobs_stop_send_preserves_both_routes(tm
             **call_header(execution_rpc.stop_call_id(fences[job])), method="worker.stop", arguments=fences[job],
         ))).run()
 
-    await asyncio.gather(*(job.stop[1] for job in callbacks._jobs.values()))
+    observers = [job.stop[1] for job in callbacks._jobs.values()]
+    try:
+        async with asyncio.timeout(5):
+            await asyncio.gather(*observers)
+    finally:
+        for observer in observers:
+            observer.cancel()
+        await asyncio.gather(*observers, return_exceptions=True)
     await callbacks.flush_execution()
     assert list(stops) == [1, 2]
     for job in (2, 1):
