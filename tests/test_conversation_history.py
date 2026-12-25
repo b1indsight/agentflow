@@ -596,6 +596,13 @@ def test_rollout_reader_capacity_is_local_and_released_after_failure(tmp_path, m
     # Recovery and usage share this limit, even if an async caller stopped waiting.
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     first, other = CodexRollouts(), CodexRollouts()
+    # A metadata mismatch fails after usage has acquired its permit.
+    path = rollout(tmp_path, [], metadata_id=OTHER)
+    with first.reads.reader():
+        with pytest.raises(ConversationFailure, match="history_unreadable"):
+            codex_history.read_usage(first, SESSION)
+        path.unlink()
+        assert codex_history.read_usage(first, SESSION) is None
     with first.reads.reader(), first.reads.reader():
         assert codex_history.read_usage(other, SESSION) is None
         with pytest.raises(ConversationFailure, match="query_busy"):

@@ -1,9 +1,11 @@
 import asyncio
 import json
 import os
+import signal
 import sys
 import textwrap
 from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Literal
 
@@ -127,14 +129,25 @@ async def test_successful_launcher_reaps_background_group(cli, tmp_path):
         pathlib.Path({str(pidfile)!r}).write_text(str(child.pid))
         print('{{"models": []}}')
     """)
-    assert await CodexAgent().discover_models() == []
-    async with asyncio.timeout(3):
-        while True:
-            try:
-                os.kill(int(pidfile.read_text()), 0)
-            except ProcessLookupError:
-                break
-            await asyncio.sleep(0.01)
+    stopped = False
+    try:
+        assert await CodexAgent().discover_models() == []
+        child = int(pidfile.read_text())
+        async with asyncio.timeout(3):
+            while not stopped:
+                # The fixture replaces PATH, and PID 1 may leave an exited child unreaped.
+                ps = await asyncio.create_subprocess_exec(
+                    "ps", "-o", "stat=", "-p", str(child), env={"PATH": os.defpath},
+                    stdout=asyncio.subprocess.PIPE,
+                )
+                state, _ = await ps.communicate()
+                stopped = not state.strip() or state.strip().startswith(b"Z")
+                if not stopped:
+                    await asyncio.sleep(0.01)
+    finally:
+        if not stopped:
+            with suppress(FileNotFoundError, ProcessLookupError):
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
 
 
 async def test_agy_catalog_groups_available_variants_and_keeps_fixed_models(cli):

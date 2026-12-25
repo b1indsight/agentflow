@@ -116,7 +116,7 @@ def _outcome(process: AmpProcessResult, expected: str | None, timeout: float) ->
         if not isinstance(answer, str):
             raise TypeError("Amp success has no final answer")
         return CodingExecutionResult(session_id=session_id, last_message=answer, exit_code=0)
-    except (ValueError, TypeError, ValidationError, UnicodeDecodeError) as error:
+    except (ValueError, TypeError, ValidationError, UnicodeDecodeError, RecursionError) as error:
         # Do not expose validation inputs or raw JSON: they may contain thinking or credentials.
         if process.timed_out:
             return CliCodingAgent.idle_timeout("Amp", session_id, timeout)
@@ -335,19 +335,21 @@ class AmpCodingAgent(CliCodingAgent):
                 process = await AmpCodingAgent.run_process(args, cwd=cwd, env=environment, input_text=prompt,
                                                            timeout=self.timeout, timeout_kind="idle",
                                                            observe_stdout=observe)
-                result = _outcome(process, session_id, self.timeout)
-                if capture:
-                    capture.feed(b"\n")
-                complete = result.exit_code == 0
             except asyncio.CancelledError:
                 if session_id is None:
                     await _archive_initialized(init)
                 raise
+            else:
+                # Only the init line is needed for cleanup, even if later events are malformed.
+                if not persistent and (process.timed_out or process.overflow or process.exit_code):
+                    await _archive_initialized(process.stdout)
+                result = _outcome(process, session_id, self.timeout)
+                if capture:
+                    capture.feed(b"\n")
+                complete = result.exit_code == 0
             finally:
                 if capture:
                     capture.close(complete)
-            if not persistent and (process.timed_out or process.overflow or process.exit_code):
-                await _archive_initialized(process.stdout)
             return redact_execution_result(result, secrets)
 
 

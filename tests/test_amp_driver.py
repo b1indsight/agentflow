@@ -7,6 +7,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import SecretStr
@@ -468,3 +469,30 @@ async def test_archive_split_init_once(monkeypatch, tmp_path, resume, persistent
     else:
         assert (await call).exit_code == 1
     assert archived == expected
+    checkpoint = tmp_path / "history" / f"{THREAD}.json"
+    if persistent:
+        assert json.loads(checkpoint.read_bytes())["complete"] is False
+    else:
+        assert not checkpoint.exists()
+
+
+@pytest.mark.parametrize(("exit_code", "timed_out", "overflow", "kind", "detail"), [
+    (1, False, False, None, "invalid Amp event stream"),
+    (0, True, False, "timeout", "Amp: no new stdout/stderr for 10s; execution timed out"),
+    (0, False, True, "output_limit", "Amp execution output exceeded byte limit"),
+])
+async def test_deep_event_preserves_failure_and_archives_thread(
+    monkeypatch, tmp_path, exit_code, timed_out, overflow, kind, detail,
+):
+    # An oversized nesting depth can break JSON decoding after a valid thread was created.
+    depth = 50_000
+    stdout = stream().splitlines()[0] + b"\n" + b"[" * depth + b"]" * depth
+    process = AmpProcessResult(stdout, b"", exit_code, timed_out=timed_out, overflow=overflow)
+    archive = AsyncMock(return_value=True)
+    monkeypatch.setattr(AmpCodingAgent, "run_process", AsyncMock(return_value=process))
+    monkeypatch.setattr(AmpCodingAgent, "archive_thread", archive)
+
+    result = await AmpCodingAgent(trusted_host=True, timeout=10).start("start", tmp_path)
+    assert result.session_id == THREAD and result.exit_code == (124 if timed_out else 1)
+    assert (result.failure_kind, result.failure_detail) == (kind, detail)
+    archive.assert_awaited_once_with(THREAD)
