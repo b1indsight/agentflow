@@ -161,9 +161,10 @@ uv run pytest -q -rs tests/test_conversation_proxy.py tests/test_conversation_e2
 
 ## 核对 Worker 留存的 Codex 历史
 
-1. 在执行结束前调用 `worker.history_store.export_jsonl(attempt_id, limit=10)`，确认报告链接保存为本地引用。调用 `await writer.register_files(report)` 后，把句柄传给 `await worker.publish_files(handle)`，确认返回的链接可下载。[实时记录与下载演练](../../tests/test_codex_app_server.py)
-2. 续办后调用 `export_jsonl(attempt_id)`，确认每轮独立导出。移走原生文件后，控制台仍可从 SQLite 读取历史。
-3. 重建时只替换指定的 Attempt，同一 Flow 在重建期间不能续办。[恢复与脱敏验证](../../tests/test_history_file_links.py)
+1. 在执行结束前调用 `worker.history_store.export_jsonl(attempt_id, limit=10)`，确认报告链接为 `/api/files/<本地 ID>#name=<编码后的文件名>`。若文件名在 URL 解码后命中本轮凭据，确认链接和附件表中的展示名都已[等长遮蔽](../../tests/test_history_file_links.py)。调用 `await writer.register_files(report)` 后，把句柄传给 `await worker.publish_files(handle)`，确认返回的链接可下载。[实时记录与下载演练](../../tests/test_codex_app_server.py)
+2. 续办后调用 `export_jsonl(attempt_id)`，确认每轮独立导出。用包含中文、换行和附件的长消息核对第二条记录的 `seq` 等于第一条导出行的字节数（含 LF）。即使读取预览截短，导出行也应包含末尾内容。[附件和写入边界测试](../../tests/test_history_file_links.py)移走原生文件后，控制台仍可从 SQLite 读取历史。
+3. 在消息正文中加入孤立的 Unicode 代理码位，导出后应看到 `[masked]`，后续消息仍然存在。只读查询中的工具调用 ID 应等于该行的 `anonymous_id`。
+4. 重建时只替换指定的 Attempt，同一 Flow 在重建期间不能续办。[恢复与脱敏验证](../../tests/test_history_file_links.py)
 
 导入时使用该 Worker 的原始分配记录。以下示例假定整个文件属于同一轮，`secrets` 是该轮需脱敏的凭据。
 

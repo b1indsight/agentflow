@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Codex 实时录制和恢复在写入前生成完整本地附件链接，单条公开内容最多保存 8 MiB。Worker SQLite 升至版本 9，按 JSONL 行首字节位置索引正文和附件。会话读取仍沿用现有分页和预览限制。
+
 - Worker 在 Codex 执行期间将标准历史写入 SQLite，按 Flow 和 Attempt 分页，按 Attempt 导出 JSONL。支持从可信原生文件重建指定轮次。数据库升级至版本 8，移除会话映射，保留原有条目和附件关联。控制台和只读查询通过 `export_jsonl()` 读取 SQLite。Worker 协议升至 v69，控制端与 Worker 需一起升级。
 
 - 控制台提前对大文件差异启用虚拟滚动，输入补充要求时不再重新渲染整个详情区。

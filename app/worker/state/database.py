@@ -8,6 +8,8 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from app.contracts.conversation import Attachment
+from app.worker.history_record import HistoryRow, upgrade_record
 from app.worker.state.record import ExecutionRecord
 
 
@@ -120,7 +122,10 @@ def _initialize_v5(db: sqlite3.Connection) -> None:
 def _initialize(db: sqlite3.Connection) -> None:
     # Another connection may have finished migration while we waited for BEGIN IMMEDIATE.
     version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version == 9:
+        return
     if version == 8:
+        _index_jsonl(db)
         return
     if version == 7:
         db.execute("DROP VIEW IF EXISTS session_items")
@@ -152,7 +157,42 @@ def _initialize(db: sqlite3.Connection) -> None:
                       FROM old_history_attachments LEFT JOIN old_history_items USING(session_id,seq)""")
         db.execute("DROP TABLE old_history_attachments")
         db.execute("DROP TABLE old_history_items")
-    db.execute("PRAGMA user_version=8")
+    if version in (6, 7):
+        _index_jsonl(db)
+    else:
+        db.execute("PRAGMA user_version=9")
+
+
+def insert_history_row(db: sqlite3.Connection, flow: int, attempt: int, offset: int, row: HistoryRow) -> int:
+    """Use the same JSONL position for the parent row and every attachment."""
+    db.execute("INSERT INTO history_items VALUES (?,?,?,?,?)", (flow, attempt, offset, row.key, row.raw))
+    for position, ref in enumerate(row.attachments):
+        db.execute("INSERT INTO history_attachments VALUES (?,?,?,?,?,?,?,?)",
+                   (flow, attempt, offset, position, ref.name, ref.media_type, ref.handle, ref.link))
+    return offset + row.length
+
+
+def _index_jsonl(db: sqlite3.Connection) -> None:
+    """Rebuild both keys from finalized JSON, staging old keys to avoid collisions."""
+    db.execute("CREATE TEMP TABLE old_items AS SELECT * FROM history_items")
+    db.execute("CREATE TEMP TABLE old_refs AS SELECT * FROM history_attachments")
+    db.execute("CREATE INDEX old_refs_lookup ON old_refs(flow_id,attempt_id,seq,position)")
+    db.execute("DELETE FROM history_attachments")
+    db.execute("DELETE FROM history_items")
+    previous = None
+    offset = 0
+    for flow, attempt, seq, key, raw in db.execute("SELECT * FROM old_items ORDER BY flow_id,attempt_id,seq"):
+        if previous != (flow, attempt):
+            previous = flow, attempt
+            offset = 0
+        refs = [Attachment(*row) for row in db.execute(
+            "SELECT handle,name,media_type,link FROM old_refs WHERE flow_id=? AND attempt_id=? AND seq=? "
+            "ORDER BY position", (flow, attempt, seq),
+        )]
+        offset = insert_history_row(db, flow, attempt, offset, upgrade_record(key, raw, refs))
+    db.execute("DROP TABLE old_refs")
+    db.execute("DROP TABLE old_items")
+    db.execute("PRAGMA user_version=9")
 
 
 WORKER_ID = "worker/id"
@@ -178,7 +218,7 @@ def transaction(root: Path, *, write: bool = False) -> Iterator[sqlite3.Connecti
     with closing(sqlite3.connect(path)) as db, db:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
-        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 8
+        initialize = db.execute("PRAGMA user_version").fetchone()[0] != 9
         db.execute("BEGIN IMMEDIATE" if initialize or write else "BEGIN")
         if initialize:
             _initialize(db)

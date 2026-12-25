@@ -394,7 +394,8 @@ async def test_history_saved_before_turn_end_and_published_explicitly(server, se
             await wait_until(lambda: next(store.export_jsonl(101, limit=1), None) is not None or run.done())
             first, = store.export_jsonl(101)
             item = HistoryItem.model_validate_json(first)
-            assert item.content.text == "See [report](attachment:0) [report.txt](attachment:0) `./out/code.txt`"
+            local = f"/api/files/{handle}#name=report.txt"
+            assert item.content.text == f"See [report]({local}) [report.txt]({local}) `./out/code.txt`"
             publish.assert_not_awaited()
             query = HistoryQuery(session_id=SESSION, attempt_id=101)
             masked = await worker.read_history(query.model_copy(update={"read_only": True}))
@@ -420,6 +421,7 @@ async def test_history_saved_before_turn_end_and_published_explicitly(server, se
         before, after = store.export_jsonl(101)
         assert before == first and b'"text":"done"' in after
         (line, refs), tail = store.export_jsonl(101, offset=0, limit=2, with_attachments=True)
-        assert line == first and handle.encode() not in line
+        assert line == first and local.encode() in line
+        assert handle not in page.model_dump_json()
         assert [ref.handle for ref in refs] == [handle]
         assert tail == (after, [])

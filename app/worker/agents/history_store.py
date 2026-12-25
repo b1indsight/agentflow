@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass, field
 from itertools import batched
 from pathlib import Path
+from sqlite3 import Connection
 from sqlite3 import Error as SQLiteError
 from tempfile import TemporaryFile
 from threading import Event
@@ -22,13 +23,21 @@ from app.contracts.files import FileFailure
 from app.domain.models import SessionBusy, WorkspaceBinding
 from app.worker.agents.amp import AmpAttachment
 from app.worker.agents.history_links import link_record
-from app.worker.state.database import transaction
+from app.worker.history_record import HistoryRow
+from app.worker.state.database import insert_history_row, transaction
 from app.worker.transfer import InlineMedia, WorkerFileService
 
 if TYPE_CHECKING:
     from app.worker.agents.codex.history import CodexHistory
 
 BATCH_ITEMS = 16
+
+
+def _attachments(db: Connection, flow_id: int, attempt_id: int, seq: int) -> list[Attachment]:
+    refs = db.execute("SELECT handle,name,media_type,link FROM history_attachments "
+                      "WHERE flow_id=? AND attempt_id=? AND seq=? ORDER BY position",
+                      (flow_id, attempt_id, seq))
+    return [Attachment(*ref) for ref in refs]
 
 
 @dataclass(slots=True, eq=False)
@@ -78,7 +87,7 @@ class HistoryStore:
                 while batch := await _settle(asyncio.to_thread(next, batches, ())):
                     pending = await _settle(asyncio.to_thread(self._pending, binding.flow_id, attempt_id, batch))
                     if pending:
-                        rows = await self._link_batch(pending)
+                        rows = await self._link_batch(pending, live=True)
                         await _settle(asyncio.to_thread(
                             _insert, self.root, rows, binding.flow_id, attempt_id,
                         ))
@@ -96,9 +105,9 @@ class HistoryStore:
             raise FileFailure("file_not_found")
         return await self.files.register_history(path, self._attempt[0])
 
-    async def _link_batch(self, items: Sequence[HistoryItem]) -> list[tuple[HistoryItem, list[Attachment]]]:
+    async def _link_batch(self, items: Sequence[HistoryItem], *, live: bool) -> list[HistoryRow]:
         deadline = asyncio.get_running_loop().time() + 10
-        return [await link_record(item, self.register_files, deadline=deadline) for item in items]
+        return [await link_record(item, self.register_files, deadline=deadline, live=live) for item in items]
 
     def _pending(self, flow_id: int, attempt_id: int, items: Sequence[HistoryItem]) -> list[HistoryItem]:
         """Avoid publishing files again for already committed events, including turn summaries."""
@@ -123,7 +132,7 @@ class HistoryStore:
 
     def export_jsonl(self, attempt_id: int, *, offset: int = 0, limit: int = -1,
                      with_attachments: bool = False) -> Generator[bytes | tuple[bytes, list[Attachment]]]:
-        """Export JSONL. Console pages can request private references alongside each line."""
+        """Export complete JSONL lines, optionally paired with their private references."""
         if type(attempt_id) is not int or attempt_id <= 0:
             raise ValueError("invalid history attempt")
         # A console page is consumed synchronously. Offline exports can pause between yields.
@@ -140,10 +149,7 @@ class HistoryStore:
                 for flow_id, seq, raw in rows:
                     line = raw.encode() + b"\n"
                     if with_attachments:
-                        refs = db.execute("SELECT handle,name,media_type,link FROM history_attachments "
-                                          "WHERE flow_id=? AND attempt_id=? AND seq=? ORDER BY position",
-                                          (flow_id, attempt_id, seq))
-                        yield line, [Attachment(*ref) for ref in refs]
+                        yield line, _attachments(db, flow_id, attempt_id, seq)
                     elif snapshot is None:
                         yield line
                     else:
@@ -169,7 +175,7 @@ class HistoryRecovery:
                 batches = batched(self.history.from_file(path), BATCH_ITEMS)
                 rows = []
                 while batch := await _settle(asyncio.to_thread(next, batches, ())):
-                    rows.extend(await writer._link_batch(batch))
+                    rows.extend(await writer._link_batch(batch, live=False))
                 if not rows:
                     raise ConversationFailure("history_unavailable")
                 abort = Event()
@@ -182,20 +188,18 @@ class HistoryRecovery:
             raise ConversationFailure("history_unavailable") from error
 
 
-def _insert(root: Path, batch: Sequence[tuple[HistoryItem, list[Attachment]]],
+def _insert(root: Path, batch: Sequence[HistoryRow],
             flow_id: int, attempt_id: int, *, replace: tuple[Path, os.stat_result, Event] | None = None) -> None:
     with transaction(root, write=True) as db:
         if replace:
             db.execute("DELETE FROM history_items WHERE flow_id=? AND attempt_id=?", (flow_id, attempt_id))
-        last_seq = db.execute(
-            "SELECT coalesce(max(seq),0) FROM history_items WHERE flow_id=? AND attempt_id=?", (flow_id, attempt_id),
-        ).fetchone()[0]
-        for seq, (item, attachments) in enumerate(batch, last_seq + 1):
-            db.execute("INSERT INTO history_items VALUES (?,?,?,?,?)",
-                       (flow_id, attempt_id, seq, item.id, item.model_dump_json()))
-            for position, ref in enumerate(attachments):
-                db.execute("INSERT INTO history_attachments VALUES (?,?,?,?,?,?,?,?)",
-                           (flow_id, attempt_id, seq, position, ref.name, ref.media_type, ref.handle, ref.link))
+        seq = db.execute(
+            "SELECT seq+length(CAST(item AS BLOB))+1 FROM history_items WHERE flow_id=? AND attempt_id=? "
+            "ORDER BY seq DESC LIMIT 1", (flow_id, attempt_id),
+        ).fetchone()
+        start = seq[0] if seq else 0
+        for row in batch:
+            start = insert_history_row(db, flow_id, attempt_id, start, row)
         if replace:
             rollout, original, abort = replace
             current = rollout.stat()

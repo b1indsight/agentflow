@@ -18,6 +18,7 @@ from pydantic import (
 from pydantic.json_schema import JsonSchemaValue
 from pydantic_core import CoreSchema
 
+MAX_HISTORY_CONTENT = 8 * 1024 * 1024
 MAX_HISTORY_TIMESTAMP = 64
 MAX_HISTORY_TOOL_FIELD = 256
 CODEX_THREAD_ID = r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
@@ -91,6 +92,15 @@ class ConversationContent(ConversationModel):
     text: str = ""
     name: str | None = Field(default=None, max_length=MAX_HISTORY_TOOL_FIELD)
     arguments: str | None = None
+
+    def byte_size(self) -> int:
+        """UTF-8 content size before wire escaping."""
+        return sum(len(value.encode()) for value in (self.text, self.name, self.arguments) if value)
+
+    def check_history_limit(self) -> None:
+        """Check one complete public record after redaction, independently of the wire page."""
+        if self.byte_size() > MAX_HISTORY_CONTENT:
+            raise ConversationFailure("history_limit")
 
 
 class HistoryItem(ConversationModel):
