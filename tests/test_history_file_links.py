@@ -2,10 +2,12 @@
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
+import sqlite3
 import wave
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import quote
 
 import pytest
@@ -22,6 +24,7 @@ from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
 from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.codex.history import CodexHistory
 from app.worker.agents.codex.rollout import CodexRollouts
+from app.worker.agents.history_links import MAX_LINKED_PAGE_BYTES
 from app.worker.agents.history_store import HistoryRecovery, HistoryStore
 from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
@@ -153,9 +156,10 @@ async def test_composer_image_and_bad_attachment_preserve_history_limits(worker,
     query = HistoryQuery(attempt_id=1, session_id=SESSION)
     page = await worker.read_history(query)
     assert [i.content.text for i in page.items] == ["[image]\n" + image_ref(url), "still readable\n[image]", "after"]
-    item["payload"]["content"].append({"type": "input_text", "text": "x" * 300_000})
-    with pytest.raises(ConversationFailure, match="history_limit"):
-        await import_attempt(worker, rollout(tmp_path / "codex", [item]))
+    item["payload"]["content"].append({"type": "input_text", "text": "x" * 1_100_000})
+    await import_attempt(worker, rollout(tmp_path / "codex", [item]))
+    stored, = worker.history_store.export_jsonl(1)
+    assert json.loads(stored)["content"]["text"] == "[image]\n" + image_ref(url) + "\n" + "x" * 1_100_000
 
 
 async def test_oversized_tool_screenshots_use_local_file_registration(worker, tmp_path, monkeypatch):
@@ -178,8 +182,9 @@ async def test_oversized_tool_screenshots_use_local_file_registration(worker, tm
         return source.name
 
     async def publish(handle):
-        registered[handle] = media[handle]
-        return "/api/files/" + handle
+        public = f"{list(media).index(handle):032x}"
+        registered[public] = media[handle]
+        return "/api/files/" + public
 
     monkeypatch.setattr(HistoryStore, "register_files", register)
     monkeypatch.setattr(worker, "publish_files", publish)
@@ -268,6 +273,10 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
     expected = text.replace("./local%20notes.md", named).replace("](local%20notes.md)", f"]({named})")
     assert first.items[0].content.text == second.items[0].content.text == expected
     assert first.has_more and not second.has_more
+    local_id = publish.await_args_list[0].args[0]
+    stored = next(worker.history_store.export_jsonl(1))
+    assert json.loads(stored)["content"]["text"] == expected.replace(LINK, f"/api/files/{local_id}")
+    assert local_id not in first.model_dump_json()
     assert publish.await_count == 2
     assert publish.await_args_list[0] == publish.await_args_list[1]
     assert type(first) is HistoryPage  # Only the public page leaves the worker.
@@ -276,6 +285,19 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
 
     source.unlink()
     assert (await worker.read_history(query)).items[0].content.text == expected
+    publish.return_value = "/api/files/" + "f" * 32
+    refreshed = await worker.read_history(query)
+    assert refreshed.items[0].content.text == expected.replace(LINK, publish.return_value)
+    assert refreshed.next_cursor == first.next_cursor
+    publish.return_value = "/api/files/short"
+    masked = await worker.read_history(query)
+    assert masked.items[0].content.text == expected.replace(named, "*" * len(named))
+    assert masked.next_cursor == first.next_cursor
+    publish.reset_mock()
+    private = await worker.read_history(query.model_copy(update={"read_only": True}))
+    publish.assert_not_awaited()
+    assert private.items[0].content.text == masked.items[0].content.text
+    assert next(worker.history_store.export_jsonl(1)) == stored
 
 
 async def test_amp_repeat_and_next_page_keep_native_cursor_and_cache(worker, monkeypatch):
@@ -345,7 +367,12 @@ async def test_private_amp_images_register_without_downloading_or_trusting_sourc
         f"<{url}>", f"<{named}>",
     )
     assert page.next_cursor == native.next_cursor
-    assert native.items[0].content.text == (text if history_backend == "amp" else text.replace(f"<{full}>", "<attachment:0>").replace(f"<{url}>", "<attachment:0>"))
+    if history_backend == "amp":
+        assert native.items[0].content.text == text
+    else:
+        local = native.items[0]._attachments[0].link
+        assert native.items[0].content.text == text.replace(f"<{full}>", f"<{local}>").replace(f"<{url}>", f"<{local}>")
+        assert len(local) == len(named)
 
 
 async def test_revision_context_and_request_register_only_rendered_images(worker, tmp_path, monkeypatch):
@@ -380,7 +407,9 @@ async def test_registration_deadline_and_failure_keep_partial_text(worker, tmp_p
 
     monkeypatch.setattr(worker, "publish_files", register)
     page = await asyncio.wait_for(worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION)), 1)
-    assert page.items[0].content.text == f"[好]({LINK}#name=good) [失败](attachment:1) [慢](attachment:2)"
+    missing = "*" * len(f"{LINK}#name=missing")
+    slow = "*" * len(f"{LINK}#name=slow")
+    assert page.items[0].content.text == f"[好]({LINK}#name=good) [失败]({missing}) [慢]({slow})"
     assert cancelled.is_set()
 
 
@@ -402,18 +431,24 @@ async def test_expanding_short_links_never_overflows_item_or_page(worker, tmp_pa
     page = await worker.read_history(query)
     assert [item.id for item in page.items] == [item.id for item in native.items]
     assert page.next_cursor == native.next_cursor
-    assert sum(len(item.model_dump_json().encode()) for item in page.items) <= 256 * 1024
+    assert sum(len(item.model_dump_json().encode()) for item in page.items) <= MAX_LINKED_PAGE_BYTES
     texts = "".join(item.content.text for item in page.items)
-    assert LINK in texts and "](attachment:0)" in texts
+    assert LINK in texts and "](attachment:0)" not in texts
 
 
 async def test_file_count_and_duplicate_targets_are_bounded(worker, tmp_path, monkeypatch):
     text = "[relative](./missing) " + " ".join(f"[{i}](/tmp/file-{i})" for i in range(17))
     text += " [重复](file:///tmp/file-0)"
     monkeypatch.setattr(HistoryStore, "register_files", AsyncMock(side_effect=lambda path: path.name))
-    await import_attempt(worker, rollout(tmp_path / "codex", [message("assistant", text)]))
-    monkeypatch.setattr(worker, "publish_files", AsyncMock(return_value=LINK))
+    # A second row must share the first row's page-wide publication allowance.
+    await import_attempt(worker, rollout(tmp_path / "codex", [
+        message("assistant", text), message("assistant", "[extra](/tmp/extra)"),
+    ]))
+    publish = AsyncMock(return_value=LINK)
+    monkeypatch.setattr(worker, "publish_files", publish)
     page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
+    assert publish.await_count == 16
+    assert page.items[1].content.text == "[extra](" + "*" * len(f"{LINK}#name=extra") + ")"
     assert page.items[0].content.text.count(LINK) == 17
     assert "[relative](./missing)" in page.items[0].content.text
     assert "[16](/tmp/file-16)" in page.items[0].content.text
@@ -464,7 +499,7 @@ async def test_uploaded_history_and_refresh_use_real_registered_files(
             assert current.total == 53
             assert not runtime.console.store.claim()
             if not available:
-                assert current.items[0].body == text.replace(destination, "attachment:0")
+                assert current.items[0].body == text.replace(destination, "*" * len(f"{LINK}#name=report.md"))
                 continue
             rewritten = current.items[0].body
             assert rewritten.startswith("[报告](</api/files/")
@@ -518,12 +553,14 @@ async def test_live_and_recovered_history_share_visibility_and_redaction(worker,
         }))
 
     def exported():
-        return [HistoryItem.model_validate_json(line).model_dump(exclude={"id"}) for line in store.export_jsonl(1)]
+        return [{key: value for key, value in json.loads(line).items() if key != "id"}
+                for line in store.export_jsonl(1)]
 
     live = exported()
     assert [(row["kind"], row["call_id"]) for row in live] == [
         ("message", None), ("tool_call", "cmd"), ("tool_result", "cmd"),
     ]
+    assert live[1]["anonymous_id"] == live[2]["anonymous_id"] == hashlib.sha256(b"cmd").hexdigest()
     assert live[0]["content"]["text"] == "run [REDACTED]"
     assert "turn-secret" not in json.dumps(live)
     path = rollout(tmp_path / "codex", [
@@ -568,13 +605,13 @@ async def test_tool_image_follows_redacted_text_in_stored_history(server_runtime
                 await writer.append(CodexHistoryConverter(secrets).convert(SESSION, event))
         exported = b"".join(store.export_jsonl(1))
         assert b"turn-secret" not in exported and encoded.encode() not in exported
-        item = HistoryItem.model_validate_json(exported.splitlines()[-1])
+        item, more = list(store.read_items(1, offset=0, limit=2, with_attachments=True))[-1]
+        assert not more and item.anonymous_id == json.loads(exported.splitlines()[-1])["anonymous_id"]
         text, marker = item.content.text.splitlines()
         assert text == "see [REDACTED]"
-        with transaction(store.root) as db:
-            handle, = db.execute("SELECT handle FROM history_attachments WHERE flow_id=42 AND attempt_id=1 AND link=?",
-                                 (marker,)).fetchone()
-        link = await worker.publish_files(handle)
+        ref, = item._attachments
+        assert ref.link == marker
+        link = await worker.publish_files(ref.handle)
         assert (await http.get(link)).content == base64.b64decode(encoded)
 
 
@@ -604,6 +641,46 @@ async def test_attempt_history_is_independent_of_session_queries(worker, tmp_pat
     assert (await worker.read_history(HistoryQuery(attempt_id=3, session_id=SESSION))).status == "not_found"
 
 
+async def test_recording_close_finishes_active_append_and_rejects_late_writes(worker, monkeypatch):
+    # Closing during attachment registration used to clear the attempt before the batch committed.
+    store = worker.history_store
+    registering = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def register(self, source):
+        registering.set()
+        await resume.wait()
+        return "b" * 32
+
+    monkeypatch.setattr(HistoryStore, "register_files", register)
+    active = HistoryItem(id="active", role="assistant", kind="message", content={"text": "[x](/x)"})
+    late = HistoryItem(id="late", role="assistant", kind="message", content={"text": "late"})
+    async with store.recording(_BINDING, 1) as writer:
+        pending = asyncio.create_task(writer.append([active]))
+        await asyncio.wait_for(registering.wait(), timeout=5)
+        # Neither task can resume until context exit starts waiting for the active append.
+        queued = asyncio.create_task(writer.append([late]))
+        resume.set()
+    await pending
+    with pytest.raises(RuntimeError, match="history writer unavailable"):
+        await queued
+    (item, more), = store.read_items(1, offset=0, limit=1, with_attachments=True)
+    assert not more and item.id == active.id
+    ref, = item._attachments
+    assert item.content.text == f"[x]({ref.link})"
+
+
+async def test_history_rejects_negative_row_offset(worker):
+    # SQLite treats negative offsets as zero, which used to make a single row report more=True.
+    store = worker.history_store
+    async with store.recording(_BINDING, 1) as writer:
+        await writer.append([HistoryItem(id="only", role="assistant", kind="message", content={"text": "one"})])
+    with pytest.raises(ConversationFailure, match="cursor_invalid"):
+        list(store.read_items(1, offset=-1, limit=1, with_attachments=False))
+    with pytest.raises(ConversationFailure, match="cursor_invalid"):
+        list(store.export_jsonl(1, offset=-1))
+
+
 async def test_recovery_rolls_back_the_attempt_on_insert_failure(worker, tmp_path):
     store = worker.history_store
     recovery = HistoryRecovery(store, CodexHistory(CodexRollouts()))
@@ -612,7 +689,7 @@ async def test_recovery_rolls_back_the_attempt_on_insert_failure(worker, tmp_pat
     before = list(store.export_jsonl(1))
     path = rollout(tmp_path / "codex", [message("assistant", "new"), message("assistant", "more")])
     with transaction(store.root, write=True) as db:
-        db.execute("""CREATE TRIGGER fail_second BEFORE INSERT ON history_items WHEN NEW.seq=2
+        db.execute("""CREATE TRIGGER fail_second BEFORE INSERT ON history_items WHEN NEW.seq>0
                       BEGIN SELECT RAISE(ABORT, 'failed'); END""")
     with pytest.raises(ConversationFailure, match="history_unavailable"):
         await recovery.recover(path, (_BINDING, 1))
@@ -629,11 +706,16 @@ async def test_legacy_import_key_is_read_without_rewriting_export(worker):
         db.execute("CREATE TABLE history_items(session_id,seq,flow_id,attempt_id,source_key,item)")
         db.execute("CREATE TABLE history_attachments(session_id,seq,position,name,media_type,handle,link)")
         db.execute("INSERT INTO history_items VALUES (?,1,42,1,?,?)", (SESSION, item.id, item.model_dump_json()))
-        db.execute("INSERT INTO history_attachments VALUES (?,1,0,'a','text/plain','h','link')", (SESSION,))
+        linked = item.model_copy(update={"id": "file:85", "content": item.content.model_copy(
+            update={"text": "[a](attachment:0)"})})
+        db.execute("INSERT INTO history_items VALUES (?,2,42,1,?,?)", (SESSION, linked.id, linked.model_dump_json()))
+        db.execute("INSERT INTO history_attachments VALUES (?,2,0,'a','text/plain','h','attachment:0')", (SESSION,))
         db.execute("PRAGMA user_version=6")
         db.execute("INSERT INTO kv VALUES (?, '1')", (f"history/recorded/{SESSION}",))
     with transaction(store.root) as db:
-        assert tuple(db.execute("SELECT flow_id,attempt_id,seq FROM history_attachments").fetchone()) == (42, 1, 1)
+        assert tuple(db.execute("SELECT flow_id,attempt_id,seq,handle FROM history_attachments").fetchone()) == (
+            42, 1, len(item.model_dump_json().encode()) + 1, "h",
+        )
         assert not db.execute("PRAGMA foreign_key_check").fetchall()
     assert HistoryItem.model_validate_json(next(store.export_jsonl(1))) == item
 
@@ -686,3 +768,210 @@ async def test_unsafe_tool_ids_have_only_fixed_summaries(worker, tmp_path, monke
     assert [(item.kind, item.call_id, item.content.model_dump(exclude_none=True)) for item in page.items] == [
         (kind, None, {"text": kind}) for _, kind in entries
     ]
+
+
+@pytest.mark.parametrize("recover", [False, True])
+async def test_final_link_budget_preserves_the_record(worker, tmp_path, monkeypatch, recover):
+    # A short marker would fit, but the encoded filename makes the local URL too large.
+    monkeypatch.setattr(HistoryStore, "register_files", AsyncMock(return_value="b" * 32))
+    text = "x" * 985 + " [file](/图.png)"
+    monkeypatch.setattr("app.worker.agents.history_links.MAX_HISTORY_CONTENT", 1024)
+    if recover:
+        await import_attempt(worker, rollout(tmp_path / "codex", [
+            message("assistant", text), message("assistant", "next"),
+        ]))
+    else:
+        async with worker.history_store.recording(_BINDING, 1) as writer:
+            await writer.append([HistoryItem(id=f"live:{i}", role="assistant", kind="message", content={"text": body})
+                                 for i, body in enumerate((text, "next"))])
+    first, tail = worker.history_store.export_jsonl(1)
+    assert json.loads(first)["content"]["text"] == text
+    assert json.loads(tail)["content"]["text"] == "next"
+    with transaction(worker.history_store.root) as db:
+        assert not db.execute("SELECT 1 FROM history_attachments").fetchone()
+        assert [row[0] for row in db.execute("SELECT seq FROM history_items ORDER BY seq")] == [0, len(first)]
+
+
+async def test_history_preserves_external_file_urls(worker, tmp_path):
+    text = f"[manual](https://docs.example{LINK})"
+    await import_attempt(worker, rollout(tmp_path / "codex", [message("assistant", text)]))
+    stored, = worker.history_store.export_jsonl(1)
+    assert json.loads(stored)["content"]["text"] == text
+    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
+    assert page.items[0].content.text == text
+
+
+async def test_live_over_limit_preserves_following_message(worker, monkeypatch):
+    # Expanding a live payload during recording must not poison the rest of the batch.
+    monkeypatch.setattr("app.worker.agents.history_links.MAX_HISTORY_CONTENT", 1024)
+    turn = {"id": "turn", "items": [
+        {"id": "big", "type": "agentMessage", "text": "x" * 1025},
+        {"id": "answer", "type": "agentMessage", "text": "done"},
+    ]}
+    event = {"method": "turn/completed", "params": {"turn": turn, "threadId": SESSION}}
+    async with worker.history_store.recording(_BINDING, 1) as writer:
+        await writer.append(CodexHistoryConverter().convert(SESSION, event))
+    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
+    first, last = page.items
+    assert first.truncated and first.content.text == "[history_limit]"
+    assert last.content.text == "done"
+
+
+async def test_append_counts_final_jsonl_and_deduplicates_across_batches(worker, monkeypatch):
+    # A live continuation follows the last committed LF, including escaping and non-ASCII text.
+    handle = "b" * 32
+    monkeypatch.setattr(HistoryStore, "register_files", AsyncMock(return_value=handle))
+    intro = '界🙂"' * 140000 + "\n [file](/图.png)"
+    event = {"method": "item/completed", "params": {"threadId": SESSION, "turnId": "t",
+             "item": {"id": "one", "type": "agentMessage", "text": intro}}}
+    converter = CodexHistoryConverter()
+    async with worker.history_store.recording(_BINDING, 1) as writer:
+        await writer.append(converter.convert(SESSION, event))
+        await writer.append(converter.convert(SESSION, event))
+        await writer.append([HistoryItem(id="live:next", role="assistant", kind="message", content={"text": "done"})])
+    first, second = worker.history_store.export_jsonl(1)
+    assert json.loads(first)["content"]["text"] == intro.replace("/图.png", f"/api/files/{handle}#name=%E5%9B%BE.png")
+    assert json.loads(second)["content"]["text"] == "done"
+    with transaction(worker.history_store.root) as db:
+        assert [r[0] for r in db.execute("SELECT seq FROM history_items ORDER BY seq")] == [0, len(first)]
+
+
+async def test_history_serialization_leaves_sqlite_available(worker, tmp_path, monkeypatch):
+    # A concurrent Flow must still be able to start its own write during JSON encoding.
+    store = worker.history_store
+    original = HistoryItem.model_dump_json
+    encoded = []
+
+    def serialize(item, *args, **kwargs):
+        db = sqlite3.connect(store.root / "worker.sqlite3", timeout=0)
+        try:
+            db.execute("BEGIN IMMEDIATE")
+            encoded.append(item.id)
+        finally:
+            db.close()
+        return original(item, *args, **kwargs)
+
+    with transaction(store.root):
+        pass
+    monkeypatch.setattr(HistoryItem, "model_dump_json", serialize)
+    await import_attempt(worker, rollout(tmp_path / "codex", [message("assistant", "recovered")]))
+    async with store.recording(_BINDING, 1) as writer:
+        await writer.append([HistoryItem(id="live:next", role="assistant", kind="message", content={"text": "live"})])
+    assert len(encoded) == 2
+    assert [json.loads(line)["id"] for line in store.export_jsonl(1)] == encoded
+
+
+@pytest.mark.parametrize("recover", [False, True])
+async def test_history_masks_unpaired_surrogates_without_losing_later_events(worker, tmp_path, recover):
+    # An escaped surrogate can survive JSON decoding but cannot be written as UTF-8.
+    long = "a" * 300000
+    texts = ["界🙂\ud800\ud801end", long + "🙂\udc00end", "next"]
+    timestamp = "bad\ud800time"
+    if recover:
+        await import_attempt(worker, rollout(tmp_path / "codex", [dict(message("assistant", text), timestamp=timestamp)
+                                                                for text in texts]))
+    else:
+        turn = {"id": "t", "items": [
+            {"id": str(i), "type": "agentMessage", "text": text, "timestamp": timestamp} for i, text in enumerate(texts)
+        ]}
+        event = {"method": "turn/completed", "params": {"threadId": SESSION, "turn": turn}}
+        async with worker.history_store.recording(_BINDING, 1) as writer:
+            await writer.append(CodexHistoryConverter().convert(SESSION, event))
+    first, middle, last = worker.history_store.export_jsonl(1)
+    assert json.loads(first)["timestamp"] == "bad[masked]time"
+    assert json.loads(first)["content"]["text"] == "界🙂[masked]end"
+    assert json.loads(middle)["content"]["text"] == long + "🙂[masked]end"
+    assert json.loads(last)["content"]["text"] == "next"
+    with transaction(worker.history_store.root) as db:
+        assert db.execute("SELECT max(seq) FROM history_items").fetchone()[0] == len(first) + len(middle)
+
+
+async def test_runtime_filters_read_only_history_from_replacement_codex(worker, monkeypatch):
+    # A replacement agent can return an ordinary unfiltered page under the Codex backend name.
+    items = [
+        HistoryItem(id="1", role="assistant", kind="tool_call", call_id="raw",
+                    content={"name": "private", "arguments": "private"}),
+        HistoryItem(id="2", role="tool", kind="tool_result", call_id="raw", content={"text": "private"}),
+        HistoryItem(id="3", role="assistant", kind="message", content={"text": f"[file]({LINK})"}),
+    ]
+    agent = Mock()
+    agent.read_history.return_value = HistoryPage(session_id=SESSION, items=items)
+    monkeypatch.setitem(worker._agents, "codex", agent)
+    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, read_only=True))
+    assert [item.call_id for item in page.items[:2]] == [hashlib.sha256(b"raw").hexdigest()] * 2
+    assert "private" not in page.model_dump_json()
+    assert page.items[2].content.text == f"[file]({'*' * len(LINK)})"
+
+
+async def test_read_only_page_charges_stored_pairing_key_once(worker, tmp_path, monkeypatch):
+    # A one-byte call ID would fit on the first page, but its anonymous key is 64 bytes.
+    tool = response_item("function_call_output", call_id="c", output="private")
+    await import_attempt(worker, rollout(tmp_path / "codex", [tool, message("assistant", "x" * 2048)]))
+    # Distinguish reading the stored value from recomputing the current hash.
+    stored = next(worker.history_store.export_jsonl(1)).decode().rstrip("\n")
+    original = json.loads(stored)["anonymous_id"]
+    pairing_key = "f" * 64
+    with transaction(worker.history_store.root, write=True) as db:
+        db.execute("UPDATE history_items SET item=? WHERE attempt_id=1 AND seq=0",
+                   (stored.replace(original, pairing_key),))
+    query = HistoryQuery(attempt_id=1, session_id=SESSION, read_only=True)
+    together = await worker.read_history(query)
+    assert together.items[0].call_id == pairing_key
+    assert type(together.items[0]) is HistoryItem
+    assert "anonymous_id" not in together.model_dump_json()
+    assert "private" not in together.model_dump_json()
+    size = sum(len(item.model_dump_json().encode()) for item in together.items)
+    monkeypatch.setattr("app.worker.agents.codex.MAX_PAGE", size - 1)
+    first = await worker.read_history(query)
+    assert first.has_more and first.items == together.items[:1]
+    tail = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, read_only=True, cursor=first.next_cursor))
+    assert tail.items == together.items[1:]
+    regular = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, limit=1))
+    assert pairing_key not in regular.model_dump_json()
+    assert regular.items[0].call_id == "c" and regular.items[0].content.text == "private"
+
+
+@pytest.mark.parametrize("recover", [False, True])
+async def test_encoded_filename_uses_turn_credentials_before_storage(worker, tmp_path, monkeypatch, recover):
+    # Markdown hides the turn-only credential until the URL is decoded for local registration.
+    secrets = ("turn-only",)
+    name = "图-turn-only.png"
+    text = "[file](/%E5%9B%BE-turn%2Donly.png)"
+    store = worker.history_store
+    handle = "b" * 32
+    register = AsyncMock(return_value=handle)
+    monkeypatch.setattr(HistoryStore, "register_files", register)
+    monkeypatch.setattr(worker, "publish_files", AsyncMock(return_value=LINK))
+    if recover:
+        path = rollout(tmp_path / "codex", [message("assistant", text), message("assistant", "done")])
+        await HistoryRecovery(store, CodexHistory(CodexRollouts(), secrets=secrets)).recover(path, (_BINDING, 1))
+    else:
+        event = {"method": "item/completed", "params": {"threadId": SESSION, "turnId": "t",
+                 "item": {"id": "one", "type": "agentMessage", "text": text}}}
+        async with store.recording(_BINDING, 1) as writer:
+            await writer.append(CodexHistoryConverter(secrets).convert(SESSION, event))
+            await writer.append([HistoryItem(id="next", role="assistant", kind="message", content={"text": "done"})])
+
+    (first, [ref]), (tail, _) = store.export_jsonl(1, offset=0, limit=2, with_attachments=True)
+    assert register.await_args.args[0].name == name
+    masked = "_" * len(quote("图-turn-only")) + ".png"
+    assert ref.name == masked and ref.handle == handle
+    assert ref.link == f"/api/files/{handle}#name={masked}"
+    assert json.loads(first)["content"]["text"] == f"[file]({ref.link})"
+    assert json.loads(tail)["content"]["text"] == "done"
+    with transaction(store.root) as db:
+        assert db.execute("SELECT max(seq) FROM history_items").fetchone()[0] == len(first)
+    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
+    assert page.items[0].content.text == f"[file]({LINK}#name={masked})"
+
+
+async def test_encoded_secret_cannot_reappear_when_link_does_not_fit(worker, tmp_path, monkeypatch):
+    # The URL is still reversible if a rejected edit simply restores its Markdown destination.
+    text = "[file](/turn%2Donly.png)"
+    monkeypatch.setattr("app.worker.agents.history_links.MAX_HISTORY_CONTENT", len(text))
+    monkeypatch.setattr(HistoryStore, "register_files", AsyncMock(return_value="b" * 32))
+    path = rollout(tmp_path / "codex", [message("assistant", text)])
+    history = CodexHistory(CodexRollouts(), secrets=("turn-only",))
+    await HistoryRecovery(worker.history_store, history).recover(path, (_BINDING, 1))
+    (line, refs), = worker.history_store.export_jsonl(1, offset=0, limit=1, with_attachments=True)
+    assert b"turn" not in line and not refs

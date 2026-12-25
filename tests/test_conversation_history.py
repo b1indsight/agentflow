@@ -366,7 +366,7 @@ async def test_history_malformed_limits_and_secret_filter(tmp_path: Path, monkey
         file.write("invalid-json\n")
     with pytest.raises(ConversationFailure, match="history_unreadable"):
         await import_attempt(reader, path)
-    rollout(tmp_path, [message("user", "x" * 300000)])
+    rollout(tmp_path, [message("user", "x" * codex_history.MAX_SCAN)])
     with pytest.raises(ConversationFailure, match="history_limit"):
         await import_attempt(reader, path)
     # A private nested discriminator must not exempt an oversized ordinary row, even
@@ -387,8 +387,9 @@ async def test_codex_limit_counts_public_utf8_after_filtering(tmp_path, monkeypa
     item, = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION)).items
     assert item.truncated and (item.content.arguments or "").startswith("界")
     row["payload"]["arguments"] = argument
-    with pytest.raises(ConversationFailure, match="history_limit"):
-        await import_attempt(reader, rollout(tmp_path, [row]))
+    await import_attempt(reader, rollout(tmp_path, [row]))
+    stored, = reader._history_store.export_jsonl(1)
+    assert json.loads(stored)["content"]["arguments"] == argument
 
 
 async def test_recovery_skips_metadata_without_losing_records(tmp_path, monkeypatch):

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import sqlite3
 import tempfile
 from collections.abc import Mapping
 from contextlib import closing, nullcontext
@@ -15,9 +14,7 @@ from loguru import logger
 
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import (
-    Attachment,
     ConversationFailure,
-    HistoryItem,
     HistoryPage,
     HistoryQuery,
 )
@@ -33,11 +30,12 @@ from app.worker.agents.codex.usage import read_usage
 from app.worker.agents.history_file import (
     MAX_PAGE,
     HistoryPageBuilder,
+    read_only_item,
     tool_summary,
-    unsafe_call_id,
 )
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import read_model_catalog
+from app.worker.history_redaction import CLIPPED_ID, unsafe_call_id
 from app.worker.permissions import FULL_ACCESS, PermissionProfile
 from app.worker.workspace.credentials import (
     agent_environment,
@@ -111,18 +109,13 @@ class CodexAgent(CliCodingAgent):
             raise ConversationFailure("cursor_invalid")
         secrets = credential_values(os.environ)
         page = HistoryPageBuilder(query, MAX_PAGE)
+        rows = self._history_store.read_items(query.attempt_id, offset=offset, limit=query.limit,
+                                              with_attachments=not query.read_only)
+        has_more = False
         try:
-            store = self._history_store
-            if not query.read_only:
-                rows = store.export_jsonl(query.attempt_id, offset=offset, limit=query.limit + 1, with_attachments=True)
-            else:
-                lines = store.export_jsonl(query.attempt_id, offset=offset, limit=query.limit + 1)
-                rows = ((line, []) for line in lines)
             with closing(rows):
-                for raw, saved in rows:
-                    if page.at_limit:
-                        return page.finish(offset, source, has_more=True)
-                    item = HistoryItem.model_validate_json(raw)
+                for item, has_more in rows:
+                    saved = item._attachments
                     item.id = f"{query.session_id}:recorded:{offset + 1}"
                     item.timestamp = redact_timestamp(item.timestamp, secrets)
                     if unsafe_call_id(item.call_id, secrets):
@@ -134,18 +127,23 @@ class CodexAgent(CliCodingAgent):
                             content.name = redact_tool_name(content.name, secrets)
                         if content.arguments:
                             content.arguments = redact_text(content.arguments, secrets)
-                        item._attachments = [Attachment(ref.handle, redact_text(ref.name, secrets), ref.media_type, ref.link)
-                                             for ref in saved if ref.link in content.text]
+                        item._attachments = [ref for ref in saved if ref.link in content.text
+                                             and redact_text(ref.name, secrets) == ref.name]
+                    if query.read_only:
+                        item = read_only_item(item, codex=True)
                     if not page.try_append(item):
                         if offset == query.position[0]:
                             raise ConversationFailure("history_limit")
                         return page.finish(offset, source, has_more=True)
+                    if item.truncated and saved:
+                        # The legacy page preview can end in the middle of a private file ID.
+                        item.content.text = CLIPPED_ID.sub(lambda m: "*" * len(m.group()), item.content.text)
                     offset += 1
-        except (OSError, ValueError, TypeError, OverflowError, sqlite3.Error) as error:
+        except (OSError, ValueError, TypeError, OverflowError) as error:
             raise ConversationFailure("history_unreadable") from error
         if not offset and identity is None:
             return HistoryPage(session_id=query.session_id, status="not_found")
-        return page.finish(offset, source, has_more=False)
+        return page.finish(offset, source, has_more=has_more)
 
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,

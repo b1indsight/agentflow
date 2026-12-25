@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
 
+from app.worker.state.history import migrate_history
 from app.worker.state.record import ExecutionRecord
 
 
@@ -15,7 +16,7 @@ class ExecutionStateError(RuntimeError):
     """The persisted execution evidence cannot be interpreted safely."""
 
 
-_SCHEMA_VERSION = 9
+_SCHEMA_VERSION = 10
 
 # Compound protocol values retain their typed JSON representation. Scalar fields
 # are ordinary SQL values so recovery queries can filter without decoding a journal.
@@ -162,15 +163,18 @@ def _initialize(db: sqlite3.Connection) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version == _SCHEMA_VERSION:
         return
-    if version != 8:
-        _initialize_v8(db, version)
-    # A settled pre-v70 Ask can still be the last journal entry at startup.
-    db.execute(
-        "UPDATE executions SET acknowledged_terminal=terminal, terminal=NULL"
-        " WHERE deleted=0 AND acknowledged=1 AND state='succeeded' AND archive_task IS NULL"
-        " AND acknowledged_terminal IS NULL AND json_extract(terminal,'$.result.kind')='ask'"
-        " AND json_type(terminal,'$.result.output') IS NULL"
-    )
+    if version != 9:
+        if version != 8:
+            _initialize_v8(db, version)
+        # A settled pre-v70 Ask can still be the last journal entry at startup.
+        db.execute(
+            "UPDATE executions SET acknowledged_terminal=terminal, terminal=NULL"
+            " WHERE deleted=0 AND acknowledged=1 AND state='succeeded' AND archive_task IS NULL"
+            " AND acknowledged_terminal IS NULL AND json_extract(terminal,'$.result.kind')='ask'"
+            " AND json_type(terminal,'$.result.output') IS NULL"
+        )
+    if version in (6, 7, 8, 9):
+        migrate_history(db)
     db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
 
 

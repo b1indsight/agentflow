@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import fcntl
-import hashlib
 import os
 import random
-import re
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from functools import cached_property
@@ -26,7 +24,6 @@ from app.communication.requests import ReplyRejected, request_reply
 from app.communication.session import Session, SessionClosed, Transport
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import (
-    ConversationContent,
     ConversationFailure,
     HistoryPage,
     HistoryQuery,
@@ -85,6 +82,7 @@ from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.amp.archive import AmpThreadArchives
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
+from app.worker.agents.history_file import read_only_item
 from app.worker.agents.history_links import MAX_LINKED_PAGE_BYTES, link_history, publish_attachments
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import CatalogUnavailable
@@ -428,16 +426,8 @@ class WorkerRuntime:
             if scope is not None:
                 push_redactions.reset(scope)
         if query.read_only:
-            # No attachment publication, file capabilities or raw tool payloads on this wire.
-            for item in page.items:
-                if item.public_role is None:
-                    item.content = ConversationContent()
-                elif backend == "codex":
-                    item.content = ConversationContent(text=re.sub(
-                        r"/api/files/[0-9a-f]{32}(?:#name=[^\s)<>]*)?", "[file]", item.content.text,
-                    ))
-                if item.call_id:
-                    item.call_id = hashlib.sha256(item.call_id.encode()).hexdigest()
+            # A backend name never guarantees that an injected reader filtered its response.
+            page.items = [read_only_item(item, codex=backend == "codex") for item in page.items]
         else:
             page = await self._publish_history(page, backend, query.session_id, deadline)
         if backend != "codex":
