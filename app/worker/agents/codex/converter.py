@@ -10,7 +10,7 @@ import wave
 from collections import Counter
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import SecretStr
 
@@ -28,7 +28,6 @@ from app.worker.agents.history_file import (
     MAX_LOCAL_FILES,
     LocalFileItem,
     masked_message,
-    tool_summary,
 )
 from app.worker.history_redaction import redact_history_field, redact_history_text, unsafe_call_id
 from app.worker.transfer import InlineMedia
@@ -218,6 +217,86 @@ def _compaction(row: Mapping[str, Any]) -> str:
     return body
 
 
+type _ToolFields = tuple[object, object, object, dict[tuple[int, int], InlineMedia]]
+
+
+def _live_tool(item: dict) -> _ToolFields:
+    kind = item["type"]
+    spans: dict[tuple[int, int], InlineMedia] = {}
+    args: object
+    name = item.get("tool") or kind
+    if kind == "commandExecution":
+        args = {"command": item.get("command"), "cwd": item.get("cwd")}
+        output = item.get("aggregatedOutput")
+    elif kind == "fileChange":
+        args = item.get("changes")
+        output = item.get("status")
+    elif kind in ("mcpToolCall", "dynamicToolCall"):
+        args = item.get("arguments")
+        result = item.get("result")
+        output = result.get("content") if isinstance(result, dict) else item.get("contentItems")
+        error = item.get("error")
+        if isinstance(error, dict) and isinstance(error.get("message"), str):
+            output = error["message"]
+    elif kind == "imageGeneration" and isinstance(item.get("result"), str):
+        args = {"revisedPrompt": item.get("revisedPrompt")}
+        output, spans = generated_image(item["result"])
+    else:
+        args = {k: item[k] for k in ("query", "path", "revisedPrompt", "tool") if k in item}
+        output = "[image]" if kind == "imageGeneration" else item.get("status")
+    if output is None:
+        output = item.get("status", "")
+    return name, args, output, spans
+
+
+def _rollout_tool(item: dict) -> _ToolFields:
+    kind = item["type"]
+    spans: dict[tuple[int, int], InlineMedia] = {}
+    args: object = None
+    output = item.get("output")
+    name = item.get("tool") or kind
+    if kind in ("function_call", "custom_tool_call"):
+        if not isinstance(item.get("call_id"), str):
+            raise TypeError("invalid call id")
+        name = item["name"]
+        args = item["arguments" if kind == "function_call" else "input"]
+        if not isinstance(args, str):
+            raise TypeError("invalid arguments")
+    elif kind in ("local_shell_call", "web_search_call"):
+        name = kind.removesuffix("_call")
+        args = item.get("action")
+        if isinstance(args, dict):
+            args = {key: value for key, value in args.items() if value is not None}
+            if isinstance(args.get("env"), dict):
+                args["env"] = dict.fromkeys(args["env"], "[REDACTED]")
+        elif args is None:
+            args = {"status": item["status"]} if kind == "web_search_call" and "status" in item else ""
+    elif kind == "tool_search_call":
+        name, args = "tool_search", item.get("arguments") or ""
+    elif kind == "tool_search_output":
+        tools = item.get("tools")
+        summary = {"status": item["status"]} if "status" in item else {}
+        if tools is not None:
+            summary["tools"] = [_tool_name(t) for t in tools] if isinstance(tools, list) else tools
+        output = json.dumps(summary, ensure_ascii=False) if summary else ""
+    elif kind == "image_generation_call":
+        name = "image_generation"
+        summary = {key: item[key] for key in ("status", "revised_prompt") if item.get(key)}
+        if item.get("result"):
+            summary["result"] = "[image]"
+            if isinstance(item["result"], str):
+                _, spans = generated_image(item["result"])
+        args = summary or "[image]"
+    return name, args, output, spans
+
+
+def tool_summary(item_id: str, timestamp: str | None, *, result: bool) -> HistoryItem:
+    """Drop the unpairable ID and all payloads before constructing media or attachment links."""
+    kind: Literal["tool_call", "tool_result"] = "tool_result" if result else "tool_call"
+    return HistoryItem(id=item_id, timestamp=timestamp, role="tool" if result else "assistant",
+                       kind=kind, content=ConversationContent(text=kind))
+
+
 class CodexHistoryConverter:
     """Convert live and imported Codex events with the same display rules."""
 
@@ -336,62 +415,8 @@ class CodexHistoryConverter:
             if live or kind in results:
                 yield tool_summary(result_id, timestamp, result=True)
             return
-        spans: dict[tuple[int, int], InlineMedia] = {}
-        args: object = None
-        output: Any = item.get("output")
-        name = item.get("tool") or kind
-        if live:
-            if kind == "commandExecution":
-                args = {"command": item.get("command"), "cwd": item.get("cwd")}
-                output = item.get("aggregatedOutput")
-            elif kind == "fileChange":
-                args = item.get("changes")
-                output = item.get("status")
-            elif kind in ("mcpToolCall", "dynamicToolCall"):
-                args = item.get("arguments")
-                result = item.get("result")
-                output = result.get("content") if isinstance(result, dict) else item.get("contentItems")
-                error = item.get("error")
-                if isinstance(error, dict) and isinstance(error.get("message"), str):
-                    output = error["message"]
-            elif kind == "imageGeneration" and isinstance(item.get("result"), str):
-                args = {"revisedPrompt": item.get("revisedPrompt")}
-                output, spans = generated_image(item["result"])
-            else:
-                args = {k: item[k] for k in ("query", "path", "revisedPrompt", "tool") if k in item}
-                output = "[image]" if kind == "imageGeneration" else item.get("status")
-        elif kind in ("function_call", "custom_tool_call"):
-            if not isinstance(item.get("call_id"), str):
-                raise TypeError("invalid call id")
-            name = item["name"]
-            args = item["arguments" if kind == "function_call" else "input"]
-            if not isinstance(args, str):
-                raise TypeError("invalid arguments")
-        elif kind in ("local_shell_call", "web_search_call"):
-            name = kind.removesuffix("_call")
-            args = item.get("action")
-            if isinstance(args, dict):
-                args = {key: value for key, value in args.items() if value is not None}
-                if isinstance(args.get("env"), dict):
-                    args["env"] = dict.fromkeys(args["env"], "[REDACTED]")
-            elif args is None:
-                args = {"status": item["status"]} if kind == "web_search_call" and "status" in item else ""
-        elif kind == "tool_search_call":
-            name, args = "tool_search", item.get("arguments") or ""
-        elif kind == "tool_search_output":
-            tools = item.get("tools")
-            summary = {"status": item["status"]} if "status" in item else {}
-            if tools is not None:
-                summary["tools"] = [_tool_name(t) for t in tools] if isinstance(tools, list) else tools
-            output = json.dumps(summary, ensure_ascii=False) if summary else ""
-        elif kind == "image_generation_call":
-            name = "image_generation"
-            summary = {key: item[key] for key in ("status", "revised_prompt") if item.get(key)}
-            if item.get("result"):
-                summary["result"] = "[image]"
-                if isinstance(item["result"], str):
-                    _, spans = generated_image(item["result"])
-            args = summary or "[image]"
+        extract = _live_tool if live else _rollout_tool
+        name, args, output, spans = extract(item)
         if kind not in results:
             arguments = args if not live and isinstance(args, str) else json.dumps(args, ensure_ascii=False)
             content = ConversationContent(name=redact_tool_name(name, secrets), arguments=redact_history_field(arguments, secrets))
@@ -401,11 +426,9 @@ class CodexHistoryConverter:
                                 call_id=call_id, content=content, file_spans={} if live else spans)
             if not live:
                 return
-        if output is None and live:
-            output = item.get("status", "")
         if isinstance(output, list):
             output, spans = redact_blocks(_blocks(output, live), secrets)
-        elif not spans:
+        elif not spans or not isinstance(output, str):
             output = redact_text(output, secrets)
         content = ConversationContent(text=output)
         yield LocalFileItem(id=result_id, timestamp=timestamp, role="tool", kind="tool_result",

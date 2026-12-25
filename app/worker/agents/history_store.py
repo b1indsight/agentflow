@@ -21,7 +21,7 @@ from loguru import logger
 from app.contracts.conversation import Attachment, ConversationFailure, HistoryItem
 from app.contracts.files import FileFailure
 from app.domain.models import SessionBusy, WorkspaceBinding
-from app.worker.agents.amp import AmpAttachment
+from app.worker.agents.history_file import AmpAttachmentURL
 from app.worker.agents.history_links import link_record
 from app.worker.state.database import transaction
 from app.worker.state.history import decode_history_item, encode_history_item, insert_history_row
@@ -98,11 +98,11 @@ class HistoryStore:
                 self._failed = True
                 logger.error("Stopped recording history for attempt {} ({})", attempt_id, type(error).__name__)
 
-    async def register_files(self, path: Path | InlineMedia | AmpAttachment) -> str:
+    async def register_files(self, path: Path | InlineMedia | AmpAttachmentURL) -> str:
         """Validate a file in this attempt's workspace and return its private handle."""
         if self._attempt is None:
             raise FileFailure("file_not_found")
-        if isinstance(path, AmpAttachment):
+        if isinstance(path, AmpAttachmentURL):
             return await self.files.register_console(path.model_dump(mode="json"), "amp")
         if not isinstance(path, (Path, InlineMedia)):
             raise FileFailure("file_not_found")

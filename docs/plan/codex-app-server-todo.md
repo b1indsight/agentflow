@@ -108,7 +108,7 @@ done
 - [ ] 验证 Hooks 对命令、补丁及 MCP 参数的拦截和修改范围，记录超时行为，保留沙箱和服务端鉴权。
 - [ ] 接入人工审批，覆盖审批人身份、权限范围、超时、拒绝及断线重连。
 - [ ] 用 `thread/read`、`thread/turns/list` 和 `thread/items/list` 对照[现有历史读取](../../app/worker/agents/codex/history.py)，验证旧会话、游标、工具结果和附件。
-- [ ] 用 `thread/tokenUsage/updated` 对照[现有用量统计](../../app/worker/agents/codex/usage.py)，检查恢复后累计值不重复。
+- [ ] 用 `thread/tokenUsage/updated` 对照[现有用量统计](../../app/worker/agents/codex/history.py)，检查恢复后累计值不重复。
 - [ ] 用 `account/rateLimits/read` 查询支持的账户额度，区分未知额度和零剩余额度。
 - [ ] 用 `model/list` 对照 CLI 模型目录，检查分页、可见性和推理强度。
 - [ ] 评估 `thread/fork` 与 Flow 摘要分叉的适用范围，验证截点、工作区和依赖关系。

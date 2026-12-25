@@ -7,6 +7,7 @@ import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from pydantic import SecretStr
@@ -209,7 +210,7 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
             "shell_command", "skill", "tool_search", "code_exec", "mcp__example__lookup",
         ]), b"", 0)
 
-    monkeypatch.setattr("app.worker.agents.amp.github_environment", github)
+    monkeypatch.setattr("app.worker.agents.base.github_environment", github)
     monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
     agent = AmpCodingAgent(trusted_host=True)
     result = (await agent.resume(THREAD, render_turn_message("retry", "task"), cwd=tmp_path, output_schema=schema, context=context,
@@ -433,3 +434,65 @@ async def test_download_quota_bounds_files_not_just_process_output(monkeypatch, 
     assert result.exit_code != 0
     assert (tmp_path / "attachment").stat().st_size == 1025
     assert not result.overflow and not result.timed_out
+
+
+@pytest.mark.parametrize(("resume", "persistent", "cancel", "expected"), [
+    (False, True, True, [THREAD]),
+    (True, True, True, []),
+    (False, False, True, [THREAD]),
+    (False, True, False, []),
+    (False, False, False, [THREAD]),
+])
+async def test_archive_split_init_once(monkeypatch, tmp_path, resume, persistent, cancel, expected):
+    # A cancelled command has no result, and init can straddle several pipe reads.
+    archived = []
+
+    async def run(args, **kwargs):
+        if args[:2] == ["threads", "archive"]:
+            archived.append(args[2])
+            return AmpProcessResult(b"", b"", 0)
+        data = stream()
+        for chunk in (data[:10], data[10:42], data[42:]):
+            kwargs["observe_stdout"](chunk)
+        if cancel:
+            raise asyncio.CancelledError
+        return AmpProcessResult(data, b"", 1)
+
+    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(run))
+    agent = AmpCodingAgent(trusted_host=True, history_root=tmp_path / "history")
+    context = CodingExecutionContext(keep_session=persistent)
+    call = (agent.resume(THREAD, "continue", cwd=tmp_path, context=context) if resume
+            else agent.start("start", tmp_path, context=context))
+    if cancel:
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    else:
+        assert (await call).exit_code == 1
+    assert archived == expected
+    checkpoint = tmp_path / "history" / f"{THREAD}.json"
+    if persistent:
+        assert json.loads(checkpoint.read_bytes())["complete"] is False
+    else:
+        assert not checkpoint.exists()
+
+
+@pytest.mark.parametrize(("exit_code", "timed_out", "overflow", "kind", "detail"), [
+    (1, False, False, None, "invalid Amp event stream"),
+    (0, True, False, "timeout", "Amp: no new stdout/stderr for 10s; execution timed out"),
+    (0, False, True, "output_limit", "Amp execution output exceeded byte limit"),
+])
+async def test_deep_event_preserves_failure_and_archives_thread(
+    monkeypatch, tmp_path, exit_code, timed_out, overflow, kind, detail,
+):
+    # An oversized nesting depth can break JSON decoding after a valid thread was created.
+    depth = 50_000
+    stdout = stream().splitlines()[0] + b"\n" + b"[" * depth + b"]" * depth
+    process = AmpProcessResult(stdout, b"", exit_code, timed_out=timed_out, overflow=overflow)
+    archive = AsyncMock(return_value=True)
+    monkeypatch.setattr(AmpCodingAgent, "run_process", AsyncMock(return_value=process))
+    monkeypatch.setattr(AmpCodingAgent, "archive_thread", archive)
+
+    result = await AmpCodingAgent(trusted_host=True, timeout=10).start("start", tmp_path)
+    assert result.session_id == THREAD and result.exit_code == (124 if timed_out else 1)
+    assert (result.failure_kind, result.failure_detail) == (kind, detail)
+    archive.assert_awaited_once_with(THREAD)

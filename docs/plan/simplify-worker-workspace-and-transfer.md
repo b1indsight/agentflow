@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | B | Flow #287（`#flow/287/conversation`） | 工作区和传输边界，沿用 #410 的 SQLite v10 |
 | [A](worker-execution-state-and-sqlite-v10.md) | Flow #288（`#flow/288/conversation`） | 执行与状态主链路，清理 `executions` 死列并规范化 `kv` |
-| C | Flow #289（`#flow/289/conversation`） | Agent 驱动与历史子系统 |
+| [C](simplify-worker-agents-and-history.md) | Flow #289（`#flow/289/conversation`） | Agent 驱动与历史子系统 |
 
 保留 [权限策略模块](../../app/worker/permissions.py) 和 `permissions=FULL_ACCESS` 注入链路，供未来沙箱使用。
 

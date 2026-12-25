@@ -8,7 +8,7 @@ import re
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
@@ -18,9 +18,11 @@ from typing import Any, BinaryIO
 import ijson
 from ijson.backends import python as json_backend
 from loguru import logger
+from pydantic import JsonValue
 
 from app.contracts.conversation import (
     AMP_THREAD_PATTERN,
+    ConversationContent,
     ConversationFailure,
     HistoryItem,
     HistoryPage,
@@ -29,13 +31,15 @@ from app.contracts.conversation import (
 from app.worker.agents.history_file import (
     MAX_PAGE,
     HistoryPageBuilder,
+    HistoryReaders,
     check_boundary,
     fit_history_item,
+    masked_message,
 )
 from app.worker.state.database import write_private_record
+from app.worker.workspace.credentials import credential_values, redact_agent_text
 
 MAX_RECOVERY = 64 * 1024 * 1024
-Project = Callable[[dict[str, Any], str, tuple[str, ...]], list[HistoryItem]]
 Export = Callable[[str, Callable[[bytes], None]], bool]
 
 
@@ -123,11 +127,70 @@ def align_text(known: list[tuple[str, str]], segment: list[tuple[str, HistoryIte
     return first
 
 
-class AmpTranscript:
+def redact_amp_json(value: JsonValue, secrets: Iterable[str] = ()) -> str:
+    """Redact parsed tool payloads and serialize once for public history."""
+    secrets = tuple(secret for secret in secrets if secret)
+
+    def walk(item: JsonValue) -> JsonValue:
+        if isinstance(item, str):
+            return redact_agent_text(item, secrets)
+        if isinstance(item, list):
+            return [walk(child) for child in item]
+        if isinstance(item, dict):
+            return {redact_agent_text(key, secrets): walk(child) for key, child in item.items()}
+        return item
+
+    return json.dumps(walk(value), separators=(",", ":"))
+
+
+def _items(message: dict[str, Any], session_id: str,
+           secrets: tuple[str, ...] = ()) -> list[HistoryItem]:
+    role = message.get("role")
+    message_id = message.get("protocolMessageID")
+    blocks = message.get("content")
+    timestamp = message.get("createdAt") if isinstance(message.get("createdAt"), str) else None
+    if not isinstance(message_id, str):
+        # The transcript assigns an offset-based ID to records without a native identity.
+        return [masked_message(session_id, timestamp)]
+    if role not in ("user", "assistant", "system", "developer") or not isinstance(blocks, list):
+        return [masked_message(f"{session_id}:{message_id}:0", timestamp)]
+    # Amp delivers automated events as user messages, but they are not human input.
+    meta = message.get("meta")
+    automated = role == "user" and isinstance(meta, dict) and meta.get("fromAutomation") is True
+    items: list[HistoryItem] = []
+    secrets += credential_values(os.environ)
+    for block_index, block in enumerate(blocks):
+        kind = block.get("type") if isinstance(block, dict) else None
+        if kind == "thinking":
+            continue
+        item_id = f"{session_id}:{message_id}:{block_index}"
+        if kind == "text" and isinstance(block.get("text"), str):
+            text = redact_agent_text(block["text"], secrets)
+            items.append(HistoryItem(id=item_id, timestamp=timestamp,
+                                     role="system" if automated else role, kind="message",
+                                     content=ConversationContent(text=text)))
+        elif (kind == "tool_use" and isinstance(block.get("name"), str)
+              and isinstance(block.get("id"), str)):
+            arguments = redact_amp_json(block.get("input", {}), secrets)
+            items.append(HistoryItem(id=item_id, timestamp=timestamp, role="assistant", kind="tool_call",
+                                     call_id=block["id"], content=ConversationContent(
+                                         name=block["name"], arguments=arguments)))
+        elif (kind == "tool_result" and isinstance(block.get("toolUseID"), str)
+              and isinstance(block.get("run"), dict)):
+            text = redact_amp_json(block["run"].get("result", {}), secrets)
+            items.append(HistoryItem(id=item_id, timestamp=timestamp, role="tool", kind="tool_result",
+                                     call_id=block["toolUseID"], content=ConversationContent(text=text)))
+        else:
+            items.append(masked_message(item_id, timestamp))
+    return items
+
+
+class AmpHistory:
     """One store per locked worker root. Only known gaps trigger a native export."""
 
-    def __init__(self, root: Path, project: Project, export: Export) -> None:
-        self.root, self.project, self.export = root, project, export
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self._reads = HistoryReaders()
         self.lock = threading.RLock()
         self.active: dict[str, Checkpoint] = {}
         self.repairing: set[str] = set()
@@ -164,7 +227,19 @@ class AmpTranscript:
     def save(path: Path, state: Checkpoint) -> None:
         write_private_record(path.with_suffix(".json"), json.dumps(asdict(state)))
 
-    def query(self, query: HistoryQuery) -> HistoryPage:
+    def capture(self, session_id: str | None, prompt: str, secrets: tuple[str, ...]) -> Capture:
+        return Capture(self, session_id, prompt, secrets)
+
+    def query(self, query: HistoryQuery, export: Export) -> HistoryPage:
+        with self._reads.reader():
+            try:
+                return self._page_or_repair(query, export)
+            except ConversationFailure:
+                raise
+            except (OSError, ValueError, TypeError, KeyError, RecursionError) as exc:
+                raise ConversationFailure("history_unreadable") from exc
+
+    def _page_or_repair(self, query: HistoryQuery, export: Export) -> HistoryPage:
         sid = query.session_id
         if query.read_only and not self.root.exists():
             return HistoryPage(session_id=sid, status="not_found")
@@ -224,7 +299,7 @@ class AmpTranscript:
 
                 def message(row: dict) -> None:
                     nonlocal position, byte_count
-                    for item in self.project(row, sid, ()):
+                    for item in _items(row, sid, ()):
                         key = record_key(item)
                         byte_count += len(item.model_dump_json().encode())
                         if byte_count > MAX_RECOVERY:
@@ -242,7 +317,7 @@ class AmpTranscript:
                         else:
                             segment.append((key, item))
 
-                if not read_export(sid, self.export, message):
+                if not read_export(sid, export, message):
                     if stamp is not None or path.exists():
                         raise ConversationFailure("history_unreadable")
                     if query.cursor:
@@ -338,7 +413,7 @@ class Capture:
     """Append complete public events while a coding process owns its thread."""
 
     def __init__(
-        self, store: AmpTranscript, expected: str | None, prompt: str, secrets: tuple[str, ...]
+        self, store: AmpHistory, expected: str | None, prompt: str, secrets: tuple[str, ...]
     ):
         self.store, self.expected, self.prompt, self.secrets = store, expected, prompt, secrets
         self.sid = ""
@@ -444,7 +519,7 @@ class Capture:
     def write(self, role: str, blocks: list) -> None:
         assert self.file is not None
         state = self.store.active[self.sid]
-        items = self.store.project(
+        items = _items(
             {
                 "role": role,
                 "createdAt": datetime.now(UTC).isoformat(),

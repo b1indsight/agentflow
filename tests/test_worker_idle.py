@@ -188,3 +188,12 @@ async def test_activity_before_idle_deadline_renews_only_the_idle_window(monkeyp
     with pytest.raises(TimeoutError):
         await wait_for_inactivity(io, timeout=10, last_activity=lambda: activity)
     assert waits == [10, 8] and not io.done()
+
+
+async def test_forced_termination_wait_timeout_does_not_replace_cancellation(monkeypatch):
+    # A descendant may keep inherited pipes open even after the group is killed.
+    proc = SimpleNamespace(pid=123, returncode=None, wait=AsyncMock(side_effect=TimeoutError))
+    monkeypatch.setattr(cli_process, "process_groups", lambda pid: {pid})
+    monkeypatch.setattr(cli_process, "signal_groups", lambda groups, sig: None)
+    await cli_process.stop_process(proc, grace=1)
+    assert proc.wait.await_count == 2

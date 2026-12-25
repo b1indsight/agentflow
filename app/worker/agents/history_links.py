@@ -1,11 +1,11 @@
-"""Register Markdown destinations and publish only the files bound to the current record."""
+"""Read session history, filter read-only views and publish record-bound attachments."""
 
 import asyncio
 import mimetypes
 import os
 import re
 from bisect import bisect_right
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from itertools import accumulate
@@ -19,6 +19,7 @@ from markdown_it.rules_core import StateCore
 from markdown_it.rules_inline import StateInline, image, link
 from markdown_it.rules_inline.text import text as inline_text
 from mdit_py_plugins.footnote import footnote_plugin
+from pydantic import SecretStr, ValidationError
 from pydantic_core import to_json
 
 from app.contracts.conversation import (
@@ -28,18 +29,24 @@ from app.contracts.conversation import (
     ConversationFailure,
     HistoryItem,
     HistoryPage,
+    HistoryQuery,
 )
 from app.contracts.files import FileFailure
 from app.contracts.turn_content import revision_markdown_parts
-from app.worker.agents.amp import AmpAttachment
-from app.worker.agents.history_file import MAX_LOCAL_FILES, LocalFileItem
+from app.worker.agents.base import CodingAgent
+from app.worker.agents.history_file import (
+    MAX_LOCAL_FILES,
+    AmpAttachmentURL,
+    LocalFileItem,
+    read_only_item,
+)
 from app.worker.history_redaction import (
     FILE_URL,
     PUBLIC_PATH,
     local_attachment,
 )
 from app.worker.transfer import InlineMedia
-from app.worker.workspace.credentials import credential_values, redact_agent_text
+from app.worker.workspace.credentials import credential_values, push_redactions, redact_agent_text
 
 MAX_LINKED_PAGE_BYTES = 256 * 1024
 
@@ -66,7 +73,7 @@ def _local_path(destination: str) -> Path | None:
 
 @dataclass(frozen=True)
 class _Destination:
-    source: Path | AmpAttachment | InlineMedia
+    source: Path | AmpAttachmentURL | InlineMedia
     kind: Literal["markdown", "bare", "media"] = "markdown"
     sensitive: bool = False
 
@@ -103,14 +110,14 @@ def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _De
         url.lower().startswith("file:") and _local_path(url) is not None
     )
     spans: dict[tuple[int, int], _Destination] = {}
-    definitions: dict[str, tuple[int, int, Path | AmpAttachment]] = {}
+    definitions: dict[str, tuple[int, int, Path | AmpAttachmentURL]] = {}
     used: set[str] = set()
     inline_source = ""
     inline_positions = _Positions()
 
     def record(
         source: str, start: int, end: int, positions: _Positions,
-    ) -> tuple[int, int, Path | AmpAttachment] | None:
+    ) -> tuple[int, int, Path | AmpAttachmentURL] | None:
         while start < end and source[start] in " \t\n":
             start += 1
         result = md.helpers.parseLinkDestination(source, start, end)
@@ -118,10 +125,10 @@ def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _De
             return None
         if PUBLIC_PATH.match(result.str):
             return None
-        path: Path | AmpAttachment | None = _local_path(result.str)
+        path: Path | AmpAttachmentURL | None = _local_path(result.str)
         if path is None:
             try:
-                path = AmpAttachment(url=result.str)
+                path = AmpAttachmentURL(url=result.str)
             except ValueError:
                 return None
         angled = source[start] == "<"
@@ -265,7 +272,7 @@ async def _resolve[T](
     return resolved
 
 
-type _Source = Path | AmpAttachment | InlineMedia
+type _Source = Path | AmpAttachmentURL | InlineMedia
 type _Spans = dict[tuple[int, int], _Destination]
 
 
@@ -349,7 +356,7 @@ async def link_history(
     async def publish(path: _Source) -> str:
         if isinstance(path, InlineMedia):
             raise FileFailure("file_unreadable")
-        value = await register(path.url, "amp") if isinstance(path, AmpAttachment) else await register(path, backend)
+        value = await register(path.url, "amp") if isinstance(path, AmpAttachmentURL) else await register(path, backend)
         return f"{value}#name={quote(path.name, safe='')}"
 
     page = page.model_copy(deep=True)
@@ -413,3 +420,42 @@ async def link_record(
     handles = await _resolve((dest.source for dest in spans.values()), register, deadline)
     secrets = tuple(v.get_secret_value() for v in item.file_secrets) if isinstance(item, LocalFileItem) else ()
     return await asyncio.to_thread(_finalize, row, spans, remaining, handles, secrets)
+
+
+async def read_history(
+    query: HistoryQuery, agents: Mapping[str, CodingAgent], *,
+    push_tokens: set[SecretStr], deadline: float,
+    register: Callable[[Path | str, str], Awaitable[str]], publish: Callable[[str], Awaitable[str]],
+) -> HistoryPage:
+    """Apply the session's output policy even when a custom reader supplies the page."""
+    backend = "amp" if query.session_id.startswith("T-") else "codex"
+    if query.session_id.startswith("agy-"):
+        backend = "agy"
+    source = agents[backend]
+    # Mask tokens still held by running executions, including rotated credentials.
+    scope = push_redactions.set(push_tokens) if backend == "codex" else None
+    try:
+        async with asyncio.timeout_at(deadline):
+            page = await asyncio.to_thread(source.read_history, query)
+    except TimeoutError:
+        raise ConversationFailure("query_timeout") from None
+    finally:
+        if scope is not None:
+            push_redactions.reset(scope)
+    if query.read_only:
+        # A backend name never guarantees that an injected reader filtered its response.
+        page.items = [read_only_item(item, codex=backend == "codex") for item in page.items]
+    elif backend == "codex":
+        page = await publish_attachments(page, publish, deadline)
+    else:
+        page = await link_history(page, register, backend=backend, deadline=deadline)
+    if backend != "codex":
+        return page
+    # Revalidate mutable projections after publication and strip all worker-only metadata.
+    try:
+        result = HistoryPage.model_validate(page.model_dump())
+    except ValidationError as error:
+        raise ConversationFailure("history_unreadable") from error
+    if sum(len(item.model_dump_json().encode()) for item in result.items) > MAX_LINKED_PAGE_BYTES:
+        raise ConversationFailure("history_unreadable")
+    return result

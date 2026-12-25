@@ -22,8 +22,7 @@ from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
 from app.worker.agents.codex.converter import CodexHistoryConverter
-from app.worker.agents.codex.history import CodexHistory
-from app.worker.agents.codex.rollout import CodexRollouts
+from app.worker.agents.codex.history import CodexHistory, CodexRollouts
 from app.worker.agents.history_links import MAX_LINKED_PAGE_BYTES
 from app.worker.agents.history_store import HistoryRecovery, HistoryStore
 from app.worker.config import WorkerSettings
@@ -747,7 +746,7 @@ async def test_invalid_final_history_page_is_a_query_failure(worker, monkeypatch
     query = HistoryQuery(attempt_id=1, session_id=SESSION)
     bad = HistoryItem(id="bad", role="assistant", kind="message", content={"text": "content"})
     bad.timestamp = "x" * 65
-    monkeypatch.setattr(worker, "_publish_history", AsyncMock(side_effect=[
+    monkeypatch.setattr("app.worker.agents.history_links.publish_attachments", AsyncMock(side_effect=[
         HistoryPage(session_id=SESSION, items=[bad]), HistoryPage(session_id=SESSION),
     ]))
     with pytest.raises(ConversationFailure, match="history_unreadable"):
@@ -899,7 +898,12 @@ async def test_runtime_filters_read_only_history_from_replacement_codex(worker, 
     agent = Mock()
     agent.read_history.return_value = HistoryPage(session_id=SESSION, items=items)
     monkeypatch.setitem(worker._agents, "codex", agent)
+    register, publish = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(worker, "register_file", register)
+    monkeypatch.setattr(worker, "publish_files", publish)
     page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, read_only=True))
+    register.assert_not_called()
+    publish.assert_not_called()
     assert [item.call_id for item in page.items[:2]] == [hashlib.sha256(b"raw").hexdigest()] * 2
     assert "private" not in page.model_dump_json()
     assert page.items[2].content.text == f"[file]({'*' * len(LINK)})"

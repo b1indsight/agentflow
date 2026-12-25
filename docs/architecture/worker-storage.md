@@ -16,15 +16,21 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 协议 v66 在 Worker 主行记录跨仓库执行上限，旧库补列默认 10。控制端统计同一 Worker 所有仓库目录行非空的 `current_job_id`，包含已领取待准备、清单缺失但尚未安全释放的分配。默认推理目录和仅保留绑定的工作区不占名额。结果应用和停止回执沿用[原分配身份校验](../../app/persistence/stops.py)，无需维护额外计数器。
 
+## 会话读取
+
+Runtime 提供查询截止时间、执行中的凭据集合和文件操作。共享入口按会话 ID 选择 [Amp](../../app/worker/agents/amp/history.py)（`T-`）、[Agy](../../app/worker/agents/agy/history.py)（`agy-`）或 Codex（无前缀）。只有 Codex 在读取期间设置推送凭据脱敏上下文。Amp 的实时捕获与导出修复共用消息投影。Agy 从本机 transcript 分页。两者的普通查询在返回前登记文件，所有只读查询均跳过登记和发布。
+
+Amp 历史实例、Agy 原生历史和各 Codex rollout 读取器分别有两个并发名额。受限读取在同步线程退出时归还名额，第三次并发读取立即报 `query_busy`。Codex 的 SQLite 分页不占 rollout 名额。
+
 ## Codex 的标准历史
 
-执行期间，[Codex 适配器](../../app/worker/agents/codex/__init__.py) 用 `store.recording(binding, attempt_id)` 打开写入器。`_Turn.event()` 将完成通知交给转换器，等待 `writer.append(items)` 提交后继续读 stdout。实时和恢复共用转换器、`_link_batch` 和 `link_record`。转换器在构造消息前清理正文和元数据。实时录制和恢复共用 `HistoryStore._insert()`。写入器和旧库迁移共用 [SQLite 历史格式](../../app/worker/state/history.py)，校验最终正文，只关联正文中保留的附件。[附件登记](../../app/worker/agents/history_links.py)用最终本地链接和编码后的文件名计算 UTF-8 增量，放不下时保留普通路径，含凭据的路径在登记失败或空间不足时也会遮蔽。本地登记使用真实路径。解码后的文件名若命中本轮或环境凭据，写入前按 URL 编码后的字节数用下划线等长遮蔽，仅保留未命中凭据的常规扩展名。链接和附件表共用遮蔽后的展示名。写入器在开启历史写事务前完成脱敏、匿名调用 ID 生成和 UTF-8 序列化。读取时，`HistoryStore` 把匿名 ID 放入 `HistoryItem` 的私有属性。Codex 按只读视图的大小分页。Runtime 对所有后端统一执行只读过滤，复用 `HistoryItem.anonymous_id` 保留的配对键，`HistoryPage` 的公开响应不包含该私有属性。无法编码为 UTF-8 的孤立代理码位会在计算长度前替换成 `[masked]`，保留可读文字和后续记录。事务内从上一条记录末尾开始分配偏移，每行占用 JSON 原文的 UTF-8 字节数加一个 LF 字节，正文与附件关联一起提交。关闭录制时，写入器拒绝排队和新增的写入，等待已持有写锁的追加操作完成，再解除 Attempt 绑定并释放 Flow 锁。中断后已提交的批次保留。
+执行期间，[Codex 适配器](../../app/worker/agents/codex/__init__.py) 用 `store.recording(binding, attempt_id)` 打开写入器。`_Turn.event()` 将完成通知交给转换器，等待 `writer.append(items)` 提交后继续读 stdout。实时和恢复共用转换器、`_link_batch` 和 `link_record`。转换器在构造消息前清理正文和元数据。实时录制和恢复共用 `HistoryStore._insert()`。写入器和旧库迁移共用 [SQLite 历史格式](../../app/worker/state/history.py)，校验最终正文，只关联正文中保留的附件。[附件登记](../../app/worker/agents/history_links.py)用最终本地链接和编码后的文件名计算 UTF-8 增量，放不下时保留普通路径，含凭据的路径在登记失败或空间不足时也会遮蔽。本地登记使用真实路径。解码后的文件名若命中本轮或环境凭据，写入前按 URL 编码后的字节数用下划线等长遮蔽，仅保留未命中凭据的常规扩展名。链接和附件表共用遮蔽后的展示名。写入器在开启历史写事务前完成脱敏、匿名调用 ID 生成和 UTF-8 序列化。读取时，`HistoryStore` 把匿名 ID 放入 `HistoryItem` 的私有属性。Codex 按只读视图的大小分页。[共享历史入口](../../app/worker/agents/history_links.py)对所有后端统一执行只读过滤，复用 `HistoryItem.anonymous_id` 保留的配对键，`HistoryPage` 的公开响应不包含该私有属性。无法编码为 UTF-8 的孤立代理码位会在计算长度前替换成 `[masked]`，保留可读文字和后续记录。事务内从上一条记录末尾开始分配偏移，每行占用 JSON 原文的 UTF-8 字节数加一个 LF 字节，正文与附件关联一起提交。关闭录制时，写入器拒绝排队和新增的写入，等待已持有写锁的追加操作完成，再解除 Attempt 绑定并释放 Flow 锁。中断后已提交的批次保留。
 
 [HistoryStore](../../app/worker/agents/history_store.py) 用 `export_jsonl(attempt_id)` 导出该轮快照，传入 `offset` 和 `limit` 可按记录分页。导出内容只保留本地引用。导出时用 `with_attachments=True` 可在每行 JSONL 之外取得对应的附件列表。调用 `await writer.register_files(path)` 可取得本地句柄，调用 `await worker.publish_files(handle)` 向控制端登记并取得链接。
 
 控制台和只读请求都按 Attempt 调用 `HistoryStore.read_items()`，取得 `HistoryItem` 和是否还有下一条记录的标志。查询与导出共用同一条读取路径，在同一事务内统计和读取记录。只读查询不加载附件关联。普通查询通过 `publish_files()` 发布已登记的附件，只读查询跳过发布。缺失记录需要显式恢复。查询与导出的 `offset` 仍按条数计算，负值或超过记录总数时返回 `cursor_invalid`。版本 10 升级在同一事务内转换原有附件标记，按最终 JSONL 顺序重算正文和附件的 `seq`，保留去重键。版本 9 以已部署的 main 为准，Ask 回执已迁移，历史仍按行号排序。升级时暂存正文和附件两张表，每个 Attempt 的首行从字节 0 开始。
 
-[HistoryRecovery.recover](../../app/worker/agents/history_store.py) 接收原生文件路径和一个 Attempt 的原始分配 `(binding, attempt_id)`。调用方确认该文件只属于这一轮。读取器核对文件名和元数据中的会话 ID，复用实时录制的 `CodexHistoryConverter.convert()` 转换。完成附件处理后，在同一个 SQLite 事务中删除该轮旧数据并插入全部新记录。转换结果暂存在内存中。写入和恢复在同一 Flow 内互斥，提交失败保留旧数据。
+[HistoryRecovery.recover](../../app/worker/agents/history_store.py) 接收原生文件路径和一个 Attempt 的原始分配 `(binding, attempt_id)`。调用方确认该文件只属于这一轮。[Codex 读取器](../../app/worker/agents/codex/history.py)核对文件名，与模型设置、用量读取共用安全打开和会话元数据核验。转换器分别提取原生记录与实时事件的工具字段，共用脱敏和输出格式。完成附件处理后，在同一个 SQLite 事务中删除该轮旧数据并插入全部新记录。转换结果暂存在内存中。写入和恢复在同一 Flow 内互斥，提交失败保留旧数据。
 
 普通附件直接引用工作区原件。原地修改后可下载最新内容，删除或文件身份变化后返回 404。内嵌图片、音频和生成图片在 `artifacts/<workspace>/<generation>/` 内按内容去重。文件服务从 Worker 根目录逐级打开目录，使用同一目录描述符写入临时文件、发布和验证内容。该目录禁止通过正文路径注册。登记与下载均在工作区锁内校验绑定。工作区重新分配后旧链接失效，换代初始化时清除上一代媒体，即使磁盘用量低于回收阈值也会清除。历史正文和附件关联继续保留。
 

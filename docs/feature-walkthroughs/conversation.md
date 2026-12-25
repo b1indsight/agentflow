@@ -159,6 +159,12 @@ uv run pytest -q -rs tests/test_conversation_proxy.py tests/test_conversation_e2
 
 [重写前的说明](https://github.com/b1indsight/agentflow/blob/870a9bf35d6f2f4883f3f31d0f88108d96477d3b/docs/feature-walkthroughs/conversation.md)
 
+## 核对 Worker 的会话边界
+
+1. 在已注册的 Worker 上分别查询含文件的 Amp、Agy 和 Codex 会话。先请求只读页，确认未调用文件登记与发布，工具参数不可见。再请求普通页，检查可用链接和分页顺序。即使[替换 Codex 读取器](../../tests/test_history_file_links.py)，只读页仍须过滤。
+2. [取消首次 Amp 执行](../../tests/test_amp_driver.py)，让初始化事件分多块到达。收到完整线程 ID 后应只归档一次。取消续办时原线程仍可用。
+3. 对同一 Worker 派发[独立归档任务](../../tests/test_worker_runtime.py)。非 Amp 会话直接成功。模拟 Amp 归档异常，确认收到失败回执后连接仍能处理任务。
+
 ## 核对 Worker 留存的 Codex 历史
 
 1. 在执行结束前调用 `worker.history_store.export_jsonl(attempt_id, limit=10)`，确认报告链接为 `/api/files/<本地 ID>#name=<编码后的文件名>`。若文件名在 URL 解码后命中本轮凭据，确认链接和附件表中的展示名都已[等长遮蔽](../../tests/test_history_file_links.py)。调用 `await writer.register_files(report)` 后，把句柄传给 `await worker.publish_files(handle)`，确认返回的链接可下载。[实时记录与下载演练](../../tests/test_codex_app_server.py)
@@ -169,6 +175,9 @@ uv run pytest -q -rs tests/test_conversation_proxy.py tests/test_conversation_e2
 导入时使用该 Worker 的原始分配记录。以下示例假定整个文件属于同一轮，`secrets` 是该轮需脱敏的凭据。
 
 ```python
+from app.worker.agents.codex.history import CodexHistory, CodexRollouts
+from app.worker.agents.history_store import HistoryRecovery
+
 store = worker.history_store
 history = CodexHistory(CodexRollouts(), secrets=secrets)
 recovery = HistoryRecovery(store, history)

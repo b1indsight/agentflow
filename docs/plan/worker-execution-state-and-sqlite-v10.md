@@ -4,7 +4,7 @@
 
 单元 A（Flow #288）承接[单元 B](simplify-worker-workspace-and-transfer.md)（#413）。让并发 Flow 共享执行器，各自隔离运行数据，每次状态转换只校验一份持久化记录。消除重复写入和常态读取中的历史格式转换。保留全部对外行为、协议、错误语义、权限预留和包依赖方向。
 
-[历史字节游标](history-byte-cursor.md)（#410）已占用 SQLite v10。**本次清理使用 v11**，覆盖已运行 v10 的 Worker，保留 v3–v9 自动升级。只改变本地数据库版本，执行记录版本仍为 5。Agent 驱动与历史子系统留给单元 C（Flow #289，`#flow/289/conversation`）。C 方案落库时再互链。
+[历史字节游标](history-byte-cursor.md)（#410）已占用 SQLite v10。**本次清理使用 v11**，覆盖已运行 v10 的 Worker，保留 v3–v9 自动升级。只改变本地数据库版本，执行记录版本仍为 5。[单元 C](simplify-worker-agents-and-history.md)（Flow #289）负责 Agent 驱动与历史子系统。
 
 ## 方案
 

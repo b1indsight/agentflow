@@ -81,37 +81,35 @@ async def stop_process(
     proc: asyncio.subprocess.Process, *, grace: float | None = None, start_new_session: bool = True,
 ) -> None:
     """Bound cleanup before propagating cancellation; arbitrary daemons need external isolation."""
+    async def reap() -> None:
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except TimeoutError:
+            logger.warning("Agent cleanup exceeded its time limit after termination")
+
     if not start_new_session:
         if proc.returncode is None:
             try:
                 proc.kill()
             except ProcessLookupError:
                 pass
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5)
-        except TimeoutError:
-            logger.warning("Agent cleanup exceeded its time limit after termination")
+        await reap()
         return
     wait = TERMINATION_GRACE if grace is None else grace
     groups = (await asyncio.to_thread(process_groups, proc.pid)
               if proc.returncode is None or wait > 0 else {proc.pid})
-    if wait > 0:
-        signal_groups({proc.pid}, signal.SIGTERM)
-        try:
+    try:
+        if wait > 0:
+            signal_groups({proc.pid}, signal.SIGTERM)
             await asyncio.wait_for(proc.wait(), timeout=wait)
-        except TimeoutError:
-            logger.warning("Agent forced termination; detached-process cleanup is best effort")
-        finally:
-            # Include separate native shell PGIDs captured while the CLI still owned them.
+    except TimeoutError:
+        logger.warning("Agent forced termination; detached-process cleanup is best effort")
+    finally:
+        # Include native shell groups captured while the CLI still owned them.
+        if wait > 0:
             signal_groups(groups, signal.SIGTERM)
-            signal_groups(groups, signal.SIGKILL)
-            await asyncio.wait_for(proc.wait(), timeout=5)
-    else:
         signal_groups(groups, signal.SIGKILL)
-        try:
-            await asyncio.wait_for(proc.wait(), timeout=5)
-        except TimeoutError:
-            logger.warning("Agent cleanup exceeded its time limit after termination")
+        await reap()
 
 
 async def run_cli_process(
@@ -123,9 +121,9 @@ async def run_cli_process(
     observe_stdout: Callable[[bytes], None] | None = None,
     open_stdin: Callable[[asyncio.StreamWriter], None] | None = None,
     stream_stdout: Callable[[bytes], Awaitable[None] | None] | None = None,
-    on_cancel: Callable[[bytes], Awaitable[None]] | None = None,
+    discard_stderr: bool = False,
 ) -> ProcessResult:
-    """Read both pipes concurrently and reap the process group on every exit path."""
+    """Drain captured pipes concurrently and reap the process group on every exit path."""
     payload = input_data.encode() if isinstance(input_data, str) else input_data
     stderr_limit = max_stdout if max_stderr is None else max_stderr
     # Usage queries and thread maintenance run without a workspace and must not
@@ -137,7 +135,7 @@ async def run_cli_process(
     proc = await asyncio.create_subprocess_exec(
         *command, cwd=cwd, env=env,
         stdin=asyncio.subprocess.PIPE if payload is not None or open_stdin else asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL if discard_stderr else asyncio.subprocess.PIPE,
         start_new_session=start_new_session,
     )
     stdout, stderr = bytearray(), bytearray()
@@ -174,8 +172,9 @@ async def run_cli_process(
                 pass  # Early CLI rejections can close stdin before consuming the prompt.
 
     tasks = [asyncio.create_task(read(proc.stdout, stdout, max_stdout)),
-             asyncio.create_task(read(proc.stderr, stderr, stderr_limit)),
              asyncio.create_task(proc.wait())]
+    if proc.stderr is not None:
+        tasks.append(asyncio.create_task(read(proc.stderr, stderr, stderr_limit)))
     if payload is not None:
         tasks.append(asyncio.create_task(feed(payload)))
     io = asyncio.gather(*tasks)
@@ -190,13 +189,12 @@ async def run_cli_process(
         if (payload is not None or open_stdin) and proc.stdin is not None:
             proc.stdin.close()
 
-        async def discard(stream: asyncio.StreamReader | None) -> None:
-            assert stream is not None
+        async def discard(stream: asyncio.StreamReader) -> None:
             while await stream.read(8192):
                 pass
 
         # Drain after overflow without retaining any more bytes so paused pipes cannot block wait.
-        draining = asyncio.gather(discard(proc.stdout), discard(proc.stderr))
+        draining = asyncio.gather(*(discard(pipe) for pipe in (proc.stdout, proc.stderr) if pipe is not None))
         try:
             await stop_process(proc, grace=grace, start_new_session=start_new_session)
             try:
@@ -236,7 +234,5 @@ async def run_cli_process(
                 cancelled = True
         stopping.result()
     if cancelled:
-        if on_cancel is not None:
-            await on_cancel(bytes(stdout))
         raise asyncio.CancelledError
     return ProcessResult(bytes(stdout), bytes(stderr), proc.returncode or 0, timed_out, overflow)
