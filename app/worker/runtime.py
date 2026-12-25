@@ -82,6 +82,7 @@ from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.amp.archive import AmpThreadArchives
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
+from app.worker.agents.history_file import read_only_item
 from app.worker.agents.history_links import MAX_LINKED_PAGE_BYTES, link_history, publish_attachments
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import CatalogUnavailable
@@ -90,7 +91,6 @@ from app.worker.execution.ask import ask_output_fields, run_ask
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.health import HealthFile
-from app.worker.history_record import read_only_item
 from app.worker.permissions import FULL_ACCESS
 from app.worker.state.database import WORKER_ID, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
@@ -426,6 +426,7 @@ class WorkerRuntime:
             if scope is not None:
                 push_redactions.reset(scope)
         if query.read_only:
+            # A backend name never guarantees that an injected reader filtered its response.
             page.items = [read_only_item(item, codex=backend == "codex") for item in page.items]
         else:
             page = await self._publish_history(page, backend, query.session_id, deadline)

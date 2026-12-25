@@ -23,14 +23,16 @@ from app.contracts.files import FileFailure
 from app.domain.models import SessionBusy, WorkspaceBinding
 from app.worker.agents.amp import AmpAttachment
 from app.worker.agents.history_links import link_record
-from app.worker.history_record import HistoryRow
-from app.worker.state.database import insert_history_row, transaction
+from app.worker.state.database import encode_history_item, insert_history_row, transaction
 from app.worker.transfer import InlineMedia, WorkerFileService
 
 if TYPE_CHECKING:
     from app.worker.agents.codex.history import CodexHistory
 
 BATCH_ITEMS = 16
+
+# SQLite parameters only: source key, serialized UTF-8 and the applied attachments.
+type _Insert = tuple[str, bytes, list[Attachment]]
 
 
 def _attachments(db: Connection, flow_id: int, attempt_id: int, seq: int) -> list[Attachment]:
@@ -105,9 +107,14 @@ class HistoryStore:
             raise FileFailure("file_not_found")
         return await self.files.register_history(path, self._attempt[0])
 
-    async def _link_batch(self, items: Sequence[HistoryItem], *, live: bool) -> list[HistoryRow]:
+    async def _link_batch(self, items: Sequence[HistoryItem], *, live: bool) -> list[_Insert]:
         deadline = asyncio.get_running_loop().time() + 10
-        return [await link_record(item, self.register_files, deadline=deadline, live=live) for item in items]
+        rows = []
+        for item in items:
+            linked = await link_record(item, self.register_files, deadline=deadline, live=live)
+            raw, refs = await asyncio.to_thread(encode_history_item, linked)
+            rows.append((linked.id, raw, refs))
+        return rows
 
     def _pending(self, flow_id: int, attempt_id: int, items: Sequence[HistoryItem]) -> list[HistoryItem]:
         """Avoid publishing files again for already committed events, including turn summaries."""
@@ -188,7 +195,7 @@ class HistoryRecovery:
             raise ConversationFailure("history_unavailable") from error
 
 
-def _insert(root: Path, batch: Sequence[HistoryRow],
+def _insert(root: Path, batch: Sequence[_Insert],
             flow_id: int, attempt_id: int, *, replace: tuple[Path, os.stat_result, Event] | None = None) -> None:
     with transaction(root, write=True) as db:
         if replace:
@@ -199,7 +206,7 @@ def _insert(root: Path, batch: Sequence[HistoryRow],
         ).fetchone()
         start = seq[0] if seq else 0
         for row in batch:
-            start = insert_history_row(db, flow_id, attempt_id, start, row)
+            start = insert_history_row(db, flow_id, attempt_id, start, *row)
         if replace:
             rollout, original, abort = replace
             current = rollout.stat()

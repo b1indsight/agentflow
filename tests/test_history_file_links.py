@@ -2,11 +2,12 @@
 
 import asyncio
 import base64
+import hashlib
 import io
 import json
 import sqlite3
 import wave
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import quote
 
 import pytest
@@ -26,9 +27,8 @@ from app.worker.agents.codex.rollout import CodexRollouts
 from app.worker.agents.history_links import MAX_LINKED_PAGE_BYTES
 from app.worker.agents.history_store import HistoryRecovery, HistoryStore
 from app.worker.config import WorkerSettings
-from app.worker.history_record import StoredItem
 from app.worker.runtime import WorkerRuntime
-from app.worker.state.database import transaction
+from app.worker.state.database import decode_history_item, transaction
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_conversation_history import (
     AMP_SESSION,
@@ -553,12 +553,14 @@ async def test_live_and_recovered_history_share_visibility_and_redaction(worker,
         }))
 
     def exported():
-        return [StoredItem.model_validate_json(line).model_dump(exclude={"id"}) for line in store.export_jsonl(1)]
+        return [{key: value for key, value in json.loads(line).items() if key != "id"}
+                for line in store.export_jsonl(1)]
 
     live = exported()
     assert [(row["kind"], row["call_id"]) for row in live] == [
         ("message", None), ("tool_call", "cmd"), ("tool_result", "cmd"),
     ]
+    assert live[1]["anonymous_id"] == live[2]["anonymous_id"] == hashlib.sha256(b"cmd").hexdigest()
     assert live[0]["content"]["text"] == "run [REDACTED]"
     assert "turn-secret" not in json.dumps(live)
     path = rollout(tmp_path / "codex", [
@@ -603,7 +605,7 @@ async def test_tool_image_follows_redacted_text_in_stored_history(server_runtime
                 await writer.append(CodexHistoryConverter(secrets).convert(SESSION, event))
         exported = b"".join(store.export_jsonl(1))
         assert b"turn-secret" not in exported and encoded.encode() not in exported
-        item = StoredItem.model_validate_json(exported.splitlines()[-1])
+        item = decode_history_item(exported.splitlines()[-1])
         text, marker = item.content.text.splitlines()
         assert text == "see [REDACTED]"
         with transaction(store.root) as db:
@@ -797,7 +799,7 @@ async def test_append_counts_final_jsonl_and_deduplicates_across_batches(worker,
 async def test_history_serialization_leaves_sqlite_available(worker, tmp_path, monkeypatch):
     # A concurrent Flow must still be able to start its own write during JSON encoding.
     store = worker.history_store
-    original = StoredItem.model_dump_json
+    original = HistoryItem.model_dump_json
     encoded = []
 
     def serialize(item, *args, **kwargs):
@@ -811,7 +813,7 @@ async def test_history_serialization_leaves_sqlite_available(worker, tmp_path, m
 
     with transaction(store.root):
         pass
-    monkeypatch.setattr(StoredItem, "model_dump_json", serialize)
+    monkeypatch.setattr(HistoryItem, "model_dump_json", serialize)
     await import_attempt(worker, rollout(tmp_path / "codex", [message("assistant", "recovered")]))
     async with store.recording(_BINDING, 1) as writer:
         await writer.append([HistoryItem(id="live:next", role="assistant", kind="message", content={"text": "live"})])
@@ -844,6 +846,23 @@ async def test_history_masks_unpaired_surrogates_without_losing_later_events(wor
         assert db.execute("SELECT max(seq) FROM history_items").fetchone()[0] == len(first) + len(middle)
 
 
+async def test_runtime_filters_read_only_history_from_replacement_codex(worker, monkeypatch):
+    # A replacement agent can return an ordinary unfiltered page under the Codex backend name.
+    items = [
+        HistoryItem(id="1", role="assistant", kind="tool_call", call_id="raw",
+                    content={"name": "private", "arguments": "private"}),
+        HistoryItem(id="2", role="tool", kind="tool_result", call_id="raw", content={"text": "private"}),
+        HistoryItem(id="3", role="assistant", kind="message", content={"text": f"[file]({LINK})"}),
+    ]
+    agent = Mock()
+    agent.read_history.return_value = HistoryPage(session_id=SESSION, items=items)
+    monkeypatch.setitem(worker._agents, "codex", agent)
+    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, read_only=True))
+    assert [item.call_id for item in page.items[:2]] == [hashlib.sha256(b"raw").hexdigest()] * 2
+    assert "private" not in page.model_dump_json()
+    assert page.items[2].content.text == f"[file]({'*' * len(LINK)})"
+
+
 async def test_read_only_page_charges_stored_pairing_key_once(worker, tmp_path, monkeypatch):
     # A one-byte call ID would fit on the first page, but its anonymous key is 64 bytes.
     tool = response_item("function_call_output", call_id="c", output="private")
@@ -858,6 +877,8 @@ async def test_read_only_page_charges_stored_pairing_key_once(worker, tmp_path, 
     query = HistoryQuery(attempt_id=1, session_id=SESSION, read_only=True)
     together = await worker.read_history(query)
     assert together.items[0].call_id == pairing_key
+    assert type(together.items[0]) is HistoryItem
+    assert "anonymous_id" not in together.model_dump_json()
     assert "private" not in together.model_dump_json()
     size = sum(len(item.model_dump_json().encode()) for item in together.items)
     monkeypatch.setattr("app.worker.agents.codex.MAX_PAGE", size - 1)
@@ -866,6 +887,7 @@ async def test_read_only_page_charges_stored_pairing_key_once(worker, tmp_path, 
     tail = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, read_only=True, cursor=first.next_cursor))
     assert tail.items == together.items[1:]
     regular = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, limit=1))
+    assert pairing_key not in regular.model_dump_json()
     assert regular.items[0].call_id == "c" and regular.items[0].content.text == "private"
 
 

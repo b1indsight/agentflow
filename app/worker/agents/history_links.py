@@ -32,11 +32,9 @@ from app.contracts.conversation import (
 from app.contracts.files import FileFailure
 from app.worker.agents.amp import AmpAttachment
 from app.worker.agents.history_file import MAX_LOCAL_FILES, LocalFileItem
-from app.worker.history_record import (
+from app.worker.history_redaction import (
     FILE_URL,
     PUBLIC_PATH,
-    HistoryRow,
-    StoredItem,
     local_attachment,
 )
 from app.worker.transfer import InlineMedia
@@ -365,9 +363,9 @@ async def link_history(
     return HistoryPage.model_validate(page.model_dump())
 
 
-def _prepare(item: HistoryItem, live: bool) -> tuple[StoredItem, _Spans, int]:
+def _prepare(item: HistoryItem, live: bool) -> tuple[HistoryItem, _Spans, int]:
     """Compute the record budget after redaction and before optional file edits."""
-    row = StoredItem.from_item(item)
+    row = HistoryItem.model_validate(item.model_dump())
     remaining = MAX_HISTORY_CONTENT - row.content.byte_size()
     if remaining < 0:
         if not live:
@@ -390,8 +388,8 @@ def _prepare(item: HistoryItem, live: bool) -> tuple[StoredItem, _Spans, int]:
     return row, spans, remaining
 
 
-def _finalize(row: StoredItem, spans: _Spans, remaining: int, handles: dict[_Source, str],
-              secrets: tuple[str, ...]) -> HistoryRow:
+def _finalize(row: HistoryItem, spans: _Spans, remaining: int, handles: dict[_Source, str],
+              secrets: tuple[str, ...]) -> HistoryItem:
     """Charge the entire encoded filename and Markdown wrapper before accepting an edit."""
     attachments: dict[tuple[str, str], Attachment] = {}
     links: dict[_Source, str] = {}
@@ -403,13 +401,14 @@ def _finalize(row: StoredItem, spans: _Spans, remaining: int, handles: dict[_Sou
         links[path] = attachments[key].link
     by_link = {ref.link: ref for ref in attachments.values()}
     _, applied = _replace(row, spans, links, remaining, str.encode)
-    return HistoryRow.finalize(row.id, row, [by_link[key] for key in applied])
+    row._attachments = [by_link[key] for key in applied]
+    return row
 
 
 async def link_record(
     item: HistoryItem, register: Callable[[_Source], Awaitable[str]], *, deadline: float, live: bool,
-) -> HistoryRow:
-    """Keep parsing and encoding off the event loop and outside the SQLite write lock."""
+) -> HistoryItem:
+    """Resolve attachments on a copy before the store encodes the item."""
     row, spans, remaining = await asyncio.to_thread(_prepare, item, live)
     handles = await _resolve((dest.source for dest in spans.values()), register, deadline)
     secrets = tuple(v.get_secret_value() for v in item.file_secrets) if isinstance(item, LocalFileItem) else ()

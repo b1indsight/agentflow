@@ -30,9 +30,9 @@ from app.worker.agents.history_file import (
     masked_message,
     tool_summary,
 )
-from app.worker.history_record import mask_invalid_unicode, redact_history_field, unsafe_call_id
+from app.worker.history_redaction import redact_history_field, redact_history_text, unsafe_call_id
 from app.worker.transfer import InlineMedia
-from app.worker.workspace.credentials import credential_values, redact_agent_text
+from app.worker.workspace.credentials import credential_values
 
 _IGNORED_RESPONSE_ITEMS = (
     "reasoning", "additional_tools", "compaction", "context_compaction", "compaction_trigger", "configuration_update",
@@ -56,7 +56,7 @@ def hidden(item: dict) -> bool:
 def redact_text(value: object, secrets: tuple[str, ...]) -> str:
     if not isinstance(value, str):
         raise TypeError("non-text history field")
-    return mask_invalid_unicode(redact_agent_text(value, secrets))
+    return redact_history_text(value, secrets)
 
 
 def redact_timestamp(value: object, secrets: tuple[str, ...]) -> str | None:

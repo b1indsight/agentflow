@@ -14,6 +14,7 @@ from app.contracts.conversation import (
     HistoryPage,
     HistoryQuery,
 )
+from app.worker.history_redaction import FILE_URL
 from app.worker.transfer import InlineMedia, open_directory
 from app.worker.workspace.prompts import history_text
 
@@ -22,6 +23,18 @@ MAX_SCAN = 8 * 1024 * 1024
 MAX_PAGE = 256 * 1024
 MAX_LOCAL_FILES = 16
 MASKED = "[masked]"
+
+
+def read_only_item(item: HistoryItem, *, codex: bool) -> HistoryItem:
+    """Return only visible fields, using the stored pairing key for recorded tool calls."""
+    content = item.content if item.public_role else ConversationContent()
+    if codex and item.public_role:
+        content = ConversationContent(text=FILE_URL.sub(lambda m: "*" * len(m.group()), content.text))
+    visible = HistoryItem(id=item.id, role=item.role, kind=item.kind, timestamp=item.timestamp,
+                          truncated=item.truncated, call_id=item.anonymous_id, content=content)
+    # Codex sizes this view before Runtime applies the same policy at the output boundary.
+    visible._anonymous_id = visible.call_id
+    return visible
 
 
 def tool_summary(item_id: str, timestamp: str | None, *, result: bool) -> HistoryItem:

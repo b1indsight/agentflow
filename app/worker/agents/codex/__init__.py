@@ -16,7 +16,6 @@ from loguru import logger
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import (
     ConversationFailure,
-    HistoryItem,
     HistoryPage,
     HistoryQuery,
 )
@@ -32,12 +31,14 @@ from app.worker.agents.codex.usage import read_usage
 from app.worker.agents.history_file import (
     MAX_PAGE,
     HistoryPageBuilder,
+    read_only_item,
     tool_summary,
 )
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import read_model_catalog
-from app.worker.history_record import CLIPPED_ID, StoredItem, read_only_item, unsafe_call_id
+from app.worker.history_redaction import CLIPPED_ID, unsafe_call_id
 from app.worker.permissions import FULL_ACCESS, PermissionProfile
+from app.worker.state.database import decode_history_item
 from app.worker.workspace.credentials import (
     agent_environment,
     credential_values,
@@ -121,8 +122,7 @@ class CodexAgent(CliCodingAgent):
                 for raw, saved in rows:
                     if page.at_limit:
                         return page.finish(offset, source, has_more=True)
-                    stored = StoredItem.model_validate_json(raw)
-                    item = HistoryItem.model_validate(stored.model_dump(exclude={"anonymous_id"}))
+                    item = decode_history_item(raw)
                     item.id = f"{query.session_id}:recorded:{offset + 1}"
                     item.timestamp = redact_timestamp(item.timestamp, secrets)
                     if unsafe_call_id(item.call_id, secrets):
@@ -137,7 +137,7 @@ class CodexAgent(CliCodingAgent):
                         item._attachments = [ref for ref in saved if ref.link in content.text
                                              and redact_text(ref.name, secrets) == ref.name]
                     if query.read_only:
-                        item = read_only_item(item, codex=True, anonymous_id=stored.anonymous_id)
+                        item = read_only_item(item, codex=True)
                     if not page.try_append(item):
                         if offset == query.position[0]:
                             raise ConversationFailure("history_limit")

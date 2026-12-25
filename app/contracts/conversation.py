@@ -1,6 +1,7 @@
 """Bounded, read-only conversation contracts shared by control and workers."""
 
 import base64
+import hashlib
 import json
 from dataclasses import dataclass
 from typing import Annotated, Literal, Self
@@ -111,7 +112,15 @@ class HistoryItem(ConversationModel):
     call_id: str | None = Field(default=None, max_length=MAX_HISTORY_TOOL_FIELD)
     content: ConversationContent
     truncated: bool = False
+    _anonymous_id: str | None = PrivateAttr(default=None)
     _attachments: list["Attachment"] = PrivateAttr(default_factory=list)
+
+    @property
+    def anonymous_id(self) -> str | None:
+        """Use the persisted tool pairing key, deriving one only for an unpaired source ID."""
+        if not self.call_id:
+            return None
+        return self._anonymous_id or hashlib.sha256(self.call_id.encode()).hexdigest()
 
     @property
     def public_role(self) -> Literal["user", "assistant"] | None:
