@@ -50,6 +50,7 @@ class HistoryStore:
     root: Path
     files: WorkerFileService
     _attempt: tuple[WorkspaceBinding, int] | None = field(default=None, init=False, repr=False)
+    _closing: bool = field(default=False, init=False, repr=False)
     _failed: bool = field(default=False, init=False, repr=False)
     _writes: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
@@ -70,17 +71,18 @@ class HistoryStore:
             try:
                 yield writer
             finally:
-                writer._attempt = None
+                # Reject queued appends now, but keep the active batch bound through commit.
+                writer._closing = True
                 await _settle(writer._drain())
 
     async def _drain(self) -> None:
         async with self._writes:
-            pass
+            self._attempt = None
 
     async def append(self, items: Iterable[HistoryItem]) -> None:
         """Append new items to the bound attempt in source order."""
         async with self._writes:
-            if self._attempt is None:
+            if self._closing or self._attempt is None:
                 raise RuntimeError("history writer unavailable")
             binding, attempt_id = self._attempt
             if self._failed:
@@ -165,7 +167,7 @@ class HistoryStore:
                                       "WHERE attempt_id=?", (attempt_id,)).fetchone()
             if flows > 1:
                 raise ConversationFailure("history_unavailable")
-            if offset > count:
+            if not 0 <= offset <= count:
                 raise ConversationFailure("cursor_invalid")
             rows = db.execute("SELECT flow_id,seq,item FROM history_items WHERE attempt_id=? "
                               "ORDER BY seq LIMIT ? OFFSET ?", (attempt_id, limit, offset))

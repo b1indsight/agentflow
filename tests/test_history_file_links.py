@@ -641,6 +641,46 @@ async def test_attempt_history_is_independent_of_session_queries(worker, tmp_pat
     assert (await worker.read_history(HistoryQuery(attempt_id=3, session_id=SESSION))).status == "not_found"
 
 
+async def test_recording_close_finishes_active_append_and_rejects_late_writes(worker, monkeypatch):
+    # Closing during attachment registration used to clear the attempt before the batch committed.
+    store = worker.history_store
+    registering = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def register(self, source):
+        registering.set()
+        await resume.wait()
+        return "b" * 32
+
+    monkeypatch.setattr(HistoryStore, "register_files", register)
+    active = HistoryItem(id="active", role="assistant", kind="message", content={"text": "[x](/x)"})
+    late = HistoryItem(id="late", role="assistant", kind="message", content={"text": "late"})
+    async with store.recording(_BINDING, 1) as writer:
+        pending = asyncio.create_task(writer.append([active]))
+        await asyncio.wait_for(registering.wait(), timeout=5)
+        # Neither task can resume until context exit starts waiting for the active append.
+        queued = asyncio.create_task(writer.append([late]))
+        resume.set()
+    await pending
+    with pytest.raises(RuntimeError, match="history writer unavailable"):
+        await queued
+    (item, more), = store.read_items(1, offset=0, limit=1, with_attachments=True)
+    assert not more and item.id == active.id
+    ref, = item._attachments
+    assert item.content.text == f"[x]({ref.link})"
+
+
+async def test_history_rejects_negative_row_offset(worker):
+    # SQLite treats negative offsets as zero, which used to make a single row report more=True.
+    store = worker.history_store
+    async with store.recording(_BINDING, 1) as writer:
+        await writer.append([HistoryItem(id="only", role="assistant", kind="message", content={"text": "one"})])
+    with pytest.raises(ConversationFailure, match="cursor_invalid"):
+        list(store.read_items(1, offset=-1, limit=1, with_attachments=False))
+    with pytest.raises(ConversationFailure, match="cursor_invalid"):
+        list(store.export_jsonl(1, offset=-1))
+
+
 async def test_recovery_rolls_back_the_attempt_on_insert_failure(worker, tmp_path):
     store = worker.history_store
     recovery = HistoryRecovery(store, CodexHistory(CodexRollouts()))
