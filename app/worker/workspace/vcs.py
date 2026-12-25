@@ -73,6 +73,8 @@ def _vcs_environment(source: Mapping[str, str] | None = None) -> dict[str, str]:
 
 async def _kill_group(proc: asyncio.subprocess.Process) -> None:
     """Stop descendants and drain buffered output before waiting for pipe closure."""
+    if proc.returncode is not None:
+        return
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -84,7 +86,17 @@ async def _kill_group(proc: asyncio.subprocess.Process) -> None:
                 proc.kill()
             except ProcessLookupError:
                 pass
-    await proc.communicate()
+    drain = asyncio.create_task(proc.communicate())
+    try:
+        await asyncio.shield(drain)
+    except asyncio.CancelledError:
+        while not drain.done():
+            try:
+                await asyncio.shield(drain)
+            except asyncio.CancelledError:
+                continue
+        drain.result()
+        raise
 
 
 async def _run(

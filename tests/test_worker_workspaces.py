@@ -4,7 +4,9 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import subprocess
+import sys
 import threading
 from pathlib import Path
 
@@ -981,3 +983,59 @@ async def test_cancelled_copy_waits_for_thread_and_cleans_only_owned_partial(
     assert slot["generation"] == 1
     assert not (root / slot["relative_path"]).exists()
     assert (root / "repos/owner/repo/README.md").exists()
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_streaming_diff_only_kills_live_group_and_finishes_reaping(tmp_path, monkeypatch, cancel):
+    # A failed Git exit already released its PID. Cancellation can recur during pipe cleanup.
+    repo, _ = _git_fixture(tmp_path)
+    baseline = _git("rev-parse", "HEAD", cwd=repo)
+    spawn, killpg = asyncio.create_subprocess_exec, os.killpg
+    started, draining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    processes = []
+    signals = []
+
+    async def launch(*args, **kwargs):
+        if "diff" not in args:
+            return await spawn(*args, **kwargs)
+        command = "import time; time.sleep(30)" if cancel else "raise SystemExit(2)"
+        proc = await spawn(sys.executable, "-c", command, **kwargs)
+        processes.append((proc, kwargs))
+        communicate = proc.communicate
+
+        async def drain():
+            draining.set()
+            await release.wait()
+            return await communicate()
+
+        if cancel:
+            monkeypatch.setattr(proc, "communicate", drain)
+        started.set()
+        return proc
+
+    def record_signal(pid, sig):
+        signals.append((pid, sig))
+        if cancel:
+            killpg(pid, sig)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(os, "killpg", record_signal)
+    task = asyncio.create_task(workspace_diff(repo, baseline))
+    async with asyncio.timeout(5):
+        await started.wait()
+        proc, options = processes[0]
+        if cancel:
+            task.cancel()
+            await draining.wait()
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            assert signals == [(proc.pid, signal.SIGKILL)]
+            assert proc.returncode == -signal.SIGKILL
+        else:
+            with pytest.raises(VcsVerificationError, match="diff unavailable"):
+                await task
+            assert not signals
+            assert proc.returncode == 2
+        assert options["stdin"] == asyncio.subprocess.DEVNULL

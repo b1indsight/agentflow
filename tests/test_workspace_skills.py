@@ -105,3 +105,43 @@ def test_ask_selection_stays_with_the_snapshot_shown_to_each_turn(tmp_path: Path
         earlier.link_selected([])
     assert snapshots.directories(allocation) == (style,)
     assert receipt.pinned() == "b" * 40
+
+
+@pytest.mark.parametrize("failure", ["unknown", "invalid-pin", "project-ignore", "optional-ignore"])
+def test_rejected_skill_update_preserves_installed_links_and_pin(tmp_path, failure):
+    # A failed ASK retry or INITIAL must not unlink files whose receipt survives rollback.
+    workspace = tmp_path / "project"
+    receipt = SkillLinks(tmp_path, "slot")
+    checkout = tmp_path / ("a" * 40)
+    for name in ("style", "optional"):
+        (checkout / name).mkdir(parents=True)
+        (checkout / name / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: Example\nalways_on: {str(name == 'style').lower()}\n---\n"
+        )
+    receipt.install_always_on(workspace, checkout)
+    receipt.link_selected(checkout, workspace, ["optional"])
+    links = workspace / ".agents/skills"
+    ignore = links / ".gitignore"
+    if failure.endswith("-ignore"):
+        ignore.write_text("project rules\n")
+    original = ignore.read_bytes()
+    entries = receipt.entries()
+    if failure == "unknown":
+        with pytest.raises(VcsVerificationError, match="invalid skill selection"):
+            receipt.link_selected(checkout, workspace, ["unknown"])
+    elif failure == "optional-ignore":
+        with pytest.raises(VcsVerificationError, match="project owns"):
+            receipt.link_selected(checkout, workspace, [])
+    elif failure == "invalid-pin":
+        invalid = tmp_path / "invalid"
+        invalid.mkdir()
+        with pytest.raises(VcsVerificationError, match="invalid skill snapshot pin"):
+            receipt.install_always_on(workspace, invalid)
+    else:
+        with pytest.raises(VcsVerificationError, match="project owns"):
+            receipt.install_always_on(workspace, checkout)
+    assert receipt.entries() == entries
+    assert receipt.pinned() == checkout.name
+    assert ignore.read_bytes() == original
+    for name in ("style", "optional"):
+        assert (links / name).readlink() == checkout / name

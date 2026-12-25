@@ -40,7 +40,7 @@
 
 - **GitHub 资源与领域层**：`PushCapability` 与 `ProjectStatus` 归入 `app/github`（`domain.models` 保留 `PushCapability` 领域重导出），`review_threads.py` 并入 `threads.py`，消除了 `domain ↔ github` 双向包依赖以及 `review_threads ↔ threads` 模块循环。
 - **本地推理与工作端**：原 `app/inference/` 拆解并归位：`transport.py` 移入 `app/worker/transport/inference.py`，`local.py` 移入 `app/worker/local_inference.py`，消除了 `inference ↔ worker` 双向依赖。
-- **消息与文件边界**  编码后端和历史工具直接使用 `contracts.turn_content` 的 CDATA 操作。工作区包不依赖编码模板。文件传输、历史附件和产物清理共用 `workspace.filesystem.open_directory`。
+- **消息与文件边界**：编码后端和历史工具直接使用 `contracts.turn_content` 的 CDATA 操作。工作区包不依赖编码模板。文件传输、历史附件和产物清理共用 `workspace.filesystem.open_directory`。
 - **工作端内部回引**：提取 `app/worker/errors.py` 并拆分 `workspace/` 与 `agents/`，将 `history_links.py` 移出 `state/`、将 `mcp.py` 移入 `execution/`，消除了 `credentials → inventory → vcs → credentials` 三模块运行时循环及 4 对子包双向依赖。
 - **控制端控制台 HTTP 回引**：将 `api.py` 与 `console/api.py` 统一收归 `app/controler/http/`，消除了 `console ↔ runtime` 双向依赖。
 - **跨进程协议按子协议拆包**：原单文件 `app/contracts/protocol.py` 拆分为三层无环包 `app/contracts/protocol/`（`common` → 相互隔离的 `execution`、`tools`、`inference`、`workspace`、`queries` → 顶层消息封包与联合解析 `messages`），`__init__.py` 保持轻量，调用方按需直连子协议模块。

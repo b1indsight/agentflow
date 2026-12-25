@@ -2,7 +2,6 @@
 
 import asyncio
 import shutil
-import subprocess
 import tempfile
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -159,15 +158,17 @@ async def workspace_diff(
             proc = await asyncio.create_subprocess_exec(
                 *git, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--find-renames",
                 "--no-color", "--unified=0" if delivered else "--unified=10", *revisions, "--",
-                cwd=repo, env=env, stdout=asyncio.subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+                cwd=repo, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
             )
             assert proc.stdout is not None
             patch = bytearray()
             try:
                 counts = await _change_counts(proc.stdout, None if delivered else patch)
-                if await proc.wait():
-                    raise VcsVerificationError("workspace", "diff unavailable")
+                code = await proc.wait()
             except BaseException:
                 await _kill_group(proc)
                 raise
+            if code:
+                raise VcsVerificationError("workspace", "diff unavailable")
     return counts, patch

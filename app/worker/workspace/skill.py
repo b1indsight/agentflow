@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import re
 import shutil
-import sqlite3
 import tempfile
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
@@ -66,14 +65,8 @@ class SkillLinks:
 
     def entries(self) -> dict[str, str]:
         with transaction(self.root) as db:
-            return self._entries(db)
-
-    def _entries(self, db: sqlite3.Connection) -> dict[str, str]:
-        rows = db.execute("SELECT key,value FROM kv WHERE key>=? AND key<? ORDER BY rowid", self.bounds)
-        return SKILL_LINKS.validate_python({key[len(self.prefix):]: value for key, value in rows})
-
-    def _update(self, db: sqlite3.Connection, entries: dict[str, str]) -> None:
-        KeyValue.set_many(db, {self.prefix + name: target for name, target in entries.items()})
+            rows = db.execute("SELECT key,value FROM kv WHERE key>=? AND key<? ORDER BY rowid", self.bounds)
+            return SKILL_LINKS.validate_python({key[len(self.prefix):]: value for key, value in rows})
 
     def pinned(self) -> str | None:
         sha = KeyValue(self.root, self.pin_entry).get()
@@ -114,88 +107,82 @@ class SkillLinks:
         ]
 
     def link_selected(self, checkout: Path, workspace: Path, selected: list[str]) -> None:
-        """Link validated optional skills alongside always-on entries installed during INITIAL."""
-        catalog = _catalog(checkout)
-        with transaction(self.root, write=True) as db:
-            installed = self._entries(db)
-            links = workspace / ".agents/skills"
-            if _unsafe_links(links):
-                raise VcsVerificationError("bootstrap", "skill destination is a symlink")
-            # On an Ask retry, keep always-on links and clear only prior optional worker links.
-            stale = {
-                name: target for name, target in installed.items()
-                if (entry := catalog.get(name)) is None or not entry[1].always_on
-            }
-            if stale:
-                _unlink_matching_links(links, stale)
-                remaining = {name: target for name, target in installed.items() if name not in stale}
-                db.execute("DELETE FROM kv WHERE key>=? AND key<?", self.bounds)
-                if remaining:
-                    self._update(db, remaining)
-                    ignore = links / ".gitignore"
-                    if not ignore.is_symlink() and ignore.is_file():
-                        write_private_record(ignore, _ignore_text(list(remaining)))
-                else:
-                    _unlink_generated_ignore(links, installed)
-                installed = remaining
-            pending = self._record(db, links, installed, catalog, selected)
-        _publish(links, installed, pending)
+        """Replace optional links while retaining the installed always-on entries."""
+        self._replace(workspace, checkout, selected)
 
     def clear(self, workspace: Path) -> None:
-        self.install_always_on(workspace, None)
+        """Forget this slot and remove only links still owned by the worker."""
+        previous = self.entries()
+        with transaction(self.root, write=True) as db:
+            db.execute("DELETE FROM kv WHERE key>=? AND key<?", self.bounds)
+            db.execute("DELETE FROM kv WHERE key=?", (self.pin_entry,))
+        links = workspace / ".agents/skills"
+        if previous and not _unsafe_links(links):
+            _unlink_matching_links(links, previous)
+            _unlink_generated_ignore(links, previous)
 
     def install_always_on(self, workspace: Path, checkout: Path | None) -> list[str]:
-        """Commit targets and pin before publication so interrupted links can be repaired."""
-        catalog = _catalog(checkout) if checkout is not None else {}
-        links = workspace / ".agents/skills"
-        with transaction(self.root, write=True) as db:
-            entries = self._entries(db)
-            if entries and not _unsafe_links(links):
-                _unlink_matching_links(links, entries)
-                _unlink_generated_ignore(links, entries)
-            db.execute("DELETE FROM kv WHERE key>=? AND key<?", self.bounds)
-            if checkout is None:
-                db.execute("DELETE FROM kv WHERE key=?", (self.pin_entry,))
-                return []
-            if _unsafe_links(links):
-                raise VcsVerificationError("bootstrap", "skill destination is a symlink")
-            if not is_commit_sha(checkout.name):
-                raise VcsVerificationError("bootstrap", "invalid skill snapshot pin")
-            names = [name for name, (_, skill) in catalog.items() if skill.always_on]
-            pending = self._record(db, links, {}, catalog, names)
-            KeyValue.set_many(db, {self.pin_entry: checkout.name})
-        _publish(links, {}, pending)
-        return list(pending)
+        """Replace the slot pin and always-on links, or clear a disabled source."""
+        if checkout is None:
+            self.clear(workspace)
+            return []
+        if not is_commit_sha(checkout.name):
+            raise VcsVerificationError("bootstrap", "invalid skill snapshot pin")
+        return self._replace(workspace, checkout, None)
 
-    def _record(self, db: sqlite3.Connection, links: Path, installed: dict[str, str],
-                catalog: dict[str, tuple[Path, SkillMetadata]], names: list[str]) -> dict[str, str]:
-        to_install: dict[str, str] = {}
+    def _replace(self, workspace: Path, checkout: Path, selected: list[str] | None) -> list[str]:
+        links = workspace / ".agents/skills"
+        if _unsafe_links(links):
+            raise VcsVerificationError("bootstrap", "skill destination is a symlink")
+        catalog = _catalog(checkout)
+        previous = self.entries()
+        if selected is None:
+            names = [name for name, (_, skill) in catalog.items() if skill.always_on]
+            retained: dict[str, str] = {}
+        else:
+            names = selected
+            retained = {
+                name: target for name, target in previous.items()
+                if (entry := catalog.get(name)) is not None and entry[1].always_on
+            }
+        stale = {name: target for name, target in previous.items() if name not in retained}
+        pending: dict[str, str] = {}
         for name in dict.fromkeys(names):
             entry = catalog.get(name)
             if entry is None:
                 raise VcsVerificationError("bootstrap", "invalid skill selection")
             target = str(entry[0])
             link = links / name
-            if name in installed:
-                if installed[name] == target and _matches(link, target):
+            if name in retained:
+                if retained[name] == target and _matches(link, target):
                     continue
                 if link.exists() or link.is_symlink():
                     raise VcsVerificationError("bootstrap", "skill link destination conflict")
-                to_install[name] = target
-                continue
-            if link.exists() or link.is_symlink():
-                continue  # Preserve project-owned entries instead of overwriting them.
-            to_install[name] = target
-        if not to_install:
-            return {}
-        links.mkdir(parents=True, exist_ok=True)
+            elif (link.exists() or link.is_symlink()) and not (name in stale and _matches(link, stale[name])):
+                continue  # A project-owned entry survives removal of the old worker links.
+            pending[name] = target
+
+        final = retained | pending
         ignore = links / ".gitignore"
-        if ignore.is_symlink():
+        if final and (ignore.is_symlink() or ignore.exists()) and not _is_generated_ignore(ignore, previous):
             raise VcsVerificationError("bootstrap", "project owns the skill ignore file")
-        if ignore.exists() and (not installed or not _is_generated_ignore(ignore.read_text(), installed)):
-            raise VcsVerificationError("bootstrap", "project owns the skill ignore file")
-        self._update(db, to_install)
-        return to_install
+
+        # The slot stays on the event loop without yielding. Commit before touching
+        # links so validation or SQLite rollback cannot revive removed receipts.
+        with transaction(self.root, write=True) as db:
+            db.execute("DELETE FROM kv WHERE key>=? AND key<?", self.bounds)
+            KeyValue.set_many(db, {self.prefix + name: target for name, target in final.items()})
+            if selected is None:
+                KeyValue.set_many(db, {self.pin_entry: checkout.name})
+
+        _unlink_matching_links(links, stale)
+        if final:
+            write_private_record(ignore, _ignore_text(list(final)))
+        elif previous:
+            _unlink_generated_ignore(links, previous)
+        for name, target in pending.items():
+            (links / name).symlink_to(target, target_is_directory=True)
+        return list(pending)
 
 
 class SkillMetadata(BaseModel):
@@ -465,7 +452,10 @@ def _ignore_text(names: list[str]) -> str:
     return "# FlowTool workspace links\n/.gitignore\n" + "".join(f"/{name}\n" for name in names)
 
 
-def _is_generated_ignore(text: str, allowed: Iterable[str]) -> bool:
+def _is_generated_ignore(ignore: Path, allowed: Mapping[str, str]) -> bool:
+    if not allowed or ignore.is_symlink() or not ignore.is_file():
+        return False
+    text = ignore.read_text()
     names = [line.removeprefix("/") for line in text.splitlines()[2:]]
     return set(names) <= set(allowed) and text == _ignore_text(names)
 
@@ -485,16 +475,8 @@ def _unlink_matching_links(links: Path, entries: Mapping[str, str]) -> None:
             path.unlink()
 
 
-def _unlink_generated_ignore(links: Path, allowed: Iterable[str]) -> None:
+def _unlink_generated_ignore(links: Path, allowed: Mapping[str, str]) -> None:
     ignore = links / ".gitignore"
-    if not ignore.is_symlink() and ignore.is_file() and _is_generated_ignore(ignore.read_text(), allowed):
+    if _is_generated_ignore(ignore, allowed):
         # A crash may have recorded the optional choices before replacing the old ignore file.
         ignore.unlink()
-
-
-def _publish(links: Path, installed: dict[str, str], pending: dict[str, str]) -> None:
-    if not pending:
-        return
-    write_private_record(links / ".gitignore", _ignore_text(list(installed | pending)))
-    for name, target in pending.items():
-        (links / name).symlink_to(target, target_is_directory=True)

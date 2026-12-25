@@ -599,7 +599,7 @@ class RepositoryWorkspaces:
             require_repository(path)
             skills.install_always_on(binding.workspace, path, checkout)
             self._save(workspace.model_copy(update={"preparing": False}))
-        return self.get(binding)
+            return self.get(binding)
 
     def _begin_preparation(self, target: WorkspaceBinding) -> Workspace:
         """Transfer the binding atomically before touching the repository directory."""
