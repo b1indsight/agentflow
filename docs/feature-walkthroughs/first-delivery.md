@@ -14,6 +14,8 @@
 
 按[跨仓库示例](../plan/worker-wide-execution-limit.md#验收示例)在一台 Worker 上为 6 个仓库各准备 2 个目录。默认配置下，保持前 5 个仓库的 10 个 Job 运行，第 6 个仓库的首项应显示 `waiting / worker_full`。让一个 Job 结束本轮，下一轮调度即可领取第 11 项。见[跨仓库领取测试](../../tests/test_workspace_claims.py)。
 
+在同一台 Worker 分配两个不同目录，同时运行 Amp 和 Codex。分别核对两条 Flow 的模型、工作目录和最终会话 ID。Codex 首次报告的会话只应出现在对应 Job，查看另一条 Flow 时不应看到该会话或用量。完成后检查本地执行表，每次调用只追加一条明细。见[并发隔离测试](../../tests/test_workspace_inventory.py)和[存储演练](recovery.md#核对本地升级与结果确认)。
+
 ## 确认全局剩余名额
 
 在控制端运行 `agentflow flow quota`。若显示 `unarchived=19 limit=20`，所有用户、Agent、仓库和 Worker 合计还能创建或重开一个任务。等待依赖、排队、运行、等待输入、评审、阻塞和收尾都占名额。管理员可用 `agentflow flow quota --limit 30` 设置正整数上限。降低上限不会中断已有任务。

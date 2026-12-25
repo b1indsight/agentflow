@@ -7,9 +7,9 @@ import re
 import sqlite3
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, JsonValue, TypeAdapter
+from pydantic import BaseModel, BeforeValidator, Field, JsonValue, TypeAdapter
 
 from app.contracts.files import FileId
 from app.domain.vcs import CommitSha
@@ -24,6 +24,8 @@ from app.worker.state.database import (
     save_execution,
     transaction,
 )
+from app.worker.state.inventory import Workspace, decode_inference, index_workspaces
+from app.worker.state.legacy import normalize_execution, normalize_slot, workspace_name
 from app.worker.state.record import ExecutionRecord
 from app.worker.workspace.skill import (
     SKILL_LINKS,
@@ -32,7 +34,6 @@ from app.worker.workspace.skill import (
     version_key,
 )
 from app.worker.workspace.vcs import VcsVerificationError
-from app.worker.workspace.workspaces import RepositoryWorkspaces, Workspace
 
 
 class _LegacyManifest(BaseModel, extra="forbid"):
@@ -40,7 +41,7 @@ class _LegacyManifest(BaseModel, extra="forbid"):
     worker_id: str
     root_identity: tuple[str, int, int]
     inference: dict[str, JsonValue] | None = None
-    slots: list[Workspace] = Field(default_factory=list)
+    slots: list[Annotated[Workspace, BeforeValidator(normalize_slot)]] = Field(default_factory=list)
 
 
 class FileRegistration(BaseModel, extra="forbid"):
@@ -68,7 +69,7 @@ def _import_journals(db: sqlite3.Connection, root: Path) -> None:
                 raise ValueError("invalid journal file")
             if re.fullmatch(r"\.flow-[1-9][0-9]*\.json\.[a-z0-9_]{8}", path.name):
                 continue
-            record = ExecutionRecord.model_validate_json(path.read_bytes())
+            record = ExecutionRecord.model_validate(normalize_execution(json.loads(path.read_bytes())))
             if "version" not in record.model_fields_set or record.root_identity != identity:
                 raise ValueError("missing journal version or incorrect root identity")
             if path.name != f"flow-{record.flow_id}.json":
@@ -96,7 +97,7 @@ def _import_kv(db: sqlite3.Connection, root: Path) -> None:
             manifest = _LegacyManifest.model_validate_json(raw)
             inference_id = None
             if manifest.inference is not None:
-                inference_id, identity = RepositoryWorkspaces.decode_inference(manifest.inference)
+                inference_id, identity = decode_inference(workspace_name(manifest.inference))
                 values[INFERENCE] = json.dumps({"workspace": inference_id, "directory_identity": identity})
         except ValueError as error:
             raise VcsVerificationError("workspace", "invalid workspace manifest") from error
@@ -106,7 +107,7 @@ def _import_kv(db: sqlite3.Connection, root: Path) -> None:
             raise VcsVerificationError("workspace", "workspace manifest belongs to another worker")
         values[WORKER_ID] = manifest.worker_id
         values[POOL_ROOT] = json.dumps(manifest.root_identity)
-        for workspace in RepositoryWorkspaces.index(inference_id, manifest.slots).values():
+        for workspace in index_workspaces(inference_id, manifest.slots).values():
             values[SLOTS + workspace.id] = workspace.model_dump_json()
 
     inference = root / "inference"

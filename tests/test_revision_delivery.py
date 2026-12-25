@@ -26,7 +26,7 @@ from app.domain.review_models import FeedbackUpdate
 from app.github import repositories as repo_api
 from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
-from app.worker.execution.executor import WorkerExecutor
+from app.worker.execution.executor import ExecutionContext, WorkerExecutor
 from app.worker.state.execution import ExecutionState
 from app.worker.workspace import vcs
 from app.worker.workspace.vcs import (
@@ -141,8 +141,8 @@ def assigned_state(root, task, secret):
 
 async def execute_revision(workspace, task, agent):
     root, _, _, secret, pool = workspace
-    executor = WorkerExecutor(root, agent, state=assigned_state(root, task, secret), worker_id="w", workspaces=pool)
-    return await executor.execute(task, secret, tool_caller=RecordingToolCaller())
+    executor = WorkerExecutor(agent, workspaces=pool)
+    return await executor.execute(task, secret, context=ExecutionContext(assigned_state(root, task, secret)), tool_caller=RecordingToolCaller())
 
 
 class RevisionAgent:
@@ -443,8 +443,8 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
 
     monkeypatch.setattr(agent, "resume", resume)
     renewed = secret.model_copy(update={"expires_at": now + timedelta(hours=26), "token": SecretStr("replacement")})
-    result = await WorkerExecutor(root, RecordingAgent(), allowed_agents={"amp": agent}, state=state, worker_id="w", workspaces=pool,
-                                  renew=AsyncMock(return_value=renewed)).execute(task, secret, tool_caller=RecordingToolCaller())
+    result = await WorkerExecutor(RecordingAgent(), allowed_agents={"amp": agent}, workspaces=pool,
+                                  renew=AsyncMock(return_value=renewed)).execute(task, secret, context=ExecutionContext(state), tool_caller=RecordingToolCaller())
     assert result.exit_code == 0 and result.commit_sha == result.remote_sha == await local_commit(repo)
     assert (result.commit_sha != original) == (state_at_expiry == "dirty")
     assert len(state.load().invocations) == (1 if state_at_expiry == "pushed" else 2)
@@ -865,9 +865,8 @@ async def test_answer_checks_real_jj_working_commit(revision_workspace, changed_
                 await _jj("new", "-m", "Unexpected new commit", cwd=repo, env=env)
             return models.CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
 
-    result = await WorkerExecutor(root, AnswerAgent(repo), state=assigned_state(root, task, secret),
-                                  worker_id="w", workspaces=pool).execute(
-        task, secret, tool_caller=RecordingToolCaller())
+    result = await WorkerExecutor(AnswerAgent(repo), workspaces=pool).execute(
+        task, secret, context=ExecutionContext(assigned_state(root, task, secret)), tool_caller=RecordingToolCaller())
     assert (result.exit_code == 0) is not changed_commit
     if not changed_commit:
         assert result.commit_sha != task.previous_head_sha

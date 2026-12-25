@@ -147,7 +147,7 @@ async def test_runtime_shares_configured_agent_for_coding_and_history(
     ))
     monkeypatch.setattr(agent, "read_history", lambda query: page)
     assert await runtime.read_history(HistoryQuery(session_id=session_id)) == page
-    assert other.executor.code_agent is agent
+    assert other.executor is execution.executor
 
 
 async def test_unauthorized_coding_agent_is_rejected_before_claiming_workspace(tmp_path):
@@ -156,9 +156,10 @@ async def test_unauthorized_coding_agent_is_rejected_before_claiming_workspace(t
     target = runtime.workspaces.inventory()[1]
     assignment = assignment_args(workspace=target.workspace, generation=target.generation)
     assignment.task.coding_agent = "amp"
-    owner = runtime.receive(assignment)
+    owner, _ = runtime.receive(assignment)
     owner.start()
-    terminal = await owner.wait_terminal()
+    await wait_until(lambda: owner.result_for_registration() is not None)
+    terminal = owner.result_for_registration()
     assert isinstance(terminal, Failed) and "amp is not authorized" in terminal.error
     assert not owner.state.load().workspace_bound
     assert runtime.settings.allowed_coding_agents == ("codex",)
@@ -166,7 +167,7 @@ async def test_unauthorized_coding_agent_is_rejected_before_claiming_workspace(t
     # After restart only the journal remains; a duplicate cannot switch a failed call to Codex.
     restarted = WorkerRuntime(runtime.settings)
     restarted.initialize()
-    assert restarted.receive(assignment).state.replay() == terminal
+    assert restarted.receive(assignment)[0].result_for_registration() == terminal
     assignment.task.coding_agent = "codex"
     with pytest.raises(WorkerProtocolError, match="changed its execution target"):
         restarted.receive(assignment)
@@ -182,7 +183,7 @@ async def _live_flow_worker(tmp_path, *, revision=False):
     if revision:
         assignment.task.pr_number = 17
         assignment.task.resume_session_id = "session"
-    execution = runtime.receive(assignment)
+    execution, _ = runtime.receive(assignment)
     executor = StubExecutor(block_forever=True)
     execution.executor = executor
     with pytest.raises(WorkerProtocolError, match="active"):

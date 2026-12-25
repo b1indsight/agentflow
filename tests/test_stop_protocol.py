@@ -11,6 +11,7 @@ import psycopg
 import pytest
 from psycopg import sql
 
+from app.communication.dispatch import Dispatcher
 from app.communication.session import Session
 from app.contracts.protocol import execution as execution_rpc
 from app.contracts.protocol.common import PROTOCOL_VERSION, StopFence, call_header, result_header
@@ -28,6 +29,7 @@ from app.worker.agents.cli_process import run_cli_process
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.execution import ExecutionState
+from app.worker.transport.state import WorkerStateCallbacks
 from app.worker.workspace.vcs import _run
 from tests import fakes, wire, worker_fixtures
 from tests.async_helpers import managed_tasks
@@ -179,6 +181,99 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
     finally:
         release.set()
         await owner.shutdown()
+
+
+@pytest.mark.parametrize("result_first", [True, False])
+async def test_stop_and_result_acknowledgements_overlap(tmp_path, result_first):
+    # The controller can send a stop while the terminal result is still awaiting its ACK.
+    journal = ExecutionState(tmp_path, 1)
+    owner = WorkerExecution(worker_id="w", executor=fakes.StubExecutor(), state=journal)
+    runtime = await worker_fixtures.worker_runtime(execution=owner)
+    owner.receive(assignment())
+    journal.record_started()
+    journal.complete(execution_rpc.CodingResult(session_id="s", last_message="done", exit_code=0))
+    fence = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="cancel")
+
+    async def script(conn):
+        yield wire.registered()
+        await conn.result_ready.wait()
+        yield wire.server_message(execution_rpc.StopExecution(
+            **call_header(execution_rpc.stop_call_id(fence)), method="worker.stop", arguments=fence,
+        ))
+        await conn.stop_ready.wait()
+        request = next(i for i in conn.sent_items() if isinstance(i, execution_rpc.AcceptStop))
+        stop_ack = wire.server_message(execution_rpc.StopAccepted(
+            **result_header(request.message_id), method="server.accept_stop", result=fence,
+        ))
+        if result_first:
+            yield conn.accept_result()
+        yield stop_ack
+        if not result_first:
+            yield conn.accept_result()
+
+    conn = fakes.ScriptedConnection(script=script)
+    if result_first:
+        with pytest.raises(ConnectionError, match="script complete"):
+            await asyncio.wait_for(worker_fixtures.run_worker(runtime, conn), 3)
+    else:
+        # Accepting the stop retires both routes. An unseen result ACK is now unmatched.
+        with pytest.raises(WorkerProtocolError, match="reply has no matching invocation"):
+            await asyncio.wait_for(worker_fixtures.run_worker(runtime, conn), 3)
+    record = journal.load()
+    assert record.acknowledged and record.stopped.request_id == fence.request_id
+    assert not owner.stopping and journal.assignment is None
+
+
+async def test_result_ack_during_another_jobs_stop_send_preserves_both_routes(tmp_path):
+    # flush_execution snapshots both stops. The second result ACK arrives while sending the first stop.
+    runtime = WorkerRuntime(worker_fixtures.worker_settings(tmp_path))
+    runtime.initialize()
+    session = Mock(epoch="epoch-1")
+    callbacks = WorkerStateCallbacks(worker_id=runtime.worker_id, runtime=runtime, session=session,
+                                     on_ready=Mock(), inference=None, inference_callbacks=Mock())
+    routes = Dispatcher()
+    callbacks.bind(routes)
+    routes.freeze()
+    results, stops = {}, {}
+
+    async def send(message):
+        request = message.payload[-1]
+        job = request.arguments.job_id
+        if isinstance(request, execution_rpc.AcceptResultRequest):
+            results[job] = request
+        else:
+            assert isinstance(request, execution_rpc.AcceptStop)
+            stops[job] = request
+            if job == 1:
+                await routes.route(wire.accepted_message(results[2])).run()
+        return True
+
+    session.send = send
+    fences = {}
+    for job in (1, 2):
+        owner = runtime._create_execution(job)
+        runtime.executions[job] = owner
+        owner.receive(wire.assignment_args(job_id=job, flow_id=job, workspace=str(job) * 32))
+        owner.state.record_started()
+        record = owner.state.complete(execution_rpc.CodingResult(session_id=str(job), last_message="done", exit_code=0))
+        await callbacks.send_terminal(record.terminal, None)
+        fences[job] = StopFence(job_id=job, flow_id=job, assignment_token=record.assignment_token,
+                                request_id=f"cancel-{job}")
+        await routes.route(wire.server_message(execution_rpc.StopExecution(
+            **call_header(execution_rpc.stop_call_id(fences[job])), method="worker.stop", arguments=fences[job],
+        ))).run()
+
+    await asyncio.gather(*(job.stop[1] for job in callbacks._jobs.values()))
+    await callbacks.flush_execution()
+    assert list(stops) == [1, 2]
+    for job in (2, 1):
+        await routes.route(wire.server_message(execution_rpc.StopAccepted(
+            **result_header(stops[job].message_id), method="server.accept_stop", result=fences[job],
+        ))).run()
+        assert runtime.executions[job].state.load().acknowledged
+        assert not runtime.executions[job].stopping
+        if job == 2:
+            assert runtime.executions[1].stopping and not runtime.executions[1].state.load().acknowledged
 
 
 async def test_missing_journal_answers_stop_without_closing_session(tmp_path):

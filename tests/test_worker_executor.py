@@ -17,7 +17,7 @@ from app.contracts.turn_content import coding_failure_status
 from app.domain import models
 from app.domain.delivery_models import PreparedDelivery
 from app.worker.agents.base import AgentPrompt, CodingAgent, cli_prompt
-from app.worker.execution.executor import WorkerExecutor
+from app.worker.execution.executor import ExecutionContext, WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.state.execution import ExecutionState
 from app.worker.workspace.vcs import VcsOutcome, VcsVerificationError
@@ -129,8 +129,7 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
     monkeypatch, tmp_path: Path, initial_workspace,
 ) -> None:
     journal, pool = initial_workspace
-    executor = WorkerExecutor(tmp_path, BackendlessAgent(), worker_id="worker-1", state=journal,
-                              workspaces=pool)
+    executor = WorkerExecutor(BackendlessAgent(), workspaces=pool)
 
     # Even a failed turn should display the diff from the checkout it ran in.
     lookup = Mock(wraps=pool.get)
@@ -143,7 +142,7 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
             issue_number=8,
             task_content="Issue\n\nBody",
             branch="flow/issue-8",
-        ), assignment_secret(), tool_caller=RecordingToolCaller()
+        ), assignment_secret(), context=ExecutionContext(journal), tool_caller=RecordingToolCaller()
     )
 
     assert isinstance(result, execution_rpc.CodingResult)
@@ -163,8 +162,8 @@ async def test_busy_session_does_not_consume_original_prompt(tmp_path, initial_w
     agent = RecordingAgent()
     resume = AsyncMock(side_effect=models.SessionBusy)
     monkeypatch.setattr(agent, "resume", resume)
-    executor = WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool)
-    result = await executor.execute(task, assignment_secret(), tool_caller=RecordingToolCaller())
+    executor = WorkerExecutor(agent, workspaces=pool)
+    result = await executor.execute(task, assignment_secret(), context=ExecutionContext(journal), tool_caller=RecordingToolCaller())
     assert result.exit_code and result.failure_detail == "session busy"
     assert result.session_id == task.resume_session_id and not agent.started
     resume.assert_awaited_once()
@@ -190,9 +189,9 @@ async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path
     task.images = [PNG_IMAGE]
     agent = RecordingAgent()
     resume = AsyncMock(wraps=agent.resume)
-    executor = WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool)
+    executor = WorkerExecutor(agent, workspaces=pool)
     monkeypatch.setattr(agent, "resume", resume)
-    await executor.execute(task, assignment_secret(), tool_caller=RecordingToolCaller())
+    await executor.execute(task, assignment_secret(), context=ExecutionContext(journal), tool_caller=RecordingToolCaller())
     assert not agent.started and len(agent.resumed) > 1
     session, prompt = agent.resumed[0]
     assert "finish" in prompt
@@ -232,8 +231,8 @@ async def test_missing_completion_precedes_vcs_checks(tmp_path, initial_workspac
                 ).model_dump_json(), 0)
             return models.CodingExecutionResult(session_id, output, 0)
 
-    executor = WorkerExecutor(tmp_path, Agent(), worker_id="worker-1", state=journal, workspaces=pool)
-    result = await executor.execute(journal.assignment.task, assignment_secret(), tool_caller=UnexpectedFlowTools())
+    executor = WorkerExecutor(Agent(), workspaces=pool)
+    result = await executor.execute(journal.assignment.task, assignment_secret(), context=ExecutionContext(journal), tool_caller=UnexpectedFlowTools())
     verify.assert_not_awaited()
     if pause_on_retry:
         assert result.exit_code == 0 and result.input_request == "Paused"
@@ -249,13 +248,13 @@ async def test_selected_agent_usage_failure_preserves_coding_result(tmp_path, in
     selected.backend = "amp"
     sample = AsyncMock(side_effect=FileNotFoundError())
     monkeypatch.setattr(selected, "read_usage", sample)
-    executor = WorkerExecutor(tmp_path, RecordingAgent(), worker_id="worker-1", state=journal,
-                              workspaces=pool, allowed_agents={"amp": selected})
+    executor = WorkerExecutor(RecordingAgent(), workspaces=pool, allowed_agents={"amp": selected})
     result = execution_rpc.CodingResult(session_id="session-1", last_message="done", exit_code=0)
     monkeypatch.setattr(executor, "_code", AsyncMock(return_value=result))
-    assert await executor.execute(journal.assignment.task, assignment_secret(), tool_caller=RecordingToolCaller()) is result
+    context = ExecutionContext(journal)
+    assert await executor.execute(journal.assignment.task, assignment_secret(), context=context, tool_caller=RecordingToolCaller()) is result
     sample.assert_called_once_with("session-1")
-    assert not journal.agent_usage
+    assert not context.agent_usage
 
 
 async def test_selected_cli_unavailable_does_not_fall_back_to_default(tmp_path, initial_workspace):
@@ -266,9 +265,9 @@ async def test_selected_cli_unavailable_does_not_fall_back_to_default(tmp_path, 
     selected.backend = "amp"
     selected.finish = AsyncMock(side_effect=FileNotFoundError("amp"))
     default = RecordingAgent()
-    executor = WorkerExecutor(tmp_path, default, worker_id="worker-1", state=journal, workspaces=pool,
+    executor = WorkerExecutor(default, workspaces=pool,
                               allowed_agents={"amp": selected})
-    result = await executor.execute(task, assignment_secret(), tool_caller=RecordingToolCaller())
+    result = await executor.execute(task, assignment_secret(), context=ExecutionContext(journal), tool_caller=RecordingToolCaller())
     assert result.exit_code != 0 and result.failure_detail == "amp execution unavailable"
     assert not default.started and not default.resumed
 
@@ -281,9 +280,8 @@ async def test_initial_preserves_execution_failure_details(tmp_path, initial_wor
     agent.resume = AsyncMock(return_value=models.CodingExecutionResult("session-1", "", 124, detail))
     journal, pool = initial_workspace
     task = journal.assignment.task
-    result = await WorkerExecutor(
-        tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool,
-    ).execute(task, assignment_secret(), tool_caller=RecordingToolCaller())
+    result = await WorkerExecutor(agent, workspaces=pool,
+    ).execute(task, assignment_secret(), context=ExecutionContext(journal), tool_caller=RecordingToolCaller())
     assert result.exit_code == 124
     assert result.failure_stage == "execution"
     assert result.failure_detail == (
@@ -387,9 +385,8 @@ async def test_initial_corrects_completion_in_original_session(
     if problem in {"verification-timeout", "verification-command"}:
         monkeypatch.setattr(executor_module, "verify_vcs_outcome", initially_unavailable)
     agent = Agent()
-    result = await WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal,
-                                  workspaces=pool).execute(
-        journal.assignment.task, assignment_secret(), tool_caller=Caller(),
+    result = await WorkerExecutor(agent, workspaces=pool).execute(
+        journal.assignment.task, assignment_secret(), context=ExecutionContext(journal), tool_caller=Caller(),
     )
     assert len(agent.started) == 1
     assert [(call.mode, call.session_id) for call in journal.load().invocations] == [
@@ -465,9 +462,8 @@ async def test_initial_correction_does_not_cross_execution_authority(
             return models.CodingExecutionResult("another-session", "invalid output", 0)
 
     agent = Agent()
-    execution = WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal,
-                               workspaces=pool).execute(
-        journal.assignment.task, secret, tool_caller=RecordingToolCaller(),
+    execution = WorkerExecutor(agent, workspaces=pool).execute(
+        journal.assignment.task, secret, context=ExecutionContext(journal), tool_caller=RecordingToolCaller(),
     )
     if boundary == "cancelled":
         with pytest.raises(asyncio.CancelledError):
@@ -501,8 +497,8 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
     journal.assignment.task = execution_rpc.WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo",
                                                 base_branch="main")
     with pytest.raises(VcsVerificationError) as failure:
-        await WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool).execute(
-            journal.assignment.task, secret, tool_caller=RecordingToolCaller(),
+        await WorkerExecutor(agent, workspaces=pool).execute(
+            journal.assignment.task, secret, context=ExecutionContext(journal), tool_caller=RecordingToolCaller(),
         )
     assert not agent.started
     if problem == "missing-gh":
@@ -590,8 +586,8 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
                              base_branch="main")
     coding = journal.assignment.task
     journal.assignment.task = init
-    await WorkerExecutor(root, RecordingAgent(), worker_id="worker-1", state=journal, workspaces=pool).execute(
-        init, secret, tool_caller=RecordingToolCaller(),
+    await WorkerExecutor(RecordingAgent(), workspaces=pool).execute(
+        init, secret, context=ExecutionContext(journal), tool_caller=RecordingToolCaller(),
     )
     journal.assignment.task = coding
     task_content = " \nDirect requirements.\n\n# Task\nPreserve all input.\t\n "
@@ -600,9 +596,8 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
         "task_content": task_content,
     })
     agent = Agent()
-    result = await WorkerExecutor(root, agent, worker_id="worker-1", state=journal,
-                                  workspaces=pool, renew=AsyncMock(return_value=renewed)).execute(
-        journal.assignment.task, secret, tool_caller=Caller(),
+    result = await WorkerExecutor(agent, workspaces=pool, renew=AsyncMock(return_value=renewed)).execute(
+        journal.assignment.task, secret, context=ExecutionContext(journal), tool_caller=Caller(),
     )
     assert isinstance(result, execution_rpc.CodingResult)
     assert len(agent.started) == len(agent.resumed) == 1
@@ -623,7 +618,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     assert result.delivery_receipt.status == "prepared"
     assert "clone" in authenticated and "verify" in authenticated
     # A late tool message can echo either turn's credential.
-    terminal = journal.complete(result.model_copy(update={"last_message": "push-token then renewed-token"}))
+    terminal = journal.complete(result.model_copy(update={"last_message": "push-token then renewed-token"})).terminal
     assert "[REDACTED] then [REDACTED]" in terminal.model_dump_json()
     assert "renewed-token" not in journal_json(journal)
     repo = agent.started[0][1]
@@ -645,10 +640,9 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
             (cwd / "untracked").write_text("stopped untracked edit")
             return models.CodingExecutionResult("session", "stopped", 1)
 
-    executor = WorkerExecutor(tmp_path, Agent(), worker_id="worker-1", state=journal,
-                              workspaces=pool)
+    executor = WorkerExecutor(Agent(), workspaces=pool)
     received = journal.assignment
-    result = await executor.execute(received.task, assignment_secret(), tool_caller=RecordingToolCaller())
+    result = await executor.execute(received.task, assignment_secret(), context=ExecutionContext(journal), tool_caller=RecordingToolCaller())
     journal.complete(result)
     binding = journal.load().workspace
     repo = pool.get(binding).path
@@ -683,16 +677,16 @@ async def test_late_job_cannot_follow_flow_to_another_checkout(tmp_path, initial
     (repo / "draft").write_text("in progress")
     before = manifest_json(pool)
     agent = RecordingAgent()
-    executor = WorkerExecutor(tmp_path, agent, worker_id=pool.worker_id, state=journal, workspaces=pool)
+    executor = WorkerExecutor(agent, workspaces=pool)
     if kind == "ask":
         assignment.task = execution_rpc.AskTask(
             flow_id=target.flow_id, attempt_id=1, repo=target.repository,
             input=execution_rpc.PreparationInput(issue_number=None, task_content="Name the branch"),
         )
         with pytest.raises(VcsVerificationError, match="ask workspace changed"):
-            await executor.execute(assignment.task, None, tool_caller=RecordingToolCaller())
+            await executor.execute(assignment.task, None, context=ExecutionContext(journal), tool_caller=RecordingToolCaller())
     else:
-        result = await executor.execute(assignment.task, assignment_secret(), tool_caller=RecordingToolCaller())
+        result = await executor.execute(assignment.task, assignment_secret(), context=ExecutionContext(journal), tool_caller=RecordingToolCaller())
         assert (result.failure_stage, result.failure_detail) == ("binding", "coding workspace changed")
     assert not agent.started and not agent.resumed and not journal.load().workspace_bound
     assert manifest_json(pool) == before
@@ -717,8 +711,8 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
         workspace=binding.workspace, generation=binding.generation,
     ).model_copy(update={"assignment_token": "ask-short", "task": ask_short, "secret": None}))
     journal_short.record_started()
-    executor = WorkerExecutor(tmp_path, idle_agent, worker_id="worker-1", state=journal_short, workspaces=pool)
-    result = await executor.execute(ask_short, None, tool_caller=RecordingToolCaller())
+    executor = WorkerExecutor(idle_agent, workspaces=pool)
+    result = await executor.execute(ask_short, None, context=ExecutionContext(journal_short), tool_caller=RecordingToolCaller())
     assert result == execution_rpc.AskResult(output=execution_rpc.PreparationOutput())
 
     # 2. Ask mode rejects dirty edits made to the workspace.
@@ -735,9 +729,9 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
         workspace=binding.workspace, generation=binding.generation,
     ).model_copy(update={"assignment_token": "ask-dirty", "task": ask_named, "secret": None}))
     journal_dirty.record_started()
-    dirty_executor = WorkerExecutor(tmp_path, DirtyAskAgent(), worker_id="worker-1", state=journal_dirty, workspaces=pool)
+    dirty_executor = WorkerExecutor(DirtyAskAgent(), workspaces=pool)
     with pytest.raises(VcsVerificationError):
-        await dirty_executor.execute(ask_named, None, tool_caller=RecordingToolCaller())
+        await dirty_executor.execute(ask_named, None, context=ExecutionContext(journal_dirty), tool_caller=RecordingToolCaller())
     assert (repo / "dirty.txt").exists()
 
 

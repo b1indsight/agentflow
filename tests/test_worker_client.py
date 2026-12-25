@@ -202,11 +202,11 @@ async def test_completion_between_register_and_ready_is_persisted_without_reexec
     blocked = journal_unavailable
     orig_record_terminal = journal.record_terminal
 
-    def record_terminal(terminal):
+    def record_terminal(terminal, record=None):
         collected.set()
         if blocked:
             raise OSError("journal unavailable")
-        return orig_record_terminal(terminal)
+        return orig_record_terminal(terminal, record)
 
     monkeypatch.setattr(journal, "record_terminal", record_terminal)
 
@@ -235,7 +235,7 @@ async def test_completion_between_register_and_ready_is_persisted_without_reexec
                 terminal = item.terminal()
                 assert isinstance(item.result, execution.CodingResult)
                 assert item.result.last_message == "[REDACTED]"
-                assert journal.load().terminal == terminal == await owner.wait_terminal()
+                assert journal.load().terminal == terminal
                 assert owner.result_for_registration() == terminal
                 assert journal.assignment is assignment and owner.lease() is None
                 assert not journal.load().acknowledged
@@ -267,9 +267,9 @@ async def test_completion_between_register_and_ready_is_persisted_without_reexec
         assert journal.load().acknowledged and journal.load().terminal is not None
         assert journal.assignment is None and owner.lease() is None
         assert owner.result_for_registration() is None
-        recovery = owner.recovery()
-        assert recovery is not None and recovery.state == "succeeded" and not recovery.executor_active
-        assert recovery.result_digest == journal.load().result_digest
+        assert owner.recovery() is None
+        settled = journal.load()
+        assert settled.state == "succeeded" and settled.result_digest
         assert "push-secret" not in journal_json(journal)
     finally:
         finish.set()
@@ -283,10 +283,10 @@ async def test_worker_redacts_echoed_push_capability_before_journal_and_wire(
 ):
     orig_record_terminal = journal.record_terminal
 
-    def record_terminal(terminal):
+    def record_terminal(terminal, record=None):
         assert "push-secret" not in terminal.model_dump_json()
         assert "rotated-secret" not in terminal.model_dump_json()
-        return orig_record_terminal(terminal)
+        return orig_record_terminal(terminal, record)
 
     monkeypatch.setattr(journal, "record_terminal", record_terminal)
 
@@ -428,7 +428,8 @@ async def test_heartbeat_failure_interrupts_waiting_for_tool_reply(journal) -> N
         with pytest.raises(ConnectionError, match="connection lost"):
             await asyncio.wait_for(run_worker(client, connection), timeout=1)
         assert owner.lease() == assignment
-        pending = await asyncio.wait_for(owner.next_tool_call(), 1)
+        pending = owner.pending_tool_call()
+        assert pending is not None
         assert pending.request.method == "flow.open_pr"
         assert not pending.future.done()
     finally:
@@ -462,11 +463,11 @@ async def test_cancelled_disconnected_tool_does_not_leak_into_resumed_or_next_as
 
     orig_record_received = journal.record_received
 
-    def record_received(work):
+    def record_received(work, previous):
         if work.job_id == 6:
             # Continuous reading may prefetch the next ExecuteRequest; application still waits for ACK.
             assert journal.assignment is None and journal.load().acknowledged
-        return orig_record_received(work)
+        return orig_record_received(work, previous)
 
     monkeypatch.setattr(journal, "record_received", record_received)
     owner = WorkerExecution(worker_id="worker-1", executor=StubExecutor(execute), state=journal)
@@ -512,7 +513,9 @@ async def test_cancelled_disconnected_tool_does_not_leak_into_resumed_or_next_as
         cancel_tool.set()
         await asyncio.wait_for(cancelled.wait(), 2)
         if finish_before_reconnect:
-            await owner.wait_terminal()
+            async with asyncio.timeout(2):
+                while owner.result_for_registration() is None:
+                    await asyncio.sleep(0)
         recovered = ScriptedConnection(
             epoch="epoch-2",
             use_queue=True,
@@ -550,7 +553,9 @@ async def test_reconnection_replays_original_tool_call(journal, sent_before_disc
     owner.receive(assignment)
     owner.start()
     client = await worker_runtime(worker_token="test", execution=owner)
-    pending = await asyncio.wait_for(owner.next_tool_call(), 1)
+    async with asyncio.timeout(1):
+        while (pending := owner.pending_tool_call()) is None:
+            await asyncio.sleep(0)
     recovery = execution.RecoveryDecision(
         action="resume", job_id=assignment.job_id, assignment_token=assignment.assignment_token
     )
@@ -599,8 +604,8 @@ async def test_completed_disconnected_executor_is_journaled_before_recovery(
     written = asyncio.Event()
     orig_record_terminal = journal.record_terminal
 
-    def record_terminal(terminal):
-        record = orig_record_terminal(terminal)
+    def record_terminal(terminal, record=None):
+        record = orig_record_terminal(terminal, record)
         written.set()
         return record
 
@@ -816,3 +821,57 @@ async def test_mcp_shutdown_consumes_late_tool_response_before_delivering_result
     assert len(terminals) == 1 and isinstance(terminals[0].result, execution.CodingResult)
     assert terminals[0].result.exit_code == 124
     assert journal.load().acknowledged
+
+
+async def test_result_ack_reads_journal_once(journal, monkeypatch):
+    # Receiving a result ACK used to decode the same terminal for lookup, validation and retirement.
+    from app.worker.state import database
+    from app.worker.transport.state import WorkerStateCallbacks
+
+    owner = WorkerExecution(worker_id="w", executor=StubExecutor(), state=journal)
+    runtime = await worker_runtime(execution=owner)
+    load = Mock(wraps=journal.load)
+    monkeypatch.setattr(journal, "load", load)
+    runtime.receive(wire.assignment_args(workspace=runtime.workspaces.inventory()[1].workspace))
+    load.assert_called_once_with()
+    journal.record_started()
+    terminal = journal.complete(execution.CodingResult(session_id="s", last_message="done", exit_code=0)).terminal
+    session = Mock(epoch="epoch-1", send=AsyncMock())
+    callbacks = WorkerStateCallbacks(worker_id="w", session=session, runtime=runtime, on_ready=Mock(),
+                                     inference=None, inference_callbacks=Mock())
+    callbacks.bind(Mock())
+    await callbacks.send_terminal(terminal, None)
+    request = session.send.await_args.args[0].payload[-1]
+    message = wire.accepted_message(request)
+    load.reset_mock()
+    decode = Mock(wraps=database.read_execution)
+    monkeypatch.setattr(database, "read_execution", decode)
+    await callbacks.on_accept_result(message.payload[0], message)
+    load.assert_called_once_with()
+    decode.assert_called_once()
+    assert journal.load().acknowledged and journal.assignment is None
+
+
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_new_flow_checks_stop_in_single_journal_read(journal, monkeypatch, stopped):
+    from app.worker.state import execution as journal_module
+
+    owner = WorkerExecution(worker_id="w", executor=StubExecutor(), state=journal)
+    runtime = await worker_runtime(execution=owner)
+    runtime.executions.clear()
+    assignment = wire.assignment_args(workspace=runtime.workspaces.inventory()[1].workspace)
+    if stopped:
+        previous = journal.record_received(assignment)
+        journal.record_stopped(execution.ExecutionStopped(
+            request_id="stop", job_id=previous.job_id, flow_id=previous.flow_id,
+            assignment_token=previous.assignment_token, execution_nonce=previous.execution_nonce,
+        ))
+    read = Mock(wraps=journal_module.load_execution)
+    monkeypatch.setattr(journal_module, "load_execution", read)
+    if stopped:
+        with pytest.raises(WorkerProtocolError, match="received a second assignment while busy"):
+            runtime.receive(assignment)
+        assert not runtime.executions
+    else:
+        runtime.receive(assignment)
+    read.assert_called_once()

@@ -117,7 +117,7 @@ assert not sys.stdin.read()
             await link.aclose()
         (tmp_path / "announce").touch()
         if separate:
-            await wait_until(lambda: worker.executions[target.id].state.observed_session_id == SESSION)
+            await wait_until(lambda: worker.executions[target.id].context.observed_session_id == SESSION)
             assert store.jobs.get_job(job.id).observed_session_id is None
             await stack.enter_async_context(remote_connection(server, worker))
         await wait_until(lambda: store.jobs.get_job(job.id).observed_session_id == SESSION)

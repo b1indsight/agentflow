@@ -43,6 +43,7 @@ from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_worker_workspaces import acquire, managed_seed
 from tests.test_workspace_dispatch import wait_until
+from tests.worker_storage import legacy_executions
 
 LINK = "/api/files/" + "a" * 32
 
@@ -710,6 +711,7 @@ async def test_legacy_import_key_is_read_without_rewriting_export(worker):
             update={"text": "[a](attachment:0)"})})
         db.execute("INSERT INTO history_items VALUES (?,2,42,1,?,?)", (SESSION, linked.id, linked.model_dump_json()))
         db.execute("INSERT INTO history_attachments VALUES (?,2,0,'a','text/plain','h','attachment:0')", (SESSION,))
+        legacy_executions(db)
         db.execute("PRAGMA user_version=6")
         db.execute("INSERT INTO kv VALUES (?, '1')", (f"history/recorded/{SESSION}",))
     with transaction(store.root) as db:

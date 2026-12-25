@@ -128,6 +128,16 @@ async def test_tool_failure_retires_original_waiter_before_critical_recovery(tmp
                 error=common.PayloadValidationError(**ERROR),
             )]
             if kind == "critical_batch":
+                # A stale epoch, a different method or a different ID cannot force recovery.
+                for epoch, method, identity in (
+                    ("old", started.method, started.message_id),
+                    ("epoch-1", "worker.execute", started.message_id),
+                    ("epoch-1", started.method, tool.message_id),
+                ):
+                    ignored = common.ValidationErrorResult(
+                        **common.result_header(identity), method=method, error=common.PayloadValidationError(**ERROR),
+                    )
+                    await connection.incoming.put(wire.server_message(ignored, epoch=epoch).model_dump_json())
                 # The critical error comes first; it must not prevent failing the ordinary call.
                 items.insert(0, common.ValidationErrorResult(
                     **common.result_header(started.message_id), method=started.method,

@@ -4,7 +4,7 @@
 
 单元 A（Flow #288）承接[单元 B](simplify-worker-workspace-and-transfer.md)（#413）。让并发 Flow 共享执行器，各自隔离运行数据，每次状态转换只校验一份持久化记录。消除重复写入和常态读取中的历史格式转换。保留全部对外行为、协议、错误语义、权限预留和包依赖方向。
 
-[历史字节游标](history-byte-cursor.md)（#410）已占用 SQLite v10。**提议用 v11 承载本次清理**，覆盖已运行 v10 的 Worker，保留 v3–v9 自动升级。只改变本地数据库版本，执行记录版本仍为 5。Agent 驱动与历史子系统留给单元 C（Flow #289，`#flow/289/conversation`）。实施时补齐与 B 的双向链接，C 方案落库时再互链。
+[历史字节游标](history-byte-cursor.md)（#410）已占用 SQLite v10。**本次清理使用 v11**，覆盖已运行 v10 的 Worker，保留 v3–v9 自动升级。只改变本地数据库版本，执行记录版本仍为 5。Agent 驱动与历史子系统留给单元 C（Flow #289，`#flow/289/conversation`）。C 方案落库时再互链。
 
 ## 方案
 
@@ -51,7 +51,7 @@ assert execution.result_for_registration() is None
 
 - `WorkerRuntime` 在组装工作区池时核对根目录和 Worker 身份，保留现有错配错误。每个 Runtime 创建一个 `WorkerExecutor(code_agent, *, workspaces, skills, allowed_agents, renew)`。移除构造参数 `worker_root`、`worker_id`、`state`、`on_session_started` 和 Runtime 的 `observe_session` 闭包。
 - `WorkerExecution` 为每次分配建立独立上下文，调用 `executor.execute(task, secret, *, context, tool_caller)`。上下文含本 Flow 的 `ExecutionState`、`observed_session_id` 和 `agent_usage`。首次观察到 Codex 会话时通知现有变更观察者，连接从执行实例读取上报值。换单重置，断线保留。执行器不保存当前任务，凭据脱敏范围随调用退出。上下文定义在执行层，避免执行器反向导入生命周期模块。
-- Runtime 通过 Job 和令牌定位执行。查找与处理共享同一份已校验记录，可由 Runtime 的同步事件入口把匹配记录直接交给生命周期处理，例如连接核对答复后通过 `runtime.accept_result(accepted)` 完成查找和确认。生命周期负责收集完成任务、取消和停止互斥，`ExecutionState` 负责令牌、终态、摘要和确认条件及写入。先核对身份，若收集完成任务产生新记录则沿用写入结果。跨等待或外部写入后重新读取，禁止跨事件缓存或持事务等待。保留原校验顺序、异常类型及消息。
+- Runtime 通过 Job 和令牌定位执行。查找与处理共享同一份已校验记录，连接核对答复后通过 `runtime.execution_for(job_id, token)` 取得执行实例与记录，立即交给生命周期处理。生命周期负责收集完成任务、取消和停止互斥，`ExecutionState` 负责令牌、终态、摘要和确认条件及写入。先核对身份，若收集完成任务产生新记录则沿用写入结果。跨等待或外部写入后重新读取，禁止跨事件缓存或持事务等待。保留原校验顺序、异常类型及消息。
 - `record_terminal` 直接使用类型化终态，保留落库与读取时的证据校验。删除 `_TERMINAL` 往返、仅不可达的编码结果异常分支和 `WorkerMCP.last_call_id`，保留可达的解析错误、`@tool` 守卫、交付回执及 VCS 校验。保留 `permissions.py` 和 `permissions=FULL_ACCESS`。
 - 删除 `_tool_ready`、`next_tool_call()`、`wait_terminal()` 和 `ExecutionState.replay()`。测试通过生产变更通知、待处理工具调用和注册结果观察行为，不另建等待接口。
 
@@ -73,7 +73,7 @@ assert execution.result_for_registration() is None
 4. 调用明细只写 `executions.invocations`，停止新增孤立键，既有孤立键原样保留。新模型只接受 start 和 resume。旧库升级和离线导入时校验并移除 `after_push_expiry`，将旧 fallback 按重新启动归入 start，保留顺序、会话、退出码与失败信息。此映射会失去旧模式标签，不改变重放决策。
 5. 旧文件只经 [离线导入脚本](../../scripts/migrate_worker_storage.py)转换。把 `ExecutionRecord._legacy_fields`、`Workspace._legacy_record` 及旧推理目录解析从常规读路径移出，在导入前处理 selected 字段、归档身份及旧清单。复用存储层的纯数据转换，保留冲突拒绝、原子导入与重复运行保护。
 
-实施时更新[组件职责](../architecture/components.md)、[存储结构与样例](../architecture/worker-storage.md)、[首次交付](../feature-walkthroughs/first-delivery.md)和[恢复演练](../feature-walkthroughs/recovery.md)，链接行为测试。覆盖真实旧版表结构、两种 v6、v10 重开、损坏证据、离线导入、并发隔离和确认交错。保持 [包边界](../../tests/test_boundaries.py) 不变。
+相关文档见[组件职责](../architecture/components.md)、[存储结构与样例](../architecture/worker-storage.md)、[首次交付](../feature-walkthroughs/first-delivery.md)和[恢复演练](../feature-walkthroughs/recovery.md)。行为测试覆盖真实旧版表结构、两种 v6、v10 重开、损坏证据、离线导入、并发隔离和确认交错。保持 [包边界](../../tests/test_boundaries.py) 不变。
 
 ### 放弃的方案与取舍
 

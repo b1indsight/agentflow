@@ -12,15 +12,17 @@ from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopFence
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain import models
+from app.domain.delivery_models import PreparedDelivery
 from app.domain.flow_policy import FlowEvent
 from app.persistence.flows import FlowStore
 from app.worker.config import WorkerSettings
-from app.worker.execution.executor import WorkerExecutor
+from app.worker.execution.executor import ExecutionContext, WorkerExecutor
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import INFERENCE, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
-from app.worker.workspace.vcs import VcsVerificationError
+from app.worker.workspace.credentials import push_redactions
+from app.worker.workspace.vcs import VcsOutcome, VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceBinding
 from tests.async_helpers import managed_tasks, wait_signal
 from tests.flow_fixtures import enqueue_job, sql_exec
@@ -28,7 +30,7 @@ from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assi
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_claims import claim as claim_job
 from tests.test_workspace_claims import connect, finish, provision, queued
-from tests.wire import assignment_args
+from tests.wire import assignment_args, tool_response_message
 from tests.worker_storage import journal_json, manifest_json, prepare_workspace
 
 
@@ -239,7 +241,7 @@ async def test_slow_preparation_does_not_overwrite_other_repository_inventory(tm
     assert len([i for i in pool.inventory() if i.repository == "other/repo"]) == 2
 
 
-async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp_path, monkeypatch, offline_gh):
+async def test_shared_executor_isolates_concurrent_assignments(tmp_path, monkeypatch, offline_gh):
     root, _ = managed_seed(tmp_path)
     runtime = WorkerRuntime(WorkerSettings(
         worker_root=root, worker_id="worker-a", serve_ws_url=None, allowed_coding_agents=("amp", "codex"),
@@ -252,21 +254,30 @@ async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp
 
     async def start(self, prompt, cwd, *, model, effort, context, **kwargs):
         calls[cwd.name] = (self.backend, model, effort, context.images)
+        if context.on_session_started:
+            context.on_session_started("codex-session")
+            context.on_session_started("ignored")
         if len(calls) == 2:
             entered.set()
         await finish.wait()
+        assert push_redactions.get() == {SecretStr(f"token-{model}")}
         return models.CodingExecutionResult(f"{self.backend}-session", "controlled stop", 1)
 
     async def resume(self, session_id, *args, cwd, **kwargs):
         assert session_id == f"{calls[cwd.name][0]}-session" == f"{self.backend}-session"
         return models.CodingExecutionResult(session_id, "controlled stop", 1)
 
+    async def read_usage(self, session_id):
+        assert session_id == f"{self.backend}-session"
+        return execution.AgentUsage(quota_group="codex") if self.backend == "codex" else None
+
     for name in ("amp", "codex"):
         adapter = type(runtime._agents[name])
+        monkeypatch.setattr(adapter, "read_usage", read_usage)
         monkeypatch.setattr(adapter, "start", start)
         monkeypatch.setattr(adapter, "resume", resume)
 
-    tasks = []
+    owners = []
     for flow, target in enumerate(targets, 1):
         await claim(runtime.workspaces, flow, target)
         received = assignment(flow, target.workspace)
@@ -274,22 +285,52 @@ async def test_two_executors_share_pool_but_agents_overlap_on_assigned_paths(tmp
         received.task.coding_agent = None if flow == 1 else "codex"
         received.task.images = [image] if flow == 1 else []
         received.model, received.effort = f"model-{flow}", f"effort-{flow}"
-        received.secret = assignment_secret()
-        owner = runtime.receive(received)
+        received.secret = assignment_secret().model_copy(update={"token": SecretStr(f"token-model-{flow}")})
+        owner, _ = runtime.receive(received)
         owner.start()
-        tasks.append(asyncio.create_task(owner.wait_terminal()))
+        owners.append(owner)
     try:
         await asyncio.wait_for(entered.wait(), 5)
         assert calls == {targets[0].workspace: ("amp", "model-1", "effort-1", (image,)),
                          targets[1].workspace: ("codex", "model-2", "effort-2", ())}
         assert runtime.coding_agent.backend == "amp"
+        # The same MCP call ID may be active in two independent sessions.
+        outcome = VcsOutcome(backend=models.VcsKind.GIT, branch="test", commit_sha="abc", remote_sha="abc")
+        async with managed_tasks(*(
+            owner.call_tool("flow.open_pr", {}, call_id="same", vcs_outcome=outcome) for owner in owners
+        )) as calls_in_flight:
+            async with asyncio.timeout(2):
+                while any(owner.pending_tool_call() is None for owner in owners):
+                    await runtime.wait_changed()
+            for index in (1, 0):
+                call = owners[index].pending_tool_call()
+                receipt = PreparedDelivery(head_sha="abc", delivery_version=index + 1)
+                reply = tool_response_message(call.request, receipt).payload[0]
+                owners[index].finish_tool_call(call, reply)
+                assert await calls_in_flight[index] == receipt
     finally:
         finish.set()
-        results = await asyncio.gather(*tasks)
+        async with asyncio.timeout(5):
+            while any(owner.result_for_registration() is None for owner in owners):
+                await runtime.wait_changed()
+        results = [owner.result_for_registration() for owner in owners]
+    assert owners[0].executor is owners[1].executor
+    assert [owner.context.observed_session_id for owner in owners] == [None, "codex-session"]
+    assert [owner.context.agent_usage for owner in owners] == [None, execution.AgentUsage(quota_group="codex")]
     assert [terminal.result.session_id for terminal in results] == ["amp-session", "codex-session"]
     assert all(terminal.result.exit_code == 1 for terminal in results)
     assert ExecutionState.scan(root) == [1, 2]
     assert ExecutionState(root, 2).load().coding_agent == "codex"
+
+    # A later Job reuses the same Flow owner, but must publish its own first session and usage.
+    codex = owners[1]
+    codex.on_result_accepted(execution.ResultAcceptance(job_id=2, assignment_token="token-2", state="done"))
+    following = assignment(2, targets[1].workspace).model_copy(update={"job_id": 3, "assignment_token": "token-3"})
+    reused, _ = runtime.receive(following)
+    assert reused is codex
+    assert reused.context.observed_session_id is None and reused.context.agent_usage is None
+    reused.context.observe_session("next-session")
+    assert reused.context.observed_session_id == "next-session"
 
 
 async def test_flow_journals_isolate_unacknowledged_received_and_require_a_live_executor(tmp_path):
@@ -345,10 +386,10 @@ async def test_failed_preparation_ack_does_not_mutate_selected_target(
 
     monkeypatch.setattr("app.worker.workspace.workspaces.ensure_seed", failed_seed)
     agent = RecordingAgent()
-    executor = WorkerExecutor(root, agent, worker_id="worker-a", state=state, workspaces=pool)
+    executor = WorkerExecutor(agent, workspaces=pool)
     with pytest.raises(VcsVerificationError, match="controlled preparation failure" if during_claim else "credential") as failure:
         await executor.execute(received.task, assignment_secret() if during_claim else None,
-                               tool_caller=RecordingToolCaller())
+                               context=ExecutionContext(state), tool_caller=RecordingToolCaller())
     assert not state.load().workspace_bound and not agent.started
     state.complete(failure.value)
     before = manifest_json(pool)
@@ -582,7 +623,7 @@ async def test_dispatch_rejects_unknown_or_unauthorized_generation_before_receip
 @pytest.mark.parametrize("outcome", ["terminal", "stop", "unknown"])
 async def test_new_generation_requires_quiescence_but_not_ack(tmp_path, outcome):
     runtime, target = await runtime_at(tmp_path)
-    first = runtime.receive(init_assignment(1, target.workspace))
+    first, _ = runtime.receive(init_assignment(1, target.workspace))
     first.state.record_started()
     if outcome == "terminal":
         first.state.complete(RuntimeError("finished"))
@@ -598,7 +639,7 @@ async def test_new_generation_requires_quiescence_but_not_ack(tmp_path, outcome)
             runtime.receive(next_assignment)
         assert 2 not in runtime.executions
     else:
-        second = runtime.receive(next_assignment)
+        second, _ = runtime.receive(next_assignment)
         assert second.state.load().workspace.generation == 2
         assert not first.state.load().acknowledged
     assert journal_json(first.state) == before
@@ -608,7 +649,7 @@ async def test_new_generation_requires_quiescence_but_not_ack(tmp_path, outcome)
 
 async def test_cancelled_executor_must_finish_its_writes_before_handoff(tmp_path):
     runtime, target = await runtime_at(tmp_path)
-    first = runtime.receive(init_assignment(1, target.workspace))
+    first, _ = runtime.receive(init_assignment(1, target.workspace))
     entered, cancelling, finish = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     class Executor:

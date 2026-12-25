@@ -93,6 +93,7 @@ from app.worker.health import HealthFile
 from app.worker.permissions import FULL_ACCESS
 from app.worker.state.database import WORKER_ID, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.state.record import ExecutionRecord
 from app.worker.transfer import WorkerFileService, WorkspaceAccess
 from app.worker.transport.business import WorkerBusinessCallbacks
 from app.worker.transport.inference import InferenceProtocolError, WorkerInferenceCallbacks
@@ -327,38 +328,41 @@ class WorkerRuntime:
         backends = self.settings.allowed_coding_agents
         return dict(zip(backends, await asyncio.gather(*(discover(b) for b in backends)), strict=True))
 
+    @cached_property
+    def executor(self) -> WorkerExecutor:
+        pool = self.workspaces
+        if pool.root != self.settings.worker_root.absolute() or pool.worker_id != self.worker_id:
+            raise ValueError("shared workspace pool belongs to another worker/root")
+        return WorkerExecutor(
+            self.coding_agent, workspaces=pool, skills=self.skills,
+            allowed_agents={name: self._agents[name] for name in self.settings.allowed_coding_agents},
+            renew=self._renew_push_credential,
+        )
+
     def _create_execution(self, flow_id: int) -> WorkerExecution:
         state = ExecutionState(self.settings.worker_root, flow_id)
-
-        def observe_session(session_id: str) -> None:
-            if state.observed_session_id is None:
-                state.observed_session_id = session_id
-                self.notify()
-
-        executor = WorkerExecutor(
-            self.settings.worker_root,
-            self.coding_agent,
-            worker_id=self.worker_id, state=state, workspaces=self.workspaces, skills=self.skills,
-            allowed_agents={name: self._agents[name] for name in self.settings.allowed_coding_agents},
-            renew=self._renew_push_credential, on_session_started=observe_session,
-        )
         return WorkerExecution(
-            worker_id=self.worker_id, executor=executor, state=state,
+            worker_id=self.worker_id, executor=self.executor, state=state,
             on_change=self.notify, dispatch_live=self._dispatch_live,
         )
 
-    def lookup_execution(self, job_id: int, token: str | None = None) -> WorkerExecution | None:
+    def _match(self, job_id: int, token: str) -> tuple[WorkerExecution, ExecutionRecord] | None:
         """Resolve immutable job credentials, never a worker-wide current pointer."""
         for execution in self.executions.values():
             record = execution.state.load()
             if record is not None and record.job_id == job_id:
-                if token is not None and record.assignment_token != token:
+                if record.assignment_token != token:
                     raise WorkerProtocolError("execution token does not match its journal")
-                return execution
+                return execution, record
         return None
 
-    def execution_for(self, job_id: int, token: str | None = None) -> WorkerExecution:
-        execution = self.lookup_execution(job_id, token)
+    def lookup_execution(self, job_id: int, token: str) -> WorkerExecution | None:
+        match = self._match(job_id, token)
+        return match[0] if match else None
+
+    def execution_for(self, job_id: int, token: str) -> tuple[WorkerExecution, ExecutionRecord]:
+        """Use the validated journal only within this synchronous transition."""
+        execution = self._match(job_id, token)
         if execution is None:
             raise WorkerProtocolError("execution journal is missing")
         return execution
@@ -369,22 +373,21 @@ class WorkerRuntime:
             raise ExecutionStateError("accepted assignment lost its journal")
         return MissingExecution(**fence.model_dump(), outcome="not_received")
 
-    def receive(self, assignment: AssignmentArguments) -> WorkerExecution:
+    def receive(self, assignment: AssignmentArguments) -> tuple[WorkerExecution, ExecutionRecord]:
         """Validate the supplied concrete location before recording or starting an executor."""
         if not self.settings.execute:
             raise WorkerProtocolError("coding is disabled for this worker")
         execution = self.executions.get(assignment.flow_id)
-        if execution is not None:
-            record = execution.state.load()
-            if record is not None and (record.job_id, record.assignment_token) == (
-                assignment.job_id, assignment.assignment_token,
+        previous = execution.state.load() if execution else None
+        if execution and previous and (previous.job_id, previous.assignment_token) == (
+            assignment.job_id, assignment.assignment_token,
+        ):
+            agent = None if isinstance(assignment.task, WorkspaceInitTask) else assignment.task.coding_agent
+            if previous.workspace != assignment.binding or previous.coding_agent != agent or (
+                execution.state.assignment is not None and execution.state.assignment != assignment
             ):
-                agent = None if isinstance(assignment.task, WorkspaceInitTask) else assignment.task.coding_agent
-                if record.workspace != assignment.binding or record.coding_agent != agent or (
-                    execution.state.assignment is not None and execution.state.assignment != assignment
-                ):
-                    raise WorkerProtocolError("repeated assignment changed its execution target")
-                return execution
+                raise WorkerProtocolError("repeated assignment changed its execution target")
+            return execution, previous
         try:
             workspace = self.workspaces.for_assignment(
                 assignment.binding, initial=isinstance(assignment.task, WorkspaceInitTask),
@@ -392,17 +395,19 @@ class WorkerRuntime:
         except WorkspaceOwnershipError as error:
             raise WorkerProtocolError("assignment workspace is unavailable or has a stale generation") from error
         for other in self.executions.values():
+            if other is execution:
+                continue
             record = other.state.load()
-            if (other is not execution and record is not None
+            if (record is not None
                     and record.workspace is not None
                     and record.workspace.workspace == workspace.id
-                    and other.may_modify_workspace()):
+                    and other.may_modify_workspace(record)):
                 raise WorkerProtocolError("workspace has another live or unknown execution")
         if execution is None:
             execution = self._create_execution(assignment.flow_id)
-        execution.receive(assignment)
+        record = execution.receive(assignment, previous)
         self.executions[assignment.flow_id] = execution
-        return execution
+        return execution, record
 
     async def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Choose a session source before applying the shared read-only or publication policy."""

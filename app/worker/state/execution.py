@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from pydantic import SecretStr, TypeAdapter
+from pydantic import SecretStr
 
 from app.contracts.protocol.common import StopFence
 from app.contracts.protocol.execution import (
-    AgentUsage,
     AssignmentArguments,
     ExecutionResult,
     ExecutionStopped,
     Failed,
-    RecoveryDescriptor,
     Succeeded,
     TerminalPayload,
     WorkspaceInitTask,
@@ -23,13 +23,16 @@ from app.contracts.protocol.execution import (
 from app.domain.models import JobState, VcsKind, WorkspaceBinding
 from app.worker.state.database import (
     ExecutionStateError,
+    load_execution,
     read_execution,
     save_execution,
     transaction,
 )
 from app.worker.state.record import AgentInvocationRecord, ExecutionRecord
 
-_TERMINAL: TypeAdapter[TerminalPayload] = TypeAdapter(TerminalPayload)
+
+class PendingStopError(ExecutionStateError):
+    """A pending stop receipt still owns this Flow."""
 
 
 class ExecutionState:
@@ -47,8 +50,6 @@ class ExecutionState:
         self.assignment: AssignmentArguments | None = None
         # Any issued token may be echoed much later in the agent's terminal output.
         self.push_tokens: set[SecretStr] = set()
-        self.observed_session_id: str | None = None
-        self.agent_usage: AgentUsage | None = None
 
     def coding_vcs(self, attempt_id: int) -> VcsKind | None:
         with transaction(self.worker_root) as db:
@@ -64,29 +65,18 @@ class ExecutionState:
         """Load live journal owners. Old archive records remain available by Flow ID."""
         with transaction(root) as db:
             return [read_execution(row).flow_id for row in db.execute(
-                "SELECT * FROM executions WHERE deleted=0 AND archive_task IS NULL ORDER BY flow_id"
+                "SELECT * FROM executions WHERE archive_task IS NULL ORDER BY flow_id"
             )]
 
-    def recovery(self, *, executor_active: bool) -> RecoveryDescriptor | None:
-        record = self.load()
-        if record is None:
-            return None
-        return RecoveryDescriptor(
-            job_id=record.job_id,
-            assignment_token=record.assignment_token,
-            state=record.state,
-            result_digest=record.result_digest,
-            stop_request_id=record.stopped.request_id if record.stopped else None,
-            executor_active=record.state == "started" and executor_active,
-        )
-
-    def validate_recovery(self, job_id: int, token: str) -> None:
-        record = self._required()
+    def validate_recovery(
+        self, job_id: int, token: str, record: ExecutionRecord | None = None,
+    ) -> ExecutionRecord:
+        record = record or self._required()
         if (record.job_id, record.assignment_token) != (job_id, token):
             raise ExecutionStateError("recovery response does not match the worker session")
+        return record
 
-    def _assigned_record(self, assignment: AssignmentArguments) -> ExecutionRecord:
-        record = self._required()
+    def _assigned_record(self, assignment: AssignmentArguments, record: ExecutionRecord) -> ExecutionRecord:
         if (
             self.assignment is not assignment
             or (record.job_id, record.assignment_token) != (assignment.job_id, assignment.assignment_token)
@@ -97,16 +87,16 @@ class ExecutionState:
 
     def workspace_target(self, assignment: AssignmentArguments) -> WorkspaceBinding:
         """Return the exact target recorded before this job started, even before preparation."""
-        record = self._assigned_record(assignment)
+        record = self._assigned_record(assignment, self._required())
         if record.state != "started" or record.workspace is None:
             raise ExecutionStateError("workspace requires a started assignment")
         return record.workspace
 
-    def resume(self, *, executor_active: bool) -> None:
+    def resume(self, *, executor_active: bool, record: ExecutionRecord | None = None) -> None:
         """Validate a reconnect against the original in-memory assignment."""
         if self.assignment is None:
             raise ExecutionStateError("serve resumed an assignment without a live executor")
-        record = self._assigned_record(self.assignment)
+        record = self._assigned_record(self.assignment, record or self._required())
         # A live task may finish after Register but before the resume decision. Its durable
         # result can rebind only with the original in-memory assignment, never after restart.
         if record.terminal is not None and not record.acknowledged and record.stopped is None:
@@ -114,13 +104,7 @@ class ExecutionState:
         if not executor_active:
             raise ExecutionStateError("serve resumed an assignment without a live executor")
 
-    def replay(self) -> TerminalPayload:
-        record = self._required()
-        if record.terminal is None:
-            raise ExecutionStateError("serve requested a result missing from the session")
-        return record.terminal
-
-    def complete(self, outcome: ExecutionResult | Exception) -> TerminalPayload:
+    def complete(self, outcome: ExecutionResult | Exception, record: ExecutionRecord | None = None) -> ExecutionRecord:
         """Redact the ephemeral push capability before persisting any execution outcome."""
         assignment = self.assignment
         if assignment is None:
@@ -144,27 +128,52 @@ class ExecutionState:
             for value in sorted((token.get_secret_value() for token in self.push_tokens), key=len, reverse=True):
                 serialized = serialized.replace(value, "[REDACTED]")
             terminal = type(terminal).model_validate_json(serialized)
-        self.record_terminal(terminal)
+        record = self.record_terminal(terminal, record)
         self.push_tokens.clear()
-        return terminal
+        return record
 
     def load(self) -> ExecutionRecord | None:
         self._root_identity()
         with transaction(self.worker_root) as db:
-            row = db.execute("SELECT * FROM executions WHERE flow_id=? AND deleted=0", (self.flow_id,)).fetchone()
-            return read_execution(row) if row else None
+            return load_execution(db, self.flow_id)
 
-    def record_received(self, assignment: AssignmentArguments) -> ExecutionRecord:
+    @contextmanager
+    def _edit(self, snapshot: ExecutionRecord | None = None) -> Iterator[ExecutionRecord]:
+        """Validate and update the current evidence under the same SQLite write lock."""
+        self._root_identity()
+        with transaction(self.worker_root, write=True) as db:
+            current = load_execution(db, self.flow_id, snapshot)
+            if current is None:
+                raise ExecutionStateError("worker journal is missing")
+            yield current
+            if snapshot != current:
+                save_execution(db, current)
+
+    def record_received(
+        self, assignment: AssignmentArguments, previous: ExecutionRecord | None = None,
+    ) -> ExecutionRecord:
         if assignment.flow_id != self.flow_id:
             raise ExecutionStateError("assignment does not match this Flow journal")
-        previous = self.load()
+        self._root_identity()
+        with transaction(self.worker_root, write=True) as db:
+            previous = load_execution(db, self.flow_id, previous)
+            record = self._receive(assignment, previous)
+            if record is not previous:
+                save_execution(db, record)
+        if record is not previous:
+            self.push_tokens.clear()
+        self.assignment = assignment
+        return record
+
+    def _receive(self, assignment: AssignmentArguments, previous: ExecutionRecord | None) -> ExecutionRecord:
         agent = None if isinstance(assignment.task, WorkspaceInitTask) else assignment.task.coding_agent
         selected = assignment.binding
         if previous is not None and not previous.acknowledged:
+            if previous.stopped is not None:
+                raise PendingStopError("cannot replace unacknowledged execution evidence")
             if (previous.job_id, previous.assignment_token, previous.workspace, previous.coding_agent) == (
                 assignment.job_id, assignment.assignment_token, selected, agent,
-            ) and previous.state == "received" and previous.stopped is None:
-                self.assignment = assignment
+            ) and previous.state == "received":
                 return previous
             raise ExecutionStateError("cannot replace unacknowledged execution evidence")
         if previous is not None and previous.job_id == assignment.job_id and (
@@ -179,7 +188,7 @@ class ExecutionState:
         )
         if bound and previous is not None and previous.workspace != selected:
             raise ExecutionStateError("assignment target differs from original workspace")
-        record = ExecutionRecord(
+        return ExecutionRecord(
             job_id=assignment.job_id,
             flow_id=assignment.flow_id,
             assignment_token=assignment.assignment_token,
@@ -190,50 +199,38 @@ class ExecutionState:
             workspace=selected,
             workspace_bound=bound,
         )
-        self._write(record)
-        self.push_tokens = set()
-        self.observed_session_id = None
-        self.agent_usage = None
-        self.assignment = assignment
-        return record
 
     def record_stopped(self, receipt: ExecutionStopped) -> None:
-        record = self._required()
-        if (record.job_id, record.flow_id, record.assignment_token, record.execution_nonce) != (
-            receipt.job_id,
-            receipt.flow_id,
-            receipt.assignment_token,
-            receipt.execution_nonce,
-        ):
-            raise ExecutionStateError("stop receipt does not match owned execution")
-        record.stopped = receipt
-        record.acknowledged = False
-        self._write(record)
+        with self._edit() as record:
+            if (record.job_id, record.flow_id, record.assignment_token, record.execution_nonce) != (
+                receipt.job_id,
+                receipt.flow_id,
+                receipt.assignment_token,
+                receipt.execution_nonce,
+            ):
+                raise ExecutionStateError("stop receipt does not match owned execution")
+            record.stopped = receipt
+            record.acknowledged = False
         self.push_tokens.clear()
 
-    def acknowledge_stop(self, accepted: StopFence) -> None:
-        record = self._required()
-        if record.stopped is None or (
-            record.stopped.request_id,
-            record.stopped.flow_id,
-            record.stopped.job_id,
-            record.stopped.assignment_token,
-        ) != (accepted.request_id, accepted.flow_id, accepted.job_id, accepted.assignment_token):
-            raise ExecutionStateError("stop acknowledgement does not match receipt")
-        if record.acknowledged:
-            self.assignment = None
-            return
-        record.acknowledged = True
-        self._write(record)
+    def acknowledge_stop(self, accepted: StopFence, record: ExecutionRecord | None = None) -> None:
+        with self._edit(record) as current:
+            if current.stopped is None or (
+                current.stopped.request_id,
+                current.stopped.flow_id,
+                current.stopped.job_id,
+                current.stopped.assignment_token,
+            ) != (accepted.request_id, accepted.flow_id, accepted.job_id, accepted.assignment_token):
+                raise ExecutionStateError("stop acknowledgement does not match receipt")
+            current.acknowledged = True
         self.assignment = None
 
     def bind_workspace(self, binding: WorkspaceBinding) -> None:
         """Fix the allocation fence before coding; the same Flow may not silently move."""
-        record = self._required()
-        if record.state != "started" or binding != record.workspace:
-            raise ExecutionStateError("workspace does not match the journal allocation")
-        record.workspace_bound = True
-        self._write(record)
+        with self._edit() as record:
+            if record.state != "started" or binding != record.workspace:
+                raise ExecutionStateError("workspace does not match the journal allocation")
+            record.workspace_bound = True
 
     def _root_identity(self) -> tuple[str, int, int]:
         if self.worker_root.is_symlink():
@@ -250,73 +247,54 @@ class ExecutionState:
         return identity
 
     def record_started(self) -> ExecutionRecord:
-        record = self._required()
-        if record.state != "received":
-            raise ExecutionStateError(f"cannot start journal in {record.state} state")
-        record.state = "started"
-        self._write(record)
+        with self._edit() as record:
+            if record.state != "received":
+                raise ExecutionStateError(f"cannot start journal in {record.state} state")
+            record.state = "started"
         return record
 
     def record_invocation(self, invocation: AgentInvocationRecord) -> None:
         """Keep invocation details on the owning worker for this job."""
-        record = self._required()
-        if record.state != "started":
-            raise ExecutionStateError("invocation requires a started execution")
-        record.invocations.append(invocation)
-        with transaction(self.worker_root, write=True) as db:
-            save_execution(db, record)
-            db.execute("INSERT OR REPLACE INTO kv(key,value) VALUES(?,?)",
-                       (f"job/{record.job_id}/invocation/{len(record.invocations)}", invocation.model_dump_json()))
+        with self._edit() as record:
+            if record.state != "started":
+                raise ExecutionStateError("invocation requires a started execution")
+            record.invocations.append(invocation)
 
-    def record_terminal(self, terminal: TerminalPayload) -> ExecutionRecord:
-        record = self._required()
-        if record.state not in ("started", "succeeded", "failed"):
-            raise ExecutionStateError(f"cannot finish journal in {record.state} state")
-        if (terminal.job_id, terminal.assignment_token) != (
-            record.job_id,
-            record.assignment_token,
-        ):
-            raise ExecutionStateError("terminal result does not match the journal assignment")
-        payload = terminal.model_dump(mode="json")
-        record.state = "succeeded" if isinstance(terminal, Succeeded) else "failed"
-        record.result_digest = terminal_digest(terminal)
-        record.terminal = _TERMINAL.validate_python(payload)
-        self._write(record)
-        return record
+    def record_terminal(self, terminal: TerminalPayload, record: ExecutionRecord | None = None) -> ExecutionRecord:
+        with self._edit(record) as current:
+            if current.state not in ("started", "succeeded", "failed"):
+                raise ExecutionStateError(f"cannot finish journal in {current.state} state")
+            if (terminal.job_id, terminal.assignment_token) != (
+                current.job_id,
+                current.assignment_token,
+            ):
+                raise ExecutionStateError("terminal result does not match the journal assignment")
+            current.state = "succeeded" if isinstance(terminal, Succeeded) else "failed"
+            current.result_digest = terminal_digest(terminal)
+            current.terminal = terminal
+        return current
 
-    def acknowledge(self, job_id: int, state: JobState) -> None:
-        record = self._required()
-        if record.job_id != job_id or record.state not in ("succeeded", "failed"):
-            raise ExecutionStateError("result acknowledgement does not match terminal journal")
-        if state not in (JobState.DONE, JobState.FAILED):
-            raise ExecutionStateError("result acknowledgement is not terminal")
-        if record.acknowledged:
-            self.assignment = None
-            return
-        record.acknowledged = True
-        self._write(record)
+    def acknowledge(self, job_id: int, state: JobState, record: ExecutionRecord | None = None) -> None:
+        with self._edit(record) as current:
+            if current.job_id != job_id or current.state not in ("succeeded", "failed"):
+                raise ExecutionStateError("result acknowledgement does not match terminal journal")
+            if state not in (JobState.DONE, JobState.FAILED):
+                raise ExecutionStateError("result acknowledgement is not terminal")
+            current.acknowledged = True
         self.assignment = None
 
-    def clear_rejected(self, job_id: int) -> None:
-        record = self._required()
-        if record.job_id != job_id:
-            raise ExecutionStateError("recovery rejection does not match journal")
-        if record.state == "received":
-            # Explicit controller rejection, not mere receipt, permits a later token to replace it.
-            record.acknowledged = True
-            self._write(record)
-            self.assignment = None
-            return
-        raise ExecutionStateError("recovery rejected; retain execution evidence for reconciliation")
+    def clear_rejected(self, job_id: int, record: ExecutionRecord | None = None) -> None:
+        with self._edit(record) as current:
+            if current.job_id != job_id:
+                raise ExecutionStateError("recovery rejection does not match journal")
+            if current.state != "received":
+                raise ExecutionStateError("recovery rejected; retain execution evidence for reconciliation")
+            # Explicit controller rejection permits a later token to replace this delivery.
+            current.acknowledged = True
+        self.assignment = None
 
     def _required(self) -> ExecutionRecord:
         record = self.load()
         if record is None:
             raise ExecutionStateError("worker journal is missing")
         return record
-
-    def _write(self, record: ExecutionRecord) -> None:
-        if record.flow_id != self.flow_id:
-            raise ExecutionStateError("cannot write another Flow's journal")
-        with transaction(self.worker_root, write=True) as db:
-            save_execution(db, record)

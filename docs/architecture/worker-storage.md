@@ -1,16 +1,16 @@
 # Worker 需要持久化哪些数据？SQLite 适合存什么？
 
-每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库版本 10 包含以下表。
+每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库版本 11 包含以下表。
 
 | 表 | 保存内容 | 读写单位 |
 |---|---|---|
 | `kv` | worker ID、工作区库存、技能版本和安装记录 | 仓库槽位、各仓库的技能版本和每个已安装技能分别有自己的键。 |
-| `executions` | 原 Flow journal 的全部字段 | 以 `flow_id` 为主键。Job ID、状态、ACK、摘要、代次等各占一列，终态、停止回执、修订调用列表和工作区绑定等复合值各自存为 JSON。 |
+| `executions` | 各 Flow 最近一次分配的执行证据 | 以 `flow_id` 为主键。Job ID、状态、ACK、摘要等各占一列，终态、停止回执、Agent 调用列表和工作区绑定等复合值各自存为 JSON。 |
 | `file_links` | 文件句柄、注册后端和来源身份 | 以句柄为主键，按来源索引查重。旧链接继续使用原句柄。新交付使用 `shared` 快照和 `received` 副本，保存绑定、Attempt、绝对路径、设备和 inode。读取旧记录时忽略 `size_bytes`，接收响应仍返回实际大小。旧 `workspace` 后端保持原绑定约束。`history` 保存工作区绑定、文件类别、相对路径、设备和 inode。控制台链接不能复用此句柄。跨仓授权只保存在 Controller，Worker 不缓存收件权限。 |
 | `history_items` | 脱敏、替换链接后的标准条目 | 主键为 `(flow_id, attempt_id, seq)`，每个 Attempt 独立去重，`seq` 从零开始，记录该行在 JSONL 导出中的起始字节偏移。 |
 | `history_attachments` | 展示名、媒体类型、句柄和条目内的本地链接 | 按条目主键和正文中的引用顺序关联。 |
 
-数据库的事务范围是单次本地状态更新，进程锁仍覆盖整个 worker root。[数据库实现](../../app/worker/state/database.py)
+数据库的事务范围是单次本地状态更新，进程锁仍覆盖整个 worker root。接单和更新执行证据时，Worker 在 SQLite 写锁内核对当前行。若同一同步事件已解码该行，只有持久化各列仍与快照一致时才复用它。快照过期时拒绝写入，保留当前分配。[数据库实现](../../app/worker/state/database.py)
 
 Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清单收齐后一次登记整个快照，先核对已有目录再接纳新增目录。重连后缺报的目录保留历史代次，有未释放绑定、执行占用或未确认停止时仍计入仓库配额。登记事务只锁当前 Worker。在线增量上报只更新提交的目录。Controller 分别保存分配代次和 Worker 实报的 `reported_generation`，初始化允许升级代次，续办要求两者一致。这里判断的是清单身份，磁盘路径缺失但 Worker 仍上报该身份时，原有目录校验依然生效。
 
@@ -30,7 +30,7 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 ## 文件留存和按需回收
 
-工作区槽位记录只保存 `Workspace` 清单。旧槽位和推理目录沿用原解码规则。实时句柄、锁和目录描述符只在当前进程有效。清理 Skill 时，先删除匹配的链接和生成的忽略文件，再一起删除回执和快照固定记录。替换时先登记新项，保留旧回执直到磁盘更新完成。同名技能切换目标时，先按旧回执删链，再登记新目标并建链。
+SQLite 升级、离线导入与启动读取共用[工作区清单模型和索引校验](../../app/worker/state/inventory.py)。每个槽位的相对路径必须与仓库名和目录编号一致，释放回执的 Job ID 和分配令牌必须成对出现。准备中的槽位必须保留有效绑定，且不能携带释放回执。升级在提交前核对这些条件及跨槽位的唯一性，任一校验失败都会回滚。实时句柄、锁和目录描述符只在当前进程有效。清理 Skill 时，先删除匹配的链接和生成的忽略文件，再一起删除回执和快照固定记录。替换时先登记新项，保留旧回执直到磁盘更新完成。同名技能切换目标时，先按旧回执删链，再登记新目标并建链。
 
 [工作区初始化](../../app/worker/workspace/workspaces.py)在槽位换代时记录 `previous_generation`，沿用原进程退出和分配校验。仓库准备成功后，Worker 在当前仓库锁内按[产物规则](../../app/worker/workspace/artifacts.py)检查预算。各仓库的预算检查串行执行，其他槽位仅统计占用。每次删除前复核初始化授权和目录身份。准备中断后按旧代次的访问记录重新筛选，保存新基线时清除旧代次标记。同代续办、归档、重连和资源上报均不触发回收。缺失或异常槽位单独跳过并告警，其他槽位继续回收。Git 索引缺失或在查询期间发生变化时，保留对应产物。混合目录按单个文件路径复核。工作区内文件的最近使用时间取访问时间、修改时间和 Worker 登记读取时间的最大值。后者保存在 `kv` 的 `access/` 前缀下，按槽位、代次、设备、inode 和相对路径区分。
 
@@ -45,15 +45,13 @@ CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 
 CREATE TABLE executions (
     flow_id INTEGER PRIMARY KEY, job_id INTEGER NOT NULL, assignment_token TEXT NOT NULL,
-    state TEXT NOT NULL, result_digest TEXT, terminal TEXT, revision_phase TEXT,
-    fallback_consumed INTEGER NOT NULL, invocations TEXT NOT NULL, archive_task TEXT,
-    root_identity TEXT NOT NULL, acknowledged INTEGER NOT NULL, retire_after_ack INTEGER NOT NULL,
-    cleanup_verified INTEGER NOT NULL, workspace TEXT, selected_repository TEXT,
-    selected_workspace TEXT, selected_generation INTEGER, execution_nonce TEXT, stopped TEXT,
-    version INTEGER NOT NULL, coding_agent TEXT, deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1))
+    state TEXT NOT NULL, result_digest TEXT, terminal TEXT, acknowledged_terminal TEXT,
+    invocations TEXT NOT NULL, archive_task TEXT,
+    root_identity TEXT NOT NULL, acknowledged INTEGER NOT NULL,
+    workspace TEXT, workspace_bound INTEGER NOT NULL DEFAULT 0,
+    execution_nonce TEXT, stopped TEXT,
+    version INTEGER NOT NULL, coding_agent TEXT
 );
-
-CREATE INDEX executions_active ON executions(flow_id) WHERE deleted=0;
 
 CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT NOT NULL, source TEXT NOT NULL);
 
@@ -69,7 +67,7 @@ CREATE INDEX file_links_source ON file_links(source);
 | `worker/id` | `worker-1` | 首次启动由配置写入；之后从同一 root 读取，用于连接认证与注册 |
 | `agent-process/<execution_nonce>` | Agent 的 PID、进程组 ID 和进程启动时间 | 同一次分配每次启动工作区 CLI 前将值清空，取得进程信息后写入。缺键或空值均不能证明旧进程已退出 |
 | `workspace/root` | `["/srv/worker",1,100]` | 库存初始化时记录路径、设备号和 inode |
-| `workspace/inference` | `{"slot_id":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","directory_identity":[1,101]}` | 登记推理槽位和实际目录身份 |
+| `workspace/inference` | `{"workspace":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","directory_identity":[1,101]}` | 登记推理槽位和实际目录身份 |
 | `workspace/slot/A` | 下方的槽位 JSON | 该槽位的分配代次、绑定或基线变化 |
 | `skill/version/B/owner/skills` | `cccccccccccccccccccccccccccccccccccccccc` | 该技能仓库发布快照 |
 | `skill/latest/B` | `cccccccccccccccccccccccccccccccccccccccc` | 与该仓库版本一起提交，供清理时保留最近发布的快照 |
@@ -79,15 +77,11 @@ CREATE INDEX file_links_source ON file_links(source);
 
 ```json
 {
-  "slot_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "workspace": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "repository": "owner/repo",
   "generation": 1,
-  "binding": {
-    "repository": "owner/repo",
-    "slot_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    "flow_id": 3,
-    "generation": 1
-  },
+  "flow_id": 3,
+  "target_ref": "refs/remotes/origin/main",
   "baseline": null,
   "relative_path": "workspaces/owner/repo/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
   "kind": "copy",
@@ -109,23 +103,17 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
   "state": "started",
   "result_digest": null,
   "terminal": null,
-  "revision_phase": null,
-  "fallback_consumed": 0,
+  "acknowledged_terminal": null,
   "invocations": "[]",
   "archive_task": null,
   "root_identity": "[\"/srv/worker\", 1, 100]",
   "acknowledged": 0,
-  "retire_after_ack": 0,
-  "cleanup_verified": 0,
-  "workspace": "{\"repository\": \"owner/repo\", \"slot_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"flow_id\": 3, \"generation\": 1}",
-  "selected_repository": "owner/repo",
-  "selected_workspace": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "selected_generation": 1,
+  "workspace": "{\"repository\": \"owner/repo\", \"workspace\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"flow_id\": 3, \"generation\": 1}",
+  "workspace_bound": 1,
   "execution_nonce": "27679d5aa01d4a78b49943a51ed06ec0",
   "stopped": null,
   "version": 5,
-  "coding_agent": null,
-  "deleted": 0
+  "coding_agent": null
 }
 ```
 
@@ -190,6 +178,10 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 **测量条件。** 在同一台 Apple M5 的本地磁盘上，用 Python 3.12.13、SQLite 3.50.4 对比 JSON 版 `13c3829` 和 SQLite 版 `543534c`。两版运行同一组串行调用，三轮各用新目录，轮换版本运行顺序。每轮查询已有句柄、重复注册同一来源，再新增一个来源，共 100 次循环；合成来源包含路径、设备号和 inode。Flow 测试通过执行状态接口创建 100 个不同的 Flow，每个启动、读取各一次，再扫描全表 30 次。库存包含一个推理槽位和两个仓库槽位。P95 取三轮合并样本的第 95 百分位，包含正常的连接、序列化及提交开销。结果反映本机热缓存下的存储延迟；生产磁盘、并发写入和整项任务耗时需要分别测量。
 
 ## 迁移与验证
+
+新库直接建 v11。v3–v10 库首次打开时，在同一写事务内按原版本升级，最后更新 `user_version`。v10 已按字节索引历史，升级时不改历史和附件。迁移先检查旧归档退休标记，再清除墓碑和部分索引，重建执行表。保留 `archive_task` 和 `acknowledged_terminal`，归档行仍可按 Flow 读取，启动扫描跳过归档任务。
+
+[旧格式转换](../../app/worker/state/legacy.py)由数据库升级和离线导入共用。旧槽位的 `slot_id` 改为 `workspace`，嵌套绑定与槽位的仓库、目录编号和代次一致时才提取 `flow_id`。代次兼容旧清单中的整数字符串。升级提交前按启动时的规则检查清单，包括 Worker 身份、根目录记录和槽位约束。缺失必需记录、格式损坏或绑定冲突都会回滚整次升级。旧调用的 `fallback` 归入 `start`，移除 `after_push_expiry`。后续只向 `executions.invocations` 追加明细，保留已有的 `job/<id>/invocation/<n>` 键。回退 v10 前需恢复升级前的备份。
 
 [SQLite 升级到版本 9](../../app/worker/state/database.py)时，Worker 在启动扫描前将已确认的旧版 Ask 成功回执从 `terminal` 移至 `acknowledged_terminal`。原始内容、任务身份和摘要保持不变。启动时仍校验这些记录，但不会重放它们。未确认的旧版回执仍会阻止启动，升级协议 v70 前需结清旧 Ask。见[启动回归测试](../../tests/test_worker_sqlite.py)。
 
