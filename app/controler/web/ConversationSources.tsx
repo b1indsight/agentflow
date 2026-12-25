@@ -67,6 +67,7 @@ const reasonLabels: Record<string, string> = {
   transient: "远端服务或网络暂不可用",
   unexpected_response: "来源返回了无法识别的数据",
   worker_unavailable: "Worker 暂不可连接",
+  history_unavailable: "此段会话历史不完整或暂不可用",
   query_timeout: "会话读取超时",
   sync_timeout: "同步超时",
   history_unreadable: "会话历史无法读取",

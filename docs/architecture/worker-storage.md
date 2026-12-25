@@ -1,18 +1,32 @@
 # Worker 需要持久化哪些数据？SQLite 适合存什么？
 
-每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库有三张表。
+每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库版本 9 包含以下表。
 
 | 表 | 保存内容 | 读写单位 |
 |---|---|---|
 | `kv` | worker ID、工作区库存、技能版本和安装记录 | 仓库槽位、各仓库的技能版本和每个已安装技能分别有自己的键。 |
 | `executions` | 原 Flow journal 的全部字段 | 以 `flow_id` 为主键。Job ID、状态、ACK、摘要、代次等各占一列，终态、停止回执、修订调用列表和工作区绑定等复合值各自存为 JSON。 |
-| `file_links` | 文件句柄、注册后端和来源身份 | 以句柄为主键，按来源索引查重。旧链接继续使用原句柄。新交付使用 `shared` 快照和 `received` 副本，保存绑定、Attempt、绝对路径、大小、设备和 inode。旧 `workspace` 后端保持原绑定约束。控制台链接不能复用此句柄。跨仓授权只保存在 Controller，Worker 不缓存收件权限。 |
+| `file_links` | 文件句柄、注册后端和来源身份 | 以句柄为主键，按来源索引查重。旧链接继续使用原句柄。新交付使用 `shared` 快照和 `received` 副本，保存绑定、Attempt、绝对路径、大小、设备和 inode。旧 `workspace` 后端保持原绑定约束。`history` 保存工作区绑定、文件类别、相对路径、设备和 inode。控制台链接不能复用此句柄。跨仓授权只保存在 Controller，Worker 不缓存收件权限。 |
+| `history_items` | 脱敏、替换链接后的标准条目 | 主键为 `(flow_id, attempt_id, seq)`，每个 Attempt 独立编号、去重。 |
+| `history_attachments` | 展示名、媒体类型、句柄和条目内引用（旧记录保留控制端链接） | 按条目主键和正文中的引用顺序关联。 |
 
 数据库的事务范围是单次本地状态更新，进程锁仍覆盖整个 worker root。[数据库实现](../../app/worker/state/database.py)
 
 Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清单收齐后一次登记整个快照，先核对已有目录再接纳新增目录。重连后缺报的目录保留历史代次，有未释放绑定、执行占用或未确认停止时仍计入仓库配额。登记事务只锁当前 Worker。在线增量上报只更新提交的目录。Controller 分别保存分配代次和 Worker 实报的 `reported_generation`，初始化允许升级代次，续办要求两者一致。这里判断的是清单身份，磁盘路径缺失但 Worker 仍上报该身份时，原有目录校验依然生效。
 
 协议 v66 在 Worker 主行记录跨仓库执行上限，旧库补列默认 10。控制端统计同一 Worker 所有仓库目录行非空的 `current_job_id`，包含已领取待准备、清单缺失但尚未安全释放的分配。默认推理目录和仅保留绑定的工作区不占名额。结果应用和停止回执沿用[原分配身份校验](../../app/persistence/stops.py)，无需维护额外计数器。
+
+## Codex 的标准历史
+
+执行期间，[Codex 适配器](../../app/worker/agents/codex/__init__.py) 用 `store.recording(binding, attempt_id)` 打开写入器。`_Turn.event()` 将完成通知交给转换器，等待 `writer.append(items)` 提交后继续读 stdout。每批正文和附件关联在同一事务内提交。中断后已提交的批次保留。
+
+[HistoryStore](../../app/worker/agents/history_store.py) 用 `export_jsonl(attempt_id)` 导出该轮快照，传入 `offset` 和 `limit` 可按记录分页。导出内容只保留本地引用。普通控制台查询用 `with_attachments=True` 在每行 JSONL 之外取得对应的附件列表。调用 `await writer.register_files(path)` 可取得本地句柄，调用 `await worker.publish_files(handle)` 向控制端登记并取得链接。
+
+控制台和只读请求都按 Attempt 调用 `export_jsonl()`，传入偏移量和条数上限。普通查询通过 `publish_files()` 发布已登记的附件，只读查询跳过发布。缺失记录需要显式恢复。版本 8 升级时移除旧会话视图、索引、映射和来源标记，保留条目序号和附件关联。
+
+[HistoryRecovery.recover](../../app/worker/agents/history_store.py) 接收原生文件路径和一个 Attempt 的原始分配 `(binding, attempt_id)`。调用方确认该文件只属于这一轮。读取器核对文件名和元数据中的会话 ID，复用实时录制的 `CodexHistoryConverter.convert()` 转换。完成附件处理后，在同一个 SQLite 事务中删除该轮旧数据并插入全部新记录。转换结果暂存在内存中。写入和恢复在同一 Flow 内互斥，提交失败保留旧数据。
+
+普通附件直接引用工作区原件。原地修改后可下载最新内容，删除或文件身份变化后返回 404。内嵌图片、音频和生成图片在 `artifacts/<workspace>/<generation>/` 内按内容去重。文件服务从 Worker 根目录逐级打开目录，使用同一目录描述符写入临时文件、发布和验证内容。该目录禁止通过正文路径注册。登记与下载均在工作区锁内校验绑定。工作区重新分配后旧链接失效，换代初始化时清除上一代媒体，即使磁盘用量低于回收阈值也会清除。历史正文和附件关联继续保留。
 
 ## 文件留存和按需回收
 
@@ -134,7 +148,7 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 | 工作区库存，每个仓库槽位一条，另有一个可选推理槽位 | `workspace/slot/<id>`、`workspace/inference` | 复用时核对仓库、相对路径、槽位 ID、代次和 Flow 绑定。控制端确认原执行停止并释放绑定后，新分配使用更高代次。[槽位与复用逻辑](../../app/worker/workspace/workspaces.py) |
 | 文件句柄，每个已注册的不同来源一个条目 | `file_links` 的一行 | 客户端用原句柄重新打开文件。worker 保存后端及其验证过的来源身份，跨 Job 保留，在原位置替换文件也不能让旧链接指向新文件。[注册与查询](../../app/worker/transfer.py) |
 | 技能版本和安装记录，每个推理槽位按仓库记录版本，每个仓库槽位按技能记录链接 | `kv` 中的版本和链接记录，磁盘上的技能快照和实际链接 | 复用固定版本、识别 worker 安装的链接、回收已无引用的快照。恢复时需要核对真实链接目标。[技能安装与回收](../../app/worker/workspace/skill.py) |
-| 会话历史，按后端和会话增长 | Amp 在 `amp-history/` 按会话保存 JSONL 和检查点；Codex 和 agy 读取原生会话文件 | 用于续读对话、分页和识别记录缺口。Amp 的检查点含大小、代次和完整性。agy 还只读其 CLI 的 SQLite 库定位工作目录，该库由 CLI 管理。Bub 当前不支持历史查询。[Amp](../../app/worker/agents/amp/history.py) · [Codex](../../app/worker/agents/codex/history.py) · [agy](../../app/worker/agents/agy/history.py) · [Bub](../../app/worker/agents/bub/__init__.py) |
+| 会话历史，按后端和会话增长 | Amp 在 `amp-history/` 按会话保存 JSONL 和检查点；Codex 按 Attempt 读取 SQLite，agy 读取原生会话文件 | 用于续读对话、分页和识别记录缺口。Amp 的检查点含大小、代次和完整性。agy 还只读其 CLI 的 SQLite 库定位工作目录，该库由 CLI 管理。Bub 当前不支持历史查询。[Amp](../../app/worker/agents/amp/history.py) · [Codex](../../app/worker/agents/codex/history.py) · [agy](../../app/worker/agents/agy/history.py) · [Bub](../../app/worker/agents/bub/__init__.py) |
 | 仓库和执行现场，按仓库和槽位占用磁盘 | `repos/` 种子仓库、`workspaces/` 检出目录、`inference/` 推理目录 | 种子可从远端重新取得；活动工作区可能含未提交修改和本地 VCS 状态。继续修订依赖原目录及其身份，单独恢复库存记录无法恢复这些内容。[目录管理](../../app/worker/workspace/workspaces.py) |
 
 控制端 PostgreSQL 持有 Flow、分配和交付的业务事实。worker 本地只保存执行和恢复所需的证据。连接上的消息身份、活跃进程、短期推送凭据以及健康探针的 PID 和时间戳都无需导入恢复库；其中 assignment token 用于匹配分配，需要随执行记录持久化。[控制端与工作端分工](overview.md) · [执行状态](../../app/worker/state/execution.py) · [健康探针](../../app/worker/health.py)
@@ -174,6 +188,8 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 **测量条件。** 在同一台 Apple M5 的本地磁盘上，用 Python 3.12.13、SQLite 3.50.4 对比 JSON 版 `13c3829` 和 SQLite 版 `543534c`。两版运行同一组串行调用，三轮各用新目录，轮换版本运行顺序。每轮查询已有句柄、重复注册同一来源，再新增一个来源，共 100 次循环；合成来源包含路径、设备号和 inode。Flow 测试通过执行状态接口创建 100 个不同的 Flow，每个启动、读取各一次，再扫描全表 30 次。库存包含一个推理槽位和两个仓库槽位。P95 取三轮合并样本的第 95 百分位，包含正常的连接、序列化及提交开销。结果反映本机热缓存下的存储延迟；生产磁盘、并发写入和整项任务耗时需要分别测量。
 
 ## 迁移与验证
+
+[SQLite 升级到版本 9](../../app/worker/state/database.py)时，Worker 在启动扫描前将已确认的旧版 Ask 成功回执从 `terminal` 移至 `acknowledged_terminal`。原始内容、任务身份和摘要保持不变。启动时仍校验这些记录，但不会重放它们。未确认的旧版回执仍会阻止启动，升级协议 v70 前需结清旧 Ask。见[启动回归测试](../../tests/test_worker_sqlite.py)。
 
 脚本接受文件存储版写出的 `journals/flow-<id>.json`（v5）以及带有 `backend` 和 `source` 的文件映射。更早的单文件 journal、v4 记录或缺少后端的映射会使导入失败，原文件保留。
 

@@ -205,7 +205,7 @@ async def test_issue_input_frozen_before_inference_reaches_coding(store, service
     assert await apply_result(subject, initial, WorkspaceInitResult()) is JobState.DONE
     report_settled(store, initial.id, epoch="epoch")
     ask = store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id)
-    assert ask.payload["ask"]["task_content"] == "Build\n\nCPU"
+    assert ask.payload["ask"]["input"]["task_content"] == "Build\n\nCPU"
     coding = await finish_naming_and_claim(store, subject, initial, "worker-a", "coding", "epoch")
     assert coding.payload["coding"]["task_content"] == "Build\n\nCPU"
     assert reads == [8]

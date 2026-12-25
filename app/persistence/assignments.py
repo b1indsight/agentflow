@@ -697,8 +697,9 @@ class AssignmentStore(Repository):
                 return "rejected"
             raise ValueError("terminal does not match its assignment")
         if isinstance(terminal, InferenceResult):
-            payload = terminal.model_dump(mode="json")
-            digest = hashlib.sha256(terminal.model_dump_json().encode()).hexdigest()
+            stored_result = terminal.stored()
+            payload = stored_result.model_dump(mode="json")
+            digest = hashlib.sha256(stored_result.model_dump_json().encode()).hexdigest()
         else:
             payload = ResultInbox(source="worker", terminal=terminal).model_dump(mode="json")
             digest = terminal_digest(terminal)

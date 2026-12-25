@@ -41,11 +41,8 @@ class CodexRollouts:
                 if count > 50000:
                     raise ConversationFailure("history_limit")
                 for name in names:
-                    if not name.startswith("rollout-") or not name.endswith(".jsonl"):
-                        continue
-                    if name[-42:-6] != session_id:
-                        continue
-                    return Path(parent) / name
+                    if name.startswith("rollout-") and name.endswith(f"{session_id}.jsonl"):
+                        return Path(parent) / name
         return None
 
     @staticmethod
@@ -53,14 +50,11 @@ class CodexRollouts:
         raise error
 
     @staticmethod
-    def read_metadata(file: BinaryIO, session_id: str) -> tuple[bytes, dict]:
+    def read_metadata(file: BinaryIO, session_id: str) -> None:
         raw = file.readline(MAX_LINE + 1)
         if len(raw) > MAX_LINE or not raw.endswith(b"\n"):
             raise ConversationFailure("history_unreadable")
-        meta = json.loads(raw)
-        if not isinstance(meta, dict) or meta.get("type") != "session_meta":
-            raise ConversationFailure("history_unreadable")
-        payload = meta.get("payload")
-        if not isinstance(payload, dict) or payload.get("id") != session_id:
-            raise ConversationFailure("history_unreadable")
-        return raw, payload
+        match json.loads(raw):
+            case {"type": "session_meta", "payload": {"id": sid}} if sid == session_id:
+                return
+        raise ConversationFailure("history_unreadable")

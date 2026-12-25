@@ -97,6 +97,10 @@ async def claim_coding(store, subject, *, worker="worker-a", token="token", epoc
     return await finish_naming_and_claim(store, subject, initial, worker, token, epoch)
 
 
+def ask_receipt(title=None, branch_slug=None):
+    return execution.AskResult(output=execution.PreparationOutput(title=title, branch_slug=branch_slug))
+
+
 async def finish_naming_and_claim(store, subject, initial, worker, token, epoch, *, branch="feat/implement-task"):
     from tests.workspace_fixtures import report_settled
 
@@ -106,11 +110,11 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch,
     assert ask is not None and ask.kind is JobKind.ASK
     task = execution.AskTask.model_validate(ask.payload["ask"])
     if not has_delivery:
-        assert ask.id == flow.title_job_id and task.need_naming
+        assert ask.id == flow.title_job_id and task.input.need_naming
     else:
-        assert not task.need_naming
+        assert not task.input.need_naming
     assert store.assignments.start_assignment(ask.id, task.attempt_id, worker, "ask", epoch)
-    result = execution.AskResult() if has_delivery else execution.AskResult(title="Task title", branch_slug=branch)
+    result = ask_receipt() if has_delivery else ask_receipt(title="Task title", branch_slug=branch)
     assert await apply_result(subject, ask, result) is JobState.DONE
     report_settled(store, ask.id, epoch=epoch)
     coding = JobSchedulingService(store.database).assign_job(worker, token, epoch)
@@ -152,7 +156,7 @@ async def test_initial_freezes_flow_base_and_fetches_full_issue_for_naming_and_c
 
     ask = store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id)
     assert ask is not None and ask.kind is JobKind.ASK
-    assert ask.payload["ask"]["task_content"] == "Updated\n\nUse CSV"
+    assert ask.payload["ask"]["input"]["task_content"] == "Updated\n\nUse CSV"
 
     coding = await finish_naming_and_claim(store, subject, initial, "worker-a", "coding", "epoch")
     assert fetches == 1
@@ -226,14 +230,14 @@ async def test_initial_waits_for_title_and_branch_from_one_ask(store, service, t
     ask = JobSchedulingService(store.database).assign_job("worker-a", "ask", "epoch")
     assert ask is not None and ask.kind is JobKind.ASK and ask.id == store.flows.get_flow(flow.id).title_job_id
     inputs = await subject.initialize_execution(ask, "worker-a", "ask", "epoch")
-    assert isinstance(inputs.task, execution.AskTask) and inputs.task.task_content == task_content
+    assert isinstance(inputs.task, execution.AskTask) and inputs.task.input.task_content == task_content
     assert inputs.secret is None  # Ask runs read-only without GitHub push credentials.
     # Like Codex structured output, the Rust regex engine rejects lookaround at compile time.
     assert SchemaValidator(core_schema.str_schema(pattern=f"^{BRANCH_SLUG_SHAPE}$")).validate_python(
         branch_slug
     ) == branch_slug
     assert store.assignments.start_assignment(ask.id, inputs.task.attempt_id, "worker-a", "ask", "epoch")
-    assert await apply_result(subject, ask, execution.AskResult(title="移除登录功能", branch_slug=branch_slug)) is JobState.DONE
+    assert await apply_result(subject, ask, ask_receipt(title="移除登录功能", branch_slug=branch_slug)) is JobState.DONE
     report_settled(store, ask.id, epoch="epoch")
     coding = JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch")
     task = subject.load_coding_task(coding)
@@ -258,7 +262,7 @@ async def test_initial_job_crosses_worker_boundary_and_opens_pr(store, prepared_
     assert task.flow_id == flow.id
     assert task.task_content == (flow.task_content or "Real issue\n\nReal body")
     title_job = store.jobs.get_job(store.flows.get_flow(flow.id).title_job_id)
-    assert title_job.kind is JobKind.ASK and title_job.payload["ask"]["task_content"] == task.task_content
+    assert title_job.kind is JobKind.ASK and title_job.payload["ask"]["input"]["task_content"] == task.task_content
     if flow.issue_number is None:
         assert not any(call["operation"] == "fetch_issue" for call in github.resource_calls)
     assert task.base_branch == "trunk" and task.branch == request.arguments.branch
@@ -322,17 +326,17 @@ def test_reserved_or_malformed_branch_slugs(slug):
 
 
 @pytest.mark.parametrize("reply,cancelled,expected", [
-    (execution.AskResult(title="修复分页游标 😀", branch_slug="fix/cursor"), False, "修复分页游标 😀"),
-    (execution.AskResult(title="Title", branch_slug="custom/" + "x" * 41), False, "Title"),
-    (execution.AskResult(title="Title", branch_slug="heads2/remove-login"), False, "Title"),
-    (execution.AskResult(title="Title", branch_slug="feat/heads-remove-login"), False, "Title"),
-    (execution.AskResult(title="   ", branch_slug="fix/cursor"), False, None),
-    (execution.AskResult(title="第一行\n第二行", branch_slug="fix/cursor"), False, None),
-    (execution.AskResult(title="Title", branch_slug="feat/"), False, None),
-    (execution.AskResult(title="Title", branch_slug=None), False, None),
-    (execution.AskResult(title=None, branch_slug="fix/cursor"), False, None),
+    (ask_receipt(title="修复分页游标 😀", branch_slug="fix/cursor"), False, "修复分页游标 😀"),
+    (ask_receipt(title="Title", branch_slug="custom/" + "x" * 41), False, "Title"),
+    (ask_receipt(title="Title", branch_slug="heads2/remove-login"), False, "Title"),
+    (ask_receipt(title="Title", branch_slug="feat/heads-remove-login"), False, "Title"),
+    (ask_receipt(title="   ", branch_slug="fix/cursor"), False, None),
+    (ask_receipt(title="第一行\n第二行", branch_slug="fix/cursor"), False, None),
+    (ask_receipt(title="Title", branch_slug="feat/"), False, None),
+    (ask_receipt(title="Title", branch_slug=None), False, None),
+    (ask_receipt(title=None, branch_slug="fix/cursor"), False, None),
     (None, False, None),
-    (execution.AskResult(title="不应使用的标题", branch_slug="fix/cursor"), "stop", None),
+    (ask_receipt(title="不应使用的标题", branch_slug="fix/cursor"), "stop", None),
 ])
 async def test_title_is_inferred_once_and_replayed_atomically(store, service, pending_naming, monkeypatch, reply, cancelled, expected):
     # Recover the branch from the same Ask result after title application, before delivery exists.
@@ -340,7 +344,7 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, service, pe
 
     flow, subject, title_job = pending_naming
     assert title_job is not None and title_job.kind is JobKind.ASK
-    assert title_job.payload["ask"]["task_content"] == "Real issue\n\nReal body"
+    assert title_job.payload["ask"]["input"]["task_content"] == "Real issue\n\nReal body"
     assert store.flows.get_flow(flow.id).title_job_id == title_job.id
     assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.ASK]) == 1
     assigned = JobSchedulingService(store.database).assign_job("worker-a", "title-token", "epoch")
@@ -379,7 +383,7 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, service, pe
     if expected is not None:
         coding = JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch")
         task = coordinator(store, subject.github).load_coding_task(coding)
-        assert isinstance(task, execution.CodingTask) and task.branch == reply.branch_slug
+        assert isinstance(task, execution.CodingTask) and task.branch == reply.output.branch_slug
         assert store.attempts.get_delivery(flow.id).branch == task.branch
         assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.ASK]) == 1
     else:
@@ -433,6 +437,7 @@ async def test_failed_ask_blocks_flow_and_retry_reuses_workspace_without_reiniti
     assert isinstance(task, execution.CodingTask) and task.branch == "feat/implement-task"
     named = store.flows.get_flow(flow.id)
     assert named.current_attempt_id == flow.current_attempt_id and named.title_job_id != ask.id
+    assert store.jobs.get_job(named.title_job_id).payload["ask"] == ask.payload["ask"]
     assert [job.kind for job in store.jobs.list_jobs(flow.id)] == [
         JobKind.INITIAL, JobKind.ASK, JobKind.ASK, JobKind.CODING,
     ]
@@ -485,7 +490,9 @@ async def test_initial_failure_keeps_diagnostics_local(store, prepared_initial, 
     [failure] = ActivityStore(store.database).page(flow.id).items
     if stage:
         assert stage in failure.body
-    if detail and stage:
+    if stage == "push":
+        assert "本地提交与远程分支的最新提交不一致" in failure.body
+    elif detail and stage:
         assert detail in failure.body
     assert "ignored raw message" not in failure.body and "[REDACTED]" not in failure.body
 
@@ -549,7 +556,7 @@ async def test_ask_job_uses_utility_model_without_push_secret(store, service, ov
     assert ask_inputs.task.coding_agent == "codex"
     assert (ask_inputs.model, ask_inputs.effort) == ("gpt-6-luna", "low")
     assert store.assignments.start_assignment(ask.id, ask_inputs.task.attempt_id, "worker-a", "ask-1", "epoch")
-    assert await apply_result(subject, ask, execution.AskResult(title="Migrate orders", branch_slug="feat/migrate-orders")) is JobState.DONE
+    assert await apply_result(subject, ask, ask_receipt(title="Migrate orders", branch_slug="feat/migrate-orders")) is JobState.DONE
     report_settled(store, ask.id, epoch="epoch")
 
     coding = JobSchedulingService(store.database).assign_job("worker-a", "coding-1", "epoch")
@@ -577,11 +584,11 @@ async def test_existing_branch_ask_ignores_naming_result_and_preserves_title_and
     ask = JobSchedulingService(store.database).assign_job("worker-a", "ask-1", "epoch")
     assert ask is not None and ask.kind is JobKind.ASK
     task = subject.attempt_service.load_ask_task(ask, store.flows.get_flow(flow.id))
-    assert not task.need_naming
+    assert not task.input.need_naming
     assert store.assignments.start_assignment(ask.id, task.attempt_id, "worker-a", "ask-1", "epoch")
     # Existing branch ignores any returned title/branch_slug and preserves original title and delivery branch.
     assert await apply_result(
-        subject, ask, execution.AskResult(title="Replacement title", branch_slug="feat/replacement"),
+        subject, ask, ask_receipt(title="Replacement title", branch_slug="feat/replacement"),
     ) is JobState.DONE
     report_settled(store, ask.id, epoch="epoch")
     assert store.flows.get_flow(flow.id).title == "Original title"

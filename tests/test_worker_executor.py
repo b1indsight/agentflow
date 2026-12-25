@@ -155,6 +155,21 @@ async def test_successful_exit_with_invalid_turn_output_fails_verification(
     assert "invalid coding output" in result.last_message
 
 
+async def test_busy_session_does_not_consume_original_prompt(tmp_path, initial_workspace, monkeypatch):
+    # An occupied session has not received this request. A correction would omit the user input.
+    journal, pool = initial_workspace
+    task = journal.assignment.task
+    task.resume_session_id = "session-1"
+    agent = RecordingAgent()
+    resume = AsyncMock(side_effect=models.SessionBusy)
+    monkeypatch.setattr(agent, "resume", resume)
+    executor = WorkerExecutor(tmp_path, agent, worker_id="worker-1", state=journal, workspaces=pool)
+    result = await executor.execute(task, assignment_secret(), tool_caller=RecordingToolCaller())
+    assert result.exit_code and result.failure_detail == "session busy"
+    assert result.session_id == task.resume_session_id and not agent.started
+    resume.assert_awaited_once()
+
+
 @pytest.mark.parametrize("batched", [False, True])
 async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path, initial_workspace, monkeypatch, batched):
     journal, pool = initial_workspace
@@ -404,7 +419,7 @@ async def test_initial_corrects_completion_in_original_session(
         assert "1/1" in result.last_message
 
 
-@pytest.mark.parametrize("boundary", ["no-session", "session-changed", "session-rejected",
+@pytest.mark.parametrize("boundary", ["no-session", "session-changed", "session-rejected", "session-busy",
                                       "assignment-lost", "lost-during-verification",
                                       "capability-expired", "cancelled"])
 async def test_initial_correction_does_not_cross_execution_authority(
@@ -441,6 +456,8 @@ async def test_initial_correction_does_not_cross_execution_authority(
 
         async def resume(self, session_id, prompt, **kwargs):
             self.resumed.append((session_id, prompt))
+            if boundary == "session-busy":
+                raise models.SessionBusy
             if boundary == "session-rejected":
                 raise models.SessionUnavailable("private adapter diagnostic")
             if boundary == "cancelled":
@@ -460,7 +477,7 @@ async def test_initial_correction_does_not_cross_execution_authority(
         assert result.exit_code != 0
         assert "push-token" not in result.model_dump_json()
     assert len(agent.started) == 1
-    assert len(agent.resumed) == (boundary in {"session-changed", "session-rejected", "cancelled"})
+    assert len(agent.resumed) == (boundary in {"session-changed", "session-rejected", "session-busy", "cancelled"})
 
 
 @pytest.mark.parametrize("problem", ["missing-gh", "expired", "mismatch", "clone-failure", "capacity"])
@@ -668,8 +685,10 @@ async def test_late_job_cannot_follow_flow_to_another_checkout(tmp_path, initial
     agent = RecordingAgent()
     executor = WorkerExecutor(tmp_path, agent, worker_id=pool.worker_id, state=journal, workspaces=pool)
     if kind == "ask":
-        assignment.task = execution_rpc.AskTask(flow_id=target.flow_id, attempt_id=1, repo=target.repository, issue_number=None,
-                                  task_content="Name the branch", need_naming=True)
+        assignment.task = execution_rpc.AskTask(
+            flow_id=target.flow_id, attempt_id=1, repo=target.repository,
+            input=execution_rpc.PreparationInput(issue_number=None, task_content="Name the branch"),
+        )
         with pytest.raises(VcsVerificationError, match="ask workspace changed"):
             await executor.execute(assignment.task, None, tool_caller=RecordingToolCaller())
     else:
@@ -689,8 +708,8 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
     idle_agent = RecordingAgent()
     idle_agent.start = AsyncMock(side_effect=AssertionError("short-circuit should not invoke agent"))
     ask_short = execution_rpc.AskTask(
-        flow_id=journal.assignment.flow_id, attempt_id=1, repo="owner/repo", issue_number=None,
-        task_content="Reuse branch", need_naming=False,
+        flow_id=journal.assignment.flow_id, attempt_id=1, repo="owner/repo",
+        input=execution_rpc.PreparationInput(issue_number=None, task_content="Reuse branch", need_naming=False),
     )
     journal_short = ExecutionState(tmp_path / "short-state", flow_id=journal.assignment.flow_id)
     journal_short.record_received(assignment_args(
@@ -699,7 +718,8 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
     ).model_copy(update={"assignment_token": "ask-short", "task": ask_short, "secret": None}))
     journal_short.record_started()
     executor = WorkerExecutor(tmp_path, idle_agent, worker_id="worker-1", state=journal_short, workspaces=pool)
-    assert await executor.execute(ask_short, None, tool_caller=RecordingToolCaller()) == execution_rpc.AskResult()
+    result = await executor.execute(ask_short, None, tool_caller=RecordingToolCaller())
+    assert result == execution_rpc.AskResult(output=execution_rpc.PreparationOutput())
 
     # 2. Ask mode rejects dirty edits made to the workspace.
     class DirtyAskAgent(RecordingAgent):
@@ -707,7 +727,8 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
             (cwd / "dirty.txt").write_text("oops")
             return models.CodingExecutionResult("ask-dirty", '{"title":"Bad","branch_slug":"fix/dirty"}', 0)
 
-    ask_named = ask_short.model_copy(update={"need_naming": True})
+    ask_named = ask_short.model_copy(deep=True)
+    ask_named.input.need_naming = True
     journal_dirty = ExecutionState(tmp_path / "dirty-state", flow_id=journal.assignment.flow_id)
     journal_dirty.record_received(assignment_args(
         flow_id=journal.assignment.flow_id, job_id=11,
@@ -718,3 +739,22 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
     with pytest.raises(VcsVerificationError):
         await dirty_executor.execute(ask_named, None, tool_caller=RecordingToolCaller())
     assert (repo / "dirty.txt").exists()
+
+
+@pytest.mark.parametrize("detail,hint", [
+    ("local commit does not match the remote branch", "本地提交与远程分支的最新提交不一致"),
+    ("remote branch 'private' is missing", "未找到目标分支"),
+    ("remote branch 'private' is missing or ambiguous", "无法唯一确定远程分支"),
+    ("remote-ref query failed with exit 128", "查询远程分支失败"),
+    ("git command timed out after 30s", "校验命令超时"),
+    ("jj remote 'private' is not configured", "远程仓库配置未通过校验"),
+    ("remote-ref query failed with exit 128 https://private", "无法确认本地提交"),
+    (None, "无法确认本地提交"),
+])
+def test_push_failure_status_explains_verification_without_raw_details(detail, hint):
+    result = execution_rpc.CodingResult(
+        session_id=None, last_message="private", exit_code=65, failure_stage="push", failure_detail=detail,
+    )
+    status = coding_failure_status(result)
+    assert status.startswith("推送校验失败（push，退出码 65）。")
+    assert hint in status and "private" not in status

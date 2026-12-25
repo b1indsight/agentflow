@@ -9,7 +9,7 @@ from loguru import logger
 from app.communication.dispatch import Dispatcher
 from app.communication.session import Session
 from app.contracts.protocol.common import message_header, result_header
-from app.contracts.protocol.inference import InferenceRequest, InferenceResult
+from app.contracts.protocol.inference import InferenceReceipt, InferenceRequest, InferenceResult
 from app.contracts.protocol.messages import (
     CancelJob,
     Heartbeat,
@@ -96,10 +96,10 @@ class WorkerInferenceCallbacks:
     async def _run(self, call: InferenceRequest) -> InferenceResult:
         try:
             output = await self.inference.infer(
-                call.arguments, coding_agent=call.coding_agent, model=call.model, effort=call.effort,
+                call.arguments.input, coding_agent=call.coding_agent, model=call.model, effort=call.effort,
             )
             return InferenceResult(
-                **result_header(call.message_id), method="worker.infer", output=output,
+                **result_header(call.message_id), method="worker.infer", output=InferenceReceipt(output=output),
                 job_id=call.job_id, assignment_token=call.assignment_token,
             )
         except InferenceError as error:

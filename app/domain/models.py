@@ -408,6 +408,10 @@ class CodingExecutionResult:
     retry_after_seconds: float | None = None
 
 
+class SessionBusy(RuntimeError):
+    """The original session is occupied. No prompt was submitted."""
+
+
 class SessionUnavailable(RuntimeError):
     """Adapter proved resume was rejected before any model or tool execution."""
 
@@ -423,6 +427,7 @@ class CodingExecutionContext:
     skill_dirs: tuple[Path, ...] = ()
     keep_session: bool = True
     on_session_started: Callable[[str], None] | None = None
+    history_owner: tuple[WorkspaceBinding, int] | None = None
 
 
 # ------------------------------------------------------------ 跨模型 JSON 契约（pydantic）

@@ -19,7 +19,6 @@ from app.worker.agents.history_file import (
     MAX_PAGE,
     MAX_SCAN,
     HistoryPageBuilder,
-    LiveScan,
     check_boundary,
     masked_message,
 )
@@ -129,23 +128,30 @@ def _page(file: BinaryIO, query: HistoryQuery, *, compact: bool) -> HistoryPage:
             raise ConversationFailure("cursor_invalid") from None
         if part < 0 or identity != _anchor(file, offset, part):
             raise ConversationFailure("cursor_invalid")
-    scan = LiveScan(file, MAX_SCAN)
+    stop = file.tell() + MAX_SCAN
     secrets = credential_values(os.environ)
     page = HistoryPageBuilder(query, MAX_PAGE)
-    for raw in scan.rows(MAX_LINE):
+    while offset < stop:
+        raw = file.readline(MAX_LINE + 1)
+        if len(raw) > MAX_LINE:
+            raise ConversationFailure("history_limit")
+        if not raw.endswith(b"\n"):
+            break
         row = json.loads(raw)
         count = 0
-        for count, item in enumerate(_items(row, query.session_id, scan.offset, secrets, compact=compact), start=1):
+        for count, item in enumerate(_items(row, query.session_id, offset, secrets, compact=compact), start=1):
             if count <= part:
                 continue
             if not page.try_append(item):
-                return page.finish(scan.offset, _anchor(file, scan.offset, count - 1), has_more=True)
+                return page.finish(offset, _anchor(file, offset, count - 1), has_more=True)
         if part > count:
             raise ConversationFailure("cursor_invalid")
         part = 0
+        offset = file.tell()
     if part:  # A split row cannot resume at EOF or on an incomplete record.
         raise ConversationFailure("cursor_invalid")
-    return page.finish(scan.offset, _anchor(file, scan.offset, 0), has_more=scan.has_more)
+    more = offset >= stop and file.readline(MAX_LINE + 1).endswith(b"\n")
+    return page.finish(offset, _anchor(file, offset, 0), has_more=more)
 
 
 def agy_working_directory(session_id: str) -> Path:

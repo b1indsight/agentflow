@@ -7,6 +7,7 @@ import fcntl
 import hashlib
 import os
 import random
+import re
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
 from functools import cached_property
@@ -15,7 +16,7 @@ from tempfile import TemporaryDirectory
 from typing import IO, Protocol, cast
 
 from loguru import logger
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
@@ -84,7 +85,8 @@ from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.amp.archive import AmpThreadArchives
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.codex import CodexAgent
-from app.worker.agents.history_links import link_history
+from app.worker.agents.history_links import MAX_LINKED_PAGE_BYTES, link_history, publish_attachments
+from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import CatalogUnavailable
 from app.worker.config import WorkerSettings
 from app.worker.execution.ask import ask_output_fields, run_ask
@@ -233,6 +235,11 @@ class WorkerRuntime:
     def files(self) -> WorkerFileService:
         return WorkerFileService(self.settings.worker_root, lambda: self.workspaces)
 
+    @cached_property
+    def history_store(self) -> HistoryStore:
+        """Share attachment registration and the local history store across coding turns and imports."""
+        return HistoryStore(self.settings.worker_root, self.files)
+
     async def read_console_file(self, backend: str, source: dict[str, JsonValue]) -> bytes:
         agent = self._agents.get(backend)
         if agent is None:
@@ -270,7 +277,7 @@ class WorkerRuntime:
                             permissions=FULL_ACCESS, timeout=self.settings.agy_run_timeout_seconds),
             "codex": CodexAgent(trusted_host=self.settings.trusted_host_execution,
                                 permissions=FULL_ACCESS,
-                                history_files=self.settings.worker_root / "history-files",
+                                history_store=self.history_store,
                                 timeout=self.settings.codex_run_timeout_seconds),
             "amp": AmpCodingAgent(trusted_host=self.settings.trusted_host_execution,
                                   permissions=FULL_ACCESS,
@@ -401,7 +408,7 @@ class WorkerRuntime:
         return execution
 
     async def read_history(self, query: HistoryQuery) -> HistoryPage:
-        """Page native history first, then register destinations only in its outbound copy."""
+        """Choose a session source before applying the shared read-only or publication policy."""
         if not self.settings.execute:
             return HistoryPage(session_id=query.session_id, status="unsupported")
         deadline = asyncio.get_running_loop().time() + HISTORY_TIMEOUT
@@ -409,8 +416,7 @@ class WorkerRuntime:
         if query.session_id.startswith("agy-"):
             backend = "agy"
         source = self._agents[backend]
-        # History requests identify a session, not an assignment. Mask every token the
-        # worker still holds without sharing mutable executor state with the reader thread.
+        # Mask tokens still held by running executions, including rotated credentials.
         scope = push_redactions.set({token for execution in self.executions.values()
                                      for token in execution.state.push_tokens}) if backend == "codex" else None
         try:
@@ -426,11 +432,24 @@ class WorkerRuntime:
             for item in page.items:
                 if item.public_role is None:
                     item.content = ConversationContent()
+                elif backend == "codex":
+                    item.content = ConversationContent(text=re.sub(
+                        r"/api/files/[0-9a-f]{32}(?:#name=[^\s)<>]*)?", "[file]", item.content.text,
+                    ))
                 if item.call_id:
                     item.call_id = hashlib.sha256(item.call_id.encode()).hexdigest()
+        else:
+            page = await self._publish_history(page, backend, query.session_id, deadline)
+        if backend != "codex":
             return page
-
-        return await self._publish_history(page, backend, query.session_id, deadline)
+        # Revalidate mutable projections after publication and strip all worker-only metadata.
+        try:
+            result = HistoryPage.model_validate(page.model_dump())
+        except ValidationError as error:
+            raise ConversationFailure("history_unreadable") from error
+        if sum(len(item.model_dump_json().encode()) for item in result.items) > MAX_LINKED_PAGE_BYTES:
+            raise ConversationFailure("history_unreadable")
+        return result
 
     def inference_capability(self) -> InferenceCapability | None:
         """Describe the authorized backend; actual execution checks native prerequisites."""
@@ -570,14 +589,25 @@ class WorkerRuntime:
         async with self._registration() as connection:
             owner = backend or self.settings.coding_agent
             handle = await self._agents[owner].register_file(source, self.files, session_id=session_id)
-            call = FileRegister(**call_header(), method="server.file_register", file_id=handle)
-            result = await self._request_server(call, FileRegistered, timeout=10, registration=connection)
-            if result.error is not None:
-                raise FileFailure(result.error)
-            assert result.link is not None
-            return result.link
+            return await self._publish_handle(handle, connection)
+
+    async def publish_files(self, handle: str) -> str:
+        """Register one local handle with the controller and return its public link."""
+        async with self._registration() as connection:
+            return await self._publish_handle(handle, connection)
+
+    async def _publish_handle(self, handle: str, connection: Registration[ServerMessageUnion, WorkerMessageUnion]) -> str:
+        call = FileRegister(**call_header(), method="server.file_register", file_id=handle)
+        result = await self._request_server(call, FileRegistered, timeout=10, registration=connection)
+        if result.error is not None:
+            raise FileFailure(result.error)
+        assert result.link is not None
+        return result.link
 
     async def _publish_history(self, page: HistoryPage, backend: str, session_id: str, deadline: float) -> HistoryPage:
+        if backend == "codex":
+            return await publish_attachments(page, self.publish_files, deadline)
+
         async def register(path: Path | str, owner: str) -> str:
             if isinstance(path, Path) and await asyncio.to_thread(self.files.requires_session, path):
                 return await self.register_file(path, owner, session_id=session_id)

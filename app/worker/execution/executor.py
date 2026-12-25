@@ -23,6 +23,7 @@ from app.contracts.protocol.execution import (
     CodingTask,
     ExecutionResult,
     ExecutionTask,
+    PreparationOutput,
     WorkspaceInitResult,
     WorkspaceInitTask,
 )
@@ -33,6 +34,7 @@ from app.domain.models import (
     CodingExecutionResult,
     CodingOutput,
     PushCapability,
+    SessionBusy,
     SessionUnavailable,
     VcsKind,
     utcnow,
@@ -200,11 +202,10 @@ class WorkerExecutor:
         """Run read-only workspace preparation with utility model settings."""
         skills = self.skills.for_workspace(workspace)
         candidates = skills.optional_candidates()
-        if not task.need_naming and not candidates:
-            return AskResult()
-
         try:
-            request = preparation_request(task, candidates)
+            request = preparation_request(task.input, candidates)
+            if request is None:
+                return AskResult(output=PreparationOutput())
         except ValidationError as exc:
             raise VcsVerificationError("ask", "invalid ask preparation input") from exc
         head_before, jj_before = await _head_snapshot(workspace.path)
@@ -233,7 +234,7 @@ class WorkerExecutor:
             output = response.parse_for(request)
         except (AskResponseError, ValidationError) as exc:
             raise VcsVerificationError("ask", "invalid ask response JSON") from exc
-        return apply_preparation(task, candidates, skills, output, response.session_id)
+        return AskResult(output=apply_preparation(task.input, candidates, skills, output, response.session_id))
 
     async def _credentials(
         self, secret: PushCapability | None, repository: str, assignment: AssignmentArguments,
@@ -328,6 +329,7 @@ class WorkerExecutor:
                 context = CodingExecutionContext(
                     github=capability, mcp_url=mcp.url, mcp_token=mcp.token, images=tuple(task.images),
                     skill_dirs=skill_dirs,
+                    history_owner=(assignment.binding, task.attempt_id),
                     on_session_started=self.on_session_started if agent.backend == "codex" else None,
                 )
                 if task.resume_session_id:
@@ -405,6 +407,12 @@ class WorkerExecutor:
                         )
                     except SessionUnavailable:
                         return self._session_unavailable(session_id)
+        except SessionBusy:
+            return CodingResult(
+                session_id=run.session_id if run else task.resume_session_id,
+                last_message="Session busy. Retry when history recovery completes.",
+                exit_code=1, failure_stage="execution", failure_detail="session busy",
+            )
         except VcsVerificationError as error:
             return _vcs_failure(
                 run.session_id if run else None, run.last_message if run else "", error.stage, str(error),
