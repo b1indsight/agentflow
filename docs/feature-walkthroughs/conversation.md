@@ -103,7 +103,7 @@ Content-Type: application/json
 | 读完旧会话 | 收到 `Fixed`，`reached_end=true`，但 Flow 页的 `has_more=true`。 | 继续翻页。即使某页 `items` 为空，只要还有下一页也要推进游标。 |
 | 进入新会话 | 收到 `Follow-up`，标有新 Attempt、新 session 和代次；`has_more=false`。 | 保留页尾游标，下次从这里查追加的完整记录。不要据此判断任务已结束。 |
 
-[HTTP 入口](../../app/controler/http/api.py#L157)调用 `ConversationService.read(flow_id, cursor, limit)`。会话服务解析外层游标，选出本页的 Attempt，再调用绑定这一轮的 [HistoryWindows.read](../../app/controler/workers/history.py)。窗口找到原 Worker，向 [ConversationBroker](../../app/controler/workers/conversation.py) 提交本轮会话和 Worker 游标。Codex 执行时按 Flow 和 Attempt 直接写入 SQLite，[Worker](../../app/worker/runtime.py) 调用 `export_jsonl()` 读取本轮记录。返回一页后，[会话服务](../../app/controler/workers/conversation.py)标注归属。若本轮已读完且还有下一轮，下一次 GET 才切换 Attempt。
+[HTTP 入口](../../app/controler/http/api.py#L157)调用 `ConversationService.read(flow_id, cursor, limit)`。会话服务解析外层游标，选出本页的 Attempt，再调用绑定这一轮的 [HistoryWindows.read](../../app/controler/workers/history.py)。窗口找到原 Worker，向 [ConversationBroker](../../app/controler/workers/conversation.py) 提交本轮会话和 Worker 游标。Codex 执行时通过 [HistoryStore](../../app/worker/agents/history_store.py) 按 Flow 和 Attempt 写入 SQLite。查询时，Codex 适配器调用 `read_items()` 取得本轮记录并组装分页。返回一页后，[会话服务](../../app/controler/workers/conversation.py)标注归属。若本轮已读完且还有下一轮，下一次 GET 才切换 Attempt。
 
 可用 [Agy 续读用例](../../tests/test_agy_history.py#L32) 验证同一行内的分页。让 `finish` 工具调用携带答复摘要，以 `limit=1` 连读两页，依次收到工具调用和助手答复。随后追加一条尚未写入换行的用户消息，沿第二页游标轮询，确认空页保留原位置。补齐换行后沿空页游标再读，新消息只出现一次。
 
@@ -161,9 +161,10 @@ uv run pytest -q -rs tests/test_conversation_proxy.py tests/test_conversation_e2
 
 ## 核对 Worker 留存的 Codex 历史
 
-1. 在执行结束前调用 `worker.history_store.export_jsonl(attempt_id, limit=10)`，确认报告链接保存为本地引用。调用 `await writer.register_files(report)` 后，把句柄传给 `await worker.publish_files(handle)`，确认返回的链接可下载。[实时记录与下载演练](../../tests/test_codex_app_server.py)
-2. 续办后调用 `export_jsonl(attempt_id)`，确认每轮独立导出。移走原生文件后，控制台仍可从 SQLite 读取历史。
-3. 重建时只替换指定的 Attempt，同一 Flow 在重建期间不能续办。[恢复与脱敏验证](../../tests/test_history_file_links.py)
+1. 在执行结束前调用 `worker.history_store.export_jsonl(attempt_id, limit=10)`，确认报告链接为 `/api/files/<本地 ID>#name=<编码后的文件名>`。若文件名在 URL 解码后命中本轮凭据，确认链接和附件表中的展示名都已[等长遮蔽](../../tests/test_history_file_links.py)。调用 `await writer.register_files(report)` 后，把句柄传给 `await worker.publish_files(handle)`，确认返回的链接可下载。[实时记录与下载演练](../../tests/test_codex_app_server.py)
+2. 续办后调用 `export_jsonl(attempt_id)`，确认每轮独立导出。用包含中文、换行和附件的长消息核对第二条记录的 `seq` 等于第一条导出行的字节数（含 LF）。即使读取预览截短，导出行也应包含末尾内容。[附件和写入边界测试](../../tests/test_history_file_links.py)移走原生文件后，控制台仍可从 SQLite 读取历史。
+3. 在消息正文中加入孤立的 Unicode 代理码位，导出后应看到 `[masked]`，后续消息仍然存在。只读查询中的工具调用 ID 应等于该行的 `anonymous_id`。
+4. 重建时只替换指定的 Attempt，同一 Flow 在重建期间不能续办。[恢复与脱敏验证](../../tests/test_history_file_links.py)
 
 导入时使用该 Worker 的原始分配记录。以下示例假定整个文件属于同一轮，`secrets` 是该轮需脱敏的凭据。
 

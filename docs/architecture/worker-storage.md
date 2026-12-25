@@ -1,14 +1,14 @@
 # Worker 需要持久化哪些数据？SQLite 适合存什么？
 
-每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库版本 9 包含以下表。
+每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库版本 10 包含以下表。
 
 | 表 | 保存内容 | 读写单位 |
 |---|---|---|
 | `kv` | worker ID、工作区库存、技能版本和安装记录 | 仓库槽位、各仓库的技能版本和每个已安装技能分别有自己的键。 |
 | `executions` | 原 Flow journal 的全部字段 | 以 `flow_id` 为主键。Job ID、状态、ACK、摘要、代次等各占一列，终态、停止回执、修订调用列表和工作区绑定等复合值各自存为 JSON。 |
 | `file_links` | 文件句柄、注册后端和来源身份 | 以句柄为主键，按来源索引查重。旧链接继续使用原句柄。新交付使用 `shared` 快照和 `received` 副本，保存绑定、Attempt、绝对路径、设备和 inode。读取旧记录时忽略 `size_bytes`，接收响应仍返回实际大小。旧 `workspace` 后端保持原绑定约束。`history` 保存工作区绑定、文件类别、相对路径、设备和 inode。控制台链接不能复用此句柄。跨仓授权只保存在 Controller，Worker 不缓存收件权限。 |
-| `history_items` | 脱敏、替换链接后的标准条目 | 主键为 `(flow_id, attempt_id, seq)`，每个 Attempt 独立编号、去重。 |
-| `history_attachments` | 展示名、媒体类型、句柄和条目内引用（旧记录保留控制端链接） | 按条目主键和正文中的引用顺序关联。 |
+| `history_items` | 脱敏、替换链接后的标准条目 | 主键为 `(flow_id, attempt_id, seq)`，每个 Attempt 独立去重，`seq` 从零开始，记录该行在 JSONL 导出中的起始字节偏移。 |
+| `history_attachments` | 展示名、媒体类型、句柄和条目内的本地链接 | 按条目主键和正文中的引用顺序关联。 |
 
 数据库的事务范围是单次本地状态更新，进程锁仍覆盖整个 worker root。[数据库实现](../../app/worker/state/database.py)
 
@@ -18,11 +18,11 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 ## Codex 的标准历史
 
-执行期间，[Codex 适配器](../../app/worker/agents/codex/__init__.py) 用 `store.recording(binding, attempt_id)` 打开写入器。`_Turn.event()` 将完成通知交给转换器，等待 `writer.append(items)` 提交后继续读 stdout。每批正文和附件关联在同一事务内提交。中断后已提交的批次保留。
+执行期间，[Codex 适配器](../../app/worker/agents/codex/__init__.py) 用 `store.recording(binding, attempt_id)` 打开写入器。`_Turn.event()` 将完成通知交给转换器，等待 `writer.append(items)` 提交后继续读 stdout。实时和恢复共用转换器、`_link_batch` 和 `link_record`。转换器在构造消息前清理正文和元数据。实时录制和恢复共用 `HistoryStore._insert()`。写入器和旧库迁移共用 [SQLite 历史格式](../../app/worker/state/history.py)，校验最终正文，只关联正文中保留的附件。[附件登记](../../app/worker/agents/history_links.py)用最终本地链接和编码后的文件名计算 UTF-8 增量，放不下时保留普通路径，含凭据的路径在登记失败或空间不足时也会遮蔽。本地登记使用真实路径。解码后的文件名若命中本轮或环境凭据，写入前按 URL 编码后的字节数用下划线等长遮蔽，仅保留未命中凭据的常规扩展名。链接和附件表共用遮蔽后的展示名。写入器在开启历史写事务前完成脱敏、匿名调用 ID 生成和 UTF-8 序列化。读取时，`HistoryStore` 把匿名 ID 放入 `HistoryItem` 的私有属性。Codex 按只读视图的大小分页。Runtime 对所有后端统一执行只读过滤，复用 `HistoryItem.anonymous_id` 保留的配对键，`HistoryPage` 的公开响应不包含该私有属性。无法编码为 UTF-8 的孤立代理码位会在计算长度前替换成 `[masked]`，保留可读文字和后续记录。事务内从上一条记录末尾开始分配偏移，每行占用 JSON 原文的 UTF-8 字节数加一个 LF 字节，正文与附件关联一起提交。关闭录制时，写入器拒绝排队和新增的写入，等待已持有写锁的追加操作完成，再解除 Attempt 绑定并释放 Flow 锁。中断后已提交的批次保留。
 
-[HistoryStore](../../app/worker/agents/history_store.py) 用 `export_jsonl(attempt_id)` 导出该轮快照，传入 `offset` 和 `limit` 可按记录分页。导出内容只保留本地引用。普通控制台查询用 `with_attachments=True` 在每行 JSONL 之外取得对应的附件列表。调用 `await writer.register_files(path)` 可取得本地句柄，调用 `await worker.publish_files(handle)` 向控制端登记并取得链接。
+[HistoryStore](../../app/worker/agents/history_store.py) 用 `export_jsonl(attempt_id)` 导出该轮快照，传入 `offset` 和 `limit` 可按记录分页。导出内容只保留本地引用。导出时用 `with_attachments=True` 可在每行 JSONL 之外取得对应的附件列表。调用 `await writer.register_files(path)` 可取得本地句柄，调用 `await worker.publish_files(handle)` 向控制端登记并取得链接。
 
-控制台和只读请求都按 Attempt 调用 `export_jsonl()`，传入偏移量和条数上限。普通查询通过 `publish_files()` 发布已登记的附件，只读查询跳过发布。缺失记录需要显式恢复。版本 8 升级时移除旧会话视图、索引、映射和来源标记，保留条目序号和附件关联。
+控制台和只读请求都按 Attempt 调用 `HistoryStore.read_items()`，取得 `HistoryItem` 和是否还有下一条记录的标志。查询与导出共用同一条读取路径，在同一事务内统计和读取记录。只读查询不加载附件关联。普通查询通过 `publish_files()` 发布已登记的附件，只读查询跳过发布。缺失记录需要显式恢复。查询与导出的 `offset` 仍按条数计算，负值或超过记录总数时返回 `cursor_invalid`。版本 10 升级在同一事务内转换原有附件标记，按最终 JSONL 顺序重算正文和附件的 `seq`，保留去重键。版本 9 以已部署的 main 为准，Ask 回执已迁移，历史仍按行号排序。升级时暂存正文和附件两张表，每个 Attempt 的首行从字节 0 开始。
 
 [HistoryRecovery.recover](../../app/worker/agents/history_store.py) 接收原生文件路径和一个 Attempt 的原始分配 `(binding, attempt_id)`。调用方确认该文件只属于这一轮。读取器核对文件名和元数据中的会话 ID，复用实时录制的 `CodexHistoryConverter.convert()` 转换。完成附件处理后，在同一个 SQLite 事务中删除该轮旧数据并插入全部新记录。转换结果暂存在内存中。写入和恢复在同一 Flow 内互斥，提交失败保留旧数据。
 
@@ -30,7 +30,7 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 ## 文件留存和按需回收
 
-SQLite v9 只保存 `Workspace` 清单。旧槽位和推理目录沿用原解码规则。实时句柄、锁和目录描述符只在当前进程有效。清理或安装常驻 Skill 时，链接回执和快照固定记录在同一事务内更新，事务提交后才发布新链接。
+工作区槽位记录只保存 `Workspace` 清单。旧槽位和推理目录沿用原解码规则。实时句柄、锁和目录描述符只在当前进程有效。清理或安装常驻 Skill 时，链接回执和快照固定记录在同一事务内更新，事务提交后才发布新链接。
 
 [工作区初始化](../../app/worker/workspace/workspaces.py)在槽位换代时记录 `previous_generation`，沿用原进程退出和分配校验。仓库准备成功后，Worker 在当前仓库锁内按[产物规则](../../app/worker/workspace/artifacts.py)检查预算。各仓库的预算检查串行执行，其他槽位仅统计占用。每次删除前复核初始化授权和目录身份。准备中断后按旧代次的访问记录重新筛选，保存新基线时清除旧代次标记。同代续办、归档、重连和资源上报均不触发回收。缺失或异常槽位单独跳过并告警，其他槽位继续回收。Git 索引缺失或在查询期间发生变化时，保留对应产物。混合目录按单个文件路径复核。工作区内文件的最近使用时间取访问时间、修改时间和 Worker 登记读取时间的最大值。后者保存在 `kv` 的 `access/` 前缀下，按槽位、代次、设备、inode 和相对路径区分。
 

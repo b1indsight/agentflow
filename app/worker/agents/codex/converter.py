@@ -12,11 +12,12 @@ from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
+from pydantic import SecretStr
+
 from app.contracts.conversation import (
     MAX_HISTORY_TIMESTAMP,
     MAX_HISTORY_TOOL_FIELD,
     ConversationContent,
-    ConversationFailure,
     HistoryItem,
     HistoryQuery,
 )
@@ -24,17 +25,14 @@ from app.contracts.files import MAX_FILE_BASE64, MAX_FILE_BYTES, FileFailure
 from app.contracts.input_images import decode_image
 from app.worker.agents.history_file import (
     MASKED,
-    MAX_LINE,
     MAX_LOCAL_FILES,
     LocalFileItem,
-    fit_history_item,
     masked_message,
-    redact_history_field,
     tool_summary,
-    unsafe_call_id,
 )
+from app.worker.history_redaction import redact_history_field, redact_history_text, unsafe_call_id
 from app.worker.transfer import InlineMedia
-from app.worker.workspace.credentials import credential_values, redact_agent_text
+from app.worker.workspace.credentials import credential_values
 
 _IGNORED_RESPONSE_ITEMS = (
     "reasoning", "additional_tools", "compaction", "context_compaction", "compaction_trigger", "configuration_update",
@@ -58,7 +56,7 @@ def hidden(item: dict) -> bool:
 def redact_text(value: object, secrets: tuple[str, ...]) -> str:
     if not isinstance(value, str):
         raise TypeError("non-text history field")
-    return redact_agent_text(value, secrets)
+    return redact_history_text(value, secrets)
 
 
 def redact_timestamp(value: object, secrets: tuple[str, ...]) -> str | None:
@@ -224,14 +222,14 @@ class CodexHistoryConverter:
     """Convert live and imported Codex events with the same display rules."""
 
     def __init__(self, secrets: tuple[str, ...] = ()):
-        self._secrets = secrets
+        self._secrets = tuple(SecretStr(value) for value in secrets)
         self.occurrences: Counter[str] = Counter()
 
     def convert(self, session_id: str, source: Mapping[str, object], *,
                 offset: int | None = None) -> Iterator[HistoryItem]:
         """An offset identifies an imported record. Live events use the turn and item IDs."""
         HistoryQuery(session_id=session_id)
-        secrets = (*credential_values(os.environ), *self._secrets)
+        secrets = (*credential_values(os.environ), *(v.get_secret_value() for v in self._secrets))
         if offset is not None:
             item_id = f"file:{offset}"
             timestamp = redact_timestamp(source.get("timestamp"), secrets)
@@ -287,12 +285,8 @@ class CodexHistoryConverter:
                 timestamp = redact_timestamp(raw_timestamp, secrets)
             try:
                 for result in self._convert_item(item, item_id, timestamp, secrets, digest=digest):
-                    if offset is not None:
-                        content = result.content
-                        if sum(len(field.encode()) for field in (content.text, content.name, content.arguments)
-                               if field) > MAX_LINE:
-                            raise ConversationFailure("history_limit")
-                    fit_history_item(result)
+                    if isinstance(result, LocalFileItem):
+                        result.file_secrets = self._secrets
                     yield result
             except (AttributeError, KeyError, TypeError, ValueError, RecursionError, OverflowError, OSError):
                 yield masked_message(item_id if digest is None else f"live:{digest}:masked")
@@ -400,7 +394,7 @@ class CodexHistoryConverter:
             args = summary or "[image]"
         if kind not in results:
             arguments = args if not live and isinstance(args, str) else json.dumps(args, ensure_ascii=False)
-            content = ConversationContent(name=redact_tool_name(name, secrets), arguments=redact_text(arguments, secrets))
+            content = ConversationContent(name=redact_tool_name(name, secrets), arguments=redact_history_field(arguments, secrets))
             if spans and not live:
                 content.text = "[image]"
             yield LocalFileItem(id=item_id, timestamp=timestamp, role="assistant", kind="tool_call",

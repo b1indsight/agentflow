@@ -8,8 +8,8 @@
 
 | 单元 | Flow | 范围 |
 | --- | --- | --- |
-| B | Flow #287（`#flow/287/conversation`） | 工作区和传输边界，保留 SQLite v9 |
-| A | Flow #288（`#flow/288/conversation`） | 执行与状态主链路，统一 v9→v10，清理 `executions` 死列并规范化 `kv` |
+| B | Flow #287（`#flow/287/conversation`） | 工作区和传输边界，沿用 #410 的 SQLite v10 |
+| A | Flow #288（`#flow/288/conversation`） | 执行与状态主链路，清理 `executions` 死列并规范化 `kv` |
 | C | Flow #289（`#flow/289/conversation`） | Agent 驱动与历史子系统 |
 
 保留 [权限策略模块](../../app/worker/permissions.py) 和 `permissions=FULL_ACCESS` 注入链路，供未来沙箱使用。
@@ -111,12 +111,12 @@ class WorkerFileService:
   - 将纯字符串 CDATA 辅助函数（`revision_markdown_parts`、`history_text`、`add_backend_instructions`）迁入 [turn_content.py](../../app/contracts/turn_content.py)，消除 [prompts.py](../../app/worker/workspace/prompts.py) 对 `turn_content` 的 5 个 `_` 私有符号导入，同时断开所有 `agents/* → workspace.prompts` 依赖。
   - 将工作区与编码提示词组装（`build_initial_prompt`、`build_resume_prompt`、`build_initial_correction_prompt`、`vcs.agent_guidance` 以及 [executor.py](../../app/worker/execution/executor.py) 内联编码提示词模板）统一收归 `app/worker/execution/prompts.py`，删除 [prompts.py](../../app/worker/workspace/prompts.py)。
 - **兼容与迁移边界**：
-  - 不修改跨进程协议与 SQLite 版本（保持 v9）。历史 `backend == "workspace"` 文件句柄读取与旧版 `Workspace._legacy_record` / `decode_inference` 兼容在 v9 中继续可用。
+  - 不修改跨进程协议与 SQLite 版本（沿用 #410 的 v10）。历史 `backend == "workspace"` 文件句柄读取与旧版 `Workspace._legacy_record` / `decode_inference` 兼容读取继续可用。
   - 实施时同步更新[模块职责](../architecture/components.md)、[模块依赖方向](../architecture/import-direction-audit.md)、[工作区存储](../architecture/worker-storage.md)与[工作区技能演练](../feature-walkthroughs/workspace-skills.md)。
 
 ### 否决方案与取舍
 
 - **删除 `app/worker/permissions.py`**：删除会切断未来沙箱需要的权限注入链路。
-- **在本 PR 顺带升级 SQLite 到 v10 以移除 `Workspace._legacy_record`**：会把存储迁移拆到两个单元，增加升级与回滚成本。单元 B 继续承担旧记录读取成本，单元 A 一次完成迁移。
+- **在本 PR 顺带升级 SQLite 以移除 `Workspace._legacy_record`**：会把存储迁移拆到两个单元，增加升级与回滚成本。单元 B 继续承担旧记录读取成本，单元 A 统一处理后续存储变更。
 - **保留单类 `Workspace` + `PrivateAttr` 回调**：虽可少改测试中的 monkeypatch 路径，但会继续让不可变持久化记录隐式持有运行时回调和锁。拆为 `Workspace` 与 `WorkspaceCheckout` 代价很小，且让只有就绪的工作区才能取得实时句柄。
 - **完全删除 `WorkspaceSkills`**：`ASK` 轮次需要在列举候选与链接结果之间固定同一快照 SHA，保留极薄的 `WorkspaceSkills` 作用域可防止把单轮状态泄漏到共享的 `SkillService`。

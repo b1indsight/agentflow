@@ -74,11 +74,11 @@ Amp 的例子展示了另一个区别。一条原生消息可以含多个块：�
 
 | Worker 上的读取器 | 读什么、何时返回不完整结果 |
 |---|---|
-| [Codex](../../app/worker/agents/codex/__init__.py) | 按控制端指定的 Attempt 调用 `HistoryStore.export_jsonl()`，按序组装 `HistoryPage`。没有记录时返回 `not_found`。旧会话需从可信 rollout 显式恢复，实时录制与恢复共用 `CodexHistoryConverter.convert()`。 |
+| [Codex](../../app/worker/agents/codex/__init__.py) | 按控制端指定的 Attempt 调用 `HistoryStore.read_items()`，按序组装 `HistoryPage`。没有记录时返回 `not_found`。旧会话需从可信 rollout 显式恢复，实时录制与恢复共用 `CodexHistoryConverter.convert()`。 |
 | [Amp](../../app/worker/agents/amp/history.py) | 编码首轮与续聊把输入、助手消息和工具活动脱敏后追加到 `worker_root/amp-history/`，按字节游标分页。旧会话没有文件、文件损坏或写入中断时，空闲 worker 用 `threads export` 流式回填；原始导出和候选文件各限 64 MiB，导出限时 20 秒。只有覆盖已知条目且没有并发续写才替换。回填后的旧游标返回 `cursor_invalid`；失败保留旧数据，可再次查询。正常分页不调用 Amp，不跟踪其他客户端的新增或编辑。 |
 | [Antigravity CLI](../../app/worker/agents/agy/history.py) | 按 `agy-<UUID>` 读取 `<app_data_dir>/brain/<UUID>/.system_generated/logs/transcript_full.jsonl`，仅当完整日志不存在时读取同目录的 `transcript.jsonl`。目录取 `ANTIGRAVITY_APP_DATA_DIR`，默认是 `~/.gemini/antigravity-cli`，其中 `~/.gemini` 可通过 `ANTIGRAVITY_GEMINI_DIR` 指定。用户请求、助手回复、工具调用和结果可分页查询。忽略内部推理和上下文摘要。CLI 已截短的记录会标记 `truncated`，文件未生成或已清理时返回 `not_found`。[Google 日志路径说明](https://antigravity.google/docs/hooks?tab=cli) · [CLI 日志格式样本](https://github.com/rimio-ai/rimz/blob/main/docs/externals/agent-adapter/antigravity-reference.md#transcripts) |
 
-Codex 录制和恢复时调用 `register_files()` 校验并登记文件，SQLite 保存本地句柄。查询时只对已有附件调用 `publish_files()`，不重新解析路径。只读请求不发布附件。
+Codex 录制和恢复时调用 `register_files()` 校验并登记文件，在写入前把完整的本地链接存入正文。普通查询调用 `publish_files()` 后只替换 32 字节的文件 ID，保留编码后的文件名。只读请求及发布失败时使用等长遮蔽。Codex 只读查询在分页前校验原始工具 ID，使用存储的匿名 ID 配对并移除工具载荷。Worker 对其他适配器返回的原始条目执行相同的只读过滤。SQLite 保存的完整公开内容上限为 8 MiB，读取仍受单页预算限制。
 
 agy 从本机 `conversation_summaries.db` 的 `workspace_uris` 首项取得工作目录，只有解析后仍在该目录内的相对链接才能登记。Amp 和缺少可用工作目录的会话保留相对链接原文。
 

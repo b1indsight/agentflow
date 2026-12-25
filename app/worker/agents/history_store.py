@@ -6,10 +6,11 @@ import asyncio
 import fcntl
 import os
 from collections.abc import AsyncIterator, Awaitable, Generator, Iterable, Sequence
-from contextlib import asynccontextmanager, nullcontext
+from contextlib import asynccontextmanager, closing, nullcontext
 from dataclasses import dataclass, field
 from itertools import batched
 from pathlib import Path
+from sqlite3 import Connection
 from sqlite3 import Error as SQLiteError
 from tempfile import TemporaryFile
 from threading import Event
@@ -23,12 +24,23 @@ from app.domain.models import SessionBusy, WorkspaceBinding
 from app.worker.agents.amp import AmpAttachment
 from app.worker.agents.history_links import link_record
 from app.worker.state.database import transaction
+from app.worker.state.history import decode_history_item, encode_history_item, insert_history_row
 from app.worker.transfer import InlineMedia, WorkerFileService
 
 if TYPE_CHECKING:
     from app.worker.agents.codex.history import CodexHistory
 
 BATCH_ITEMS = 16
+
+# SQLite parameters only: source key, serialized UTF-8 and the applied attachments.
+type _Insert = tuple[str, bytes, list[Attachment]]
+
+
+def _attachments(db: Connection, flow_id: int, attempt_id: int, seq: int) -> list[Attachment]:
+    refs = db.execute("SELECT handle,name,media_type,link FROM history_attachments "
+                      "WHERE flow_id=? AND attempt_id=? AND seq=? ORDER BY position",
+                      (flow_id, attempt_id, seq))
+    return [Attachment(*ref) for ref in refs]
 
 
 @dataclass(slots=True, eq=False)
@@ -38,6 +50,7 @@ class HistoryStore:
     root: Path
     files: WorkerFileService
     _attempt: tuple[WorkspaceBinding, int] | None = field(default=None, init=False, repr=False)
+    _closing: bool = field(default=False, init=False, repr=False)
     _failed: bool = field(default=False, init=False, repr=False)
     _writes: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
 
@@ -58,17 +71,18 @@ class HistoryStore:
             try:
                 yield writer
             finally:
-                writer._attempt = None
+                # Reject queued appends now, but keep the active batch bound through commit.
+                writer._closing = True
                 await _settle(writer._drain())
 
     async def _drain(self) -> None:
         async with self._writes:
-            pass
+            self._attempt = None
 
     async def append(self, items: Iterable[HistoryItem]) -> None:
         """Append new items to the bound attempt in source order."""
         async with self._writes:
-            if self._attempt is None:
+            if self._closing or self._attempt is None:
                 raise RuntimeError("history writer unavailable")
             binding, attempt_id = self._attempt
             if self._failed:
@@ -78,10 +92,8 @@ class HistoryStore:
                 while batch := await _settle(asyncio.to_thread(next, batches, ())):
                     pending = await _settle(asyncio.to_thread(self._pending, binding.flow_id, attempt_id, batch))
                     if pending:
-                        rows = await self._link_batch(pending)
-                        await _settle(asyncio.to_thread(
-                            _insert, self.root, rows, binding.flow_id, attempt_id,
-                        ))
+                        rows = await self._link_batch(pending, live=True)
+                        await _settle(asyncio.to_thread(self._insert, rows))
             except (ConversationFailure, OSError, TypeError, ValueError, RuntimeError, SQLiteError) as error:
                 self._failed = True
                 logger.error("Stopped recording history for attempt {} ({})", attempt_id, type(error).__name__)
@@ -96,9 +108,14 @@ class HistoryStore:
             raise FileFailure("file_not_found")
         return await self.files.register_history(path, self._attempt[0])
 
-    async def _link_batch(self, items: Sequence[HistoryItem]) -> list[tuple[HistoryItem, list[Attachment]]]:
+    async def _link_batch(self, items: Sequence[HistoryItem], *, live: bool) -> list[_Insert]:
         deadline = asyncio.get_running_loop().time() + 10
-        return [await link_record(item, self.register_files, deadline=deadline) for item in items]
+        rows = []
+        for item in items:
+            linked = await link_record(item, self.register_files, deadline=deadline, live=live)
+            raw, refs = await asyncio.to_thread(encode_history_item, linked)
+            rows.append((linked.id, raw, refs))
+        return rows
 
     def _pending(self, flow_id: int, attempt_id: int, items: Sequence[HistoryItem]) -> list[HistoryItem]:
         """Avoid publishing files again for already committed events, including turn summaries."""
@@ -114,6 +131,62 @@ class HistoryStore:
                 pending.pop(key, None)
         return list(pending.values())
 
+    def _insert(self, batch: Sequence[_Insert], *, replace: tuple[Path, os.stat_result, Event] | None = None) -> None:
+        """Append or atomically replace only the attempt bound by recording()."""
+        if self._attempt is None:
+            raise RuntimeError("history writer unavailable")
+        binding, attempt_id = self._attempt
+        flow_id = binding.flow_id
+        with transaction(self.root, write=True) as db:
+            if replace:
+                db.execute("DELETE FROM history_items WHERE flow_id=? AND attempt_id=?", (flow_id, attempt_id))
+            seq = db.execute(
+                "SELECT seq+length(CAST(item AS BLOB))+1 FROM history_items WHERE flow_id=? AND attempt_id=? "
+                "ORDER BY seq DESC LIMIT 1", (flow_id, attempt_id),
+            ).fetchone()
+            start = seq[0] if seq else 0
+            for row in batch:
+                start = insert_history_row(db, flow_id, attempt_id, start, *row)
+            if replace:
+                rollout, original, abort = replace
+                current = rollout.stat()
+                if (not os.path.samestat(original, current) or original.st_size != current.st_size
+                        or original.st_mtime_ns != current.st_mtime_ns or original.st_ctime_ns != current.st_ctime_ns):
+                    raise ConversationFailure("history_unavailable")
+                if abort.is_set():
+                    raise asyncio.CancelledError
+
+    def _rows(
+        self, attempt_id: int, offset: int, limit: int, with_attachments: bool,
+    ) -> Generator[tuple[str, list[Attachment], bool]]:
+        """Count and read the same snapshot, without fetching a lookahead row."""
+        if type(attempt_id) is not int or attempt_id <= 0:
+            raise ValueError("invalid history attempt")
+        with transaction(self.root) as db:
+            count, flows = db.execute("SELECT count(*),count(DISTINCT flow_id) FROM history_items "
+                                      "WHERE attempt_id=?", (attempt_id,)).fetchone()
+            if flows > 1:
+                raise ConversationFailure("history_unavailable")
+            if not 0 <= offset <= count:
+                raise ConversationFailure("cursor_invalid")
+            rows = db.execute("SELECT flow_id,seq,item FROM history_items WHERE attempt_id=? "
+                              "ORDER BY seq LIMIT ? OFFSET ?", (attempt_id, limit, offset))
+            for index, (flow_id, seq, raw) in enumerate(rows, start=offset + 1):
+                refs = _attachments(db, flow_id, attempt_id, seq) if with_attachments else []
+                yield raw, refs, index < count
+
+    def read_items(self, attempt_id: int, *, offset: int, limit: int,
+                   with_attachments: bool) -> Generator[tuple[HistoryItem, bool]]:
+        """Yield items and whether another stored row follows, including beyond the limit."""
+        try:
+            with closing(self._rows(attempt_id, offset, limit, with_attachments)) as rows:
+                for raw, refs, more in rows:
+                    item = decode_history_item(raw)
+                    item._attachments = refs
+                    yield item, more
+        except (OSError, SQLiteError, TypeError, ValueError, OverflowError, RecursionError) as error:
+            raise ConversationFailure("history_unreadable") from error
+
     @overload
     def export_jsonl(self, attempt_id: int, *, offset: int = 0, limit: int = -1) -> Generator[bytes]: ...
 
@@ -123,27 +196,14 @@ class HistoryStore:
 
     def export_jsonl(self, attempt_id: int, *, offset: int = 0, limit: int = -1,
                      with_attachments: bool = False) -> Generator[bytes | tuple[bytes, list[Attachment]]]:
-        """Export JSONL. Console pages can request private references alongside each line."""
-        if type(attempt_id) is not int or attempt_id <= 0:
-            raise ValueError("invalid history attempt")
-        # A console page is consumed synchronously. Offline exports can pause between yields.
+        """Export complete JSONL lines, optionally paired with their private references."""
+        # Offline exports can pause between yields, so release the read lock first.
         with TemporaryFile() if limit < 0 and not with_attachments else nullcontext() as snapshot:
-            with transaction(self.root) as db:
-                count, flows = db.execute("SELECT count(*),count(DISTINCT flow_id) FROM history_items "
-                                          "WHERE attempt_id=?", (attempt_id,)).fetchone()
-                if flows > 1:
-                    raise ConversationFailure("history_unavailable")
-                if offset > count:
-                    raise ConversationFailure("cursor_invalid")
-                rows = db.execute("SELECT flow_id,seq,item FROM history_items WHERE attempt_id=? "
-                                  "ORDER BY seq LIMIT ? OFFSET ?", (attempt_id, limit, offset))
-                for flow_id, seq, raw in rows:
+            with closing(self._rows(attempt_id, offset, limit, with_attachments)) as rows:
+                for raw, refs, _ in rows:
                     line = raw.encode() + b"\n"
                     if with_attachments:
-                        refs = db.execute("SELECT handle,name,media_type,link FROM history_attachments "
-                                          "WHERE flow_id=? AND attempt_id=? AND seq=? ORDER BY position",
-                                          (flow_id, attempt_id, seq))
-                        yield line, [Attachment(*ref) for ref in refs]
+                        yield line, refs
                     elif snapshot is None:
                         yield line
                     else:
@@ -164,46 +224,20 @@ class HistoryRecovery:
         """Use the same (binding, attempt_id) pair as live recording."""
         try:
             async with self.store.recording(*attempt) as writer:
-                binding, attempt_id = attempt
                 original = path.stat()
                 batches = batched(self.history.from_file(path), BATCH_ITEMS)
                 rows = []
                 while batch := await _settle(asyncio.to_thread(next, batches, ())):
-                    rows.extend(await writer._link_batch(batch))
+                    rows.extend(await writer._link_batch(batch, live=False))
                 if not rows:
                     raise ConversationFailure("history_unavailable")
                 abort = Event()
-                write = asyncio.to_thread(_insert, writer.root, rows, binding.flow_id, attempt_id,
-                                          replace=(path, original, abort))
+                write = asyncio.to_thread(writer._insert, rows, replace=(path, original, abort))
                 await _settle(write, abort=abort)
         except SessionBusy as error:
             raise ConversationFailure("query_busy") from error
         except (OSError, ValueError, RecursionError, SQLiteError, OverflowError) as error:
             raise ConversationFailure("history_unavailable") from error
-
-
-def _insert(root: Path, batch: Sequence[tuple[HistoryItem, list[Attachment]]],
-            flow_id: int, attempt_id: int, *, replace: tuple[Path, os.stat_result, Event] | None = None) -> None:
-    with transaction(root, write=True) as db:
-        if replace:
-            db.execute("DELETE FROM history_items WHERE flow_id=? AND attempt_id=?", (flow_id, attempt_id))
-        last_seq = db.execute(
-            "SELECT coalesce(max(seq),0) FROM history_items WHERE flow_id=? AND attempt_id=?", (flow_id, attempt_id),
-        ).fetchone()[0]
-        for seq, (item, attachments) in enumerate(batch, last_seq + 1):
-            db.execute("INSERT INTO history_items VALUES (?,?,?,?,?)",
-                       (flow_id, attempt_id, seq, item.id, item.model_dump_json()))
-            for position, ref in enumerate(attachments):
-                db.execute("INSERT INTO history_attachments VALUES (?,?,?,?,?,?,?,?)",
-                           (flow_id, attempt_id, seq, position, ref.name, ref.media_type, ref.handle, ref.link))
-        if replace:
-            rollout, original, abort = replace
-            current = rollout.stat()
-            if (not os.path.samestat(original, current) or original.st_size != current.st_size
-                    or original.st_mtime_ns != current.st_mtime_ns or original.st_ctime_ns != current.st_ctime_ns):
-                raise ConversationFailure("history_unavailable")
-            if abort.is_set():
-                raise asyncio.CancelledError
 
 
 async def _settle[T](work: Awaitable[T], *, abort: Event | None = None) -> T:

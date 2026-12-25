@@ -5,12 +5,14 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
 from typing import BinaryIO
 
 import ijson
+from ijson.backends import python as python_json
 
 from app.contracts.conversation import ConversationFailure, HistoryItem
 from app.domain.models import AgentModelSettings
@@ -32,7 +34,10 @@ def _large_record(raw: bytes) -> dict:
     builder = ijson.ObjectBuilder()
     depth = 0
     try:
-        events = ijson.basic_parse(io.BytesIO(raw))
+        # The native parser loses or rejects unpaired surrogates. Preserve them for the
+        # same field-level masking as json.loads, while still skipping private subtrees.
+        parser = python_json if re.search(rb"\\u[dD][89a-fA-F]", raw) else ijson
+        events = parser.basic_parse(io.BytesIO(raw))
         for event, value in events:
             if event == "map_key" and depth in fields and value not in fields[depth]:
                 kind, _ = next(events)

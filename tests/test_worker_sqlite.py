@@ -72,7 +72,7 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
             row = db.execute("SELECT * FROM executions WHERE flow_id=3").fetchone()
             assert row["job_id"] == journal["job_id"]
             assert json.loads(row["stopped"])["request_id"] == "stop-1"
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 10
         assert ExecutionState.scan(tmp_path) == [3]
         links.write_text("{}")
     finally:
@@ -279,7 +279,7 @@ def test_upgrade_v4_to_v5_merges_selected_workspace_columns(tmp_path: Path) -> N
     with transaction(tmp_path) as db:
         columns = {row["name"] for row in db.execute("PRAGMA table_info(executions)")}
         assert "workspace_bound" in columns and not (columns & {"selected_repository", "selected_workspace", "selected_generation"})
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
 
 
 def test_upgrade_ask_only_v6_creates_history_tables(tmp_path):
@@ -289,7 +289,7 @@ def test_upgrade_ask_only_v6_creates_history_tables(tmp_path):
         db.execute("DROP TABLE history_items")
         db.execute("PRAGMA user_version=6")
     with transaction(tmp_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 9
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
         assert not db.execute("SELECT * FROM history_items").fetchall()
         assert not db.execute("SELECT * FROM history_attachments").fetchall()
 
@@ -305,4 +305,68 @@ def test_v7_drops_session_lookup_without_removing_attempt_history_or_vcs(tmp_pat
     with transaction(tmp_path) as db:
         assert [tuple(row) for row in db.execute("SELECT * FROM kv")] == [("attempt/1/vcs", "git")]
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name IN ('session_items','history_sessions')").fetchone()
-        assert tuple(db.execute("SELECT * FROM history_items").fetchone()) == (42, 1, 7, "key", "{}")
+        assert tuple(db.execute("SELECT * FROM history_items").fetchone()) == (42, 1, 0, "key", "{}")
+
+
+@pytest.mark.parametrize("version", [8, 9])
+def test_rekeys_history_and_attachments_by_exported_bytes(tmp_path, version):
+    # New offsets can collide with old ordinals. Preserve exact stored JSON, including spaces.
+    raw = '{"text": "界\\n"}'
+    end = len(raw.encode()) + 1
+    with transaction(tmp_path, write=True) as db:
+        for attempt, seq in ((1, 1), (1, 2), (1, end), (2, 1)):
+            db.execute("INSERT INTO history_items VALUES (42,?,?,?,?)", (attempt, seq, str(seq), raw))
+            db.execute("INSERT INTO history_attachments VALUES (42,?,?,0,'a','text/plain',?,'link')",
+                       (attempt, seq, str(seq)))
+        db.execute(f"PRAGMA user_version={version}")
+    with transaction(tmp_path) as db:
+        rows = db.execute("SELECT attempt_id,seq,item,handle FROM history_items JOIN history_attachments "
+                          "USING(flow_id,attempt_id,seq) ORDER BY attempt_id,seq")
+        assert list(map(tuple, rows)) == [(1, 0, raw, "1"), (1, end, raw, "2"),
+                                         (1, 2 * end, raw, str(end)), (2, 0, raw, "1")]
+        assert not db.execute("PRAGMA foreign_key_check").fetchall()
+
+
+@pytest.mark.parametrize("version", [8, 9])
+def test_finalizes_links_and_anonymous_ids_before_assigning_offsets(tmp_path, version):
+    handle = "b" * 32
+    old = {"id": "file:1", "role": "tool", "kind": "tool_result", "call_id": "c",
+           "content": {"text": "attachment:1\nattachment:10"}}
+    with transaction(tmp_path, write=True) as db:
+        db.execute("INSERT INTO history_items VALUES (42,1,1,'file:1',?)", (json.dumps(old),))
+        db.execute("INSERT INTO history_items VALUES (42,1,2,'file:2',?)", (json.dumps(dict(old, id="file:2")),))
+        for i, name in enumerate(("图.png", "thumb.png")):
+            db.execute("INSERT INTO history_attachments VALUES (42,1,1,?,?,'image/png',?,?)",
+                       (i, name, handle, f"attachment:{10**i}"))
+        # A stale association must not survive when its marker is absent from the final body.
+        db.execute("INSERT INTO history_attachments VALUES (42,1,2,0,'old','image/png',?,'attachment:2')",
+                   (handle,))
+        db.execute(f"PRAGMA user_version={version}")
+    with transaction(tmp_path) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 10
+        first, tail = db.execute("SELECT seq,item FROM history_items ORDER BY seq")
+        assert not db.execute("SELECT 1 FROM history_attachments WHERE seq=?", (tail[0],)).fetchone()
+        assert first[0] == 0 and tail[0] == len(first[1].encode()) + 1
+        stored = json.loads(first[1])
+        assert stored["anonymous_id"] == hashlib.sha256(b"c").hexdigest()
+        links = [f"/api/files/{handle}#name={name}" for name in ("%E5%9B%BE.png", "thumb.png")]
+        assert stored["content"]["text"].splitlines() == links
+        assert [row[0] for row in db.execute(
+            "SELECT link FROM history_attachments WHERE seq=0 ORDER BY position",
+        )] == links
+        assert json.loads(tail[1])["content"]["text"] == old["content"]["text"]
+
+
+def test_v8_repeated_marker_growth_cannot_block_upgrade(tmp_path, monkeypatch):
+    # A previously valid row can expand past the new limit when every link includes the filename.
+    monkeypatch.setattr("app.worker.state.history.MAX_HISTORY_CONTENT", 100)
+    raw = json.dumps({"id": "file:1", "role": "assistant", "kind": "message",
+                      "content": {"text": "attachment:0 attachment:0 end"}})
+    with transaction(tmp_path, write=True) as db:
+        db.execute("INSERT INTO history_items VALUES (42,1,1,'file:1',?)", (raw,))
+        db.execute("INSERT INTO history_attachments VALUES (42,1,1,0,'a.png','image/png',?,'attachment:0')",
+                   ("b" * 32,))
+        db.execute("PRAGMA user_version=8")
+    with transaction(tmp_path) as db:
+        item, = db.execute("SELECT item FROM history_items").fetchone()
+        assert json.loads(item)["content"]["text"] == f"/api/files/{'b' * 32}#name=a.png [file] end"
