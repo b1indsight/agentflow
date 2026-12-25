@@ -28,7 +28,7 @@ from app.worker.agents.history_links import MAX_LINKED_PAGE_BYTES
 from app.worker.agents.history_store import HistoryRecovery, HistoryStore
 from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
-from app.worker.state.database import decode_history_item, transaction
+from app.worker.state.database import transaction
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_conversation_history import (
     AMP_SESSION,
@@ -605,13 +605,13 @@ async def test_tool_image_follows_redacted_text_in_stored_history(server_runtime
                 await writer.append(CodexHistoryConverter(secrets).convert(SESSION, event))
         exported = b"".join(store.export_jsonl(1))
         assert b"turn-secret" not in exported and encoded.encode() not in exported
-        item = decode_history_item(exported.splitlines()[-1])
+        item, more = list(store.read_items(1, offset=0, limit=2, with_attachments=True))[-1]
+        assert not more and item.anonymous_id == json.loads(exported.splitlines()[-1])["anonymous_id"]
         text, marker = item.content.text.splitlines()
         assert text == "see [REDACTED]"
-        with transaction(store.root) as db:
-            handle, = db.execute("SELECT handle FROM history_attachments WHERE flow_id=42 AND attempt_id=1 AND link=?",
-                                 (marker,)).fetchone()
-        link = await worker.publish_files(handle)
+        ref, = item._attachments
+        assert ref.link == marker
+        link = await worker.publish_files(ref.handle)
         assert (await http.get(link)).content == base64.b64decode(encoded)
 
 

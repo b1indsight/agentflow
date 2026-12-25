@@ -359,7 +359,7 @@ def test_finalizes_links_and_anonymous_ids_before_assigning_offsets(tmp_path, ve
 
 def test_v8_repeated_marker_growth_cannot_block_upgrade(tmp_path, monkeypatch):
     # A previously valid row can expand past the new limit when every link includes the filename.
-    monkeypatch.setattr("app.worker.state.database.MAX_HISTORY_CONTENT", 100)
+    monkeypatch.setattr("app.worker.state.history.MAX_HISTORY_CONTENT", 100)
     raw = json.dumps({"id": "file:1", "role": "assistant", "kind": "message",
                       "content": {"text": "attachment:0 attachment:0 end"}})
     with transaction(tmp_path, write=True) as db:
