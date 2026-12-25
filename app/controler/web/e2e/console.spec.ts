@@ -2346,6 +2346,71 @@ for (const query of ["", "is:active"]) {
   });
 }
 
+for (const view of ["board", "flow/42/overview"]) {
+  test(`continuous detail events share fixed refresh windows on ${view}`, async ({
+    page,
+    ui,
+  }) => {
+    // A busy worker can emit changes faster than the board and detail reads settle.
+    await page.clock.install();
+    await page.clock.pauseAt(new Date(Date.now() + 5000));
+    await page.addInitScript(() => {
+      window.EventSource = class extends EventSource {
+        constructor(url: string | URL) {
+          super(url);
+          window.addEventListener("update-flow", () => {
+            this.dispatchEvent(
+              new MessageEvent("flow.detail.v1", {
+                data: JSON.stringify({ flow_id: 42 }),
+              }),
+            );
+          });
+        }
+      };
+    });
+    let selected = flowItem({ state_version: 9 });
+    await mockFlows(page, () => [selected]);
+    await page.goto("/#" + view, { waitUntil: "networkidle" });
+    const reads: string[] = [];
+    page.on("request", (request) => {
+      const path = new URL(request.url()).pathname;
+      if (path.startsWith("/api/")) reads.push(path);
+    });
+    for (let version = 10; version < 34; version++) {
+      selected = {
+        ...selected,
+        state_version: version,
+        reason: "Update " + version,
+        title: "Title " + version,
+      };
+      await page.evaluate(() => window.dispatchEvent(new Event("update-flow")));
+      await page.clock.runFor(500);
+    }
+    await page.clock.runFor(2000);
+    await expect(
+      page.getByText("Title 33", { exact: true }).first(),
+    ).toBeVisible();
+    if (view !== "board")
+      await expect(ui.executionSummary).toContainText("Update 33");
+    expect(reads).toHaveLength(view === "board" ? 6 : 12);
+    if (view === "board") return;
+
+    // A slow projection must finish, then fetch the change received while it was busy.
+    const { promise: pending, resolve: hold } = deferred<Route>();
+    await page.route("**/api/flows/42?sync=false", hold, { times: 1 });
+    await page.evaluate(() => window.dispatchEvent(new Event("update-flow")));
+    await page.clock.runFor(2000);
+    const delayed = await pending;
+    const prior = selected;
+    selected = { ...selected, state_version: 34, reason: "After slow read" };
+    await page.evaluate(() => window.dispatchEvent(new Event("update-flow")));
+    await page.clock.runFor(2000);
+    await delayed.fulfill({ json: prior });
+    await expect(ui.executionSummary).toContainText(selected.reason);
+    expect(delayed.request().failure()).toBeNull();
+  });
+}
+
 test("sidebar batches sibling changes and recovers missed events without a reload", async ({
   page,
   ui,
@@ -2372,7 +2437,7 @@ test("sidebar batches sibling changes and recovers missed events without a reloa
   await page.goto("/#flow/42/overview");
   await expect(ui.railTabs("running")).toContainText([sibling.title]);
   sibling = { ...sibling, title: "事件更新" };
-  await page.clock.fastForward(800);
+  await page.clock.fastForward(2000);
   await expect(ui.railTabs("running")).toContainText([sibling.title]);
   expect(reads).toBe(2);
   sibling = { ...sibling, title: "静默更新" };
@@ -8094,7 +8159,7 @@ for (const pageFirst of [false, true]) {
     finishPage();
     finishDetail();
     await expect(running.getByText("第二页")).toBeVisible();
-    await page.clock.fastForward(500);
+    await page.clock.fastForward(2000);
     await more.click();
     await expect(running.getByText("第三页")).toBeVisible();
     await expect(running.locator(".flow-tab")).toHaveCount(3);

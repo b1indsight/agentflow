@@ -1204,7 +1204,10 @@ function DetailPanel({
   const readDetail = useEffectEvent((signal: AbortSignal, sync: boolean) => {
     latestRead.current = signal;
     if (sync) setSyncError("");
-    void getFlow(id, signal, sync).then(
+    const request = sync
+      ? signal
+      : AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+    return getFlow(id, request, sync).then(
       (value) => {
         // A confirmed creation may still need this summary after navigation.
         // acceptDetail updates the board even when the panel has unmounted.
@@ -1227,6 +1230,7 @@ function DetailPanel({
       },
     );
   });
+  const queued = useRef(false);
   const explicitRead = useRef<{
     id: number;
     refresh: number;
@@ -1237,19 +1241,34 @@ function DetailPanel({
     // or navigation; only a subsequent explicit refresh supersedes it.
     const prior = explicitRead.current;
     if (prior?.id === id && prior.refresh === refresh) return;
+    queued.current = false;
     prior?.controller.abort();
     const controller = new AbortController();
     explicitRead.current = { id, refresh, controller };
     readDetail(controller.signal, true);
   }, [id, refresh]);
   const openingRevision = useRef(detailRevision);
-  useAbortableEffect(
-    (signal) => {
-      if (detailRevision === openingRevision.current) return;
-      readDetail(signal, false);
-    },
-    [id, detailRevision],
-  );
+  const projection = useAbortController();
+  useEffect(() => {
+    if (detailRevision === openingRevision.current) return;
+    // Let a slow read finish even if every window brings another change.
+    if (projection.current) {
+      queued.current = true;
+      return;
+    }
+    const controller = projection.start();
+    const drain = async () => {
+      try {
+        do {
+          queued.current = false;
+          await readDetail(controller.signal, false);
+        } while (queued.current && !controller.signal.aborted);
+      } finally {
+        projection.clear(controller);
+      }
+    };
+    void drain();
+  }, [detailRevision, projection]);
   const moreJobs = (reset = false) => {
     if (!reset && (!jobMore || jobsBusy.current)) return;
     jobsBusy.current = true;
@@ -2381,6 +2400,11 @@ export default function App() {
     },
     [boardStarted],
   );
+  const pendingDetail = useRef<number | null>(null);
+  useEffect(() => {
+    pendingDetail.current = null;
+  }, [current.id]);
+  const pendingBoard = useRef(new Set<number | undefined>());
   const load = (phase?: Phase, background = false) => {
     const requests = boardRequests.current;
     const cursor = phase && pages[phase].next;
@@ -2398,6 +2422,7 @@ export default function App() {
         [phase]: { ...x[phase], busy: true, error: "" },
       }));
     } else if (!background) {
+      pendingBoard.current.clear();
       requests.forEach((controller) => controller.abort());
       requests.clear();
       setUpdates(new Map());
@@ -2516,7 +2541,7 @@ export default function App() {
   });
   useEffect(() => {
     if (!boardStarted) return;
-    const invalidated = new Set<number | undefined>();
+    const invalidated = pendingBoard.current;
     let pending: number | undefined;
     const cancelPending = () => {
       window.clearTimeout(pending);
@@ -2525,11 +2550,21 @@ export default function App() {
     // Use a fixed window so a continuous stream cannot postpone a refresh.
     const schedule = () => {
       if (pending !== undefined || document.hidden) return;
-      pending = window.setTimeout(syncList, 400);
+      pending = window.setTimeout(flush, 2000);
     };
-    const syncList = () => {
+    const refreshDetail = () => {
+      pendingDetail.current = null;
+      if (openFlowId() !== null) setDetailRevision((value) => value + 1);
+    };
+    const flush = () => {
       cancelPending();
       if (document.hidden) return;
+      if (
+        pendingDetail.current !== null &&
+        pendingDetail.current === openFlowId()
+      )
+        refreshDetail();
+      if (!invalidated.size) return;
       if (boardRequests.current.size || creating.current) return schedule();
       refreshBoard(invalidated);
       invalidated.clear();
@@ -2549,8 +2584,8 @@ export default function App() {
         events = connect(true);
       }
       invalidated.add(undefined);
-      syncList();
-      if (openFlowId() !== null) setDetailRevision((value) => value + 1);
+      refreshDetail();
+      flush();
     };
     const timer = window.setInterval(reconcile, 60_000);
     document.addEventListener("visibilitychange", reconcile);
@@ -2563,9 +2598,10 @@ export default function App() {
           invalidated.clear();
           if (recovering) {
             invalidated.add(undefined);
-            return syncList();
+            return flush();
           }
-          cancelPending();
+          // The initial stream can fail after delivering a detail change but before ready.
+          if (pendingDetail.current === null) cancelPending();
           load();
         },
         invalidateList: (id) => {
@@ -2578,7 +2614,11 @@ export default function App() {
           schedule();
         },
         onUsage: setUsageSnapshot,
-        refreshDetail: () => setDetailRevision((revision) => revision + 1),
+        refreshDetail: (reason) => {
+          if (reason === "ready") return refreshDetail();
+          pendingDetail.current = openFlowId();
+          schedule();
+        },
         applyStatus: (id, status) => {
           // Until a pending POST or page reveals its IDs, keep events for
           // unknown rows too. All projections read the same latest status.
@@ -2602,6 +2642,8 @@ export default function App() {
     let events = connect();
     return () => {
       cancelPending();
+      invalidated.clear();
+      pendingDetail.current = null;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", reconcile);
       window.removeEventListener("online", reconcile);
@@ -2693,6 +2735,7 @@ export default function App() {
         onClick={() => {
           if (current.settings) setSettingsRefresh((x) => x + 1);
           else {
+            pendingDetail.current = null;
             if (current.id) setRefresh((x) => x + 1);
             load();
           }
