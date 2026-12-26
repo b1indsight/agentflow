@@ -204,3 +204,29 @@ async def test_task_images_and_git_capability_are_scoped_to_the_turn(tmp_path, m
     result = await AgyAgent(trusted_host=True).start(prompt, tmp_path, context=context)
     assert result.failure_detail == "rejected: [REDACTED]"
     assert all(not path.exists() for path in owned)
+
+
+async def test_agy_rejects_invalid_session_id_and_redacts_mcp_token_in_read_only_mode(tmp_path, monkeypatch):
+    for bad in ("agy-not-a-uuid", NATIVE_ID, f"agy-{NATIVE_ID.upper()}"):
+        rejected = await AgyAgent(trusted_host=True).resume(bad, "continue", cwd=tmp_path)
+        assert rejected.exit_code == 1 and rejected.failure_kind == "configuration"
+        assert rejected.failure_detail == "Expected an agy session ID"
+
+    token = "readonly-mcp-secret"
+
+    async def run(command, *, env, **_kwargs):
+        assert "--sandbox" in command and "--dangerously-skip-permissions" not in command
+        assert "AGENTFLOW_MCP_TOKEN" not in env
+        out = "\n".join(map(json.dumps, [
+            {"event": "init", "conversation_id": NATIVE_ID},
+            {"event": "result", "result": {"conversation_id": NATIVE_ID, "status": "SUCCESS",
+                                           "response": f"leaked {token}"}},
+        ])).encode()
+        return ProcessResult(out, b"", 0)
+
+    monkeypatch.setattr("app.worker.agents.agy.run_cli_process", run)
+    result = await AgyAgent(trusted_host=True).start(
+        "inspect", tmp_path,
+        context=CodingExecutionContext(read_only=True, mcp_url="http://127.0.0.1:9/mcp", mcp_token=SecretStr(token)),
+    )
+    assert result.exit_code == 0 and result.last_message == "leaked [REDACTED]"

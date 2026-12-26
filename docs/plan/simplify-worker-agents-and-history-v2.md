@@ -74,7 +74,7 @@ assert thread_hops == 1  # _prepare only; no _resolve TaskGroup or _finalize thr
 - **改造前**：
   - [`app/worker/agents/amp/__init__.py`](../../app/worker/agents/amp/__init__.py) 通过 `observe_stdout` 一边拷贝首行 `init = bytearray()` 并由 `Capture.feed()` 逐行执行第一次 `json.loads` 与初始化校验，同时 `run_cli_process` 缓存最高 8 MiB 的完整 `stdout`，进程结束后 `_outcome()` 再对整个 `process.stdout` 执行第二次 `json.loads` 与校验；`cli_process.py` 与 `history_store.py:_settle` 各自手写 `asyncio.shield` 循环而未复用 `shield_join`。
   - [`app/worker/agents/amp/history.py`](../../app/worker/agents/amp/history.py) 中 `AmpHistory._page_or_repair` 含 102 行三层嵌套闭包（`save_item`/`flush`/`message`）；`Capture.write` 伪造 `"protocolMessageID": "stream"` 字典喂给 `_items`，修复路径用 `item.id == sid` 哨兵反推缺失原生 ID；`AmpHistory.load` 与 `AmpHistory.page` 直接使用 `Path.open`/`read_bytes` 而未统一经 `open_history_file`。
-  - [`app/worker/agents/base.py`](../../app/worker/agents/base.py) 与三个 CLI 驱动（`codex`、`amp`、`agy`）重复实现 `_require_trusted_host()`、`execution_access`、`mcp_endpoint`、`TemporaryDirectory`、`_prepare_environment`、凭据列表维护与 `redact_execution_result`；`codex/__init__.py` 保留透传包装 `_codex_environment`，`codex/app_server.py` 重复传递并检查 `max_output_bytes` 且在两处重复调用 `redact_execution_result`；`agy/__init__.py` 存在冗余 `except FileNotFoundError:`，`bub/__init__.py` 存在不可达 `if process.timed_out:`，`agy/usage.py` 缓存无用的 16 KiB stderr 且对非法 `agy-<bad-uuid>` 抛出未捕获的 `ValueError`。
+  - [`app/worker/agents/base.py`](../../app/worker/agents/base.py) 与三个 CLI 驱动（`codex`、`amp`、`agy`）重复实现 `_require_trusted_host()`、`execution_access`、`mcp_endpoint`、`TemporaryDirectory`、`_prepare_environment`、凭据列表维护与 `redact_execution_result`；`codex/__init__.py` 保留透传包装 `_codex_environment`，`codex/app_server.py` 在两处重复调用 `redact_execution_result`；`agy/__init__.py` 存在冗余 `except FileNotFoundError:`，`bub/__init__.py` 存在不可达 `if process.timed_out:`，`agy/usage.py` 缓存无用的 16 KiB stderr 且对非法 `agy-<bad-uuid>` 抛出未捕获的 `ValueError`。
   - [`app/worker/agents/codex/converter.py`](../../app/worker/agents/codex/converter.py) 将实时与回放转换混写在 `_block`、`_blocks`、`convert` 和 `_convert_item` 中（13+ 处 `if live` / `offset is None` 分支），并保留 3 个薄封装 `redact_*` 函数；Codex 读时再脱敏与 `app/worker/state/history.py:_upgrade_record` 重复实现同一套条目脱敏逻辑；`CodexAgent.read_history` 将 SQLite 分页直接写在 `__init__.py`，并为调用单个 `initial_model_settings` 额外持有 `self._history`。
   - [`app/worker/agents/history_links.py`](../../app/worker/agents/history_links.py) 的 `_spans` 不区分媒体包含语义导致 `link_history` 保留不可达的 `isinstance(path, InlineMedia)` 分支；`link_record` 在 `_prepare` 返回空 `spans` 时仍进入 `_resolve`（创建 `Semaphore`、`timeout_at`、`TaskGroup`）并再次 `asyncio.to_thread(_finalize, ...)`。
 - **预期结果**：
@@ -82,12 +82,12 @@ assert thread_hops == 1  # _prepare only; no _resolve TaskGroup or _finalize thr
   - `AmpHistory._page_or_repair` 拆平为显式 `_RepairBuilder`，实时捕获与导出修复共用 `_project_block`（一次收集环境凭据）与 `_append_record`，消除伪造 `"protocolMessageID": "stream"` 与 `item.id == sid` 哨兵；`AmpHistory.load` 与 `AmpHistory.page` 统一走 `open_history_file(self.root, path)`（`O_NOFOLLOW` + `O_NONBLOCK` + `S_ISREG`）。
   - `CliCodingAgent` 提供模板 `_run()`、共享 `_environment()`、类属性（`extra_env`、`include_mcp_token`）与可选 `_validate_session_id` 钩子，统一执行信封、#416 沙箱判定、含 `mcp_token` 的脱敏集合及结果脱敏；三个后端及 `bub`、`codex/app_server.py`、`agy/usage.py` 全部冗余清除，Agy 会话 ID 解析归口至 `agy/history.py:parse_agy_session_id`。
   - `CodexHistoryConverter` 公开签名不变，内部拆离 `_convert_live` 与 `_convert_rollout` 并共用 3 个无分支投影辅助；`history_redaction.py` 统一 `redact_history_item` 与 `tool_summary` 供 Codex 读时再脱敏和 SQLite 升级共用；Codex SQLite 分页迁入 `codex/history.py`，`initial_model_settings` 迁至 `CodexRollouts`，移除 `CodexAgent._history`。
-  - `history_links.py` 的 `_spans` 显式区分 `include_media`/`bare`，消除不可达 `InlineMedia` 分支；`link_record` 在空 `spans` 时直接短路返回 `_prepare` 产物。
+  - `history_links.py` 的 `_spans` 专注文本目标解析（在 `_prepare` 中合并内联媒体），消除不可达 `InlineMedia` 分支；`link_record` 在空 `spans` 时直接短路返回 `_prepare` 产物。
 - **关键边界与失败场景保持一致**：
-  - Amp 首行初始化分多块到达后遭遇取消或非持久失败时，仅对新建 `T-` 线程补归档一次，续跑绝不归档；无尾随换行符的完整末行在流结束（以及取消前尚未看到换行但首行已完整）时仍被正确解析；初始化后的畸形 JSON/深嵌套或流协议错误不提前中断 `run_cli_process`，若同时发生 `timed_out` 或 `overflow` 仍优先返回原有精确超时/超限文案（匹配 `_PUBLIC_DETAILS`），仅初始化前失败且存在 stderr 时追加 stderr 诊断；`Capture.event` 内部异常完全隔离，不影响执行主结果且置位不完整标记以触发后续导出修复。
-  - Amp 导出修复遇到缺失工具配对、歧义文本子序列、重复 `call_id`、损坏文件、符号链接、并发活跃写入或超过 64 MiB 上限时，仍按原有 `history_unreadable` / `query_busy` / `history_limit` / `cursor_invalid` / `not_found` 映射，并完整保留 `protected` 已脱敏快照与原子替换。
+  - Amp 首行初始化分多块到达后遭遇取消或非持久失败时，仅对新建 `T-` 线程补归档一次，续跑绝不归档；无尾随换行符的完整末行在流结束（以及取消前尚未看到换行但首行已完整）时仍被正确解析；初始化后的畸形 JSON/深嵌套或流协议错误不提前中断 `run_cli_process` 且仅保留脱敏后的简短错误文案（及时释放畸形原始行）；持久线程在有效初始化后遇到缺少 `shell_command`、未知事件等协议拒绝错误时仍继续将后续合法 JSON 历史事件送入 `Capture.event(event)` 以保留捕获期脱敏快照（`protected`），仅在真正 JSON 损坏或未初始化时中止捕获；若同时发生 `timed_out` 或 `overflow` 仍优先返回原有精确超时/超限文案（匹配 `_PUBLIC_DETAILS`），仅初始化前失败且存在 stderr 时追加 stderr 诊断；`Capture.event` 内部异常完全隔离，不影响执行主结果且置位不完整标记以触发后续导出修复。
+  - Amp 导出修复遇到缺失工具配对、歧义文本子序列、重复 `call_id`、损坏文件、符号链接、FIFO 等非普通文件、并发活跃写入或超过 64 MiB 上限时，仍按原有 `history_unreadable` / `query_busy` / `history_limit` / `cursor_invalid` / `not_found` 映射，并完整保留 `protected` 已脱敏快照与原子替换。
   - `HistoryRecovery.recover` 在写事务等待期间收到取消时，通过 `shield_join(..., on_cancel=abort.set)` 立即置位线程中止事件，阻止已取消的恢复提交 SQLite 事务。
-  - #416 只读 `run_ask` 与无工具推理模式在 `CliCodingAgent._run` 中于 `cli_prompt` 之前计算 `execution_access`，Codex 继续使用 `sandbox="read-only"`，Amp 与 Agy 继续写入受限 `settings.json`；`AgyAgent` 缺失可执行文件由 `CodingAgent._execute` 的 `except OSError` 统一映射为 `failure_kind="configuration"`（`"agy execution unavailable"`）；`CodexAgent` 最终答案超字节上限由 `CodingAgent._execute` 统一映射为 `failure_kind="output_limit"`，进程管道溢出仍返回 `"Codex execution output exceeded byte limit"`。
+  - #416 只读 `run_ask` 与无工具推理模式在 `CliCodingAgent._run` 中于 `cli_prompt` 之前计算 `execution_access`，Codex 继续使用 `sandbox="read-only"`，Amp 与 Agy 继续写入受限 `settings.json`；`CliCodingAgent._run` 在脱敏前先校验原始 `last_message` 不超过 `max_output_bytes`（防止脱敏缩短绕过上限），随后 `CodingAgent._execute` 复核脱敏后的最终字节上限；`AgyAgent` 缺失可执行文件由 `CodingAgent._execute` 的 `except OSError` 统一映射为 `failure_kind="configuration"`（`"agy execution unavailable"`）；`CodexAgent` 进程管道溢出仍返回 `"Codex execution output exceeded byte limit"`。
   - Codex 实时块白名单（`text`/`inputText`/`localImage`/`inputImage`/`inputAudio`/`image`/`audio`）绝不泄漏到 rollout 回放路径；非法 `call_id` 经 `redact_history_item` 替换为 `tool_summary` 时同时清空 `_anonymous_id` 与 `_attachments`；非字符串工具名或工具输出在转换阶段仍触发 `TypeError` 并降级为 `masked_message`。
   - `link_record` 空 span 短路仍保留超长消息校验（实时替换为 `[history_limit]` 且 `truncated=True`，恢复抛 `ConversationFailure("history_limit")`）及 `FILE_URL` 等宽星号掩码。
   - [`tests/test_boundaries.py`](../../tests/test_boundaries.py) 全部测试通过。
@@ -115,7 +115,9 @@ async def run_cli_process(
 ) -> ProcessResult: ...
 
 # app/worker/history_redaction.py  (single owner of HistoryItem redaction & tool_summary)
-def tool_summary(item_id: str, timestamp: str | None, *, result: bool) -> HistoryItem: ...
+def tool_summary(
+    item_id: str, timestamp: str | None, *, result: bool, truncated: bool = False,
+) -> HistoryItem: ...
 def redact_history_item(item: HistoryItem, secrets: tuple[str, ...] | None = None) -> HistoryItem: ...
 
 # app/worker/agents/base.py  (shared CLI execution envelope on CliCodingAgent)
@@ -127,6 +129,7 @@ class CliRunContext:
     run_dir: Path
     environment: dict[str, str]
     secrets: tuple[str, ...]
+    max_output_bytes: int
 
 class CliCodingAgent(CodingAgent):
     display_name: Literal["Codex", "Amp", "Agy"]
@@ -151,16 +154,20 @@ class CliCodingAgent(CodingAgent):
 # app/worker/agents/agy/history.py  (canonical agy-<uuid> parser shared by driver, history & usage)
 def parse_agy_session_id(session_id: str) -> str | None: ...
 
-# app/worker/agents/codex/history.py  (symmetric pagination & resume settings on CodexRollouts)
+# app/worker/agents/codex/history.py  (zero HistoryStore dependency; consumes caller-supplied row stream)
 class CodexRollouts:
     def initial_model_settings(self, session_id: str) -> AgentModelSettings | None: ...
-def read_codex_history(store: HistoryStore | None, query: HistoryQuery) -> HistoryPage: ...
+def page_codex_history(
+    query: HistoryQuery,
+    rows: Generator[tuple[HistoryItem, bool]],
+) -> HistoryPage: ...
 
-# app/worker/agents/codex/app_server.py  (max_output_bytes removed; redaction owned by CliCodingAgent)
+# app/worker/agents/codex/app_server.py  (retains max_output_bytes for disconnect classification; redaction owned by CliCodingAgent)
 async def run_app_server(
     args: list[str], *, cwd: Path, environment: dict[str, str], secrets: Iterable[str],
     session_id: str | None, thread: dict, turn: dict, model: str | None, timeout: float,
-    on_session_started: Callable[[str], None] | None, history: HistoryStore | None = None,
+    max_output_bytes: int, on_session_started: Callable[[str], None] | None,
+    history: HistoryStore | None = None,
 ) -> CodingExecutionResult: ...
 
 # app/worker/agents/amp/history.py  (Capture consumes parsed events; AmpHistory.load/page use self.root)
@@ -176,7 +183,7 @@ class Capture:
 
 - **单遍流解析 `_AmpStream`**：在 `amp/__init__.py` 引入 `_AmpStream(expected, require_shell=..., capture=...)` 并以 `stream_stdout=stream.feed` 接入 `AmpCodingAgent.run_process`（与 `codex/app_server.py:_Turn.receive` 模式对齐）。
   - `feed(chunk: bytes)` 仅增量缓冲当前未闭合行，按 `\n` 切分，对每条非空行仅调用一次 `json.loads`。首条有效事件即完成初始化校验（`type=="system"`、`subtype=="init"`、严格 `SessionId`、`T-` 前缀、匹配 `expected`、`tools` 列表及 `require_shell` 校验），记录 `initialized_thread`（新线程 `T-` 标识，供取消和非持久失败补归档复用，不再保留 `init = bytearray()`、`observe()` 与 `_archive_initialized()`），并在捕获开启时将已解析字典转交 `Capture.event(event)`。
-  - 解析或协议校验失败时在 `_AmpStream` 内记录首个错误（不从 `stream_stdout` 抛出，避免提前打断 `run_cli_process` 对 `timed_out`/`overflow`/`exit_code`/`stderr` 的完整收口），并通知 `capture.fail()` 停止写入。
+  - 解析或协议校验失败时在 `_AmpStream` 内仅保存脱敏后的简短错误文案并清空缓冲行（不保留异常对象与原始大行，也不从 `stream_stdout` 抛出，避免提前打断 `run_cli_process` 对 `timed_out`/`overflow`/`exit_code`/`stderr` 的完整收口）；持久线程在有效初始化后遇到缺 `shell_command`、未知事件等协议拒绝错误时仍继续将后续合法 JSON 事件送入 `Capture.event(event)` 以保留捕获期脱敏快照（`protected`），仅在真正 JSON 损坏、非对象行或未初始化时才通知 `capture.fail()` 并停止解析。
   - 进程返回后调用 `stream.finish()` 冲刷无尾随 `\n` 的末行，再由 `stream.outcome(process, self.timeout)` 构造与原 `_outcome()` 完全一致的 `CodingExecutionResult`（保持 `timed_out` > `overflow` > 流错误/退出码的优先级，以及仅未初始化时拼接 `stderr` 的诊断规则）；若发生 `CancelledError` 且为新会话，在尚未收到换行时先尝试完成首行缓冲解析，若 `stream.initialized_thread` 存在则执行 `archive_thread` 后继续传播取消。
 - **移除 `observe_stdout` 与重复缓冲/解析**：删除 `cli_process.py:run_cli_process` 和 `AmpCodingAgent.run_process` 的 `observe_stdout` 参数及对应分支；删除 `amp/history.py:Capture` 中的 `pending`、`feed()` 及重复的初始化格式/正则/`expected` 校验（保留 `Capture.event()` 内的异常隔离、并发活跃线程检测与写入/关闭逻辑）。
 - **统一复用 `shield_join`**：为 `app/worker/async_utils.py:shield_join` 增加可选仅关键字参数 `on_cancel: Callable[[], object] | None = None`（每次捕获 `CancelledError` 时立即触发，保持零 `app.*` 导入）。`cli_process.py:run_cli_process` 的 `finally` 清理等待与 `history_store.py:_settle`（透传 `on_cancel=abort.set if abort is not None else None`）统一改用 `shield_join`，彻底消除两处手写 `while not ... asyncio.shield` 循环。
@@ -196,10 +203,10 @@ class Capture:
 涉及 [`app/worker/agents/base.py`](../../app/worker/agents/base.py)、[`app/worker/agents/codex/__init__.py`](../../app/worker/agents/codex/__init__.py)、[`app/worker/agents/codex/app_server.py`](../../app/worker/agents/codex/app_server.py)、[`app/worker/agents/amp/__init__.py`](../../app/worker/agents/amp/__init__.py)、[`app/worker/agents/agy/__init__.py`](../../app/worker/agents/agy/__init__.py)、[`app/worker/agents/agy/history.py`](../../app/worker/agents/agy/history.py)、[`app/worker/agents/agy/usage.py`](../../app/worker/agents/agy/usage.py) 与 [`app/worker/agents/bub/__init__.py`](../../app/worker/agents/bub/__init__.py)：
 
 - **模板 `_run` 与共享 `_environment`**：在 `CliCodingAgent` 上提供类属性 `extra_env`（Amp 设为 `{"AMP_SKIP_UPDATE_CHECK": "1"}`）、`include_mcp_token`（Agy 设为 `False`，其余默认 `True`）、`@classmethod _environment(cls, source=None, context=None)` 与可选钩子 `_validate_session_id(self, session_id)`。
-  - `CliCodingAgent._run()` 按固定顺序执行：`self._require_trusted_host()` → 当 `session_id is not None` 调用 `self._validate_session_id(session_id)` → 基于原始 `AgentPrompt` 计算 `access = execution_access(prompt, context)` → `mcp_url, mcp_token = mcp_endpoint(context)` → 构建 `environment = self._environment(context=context)` → 创建 `TemporaryDirectory(prefix=f"agentflow-{self.backend}-")` → 调用 `self._prepare_environment(environment, context, run_dir, mcp_token=mcp_token)`（确保即便 `include_mcp_token=False`，`mcp_token` 也始终纳入脱敏集合）→ 调用子类 `_run_cli(cli_prompt(prompt), ..., run=CliRunContext(...))` → 无条件返回 `redact_execution_result(result, secrets)`。
+  - `CliCodingAgent._run()` 按固定顺序执行：`self._require_trusted_host()` → 当 `session_id is not None` 调用 `self._validate_session_id(session_id)` → 基于原始 `AgentPrompt` 计算 `access = execution_access(prompt, context)` → `mcp_url, mcp_token = mcp_endpoint(context)` → 构建 `environment = self._environment(context=context)` → 创建 `TemporaryDirectory(prefix=f"agentflow-{self.backend}-")` → 调用 `self._prepare_environment(environment, context, run_dir, mcp_token=mcp_token)`（确保即便 `include_mcp_token=False`，`mcp_token` 也始终纳入脱敏集合）→ 调用子类 `_run_cli(cli_prompt(prompt), ..., run=CliRunContext(...))` → 先按原始 `len(result.last_message.encode()) > max_output_bytes` 校验上限（防止脱敏缩短绕过上限），再无条件返回 `redact_execution_result(result, secrets)`（`CodingAgent._execute` 仍对脱敏后文本做最终复核）。
   - `amp_environment` 直接委托 `AmpCodingAgent._environment`，保持 `AmpAttachment.read` 与既有导出调用单一真源。
 - **逐后端冗余与隐患清理**：
-  - **Codex**：删除 `_codex_environment` 透传包装（`discover_models` 与 `_run` 改用 `self._environment`；保留 `_app_server_args(context)` 供驱动与测试调用）；删除 `codex/app_server.py:run_app_server` 中重复的 `max_output_bytes` 参数与最终答案字节数检查（交由 `CodingAgent._execute` 统一执行）以及两处重复的 `redact_execution_result`（交由 `CliCodingAgent._run` 统一执行；`secrets` 参数继续用于构造 `CodexHistoryConverter`）。
+  - **Codex**：删除 `_codex_environment` 透传包装（`discover_models` 与 `_run` 改用 `self._environment`；保留 `_app_server_args(context)` 供驱动与测试调用）；删除 `codex/app_server.py:run_app_server` 中两处重复的 `redact_execution_result`（交由 `CliCodingAgent._run` 统一执行；`secrets` 参数继续用于构造 `CodexHistoryConverter`，`max_output_bytes` 参数继续保留以在断连/非零退出前维持已收到超限答案的 `output_limit` 分类）。
   - **Agy**：删除 `agy/__init__.py` 中冗余的 `except FileNotFoundError:`（由 `CodingAgent._execute` 统一的 `except OSError:` 映射为 `"agy execution unavailable"`）；`agy/usage.py:_windows` 改为 `discard_stderr=True` 移除无用的 16 KiB stderr 缓冲；在 `agy/history.py` 新增唯一规范解析函数 `parse_agy_session_id(session_id: str) -> str | None`（严格校验 `agy-` 前缀与规范小写 UUID，捕尽 `ValueError` 返回 `None`），供 `agy/__init__.py`、`agy/history.py`（`read_agy_history`、`agy_working_directory`）与 `agy/usage.py:_session` 共用，一并修复 `agy/usage.py` 对非法 UUID 未捕获 `ValueError` 的隐患并移除 `agy/__init__.py` 中的局部 `_conversation_id`。
   - **Bub**：删除 `bub/__init__.py` 中因未传 `timeout` 给 `run_cli_process` 而不可达的 `if process.timed_out:` 分支，完整保留 `BubCodingAgent` 直接继承 `CodingAgent` 的无工具隔离架构与 `python -I -m app.worker.agents.bub` 边界。
 
@@ -208,20 +215,20 @@ class Capture:
 涉及 [`app/worker/agents/codex/converter.py`](../../app/worker/agents/codex/converter.py)、[`app/worker/history_redaction.py`](../../app/worker/history_redaction.py)、[`app/worker/state/history.py`](../../app/worker/state/history.py)、[`app/worker/agents/codex/history.py`](../../app/worker/agents/codex/history.py) 与 [`app/worker/agents/codex/__init__.py`](../../app/worker/agents/codex/__init__.py)：
 
 - **实时与回放解耦**：保持 `CodexHistoryConverter.convert(session_id, source, *, offset=None)` 公开签名不变，入口校验 `HistoryQuery` 与收集 `secrets` 后分派至 `_convert_live(...)` 与 `_convert_rollout(...)`。
-  - 各自拥有独立块提取（`_live_block` / `_rollout_block`）与事件分派（`_convert_live_item` / `_convert_rollout_item`），严格隔离实时与回放块类型白名单并消除 13+ 处交织的 `if live` / `offset is None` 条件分支；
+  - 各自拥有独立事件分派（`_convert_live_item` / `_convert_rollout_item`）并严格隔离块类型白名单（`_rollout_block` 仅处理回放允许的公共块，`_live_block` 仅处理 App Server 专用块并将公共块委托给 `_rollout_block`），消除 13+ 处交织的 `if live` / `offset is None` 条件分支；
   - 共用 3 个无分支投影辅助函数：`_message_item(...)`、`_tool_call_item(...)` 与 `_tool_result_item(...)`，并在非字符串工具名或输出进入脱敏前显式做 `isinstance(..., str)` 校验以保持异常降级为 `masked_message` 的原有行为。
 - **共享条目脱敏归口**：将 `tool_summary` 从 `codex/converter.py` 迁入 [`app/worker/history_redaction.py`](../../app/worker/history_redaction.py) 并在同模块提供 `redact_history_item(item, secrets=None) -> HistoryItem`（按当前规则统一脱敏 `timestamp`、`call_id`、`content.name`/`arguments`/`text` 并过滤失效或名称含凭据的 `_attachments`，遇到 `unsafe_call_id` 直接替换为 `tool_summary` 清空 `_anonymous_id` 与 `_attachments`）。
   - Codex 读时再脱敏与 [`app/worker/state/history.py`](../../app/worker/state/history.py)`:_upgrade_record` 共用 `redact_history_item`（保持 `worker/state` 仅单向导入 `worker/history_redaction`、不反向依赖 `worker/agents`）；
   - 删除 `codex/converter.py` 中 3 个薄封装 `redact_text`、`redact_timestamp`、`redact_tool_name`。
 - **对齐 `codex/history.py` 与瘦身 `CodexAgent`**：
-  - 将原 `CodexAgent.read_history` 的 SQLite 分页与读时再脱敏迁入 `codex/history.py:read_codex_history(store, query)`（与 `amp/history.py` 和 `agy/history.py` 对称，`HistoryStore` 仅在 `TYPE_CHECKING` 引用，零新增运行时依赖边）；
+  - 将原 `CodexAgent.read_history` 的游标校验、脱敏裁剪与分页逻辑迁入 `codex/history.py:page_codex_history(query, rows)`，由 `CodexAgent.read_history` 直接创建 `self._history_store.read_items(...)` 惰性生成器并按值传入，`page_codex_history` 在首次消费前统一校验游标并在退出时关闭该生成器、不发起任何存储读取；`codex/history.py` 对 `HistoryStore` 零静态与运行时依赖，保持 `codex/__init__.py` → `history_store.py` → `codex/history.py` 严格单向无耦合；
   - 将 `initial_model_settings(session_id)` 从 `CodexHistory` 迁至 `CodexRollouts`；`CodexAgent` 移除多余的 `self._history` 成员，仅保留 `self._history_store` 与 `self._rollouts`（`CodexHistory` 专注服务 `HistoryRecovery.recover` 的 rollout 文件导入）。
 
 #### 5. 精简 `history_links.py` 并短路 `link_record` 空 span 路径
 
 涉及 [`app/worker/agents/history_links.py`](../../app/worker/agents/history_links.py)：
 
-- **显式区分 `_spans` 媒体与裸路径模式**：将 `_Destination` 泛化为 `_Destination[S]` 并为 `_spans(item, *, bare: bool = False, include_media: bool = False)` 提供类型重载——`link_history` 调用 `_spans(item)`（`bare=False, include_media=False`）仅返回 `Path | AmpAttachmentURL` 目标，从而在静态类型层面直接消除 `link_history` 中不可达的 `isinstance(path, InlineMedia)` 分支；`_prepare` 调用 `_spans(item, bare=True, include_media=True)` 保持完整内联媒体与裸路径识别。
+- **收窄 `_spans` 职责并在 `_prepare` 合并内联媒体**：将 `_Destination` 泛化为 `_Destination[S]`，让 `_spans(item, *, bare: bool = False)` 专注文本目标解析（始终返回 `Path | AmpAttachmentURL`），在唯一消费方 `_prepare` 中直接合并 `LocalFileItem` 的 `InlineMedia` 区间；`link_history` 调用 `_spans(item)` 在静态类型层面天然不含 `InlineMedia`，直接消除不可达分支且无需冗余布尔开关与函数重载。
 - **短路空 span 路径**：`link_record` 在 `row, spans, remaining = await asyncio.to_thread(_prepare, item, live)` 返回空 `spans` 时直接 `return row`，保留 `_prepare` 内的 `MAX_HISTORY_CONTENT` 校验与 `FILE_URL` 等宽掩码，省去纯文本记录多余的 `_resolve`（`Semaphore` + `timeout_at` + `TaskGroup`）与二次 `asyncio.to_thread(_finalize, ...)` 线程切换开销。
 
 #### 兼容、迁移与文档同步边界

@@ -9,6 +9,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import unquote, urlsplit
+from uuid import UUID
 
 from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
@@ -33,6 +34,17 @@ _TOOL_STEPS = {
 _PUBLIC_STEPS = _TOOL_STEPS | {"USER_INPUT", "PLANNER_RESPONSE"}
 # Cancelling an asyncio.to_thread caller cannot interrupt an in-progress file read.
 _READS = HistoryReaders()
+
+
+def parse_agy_session_id(session_id: str) -> str | None:
+    """Return the canonical lowercase UUID from an ``agy-<uuid>`` session ID, or None."""
+    prefix, sep, native = session_id.partition("-")
+    if prefix != "agy" or not sep:
+        return None
+    try:
+        return native if str(UUID(native)) == native else None
+    except ValueError:
+        return None
 
 
 def data_directory() -> Path:
@@ -172,7 +184,8 @@ def _page(file: BinaryIO, query: HistoryQuery, *, compact: bool) -> HistoryPage:
 
 def agy_working_directory(session_id: str) -> Path:
     """Read only the requested conversation's primary workspace; --add-dir roots follow it."""
-    if not session_id.startswith("agy-"):
+    native = parse_agy_session_id(session_id)
+    if native is None:
         raise FileFailure("file_unreadable")
     db = data_directory() / "conversation_summaries.db"
     try:
@@ -180,7 +193,7 @@ def agy_working_directory(session_id: str) -> Path:
             conn.execute("PRAGMA trusted_schema=OFF")
             row = conn.execute(
                 "SELECT workspace_uris FROM conversation_summaries "
-                "WHERE conversation_id=? AND length(workspace_uris)<=65536", (session_id[4:],),
+                "WHERE conversation_id=? AND length(workspace_uris)<=65536", (native,),
             ).fetchone()
         uris = json.loads(row[0]) if row else None
         if not isinstance(uris, list) or not uris or not isinstance(uris[0], str):
@@ -197,11 +210,12 @@ def agy_working_directory(session_id: str) -> Path:
 
 def read_agy_history(query: HistoryQuery) -> HistoryPage:
     """Read the requested agy UUID using the worker account's CLI data directory."""
-    if not query.session_id.startswith("agy-"):
+    native = parse_agy_session_id(query.session_id)
+    if native is None:
         return HistoryPage(session_id=query.session_id, status="unsupported")
     try:
         with _READS.reader():
-            file, compact = open_transcript(query.session_id[4:], prefer_compact=False)
+            file, compact = open_transcript(native, prefer_compact=False)
             with file:
                 return _page(file, query, compact=compact)
     except FileNotFoundError:

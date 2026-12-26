@@ -12,6 +12,7 @@ from typing import Literal
 from loguru import logger
 
 from app.worker.agents.process_identity import capture_process, current_process
+from app.worker.async_utils import shield_join
 
 TERMINATION_GRACE = 3.0
 
@@ -118,7 +119,6 @@ async def run_cli_process(
     max_stdout: int = 8 * 1024 * 1024, max_stderr: int | None = None,
     timeout_kind: Literal["total", "idle"] = "total",
     grace: float | None = None, start_new_session: bool = True,
-    observe_stdout: Callable[[bytes], None] | None = None,
     open_stdin: Callable[[asyncio.StreamWriter], None] | None = None,
     stream_stdout: Callable[[bytes], Awaitable[None] | None] | None = None,
     discard_stderr: bool = False,
@@ -156,8 +156,6 @@ async def run_cli_process(
                     await pending
             else:
                 buffer.extend(chunk[:available])
-                if buffer is stdout and observe_stdout is not None:
-                    observe_stdout(chunk[:available])
             if len(chunk) > available:
                 raise _OutputLimit
 
@@ -226,13 +224,8 @@ async def run_cli_process(
     except asyncio.CancelledError:
         cancelled = True
     finally:
-        stopping = asyncio.create_task(cleanup())
-        while not stopping.done():
-            try:
-                await asyncio.shield(stopping)
-            except asyncio.CancelledError:
-                cancelled = True
-        stopping.result()
+        _, cleanup_cancelled = await shield_join(asyncio.create_task(cleanup()))
+        cancelled = cancelled or cleanup_cancelled
     if cancelled:
         raise asyncio.CancelledError
     return ProcessResult(bytes(stdout), bytes(stderr), proc.returncode or 0, timed_out, overflow)

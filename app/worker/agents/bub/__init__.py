@@ -94,8 +94,6 @@ class BubCodingAgent(CodingAgent):
                 input_data=request, max_stdout=MAX_OUTPUT_BYTES * 6 + 4096, max_stderr=16_000,
                 grace=0, start_new_session=False,
             )
-        if process.timed_out:
-            return CodingExecutionResult(None, "", 124, failure_kind="timeout")
         if process.overflow:
             return CodingExecutionResult(None, "", 1, failure_kind="output_limit")
         if process.exit_code != 0:

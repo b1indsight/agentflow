@@ -415,7 +415,7 @@ async def test_restarted_worker_confirms_stop_only_after_agent_exit(tmp_path):
     async def execute(_task, _secret, _tool_caller):
         await run_cli_process(
             [sys.executable, "-c", "import os,time; print(os.getpid(), flush=True); time.sleep(60)"],
-            cwd=tmp_path, env=os.environ.copy(), observe_stdout=lambda data: started.set_result(int(data)),
+            cwd=tmp_path, env=os.environ.copy(), stream_stdout=lambda data: started.set_result(int(data)),
         )
         exited.set()
         await asyncio.Event().wait()

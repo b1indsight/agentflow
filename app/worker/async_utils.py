@@ -16,12 +16,15 @@ class Joinable[T_co](Protocol):
     def add_done_callback(self, fn: Callable[[Any], object], /) -> None: ...
 
 
-async def shield_join[T](task: Joinable[T]) -> tuple[T | None, bool]:
+async def shield_join[T](
+    task: Joinable[T], *, on_cancel: Callable[[], object] | None = None,
+) -> tuple[T | None, bool]:
     """Wait for a task or future to finish without letting caller cancellation interrupt it.
 
     Returns ``(result, cancelled)`` where ``result`` is ``None`` if ``task`` itself was
     cancelled (any non-cancellation exception from ``task`` propagates) and ``cancelled``
-    reports whether the calling task was cancelled while waiting.
+    reports whether the calling task was cancelled while waiting. When provided,
+    ``on_cancel`` runs immediately each time caller cancellation is caught while waiting.
     """
     done = asyncio.Event()
     if task.done():
@@ -34,6 +37,8 @@ async def shield_join[T](task: Joinable[T]) -> tuple[T | None, bool]:
             await done.wait()
         except asyncio.CancelledError:
             cancelled = True
+            if on_cancel is not None:
+                on_cancel()
     if task.cancelled():
         return None, cancelled
     return task.result(), cancelled

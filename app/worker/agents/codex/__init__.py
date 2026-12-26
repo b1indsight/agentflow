@@ -4,10 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
-import tempfile
-from collections.abc import Mapping
-from contextlib import closing, nullcontext
+from contextlib import nullcontext
 from pathlib import Path
 
 from loguru import logger
@@ -22,41 +19,18 @@ from app.contracts.protocol.execution import AgentUsage
 from app.contracts.protocol.tools import FORK_TIMEOUT_SECONDS, flow_tool_names
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.agents.base import (
-    AgentPrompt,
     CliCodingAgent,
-    cli_prompt,
-    execution_access,
+    CliRunContext,
     mcp_endpoint,
     write_images,
 )
 from app.worker.agents.codex.app_server import run_app_server
-from app.worker.agents.codex.converter import (
-    redact_text,
-    redact_timestamp,
-    redact_tool_name,
-    tool_summary,
-)
-from app.worker.agents.codex.history import CodexHistory, CodexRollouts, read_usage
-from app.worker.agents.history_file import (
-    MAX_PAGE,
-    HistoryPageBuilder,
-    read_only_item,
-)
+from app.worker.agents.codex.history import CodexRollouts, page_codex_history, read_usage
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import read_model_catalog
-from app.worker.history_redaction import CLIPPED_ID, unsafe_call_id
 from app.worker.permissions import FULL_ACCESS, PermissionProfile
-from app.worker.workspace.credentials import agent_environment, credential_values
 
 CODEX_BIN = "codex"
-
-
-def _codex_environment(
-    source: Mapping[str, str] | None = None,
-    context: CodingExecutionContext | None = None,
-) -> dict[str, str]:
-    """Inherit native CLI/MCP configuration, then inject only current task capabilities."""
-    return agent_environment(source, context, backend="codex")
 
 
 def _app_server_args(context: CodingExecutionContext | None = None) -> list[str]:
@@ -85,7 +59,6 @@ class CodexAgent(CliCodingAgent):
         )
         self._history_store = history_store
         self._rollouts = CodexRollouts()
-        self._history = CodexHistory(self._rollouts)
 
     async def discover_models(self) -> list[CatalogModel]:
         def parse(row: dict) -> CatalogModel | None:
@@ -98,105 +71,63 @@ class CodexAgent(CliCodingAgent):
                                 efforts=[level["effort"] for level in levels])
 
         # Omit --bundled to use Codex's native refresh policy.
-        return await read_model_catalog([CODEX_BIN, "debug", "models"], _codex_environment(), parse)
+        return await read_model_catalog([CODEX_BIN, "debug", "models"], self._environment(), parse)
 
     async def read_usage(self, session_id: str) -> AgentUsage | None:
         async with asyncio.timeout(1):
             return await asyncio.to_thread(read_usage, self._rollouts, session_id)
 
     def read_history(self, query: HistoryQuery) -> HistoryPage:
-        if not self._history_store or not query.attempt_id:
+        if self._history_store is None or not query.attempt_id:
             return HistoryPage(session_id=query.session_id, status="not_found")
-        offset, identity = query.position
-        source = f"attempt:{query.attempt_id}"
-        if identity is not None and identity != source:
-            raise ConversationFailure("cursor_invalid")
-        secrets = credential_values(os.environ)
-        page = HistoryPageBuilder(query, MAX_PAGE)
-        rows = self._history_store.read_items(query.attempt_id, offset=offset, limit=query.limit,
-                                              with_attachments=not query.read_only)
-        has_more = False
-        try:
-            with closing(rows):
-                for item, has_more in rows:
-                    saved = item._attachments
-                    item.id = f"{query.session_id}:recorded:{offset + 1}"
-                    item.timestamp = redact_timestamp(item.timestamp, secrets)
-                    if unsafe_call_id(item.call_id, secrets):
-                        item = tool_summary(item.id, item.timestamp, result=item.kind == "tool_result")
-                    else:
-                        content = item.content
-                        content.text = redact_text(content.text, secrets)
-                        if content.name:
-                            content.name = redact_tool_name(content.name, secrets)
-                        if content.arguments:
-                            content.arguments = redact_text(content.arguments, secrets)
-                        item._attachments = [ref for ref in saved if ref.link in content.text
-                                             and redact_text(ref.name, secrets) == ref.name]
-                    if query.read_only:
-                        item = read_only_item(item, codex=True)
-                    if not page.try_append(item):
-                        if offset == query.position[0]:
-                            raise ConversationFailure("history_limit")
-                        return page.finish(offset, source, has_more=True)
-                    if item.truncated and saved:
-                        # The legacy page preview can end in the middle of a private file ID.
-                        item.content.text = CLIPPED_ID.sub(lambda m: "*" * len(m.group()), item.content.text)
-                    offset += 1
-        except (OSError, ValueError, TypeError, OverflowError) as error:
-            raise ConversationFailure("history_unreadable") from error
-        if not offset and identity is None:
-            return HistoryPage(session_id=query.session_id, status="not_found")
-        return page.finish(offset, source, has_more=has_more)
+        rows = self._history_store.read_items(
+            query.attempt_id, offset=query.position[0], limit=query.limit,
+            with_attachments=not query.read_only,
+        )
+        return page_codex_history(query, rows)
 
-    async def _run(
-        self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
-        output_schema: Path | None = None, context: CodingExecutionContext | None = None,
-        model: str | None = None, effort: str | None = None, max_output_bytes: int,
+    async def _run_cli(
+        self, prompt: str, cwd: Path, *, session_id: str | None,
+        output_schema: Path | None, context: CodingExecutionContext | None,
+        model: str | None, effort: str | None, run: CliRunContext,
     ) -> CodingExecutionResult:
         """Supervise one isolated Codex App Server stdio process per execution."""
-        self._require_trusted_host()
-        access = execution_access(prompt, context)
-        sandbox = "danger-full-access" if access == "write" else "read-only"
-        with tempfile.TemporaryDirectory(prefix="agentflow-coding-") as directory:
-            thread: dict = {"cwd": str(cwd), "approvalPolicy": "never", "sandbox": sandbox}
-            if session_id is not None:
-                if model is None:
-                    try:
-                        saved = await asyncio.to_thread(self._history.initial_model_settings, session_id)
-                        if saved:
-                            model = saved.model
-                            effort = saved.effort if effort is None else effort
-                    except (ConversationFailure, OSError, ValueError, RecursionError):
-                        logger.warning("Could not read the original Codex model settings for resume")
-                thread["threadId"] = session_id
-                # Keep long histories out of the bounded RPC stream.
-                thread["excludeTurns"] = True
-            if model is not None:
-                thread["model"] = model
-            args = _app_server_args(context)
-            environment = _codex_environment(context=context)
-            root = Path(directory)
-            secrets = self._prepare_environment(environment, context, root)
-            inputs: list[dict] = [{"type": "text", "text": cli_prompt(prompt)}]
-            if context:
-                inputs.extend({"type": "localImage", "path": str(path)}
-                              for path in write_images(context.images, root))
-            turn: dict = {"input": inputs}
-            if effort is not None:
-                turn["effort"] = effort
-            if output_schema is not None:
-                turn["outputSchema"] = json.loads(output_schema.read_bytes())
-            logger.info("codex run started: resume={} output_schema={}",
-                        session_id is not None, output_schema is not None)
-            store = self._history_store
-            owner = context.history_owner if context else None
-            recording = store.recording(*owner) if store and owner else nullcontext(None)
+        sandbox = "danger-full-access" if run.access == "write" else "read-only"
+        thread: dict = {"cwd": str(cwd), "approvalPolicy": "never", "sandbox": sandbox}
+        if session_id is not None:
+            if model is None:
+                try:
+                    saved = await asyncio.to_thread(self._rollouts.initial_model_settings, session_id)
+                    if saved:
+                        model = saved.model
+                        effort = saved.effort if effort is None else effort
+                except (ConversationFailure, OSError, ValueError, RecursionError):
+                    logger.warning("Could not read the original Codex model settings for resume")
+            thread["threadId"] = session_id
+            # Keep long histories out of the bounded RPC stream.
+            thread["excludeTurns"] = True
+        if model is not None:
+            thread["model"] = model
+        args = _app_server_args(context)
+        inputs: list[dict] = [{"type": "text", "text": prompt}]
+        if context:
+            inputs.extend({"type": "localImage", "path": str(path)}
+                          for path in write_images(context.images, run.run_dir))
+        turn: dict = {"input": inputs}
+        if effort is not None:
+            turn["effort"] = effort
+        if output_schema is not None:
+            turn["outputSchema"] = json.loads(output_schema.read_bytes())
+        logger.info("codex run started: resume={} output_schema={}",
+                    session_id is not None, output_schema is not None)
+        store = self._history_store
+        owner = context.history_owner if context else None
+        recording = store.recording(*owner) if store and owner else nullcontext(None)
 
-            async with recording as writer:
-                return await run_app_server(
-                    args, cwd=cwd, environment=environment, secrets=secrets, history=writer,
-                    session_id=session_id, thread=thread, turn=turn, model=model,
-                    timeout=self.timeout, max_output_bytes=max_output_bytes,
-                    on_session_started=context.on_session_started if context else None,
-                )
+        async with recording as writer:
+            return await run_app_server(
+                args, cwd=cwd, environment=run.environment, secrets=run.secrets, history=writer,
+                session_id=session_id, thread=thread, turn=turn, model=model,
+                timeout=self.timeout, max_output_bytes=run.max_output_bytes,
+                on_session_started=context.on_session_started if context else None,
+            )
