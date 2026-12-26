@@ -48,6 +48,7 @@ from app.worker.workspace.vcs import (
     prepare_checkout,
     require_copy_seed,
     require_repository,
+    reset_to_baseline,
     verify_checkout,
 )
 from app.worker.workspace.workspace_diff import workspace_diff
@@ -84,6 +85,11 @@ class WorkspaceCheckout:
     async def configure_git_identity(self, bot_login: str, bot_user_id: int) -> None:
         async with self._pool._repository_locks[self.binding.repository]:
             await configure_git_identity(self.path, bot_login, bot_user_id)
+
+    async def reset_to_baseline(self) -> None:
+        async with self._pool._repository_locks[self.binding.repository]:
+            path, baseline = self._checkout()
+            await reset_to_baseline(path, baseline)
 
 
 class RepositoryProvisionError(VcsVerificationError):

@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.domain.inference_models import InferenceMessage
-from app.domain.models import CodingExecutionResult
+from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.agents import base
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
@@ -68,7 +68,9 @@ def send(**msg):
     print(json.dumps(msg), flush=True)
 read("initialize"); send(id=1, result={{}})
 read("initialized")
-read("thread/resume" if {resume!r} else "thread/start")
+thread = read("thread/resume" if {resume!r} else "thread/start")
+assert thread["approvalPolicy"] == "never"
+assert thread["sandbox"] == ("danger-full-access" if {resume!r} else "read-only")
 send(id=2, result={{"thread": {{"id": {NATIVE!r}}}}})
 turn = read("turn/start")
 assert turn["outputSchema"] == {{"type": "object"}}
@@ -83,6 +85,13 @@ assert not sys.stdin.read()
 """
         elif backend == "agy":
             assert ("--conversation" in args) == resume
+            assert ("--dangerously-skip-permissions" in args) == resume
+            if not resume:
+                assert "--sandbox" in args
+                settings = json.loads(Path(args[args.index("--settings") + 1]).read_text())
+                assert settings["toolPermission"] == "request-review"
+                assert "read_file(*)" in settings["permissions"]["deny"]
+                assert "write_file(*)" in settings["permissions"]["deny"]
             assert Path(args[args.index("--json-schema") + 1]) == schema
             config = Path(args[args.index("--add-dir") + 1]) / ".agents/mcp_config.json"
             assert json.loads(config.read_text())["mcpServers"]["flow"]["disabled"]
@@ -92,7 +101,11 @@ assert not sys.stdin.read()
         else:
             assert ("continue" in args) == resume
             if resume:
-                assert {"--mode", "--model", "--effort"}.isdisjoint(args)
+                assert {"--mode", "--model", "--effort", "--settings-file"}.isdisjoint(args)
+            else:
+                settings = json.loads(Path(args[args.index("--settings-file") + 1]).read_text())
+                assert settings["amp.dangerouslyAllowAll"] is False
+                assert settings["amp.permissions"] == [{"tool": "*", "action": "reject"}]
             assert "127.0.0.1:0/mcp" in " ".join(args)
             script = "import sys; prompt = sys.stdin.read(); "
             if not resume:
@@ -337,3 +350,98 @@ async def test_generic_lifecycle_preserves_native_model_metadata(monkeypatch, tm
     assert actual.backend == "codex" and actual.model == "observed-model"
     assert run.await_args.kwargs["model"] == "requested-model"
     assert run.await_args.kwargs["effort"] == "high"
+
+
+@pytest.mark.parametrize("backend", DRIVERS)
+async def test_read_only_ask_restricts_all_cli_backends(monkeypatch, tmp_path, backend):
+    spawn = asyncio.create_subprocess_exec
+    settings_files: list[Path] = []
+    user_amp_settings = tmp_path / "amp-user-settings.json"
+    user_amp_settings.write_text(json.dumps({
+        "amp.proxy": "http://127.0.0.1:8888",
+        "amp.dangerouslyAllowAll": True,
+        "amp.permissions": [{"tool": "create_file", "action": "allow"}],
+        "amp.mcpServers": {"secret": {"url": "http://127.0.0.1:9999"}},
+    }), encoding="utf-8")
+    monkeypatch.setenv("AMP_SETTINGS_FILE", str(user_amp_settings))
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+
+    async def cli(*args, **kwargs):
+        if backend == "codex":
+            script = f"""
+import json, sys
+def read(method):
+    msg = json.loads(input())
+    assert msg["method"] == method
+    return msg["params"]
+def send(**msg):
+    print(json.dumps(msg), flush=True)
+read("initialize"); send(id=1, result={{}})
+read("initialized")
+thread = read("thread/start")
+assert thread["approvalPolicy"] == "never" and thread["sandbox"] == "read-only"
+send(id=2, result={{"thread": {{"id": {NATIVE!r}}}}})
+read("turn/start")
+send(id=3, result={{"turn": {{"id": "t"}}}})
+send(method="item/completed", params={{"threadId": {NATIVE!r}, "turnId": "t",
+     "item": {{"type": "agentMessage", "text": '{{"ok":true}}', "phase": "final_answer"}}}})
+send(method="turn/completed", params={{"threadId": {NATIVE!r}, "turn": {{"id": "t", "status": "completed"}}}})
+"""
+        elif backend == "agy":
+            assert "--dangerously-skip-permissions" not in args
+            assert "--sandbox" in args
+            settings_path = Path(args[args.index("--settings") + 1])
+            settings_files.append(settings_path)
+            settings = json.loads(settings_path.read_text())
+            assert settings == {
+                "agentMode": "",
+                "toolPermission": "request-review",
+                "allowNonWorkspaceAccess": False,
+                "enableTerminalSandbox": True,
+                "permissions": {
+                    "allow": [],
+                    "ask": [],
+                    "deny": [
+                        "write_file(*)",
+                        "command(*)",
+                        "read_url(*)",
+                        "execute_url(*)",
+                        "mcp(*)",
+                    ],
+                },
+            }
+            script = f"import sys; sys.stdout.buffer.write({agy_stream('{"ok":true}')!r})"
+        else:
+            settings_path = Path(args[args.index("--settings-file") + 1])
+            settings_files.append(settings_path)
+            settings = json.loads(settings_path.read_text())
+            assert settings["amp.proxy"] == "http://127.0.0.1:8888"
+            assert settings["amp.dangerouslyAllowAll"] is False
+            assert "amp.mcpServers" not in settings
+            assert settings["amp.permissions"] == [
+                {"tool": "Read", "action": "allow"},
+                {"tool": "Grep", "action": "allow"},
+                {"tool": "glob", "action": "allow"},
+                {"tool": "Glob", "action": "allow"},
+                {"tool": "view_media", "action": "allow"},
+                {"tool": "*", "action": "reject"},
+            ]
+            # Read-only Amp runs do not require shell_command in init.tools.
+            payload = b"\n".join([
+                json.dumps({"type": "system", "subtype": "init", "session_id": THREAD, "tools": ["Read"]}).encode(),
+                json.dumps({"type": "result", "subtype": "success", "session_id": THREAD,
+                            "is_error": False, "result": '{"ok":true}'}).encode(),
+            ]) + b"\n"
+            script = f"import sys; sys.stdin.read(); sys.stdout.buffer.write({payload!r})"
+        return await spawn(sys.executable, "-c", script, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", cli)
+    agent = DRIVERS[backend](trusted_host=True)
+    result = await agent.start(
+        "Inspect repo", workspace,
+        context=CodingExecutionContext(keep_session=False, read_only=True),
+    )
+    assert result.exit_code == 0 and json.loads(result.last_message) == {"ok": True}
+    assert all(not path.exists() for path in settings_files)
+    assert not list(workspace.iterdir())

@@ -28,7 +28,9 @@ async def test_workspace_ask_keeps_schema_outside_checkout_and_cleans_up(tmp_pat
 
     async def start(prompt, cwd, *, output_schema, context, **settings):
         assert prompt == "Choose skills" and cwd == tmp_path
-        assert context == CodingExecutionContext(images=(PNG_IMAGE,), skill_dirs=skills, keep_session=False)
+        assert context == CodingExecutionContext(
+            images=(PNG_IMAGE,), skill_dirs=skills, keep_session=False, read_only=True,
+        )
         assert settings == {"model": "utility", "effort": "low", "max_output_bytes": 123, "timeout_seconds": 12}
         assert not output_schema.is_relative_to(cwd)
         assert json.loads(output_schema.read_text()) == request.output_schema

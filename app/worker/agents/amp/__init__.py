@@ -29,7 +29,9 @@ from app.worker.agents.amp.history import MAX_RECOVERY, AmpHistory
 from app.worker.agents.base import (
     AgentPrompt,
     CliCodingAgent,
+    ExecutionAccess,
     cli_prompt,
+    execution_access,
     mcp_endpoint,
     redact_execution_result,
 )
@@ -48,6 +50,55 @@ from app.worker.workspace.git_identity import disables_amp_coauthor
 _SESSION_ID = TypeAdapter(SessionId)
 AMP_BIN = "amp"
 EXPORT_TIMEOUT = 20
+_AMP_READ_ONLY_PERMISSIONS: list[dict[str, str]] = [
+    {"tool": "Read", "action": "allow"},
+    {"tool": "Grep", "action": "allow"},
+    {"tool": "glob", "action": "allow"},
+    {"tool": "Glob", "action": "allow"},
+    {"tool": "view_media", "action": "allow"},
+    {"tool": "*", "action": "reject"},
+]
+_AMP_NO_TOOLS_PERMISSIONS: list[dict[str, str]] = [
+    {"tool": "*", "action": "reject"},
+]
+
+
+def _amp_user_settings_path(environment: Mapping[str, str]) -> Path | None:
+    explicit = environment.get("AMP_SETTINGS_FILE")
+    if explicit:
+        return Path(explicit)
+    xdg = environment.get("XDG_CONFIG_HOME")
+    if xdg:
+        return Path(xdg) / "amp" / "settings.json"
+    home = environment.get("HOME")
+    if home:
+        return Path(home) / ".config" / "amp" / "settings.json"
+    return None
+
+
+def _write_restricted_settings(
+    run_directory: Path, environment: Mapping[str, str], access: ExecutionAccess,
+) -> Path:
+    settings: dict[str, Any] = {}
+    source = _amp_user_settings_path(environment)
+    if source is not None:
+        try:
+            if source.is_file():
+                loaded = json.loads(source.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    settings = dict(loaded)
+        except (OSError, ValueError):
+            pass
+    settings.pop("amp.mcpServers", None)
+    settings["amp.dangerouslyAllowAll"] = False
+    settings["amp.permissions"] = (
+        _AMP_NO_TOOLS_PERMISSIONS if access == "no_tools" else _AMP_READ_ONLY_PERMISSIONS
+    )
+    target = run_directory / "settings.json"
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(settings, handle, ensure_ascii=False)
+    return target
 
 
 def amp_environment(
@@ -68,7 +119,9 @@ def _initialization(event: dict) -> tuple[str, list[str]]:
     return thread_id, tools
 
 
-def _outcome(process: AmpProcessResult, expected: str | None, timeout: float) -> CodingExecutionResult:
+def _outcome(
+    process: AmpProcessResult, expected: str | None, timeout: float, *, require_shell: bool = True,
+) -> CodingExecutionResult:
     """Only an intact matching init/final pair can carry a successful final answer."""
     session_id = expected
     try:
@@ -89,7 +142,7 @@ def _outcome(process: AmpProcessResult, expected: str | None, timeout: float) ->
                 if not thread_id.startswith("T-") or (expected and thread_id != expected):
                     raise ValueError("Amp returned a different thread")
                 session_id = thread_id
-                if "shell_command" not in tools:
+                if require_shell and "shell_command" not in tools:
                     raise ValueError("Amp thread has no native shell; cannot execute coding tasks")
             elif kind == "system" and event.get("subtype") == "init":
                 raise ValueError("duplicate Amp initialization")
@@ -270,6 +323,7 @@ class AmpCodingAgent(CliCodingAgent):
         model: str | None = None, effort: str | None = None, max_output_bytes: int,
     ) -> CodingExecutionResult:
         """Adapt a native thread while the common lifecycle owns final-answer validation."""
+        access = execution_access(prompt, context)
         prompt = cli_prompt(prompt)
         if session_id is not None:
             # Never select a recent thread or silently migrate another backend's session.
@@ -310,6 +364,9 @@ class AmpCodingAgent(CliCodingAgent):
                 "--visibility", "private", "--no-ide", "--no-notifications",
                 "--execute", "--stream-json", "--log-file", os.devnull,
             ]
+            if access != "write":
+                settings_path = _write_restricted_settings(run_directory, environment, access)
+                args.extend(["--settings-file", str(settings_path)])
             # Only persistent coding assignments need to keep their native thread open across jobs.
             if persistent:
                 args.append("--no-archive-after-execute")
@@ -343,7 +400,7 @@ class AmpCodingAgent(CliCodingAgent):
                 # Only the init line is needed for cleanup, even if later events are malformed.
                 if not persistent and (process.timed_out or process.overflow or process.exit_code):
                     await _archive_initialized(process.stdout)
-                result = _outcome(process, session_id, self.timeout)
+                result = _outcome(process, session_id, self.timeout, require_shell=access == "write")
                 if capture:
                     capture.feed(b"\n")
                 complete = result.exit_code == 0

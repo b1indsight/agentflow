@@ -426,6 +426,7 @@ class CodingExecutionContext:
     images: tuple[str, ...] = ()
     skill_dirs: tuple[Path, ...] = ()
     keep_session: bool = True
+    read_only: bool = False
     on_session_started: Callable[[str], None] | None = None
     history_owner: tuple[WorkspaceBinding, int] | None = None
 

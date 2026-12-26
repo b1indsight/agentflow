@@ -31,6 +31,18 @@ from app.worker.workspace.credentials import (
 )
 
 type AgentPrompt = str | list[AskMessage]
+type ExecutionAccess = Literal["write", "read_only", "no_tools"]
+
+
+def execution_access(
+    prompt: AgentPrompt, context: CodingExecutionContext | None,
+) -> ExecutionAccess:
+    """Determine per-run tool access for CLI backends without breaking pure-text callers."""
+    if not isinstance(prompt, str):
+        return "no_tools"
+    if context is not None and context.read_only:
+        return "read_only"
+    return "write"
 
 
 def cli_prompt(prompt: AgentPrompt) -> str:
