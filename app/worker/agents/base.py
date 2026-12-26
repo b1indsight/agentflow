@@ -2,12 +2,12 @@
 
 import asyncio
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from contextlib import ExitStack
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from tempfile import NamedTemporaryFile
-from typing import Literal, Protocol
+from tempfile import NamedTemporaryFile, TemporaryDirectory
+from typing import ClassVar, Literal, Protocol
 
 from pydantic import JsonValue
 
@@ -26,6 +26,7 @@ from app.worker.permissions import (
 )
 from app.worker.transfer import WorkerFileService, read_local_file
 from app.worker.workspace.credentials import (
+    agent_environment,
     credential_values,
     github_environment,
     redact_agent_text,
@@ -231,12 +232,28 @@ def redact_execution_result(
     return result
 
 
-class CliCodingAgent(CodingAgent):
-    """Shared initialization and trust-opt-in guard for native CLI coding agents."""
+@dataclass(frozen=True, slots=True)
+class CliRunContext:
+    """Per-invocation access policy, temporary directory, environment and redaction secrets."""
 
+    access: ExecutionAccess
+    mcp_url: str | None
+    mcp_token: str | None
+    run_dir: Path
+    environment: dict[str, str]
+    secrets: tuple[str, ...]
+    max_output_bytes: int
+
+
+class CliCodingAgent(CodingAgent):
+    """Shared initialization, trust-opt-in guard and invocation envelope for CLI agents."""
+
+    backend: Literal["codex", "amp", "agy"]
     display_name: Literal["Codex", "Amp", "Agy"]
     trusted_host_requirement: str
     trusted_host: bool
+    extra_env: ClassVar[Mapping[str, str] | None] = None
+    include_mcp_token: ClassVar[bool] = True
 
     def __init__(
         self, *, trusted_host: bool = False, timeout: float = 1200.0,
@@ -254,14 +271,71 @@ class CliCodingAgent(CodingAgent):
                 f"{self.trusted_host_requirement} requires AGENTFLOW_TRUSTED_HOST_EXECUTION=true"
             )
 
+    @classmethod
+    def _environment(
+        cls,
+        source: Mapping[str, str] | None = None,
+        context: CodingExecutionContext | None = None,
+    ) -> dict[str, str]:
+        """Inherit native CLI/MCP configuration, then inject only current task capabilities."""
+        return agent_environment(
+            source, context, backend=cls.backend,
+            extra=cls.extra_env, include_mcp_token=cls.include_mcp_token,
+        )
+
     @staticmethod
     def _prepare_environment(
         environment: dict[str, str], context: CodingExecutionContext | None, directory: Path,
+        *, mcp_token: str | None = None,
     ) -> tuple[str, ...]:
         """Install invocation-local GitHub credentials before collecting redactions."""
         if context and context.github:
             environment.update(github_environment(context.github, directory, environment))
-        return credential_values(environment)
+        secrets = credential_values(environment)
+        if mcp_token and mcp_token not in secrets:
+            secrets = (*secrets, mcp_token)
+        return secrets
+
+    def _validate_session_id(self, session_id: str) -> CodingExecutionResult | None:
+        return None
+
+    async def _run(
+        self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
+        output_schema: Path | None = None, context: CodingExecutionContext | None = None,
+        model: str | None = None, effort: str | None = None, max_output_bytes: int,
+    ) -> CodingExecutionResult:
+        self._require_trusted_host()
+        if session_id is not None and (rejected := self._validate_session_id(session_id)) is not None:
+            return rejected
+        # Compute access before cli_prompt converts structured AskMessage lists to text.
+        access = execution_access(prompt, context)
+        mcp_url, mcp_token = mcp_endpoint(context)
+        environment = self._environment(context=context)
+        with TemporaryDirectory(prefix=f"agentflow-{self.backend}-") as directory:
+            run_dir = Path(directory)
+            secrets = self._prepare_environment(environment, context, run_dir, mcp_token=mcp_token)
+            run = CliRunContext(
+                access=access, mcp_url=mcp_url, mcp_token=mcp_token,
+                run_dir=run_dir, environment=environment, secrets=secrets,
+                max_output_bytes=max_output_bytes,
+            )
+            result = await self._run_cli(
+                cli_prompt(prompt), cwd, session_id=session_id, output_schema=output_schema,
+                context=context, model=model, effort=effort, run=run,
+            )
+        if len(result.last_message.encode()) > max_output_bytes:
+            result = replace(
+                result, last_message="", exit_code=1,
+                failure_kind="output_limit", failure_detail="Final answer exceeded byte limit",
+            )
+        return redact_execution_result(result, secrets)
+
+    async def _run_cli(
+        self, prompt: str, cwd: Path, *, session_id: str | None,
+        output_schema: Path | None, context: CodingExecutionContext | None,
+        model: str | None, effort: str | None, run: CliRunContext,
+    ) -> CodingExecutionResult:
+        raise NotImplementedError
 
     @staticmethod
     def idle_timeout(name: str, session_id: str | None, timeout: float) -> CodingExecutionResult:

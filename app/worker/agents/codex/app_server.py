@@ -13,7 +13,7 @@ from loguru import logger
 
 from app.contracts.conversation import CODEX_THREAD_ID
 from app.domain.models import CodingExecutionResult, SessionUnavailable
-from app.worker.agents.base import CliCodingAgent, redact_execution_result
+from app.worker.agents.base import CliCodingAgent
 from app.worker.agents.cli_process import run_cli_process
 from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.history_store import HistoryStore
@@ -202,7 +202,7 @@ async def run_app_server(
             if len(answer.encode()) > max_output_bytes:
                 return CodingExecutionResult(rpc.session_id, "", 1, "Codex final answer exceeded byte limit", "output_limit")
             if rpc.completed and not process.exit_code:
-                return redact_execution_result(CodingExecutionResult(rpc.session_id, answer, 0, model=model), secret_values)
+                return CodingExecutionResult(rpc.session_id, answer, 0, model=model)
             code = process.exit_code or 1
             reason = ("Codex App Server exited unexpectedly" if rpc.completed
                       else "Codex App Server disconnected after turn submission")
@@ -215,5 +215,5 @@ async def run_app_server(
             reason = "Codex App Server startup failed"
         logger.error("codex exit={}", code)
         failure = f"{reason}: {detail}" if detail else reason
-        return redact_execution_result(CodingExecutionResult(rpc.session_id, "", code, failure), secret_values)
+        return CodingExecutionResult(rpc.session_id, "", code, failure)
     raise AssertionError("unreachable")

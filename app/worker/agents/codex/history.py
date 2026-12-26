@@ -6,19 +6,29 @@ import io
 import json
 import os
 import re
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Generator, Iterator
+from contextlib import closing, contextmanager
 from decimal import Decimal
 from pathlib import Path
 from typing import BinaryIO
 
 from pydantic import ValidationError
 
-from app.contracts.conversation import ConversationFailure, HistoryItem
+from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
 from app.contracts.protocol.execution import AgentUsage, TokenUsage, UsageWindow
 from app.domain.models import AgentModelSettings
 from app.worker.agents.codex.converter import CodexHistoryConverter
-from app.worker.agents.history_file import MAX_LINE, MAX_SCAN, HistoryReaders, open_history_file
+from app.worker.agents.history_file import (
+    MAX_LINE,
+    MAX_PAGE,
+    MAX_SCAN,
+    HistoryPageBuilder,
+    HistoryReaders,
+    open_history_file,
+    read_only_item,
+)
+from app.worker.history_redaction import CLIPPED_ID, redact_history_item
+from app.worker.workspace.credentials import credential_values
 
 _METADATA_ROWS = ("event_msg", "turn_context", "session_meta", "token_usage_record", "world_state")
 
@@ -130,6 +140,65 @@ class CodexRollouts:
                 return
         raise ConversationFailure("history_unreadable")
 
+    def initial_model_settings(self, session_id: str) -> AgentModelSettings | None:
+        """Read the actual first turn, including for sessions created before model pinning."""
+        path = self.path(session_id)
+        if path is None:
+            return None
+        with self.open_verified(path, session_id) as file:
+            # The first turn can follow a large tool catalog. Bound the whole prefix
+            # independently of transcript length and ignore incomplete final records.
+            while (remaining := MAX_SCAN - file.tell()) > 0:
+                raw = file.readline(remaining)
+                if not raw.endswith(b"\n"):
+                    break
+                if b'"turn_context"' not in raw:
+                    continue
+                row = json.loads(raw)
+                if isinstance(row, dict) and row.get("type") == "turn_context":
+                    payload = row.get("payload")
+                    if isinstance(payload, dict) and payload.get("model"):
+                        return AgentModelSettings(model=payload["model"], effort=payload.get("effort"))
+                    break
+        return None
+
+
+def page_codex_history(
+    query: HistoryQuery,
+    rows: Generator[tuple[HistoryItem, bool]],
+) -> HistoryPage:
+    """Page recorded Codex history from a caller-supplied lazy row stream."""
+    with closing(rows):
+        if not query.attempt_id:
+            return HistoryPage(session_id=query.session_id, status="not_found")
+        offset, identity = query.position
+        source = f"attempt:{query.attempt_id}"
+        if identity is not None and identity != source:
+            raise ConversationFailure("cursor_invalid")
+        secrets = credential_values(os.environ)
+        page = HistoryPageBuilder(query, MAX_PAGE)
+        has_more = False
+        try:
+            for item, has_more in rows:
+                had_attachments = bool(item._attachments)
+                item.id = f"{query.session_id}:recorded:{offset + 1}"
+                item = redact_history_item(item, secrets)
+                if query.read_only:
+                    item = read_only_item(item, codex=True)
+                if not page.try_append(item):
+                    if offset == query.position[0]:
+                        raise ConversationFailure("history_limit")
+                    return page.finish(offset, source, has_more=True)
+                if item.truncated and had_attachments:
+                    # The legacy page preview can end in the middle of a private file ID.
+                    item.content.text = CLIPPED_ID.sub(lambda m: "*" * len(m.group()), item.content.text)
+                offset += 1
+        except (OSError, ValueError, TypeError, OverflowError) as error:
+            raise ConversationFailure("history_unreadable") from error
+        if not offset and identity is None:
+            return HistoryPage(session_id=query.session_id, status="not_found")
+        return page.finish(offset, source, has_more=has_more)
+
 
 def read_usage(rollouts: CodexRollouts, session_id: str) -> AgentUsage | None:
     with rollouts.reads.reader():
@@ -184,33 +253,11 @@ def _latest_usage(file: BinaryIO) -> AgentUsage | None:
 
 
 class CodexHistory:
-    """Read resume settings and import a verified rollout without serving online queries."""
+    """Import a verified rollout into HistoryStore without serving online queries."""
 
     def __init__(self, rollouts: CodexRollouts, *, secrets: tuple[str, ...] = ()) -> None:
         self.converter = CodexHistoryConverter(secrets)
         self._rollouts = rollouts
-
-    def initial_model_settings(self, session_id: str) -> AgentModelSettings | None:
-        """Read the actual first turn, including for sessions created before model pinning."""
-        path = self._rollouts.path(session_id)
-        if path is None:
-            return None
-        with self._rollouts.open_verified(path, session_id) as file:
-            # The first turn can follow a large tool catalog. Bound the whole prefix
-            # independently of transcript length and ignore incomplete final records.
-            while (remaining := MAX_SCAN - file.tell()) > 0:
-                raw = file.readline(remaining)
-                if not raw.endswith(b"\n"):
-                    break
-                if b'"turn_context"' not in raw:
-                    continue
-                row = json.loads(raw)
-                if isinstance(row, dict) and row.get("type") == "turn_context":
-                    payload = row.get("payload")
-                    if isinstance(payload, dict) and payload.get("model"):
-                        return AgentModelSettings(model=payload["model"], effort=payload.get("effort"))
-                    break
-        return None
 
     def from_file(self, path: Path) -> Iterator[HistoryItem]:
         """Import complete events from one verified rollout, preserving byte offsets."""

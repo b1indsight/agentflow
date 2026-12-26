@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Worker 精简 Agent 驱动与历史子系统：Amp 改用单遍增量流解析器 `_AmpStream` 接入 `stream_stdout` 并移除 `observe_stdout` 与 8 MiB stdout 全量缓冲，`amp/history.py` 拆平 `_RepairBuilder`、共用块投影与 `open_history_file` 安全打开；`cli_process.py` 与 `history_store.py` 统一复用 `async_utils.shield_join`（支持 `on_cancel` 即时中止）；`CliCodingAgent` 上提共享执行信封、脱敏前原始长度校验与环境拼装并清理 Codex/Agy/Bub 冗余代码（同时统一 `parse_agy_session_id` 修复 `agy/usage.py` 非法 UUID 未捕获 `ValueError`）；`codex/converter.py` 拆离实时与回放转换，`history_redaction.py` 统一 `redact_history_item`/`tool_summary`，Codex 分页与初始模型设置迁入 `codex/history.py`（消费调用方传入的惰性行流，保持单向无存储依赖）；`history_links.py` 收窄 `_spans` 至文本目标并在 `_prepare` 合并内联媒体、短路纯文本 `link_record`；对外功能、协议、历史格式、权限控制与包边界保持不变。
+
 - Worker 将 `workspace/vcs.py` 单向拆分为 `vcs_cmd.py`、`checkout.py` 与 `vcs.py`，消除跨模块私有导入与孤立裸仓配置漂移，统一 `vcs_stdout`/`jj_log` 与 `shield_join` 不可中断收尾，精简工作区供给/准备、技能回收、文件传输策略常量与自更新校验（复用 `releases.fetch_github_json`），并将 `write_images()` 迁入 `agents/base.py`；对外功能、协议、SQLite v11 表结构与全部安全防线保持不变。
 
 - Worker 拆分传输客户端、共享连接就绪态与按需挂载的工作区回调，消除事件循环、文件工具、Job 查找和派单占用检查中按 Flow 数量线性读库与全量日志解码，并收口执行生命周期状态机、编码单循环与本地清单归属；对外协议与 SQLite v11 表结构保持不变。

@@ -14,7 +14,7 @@ from sqlite3 import Connection
 from sqlite3 import Error as SQLiteError
 from tempfile import TemporaryFile
 from threading import Event
-from typing import TYPE_CHECKING, Literal, overload
+from typing import TYPE_CHECKING, Literal, cast, overload
 
 from loguru import logger
 
@@ -23,6 +23,7 @@ from app.contracts.files import FileFailure
 from app.domain.models import SessionBusy, WorkspaceBinding
 from app.worker.agents.history_file import AmpAttachmentURL
 from app.worker.agents.history_links import link_record
+from app.worker.async_utils import shield_join
 from app.worker.state.database import transaction
 from app.worker.state.history import decode_history_item, encode_history_item, insert_history_row
 from app.worker.transfer import InlineMedia, WorkerFileService
@@ -244,15 +245,18 @@ async def _settle[T](work: Awaitable[T], *, abort: Event | None = None) -> T:
     """Hold the flow lock until in-flight work settles."""
     task = asyncio.ensure_future(work)
     cancelled = False
+
+    def on_cancel() -> None:
+        nonlocal cancelled
+        cancelled = True
+        if abort is not None:
+            abort.set()
+
     try:
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                cancelled = True
-                if abort is not None:
-                    abort.set()
-        return task.result()
+        result, _ = await shield_join(task, on_cancel=on_cancel)
     finally:
         if cancelled:
             raise asyncio.CancelledError
+    if task.cancelled():
+        raise asyncio.CancelledError
+    return cast(T, result)

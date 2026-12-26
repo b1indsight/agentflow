@@ -28,10 +28,11 @@
   - 装配入口：`runtime.py`
   - HTTP 接入层：`http/`（`api.py`、`console.py`），单向依赖 `runtime.py` 及对应业务服务。
 - **工作端 `app/worker/`**：
-  - `errors.py`、`async_utils.py`：共享异常（含 `WorkerStartupError`、`WorkerProtocolError`、`VcsVerificationError`）与异步不可中断收尾（`shield_join`）叶子模块（均无内部依赖）
+  - `errors.py`、`async_utils.py`：共享异常（含 `WorkerStartupError`、`WorkerProtocolError`、`VcsVerificationError`）与异步不可中断收尾（`shield_join`，支持可选 `on_cancel` 回调）叶子模块（均无内部依赖）
+  - `history_redaction.py`：共享历史文本/字段/条目脱敏与 `tool_summary` 规则（供 `state/history.py` 与 `agents/codex` 单向共用）
   - `state/`：纯本地 SQLite 存储与持久化记录（仅依赖 `worker.errors`；工作区清单校验与 KV 键常量归口至 `inventory.py`，`database.py` 保留兼容重导出）
   - `workspace/`：工作区清单和实时句柄（`workspaces.py`）、底层 VCS 命令与共享孤立裸仓（`vcs_cmd.py`，复用 `worker.async_utils.shield_join`）、种子与检出维护（`checkout.py`）、交付上下文与结果校验/冲突探测（`vcs.py`）、差异预览（`workspace_diff.py`）、凭据（`credentials.py`，不再依赖 `app.contracts.input_images`）、Git 身份（`git_identity.py`）、Skill（`skill.py`）、产物回收（`artifacts.py`）和目录描述符遍历（`filesystem.py`，复用 `shield_join`），内部零跨模块私有导入且严格单向依赖（仅依赖 `worker.errors`、`worker.async_utils`、`worker.state`）
-  - `agents/`：编码 Agent 抽象接口与任务图片落盘（`base.py:write_images`）、CLI 进程/权限/模型目录/历史工具及相互隔离的 `agy`、`amp`、`bub`、`codex` 后端（仅依赖 `worker.errors`、`worker.state`、`worker.workspace`）
+  - `agents/`：编码 Agent 抽象接口、`CliCodingAgent` 共享执行信封与任务图片落盘（`base.py`）、CLI 进程（复用 `shield_join` 且统一 `stream_stdout`）/权限/模型目录/历史工具（`history_store.py` 复用 `shield_join`、`history_links.py` 由 `_spans` 专注文本目标并在 `_prepare` 合并内联媒体且短路纯文本条目）及相互隔离的 `agy`（`parse_agy_session_id` 归口 `agy/history.py`）、`amp`（`_AmpStream` 单遍流解析与 `_RepairBuilder` 修复引擎）、`bub`、`codex`（实时/回放拆离转换器与 `codex/history.py` 无存储耦合分页及初始模型设置读取）后端（仅依赖 `worker.errors`、`worker.async_utils`、`worker.history_redaction`、`worker.state`、`worker.workspace`）
   - `execution/`：任务执行编排、编码提示词、生命周期与本地 MCP 工具服务（仅依赖 `worker.errors`、`worker.async_utils`、`worker.state`、`worker.workspace`、`worker.agents.base`，不依赖具体后端与 `transport`）
   - `transport/`：共享连接就绪态与封包辅助（`framing.py`）、控制端-工作端会话回调（`state.py`、`business.py`、`inference.py`、仅在 `execute=True` 时挂载的 `workspace.py`）与连接/出站 RPC 客户端（`client.py`，持有 `Gateway`、`WebSocketTransport` 与重连循环；整个包不依赖 `worker.agents`）
   - 顶层装配与进程入口：`runtime.py`（装配根与执行/能力注册表）、`local_inference.py`、`config.py`、`health.py`、`self_update.py`、`cli.py`。

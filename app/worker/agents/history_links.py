@@ -71,9 +71,13 @@ def _local_path(destination: str) -> Path | None:
     return None
 
 
+type _TextSource = Path | AmpAttachmentURL
+type _Source = _TextSource | InlineMedia
+
+
 @dataclass(frozen=True)
-class _Destination:
-    source: Path | AmpAttachmentURL | InlineMedia
+class _Destination[S: _Source]:
+    source: S
     kind: Literal["markdown", "bare", "media"] = "markdown"
     sensitive: bool = False
 
@@ -98,7 +102,7 @@ class _Positions:
         return index + self.shifts[bisect_right(self.ends, index)]
 
 
-def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _Destination]:
+def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _Destination[_TextSource]]:
     """Keep original offsets for inline links and used references, even inside lists and quotes."""
     # Plain long messages have neither Markdown destinations nor bare file paths.
     if "[" not in text and (not bare or not _BARE_START.search(text)):
@@ -109,7 +113,7 @@ def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _De
     md.validateLink = lambda url: validate(url) or (  # type: ignore[method-assign]
         url.lower().startswith("file:") and _local_path(url) is not None
     )
-    spans: dict[tuple[int, int], _Destination] = {}
+    spans: dict[tuple[int, int], _Destination[_TextSource]] = {}
     definitions: dict[str, tuple[int, int, Path | AmpAttachmentURL]] = {}
     used: set[str] = set()
     inline_source = ""
@@ -272,27 +276,25 @@ async def _resolve[T](
     return resolved
 
 
-type _Source = Path | AmpAttachmentURL | InlineMedia
-type _Spans = dict[tuple[int, int], _Destination]
+type _TextSpans = dict[tuple[int, int], _Destination[_TextSource]]
+type _Spans = dict[tuple[int, int], _Destination[_Source]]
 
 
-def _spans(item: HistoryItem, *, bare: bool = False) -> _Spans:
+def _spans(item: HistoryItem, *, bare: bool = False) -> _TextSpans:
     text = item.content.text
-    spans: _Spans = {}
     if item.kind == "message" and item.role == "user":
-        spans = {(positions[start], positions[end - 1] + 1): path
-                 for part, positions in revision_markdown_parts(text)
-                 for (start, end), path in _destinations(part).items()}
-    elif item.kind == "message" and item.role == "assistant":
-        spans = _destinations(text, bare=bare)
-    if isinstance(item, LocalFileItem):
-        spans.update({span: _Destination(path, "media") for span, path in item.file_spans.items()
-                      if text[slice(*span)] in ("[image]", "[audio]")})
-    return spans
+        return {(positions[start], positions[end - 1] + 1): path
+                for part, positions in revision_markdown_parts(text)
+                for (start, end), path in _destinations(part).items()}
+    if item.kind == "message" and item.role == "assistant":
+        return _destinations(text, bare=bare)
+    return {}
 
 
-def _replace(item: HistoryItem, spans: _Spans, links: dict[_Source, str], remaining: int,
-             encode: Callable[[str], bytes] = to_json) -> tuple[int, list[str]]:
+def _replace[S: _Source](
+    item: HistoryItem, spans: Mapping[tuple[int, int], _Destination[S]], links: Mapping[S, str], remaining: int,
+    encode: Callable[[str], bytes] = to_json,
+) -> tuple[int, list[str]]:
     """Apply non-overlapping edits within the encoded byte budget and return links in source order."""
     text = item.content.text
     cursor = len(text)
@@ -353,9 +355,7 @@ async def link_history(
     backend: str, deadline: float,
 ) -> HistoryPage:
     """Publish native history without changing the cached items used by native cursors."""
-    async def publish(path: _Source) -> str:
-        if isinstance(path, InlineMedia):
-            raise FileFailure("file_unreadable")
+    async def publish(path: _TextSource) -> str:
         value = await register(path.url, "amp") if isinstance(path, AmpAttachmentURL) else await register(path, backend)
         return f"{value}#name={quote(path.name, safe='')}"
 
@@ -380,7 +380,14 @@ def _prepare(item: HistoryItem, live: bool) -> tuple[HistoryItem, _Spans, int]:
         row.content = ConversationContent(text="[history_limit]")
         row.truncated = True
         return row, {}, 0
-    spans = _spans(item, bare=True)
+    spans: _Spans = dict(_spans(item, bare=True))
+    if isinstance(item, LocalFileItem):
+        text = item.content.text
+        spans.update({
+            span: _Destination(path, "media")
+            for span, path in item.file_spans.items()
+            if text[slice(*span)] in ("[image]", "[audio]")
+        })
     if spans:
         secrets = credential_values(os.environ)
         if isinstance(item, LocalFileItem):
@@ -417,6 +424,8 @@ async def link_record(
 ) -> HistoryItem:
     """Resolve attachments on a copy before the store encodes the item."""
     row, spans, remaining = await asyncio.to_thread(_prepare, item, live)
+    if not spans:
+        return row
     handles = await _resolve((dest.source for dest in spans.values()), register, deadline)
     secrets = tuple(v.get_secret_value() for v in item.file_secrets) if isinstance(item, LocalFileItem) else ()
     return await asyncio.to_thread(_finalize, row, spans, remaining, handles, secrets)

@@ -5,7 +5,7 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from app.controler.config import ServerSettings, WorkerImportSettings
-from app.worker.agents.codex import _codex_environment
+from app.worker.agents.codex import CodexAgent
 from app.worker.config import WorkerSettings
 from app.worker.runtime import validate_worker_environment
 from app.worker.workspace.credentials import agent_environment, credential_values
@@ -61,8 +61,8 @@ def test_judge_credentials_stay_out_of_config_serialization_and_code_agent_envir
     assert configured.judge_model == "openai:test"
     assert configured.judge_api_key.get_secret_value() == "judge-secret"
     assert "judge-secret" not in configured.model_dump_json()
-    assert "AGENTFLOW_JUDGE_API_KEY" not in _codex_environment()
-    assert "FLOWTOOL_JUDGE_API_KEY" not in _codex_environment()
+    assert "AGENTFLOW_JUDGE_API_KEY" not in CodexAgent._environment()
+    assert "FLOWTOOL_JUDGE_API_KEY" not in CodexAgent._environment()
 
 
 @pytest.mark.parametrize("value,expected", [
@@ -177,13 +177,13 @@ def test_control_credentials_are_rejected_and_never_inherited(key):
     with pytest.raises(RuntimeError, match=key) as rejected:
         validate_worker_environment(WorkerSettings(serve_ws_url=None), source)
     assert "private-value" not in str(rejected.value)
-    assert _codex_environment(source) == {}
+    assert CodexAgent._environment(source) == {}
 
 
 def test_worker_environment_is_filtered_without_rejecting_valid_worker_settings():
     source = {"AgentFlow_Worker_Token": "worker", "git_dir": "/parent", "Custom_Mcp_Key": "custom"}
     validate_worker_environment(WorkerSettings(serve_ws_url=None), source)
-    assert _codex_environment(source) == {"Custom_Mcp_Key": "custom"}
+    assert CodexAgent._environment(source) == {"Custom_Mcp_Key": "custom"}
 
 
 def test_worker_settings_do_not_read_the_control_plane_dotenv(
