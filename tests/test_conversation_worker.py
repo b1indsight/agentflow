@@ -61,7 +61,7 @@ async def test_history_does_not_block_separate_registration(tmp_path, registered
             await connection.outgoing.get()  # Registration request.
             assert await asyncio.to_thread(started.wait, 5)
             async with asyncio.timeout(1):
-                while not client._connected:
+                while not client.connected:
                     await asyncio.sleep(0)
             assert not release.is_set()
             release.set()
@@ -211,7 +211,7 @@ async def test_bad_cursor_returns_correlated_query_error(tmp_path):
         result = message.payload[0]
         assert isinstance(result, ConversationResult)
         assert result.reply_to == request.message_id and result.error == "cursor_invalid"
-        assert not client._connected  # A query cannot confirm registration or the epoch.
+        assert not client.connected  # A query cannot confirm registration or the epoch.
 
 
 @pytest.mark.parametrize("operation", ["stop", "reject"])
@@ -265,7 +265,7 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
                     await asyncio.wait_for(running, 1)
                 assert owner.lease() == work and not cleaning.is_set()
                 assert state.load().state == "started" and not state.load().acknowledged
-                assert not client._connected
+                assert not client.connected
                 return
             await asyncio.wait_for(cleaning.wait(), 1)
             query = ConversationQuery(
@@ -278,7 +278,7 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
             assert isinstance(result, ConversationResult) and result.page is not None
             assert result.reply_to == query.message_id
             assert not release.is_set()
-            assert not client._connected
+            assert not client.connected
             release.set()
             stopped = await connection.receive_message()
             assert stopped.connection_epoch == "new" and len(stopped.payload) == 2
@@ -294,10 +294,10 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
                 **result_header(acceptance.message_id), method="server.accept_stop", result=fence
             )
             await connection.incoming.put(server_message(accepted, epoch="new").model_dump_json())
-            assert not client._connected
+            assert not client.connected
             await connection.incoming.put(registered(epoch="new").model_dump_json())
             async with asyncio.timeout(1):
-                while not client._connected:
+                while not client.connected:
                     await asyncio.sleep(0)
             journal = state.load()
             assert journal is not None and journal.acknowledged
@@ -336,7 +336,7 @@ async def test_ready_triggers_terminal_replay_without_decision_and_fences_ack_ep
         assert len(response.payload) == 1 and isinstance(response.payload[0], ConversationResult)
         assert response.payload[0].reply_to == barrier.message_id
         journal = state.load()
-        assert journal is not None and not journal.acknowledged and not client._connected
+        assert journal is not None and not journal.acknowledged and not client.connected
         await connection.incoming.put(registered("new").model_dump_json())
         replay = await connection.receive_message()
         result, acceptance = replay.payload

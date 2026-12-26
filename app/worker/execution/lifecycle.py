@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from loguru import logger
 
-from app.contracts.protocol.common import ExecutionIdentity, StopFence, result_header
+from app.contracts.protocol.common import StopFence, result_header
 from app.contracts.protocol.execution import (
     AssignmentArguments,
     CodingTask,
@@ -33,9 +33,10 @@ from app.contracts.protocol.tools import (
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import JobState
 from app.worker.agents.process_identity import agent_exited, current_process, process_key
+from app.worker.async_utils import shield_join
 from app.worker.errors import WorkerProtocolError
 from app.worker.execution.executor import ExecutionContext, WorkerExecutor
-from app.worker.state.execution import ExecutionState, PendingStopError
+from app.worker.state.execution import ExecutionState, ExecutionStateError, PendingStopError
 from app.worker.state.record import ExecutionRecord
 from app.worker.workspace.vcs import VcsOutcome
 
@@ -64,6 +65,14 @@ class PendingToolCall:
     future: asyncio.Future[DeliveryReceipt]
 
 
+@dataclass
+class _ActiveRun:
+    """One launched executor task and its run-scoped cancellation fence."""
+
+    task: asyncio.Task[ExecutionResult]
+    cancel_requested: bool = False
+
+
 class WorkerExecution:
     """Supervise one execution slot for the worker process.
 
@@ -72,33 +81,65 @@ class WorkerExecution:
     """
 
     def __init__(
-        self, *, worker_id: str, executor: WorkerExecutor, state: ExecutionState,
+        self,
+        *,
+        worker_id: str,
+        executor: WorkerExecutor,
+        state: ExecutionState,
         on_change: Callable[[], None] | None = None,
-        dispatch_live: Callable[[ExecutionIdentity, LiveQuery], Awaitable[LiveOutcome]] | None = None,
+        dispatch_live: Callable[
+            [WorkerExecution, AssignmentArguments, LiveQuery], Awaitable[LiveOutcome]
+        ] | None = None,
     ) -> None:
         self.worker_id = worker_id
         self.executor = executor
         self.state = state
         self._on_change = on_change
         self._dispatch_live = dispatch_live
-        self._execution: asyncio.Task[ExecutionResult] | None = None
-        self._cancel_requested = False
+        self._run: _ActiveRun | None = None
         self._tool_calls: deque[PendingToolCall] = deque()
         self.context = ExecutionContext(state, on_change)
-        self._stop_task: asyncio.Task[ExecutionStopped | None] | None = None
-        self._stop_request: StopFence | None = None
+        self._stop: tuple[StopFence, asyncio.Task[ExecutionStopped | None]] | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
+
+    @property
+    def _fenced(self) -> bool:
+        return (
+            (self._run is not None and self._run.cancel_requested)
+            or self._stop is not None
+            or self._shutdown_task is not None
+        )
+
+    @property
+    def _busy(self) -> bool:
+        return (
+            self.state.assignment is not None
+            or self._run is not None
+            or self._stop is not None
+            or self._shutdown_task is not None
+        )
+
+    @property
+    def has_active_task(self) -> bool:
+        """Whether any run, stop, or shutdown task owned by this execution is still in flight."""
+        return any(
+            task is not None and not task.done()
+            for task in (
+                self._run.task if self._run is not None else None,
+                self._stop[1] if self._stop is not None else None,
+                self._shutdown_task,
+            )
+        )
+
+    def _retire_execution(self) -> None:
+        self._run = None
+        self._discard_tool_calls()
 
     def receive(
         self, assignment: AssignmentArguments, record: ExecutionRecord | None = None,
     ) -> ExecutionRecord:
         """Persist received before the connection sends Started; do not start any work."""
-        if (
-            self.state.assignment is not None
-            or self._execution is not None
-            or self._stop_task is not None
-            or self._shutdown_task is not None
-        ):
+        if self._busy:
             raise WorkerProtocolError("received a second assignment while busy")
         try:
             record = self.state.record_received(assignment, record)
@@ -112,8 +153,8 @@ class WorkerExecution:
         assignment = self.state.assignment
         if (
             assignment is None
-            or self._execution is not None
-            or self._stop_task is not None
+            or self._run is not None
+            or self._stop is not None
             or self._shutdown_task is not None
         ):
             raise WorkerProtocolError("active assignment is missing or already executing")
@@ -126,32 +167,32 @@ class WorkerExecution:
             current_process.reset(token)
 
     def _launch(self, assignment: AssignmentArguments) -> None:
-        self._cancel_requested = False
         with logger.contextualize(
             flow_id=assignment.flow_id, job_id=assignment.job_id, worker_id=self.worker_id
         ):
             logger.bind(event="job_started", reason_code="ok").info("")
-            self._execution = asyncio.create_task(
+            task = asyncio.create_task(
                 self.executor.execute(assignment.task, assignment.secret, context=self.context, tool_caller=self)
             )
-            self._execution.add_done_callback(self._execution_finished)
+            self._run = _ActiveRun(task)
+            task.add_done_callback(self._execution_finished)
 
     def _execution_finished(self, task: asyncio.Task[ExecutionResult]) -> None:
         # Retrieve every exception, including when the connection disappeared before completion.
         if not task.cancelled():
             task.exception()
-        if task is not self._execution:
+        run = self._run
+        if run is None or run.task is not task:
             return
-        if self._cancel_requested:
+        if run.cancel_requested:
             # Recovery rejection removes the assignment before joining. Its observer may have
             # disconnected, so retire the rejected task here, but retain stop/shutdown evidence.
             if (
                 self.state.assignment is None
-                and self._stop_task is None
+                and self._stop is None
                 and self._shutdown_task is None
             ):
-                self._execution = None
-                self._discard_tool_calls()
+                self._retire_execution()
             return
         try:
             self._collect_finished()
@@ -164,14 +205,14 @@ class WorkerExecution:
                 self._on_change()
 
     def _collect_finished(self, record: ExecutionRecord | None = None) -> ExecutionRecord | None:
-        execution = self._execution
-        if execution is None or not execution.done() or self._cancel_requested:
+        run = self._run
+        if run is None or not run.task.done() or run.cancel_requested:
             return record
         assignment = self.state.assignment
-        if assignment is None or execution.cancelled():
+        if assignment is None or run.task.cancelled():
             raise WorkerProtocolError("cannot record an unfinished or missing executor")
         try:
-            outcome: ExecutionResult | Exception = execution.result()
+            outcome: ExecutionResult | Exception = run.task.result()
         except Exception as exc:  # noqa: BLE001
             logger.bind(
                 event="job_failed",
@@ -182,8 +223,7 @@ class WorkerExecution:
             ).opt(exception=exc).error("")
             outcome = exc
         record = self.state.complete(outcome, record)
-        self._execution = None
-        self._discard_tool_calls()
+        self._retire_execution()
         return record
 
     def recovery(self) -> RecoveryDescriptor | None:
@@ -195,7 +235,7 @@ class WorkerExecution:
 
     def result_for_registration(self) -> TerminalPayload | None:
         """Expose only unacknowledged, non-stopping completion for the Register acceptance call."""
-        if self._cancel_requested or self._stop_task is not None or self._shutdown_task is not None:
+        if self._fenced:
             return None
         record = self._collect_finished() or self.state.load()
         if record is None or record.acknowledged or record.stopped is not None:
@@ -209,15 +249,15 @@ class WorkerExecution:
         record = self.state.validate_recovery(message.job_id, message.assignment_token, record)
         record = self._collect_finished(record)
         assert record is not None
-        if (
-            self._cancel_requested
-            or self._stop_task is not None
-            or self._shutdown_task is not None
-            or record.stopped is not None
-            or record.acknowledged
-        ):
+        if self._fenced or record.stopped is not None or record.acknowledged:
             raise WorkerProtocolError("serve resumed an assignment without a live executor")
         self.state.resume(executor_active=self.lease() is not None, record=record)
+
+    def resume_active(self, record: ExecutionRecord | None = None) -> None:
+        """Rebind a still-running in-memory execution when registration completes directly."""
+        if self._fenced or self.lease() is None:
+            raise WorkerProtocolError("serve resumed an assignment without a live executor")
+        self.state.resume(executor_active=True, record=record)
 
     async def reject_recovery(self, job_id: int, record: ExecutionRecord | None = None) -> None:
         """Cancel rejected work without letting observer cancellation interrupt its cleanup."""
@@ -236,28 +276,14 @@ class WorkerExecution:
 
     def lease(self) -> AssignmentArguments | None:
         """Return the assignment only while an uncancelled execution is still running."""
-        if (
-            self._execution is None
-            or self._execution.done()
-            or self._cancel_requested
-            or self._stop_task is not None
-            or self._shutdown_task is not None
-        ):
+        if self._run is None or self._run.task.done() or self._fenced:
             return None
         return self.state.assignment
-
-    def may_modify_workspace(self, record: ExecutionRecord) -> bool:
-        """A terminal/stop journal proves quiescence; cancellation or a lost lease does not."""
-        if any(task is not None and not task.done()
-               for task in (self._execution, self._stop_task, self._shutdown_task)):
-            return True
-        return bool(record.state in {"received", "started"} and record.stopped is None
-                    and not (record.state == "received" and record.acknowledged))
 
     @property
     def stopping(self) -> bool:
         """Distinguish fenced stop from normal completion while retiring borrowed calls."""
-        return self._stop_request is not None
+        return self._stop is not None
 
     def on_result_accepted(self, accepted: ResultAcceptance, record: ExecutionRecord | None = None) -> None:
         """Apply the server's result acceptance without retiring an active execution or stop."""
@@ -265,12 +291,21 @@ class WorkerExecution:
         record = self._collect_finished(record)
         assert record is not None
         if (
-            self._execution is not None
-            or self._stop_task is not None
+            self._run is not None
+            or self._stop is not None
             or (record.stopped is not None and not record.acknowledged)
         ):
             raise WorkerProtocolError("result acknowledgement does not match terminal journal")
         self.state.acknowledge(accepted.job_id, JobState(accepted.state), record)
+
+    def verify_live_lease(self, assignment: AssignmentArguments) -> None:
+        """Fail closed before dispatching side effects if root or durable journal evidence is gone."""
+        if self.lease() is not assignment:
+            raise WorkerProtocolError("execution assignment is no longer active")
+        try:
+            self.state.verify_active(assignment)
+        except ExecutionStateError as error:
+            raise WorkerProtocolError(str(error)) from error
 
     async def live_call(self, query: LiveQuery) -> LiveOutcome:
         """Never replay repository calls across assignments or connections."""
@@ -282,8 +317,8 @@ class WorkerExecution:
         handler = self._dispatch_live
         if handler is None:
             raise WorkerProtocolError("Flow tool unavailable")
-        identity = ExecutionIdentity(job_id=assignment.job_id, assignment_token=assignment.assignment_token)
-        result = await handler(identity, query)
+        self.verify_live_lease(assignment)
+        result = await handler(self, assignment, query)
         if self.lease() is not assignment:
             raise WorkerProtocolError("Flow tool assignment ended")
         return result
@@ -371,12 +406,14 @@ class WorkerExecution:
                 call.future.set_exception(WorkerProtocolError("assignment was cancelled"))
 
     def _request_cancel(self) -> asyncio.Task[ExecutionResult] | None:
-        execution = self._execution
-        if not self._cancel_requested:
-            self._cancel_requested = True
-            if execution is not None and not execution.done():
-                execution.cancel()
-        return execution
+        run = self._run
+        if run is None:
+            return None
+        if not run.cancel_requested:
+            run.cancel_requested = True
+            if not run.task.done():
+                run.task.cancel()
+        return run.task
 
     async def stop(self, request: StopFence) -> ExecutionStopped | None:
         """Join the owned stop attempt. None leaves the assignment fenced for another probe."""
@@ -388,18 +425,19 @@ class WorkerExecution:
         ):
             raise WorkerProtocolError("stop blocked: original session is missing")
         if (record.stopped is not None and record.stopped.request_id != request.request_id) or (
-            self._stop_request is not None and self._stop_request != request
+            self._stop is not None and self._stop[0] != request
         ):
             raise WorkerProtocolError("stop request conflicts with durable receipt")
         if self._shutdown_task is not None:
             raise WorkerProtocolError("stop blocked: worker is shutting down")
-        if self._stop_task is None or (
-            self._stop_task.done() and (self._stop_task.exception() is not None or self._stop_task.result() is None)
+        if self._stop is None or (
+            self._stop[1].done()
+            and (self._stop[1].exception() is not None or self._stop[1].result() is None)
         ):
-            self._stop_request = request
-            self._stop_task = asyncio.create_task(self._stop_execution(request))
-            self._stop_task.add_done_callback(self._stop_finished)
-        return await asyncio.shield(self._stop_task)
+            task = asyncio.create_task(self._stop_execution(request))
+            task.add_done_callback(self._stop_finished)
+            self._stop = request, task
+        return await asyncio.shield(self._stop[1])
 
     async def _stop_execution(self, request: StopFence) -> ExecutionStopped | None:
         record = self._collect_finished() or self.state.load()
@@ -411,7 +449,7 @@ class WorkerExecution:
                 return None
             if (
                 record.state == "started"
-                and self._execution is None
+                and self._run is None
                 and not await asyncio.to_thread(agent_exited, self.state.worker_root, nonce)
             ):
                 return None
@@ -434,8 +472,7 @@ class WorkerExecution:
                 execution_nonce=nonce,
             )
             self.state.record_stopped(receipt)
-        self._execution = None
-        self._discard_tool_calls()
+        self._retire_execution()
         return receipt
 
     def _stop_finished(self, task: asyncio.Task[ExecutionStopped | None]) -> None:
@@ -445,28 +482,21 @@ class WorkerExecution:
     def on_stop_accepted(self, accepted: StopFence, record: ExecutionRecord | None = None) -> None:
         """Retire stop state only after the server accepts the durable receipt."""
         self.state.acknowledge_stop(accepted, record)
-        self._stop_task = None
-        self._stop_request = None
+        self._stop = None
 
     async def shutdown(self) -> None:
         """Finish owned cleanup before returning, even if the caller is repeatedly cancelled."""
         if self._shutdown_task is None:
             self._shutdown_task = asyncio.create_task(self._shutdown())
-        cancelled = False
-        while not self._shutdown_task.done():
-            try:
-                await asyncio.shield(self._shutdown_task)
-            except asyncio.CancelledError:
-                cancelled = True
-        self._shutdown_task.result()
+        _, cancelled = await shield_join(self._shutdown_task)
         if cancelled:
             raise asyncio.CancelledError
 
     async def _shutdown(self) -> None:
         failure: Exception | None = None
         try:
-            if self._stop_task is not None:
-                await asyncio.shield(self._stop_task)
+            if self._stop is not None:
+                await asyncio.shield(self._stop[1])
             self._collect_finished()
         except Exception as exc:  # noqa: BLE001
             failure = exc
@@ -483,4 +513,4 @@ class WorkerExecution:
         self._discard_tool_calls()
         if failure is not None:
             raise failure
-        self._execution = None
+        self._run = None

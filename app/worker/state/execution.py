@@ -68,6 +68,63 @@ class ExecutionState:
                 "SELECT * FROM executions WHERE archive_task IS NULL ORDER BY flow_id"
             )]
 
+    @classmethod
+    def flow_for_job(cls, root: Path, job_id: int) -> int | None:
+        """Locate the live Flow owning a job without decoding other execution journals."""
+        # SQLite v11 retains the existing schema without adding secondary indexes;
+        # filter using scalar columns only so no execution JSON is parsed.
+        with transaction(root) as db:
+            row = db.execute(
+                "SELECT flow_id FROM executions WHERE job_id=? AND archive_task IS NULL "
+                "ORDER BY flow_id LIMIT 1",
+                (job_id,),
+            ).fetchone()
+        return int(row[0]) if row is not None else None
+
+    @classmethod
+    def has_unsettled_workspace(cls, root: Path, workspace_id: str, *, exclude_flow: int) -> bool:
+        """Check whether another live Flow still holds an unsettled record on this workspace."""
+        # SQLite v11 retains the existing schema without adding secondary indexes; filter out
+        # terminal/acknowledged-received rows first, then validate candidate rows with the
+        # canonical journal decoder so noncanonical or corrupted stop/workspace evidence fails closed.
+        with transaction(root) as db:
+            rows = db.execute(
+                "SELECT * FROM executions "
+                "WHERE flow_id != ? AND archive_task IS NULL "
+                "AND state IN ('received', 'started') "
+                "AND NOT (state = 'received' AND acknowledged != 0)",
+                (exclude_flow,),
+            ).fetchall()
+        for row in rows:
+            record = read_execution(row)
+            if (
+                record.workspace is not None
+                and record.workspace.workspace == workspace_id
+                and record.stopped is None
+            ):
+                return True
+        return False
+
+    @classmethod
+    def root_identity(
+        cls, worker_root: Path, expected: tuple[str, int, int] | None = None,
+    ) -> tuple[str, int, int]:
+        """Return the root directory identity and fail if a pinned root was replaced."""
+        if worker_root.is_symlink():
+            raise ExecutionStateError("worker journal root is a symlink")
+        root = worker_root.resolve()
+        if expected is None:
+            root.mkdir(parents=True, exist_ok=True)
+        stat = root.stat()
+        identity = str(root), stat.st_dev, stat.st_ino
+        if expected is not None and expected != identity:
+            raise ExecutionStateError("worker root changed during execution")
+        return identity
+
+    @property
+    def pinned_root(self) -> tuple[str, int, int] | None:
+        return self._opened_root
+
     def validate_recovery(
         self, job_id: int, token: str, record: ExecutionRecord | None = None,
     ) -> ExecutionRecord:
@@ -91,6 +148,13 @@ class ExecutionState:
         if record.state != "started" or record.workspace is None:
             raise ExecutionStateError("workspace requires a started assignment")
         return record.workspace
+
+    def verify_active(self, assignment: AssignmentArguments) -> ExecutionRecord:
+        """Confirm the pinned root and live journal still match the active started assignment."""
+        record = self._assigned_record(assignment, self._required())
+        if record.state != "started" or record.acknowledged or record.stopped is not None:
+            raise ExecutionStateError("assignment does not match the worker session")
+        return record
 
     def resume(self, *, executor_active: bool, record: ExecutionRecord | None = None) -> None:
         """Validate a reconnect against the original in-memory assignment."""
@@ -233,17 +297,9 @@ class ExecutionState:
             record.workspace_bound = True
 
     def _root_identity(self) -> tuple[str, int, int]:
-        if self.worker_root.is_symlink():
-            raise ExecutionStateError("worker journal root is a symlink")
-        root = self.worker_root.resolve()
-        if self._opened_root is None:
-            root.mkdir(parents=True, exist_ok=True)
-        stat = root.stat()
-        identity = str(root), stat.st_dev, stat.st_ino
+        identity = self.root_identity(self.worker_root, self._opened_root)
         if self._opened_root is None:
             self._opened_root = identity
-        elif self._opened_root != identity:
-            raise ExecutionStateError("worker root changed during execution")
         return identity
 
     def record_started(self) -> ExecutionRecord:

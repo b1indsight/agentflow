@@ -28,13 +28,13 @@
   - 装配入口：`runtime.py`
   - HTTP 接入层：`http/`（`api.py`、`console.py`），单向依赖 `runtime.py` 及对应业务服务。
 - **工作端 `app/worker/`**：
-  - `errors.py`：共享异常叶子模块（无内部依赖）
-  - `state/`：纯本地 SQLite 存储与持久化记录（仅依赖 `worker.errors`）
+  - `errors.py`、`async_utils.py`：共享异常（含 `WorkerStartupError`、`WorkerProtocolError`、`VcsVerificationError`）与异步不可中断收尾（`shield_join`）叶子模块（均无内部依赖）
+  - `state/`：纯本地 SQLite 存储与持久化记录（仅依赖 `worker.errors`；工作区清单校验与 KV 键常量归口至 `inventory.py`，`database.py` 保留兼容重导出）
   - `workspace/`：工作区清单和实时句柄、VCS、凭据、Git 身份、Skill、Diff 和目录描述符遍历（仅依赖 `worker.errors`、`worker.state`）
   - `agents/`：编码 Agent 抽象接口、CLI 进程/权限/模型目录/历史工具及相互隔离的 `agy`、`amp`、`bub`、`codex` 后端（仅依赖 `worker.errors`、`worker.state`、`worker.workspace`）
-  - `execution/`：任务执行编排、编码提示词、生命周期与本地 MCP 工具服务（仅依赖 `worker.errors`、`worker.state`、`worker.workspace`、`worker.agents.base`，不依赖具体后端与 `transport`）
-  - `transport/`：控制端-工作端会话回调（`state.py`、`business.py`、`inference.py`，不依赖 `worker.agents`）
-  - 顶层装配与进程入口：`runtime.py`、`local_inference.py`、`config.py`、`health.py`、`self_update.py`、`cli.py`。
+  - `execution/`：任务执行编排、编码提示词、生命周期与本地 MCP 工具服务（仅依赖 `worker.errors`、`worker.async_utils`、`worker.state`、`worker.workspace`、`worker.agents.base`，不依赖具体后端与 `transport`）
+  - `transport/`：共享连接就绪态与封包辅助（`framing.py`）、控制端-工作端会话回调（`state.py`、`business.py`、`inference.py`、仅在 `execute=True` 时挂载的 `workspace.py`）与连接/出站 RPC 客户端（`client.py`，持有 `Gateway`、`WebSocketTransport` 与重连循环；整个包不依赖 `worker.agents`）
+  - 顶层装配与进程入口：`runtime.py`（装配根与执行/能力注册表）、`local_inference.py`、`config.py`、`health.py`、`self_update.py`、`cli.py`。
 
 ## 已解除的历史回引与循环
 

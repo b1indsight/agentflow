@@ -129,6 +129,7 @@ _SERVER_ONLY = {"app.controler", "app.worker", "app.persistence", "app.telemetry
     ("worker", {"app.controler", "app.persistence", "app.github", "app.telemetry.metrics",
                 "psycopg", "githubkit", "app.contracts.control"}),
     ("worker/errors.py", {"app"}),
+    ("worker/async_utils.py", {"app"}),
     ("worker/state", {"app.worker.workspace", "app.worker.agents", "app.worker.execution",
                       "app.worker.transport", "fastapi"}),
     ("worker/workspace", {"app.worker.agents", "app.worker.execution", "app.worker.transport",
@@ -170,7 +171,7 @@ def test_packages_keep_responsibility_boundaries(package: str, forbidden: set[st
     for name in allowed_sync.get(package, set()):
         prefix = f"app.controler.github_sync.{name}"
         modules = {mod for mod in modules if mod != prefix and not mod.startswith(prefix + ".")}
-    if package not in {"worker/errors.py", "contracts/protocol/__init__.py"}:
+    if package not in {"worker/errors.py", "worker/async_utils.py", "contracts/protocol/__init__.py"}:
         assert modules, f"No imports found in {package}; check the package path"
     if github_layer:
         # The public facade also re-exports the higher-level resources.

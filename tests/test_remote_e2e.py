@@ -57,7 +57,7 @@ def remote_flow(
     flow = required(ControlService(database=store.database).create_flow("owner/repo", 8, 42, base_branch="trunk"))
     # The connection-only fixture has no placement loop. Simulate a legacy fleet
     # unless a test explicitly supplies observations and starts assessment.
-    monkeypatch.setattr("app.worker.transport.state.sample", lambda root: None)
+    monkeypatch.setattr("app.worker.transport.workspace.sample", lambda root: None)
     github = RecordingGitHub()
     server = server_runtime(github=github)
     root = tmp_path / "worker"
@@ -302,6 +302,8 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, service, r
         await asyncio.wait_for(lost.wait(), 5)
     control.cancel(flow)
     intent, = store.stops.pending_for_worker("worker-1")
+    # Simulate the previous worker process exiting and releasing its root lock before restart.
+    worker.root_lock.release()
     restarted = WorkerRuntime(worker.settings)
     monkeypatch.setattr("app.worker.execution.executor.WorkerExecutor.execute",
                         AsyncMock(side_effect=RuntimeError("scripted executor exit")))
@@ -960,7 +962,7 @@ async def test_running_worker_reconnects_to_new_controller_and_finishes_once(
             tasks.spawn(serve_socket(replacement, new_sock))
             tasks.spawn(run_worker(client, new_conn))
             await asyncio.wait_for(issuing.wait(), 5)
-            await wait_until(lambda: client._connected)
+            await wait_until(lambda: client.connected)
             assert not agent.started
             proceed.set()
             await asyncio.wait_for(agent.coding_started.wait(), 5)
