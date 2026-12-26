@@ -20,7 +20,7 @@ from app.controler.workers.flow.service import FlowToolRejected
 from app.domain.models import JobState
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
-from app.worker.workspace.vcs import _required_stdout
+from app.worker.workspace.vcs_cmd import vcs_stdout
 from tests.test_conversation_e2e import OTHER_SESSION, resume_with_history
 from tests.test_conversation_history import SESSION, import_attempt, message, rollout
 from tests.test_coordinator import claim_coding
@@ -99,7 +99,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         assert [c["excerpt"] for c in matches["candidates"]] == ["Export CSV and JSON.", requirements]
         assert not store.database.exists("SELECT 1 FROM jobs WHERE kind='inference'")
 
-        baseline = await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=original)
+        baseline = await vcs_stdout("workspace", "git", "rev-parse", "HEAD", cwd=original)
         initial = store.jobs.latest_initial(source.required_attempt_id)
         assert initial.result_payload["terminal"]["result"].get("base_sha") == (None if legacy else baseline)
         if not legacy:
@@ -122,7 +122,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         if legacy:
             # The receipt digest does not cover the saved task. Its pin must not override trunk.
             _git("push", "origin", "HEAD:refs/heads/unrelated", cwd=original)
-            other = await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=original)
+            other = await vcs_stdout("workspace", "git", "rev-parse", "HEAD", cwd=original)
             store.database.exec(
                 "UPDATE jobs SET payload=jsonb_set(payload,'{workspace_init,base_sha}',to_jsonb(%s::text))"
                 " WHERE id=%s", (other, initial.id),
@@ -171,7 +171,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         assert store.jobs.list_jobs(created.id)[-1].payload["coding"]["turn"] == child_initial.payload["turn"]
         assert child_initial.result_payload["terminal"]["result"]["base_sha"] == baseline
         assert checkout != original and not (checkout / "private.txt").exists()
-        assert await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=checkout) == baseline
+        assert await vcs_stdout("workspace", "git", "rev-parse", "HEAD", cwd=checkout) == baseline
         assert (original / "private.txt").read_text() == "local change"
         await server.results.apply(summary.id)
         assert len(store.database.all("SELECT id FROM flows")) == 2
@@ -191,7 +191,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         store.flows.set_quota(20)
 
         # A valid Git SHA swapped into the receipt must not override its original digest.
-        other = await _required_stdout("workspace", "git", "rev-parse", "HEAD~1", cwd=original)
+        other = await vcs_stdout("workspace", "git", "rev-parse", "HEAD~1", cwd=original)
         assert other != baseline
         store.database.exec(
             "UPDATE jobs SET result_payload=jsonb_set(result_payload,'{terminal,result,base_sha}',to_jsonb(%s::text))"

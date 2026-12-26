@@ -509,7 +509,7 @@ async def test_initial_preparation_failure_does_not_start_agent_or_expose_token(
 async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hours(
     tmp_path, monkeypatch,
 ):
-    from app.worker.workspace import vcs
+    from app.worker.workspace import vcs_cmd
     from app.worker.workspace.credentials import git_credential_environment
     seed, remote = _git_fixture(tmp_path)
     hook = remote / "hooks/pre-receive"
@@ -519,7 +519,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
     root = tmp_path / "new-worker"
     authenticated = []
     deliveries: list[VcsOutcome] = []
-    run = vcs._run
+    run = vcs_cmd.run_vcs
     secret = assignment_secret()
     clock = Mock(return_value=datetime.now(UTC))
     monkeypatch.setattr("app.worker.execution.executor.utcnow", clock)
@@ -559,7 +559,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
             _git("commit", "-m", "implement", cwd=cwd)
             self.original = _git("rev-parse", "HEAD", cwd=cwd)
             first = await asyncio.to_thread(subprocess.run, ["git", "push", "origin", "flow/issue-8"], cwd=cwd,
-                env=vcs._vcs_environment() | git_credential_environment(context.github), capture_output=True, text=True)
+                env=vcs_cmd.vcs_environment() | git_credential_environment(context.github), capture_output=True, text=True)
             assert first.returncode and "expired" in first.stderr
             (cwd / "README.md").write_text("unfinished changes\n")
             return models.CodingExecutionResult("session-1", first.stderr, first.returncode)
@@ -571,7 +571,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
             _git("commit", "-am", "finish after renewal", "--amend", cwd=cwd)
             self.resumed.append((session_id, prompt))
             await asyncio.to_thread(subprocess.run, ["git", "push", "origin", "flow/issue-8"], cwd=cwd,
-                env=vcs._vcs_environment() | git_credential_environment(context.github), capture_output=True, check=True)
+                env=vcs_cmd.vcs_environment() | git_credential_environment(context.github), capture_output=True, check=True)
             return await self.finish(context)
 
     class Caller:
@@ -580,7 +580,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
             deliveries.append(vcs_outcome)
             return PreparedDelivery(head_sha=vcs_outcome.commit_sha, delivery_version=1)
 
-    monkeypatch.setattr(vcs, "_run", offline)
+    monkeypatch.setattr(vcs_cmd, "run_vcs", offline)
     journal, pool = await assigned_workspace(root)
     init = execution_rpc.WorkspaceInitTask(flow_id=journal.flow_id, attempt_id=1, repo="owner/repo",
                              base_branch="main")

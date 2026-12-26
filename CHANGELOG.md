@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Worker 将 `workspace/vcs.py` 单向拆分为 `vcs_cmd.py`、`checkout.py` 与 `vcs.py`，消除跨模块私有导入与孤立裸仓配置漂移，统一 `vcs_stdout`/`jj_log` 与 `shield_join` 不可中断收尾，精简工作区供给/准备、技能回收、文件传输策略常量与自更新校验（复用 `releases.fetch_github_json`），并将 `write_images()` 迁入 `agents/base.py`；对外功能、协议、SQLite v11 表结构与全部安全防线保持不变。
+
 - Worker 拆分传输客户端、共享连接就绪态与按需挂载的工作区回调，消除事件循环、文件工具、Job 查找和派单占用检查中按 Flow 数量线性读库与全量日志解码，并收口执行生命周期状态机、编码单循环与本地清单归属；对外协议与 SQLite v11 表结构保持不变。
 
 - Worker 统一 CLI 进程清理与会话历史读取。模型目录查询保留总时限，强杀后等待超时只记录警告，避免覆盖原始失败或取消。

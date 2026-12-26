@@ -22,6 +22,7 @@ from app.contracts.protocol.workspace import ProvisionError
 from app.domain.branches import validate_base_branch
 from app.domain.models import PushCapability, WorkspaceBinding, WorkspaceDiff, WorkspaceInventory
 from app.worker.config import DEFAULT_WORKSPACE_BUDGET_BYTES
+from app.worker.errors import VcsVerificationError
 from app.worker.state.database import (
     WORKER_ID,
     KeyValue,
@@ -38,19 +39,18 @@ from app.worker.state.inventory import (
     validate_repository,
 )
 from app.worker.workspace import artifacts
-from app.worker.workspace.filesystem import DirectoryChanged, filesystem_operation, open_directory
-from app.worker.workspace.git_identity import configure_git_identity
-from app.worker.workspace.skill import SkillService
-from app.worker.workspace.vcs import (
-    VcsVerificationError,
+from app.worker.workspace.checkout import (
     clean_repository,
     ensure_seed,
     ignored_files,
     prepare_checkout,
     require_copy_seed,
-    require_repository,
     verify_checkout,
 )
+from app.worker.workspace.filesystem import DirectoryChanged, filesystem_operation, open_directory
+from app.worker.workspace.git_identity import configure_git_identity
+from app.worker.workspace.skill import SkillService
+from app.worker.workspace.vcs_cmd import require_repository
 from app.worker.workspace.workspace_diff import workspace_diff
 
 
@@ -158,9 +158,17 @@ class RepositoryWorkspaces:
             raise VcsVerificationError("workspace", "workspace directory identity changed")
         return identity
 
-    def initialize(self) -> None:
-        """Create the default workspace once, or reopen the registered directory."""
-        inference, _ = self._load()
+    def _create_directory(self, relative: Path, *, exists_message: str) -> tuple[int, int]:
+        path = self._managed(relative)
+        if path.exists():
+            raise VcsVerificationError("workspace", exists_message)
+        path.mkdir(parents=True, mode=0o700)
+        sync_directory(path.parent)
+        self._opened_directories.pop(path, None)
+        return self._directory_identity(path)
+
+    def _initialize(self) -> dict[str, Workspace]:
+        inference, workspaces = self._load()
         if inference is None:
             directory = self._managed(Path("inference"))
             if directory.exists() and any(directory.iterdir()):
@@ -176,15 +184,17 @@ class RepositoryWorkspaces:
             name, registered = inference
             if registered:
                 self._directory(inference)
-                return
+                return workspaces
         # An interruption after mkdir but before recording identity cannot authorize adoption.
-        path = self._managed(Path("inference", name))
-        if path.exists():
-            raise VcsVerificationError("workspace", "inference initialization requires recovery")
-        path.mkdir(parents=True, mode=0o700)
-        sync_directory(path.parent)
-        identity = self._directory_identity(path)
+        identity = self._create_directory(
+            Path("inference", name), exists_message="inference initialization requires recovery",
+        )
         KeyValue(self.root, INFERENCE).set(json.dumps({"workspace": name, "directory_identity": identity}))
+        return workspaces
+
+    def initialize(self) -> None:
+        """Create the default workspace once, or reopen the registered directory."""
+        self._initialize()
 
     @property
     def inference_path(self) -> Path:
@@ -225,14 +235,18 @@ class RepositoryWorkspaces:
         if workspace.directory_identity is not None:
             self._directory(workspace)
             return workspace
-        path = self._managed(Path(workspace.relative_path))
-        if path.exists():
-            raise VcsVerificationError("workspace", "unregistered workspace unexpectedly exists")
-        path.mkdir(parents=True, mode=0o700)
-        self._opened_directories.pop(path, None)
-        identity = self._directory_identity(path)
-        sync_directory(path.parent)
+        identity = self._create_directory(
+            Path(workspace.relative_path), exists_message="unregistered workspace unexpectedly exists",
+        )
         return workspace.model_copy(update={"directory_identity": identity})
+
+    def _materialize_provisioned(self, workspace: Workspace) -> Workspace:
+        try:
+            return self._materialize(workspace)
+        except VcsVerificationError as error:
+            raise RepositoryProvisionError(ProvisionError.WORKSPACE_CONFLICT, str(error)) from error
+        except OSError as error:
+            raise RepositoryProvisionError(ProvisionError.FILESYSTEM_ERROR, "workspace creation failed") from error
 
     async def provision(self, repository: str, *, target_count: int | None = None) -> None:
         """Register empty concrete directories up to this repository's configured quota."""
@@ -240,8 +254,7 @@ class RepositoryWorkspaces:
             owner, name = validate_repository(repository)
         except VcsVerificationError as error:
             raise RepositoryProvisionError(ProvisionError.INVALID_REPOSITORY, str(error)) from error
-        self.initialize()
-        _, workspaces = self._load()
+        workspaces = self._initialize()
         # Shared root/manifest failures remain fatal. Only this repository's operations
         # below may become an ordinary capacity result on the shared connection.
         self._managed(Path("workspaces"))
@@ -260,31 +273,28 @@ class RepositoryWorkspaces:
         # The target is absolute so a retried request cannot spend capacity twice.
         target = self.limit if target_count is None else min(target_count, self.limit)
         remaining = target - sum(w.registered for w in registered)
-        for index in range(max(len(registered), target)):
-            if index == len(registered):
-                workspace_id = uuid4().hex
-                workspace = Workspace(
-                    workspace=workspace_id, repository=repository, generation=1,
-                    relative_path=str(Path("workspaces", owner, name, workspace_id)),
-                    kind="worktree" if any(w.kind == "copy" for w in registered) else "copy",
-                )
-                registered.append(workspace)
-                self._save(workspace)
-            else:
-                workspace = registered[index]
+        for workspace in registered:
             if workspace.flow_id is not None:
                 continue
-            if not workspace.registered:
-                if remaining <= 0:
-                    continue
-                remaining -= 1
-            try:
-                workspace = self._materialize(workspace)
-            except VcsVerificationError as error:
-                raise RepositoryProvisionError(ProvisionError.WORKSPACE_CONFLICT, str(error)) from error
-            except OSError as error:
-                raise RepositoryProvisionError(ProvisionError.FILESYSTEM_ERROR, "workspace creation failed") from error
+            if workspace.directory_identity is not None:
+                self._materialize_provisioned(workspace)
+                continue
+            if remaining <= 0:
+                continue
+            remaining -= 1
+            self._save(self._materialize_provisioned(workspace))
+
+        has_copy = any(w.kind == "copy" for w in registered)
+        for _ in range(max(0, remaining)):
+            workspace_id = uuid4().hex
+            workspace = Workspace(
+                workspace=workspace_id, repository=repository, generation=1,
+                relative_path=str(Path("workspaces", owner, name, workspace_id)),
+                kind="worktree" if has_copy else "copy",
+            )
+            has_copy = True
             self._save(workspace)
+            self._save(self._materialize_provisioned(workspace))
 
     def registered_paths(self) -> Iterator[Path]:
         """Yield verified inference and repository directories for snapshot retention."""
@@ -318,13 +328,20 @@ class RepositoryWorkspaces:
             raise WorkspaceOwnershipError("workspace", "workspace ownership or allocation generation mismatch")
         return workspace
 
-    def _ready(self, binding: WorkspaceBinding) -> tuple[Workspace, Path]:
-        workspace = self._owned(binding)
+    def _ready_workspace(self, workspace: Workspace) -> tuple[Workspace, Path]:
         if workspace.preparing or workspace.revision is None or workspace.release_job_id is not None:
             raise VcsVerificationError("workspace", "workspace is not ready")
         path = self._directory(workspace)
         require_repository(path)
         return workspace, path
+
+    def _ready(self, binding: WorkspaceBinding) -> tuple[Workspace, Path]:
+        return self._ready_workspace(self._owned(binding))
+
+    def _checkout(self, binding: WorkspaceBinding, workspace: Workspace) -> WorkspaceCheckout:
+        ready, _ = self._ready_workspace(workspace)
+        assert ready.revision is not None
+        return WorkspaceCheckout(self, binding, ready.revision, ready.target_ref)
 
     async def _copy_seed(self, binding: WorkspaceBinding, seed: Path, path: Path) -> None:
         """Rollback covers only an interrupted first copy, never a failed alignment."""
@@ -408,9 +425,7 @@ class RepositoryWorkspaces:
 
     def get(self, binding: WorkspaceBinding) -> WorkspaceCheckout:
         """Read an exact, ready binding without initializing or repairing it."""
-        workspace, _ = self._ready(binding)
-        assert workspace.revision is not None
-        return WorkspaceCheckout(self, binding, workspace.revision, workspace.target_ref)
+        return self._checkout(binding, self._owned(binding))
 
     async def prepare(
         self, binding: WorkspaceBinding, *, current_target: Callable[[], WorkspaceBinding],
@@ -438,7 +453,7 @@ class RepositoryWorkspaces:
             if same and workspace.revision is not None:
                 verify_checkout(workspace.revision, base_sha, stage="workspace")
                 if not workspace.preparing:
-                    return self.get(binding)
+                    return self._checkout(binding, workspace)
                 require_repository(self._directory(workspace))
             else:
                 # Pre-marker records cannot prove the checkout was never handed out.
@@ -477,13 +492,16 @@ class RepositoryWorkspaces:
         async with skills.acquire() as checkout, lock:
             authorize()
             workspace = self._owned(binding)
-            path = self._directory(workspace)
             if not workspace.preparing:
-                return self.get(binding)
+                return self._checkout(binding, workspace)
+            path = self._directory(workspace)
             require_repository(path)
+            if workspace.revision is None or workspace.release_job_id is not None:
+                raise VcsVerificationError("workspace", "workspace is not ready")
             skills.install_always_on(binding.workspace, path, checkout)
-            self._save(workspace.model_copy(update={"preparing": False}))
-            return self.get(binding)
+            ready = workspace.model_copy(update={"preparing": False})
+            self._save(ready)
+            return WorkspaceCheckout(self, binding, workspace.revision, ready.target_ref)
 
     def _begin_preparation(self, target: WorkspaceBinding) -> Workspace:
         """Transfer the binding atomically before touching the repository directory."""

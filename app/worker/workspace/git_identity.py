@@ -3,8 +3,9 @@
 import os
 from pathlib import Path
 
+from app.worker.errors import VcsVerificationError
+from app.worker.workspace import vcs_cmd
 from app.worker.workspace.credentials import inherited_agent_environment
-from app.worker.workspace.vcs import VcsVerificationError, _run
 
 _HOOK = '''#!/bin/sh
 set -e
@@ -35,8 +36,10 @@ async def disables_amp_coauthor(path: Path) -> bool:
     """Read the initialized worktree's policy without inheriting a parent repository."""
     if not (path / ".git").exists():
         return False
-    code, value, _ = await _run("git", "config", "--worktree", "--bool", "--get",
-                                "flowtool.ampCoauthor", cwd=path, stage="identity")
+    code, value, _ = await vcs_cmd.run_vcs(
+        "git", "config", "--worktree", "--bool", "--get",
+        "flowtool.ampCoauthor", cwd=path, stage="identity",
+    )
     if code not in (0, 1):
         raise VcsVerificationError("identity", "cannot read workspace Amp coauthor policy")
     return value.strip() == "false"
@@ -53,8 +56,9 @@ async def configure_git_identity(path: Path, bot_login: str, bot_user_id: int) -
     environment = inherited_agent_environment(os.environ)
 
     async def git(*args: str) -> str:
-        code, stdout, _ = await _run("git", *args, cwd=path, stage="identity",
-                                     environment=environment)
+        code, stdout, _ = await vcs_cmd.run_vcs(
+            "git", *args, cwd=path, stage="identity", environment=environment,
+        )
         if code == 1 and args[0] == "config" and "--get" in args:
             return ""
         if code:
