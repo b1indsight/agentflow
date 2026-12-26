@@ -110,7 +110,7 @@ def test_available_capacity_beats_poll_order(store, service, first):
 @pytest.mark.parametrize("valid", [True, False])
 async def test_wire_assessment_before_workspace_binding(store, remote_flow, monkeypatch, valid):
     flow, server, github, worker, _ = remote_flow
-    monkeypatch.setattr("app.worker.transport.state.sample", lambda root: machine(12))
+    monkeypatch.setattr("app.worker.transport.workspace.sample", lambda root: machine(12))
     model = StubInference(
         '{"tier":"small","hard_constraints":{},"evidence":[]}' if valid else '{"tier":"invalid"}'
     )

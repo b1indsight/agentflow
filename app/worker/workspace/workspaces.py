@@ -23,18 +23,18 @@ from app.domain.branches import validate_base_branch
 from app.domain.models import PushCapability, WorkspaceBinding, WorkspaceDiff, WorkspaceInventory
 from app.worker.config import DEFAULT_WORKSPACE_BUDGET_BYTES
 from app.worker.state.database import (
-    INFERENCE,
-    POOL_ROOT,
-    SLOTS,
     WORKER_ID,
     KeyValue,
-    read_inventory,
     sync_directory,
     transaction,
 )
 from app.worker.state.inventory import (
+    INFERENCE,
+    POOL_ROOT,
+    SLOTS,
     Workspace,
     WorkspaceOwnershipError,
+    read_inventory,
     validate_repository,
 )
 from app.worker.workspace import artifacts
@@ -144,7 +144,7 @@ class RepositoryWorkspaces:
                 if locations.exists() and any(locations.iterdir()):
                     raise VcsVerificationError("workspace", "workspace manifest missing; refusing adoption")
             return None, {}
-        return read_inventory(rows, owner)
+        return read_inventory(rows, owner[0] if owner is not None else None)
 
     def _save(self, *workspaces: Workspace) -> None:
         with transaction(self.root, write=True) as db:

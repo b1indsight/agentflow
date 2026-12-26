@@ -250,7 +250,7 @@ async def test_selected_agent_usage_failure_preserves_coding_result(tmp_path, in
     monkeypatch.setattr(selected, "read_usage", sample)
     executor = WorkerExecutor(RecordingAgent(), workspaces=pool, allowed_agents={"amp": selected})
     result = execution_rpc.CodingResult(session_id="session-1", last_message="done", exit_code=0)
-    monkeypatch.setattr(executor, "_code", AsyncMock(return_value=result))
+    monkeypatch.setattr(executor, "_run_coding_turns", AsyncMock(return_value=result))
     context = ExecutionContext(journal)
     assert await executor.execute(journal.assignment.task, assignment_secret(), context=context, tool_caller=RecordingToolCaller()) is result
     sample.assert_called_once_with("session-1")

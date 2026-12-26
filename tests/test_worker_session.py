@@ -248,8 +248,16 @@ async def test_owner_reuses_tool_future_and_matches_original_item(tmp_path: Path
 
 
 async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path: Path) -> None:
-    # A disconnected stop observer cannot abandon the join or accept a late result during it.
-    state = ExecutionState(tmp_path, 3)
+    # A disconnected stop observer cannot abandon the join or accept a late result during it,
+    # and workspace admission rejects competing work until stop completes and persists its receipt.
+    from app.worker.runtime import WorkerRuntime
+    from tests.worker_fixtures import worker_settings
+
+    runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="worker"))
+    runtime.initialize()
+    await runtime.workspaces.provision("owner/repo", target_count=1)
+    slot = next(item for item in runtime.workspaces.inventory() if item.repository == "owner/repo")
+
     executor = Mock(spec=WorkerExecutor)
     entered, joining, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
@@ -262,16 +270,27 @@ async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path
             await release.wait()
 
     executor.execute.side_effect = execute
+    state = ExecutionState(tmp_path, 3)
     owner = WorkerExecution(worker_id="worker", executor=executor, state=state)
-    owner.receive(assignment_args())
+    runtime.executions[3] = owner
+    owner.receive(assignment_args(workspace=slot.workspace, generation=slot.generation))
     owner.start()
     await asyncio.wait_for(entered.wait(), 1)
     fence = StopFence(request_id="stop", flow_id=3, job_id=5, assignment_token="assignment-1")
+    competing = assignment_args(
+        job_id=6, flow_id=4, assignment_token="assignment-2",
+        workspace=slot.workspace, generation=slot.generation + 1,
+        task=execution_rpc.WorkspaceInitTask(
+            flow_id=4, attempt_id=1, repo="owner/repo", base_branch="main", base_sha=None,
+        ),
+    )
     observer = asyncio.create_task(owner.stop(fence))
     try:
         await asyncio.wait_for(joining.wait(), 1)
         record = state.load()
-        assert record is not None and record.stopped is None and owner.may_modify_workspace(record)
+        assert record is not None and record.stopped is None
+        with pytest.raises(WorkerProtocolError, match="workspace has another live or unknown execution"):
+            runtime.receive(competing)
         observer.cancel()
         with pytest.raises(asyncio.CancelledError):
             await observer
@@ -287,7 +306,9 @@ async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path
         assert await owner.stop(fence) is receipt
         executor.execute.assert_awaited_once()
         record = state.load()
-        assert record is not None and record.stopped == receipt and not owner.may_modify_workspace(record)
+        assert record is not None and record.stopped == receipt
+        admitted, _ = runtime.receive(competing)
+        assert admitted.state.flow_id == 4
         restarted = WorkerExecution(
             worker_id="worker", executor=executor, state=ExecutionState(tmp_path, 3)
         )
@@ -305,3 +326,27 @@ async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path
     shutting_down = WorkerExecution(worker_id="worker", executor=executor, state=other)
     await shutting_down.shutdown()
     assert shutting_down.result_for_registration() is None
+
+
+async def test_reject_recovery_without_active_run_does_not_fence_next_execution(tmp_path):
+    # Regression guard: binding cancel_requested to _ActiveRun prevents stale flags from masking
+    # a subsequent assignment's terminal result after an unlaunched delivery was rejected.
+    from unittest.mock import AsyncMock
+
+    state = ExecutionState(tmp_path, 7)
+    executor = Mock()
+    executor.execute = AsyncMock(
+        return_value=execution_rpc.CodingResult(session_id="s2", last_message="ok", exit_code=0),
+    )
+    owner = WorkerExecution(worker_id="worker", executor=executor, state=state)
+    first = assignment_args(job_id=10, flow_id=7, assignment_token="tok-1")
+    owner.receive(first)
+    await owner.reject_recovery(10)
+
+    second = assignment_args(job_id=11, flow_id=7, assignment_token="tok-2")
+    owner.receive(second)
+    owner.start()
+    assert owner._run is not None
+    await owner._run.task
+    terminal = owner.result_for_registration()
+    assert terminal is not None and terminal.job_id == 11 and terminal.assignment_token == "tok-2"

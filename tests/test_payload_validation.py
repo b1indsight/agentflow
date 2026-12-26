@@ -88,7 +88,7 @@ async def test_bad_assignment_rejects_every_sibling_without_recording_then_conti
             assert isinstance((await connection.receive_message()).payload[0], Started)
             terminal = await connection.receive_message()
             assert terminal.payload[0].result.exit_code == 0
-            assert runtime._connected
+            assert runtime.connected
     finally:
         await execution.shutdown()
 
@@ -154,9 +154,9 @@ async def test_tool_failure_retires_original_waiter_before_critical_recovery(tmp
             if kind == "critical_batch":
                 with pytest.raises(WorkerProtocolError, match="recovery required"):
                     await running
-                assert not runtime._connected
+                assert not runtime.connected
             else:
-                assert not running.done() and runtime._connected
+                assert not running.done() and runtime.connected
             # Closing communication cannot cancel execution or acknowledge its persistent evidence.
             assert execution.lease() is not None
             assert state.load().state == "started" and not state.load().acknowledged
