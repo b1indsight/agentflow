@@ -78,9 +78,9 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [Worker 配置](../../app/worker/config.py)默认允许原生工具执行。[运行时](../../app/worker/runtime.py)在授权开启时检查控制端凭据，并将授权值传给各适配器。显式关闭后，Worker 不上报原生推理能力，编码工具也会拒绝执行。控制端[内嵌的 Bub](../../app/worker/local_inference.py)始终关闭原生执行，只提供无工具推理。
 
-启动检查和编码工具的环境过滤共用[变量分类规则](../../app/worker/workspace/credentials.py)。分类时忽略大小写，逐个检查原始变量，避免大小写不同的同名空值掩盖凭据。编码工具只继承允许传入的变量，保留原名和原值，再按本轮任务注入专用凭据。
+启动检查和编码工具的环境过滤共用[变量分类规则](../../app/worker/workspace/credentials.py)。分类时忽略大小写，逐个检查原始变量，避免大小写不同的同名空值掩盖凭据。编码工具只继承允许传入的变量，保留原名和原值，再按本轮任务注入专用凭据；任务输入图片在[编码 Agent 基础模块](../../app/worker/agents/base.py)中按调用落盘，与工作区凭据解耦。
 
-工作端上报的是具体[工作区库存](../../app/worker/workspace/workspaces.py)。控制端在[领取事务](../../app/persistence/assignments.py)中保存 worker 身份、位置和该次绑定的代次。后续修订由原位置继续，另一项 Flow 则可以用同机其他位置。代次用于区分同一路径先后两位使用者：旧任务迟到的结果不能仅因目录名相同就被接纳。
+工作端上报的是具体[工作区库存](../../app/worker/workspace/workspaces.py)。控制端在[领取事务](../../app/persistence/assignments.py)中保存 worker 身份、位置和该次绑定的代次。后续修订由原位置继续，另一项 Flow 则可以用同机其他位置。代次用于区分同一路径先后两位使用者：旧任务迟到的结果不能仅因目录名相同就被接纳。工作区底层 VCS 子进程与共享孤立裸仓归口至[VCS 命令层](../../app/worker/workspace/vcs_cmd.py)，种子刷新、清洁、对齐与检出归口至[检出模块](../../app/worker/workspace/checkout.py)，上下文快照、推送结果校验与本地合并冲突探测由[VCS 核验模块](../../app/worker/workspace/vcs.py)负责（共置 `jj + git` 仓库同远端分支在单次 `verify_pushed_outcome` 内只执行一次 `git ls-remote`）。
 
 [执行器](../../app/worker/execution/executor.py)通过同一个[编码接口](../../app/worker/agents/base.py)启动或恢复 Codex、Amp、Agy。新会话使用本次任务指定的编码设置，恢复已有会话不会把后来的全局默认设置强加给它。
 
@@ -148,7 +148,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 [CLI 驱动](../../app/worker/agents/base.py)在本次执行的临时目录安装 GitHub 凭据，汇总需脱敏的值。模型目录与编码执行共用[子进程管理](../../app/worker/agents/cli_process.py)。目录命令丢弃 stderr，stdout 上限为 4 MiB，总时限为 15 秒。正常退出也会清理进程组。Amp 驱动从初始化事件识别新线程，取消时尝试归档。普通进程失败只补归档临时新线程，续跑始终保留原线程。
 
-[WorkerRuntime](../../app/worker/runtime.py) 作为装配根与执行/能力注册表复用一个执行器，负责环境校验、根锁与回调装配，并单向委托[传输客户端](../../app/worker/transport/client.py)管理 `Gateway`、WebSocket 重连、单源连接就绪态（[transport/framing.py](../../app/worker/transport/framing.py)）与出站服务端 RPC；工作区供给、技能同步与按值传入活跃执行 ID 的资源上报由仅在 `execute=True` 时挂载的[工作区回调](../../app/worker/transport/workspace.py)负责，采样调度留在会话状态层。[WorkerExecution](../../app/worker/execution/lifecycle.py) 持有本 Flow 的活跃运行对象（含运行期取消栅栏）、合并停止状态、工具请求队列和 [ExecutionState](../../app/worker/state/execution.py)。每次新分配建立独立上下文，记录首个会话 ID 和用量，断线重连继续使用。推送凭据的脱敏范围随异步任务进入和退出；运行时与执行器的不可中断停机清理共用[异步收尾原语](../../app/worker/async_utils.py)。
+[WorkerRuntime](../../app/worker/runtime.py) 作为装配根与执行/能力注册表复用一个执行器，负责环境校验、根锁与回调装配，并单向委托[传输客户端](../../app/worker/transport/client.py)管理 `Gateway`、WebSocket 重连、单源连接就绪态（[transport/framing.py](../../app/worker/transport/framing.py)）与出站服务端 RPC；工作区供给、技能同步与按值传入活跃执行 ID 的资源上报由仅在 `execute=True` 时挂载的[工作区回调](../../app/worker/transport/workspace.py)负责，采样调度留在会话状态层。[WorkerExecution](../../app/worker/execution/lifecycle.py) 持有本 Flow 的活跃运行对象（含运行期取消栅栏）、合并停止状态、工具请求队列和 [ExecutionState](../../app/worker/state/execution.py)。每次新分配建立独立上下文，记录首个会话 ID 和用量，断线重连继续使用。推送凭据的脱敏范围随异步任务进入和退出；运行时、执行器、文件系统线程与 VCS 进程组的不可中断停机清理共用[异步收尾原语](../../app/worker/async_utils.py)。自更新模块[self_update.py](../../app/worker/self_update.py) 复用[releases.py](../../app/releases.py) 的固定仓库标识与有界 2 MiB GitHub JSON 拉取辅助。
 
 ### Worker 重连后，谁决定如何接回执行？
 

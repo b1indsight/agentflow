@@ -133,7 +133,7 @@ _SERVER_ONLY = {"app.controler", "app.worker", "app.persistence", "app.telemetry
     ("worker/state", {"app.worker.workspace", "app.worker.agents", "app.worker.execution",
                       "app.worker.transport", "fastapi"}),
     ("worker/workspace", {"app.worker.agents", "app.worker.execution", "app.worker.transport",
-                          "fastapi"}),
+                          "app.contracts.input_images", "fastapi"}),
     ("worker/agents", {"app.communication", "anyio", "app.worker.execution", "app.worker.transport", "fastapi"}),
     *((backend.removeprefix("app.").replace(".", "/"), {"fastapi"} | (_CODING_BACKENDS - {backend}))
       for backend in sorted(_CODING_BACKENDS)),

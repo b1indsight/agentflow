@@ -24,14 +24,12 @@ from app.worker.agents.base import (
     execution_access,
     mcp_endpoint,
     redact_execution_result,
+    write_images,
 )
 from app.worker.agents.cli_process import ProcessResult, run_cli_process
 from app.worker.agents.model_catalog import CatalogUnavailable, read_catalog_output
 from app.worker.transfer import WorkerFileService, resolve_session_file
-from app.worker.workspace.credentials import (
-    agent_environment,
-    write_images,
-)
+from app.worker.workspace.credentials import agent_environment
 
 
 def _restricted_agy_settings(access: ExecutionAccess) -> dict[str, JsonValue]:

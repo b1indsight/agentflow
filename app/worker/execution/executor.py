@@ -53,6 +53,7 @@ from app.worker.execution.prompts import (
 )
 from app.worker.state.execution import ExecutionState
 from app.worker.state.record import AgentInvocationRecord
+from app.worker.workspace.checkout import require_idle_repository
 from app.worker.workspace.credentials import push_redactions, require_gh
 from app.worker.workspace.skill import SkillService
 from app.worker.workspace.vcs import (
@@ -62,7 +63,6 @@ from app.worker.workspace.vcs import (
     local_commit,
     prepare_pr_context,
     prepare_vcs_context,
-    require_idle_repository,
     verify_revision_outcome,
     verify_vcs_outcome,
 )

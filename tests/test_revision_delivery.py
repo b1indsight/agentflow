@@ -28,7 +28,7 @@ from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.worker.execution.executor import ExecutionContext, WorkerExecutor
 from app.worker.state.execution import ExecutionState
-from app.worker.workspace import vcs
+from app.worker.workspace import checkout, vcs
 from app.worker.workspace.vcs import (
     VcsVerificationError,
     local_commit,
@@ -369,7 +369,7 @@ async def test_jj_baseline_path_transitions_preserve_retained_leaves(
     await _jj("git", "init", "--colocate", cwd=revision_collaborator, env=env)
     with (pytest.raises(VcsVerificationError, match="overwrite retained cache")
           if retained else nullcontext()):
-        await vcs.align_repository(repo, revision_collaborator, baseline)
+        await checkout.align_repository(repo, revision_collaborator, baseline)
     if retained:
         assert await local_commit(repo) == before
         assert (path / "nested/tracked").read_text() == "old tracked contents"
@@ -381,7 +381,7 @@ async def test_jj_baseline_path_transitions_preserve_retained_leaves(
         updated = path / "nested/tracked" if target_kind == "directory" else path
         assert updated.read_text() == "new tracked contents"
     assert (repo / "unrelated-cache/keep").read_text() == "unrelated cache must survive"
-    await vcs.require_idle_repository(repo)
+    await checkout.require_idle_repository(repo)
 
 
 async def test_answer_does_not_synchronize_external_updates(

@@ -25,7 +25,7 @@ from app.worker.permissions import FULL_ACCESS
 from app.worker.runtime import WorkerRootLock, WorkerRuntime
 from app.worker.state.database import KeyValue
 from app.worker.workspace.credentials import environment_scope
-from app.worker.workspace.vcs import _run
+from app.worker.workspace.vcs_cmd import run_vcs
 from tests.async_helpers import managed_tasks
 from tests.fakes import QueueConnection, QueueSocket, ScriptedConnection, StubExecutor
 from tests.test_remote_e2e import remote_connection
@@ -418,7 +418,7 @@ async def test_runtime_keeps_root_locked_until_owned_process_cleanup_finishes(tm
               "Path(sys.argv[1]).write_text(str(os.getpid())+' '+str(child.pid)); time.sleep(60)")
 
     async def execute(_task, _secret, _tool_caller):
-        process = asyncio.create_task(_run(sys.executable, "-c", script, str(ready)))
+        process = asyncio.create_task(run_vcs(sys.executable, "-c", script, str(ready)))
         try:
             await asyncio.shield(process)
         finally:

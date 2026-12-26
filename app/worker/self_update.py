@@ -24,11 +24,9 @@ from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
 
-import httpx
-
 from app import releases
 
-_SOURCE = "https://github.com/b1indsight/agentflow"
+_SOURCE = f"https://github.com/{releases.REPOSITORY}"
 
 
 class UpdateError(RuntimeError):
@@ -67,11 +65,13 @@ def installation_lock(*, updating: bool) -> Iterator[int]:
         os.close(descriptor)
 
 
-def _owned(path: Path, prefix: Path) -> None:
+def _owned(path: Path, prefix: Path, *, verified: set[Path] | None = None) -> None:
     """Reject paths outside the environment, symlinks and unsupported write ownership."""
     if not path.is_relative_to(prefix):
         raise UpdateError("package files are outside the current virtual environment")
     for item in (path, *path.parents):
+        if verified is not None and item in verified:
+            break
         details = item.lstat()
         if (
             stat.S_ISLNK(details.st_mode)
@@ -82,28 +82,27 @@ def _owned(path: Path, prefix: Path) -> None:
             raise UpdateError(
                 "installation must be writable, user-owned and not group/world-writable"
             )
+        if verified is not None and stat.S_ISDIR(details.st_mode):
+            verified.add(item)
         if item == prefix:
             break
 
 
-def installed_package() -> InstalledPackage:
-    """Read verified local package provenance, ownership, import locations and RECORD.
-
-    This intentionally supports one installation contract, with no source-update path or
-    installer fallback. RECORD detects local modifications, not malicious metadata from
-    the installation owner; the existing environment and its metadata must be trusted.
-    """
-    prefix = Path(sys.prefix).resolve()
+def _distribution(prefix: Path, verified: set[Path]) -> tuple[Path, metadata.Distribution]:
     if sys.prefix == sys.base_prefix or not Path(sys.executable).is_relative_to(prefix):
         raise UpdateError("update requires the existing virtual environment's Python")
-    _owned(prefix, prefix)
+    _owned(prefix, prefix, verified=verified)
     site = Path(sysconfig.get_path("purelib"))
-    _owned(site, prefix)
+    _owned(site, prefix, verified=verified)
     distribution = metadata.distribution("agentflow")
     if Path(str(distribution.locate_file(""))).resolve() != site.resolve():
         raise UpdateError("agentflow metadata is not in this interpreter's site-packages")
     if (distribution.read_text("INSTALLER") or "").strip() != "uv":
         raise UpdateError("only uv-owned installations are supported")
+    return site, distribution
+
+
+def _read_provenance(distribution: metadata.Distribution) -> str:
     provenance = json.loads(distribution.read_text("direct_url.json") or "null")
     if not isinstance(provenance, dict):
         raise UpdateError("missing PEP 610 Git provenance")
@@ -119,13 +118,19 @@ def installed_package() -> InstalledPackage:
         raise UpdateError(
             "expected fixed-repository Git provenance with an immutable full commit_id"
         )
+    return vcs["commit_id"]
+
+
+def _verify_record(
+    distribution: metadata.Distribution, prefix: Path, site: Path, verified: set[Path],
+) -> set[Path]:
     files = distribution.files
     if not files:
         raise UpdateError("missing installed RECORD")
     recorded: set[Path] = set()
     for entry in files:
         path = Path(os.path.abspath(str(distribution.locate_file(entry))))
-        _owned(path, prefix)
+        _owned(path, prefix, verified=verified)
         recorded.add(path)
         if (
             entry.name == "RECORD" and entry.parent.name.endswith(".dist-info")
@@ -155,6 +160,12 @@ def installed_package() -> InstalledPackage:
         for path in (site / "app").rglob("*")
     ):
         raise UpdateError("unrecorded package files exist; refusing overwrite")
+    return recorded
+
+
+def _verify_imports_and_entrypoint(
+    distribution: metadata.Distribution, prefix: Path, site: Path, recorded: set[Path],
+) -> None:
     for name in ("app", "app.cli", "app.releases", "app.worker.cli", __name__):
         module = importlib.import_module(name)
         relative = "app/__init__.py" if name == "app" else name.replace(".", "/") + ".py"
@@ -171,26 +182,30 @@ def installed_package() -> InstalledPackage:
         raise UpdateError("unsupported agentflow console entry point")
     if entrypoint.read_text().partition("\n")[0] != f"#!{sys.executable}":
         raise UpdateError("agentflow entry point does not use this virtual environment's Python")
-    return InstalledPackage(sha=vcs["commit_id"], package_path=site / "app")
+
+
+def installed_package() -> InstalledPackage:
+    """Read verified local package provenance, ownership, import locations and RECORD.
+
+    This intentionally supports one installation contract, with no source-update path or
+    installer fallback. RECORD detects local modifications, not malicious metadata from
+    the installation owner; the existing environment and its metadata must be trusted.
+    """
+    prefix = Path(sys.prefix).resolve()
+    verified_dirs: set[Path] = set()
+    site, distribution = _distribution(prefix, verified_dirs)
+    sha = _read_provenance(distribution)
+    recorded = _verify_record(distribution, prefix, site, verified_dirs)
+    _verify_imports_and_entrypoint(distribution, prefix, site, recorded)
+    return InstalledPackage(sha=sha, package_path=site / "app")
 
 
 def _require_forward(current: str, target: str) -> None:
     """Use repositories.Repository.compare_commits' predicate without App credentials."""
     try:
-        with httpx.stream(
-            "GET",
-            f"https://api.github.com/repos/{releases.REPOSITORY}/compare/{current}...{target}?per_page=1",
-            headers={"Accept": "application/vnd.github+json", "User-Agent": "agentflow-updates"},
-            timeout=20,
-            follow_redirects=False,
-        ) as response:
-            response.raise_for_status()
-            body = bytearray()
-            for chunk in response.iter_bytes():
-                body.extend(chunk)
-                if len(body) > 2 * 1024 * 1024:
-                    raise UpdateError("Git ancestry response exceeds the size limit")
-        comparison = json.loads(body)
+        comparison = json.loads(
+            releases.fetch_github_json(f"compare/{current}...{target}?per_page=1")
+        )
         if (
             comparison.get("status") != "ahead"
             or comparison.get("base_commit", {}).get("sha") != current
@@ -200,7 +215,9 @@ def _require_forward(current: str, target: str) -> None:
             raise UpdateError(
                 "target is not a verified forward update; refusing downgrade/divergence"
             )
-    except (httpx.HTTPError, ValueError, AttributeError):
+    except releases.ReleaseError as error:
+        raise UpdateError(f"cannot verify forward Git ancestry: {error}") from None
+    except (ValueError, AttributeError):
         raise UpdateError("cannot verify forward Git ancestry") from None
 
 
