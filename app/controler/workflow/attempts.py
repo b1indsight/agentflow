@@ -115,17 +115,40 @@ class AttemptService:
             self._flows.set_title_job(flow.id, ask.id)
         return ask
 
-    def retry_ask(self, flow: Flow, failed_ask: Job) -> Job:
+    def retry_ask(
+        self,
+        flow: Flow,
+        failed_ask: Job,
+        *,
+        rejected_branch: str | None = None,
+        branch_conflict_retries: int = 0,
+        source_job_id: int | None = None,
+        source_key: str | None = None,
+    ) -> Job:
         """Retry a failed Ask preparation job while preserving the initialized workspace."""
         self.check_execution_binding(flow)
         task = self.load_ask_task(failed_ask, flow)
+        rejected = rejected_branch
+        if rejected is None and failed_ask.payload:
+            stored = failed_ask.payload.get("rejected_branch")
+            if isinstance(stored, str) and stored:
+                rejected = stored
+        if rejected is not None:
+            unavailable = list(dict.fromkeys([*task.input.unavailable_branches, rejected]))[-32:]
+            task = task.model_copy(update={
+                "input": task.input.model_copy(update={"unavailable_branches": unavailable}),
+            })
         details: dict[str, object] = {"ask": task.model_dump(mode="json")}
+        if branch_conflict_retries:
+            details["branch_conflict_retries"] = branch_conflict_retries
         if failed_ask.payload and "turn" in failed_ask.payload:
             details["turn"] = failed_ask.payload["turn"]
         saved_issue = (failed_ask.payload or {}).get("issue_content")
         if isinstance(saved_issue, str):
             details["issue_content"] = saved_issue
-        retry = self._jobs.enqueue_job(flow, JobKind.ASK, details)
+        retry = self._jobs.enqueue_job(
+            flow, JobKind.ASK, details, source_job_id=source_job_id, source_key=source_key,
+        )
         if task.input.need_naming:
             self._flows.set_title_job(flow.id, retry.id)
         return retry

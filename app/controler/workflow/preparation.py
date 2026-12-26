@@ -36,6 +36,14 @@ class AttemptTaskUnavailable(Exception):
     """A required workflow input is invalid and the worker task cannot run."""
 
 
+class BranchAlreadyExists(AttemptTaskUnavailable):
+    """The target branch already exists on the remote and must not be taken over."""
+
+    def __init__(self, branch: str) -> None:
+        self.branch = branch
+        super().__init__(f"Flow branch {branch!r} already exists on the remote; refusing to take it over")
+
+
 class PreparationReadFailure(Exception):
     def __init__(self, error: GitHubError) -> None:
         self.error = error
@@ -90,7 +98,7 @@ class PreparationReads:
             if error.kind is GitHubErrorKind.NOT_FOUND:
                 return
             raise PreparationReadFailure(error) from error
-        raise AttemptTaskUnavailable("Flow branch already exists on the remote; refusing to take it over")
+        raise BranchAlreadyExists(branch)
 
     async def task_content(self, job: Job, flow: Flow, repository: Repository) -> str:
         """Preserve direct input while Issue tasks continue to observe current Issue edits."""

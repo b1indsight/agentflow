@@ -168,6 +168,10 @@ async def test_mcp_create_flow_discovers_model_on_the_calling_connection(store, 
 
     async def expose_endpoint(task, cwd, *, context, **kwargs):
         if context is None or context.github is None:
+            if "<unavailable_branches>" in task:
+                return models.CodingExecutionResult(
+                    "ask-session", json.dumps({"title": "Add tests", "branch_slug": "feat/add-tests"}), 0,
+                )
             return await start(task, cwd, context=context, **kwargs)
         endpoints.put_nowait(context)
         await asyncio.Event().wait()
@@ -565,6 +569,37 @@ async def test_existing_remote_branch_is_not_taken_over(store, remote_flow):
     assert github.opened == agent.started == []
     assert sum(call["operation"] == "create_push_capability" for call in github.resource_calls) == 1
     assert _git("ls-remote", "origin", f"refs/heads/{branch}", cwd=seed) == before
+
+
+async def test_existing_remote_branch_feeds_back_and_recovers_automatically(store, remote_flow):
+    flow, server, _github, worker, agent = remote_flow
+    seed = worker.settings.worker_root / "repos/owner/repo"
+    taken = "feat/implement-task"
+    _git("branch", taken, cwd=seed)
+    _git("push", "origin", taken, cwd=seed)
+    before = _git("ls-remote", "origin", f"refs/heads/{taken}", cwd=seed)
+
+    ask_prompts: list[str] = []
+    original_start = agent.start
+
+    async def start(task, cwd, *, output_schema=None, context=None, **kwargs):
+        if context is None or context.github is None:
+            ask_prompts.append(task)
+            slug = "feat/implement-task-v2" if taken in task else taken
+            return models.CodingExecutionResult(
+                "ask-session", json.dumps({"title": "Implement task", "branch_slug": slug}), 0,
+            )
+        return await original_start(task, cwd, output_schema=output_schema, context=context, **kwargs)
+
+    agent.start = start
+    async with remote_connection(server, worker):
+        await wait_until(lambda: store.attempts.get_delivery(flow.id) is not None
+                         and store.attempts.get_delivery(flow.id).pr_number is not None)
+    assert len(ask_prompts) == 2
+    assert taken not in ask_prompts[0]
+    assert f"<unavailable_branches>\n{taken}\n</unavailable_branches>" in ask_prompts[1]
+    assert store.attempts.get_delivery(flow.id).branch == "feat/implement-task-v2"
+    assert _git("ls-remote", "origin", f"refs/heads/{taken}", cwd=seed) == before
 
 
 @pytest.fixture

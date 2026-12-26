@@ -77,3 +77,21 @@ def test_existing_branch_preparation_only_selects_local_candidates():
     result = apply_preparation(task, candidates, skills, {"skills": ["review"]}, "session")
     skills.link_selected.assert_called_once_with(["review"])
     assert result == PreparationOutput(session_id="session")
+
+
+def test_preparation_request_includes_unavailable_branches_feedback_only_when_naming():
+    naming = PreparationInput(
+        issue_number=None, task_content="Add cache", need_naming=True,
+        unavailable_branches=["feat/add-cache", "feat/cache-layer"],
+    )
+    request = preparation_request(naming, [])
+    assert request is not None
+    content = request.messages[0].content
+    assert "<unavailable_branches>\nfeat/add-cache\nfeat/cache-layer\n</unavailable_branches>" in content
+    assert "do not reuse them" in content
+
+    existing = PreparationInput(
+        issue_number=None, task_content="Add cache", need_naming=False,
+        unavailable_branches=["feat/add-cache"],
+    )
+    assert preparation_request(existing, []) is None

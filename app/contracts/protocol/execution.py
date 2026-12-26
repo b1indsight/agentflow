@@ -63,6 +63,7 @@ class PreparationInput(ProtocolModel):
     task_content: str
     images: list[InputImage] = Field(default_factory=list, exclude_if=lambda value: not value)
     need_naming: bool = True
+    unavailable_branches: list[str] = Field(default_factory=list, max_length=32, exclude_if=lambda value: not value)
 
 
 class AskTask(Task[PreparationInput]):
