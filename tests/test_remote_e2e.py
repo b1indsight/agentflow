@@ -103,7 +103,12 @@ def remote_flow(
                 if "title" in props:
                     payload["title"] = "Implement task"
                 if "branch_slug" in props:
-                    payload["branch_slug"] = "feat/implement-task"
+                    slug = "feat/implement-task"
+                    suffix = 2
+                    while isinstance(task, str) and f"\n{slug}\n" in task:
+                        slug = f"feat/implement-task-{suffix}"
+                        suffix += 1
+                    payload["branch_slug"] = slug
                 if "skills" in props:
                     payload["skills"] = []
                 return models.CodingExecutionResult("ask-session", json.dumps(payload), 0)
@@ -168,10 +173,6 @@ async def test_mcp_create_flow_discovers_model_on_the_calling_connection(store, 
 
     async def expose_endpoint(task, cwd, *, context, **kwargs):
         if context is None or context.github is None:
-            if "<unavailable_branches>" in task:
-                return models.CodingExecutionResult(
-                    "ask-session", json.dumps({"title": "Add tests", "branch_slug": "feat/add-tests"}), 0,
-                )
             return await start(task, cwd, context=context, **kwargs)
         endpoints.put_nowait(context)
         await asyncio.Event().wait()
@@ -559,6 +560,13 @@ async def test_existing_remote_branch_is_not_taken_over(store, remote_flow):
     _git("branch", branch, cwd=seed)
     _git("push", "origin", branch, cwd=seed)
     before = _git("ls-remote", "origin", f"refs/heads/{branch}", cwd=seed)
+
+    async def stubborn_ask(task, cwd, *, context=None, **kwargs):
+        return models.CodingExecutionResult(
+            "ask-session", json.dumps({"title": "Implement task", "branch_slug": branch}), 0,
+        )
+
+    agent.start = stubborn_ask
     async with remote_connection(server, worker):
         await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.BLOCKED)
     assert not any(j.kind is models.JobKind.CODING for j in store.jobs.list_jobs(flow.id))

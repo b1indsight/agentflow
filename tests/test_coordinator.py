@@ -101,7 +101,7 @@ def ask_receipt(title=None, branch_slug=None):
     return execution.AskResult(output=execution.PreparationOutput(title=title, branch_slug=branch_slug))
 
 
-async def finish_naming_and_claim(store, subject, initial, worker, token, epoch, *, branch="feat/implement-task"):
+async def finish_naming_and_claim(store, subject, initial, worker, token, epoch, *, branch=None):
     from tests.workspace_fixtures import report_settled
 
     flow = subject.flows.get_flow(initial.flow_id)
@@ -114,6 +114,10 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch,
     else:
         assert not task.input.need_naming
     assert store.assignments.start_assignment(ask.id, task.attempt_id, worker, "ask", epoch)
+    if branch is None:
+        branch = "feat/implement-task"
+        if any(o.id != flow.id for o in subject.attempts.branch_owners(flow.repo, branch)):
+            branch = f"feat/implement-task-{flow.id}"
     result = ask_receipt() if has_delivery else ask_receipt(title="Task title", branch_slug=branch)
     assert await apply_result(subject, ask, result) is JobState.DONE
     report_settled(store, ask.id, epoch=epoch)
