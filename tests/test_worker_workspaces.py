@@ -14,9 +14,12 @@ import pytest
 
 from app.contracts.console import CreateFlowRequest
 from app.domain.models import MAX_WORKSPACE_DIFF_BYTES, WorkspaceDiff, WorkspaceInventory
+from app.worker.errors import VcsVerificationError
 from app.worker.state.database import KeyValue
+from app.worker.workspace import checkout
+from app.worker.workspace.checkout import ensure_seed
+from app.worker.workspace.filesystem import filesystem_operation
 from app.worker.workspace.skill import SkillLinks, SkillService, version_key
-from app.worker.workspace.vcs import VcsVerificationError, ensure_seed
 from app.worker.workspace.workspace_diff import workspace_diff
 from app.worker.workspace.workspaces import (
     RepositoryWorkspaces,
@@ -201,7 +204,7 @@ async def test_reused_workspace_must_still_match_the_pinned_commit(tmp_path):
 
 @pytest.mark.parametrize("cold", [True, False])
 async def test_pinned_dependency_baseline_contains_both_changes_after_branch_moves(tmp_path, monkeypatch, cold):
-    from app.worker.workspace import vcs
+    from app.worker.workspace import vcs_cmd
 
     _, remote, seed, pool = seeded_pool(tmp_path, limit=1)
     publisher = tmp_path / "publisher"
@@ -214,13 +217,13 @@ async def test_pinned_dependency_baseline_contains_both_changes_after_branch_mov
     commit_and_push(publisher, "after admission")
     if cold:
         seed.rename(tmp_path / "unused")
-        run = vcs._run
+        run = vcs_cmd.run_vcs
 
         async def local_clone(*args, **kwargs):
             args = tuple(str(remote) if arg == "https://github.com/owner/repo.git" else arg for arg in args)
             return await run(*args, **kwargs)
 
-        monkeypatch.setattr(vcs, "_run", local_clone)
+        monkeypatch.setattr(vcs_cmd, "run_vcs", local_clone)
     await pool.provision("owner/repo")
     slot = next(s for s in pool.inventory() if s.repository == "owner/repo")
     binding = WorkspaceBinding(repository="owner/repo", flow_id=3, workspace=slot.workspace, generation=slot.generation)
@@ -532,7 +535,7 @@ async def test_interrupted_cleanup_retries_before_handing_out_the_new_generation
         raise OSError("temporary cleanup failure")
 
     with monkeypatch.context() as patch:
-        patch.setattr("app.worker.workspace.vcs.clean_repository", fail_cleanup)
+        patch.setattr("app.worker.workspace.checkout.clean_repository", fail_cleanup)
         with pytest.raises(OSError, match="temporary cleanup failure"):
             await prepare_workspace(pool, target)
 
@@ -763,8 +766,8 @@ async def test_bootstrap_clones_atomically_with_current_token_and_task_baseline(
     target = root / "repos/owner/repo"
     if empty:
         target.mkdir(parents=True)
-    from app.worker.workspace import vcs
-    original = vcs._run
+    from app.worker.workspace import vcs_cmd
+    original = vcs_cmd.run_vcs
     clones = []
     refreshes = []
 
@@ -786,7 +789,7 @@ async def test_bootstrap_clones_atomically_with_current_token_and_task_baseline(
             refreshes.append(args)
         return await original(*args, **kwargs)
 
-    monkeypatch.setattr(vcs, "_run", local_remote)
+    monkeypatch.setattr(vcs_cmd, "run_vcs", local_remote)
     pool = RepositoryWorkspaces(root, "worker-a", limit=2)
     await pool.provision("owner/repo")
     location = pool.inventory()[1]
@@ -825,7 +828,7 @@ async def test_failed_clone_never_publishes_seed_or_leaves_owned_temporary_data(
             return 1, "", "push-token must not escape"
         raise AssertionError(args)
 
-    monkeypatch.setattr("app.worker.workspace.vcs._run", broken)
+    monkeypatch.setattr("app.worker.workspace.vcs_cmd.run_vcs", broken)
     with pytest.raises(asyncio.CancelledError if failure == "cancel" else VcsVerificationError):
         await acquire(RepositoryWorkspaces(root, "worker-a", limit=2), 1)
     assert not (root / "repos/owner/repo").exists()
@@ -1039,3 +1042,102 @@ async def test_streaming_diff_only_kills_live_group_and_finishes_reaping(tmp_pat
             assert not signals
             assert proc.returncode == 2
         assert options["stdin"] == asyncio.subprocess.DEVNULL
+
+
+async def test_prepare_checkout_copy_checks_repo_idle_once_while_align_checks_both(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seed, _ = _git_fixture(tmp_path)
+    copy_path = tmp_path / "copy"
+    shutil.copytree(seed, copy_path)
+    (seed / "README.md").write_text("updated\n")
+    _git("commit", "-am", "advance seed", cwd=seed)
+    target = _git("rev-parse", "HEAD", cwd=seed)
+
+    checked: list[Path] = []
+    original = checkout.require_idle_repository
+
+    async def spy_idle(path: Path) -> None:
+        checked.append(path)
+        await original(path)
+
+    monkeypatch.setattr(checkout, "require_idle_repository", spy_idle)
+    await checkout.prepare_checkout("copy", copy_path, seed, target)
+    assert checked.count(copy_path) == 1
+    assert checked.count(seed) == 1
+
+    checked.clear()
+    await checkout.align_repository(copy_path, seed, target)
+    assert checked == [seed, copy_path]
+
+
+async def test_provision_and_ready_prepare_avoid_redundant_loads_and_noop_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, _, pool = seeded_pool(tmp_path, limit=2)
+    await pool.provision("owner/repo", target_count=1)
+    first_slot = next(s.workspace for s in pool.inventory() if s.repository == "owner/repo")
+
+    loads = 0
+    saved_ids: list[str] = []
+    original_load = pool._load
+    original_save = pool._save
+
+    def counting_load():
+        nonlocal loads
+        loads += 1
+        return original_load()
+
+    def recording_save(*workspaces):
+        saved_ids.extend(w.id for w in workspaces)
+        return original_save(*workspaces)
+
+    monkeypatch.setattr(pool, "_load", counting_load)
+    monkeypatch.setattr(pool, "_save", recording_save)
+
+    await pool.provision("owner/repo", target_count=2)
+    assert loads == 1
+    assert first_slot not in saved_ids
+    second_slot = next(
+        s.workspace for s in pool.inventory()
+        if s.repository == "owner/repo" and s.workspace != first_slot
+    )
+    assert saved_ids == [second_slot, second_slot]
+
+    loads = 0
+    saved_ids.clear()
+    await pool.provision("owner/repo", target_count=2)
+    assert loads == 1
+    assert saved_ids == []
+
+    binding = WorkspaceBinding(repository="owner/repo", flow_id=9, workspace=first_slot, generation=1)
+    await prepare_workspace(pool, binding)
+    loads = 0
+    ready = await prepare_workspace(pool, binding)
+    assert ready.binding == binding
+    assert loads == 1
+
+
+async def test_filesystem_operation_joins_worker_thread_when_cancelled_before_entry() -> None:
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def slow_work() -> str:
+        entered.set()
+        release.wait(timeout=3)
+        finished.set()
+        return "done"
+
+    async def runner() -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        task.cancel()
+        await filesystem_operation(slow_work)
+
+    task = asyncio.create_task(runner())
+    await asyncio.to_thread(entered.wait, 3)
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert finished.is_set()

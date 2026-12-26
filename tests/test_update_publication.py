@@ -1,9 +1,12 @@
 """Bind native releases to verified fixed-repository publication attempts."""
 
+from pathlib import Path
+
 import httpx
 import pytest
 
 from app import releases
+from app.worker import self_update
 
 
 @pytest.mark.parametrize("fault", ["", "repository", "running", "event", "step", "head"])
@@ -69,3 +72,51 @@ def test_native_publication_requires_successful_main_push_and_exact_attempt(monk
             assert releases.latest_release() == sha
             # The list already contains the run; pin its attempt without fetching it again.
             assert requested == list(responses)
+
+
+def test_fetch_github_json_enforces_size_limit_and_owned_caches_verified_parents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    oversized = b"x" * (releases.MAX_RESPONSE_BYTES + 1)
+
+    def respond(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=oversized)
+
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        monkeypatch.setattr(releases.httpx, "stream", client.stream)
+        with pytest.raises(releases.ReleaseError, match="size limit"):
+            releases.fetch_github_json("git/ref/heads/main")
+        with pytest.raises(self_update.UpdateError, match="size limit"):
+            self_update._require_forward("1" * 40, "2" * 40)
+
+    prefix = tmp_path / "venv"
+    pkg = prefix / "lib/app"
+    pkg.mkdir(parents=True)
+    first = pkg / "a.py"
+    second = pkg / "b.py"
+    symlink_file = pkg / "escape.py"
+    first.write_text("a = 1\n")
+    second.write_text("b = 2\n")
+    symlink_file.symlink_to(first)
+    for item in (prefix, prefix / "lib", pkg):
+        item.chmod(0o755)
+    for item in (first, second):
+        item.chmod(0o644)
+
+    lstats: list[Path] = []
+    original_lstat = Path.lstat
+
+    def counting_lstat(path: Path):
+        lstats.append(path)
+        return original_lstat(path)
+
+    monkeypatch.setattr(Path, "lstat", counting_lstat)
+    verified: set[Path] = set()
+    self_update._owned(first, prefix, verified=verified)
+    self_update._owned(second, prefix, verified=verified)
+    assert lstats.count(prefix) == 1
+    assert lstats.count(pkg) == 1
+    assert first in lstats and second in lstats
+
+    with pytest.raises(self_update.UpdateError, match="writable, user-owned"):
+        self_update._owned(symlink_file, prefix, verified=verified)

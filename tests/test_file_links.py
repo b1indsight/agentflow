@@ -60,7 +60,7 @@ async def connected_files(server_runtime, root):
     app = create_app(runtime)
     app.state.runtime = runtime
     try:
-        await wait_until(lambda: worker._connected)
+        await wait_until(lambda: worker.connected)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
                                     headers=issuer.headers()) as http:
             yield worker, runtime, http, frames

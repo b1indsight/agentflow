@@ -36,9 +36,9 @@ Amp 历史实例、Agy 原生历史和各 Codex rollout 读取器分别有两个
 
 ## 文件留存和按需回收
 
-SQLite 升级、离线导入与启动读取共用[工作区清单模型和索引校验](../../app/worker/state/inventory.py)。每个槽位的相对路径必须与仓库名和目录编号一致，释放回执的 Job ID 和分配令牌必须成对出现。准备中的槽位必须保留有效绑定，且不能携带释放回执。升级在提交前核对这些条件及跨槽位的唯一性，任一校验失败都会回滚。实时句柄、锁和目录描述符只在当前进程有效。清理 Skill 时，先删除匹配的链接和生成的忽略文件，再一起删除回执和快照固定记录。替换时先登记新项，保留旧回执直到磁盘更新完成。同名技能切换目标时，先按旧回执删链，再登记新目标并建链。
+SQLite 升级、离线导入与启动读取共用[工作区清单模型、键常量与索引校验](../../app/worker/state/inventory.py)（`POOL_ROOT`、`INFERENCE`、`SLOTS`、`validate_worker_id`、`read_inventory` 均归口于此，`state/database.py` 保留兼容重导出）。每个槽位的相对路径必须与仓库名和目录编号一致，释放回执的 Job ID 和分配令牌必须成对出现。准备中的槽位必须保留有效绑定，且不能携带释放回执。升级在提交前核对这些条件及跨槽位的唯一性，任一校验失败都会回滚。实时句柄、锁和目录描述符只在当前进程有效。清理 Skill 时，先删除匹配的链接和生成的忽略文件，再一起删除回执和快照固定记录。替换时先登记新项，保留旧回执直到磁盘更新完成。同名技能切换目标时，先按旧回执删链，再登记新目标并建链。
 
-[工作区初始化](../../app/worker/workspace/workspaces.py)在槽位换代时记录 `previous_generation`，沿用原进程退出和分配校验。仓库准备成功后，Worker 在当前仓库锁内按[产物规则](../../app/worker/workspace/artifacts.py)检查预算。各仓库的预算检查串行执行，其他槽位仅统计占用。每次删除前复核初始化授权和目录身份。准备中断后按旧代次的访问记录重新筛选，保存新基线时清除旧代次标记。同代续办、归档、重连和资源上报均不触发回收。缺失或异常槽位单独跳过并告警，其他槽位继续回收。Git 索引缺失或在查询期间发生变化时，保留对应产物。混合目录按单个文件路径复核。工作区内文件的最近使用时间取访问时间、修改时间和 Worker 登记读取时间的最大值。后者保存在 `kv` 的 `access/` 前缀下，按槽位、代次、设备、inode 和相对路径区分。
+[工作区初始化](../../app/worker/workspace/workspaces.py)在槽位换代时记录 `previous_generation`，沿用原进程退出和分配校验；`provision()` 复用初始化清单并跳过已就绪未绑定槽位的空写事务，`prepare()` 仅在跨 `await` 后与每次 `WorkspaceCheckout` 访问时复核归属。技能回收 `SkillService._prune()` 在单次只读事务中汇总 `latest`、仓库版本与 `skill/pin/*`，`SkillLinks.entries()` 对损坏回执统一抛出 `VcsVerificationError`。仓库准备成功后，Worker 在当前仓库锁内按[产物规则](../../app/worker/workspace/artifacts.py)检查预算。各仓库的预算检查串行执行，其他槽位仅统计占用。每次删除前复核初始化授权和目录身份。准备中断后按旧代次的访问记录重新筛选，保存新基线时清除旧代次标记。同代续办、归档、重连和资源上报均不触发回收。缺失或异常槽位单独跳过并告警，其他槽位继续回收。Git 索引缺失或在查询期间发生变化时，保留对应产物。混合目录按单个文件路径复核。工作区内文件的最近使用时间取访问时间、修改时间和 Worker 登记读取时间的最大值。后者保存在 `kv` 的 `access/` 前缀下，按槽位、代次、设备、inode 和相对路径区分。
 
 [文件服务](../../app/worker/transfer.py)在 Worker 根目录下的 `files/shared` 和 `files/received` 分别按 Flow 和 Attempt 隔离快照和副本。两者不计入工作区预算。文件接口用[路径规则](../../app/worker/permissions.py)和打开的目录描述符校验来源，不改变 Agent 进程的系统权限。
 
@@ -157,7 +157,7 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 
 **同一身份可以换卷。** `workspace/root` 和执行记录的 `root_identity` 保存写入时的路径、设备号和 inode。新进程按 `worker/id` 打开整份数据，不要求当前挂载与历史值相同。推理目录和仓库槽位的 `directory_identity` 仍区分已创建与未创建或已移除的目录。Worker 首次访问已登记的目录时在内存中记录当前设备号和 inode，随后拒绝在本次运行期间被替换的目录。旧版 JSON 导入仍需在原根目录执行。见[迁移示例](../feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)。
 
-每个 Flow 可以独立读写和查询执行记录。[启动扫描](../../app/worker/state/execution.py#L62-L67)只加载 `archive_task IS NULL` 的记录。收到停止确认后，Worker 保留工作区内容和本地证据。下一次初始化会核对代次并准备目录。SQLite 的单写者限制要求事务保持简短。[恢复](../../app/worker/state/execution.py) · [工作区复用](../../app/worker/workspace/workspaces.py) · [SQLite 事务](https://www.sqlite.org/transactional.html)
+每个 Flow 可以独立读写和查询执行记录。[启动扫描](../../app/worker/state/execution.py)只加载 `archive_task IS NULL` 的记录；运行期按 Job 定位优先命中内存分配，重启恢复先核验已固定的根目录身份再回退为单条标量 SQL `flow_for_job`，接单槽位占用检查仅核对内存中含活跃任务的执行并在保持 v11 表结构的前提下通过 `has_unsettled_workspace` 先用标量条件排除终态行、再对极少数非终态候选行调用规范解码 `read_execution` 校验 `workspace` 与 `stopped` 证据，在不跨 `await` 缓存 `ExecutionRecord` 的前提下避免对已结算历史 Flow 做线性全量解码。收到停止确认后，Worker 保留工作区内容和本地证据。下一次初始化会核对代次并准备目录。SQLite 的单写者限制要求事务保持简短。[恢复](../../app/worker/state/execution.py) · [工作区复用](../../app/worker/workspace/workspaces.py) · [SQLite 事务](https://www.sqlite.org/transactional.html)
 
 ## JSON 与 SQLite 初版的本地实测
 

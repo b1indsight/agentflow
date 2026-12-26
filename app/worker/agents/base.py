@@ -14,6 +14,7 @@ from pydantic import JsonValue
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
+from app.contracts.input_images import decode_image, image_ref
 from app.contracts.protocol.execution import AgentUsage
 from app.domain.ask import AskMessage
 from app.domain.json import strict_json
@@ -198,6 +199,17 @@ class CodingAgent(Protocol):
 
     async def read_file(self, source: dict[str, JsonValue], *, root: Path) -> bytes:
         return await read_local_file(source)
+
+
+def write_images(images: tuple[str, ...], directory: Path) -> list[Path]:
+    """Materialize validated task images outside the checkout for one agent invocation."""
+    paths = []
+    for url in images:
+        kind, data = decode_image(url)
+        path = directory / f"{image_ref(url).removeprefix('image:')}.{kind}"
+        path.write_bytes(data)
+        paths.append(path)
+    return paths
 
 
 def mcp_endpoint(context: CodingExecutionContext | None) -> tuple[str | None, str | None]:

@@ -34,6 +34,7 @@ from app.worker.agents.base import (
     execution_access,
     mcp_endpoint,
     redact_execution_result,
+    write_images,
 )
 from app.worker.agents.cli_process import ProcessResult as AmpProcessResult
 from app.worker.agents.cli_process import run_cli_process
@@ -41,10 +42,7 @@ from app.worker.agents.history_file import AmpAttachmentURL
 from app.worker.agents.model_catalog import read_model_catalog
 from app.worker.permissions import FULL_ACCESS, PermissionProfile
 from app.worker.transfer import WorkerFileService
-from app.worker.workspace.credentials import (
-    agent_environment,
-    write_images,
-)
+from app.worker.workspace.credentials import agent_environment
 from app.worker.workspace.git_identity import disables_amp_coauthor
 
 _SESSION_ID = TypeAdapter(SessionId)

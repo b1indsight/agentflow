@@ -4,6 +4,7 @@ import httpx
 from pydantic import BaseModel, Field, ValidationError
 
 REPOSITORY = "b1indsight/agentflow"
+MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 
 class ReleaseError(RuntimeError):
@@ -52,7 +53,8 @@ class _Ref(BaseModel):
     object: _Object
 
 
-def _get[T: BaseModel](model: type[T], path: str) -> T:
+def fetch_github_json(path: str) -> bytes:
+    """Fetch a bounded public GitHub JSON payload for the fixed repository."""
     try:
         with httpx.stream(
             "GET",
@@ -69,10 +71,17 @@ def _get[T: BaseModel](model: type[T], path: str) -> T:
             body = bytearray()
             for chunk in response.iter_bytes():
                 body.extend(chunk)
-                if len(body) > 2 * 1024 * 1024:
+                if len(body) > MAX_RESPONSE_BYTES:
                     raise ReleaseError("public release metadata exceeds the size limit")
-        return model.model_validate_json(body)
-    except (httpx.HTTPError, ValidationError):
+        return bytes(body)
+    except httpx.HTTPError:
+        raise ReleaseError("public release metadata is unavailable or invalid") from None
+
+
+def _get[T: BaseModel](model: type[T], path: str) -> T:
+    try:
+        return model.model_validate_json(fetch_github_json(path))
+    except ValidationError:
         raise ReleaseError("public release metadata is unavailable or invalid") from None
 
 

@@ -27,6 +27,7 @@ from app.worker.agents.base import (
     cli_prompt,
     execution_access,
     mcp_endpoint,
+    write_images,
 )
 from app.worker.agents.codex.app_server import run_app_server
 from app.worker.agents.codex.converter import (
@@ -45,11 +46,7 @@ from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import read_model_catalog
 from app.worker.history_redaction import CLIPPED_ID, unsafe_call_id
 from app.worker.permissions import FULL_ACCESS, PermissionProfile
-from app.worker.workspace.credentials import (
-    agent_environment,
-    credential_values,
-    write_images,
-)
+from app.worker.workspace.credentials import agent_environment, credential_values
 
 CODEX_BIN = "codex"
 

@@ -29,8 +29,10 @@ from app.worker.agents.cli_process import run_cli_process
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.execution import ExecutionState
+from app.worker.transport.framing import WorkerConnectionState
 from app.worker.transport.state import WorkerStateCallbacks
-from app.worker.workspace.vcs import _run
+from app.worker.transport.workspace import WorkerWorkspaceCallbacks
+from app.worker.workspace.vcs_cmd import run_vcs
 from tests import fakes, wire, worker_fixtures
 from tests.async_helpers import managed_tasks
 from tests.flow_fixtures import enqueue_job
@@ -88,7 +90,7 @@ async def test_stop_kills_owned_process_and_child_then_replays_lost_ack(tmp_path
     )
 
     async def execute(_task, _secret, _tool_caller):
-        await _run(sys.executable, "-c", script, str(ready))
+        await run_vcs(sys.executable, "-c", script, str(ready))
         raise AssertionError("process should be cancelled")
 
     owner = WorkerExecution(worker_id="w", executor=fakes.StubExecutor(execute), state=journal)
@@ -229,8 +231,14 @@ async def test_result_ack_during_another_jobs_stop_send_preserves_both_routes(tm
     runtime = WorkerRuntime(worker_fixtures.worker_settings(tmp_path))
     runtime.initialize()
     session = Mock(epoch="epoch-1")
+    connection = WorkerConnectionState()
+    workspace = WorkerWorkspaceCallbacks(
+        session=session, workspaces=runtime.workspaces, skills=runtime.skills,
+        worker_root=runtime.settings.worker_root, connection=connection,
+    )
     callbacks = WorkerStateCallbacks(worker_id=runtime.worker_id, runtime=runtime, session=session,
-                                     on_ready=Mock(), inference=None, inference_callbacks=Mock())
+                                     connection=connection, inference=None, inference_callbacks=Mock(),
+                                     workspace=workspace)
     routes = Dispatcher()
     callbacks.bind(routes)
     routes.freeze()
@@ -852,7 +860,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
     try:
         async with connect(lose_ack=False) as (server, worker):
             async with asyncio.timeout(5):
-                while not session.load().acknowledged or not client._connected:
+                while not session.load().acknowledged or not client.connected:
                     if server.done():
                         server.result()
                     if worker.done():

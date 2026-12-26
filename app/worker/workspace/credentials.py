@@ -1,4 +1,4 @@
-"""Agent environment inheritance, assignment-scoped credentials, and task image staging."""
+"""Agent environment inheritance and assignment-scoped credentials."""
 
 import json
 import os
@@ -14,7 +14,6 @@ from typing import Literal
 
 from pydantic import SecretStr
 
-from app.contracts.input_images import decode_image, image_ref
 from app.domain.models import CodingBackend, CodingExecutionContext, PushCapability
 from app.worker.errors import VcsVerificationError
 from app.worker.state.inventory import validate_repository
@@ -136,17 +135,6 @@ def github_environment(
         "GH_NO_UPDATE_NOTIFIER": "1",
         "GH_NO_EXTENSION_UPDATE_NOTIFIER": "1",
     }
-
-
-def write_images(images: tuple[str, ...], directory: Path) -> list[Path]:
-    """Materialize validated task images outside the checkout for one agent invocation."""
-    paths = []
-    for url in images:
-        kind, data = decode_image(url)
-        path = directory / f"{image_ref(url).removeprefix('image:')}.{kind}"
-        path.write_bytes(data)
-        paths.append(path)
-    return paths
 
 
 def git_credential_environment(cap: PushCapability | None) -> dict[str, str]:

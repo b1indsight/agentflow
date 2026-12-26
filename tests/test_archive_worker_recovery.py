@@ -111,6 +111,8 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
 
         executor = StubExecutor(execute)
         owner = WorkerExecution(worker_id="worker-a", executor=executor, state=journal)
+        # Hand off root ownership explicitly before starting the runtime fixture on the same root.
+        lock.release()
         client = await worker_runtime(worker_token="secret", execution=owner)
         registered, ack_waiting, deliver_ack = asyncio.Event(), asyncio.Event(), asyncio.Event()
 

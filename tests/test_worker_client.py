@@ -88,15 +88,19 @@ async def test_stop_during_dial_skips_registration(owner, monkeypatch):
         await release.wait()
         yield connection
 
-    monkeypatch.setattr("app.worker.runtime.connect", connect)
+    monkeypatch.setattr("app.worker.transport.client.connect", connect)
     client = await worker_runtime(worker_token="test", execution=owner)
-    async with managed_tasks(client._run_connections()) as (running,):
-        try:
-            await wait_signal(dialing, running)
-            client.stop()
-        finally:
-            release.set()
-        await asyncio.wait_for(running, 1)
+    client.root_lock.acquire()
+    try:
+        async with managed_tasks(client._run_connections()) as (running,):
+            try:
+                await wait_signal(dialing, running)
+                client.stop()
+            finally:
+                release.set()
+            await asyncio.wait_for(running, 1)
+    finally:
+        client.root_lock.release()
     assert connection.sent == []
     recovery.assert_not_called()
     result.assert_not_called()
@@ -111,13 +115,13 @@ async def test_rejected_connection_preserves_owner_and_readiness(owner, monkeypa
     idle = ScriptedConnection(incoming=[wire.registered()], hold=True)
     async with managed_tasks(run_worker(client, idle)):
         async with asyncio.timeout(1):
-            while not client._connected:
+            while not client.connected:
                 await asyncio.sleep(0)
         second = ScriptedConnection()
         with pytest.raises(RuntimeError, match="peer already registered"):
             await run_worker(client, second)
         assert second.sent == []
-        assert client._connected
+        assert client.connected
         recovery.assert_called_once_with()
     assert owner.state.load().acknowledged
 
@@ -171,7 +175,7 @@ async def test_delayed_rejection_only_clears_the_reported_assignment(journal, re
         assert isinstance(register, Register)
         await connection.incoming.put(wire.registered("new").model_dump_json())
         async with asyncio.timeout(1):
-            while not client._connected:
+            while not client.connected:
                 await asyncio.sleep(0)
             if replaced:
                 journal.clear_rejected(work.job_id)
@@ -331,11 +335,13 @@ async def test_replacing_connection_preserves_running_executor_and_renews_lease(
         finally:
             disconnected.set()
 
-    monkeypatch.setattr("app.worker.runtime.connect", connect)
+    monkeypatch.setattr("app.worker.transport.client.connect", connect)
+    client.root_lock.acquire()
     try:
         async with managed_tasks(client._run_connections()) as (running,):
             await wait_signal(executor.started, running)
             await asyncio.wait_for(disconnected.wait(), 1)
+        client.root_lock.release()
         assert executor.cancelled.is_set() is False
         heartbeat, release = asyncio.Event(), asyncio.Event()
 
@@ -354,14 +360,15 @@ async def test_replacing_connection_preserves_running_executor_and_renews_lease(
         )
         async with managed_tasks(run_worker(client, resumed_conn)):
             await asyncio.wait_for(heartbeat.wait(), 1)
-            assert not client._connected  # Credential requests must not overtake the first heartbeat.
+            assert not client.connected  # Credential requests must not overtake the first heartbeat.
             release.set()
             async with asyncio.timeout(1):
-                while not client._connected:
+                while not client.connected:
                     await asyncio.sleep(0)
             assert executor.invocations == 1
             assert not executor.cancelled.is_set()
     finally:
+        client.root_lock.release()
         await owner.shutdown()
     assert executor.cancelled.is_set() is True
 
@@ -393,7 +400,7 @@ async def test_renewal_during_sibling_heartbeat_stays_on_same_connection(tmp_pat
         assignment = owners[0].lease()
         assert assignment is not None
         request = AsyncMock(return_value=Mock(secret=assignment.secret))
-        monkeypatch.setattr(client, "_request_server", request)
+        monkeypatch.setattr(client.transport, "request_server", request)
         async with asyncio.timeout(2), managed_tasks(run_worker(client, conn)) as tasks:
             await blocked.wait()
             registration = client.gateway.get("server")
@@ -826,7 +833,9 @@ async def test_mcp_shutdown_consumes_late_tool_response_before_delivering_result
 async def test_result_ack_reads_journal_once(journal, monkeypatch):
     # Receiving a result ACK used to decode the same terminal for lookup, validation and retirement.
     from app.worker.state import database
+    from app.worker.transport.framing import WorkerConnectionState
     from app.worker.transport.state import WorkerStateCallbacks
+    from app.worker.transport.workspace import WorkerWorkspaceCallbacks
 
     owner = WorkerExecution(worker_id="w", executor=StubExecutor(), state=journal)
     runtime = await worker_runtime(execution=owner)
@@ -837,8 +846,13 @@ async def test_result_ack_reads_journal_once(journal, monkeypatch):
     journal.record_started()
     terminal = journal.complete(execution.CodingResult(session_id="s", last_message="done", exit_code=0)).terminal
     session = Mock(epoch="epoch-1", send=AsyncMock())
-    callbacks = WorkerStateCallbacks(worker_id="w", session=session, runtime=runtime, on_ready=Mock(),
-                                     inference=None, inference_callbacks=Mock())
+    connection = WorkerConnectionState()
+    workspace = WorkerWorkspaceCallbacks(
+        session=session, workspaces=runtime.workspaces, skills=runtime.skills,
+        worker_root=runtime.settings.worker_root, connection=connection,
+    )
+    callbacks = WorkerStateCallbacks(worker_id="w", session=session, runtime=runtime, connection=connection,
+                                     inference=None, inference_callbacks=Mock(), workspace=workspace)
     callbacks.bind(Mock())
     await callbacks.send_terminal(terminal, None)
     request = session.send.await_args.args[0].payload[-1]
@@ -875,3 +889,397 @@ async def test_new_flow_checks_stop_in_single_journal_read(journal, monkeypatch,
     else:
         runtime.receive(assignment)
     read.assert_called_once()
+
+
+async def _seed_settled_flows(tmp_path):
+    """Create an initialized runtime with 2 repo slots and 10 settled historical Flows."""
+    from app.domain.models import JobState
+    from app.worker.runtime import WorkerRuntime
+    from tests.worker_fixtures import worker_settings
+
+    runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="w", worker_token="test"))
+    runtime.initialize()
+    await runtime.workspaces.provision("owner/repo", target_count=2)
+    slots = [item for item in runtime.workspaces.inventory() if item.repository == "owner/repo"]
+    assert len(slots) == 2
+    for flow_id in range(1, 11):
+        settled = runtime._create_execution(flow_id)
+        settled_args = wire.assignment_args(
+            job_id=flow_id, flow_id=flow_id, assignment_token=f"settled-{flow_id}",
+            workspace=slots[0].workspace, generation=slots[0].generation,
+        )
+        settled.state.record_received(settled_args)
+        settled.state.record_started()
+        settled.state.complete(execution.CodingResult(session_id=f"s-{flow_id}", last_message="ok", exit_code=0))
+        settled.state.acknowledge(flow_id, JobState.DONE)
+        runtime.executions[flow_id] = settled
+    return runtime, slots
+
+
+@asynccontextmanager
+async def _active_flow(runtime, slot, *, flow_id=30, job_id=300, token="tok-300"):
+    """Launch one paused CodingTask on the given runtime/slot and shut it down on exit."""
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(*args, **kwargs):
+        started.set()
+        await release.wait()
+        return execution.CodingResult(session_id=f"s-{job_id}", last_message="done", exit_code=0)
+
+    active = WorkerExecution(
+        worker_id=runtime.worker_id, executor=StubExecutor(hold),
+        state=ExecutionState(runtime.settings.worker_root, flow_id),
+        on_change=runtime.notify, dispatch_live=runtime.transport.dispatch_live,
+    )
+    runtime.executions[flow_id] = active
+    live_args = wire.assignment_args(
+        job_id=job_id, flow_id=flow_id, assignment_token=token,
+        workspace=slot.workspace, generation=slot.generation,
+    )
+    active.receive(live_args)
+    active.start()
+    await asyncio.wait_for(started.wait(), 5)
+    try:
+        yield active, live_args
+    finally:
+        await active.shutdown()
+        release.set()
+
+
+async def test_business_prepare_skips_sqlite_for_settled_flows(tmp_path, monkeypatch):
+    """Idle WorkerBusinessCallbacks.prepare() performs zero SQLite decodes across settled Flows."""
+    from app.communication.dispatch import Dispatcher
+    from app.worker.state import database
+    from app.worker.transport.business import WorkerBusinessCallbacks
+    from app.worker.transport.framing import WorkerConnectionState
+
+    runtime, slots = await _seed_settled_flows(tmp_path)
+    async with _active_flow(runtime, slots[0]):
+        connection = WorkerConnectionState()
+        connection.set_connected(True)
+        session = Mock(epoch="epoch-1", closed=False, send=AsyncMock(return_value=True), wake=Mock())
+        business = WorkerBusinessCallbacks(session=session, runtime=runtime, connection=connection)
+        business.bind(Dispatcher())
+
+        decode = Mock(wraps=database.read_execution)
+        monkeypatch.setattr(database, "read_execution", decode)
+        await business.prepare()
+        decode.assert_not_called()
+
+
+async def test_live_file_call_reuses_lease_and_validates_only_target_journal(tmp_path, monkeypatch):
+    """live_call(RegisterFile) reuses the active lease and reads only the target Flow row once."""
+    from app.contracts.protocol.tools import RegisterFile, RegisterFileResult
+    from app.worker.state import database
+
+    runtime, slots = await _seed_settled_flows(tmp_path)
+    async with _active_flow(runtime, slots[0]) as (active, _):
+        runtime.transport.connection.set_connected(True)
+        monkeypatch.setattr(runtime.transport.gateway, "get", lambda _: Mock(session=Mock(check_request=Mock())))
+        monkeypatch.setattr(runtime.files, "register_workspace", AsyncMock(return_value="c" * 32))
+        monkeypatch.setattr(
+            runtime.transport, "request_server",
+            AsyncMock(return_value=RegisterFileResult(
+                type="tool_result", message_id="a" * 32, reply_to="b" * 32,
+                method="flow.register_file", file_ref="f" * 32,
+            )),
+        )
+        decode = Mock(wraps=database.read_execution)
+        monkeypatch.setattr(database, "read_execution", decode)
+        outcome = await active.live_call(RegisterFile(path="report.md"))
+        assert outcome == {"file_ref": "f" * 32}
+        assert decode.call_count == 1  # Target journal verification only; 10 settled Flows untouched.
+
+
+@pytest.mark.parametrize("loss", ["missing_journal", "replaced_root"])
+async def test_side_effect_dispatch_rejects_lost_journal_or_replaced_root(tmp_path, monkeypatch, loss):
+    """Both live_call and queued send_tool fail closed if durable evidence or root identity is lost."""
+    from app.communication.dispatch import Dispatcher
+    from app.contracts.protocol.tools import ShareFile
+    from app.domain.models import VcsKind
+    from app.worker.state.database import transaction
+    from app.worker.transport.business import WorkerBusinessCallbacks
+    from app.worker.transport.framing import WorkerConnectionState
+    from app.worker.workspace.vcs import VcsOutcome
+
+    root = tmp_path / "root"
+    runtime, slots = await _seed_settled_flows(root)
+    async with _active_flow(runtime, slots[0]) as (active, _):
+        runtime.transport.connection.set_connected(True)
+        request = AsyncMock()
+        monkeypatch.setattr(runtime.transport, "request_server", request)
+        connection = WorkerConnectionState()
+        connection.set_connected(True)
+        send = AsyncMock(return_value=True)
+        session = Mock(epoch="epoch-1", closed=False, send=send, wake=Mock())
+        business = WorkerBusinessCallbacks(session=session, runtime=runtime, connection=connection)
+        business.bind(Dispatcher())
+
+        outcome = VcsOutcome(backend=VcsKind.GIT, branch="feat", commit_sha="a" * 40, remote_sha="a" * 40)
+        open_pr_task = asyncio.create_task(
+            active.call_tool("flow.open_pr", {}, call_id="c" * 32, vcs_outcome=outcome)
+        )
+        await asyncio.sleep(0)
+        pending = active.pending_tool_call()
+        assert pending is not None
+
+        if loss == "missing_journal":
+            with transaction(root, write=True) as db:
+                db.execute("DELETE FROM executions WHERE flow_id=30")
+            expected = "worker journal is missing"
+        else:
+            root.rename(tmp_path / "moved-root")
+            root.mkdir()
+            expected = "worker root changed during execution"
+
+        try:
+            with pytest.raises(WorkerProtocolError, match=expected):
+                await active.live_call(ShareFile(file_ref="f" * 32, target_flow_id=99))
+            request.assert_not_awaited()
+
+            with pytest.raises(WorkerProtocolError, match=expected):
+                await business.send_tool(active, pending)
+            send.assert_not_awaited()
+        finally:
+            if loss == "replaced_root":
+                root.rmdir()
+                (tmp_path / "moved-root").rename(root)
+            open_pr_task.cancel()
+            await asyncio.gather(open_pr_task, return_exceptions=True)
+
+
+async def test_execution_for_in_memory_fast_path_decodes_only_target_row(tmp_path, monkeypatch):
+    """In-memory assignment match decodes only the target row once across settled Flows."""
+    from app.worker.state import database
+
+    runtime, slots = await _seed_settled_flows(tmp_path)
+    async with _active_flow(runtime, slots[0]) as (active, _):
+        decode = Mock(wraps=database.read_execution)
+        monkeypatch.setattr(database, "read_execution", decode)
+        found, record = runtime.execution_for(300, "tok-300")
+        assert found is active and record.job_id == 300
+        assert decode.call_count == 1
+
+
+async def test_receive_workspace_occupancy_skips_settled_flows_and_validates_stop_evidence(tmp_path, monkeypatch):
+    """receive() skips settled rows, validates candidate rows with read_execution, and rejects JSON null stops."""
+    from app.worker.state import database
+    from app.worker.state import execution as execution_state
+    from app.worker.state.database import ExecutionStateError, transaction
+
+    runtime, slots = await _seed_settled_flows(tmp_path)
+    async with _active_flow(runtime, slots[0]):
+        decode = Mock(wraps=database.read_execution)
+        monkeypatch.setattr(database, "read_execution", decode)
+        monkeypatch.setattr(execution_state, "read_execution", decode)
+        with pytest.raises(WorkerProtocolError, match="workspace has another live or unknown execution"):
+            runtime.receive(wire.assignment_args(
+                job_id=301, flow_id=31, assignment_token="tok-301",
+                workspace=slots[0].workspace, generation=slots[0].generation,
+            ))
+        decode.assert_not_called()  # Rejected by in-memory active task check before touching SQLite.
+
+        # Admitting onto idle slot 1 validates only the 1 unsettled candidate row (Flow 30), never the 10 settled rows.
+        other_exec, _ = runtime.receive(wire.assignment_args(
+            job_id=302, flow_id=32, assignment_token="tok-302",
+            workspace=slots[1].workspace, generation=slots[1].generation,
+        ))
+        assert other_exec.state.flow_id == 32
+        assert decode.call_count == 1
+
+    # Noncanonical JSON text "null" in stopped column must still block workspace reuse after restart.
+    with transaction(tmp_path, write=True) as db:
+        db.execute("UPDATE executions SET state='started', stopped='null' WHERE flow_id=32")
+    assert ExecutionState.has_unsettled_workspace(tmp_path, slots[1].workspace, exclude_flow=99)
+
+    # Corrupted workspace JSON on an unsettled candidate row fails closed via read_execution.
+    with transaction(tmp_path, write=True) as db:
+        db.execute("UPDATE executions SET workspace='{}', stopped=NULL WHERE flow_id=32")
+    with pytest.raises(ExecutionStateError, match="invalid worker journal in SQLite"):
+        ExecutionState.has_unsettled_workspace(tmp_path, slots[1].workspace, exclude_flow=99)
+
+
+async def test_state_callbacks_flush_authorize_and_duplicate_execute_skip_settled_flows(tmp_path, monkeypatch):
+    """State callbacks skip settled Flows, verify job_id against swapped Flows, and avoid orphan _jobs entries."""
+    from app.communication.dispatch import Dispatcher
+    from app.contracts.protocol.common import call_header
+    from app.contracts.protocol.execution import ExecuteRequest, execution_call_id
+    from app.worker.state import database
+    from app.worker.transport.framing import WorkerConnectionState
+    from app.worker.transport.state import WorkerStateCallbacks
+    from app.worker.transport.workspace import WorkerWorkspaceCallbacks
+
+    runtime, slots = await _seed_settled_flows(tmp_path)
+    async with _active_flow(runtime, slots[0]) as (active, _):
+        connection = WorkerConnectionState()
+        connection.set_connected(True)
+        session = Mock(epoch="epoch-1", closed=False, send=AsyncMock(return_value=True), wake=Mock())
+        routes = Dispatcher()
+        workspace_cb = WorkerWorkspaceCallbacks(
+            session=session, workspaces=runtime.workspaces, skills=runtime.skills,
+            worker_root=runtime.settings.worker_root, connection=connection,
+        )
+        state_cb = WorkerStateCallbacks(
+            worker_id="w", session=session, runtime=runtime, connection=connection,
+            inference=None, inference_callbacks=Mock(heartbeat=Mock(return_value=None)),
+            workspace=workspace_cb,
+        )
+        state_cb.bind(routes)
+        workspace_cb.bind(routes)
+        routes.freeze()
+
+        decode = Mock(wraps=database.read_execution)
+        monkeypatch.setattr(database, "read_execution", decode)
+
+        # Stale job_id pointing to a Flow now running job 300 must not emit SessionStarted or read SQLite.
+        state_cb._jobs[999].execution = active
+        state_cb._jobs[999].authorized = True
+        active.context.observed_session_id = "sid-300"
+        await state_cb.flush_execution()
+        session.send.assert_not_awaited()
+        decode.assert_not_called()
+
+        # Authorizing reported job 300 decodes only Flow 30 once.
+        state_cb._jobs[300].execution = active
+        state_cb._jobs[300].reported_token = "tok-300"
+        state_cb._authorize_reported_executions()
+        assert state_cb._jobs[300].authorized
+        assert decode.call_count == 1
+
+        # Replaying an acknowledged terminal assignment must not allocate a _jobs entry.
+        settled_dup = wire.assignment_args(
+            job_id=1, flow_id=1, assignment_token="settled-1",
+            workspace=slots[0].workspace, generation=slots[0].generation,
+        )
+        dup_call = ExecuteRequest(
+            **call_header(execution_call_id(settled_dup.job_id, settled_dup.assignment_token)),
+            method="worker.execute", arguments=settled_dup,
+        )
+        await state_cb.on_execute(dup_call, wire.server_message(dup_call, epoch="epoch-1"))
+        assert 1 not in state_cb._jobs
+
+
+async def test_restart_job_lookup_decodes_only_target_row(tmp_path, monkeypatch):
+    """After restart with empty in-memory assignments, execution_for decodes only the target row."""
+    from app.worker.runtime import WorkerRuntime
+    from app.worker.state import database
+    from tests.worker_fixtures import worker_settings
+
+    runtime, slots = await _seed_settled_flows(tmp_path)
+    runtime.receive(wire.assignment_args(
+        job_id=300, flow_id=30, assignment_token="tok-300",
+        workspace=slots[0].workspace, generation=slots[0].generation,
+    ))
+
+    restarted = WorkerRuntime(worker_settings(tmp_path, worker_id="w", worker_token="test"))
+    restarted.initialize()
+    assert len(restarted.executions) == 11
+    assert all(owner.state.assignment is None for owner in restarted.executions.values())
+
+    decode = Mock(wraps=database.read_execution)
+    monkeypatch.setattr(database, "read_execution", decode)
+    found, record = restarted.execution_for(300, "tok-300")
+    assert found is restarted.executions[30] and record.job_id == 300
+    assert decode.call_count == 1
+
+
+async def test_lookup_rejects_replaced_worker_root_before_reporting_missing(tmp_path):
+    """Fallback flow_for_job must verify pinned root identity even on a miss."""
+    from app.worker.runtime import WorkerRuntime
+    from app.worker.state.database import ExecutionStateError
+    from tests.worker_fixtures import worker_settings
+
+    root = tmp_path / "root"
+    runtime = WorkerRuntime(worker_settings(root, worker_id="w", worker_token="test"))
+    runtime.initialize()
+    await runtime.workspaces.provision("owner/repo", target_count=1)
+    slot = next(item for item in runtime.workspaces.inventory() if item.repository == "owner/repo")
+    runtime.receive(wire.assignment_args(
+        job_id=50, flow_id=5, assignment_token="tok-50", workspace=slot.workspace, generation=slot.generation,
+    ))
+
+    # Restarted runtime pins root identity during initialize() with no in-memory assignments.
+    restarted = WorkerRuntime(worker_settings(root, worker_id="w", worker_token="test"))
+    restarted.initialize()
+    assert 5 in restarted.executions
+
+    # Swap out the directory for a fresh empty root (different inode) before stop lookup.
+    moved = tmp_path / "original-root"
+    root.rename(moved)
+    root.mkdir()
+    with pytest.raises(ExecutionStateError, match="worker root changed during execution"):
+        restarted.lookup_execution(50, "tok-50")
+
+
+async def test_flow_archived_uses_bounded_pool_without_consuming_session_watches(tmp_path):
+    """worker.flow_archived uses ConnectionTaskPool(key=message_id) without consuming Session watches."""
+    from app.communication.dispatch import Dispatcher
+    from app.contracts.protocol.common import call_header
+    from app.contracts.protocol.workspace import FlowArchived, SessionArchiveResult
+    from app.worker.runtime import WorkerRuntime
+    from app.worker.transport.business import WorkerBusinessCallbacks
+    from app.worker.transport.framing import WorkerConnectionState
+    from tests.worker_fixtures import worker_settings
+
+    runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="w", worker_token="test"))
+    release = asyncio.Event()
+    started = asyncio.Event()
+    invocations: list[str] = []
+
+    async def archive_session(session_id: str) -> bool:
+        invocations.append(session_id)
+        if len(invocations) >= 4:
+            started.set()
+        if session_id == "T-00000000-0000-0000-0000-000000000002":
+            await release.wait()
+            raise RuntimeError("boom")
+        await release.wait()
+        return True
+
+    runtime.archive_session = archive_session  # type: ignore[method-assign]
+    sent: list[SessionArchiveResult] = []
+
+    async def send(message):
+        sent.extend(message.payload)
+        return True
+
+    session = Mock(epoch="epoch-1", closed=False, send=send, wake=Mock(), watch=Mock())
+    connection = WorkerConnectionState()
+    connection.set_connected(True)
+    business = WorkerBusinessCallbacks(session=session, runtime=runtime, connection=connection)
+    business.bind(Dispatcher())
+
+    calls = [
+        FlowArchived(
+            **call_header(), method="worker.flow_archived", flow_id=i, attempt_id=i,
+            session_id=f"T-00000000-0000-0000-0000-00000000000{i}",
+        )
+        for i in range(1, 6)
+    ]
+    await business.on_flow_archived(calls[0], wire.server_message(calls[0], epoch="epoch-1"))
+    # Replaying an in-flight request ID is rejected by ConnectionTaskPool's key without launching a second run.
+    await business.on_flow_archived(calls[0], wire.server_message(calls[0], epoch="epoch-1"))
+    for call in calls[1:5]:
+        await business.on_flow_archived(call, wire.server_message(call, epoch="epoch-1"))
+
+    session.watch.assert_not_called()
+    # Duplicate key (calls[0]) and pool overflow (calls[4]) both immediately reply busy without extra invocations.
+    assert [(item.reply_to, item.error_message) for item in sent] == [
+        (calls[0].message_id, "worker could not archive session"),
+        (calls[4].message_id, "worker could not archive session"),
+    ]
+
+    await asyncio.wait_for(started.wait(), 5)
+    release.set()
+    for _ in range(20):
+        await asyncio.sleep(0)
+        await business.prepare()
+        if len(sent) == 6:
+            break
+    assert len(invocations) == 4
+    completed_by_reply = {item.reply_to: item for item in sent[2:]}
+    assert completed_by_reply[calls[0].message_id].error_message is None
+    assert completed_by_reply[calls[1].message_id].error_message == "worker could not archive session"
+    assert completed_by_reply[calls[2].message_id].error_message is None
+    assert completed_by_reply[calls[3].message_id].error_message is None
+    await business.aclose()

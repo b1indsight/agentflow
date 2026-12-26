@@ -92,8 +92,12 @@ async def worker_runtime(*, execution: WorkerExecution, worker_token="test", rea
     runtime = WorkerRuntime(worker_settings(
         execution.state.worker_root, worker_id=execution.worker_id, worker_token=worker_token,
     ))
-    runtime.initialize()
-    await runtime.workspaces.provision("owner/repo")
+    runtime.root_lock.acquire()
+    try:
+        runtime.initialize()
+        await runtime.workspaces.provision("owner/repo")
+    finally:
+        runtime.root_lock.release()
     execution._on_change = runtime.notify
     runtime.executions[execution.state.flow_id] = execution
     if read_history is not None:
@@ -105,7 +109,15 @@ async def worker_runtime(*, execution: WorkerExecution, worker_token="test", rea
 
 
 async def run_worker(runtime, connection):
-    await runtime._serve_connection(WebSocketTransport(connection))
+    acquired = False
+    if runtime.settings.execute and not runtime.root_lock.locked:
+        runtime.root_lock.acquire()
+        acquired = True
+    try:
+        await runtime._serve_connection(WebSocketTransport(connection))
+    finally:
+        if acquired:
+            runtime.root_lock.release()
 
 
 async def serve_socket(
