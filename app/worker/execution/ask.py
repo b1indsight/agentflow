@@ -30,6 +30,7 @@ async def run_ask(
             prompt = message.content
             context = CodingExecutionContext(
                 images=tuple(request.images), skill_dirs=skill_dirs, keep_session=False,
+                read_only=True,
             )
             if request.output_schema is not None:
                 # A schema dict would cause the adapter to write into the read-only checkout.

@@ -103,7 +103,12 @@ def remote_flow(
                 if "title" in props:
                     payload["title"] = "Implement task"
                 if "branch_slug" in props:
-                    payload["branch_slug"] = "feat/implement-task"
+                    slug = "feat/implement-task"
+                    suffix = 2
+                    while isinstance(task, str) and f"\n{slug}\n" in task:
+                        slug = f"feat/implement-task-{suffix}"
+                        suffix += 1
+                    payload["branch_slug"] = slug
                 if "skills" in props:
                     payload["skills"] = []
                 return models.CodingExecutionResult("ask-session", json.dumps(payload), 0)
@@ -555,6 +560,13 @@ async def test_existing_remote_branch_is_not_taken_over(store, remote_flow):
     _git("branch", branch, cwd=seed)
     _git("push", "origin", branch, cwd=seed)
     before = _git("ls-remote", "origin", f"refs/heads/{branch}", cwd=seed)
+
+    async def stubborn_ask(task, cwd, *, context=None, **kwargs):
+        return models.CodingExecutionResult(
+            "ask-session", json.dumps({"title": "Implement task", "branch_slug": branch}), 0,
+        )
+
+    agent.start = stubborn_ask
     async with remote_connection(server, worker):
         await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.BLOCKED)
     assert not any(j.kind is models.JobKind.CODING for j in store.jobs.list_jobs(flow.id))
@@ -565,6 +577,37 @@ async def test_existing_remote_branch_is_not_taken_over(store, remote_flow):
     assert github.opened == agent.started == []
     assert sum(call["operation"] == "create_push_capability" for call in github.resource_calls) == 1
     assert _git("ls-remote", "origin", f"refs/heads/{branch}", cwd=seed) == before
+
+
+async def test_existing_remote_branch_feeds_back_and_recovers_automatically(store, remote_flow):
+    flow, server, _github, worker, agent = remote_flow
+    seed = worker.settings.worker_root / "repos/owner/repo"
+    taken = "feat/implement-task"
+    _git("branch", taken, cwd=seed)
+    _git("push", "origin", taken, cwd=seed)
+    before = _git("ls-remote", "origin", f"refs/heads/{taken}", cwd=seed)
+
+    ask_prompts: list[str] = []
+    original_start = agent.start
+
+    async def start(task, cwd, *, output_schema=None, context=None, **kwargs):
+        if context is None or context.github is None:
+            ask_prompts.append(task)
+            slug = "feat/implement-task-v2" if taken in task else taken
+            return models.CodingExecutionResult(
+                "ask-session", json.dumps({"title": "Implement task", "branch_slug": slug}), 0,
+            )
+        return await original_start(task, cwd, output_schema=output_schema, context=context, **kwargs)
+
+    agent.start = start
+    async with remote_connection(server, worker):
+        await wait_until(lambda: store.attempts.get_delivery(flow.id) is not None
+                         and store.attempts.get_delivery(flow.id).pr_number is not None)
+    assert len(ask_prompts) == 2
+    assert taken not in ask_prompts[0]
+    assert f"<unavailable_branches>\n{taken}\n</unavailable_branches>" in ask_prompts[1]
+    assert store.attempts.get_delivery(flow.id).branch == "feat/implement-task-v2"
+    assert _git("ls-remote", "origin", f"refs/heads/{taken}", cwd=seed) == before
 
 
 @pytest.fixture

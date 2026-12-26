@@ -101,7 +101,7 @@ def ask_receipt(title=None, branch_slug=None):
     return execution.AskResult(output=execution.PreparationOutput(title=title, branch_slug=branch_slug))
 
 
-async def finish_naming_and_claim(store, subject, initial, worker, token, epoch, *, branch="feat/implement-task"):
+async def finish_naming_and_claim(store, subject, initial, worker, token, epoch, *, branch=None):
     from tests.workspace_fixtures import report_settled
 
     flow = subject.flows.get_flow(initial.flow_id)
@@ -114,6 +114,10 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch,
     else:
         assert not task.input.need_naming
     assert store.assignments.start_assignment(ask.id, task.attempt_id, worker, "ask", epoch)
+    if branch is None:
+        branch = "feat/implement-task"
+        if any(o.id != flow.id for o in subject.attempts.branch_owners(flow.repo, branch)):
+            branch = f"feat/implement-task-{flow.id}"
     result = ask_receipt() if has_delivery else ask_receipt(title="Task title", branch_slug=branch)
     assert await apply_result(subject, ask, result) is JobState.DONE
     report_settled(store, ask.id, epoch=epoch)
@@ -595,3 +599,47 @@ async def test_existing_branch_ask_ignores_naming_result_and_preserves_title_and
     coding = JobSchedulingService(store.database).assign_job("worker-a", "coding-1", "epoch")
     assert coding is not None and coding.kind is JobKind.CODING
     assert store.jobs.frozen_coding(coding).branch == "fix/original-attempt-2"
+
+
+async def _run_ask(store, subject, token, slug, *, expected_unavailable):
+    from tests.workspace_fixtures import report_settled
+
+    ask = JobSchedulingService(store.database).assign_job("worker-a", token, "epoch")
+    assert ask is not None and ask.kind is JobKind.ASK
+    task = execution.AskTask.model_validate(ask.payload["ask"])
+    assert task.input.unavailable_branches == expected_unavailable
+    assert store.assignments.start_assignment(ask.id, task.attempt_id, "worker-a", token, "epoch")
+    state = await apply_result(subject, ask, ask_receipt(title="Fix", branch_slug=slug))
+    report_settled(store, ask.id, epoch="epoch")
+    return ask, state
+
+
+async def test_ask_branch_collision_retries_with_feedback_and_carries_to_manual_retry(store, service):
+    other = service.create_flow("owner/repo", None, 42, task_content="Active owner")
+    with store.transaction() as tx:
+        tx.attempts.bind_delivery(other.required_attempt_id, "fix/claimed")
+        tx.assignments.retire_queued_work(other.id)
+    flow = service.create_flow("owner/repo", None, 42, task_content="Fix pagination")
+    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
+    github = RecordingGitHub()
+    github.refs = {"fix/one": "a" * 40, "fix/two": "b" * 40}
+    subject = coordinator(store, github)
+    await finish_initial(store, subject)
+
+    # Active Flow conflict and two remote collisions exhaust auto-retries (2) and block the Flow.
+    _, s1 = await _run_ask(store, subject, "ask-1", "fix/claimed", expected_unavailable=[])
+    assert s1 is JobState.FAILED and store.flows.get_flow(flow.id).state is FlowState.RUNNING
+    _, s2 = await _run_ask(store, subject, "ask-2", "fix/one", expected_unavailable=["fix/claimed"])
+    assert s2 is JobState.FAILED and store.flows.get_flow(flow.id).state is FlowState.RUNNING
+    _, s3 = await _run_ask(store, subject, "ask-3", "fix/two", expected_unavailable=["fix/claimed", "fix/one"])
+    assert s3 is JobState.FAILED and store.flows.get_flow(flow.id).state is FlowState.BLOCKED
+    notices = [item.body for item in ActivityStore(store.database).page(flow.id).items if item.source == "workflow_result"]
+    assert any("fix/claimed" in body and "自动重试 1/2" in body for body in notices)
+    assert any("fix/two" in body and "点击重试" in body for body in notices)
+
+    # Manual retry carries every collided branch forward and recovers once a fresh slug is returned.
+    assert service.retry(store.flows.get_flow(flow.id))
+    _, s4 = await _run_ask(store, subject, "ask-4", "fix/fresh", expected_unavailable=["fix/claimed", "fix/one", "fix/two"])
+    assert s4 is JobState.DONE and store.attempts.get_delivery(flow.id).branch == "fix/fresh"
+    coding = JobSchedulingService(store.database).assign_job("worker-a", "coding-1", "epoch")
+    assert coding is not None and store.jobs.frozen_coding(coding).branch == "fix/fresh"

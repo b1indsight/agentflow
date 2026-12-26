@@ -503,6 +503,14 @@ def test_ask_task_and_result_protocol_contracts() -> None:
     assert execution.AskTask.model_validate_json(ask_task.model_dump_json()) == ask_task
     wire = ask_task.model_dump(mode="json")
     assert wire["input"] == {"issue_number": None, "task_content": "Migrate orders table", "need_naming": True}
+    retried_ask = execution.AskTask(
+        flow_id=3, attempt_id=7, repo="owner/repo", coding_agent="codex",
+        input=execution.PreparationInput(
+            issue_number=None, task_content="Migrate orders table", unavailable_branches=["feat/taken"],
+        ),
+    )
+    assert execution.AskTask.model_validate_json(retried_ask.model_dump_json()) == retried_ask
+    assert retried_ask.model_dump(mode="json")["input"]["unavailable_branches"] == ["feat/taken"]
     flat = wire.pop("input")
     with pytest.raises(ValidationError):
         execution.AskTask.model_validate({**wire, **flat})

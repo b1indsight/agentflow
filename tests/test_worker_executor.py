@@ -715,11 +715,17 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
     result = await executor.execute(ask_short, None, context=ExecutionContext(journal_short), tool_caller=RecordingToolCaller())
     assert result == execution_rpc.AskResult(output=execution_rpc.PreparationOutput())
 
-    # 2. Ask mode rejects dirty edits made to the workspace.
+    # 2. Ask mode rejects dirty edits and cleans them on retry while preserving ignored links.
     class DirtyAskAgent(RecordingAgent):
-        async def start(self, task, cwd, **kwargs):
+        async def start(self, task, cwd, *, context=None, **kwargs):
+            assert context is not None and context.read_only is True
             (cwd / "dirty.txt").write_text("oops")
             return models.CodingExecutionResult("ask-dirty", '{"title":"Bad","branch_slug":"fix/dirty"}', 0)
+
+    ignored = repo / ".agents/skills"
+    ignored.mkdir(parents=True, exist_ok=True)
+    (ignored / ".gitignore").write_text("# FlowTool workspace links\n/.gitignore\n/kept\n")
+    (ignored / "kept").write_text("skill")
 
     ask_named = ask_short.model_copy(deep=True)
     ask_named.input.need_naming = True
@@ -729,10 +735,30 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
         workspace=binding.workspace, generation=binding.generation,
     ).model_copy(update={"assignment_token": "ask-dirty", "task": ask_named, "secret": None}))
     journal_dirty.record_started()
-    dirty_executor = WorkerExecutor(DirtyAskAgent(), workspaces=pool)
-    with pytest.raises(VcsVerificationError):
-        await dirty_executor.execute(ask_named, None, context=ExecutionContext(journal_dirty), tool_caller=RecordingToolCaller())
+    with pytest.raises(VcsVerificationError, match="uncommitted changes"):
+        await WorkerExecutor(DirtyAskAgent(), workspaces=pool).execute(
+            ask_named, None, context=ExecutionContext(journal_dirty), tool_caller=RecordingToolCaller(),
+        )
     assert (repo / "dirty.txt").exists()
+
+    class CleanAskAgent(RecordingAgent):
+        async def start(self, task, cwd, *, context=None, **kwargs):
+            assert context is not None and context.read_only is True
+            assert not (cwd / "dirty.txt").exists() and (cwd / ".agents/skills/kept").read_text() == "skill"
+            return models.CodingExecutionResult("ask-clean", '{"title":"Good","branch_slug":"fix/clean"}', 0)
+
+    journal_retry = ExecutionState(tmp_path / "retry-state", flow_id=journal.assignment.flow_id)
+    journal_retry.record_received(assignment_args(
+        flow_id=journal.assignment.flow_id, job_id=12,
+        workspace=binding.workspace, generation=binding.generation,
+    ).model_copy(update={"assignment_token": "ask-retry", "task": ask_named, "secret": None}))
+    journal_retry.record_started()
+    retried = await WorkerExecutor(CleanAskAgent(), workspaces=pool).execute(
+        ask_named, None, context=ExecutionContext(journal_retry), tool_caller=RecordingToolCaller(),
+    )
+    assert retried == execution_rpc.AskResult(
+        output=execution_rpc.PreparationOutput(title="Good", branch_slug="fix/clean", session_id="ask-clean"),
+    )
 
 
 @pytest.mark.parametrize("detail,hint", [

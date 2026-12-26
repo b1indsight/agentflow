@@ -39,6 +39,7 @@ from app.controler.workflow.initial import initial_plan
 from app.controler.workflow.plans import failed_plan, observed_session_error
 from app.controler.workflow.preparation import (
     AttemptTaskUnavailable,
+    BranchAlreadyExists,
     PreparationReadFailure,
     PreparationReads,
 )
@@ -74,8 +75,12 @@ from app.persistence.scheduling import WaitStore
 from app.persistence.session_archives import SessionArchiveStore
 from app.plugins import emit_hook
 
+MAX_ASK_BRANCH_RETRIES = 2
 
-def _coding_failure(job: Job, now: datetime) -> Observation:
+
+def _coding_failure(
+    job: Job, now: datetime, *, branch_conflict: str | None = None, retrying: tuple[int, int] | None = None,
+) -> Observation:
     """Expose a safe diagnostic from the verified inbox even without a native Agent transcript."""
     assert job.result_payload is not None and job.result_digest is not None
     inbox = decode_result_inbox(job.result_payload, job_id=job.id, assignment_token=job.assignment_token,
@@ -89,7 +94,12 @@ def _coding_failure(job: Job, now: datetime) -> Observation:
         if isinstance(result, WorkspaceInitResult):
             body = "Worker 已返回初始化结果，控制端无法确认工作区基线。"
         elif isinstance(result, AskResult):
-            body = "Worker 已返回准备结果，控制端无法确认分支基线。"
+            if branch_conflict and retrying is not None:
+                body = f"目标分支 `{branch_conflict}` 已存在，已反馈重新生成分支名（自动重试 {retrying[0]}/{retrying[1]}）。"
+            elif branch_conflict:
+                body = f"目标分支 `{branch_conflict}` 已存在，无法确认可用分支基线。可清理同名分支或点击重试避开冲突。"
+            else:
+                body = "Worker 已返回准备结果，控制端无法确认分支基线。"
         elif isinstance(result, CodingResult) and result.exit_code:
             author, body = "Worker", coding_failure_status(result)
         else:
@@ -252,6 +262,7 @@ class ResultApplication:
         ask_existing_delivery: FlowDelivery | None = None
         ask_branch: str | None = None
         ask_branch_verified = False
+        ask_branch_conflict: str | None = None
         if (job.kind is JobKind.INITIAL and plan.state is JobState.DONE and failure is None
                 and flow.accepts(JobKind.CODING) and flow.current_attempt_id == job.attempt_id):
             try:
@@ -284,6 +295,9 @@ class ResultApplication:
                         if self._defer_read(job, exc):
                             raise ResultPending(str(exc.error)) from exc
                         failure = str(exc.error)
+                    except BranchAlreadyExists as exc:
+                        ask_branch_conflict = ask_result.branch_slug
+                        failure = str(exc)
                     except AttemptTaskUnavailable as exc:
                         failure = str(exc)
             else:
@@ -346,10 +360,12 @@ class ResultApplication:
                     )
                 failure = None
             state = JobState.FAILED if failure else plan.state
+            ask_retried: tuple[int, int] | None = None
             if flow.state not in TERMINAL_STATES and not retired:
                 if flow.current_attempt_id != plan.attempt_id:
                     failure = "result attempt is no longer current"
                     state = JobState.FAILED
+                    ask_branch_conflict = None
                 else:
                     if current.kind is JobKind.INITIAL and state is JobState.DONE:
                         try:
@@ -361,34 +377,60 @@ class ResultApplication:
                     elif current.kind is JobKind.ASK and state is JobState.DONE:
                         if not ask_branch_verified or (ask_existing_delivery is None) != (delivery is None):
                             raise ResultPending("Flow delivery changed while verifying Ask result")
-                        try:
-                            with tx.transaction() as followup_tx:
-                                if delivery is None:
-                                    assert ask_result is not None and isinstance(ask_result.title, str)
-                                    assert isinstance(ask_branch, str)
-                                    FlowStore(followup_tx).set_title(flow.id, current.id, ask_result.title.strip())
-                                    target_branch = ask_branch
-                                else:
-                                    target_branch = delivery.branch
-                                initial = JobStore(followup_tx).latest_initial(flow.required_attempt_id)
-                                if initial is None or initial.state is not JobState.DONE:
-                                    raise ValueError("Ask requires completed workspace initialization")
-                                saved_issue = (current.payload or {}).get("issue_content")
-                                AttemptService(followup_tx).enqueue_coding(
-                                    flow, branch=target_branch, initial=initial,
-                                    issue_content=saved_issue if isinstance(saved_issue, str) else None,
-                                )
-                        except (ValueError, AttemptTaskUnavailable) as error:
-                            failure = f"Could not queue coding after Ask preparation: {error}"
+                        if (delivery is None and ask_branch is not None
+                                and any(o.id != flow.id for o in attempts_tx.branch_owners(flow.repo, ask_branch))):
+                            assert ask_result is not None and isinstance(ask_result.branch_slug, str)
+                            ask_branch_conflict = ask_result.branch_slug
+                            failure = f"Flow branch {ask_branch!r} is already claimed by another active Flow"
                             state = JobState.FAILED
-                    self._commit(tx, flow, current, plan, failure, remote)
+                        else:
+                            try:
+                                with tx.transaction() as followup_tx:
+                                    if delivery is None:
+                                        assert ask_result is not None and isinstance(ask_result.title, str)
+                                        assert isinstance(ask_branch, str)
+                                        FlowStore(followup_tx).set_title(flow.id, current.id, ask_result.title.strip())
+                                        target_branch = ask_branch
+                                    else:
+                                        target_branch = delivery.branch
+                                    initial = JobStore(followup_tx).latest_initial(flow.required_attempt_id)
+                                    if initial is None or initial.state is not JobState.DONE:
+                                        raise ValueError("Ask requires completed workspace initialization")
+                                    saved_issue = (current.payload or {}).get("issue_content")
+                                    AttemptService(followup_tx).enqueue_coding(
+                                        flow, branch=target_branch, initial=initial,
+                                        issue_content=saved_issue if isinstance(saved_issue, str) else None,
+                                    )
+                            except (ValueError, AttemptTaskUnavailable) as error:
+                                failure = f"Could not queue coding after Ask preparation: {error}"
+                                state = JobState.FAILED
+                    if current.kind is JobKind.ASK and ask_branch_conflict is not None:
+                        if (ask_existing_delivery is None) != (delivery is None):
+                            raise ResultPending("Flow delivery changed while verifying Ask result")
+                        retries = int((current.payload or {}).get("branch_conflict_retries", 0))
+                        if retries < MAX_ASK_BRANCH_RETRIES:
+                            try:
+                                with tx.transaction() as followup_tx:
+                                    AttemptService(followup_tx).retry_ask(
+                                        flow, current, rejected_branch=ask_branch_conflict,
+                                        branch_conflict_retries=retries + 1,
+                                        source_job_id=current.id, source_key="ask_branch_retry",
+                                    )
+                                ask_retried = (retries + 1, MAX_ASK_BRANCH_RETRIES)
+                            except (ValueError, AttemptTaskUnavailable) as error:
+                                failure = f"Could not retry Ask after branch conflict: {error}"
+                    self._commit(tx, flow, current, plan, None if ask_retried else failure, remote)
             if failure or plan.error:
                 jobs_tx.set_job_error(job_id, failure or plan.error or "result failed")
                 result_store_tx.skip_remaining(job_id, failure or plan.error or "result failed")
             if not jobs_tx.complete_persisted_result(job_id, state):
                 raise ResultPending("result has not reached its atomic completion boundary")
             if state is JobState.FAILED and current.uses_workspace:
-                ActivityStore(tx).append(flow.id, _coding_failure(current, tx.now()))
+                ActivityStore(tx).append(flow.id, _coding_failure(
+                    current, tx.now(),
+                    branch_conflict=ask_branch if ask_branch_conflict else None,
+                    retrying=ask_retried,
+                ))
             flows_tx = FlowStore(tx)
             if current.attempt_id == flow.current_attempt_id:
                 # Even a failed INITIAL retains its checkout. Explicit finalization

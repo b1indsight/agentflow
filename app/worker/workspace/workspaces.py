@@ -43,6 +43,7 @@ from app.worker.workspace.git_identity import configure_git_identity
 from app.worker.workspace.skill import SkillService
 from app.worker.workspace.vcs import (
     VcsVerificationError,
+    clean_repository,
     ensure_seed,
     ignored_files,
     prepare_checkout,
@@ -84,6 +85,10 @@ class WorkspaceCheckout:
     async def configure_git_identity(self, bot_login: str, bot_user_id: int) -> None:
         async with self._pool._repository_locks[self.binding.repository]:
             await configure_git_identity(self.path, bot_login, bot_user_id)
+
+    async def clean(self) -> None:
+        async with self._pool._repository_locks[self.binding.repository]:
+            await clean_repository(self.path)
 
 
 class RepositoryProvisionError(VcsVerificationError):

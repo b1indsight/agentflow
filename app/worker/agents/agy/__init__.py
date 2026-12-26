@@ -19,7 +19,9 @@ from app.worker.agents.agy.usage import read_usage
 from app.worker.agents.base import (
     AgentPrompt,
     CliCodingAgent,
+    ExecutionAccess,
     cli_prompt,
+    execution_access,
     mcp_endpoint,
     redact_execution_result,
 )
@@ -30,6 +32,17 @@ from app.worker.workspace.credentials import (
     agent_environment,
     write_images,
 )
+
+
+def _restricted_agy_settings(access: ExecutionAccess) -> dict[str, JsonValue]:
+    deny: list[JsonValue] = ["write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"]
+    if access == "no_tools":
+        deny.insert(0, "read_file(*)")
+    return {
+        "agentMode": "", "toolPermission": "request-review",
+        "allowNonWorkspaceAccess": False, "enableTerminalSandbox": True,
+        "permissions": {"allow": [], "ask": [], "deny": deny},
+    }
 
 
 def _conversation_id(value: object) -> str:
@@ -150,8 +163,10 @@ class AgyAgent(CliCodingAgent):
         model: str | None, effort: str | None, max_output_bytes: int,
     ) -> CodingExecutionResult:
         self._require_trusted_host()
-        args = ["agy", "--output-format", "stream-json", "--dangerously-skip-permissions",
-                "--disable-slash-commands"]
+        access = execution_access(prompt, context)
+        args = ["agy", "--output-format", "stream-json", "--disable-slash-commands"]
+        if access == "write":
+            args.append("--dangerously-skip-permissions")
         if session_id is not None:
             prefix, _, native = session_id.partition("-")
             try:
@@ -171,6 +186,12 @@ class AgyAgent(CliCodingAgent):
         text = cli_prompt(prompt)
         with tempfile.TemporaryDirectory(prefix="agentflow-agy-") as directory:
             run = Path(directory)
+            if access != "write":
+                settings_path = run / "settings.json"
+                settings_path.write_text(
+                    json.dumps(_restricted_agy_settings(access), ensure_ascii=False), encoding="utf-8",
+                )
+                args.extend(["--sandbox", "--settings", str(settings_path)])
             secrets = list(self._prepare_environment(environment, context, run))
             url, token = mcp_endpoint(context)
             # Supply the reserved server for every turn, including answer-only inference.

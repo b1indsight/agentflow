@@ -21,7 +21,13 @@ from app.contracts.conversation import (
 from app.contracts.protocol.execution import AgentUsage
 from app.contracts.protocol.tools import FORK_TIMEOUT_SECONDS, flow_tool_names
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
-from app.worker.agents.base import AgentPrompt, CliCodingAgent, cli_prompt, mcp_endpoint
+from app.worker.agents.base import (
+    AgentPrompt,
+    CliCodingAgent,
+    cli_prompt,
+    execution_access,
+    mcp_endpoint,
+)
 from app.worker.agents.codex.app_server import run_app_server
 from app.worker.agents.codex.converter import (
     redact_text,
@@ -153,8 +159,10 @@ class CodexAgent(CliCodingAgent):
     ) -> CodingExecutionResult:
         """Supervise one isolated Codex App Server stdio process per execution."""
         self._require_trusted_host()
+        access = execution_access(prompt, context)
+        sandbox = "danger-full-access" if access == "write" else "read-only"
         with tempfile.TemporaryDirectory(prefix="agentflow-coding-") as directory:
-            thread: dict = {"cwd": str(cwd), "approvalPolicy": "never", "sandbox": "danger-full-access"}
+            thread: dict = {"cwd": str(cwd), "approvalPolicy": "never", "sandbox": sandbox}
             if session_id is not None:
                 if model is None:
                     try:
