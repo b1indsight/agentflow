@@ -715,12 +715,11 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
     result = await executor.execute(ask_short, None, context=ExecutionContext(journal_short), tool_caller=RecordingToolCaller())
     assert result == execution_rpc.AskResult(output=execution_rpc.PreparationOutput())
 
-    # 2. Ask mode rejects dirty edits made to the workspace and resets cleanly on retry.
+    # 2. Ask mode rejects dirty edits and cleans them on retry while preserving ignored links.
     class DirtyAskAgent(RecordingAgent):
         async def start(self, task, cwd, *, context=None, **kwargs):
             assert context is not None and context.read_only is True
             (cwd / "dirty.txt").write_text("oops")
-            (cwd / "README.md").write_text("mutated\n")
             return models.CodingExecutionResult("ask-dirty", '{"title":"Bad","branch_slug":"fix/dirty"}', 0)
 
     ignored = repo / ".agents/skills"
@@ -736,24 +735,16 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
         workspace=binding.workspace, generation=binding.generation,
     ).model_copy(update={"assignment_token": "ask-dirty", "task": ask_named, "secret": None}))
     journal_dirty.record_started()
-    dirty_executor = WorkerExecutor(DirtyAskAgent(), workspaces=pool)
     with pytest.raises(VcsVerificationError, match="uncommitted changes"):
-        await dirty_executor.execute(ask_named, None, context=ExecutionContext(journal_dirty), tool_caller=RecordingToolCaller())
+        await WorkerExecutor(DirtyAskAgent(), workspaces=pool).execute(
+            ask_named, None, context=ExecutionContext(journal_dirty), tool_caller=RecordingToolCaller(),
+        )
     assert (repo / "dirty.txt").exists()
 
-    # Also simulate a stray commit moving HEAD away from the pinned baseline.
-    await asyncio.to_thread(subprocess.run, ["git", "add", "README.md", "dirty.txt"], cwd=repo, check=True)
-    await asyncio.to_thread(subprocess.run, ["git", "commit", "-m", "stray ask commit"], cwd=repo, check=True)
-    moved = (await asyncio.to_thread(subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=repo, text=True)).strip()
-    assert moved != pool.get(binding).baseline
-
-    # Retrying Ask on the same workspace resets both working tree and HEAD while preserving ignored links.
     class CleanAskAgent(RecordingAgent):
         async def start(self, task, cwd, *, context=None, **kwargs):
             assert context is not None and context.read_only is True
-            assert not (cwd / "dirty.txt").exists()
-            assert (cwd / "README.md").read_text() == "base\n"
-            assert (cwd / ".agents/skills/kept").read_text() == "skill"
+            assert not (cwd / "dirty.txt").exists() and (cwd / ".agents/skills/kept").read_text() == "skill"
             return models.CodingExecutionResult("ask-clean", '{"title":"Good","branch_slug":"fix/clean"}', 0)
 
     journal_retry = ExecutionState(tmp_path / "retry-state", flow_id=journal.assignment.flow_id)
@@ -762,13 +753,12 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
         workspace=binding.workspace, generation=binding.generation,
     ).model_copy(update={"assignment_token": "ask-retry", "task": ask_named, "secret": None}))
     journal_retry.record_started()
-    clean_executor = WorkerExecutor(CleanAskAgent(), workspaces=pool)
-    retried = await clean_executor.execute(ask_named, None, context=ExecutionContext(journal_retry), tool_caller=RecordingToolCaller())
+    retried = await WorkerExecutor(CleanAskAgent(), workspaces=pool).execute(
+        ask_named, None, context=ExecutionContext(journal_retry), tool_caller=RecordingToolCaller(),
+    )
     assert retried == execution_rpc.AskResult(
         output=execution_rpc.PreparationOutput(title="Good", branch_slug="fix/clean", session_id="ask-clean"),
     )
-    restored = (await asyncio.to_thread(subprocess.check_output, ["git", "rev-parse", "HEAD"], cwd=repo, text=True)).strip()
-    assert restored == pool.get(binding).baseline
 
 
 @pytest.mark.parametrize("detail,hint", [

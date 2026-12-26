@@ -189,7 +189,7 @@ class WorkerExecutor:
         self, state: ExecutionState, task: AskTask, agent: CodingAgent, assignment: AssignmentArguments, workspace: WorkspaceCheckout,
     ) -> AskResult:
         """Run read-only workspace preparation with utility model settings."""
-        await workspace.reset_to_baseline()
+        await workspace.clean()
         skills = self.skills.for_workspace(workspace)
         candidates = skills.optional_candidates()
         try:

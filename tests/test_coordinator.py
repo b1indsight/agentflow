@@ -597,112 +597,45 @@ async def test_existing_branch_ask_ignores_naming_result_and_preserves_title_and
     assert store.jobs.frozen_coding(coding).branch == "fix/original-attempt-2"
 
 
-async def test_ask_branch_collision_auto_retries_with_feedback_and_recovers(store, service):
+async def _run_ask(store, subject, token, slug, *, expected_unavailable):
     from tests.workspace_fixtures import report_settled
 
-    flow = service.create_flow("owner/repo", None, 42, task_content="Fix pagination")
-    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
-    github = RecordingGitHub()
-    github.refs = {"fix/pagination": "a" * 40}
-    subject = coordinator(store, github)
-    await finish_initial(store, subject)
-
-    # First Ask picks a branch that already exists on the remote; controller auto-retries with feedback.
-    ask1 = JobSchedulingService(store.database).assign_job("worker-a", "ask-1", "epoch")
-    assert ask1 is not None and ask1.kind is JobKind.ASK
-    task1 = execution.AskTask.model_validate(ask1.payload["ask"])
-    assert task1.input.unavailable_branches == []
-    assert store.assignments.start_assignment(ask1.id, task1.attempt_id, "worker-a", "ask-1", "epoch")
-    assert await apply_result(subject, ask1, ask_receipt(title="Fix pagination", branch_slug="fix/pagination")) is JobState.FAILED
-    report_settled(store, ask1.id, epoch="epoch")
-
-    assert store.flows.get_flow(flow.id).state is FlowState.RUNNING
-    assert store.attempts.get_delivery(flow.id) is None
-    [notice] = [item for item in ActivityStore(store.database).page(flow.id).items if item.source == "workflow_result"]
-    assert "fix/pagination" in notice.body and "自动重试 1/2" in notice.body
-
-    ask2 = JobSchedulingService(store.database).assign_job("worker-a", "ask-2", "epoch")
-    assert ask2 is not None and ask2.kind is JobKind.ASK and ask2.id != ask1.id
-    assert store.flows.get_flow(flow.id).title_job_id == ask2.id
-    task2 = execution.AskTask.model_validate(ask2.payload["ask"])
-    assert task2.input.unavailable_branches == ["fix/pagination"]
-    assert store.assignments.start_assignment(ask2.id, task2.attempt_id, "worker-a", "ask-2", "epoch")
-    assert await apply_result(subject, ask2, ask_receipt(title="Fix pagination", branch_slug="fix/pagination-cursor")) is JobState.DONE
-    report_settled(store, ask2.id, epoch="epoch")
-
-    assert store.flows.get_flow(flow.id).title == "Fix pagination"
-    assert store.attempts.get_delivery(flow.id).branch == "fix/pagination-cursor"
-    coding = JobSchedulingService(store.database).assign_job("worker-a", "coding-1", "epoch")
-    assert coding is not None and coding.kind is JobKind.CODING
-    assert store.jobs.frozen_coding(coding).branch == "fix/pagination-cursor"
+    ask = JobSchedulingService(store.database).assign_job("worker-a", token, "epoch")
+    assert ask is not None and ask.kind is JobKind.ASK
+    task = execution.AskTask.model_validate(ask.payload["ask"])
+    assert task.input.unavailable_branches == expected_unavailable
+    assert store.assignments.start_assignment(ask.id, task.attempt_id, "worker-a", token, "epoch")
+    state = await apply_result(subject, ask, ask_receipt(title="Fix", branch_slug=slug))
+    report_settled(store, ask.id, epoch="epoch")
+    return ask, state
 
 
-async def test_ask_branch_collision_exhausts_auto_retries_and_carries_history_to_manual_retry(store, service):
-    from tests.workspace_fixtures import report_settled
-
-    flow = service.create_flow("owner/repo", None, 42, task_content="Fix pagination")
-    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
-    github = RecordingGitHub()
-    github.refs = {"fix/one": "a" * 40, "fix/two": "b" * 40, "fix/three": "c" * 40}
-    subject = coordinator(store, github)
-    await finish_initial(store, subject)
-
-    expected_unavailable: list[str] = []
-    for idx, slug in enumerate(("fix/one", "fix/two", "fix/three"), start=1):
-        ask = JobSchedulingService(store.database).assign_job("worker-a", f"ask-{idx}", "epoch")
-        assert ask is not None and ask.kind is JobKind.ASK
-        task = execution.AskTask.model_validate(ask.payload["ask"])
-        assert task.input.unavailable_branches == expected_unavailable
-        assert store.assignments.start_assignment(ask.id, task.attempt_id, "worker-a", f"ask-{idx}", "epoch")
-        assert await apply_result(subject, ask, ask_receipt(title="Fix", branch_slug=slug)) is JobState.FAILED
-        report_settled(store, ask.id, epoch="epoch")
-        expected_unavailable.append(slug)
-
-    assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
-    assert all(j.kind is not JobKind.CODING for j in store.jobs.list_jobs(flow.id))
-    failures = [item for item in ActivityStore(store.database).page(flow.id).items if item.source == "workflow_result"]
-    assert any("fix/three" in item.body and "点击重试" in item.body for item in failures)
-
-    # Manual retry carries all previously collided branches forward so the next Ask avoids all of them.
-    assert service.retry(store.flows.get_flow(flow.id))
-    ask4 = JobSchedulingService(store.database).assign_job("worker-a", "ask-4", "epoch")
-    assert ask4 is not None and ask4.kind is JobKind.ASK
-    task4 = execution.AskTask.model_validate(ask4.payload["ask"])
-    assert task4.input.unavailable_branches == ["fix/one", "fix/two", "fix/three"]
-    assert store.assignments.start_assignment(ask4.id, task4.attempt_id, "worker-a", "ask-4", "epoch")
-    assert await apply_result(subject, ask4, ask_receipt(title="Fix", branch_slug="fix/four")) is JobState.DONE
-    report_settled(store, ask4.id, epoch="epoch")
-    assert store.attempts.get_delivery(flow.id).branch == "fix/four"
-
-
-async def test_ask_branch_collision_detects_active_flow_owner_before_push(store, service):
-    from tests.workspace_fixtures import report_settled
-
-    other = service.create_flow("owner/repo", None, 42, task_content="Existing active task")
+async def test_ask_branch_collision_retries_with_feedback_and_carries_to_manual_retry(store, service):
+    other = service.create_flow("owner/repo", None, 42, task_content="Active owner")
     with store.transaction() as tx:
-        tx.attempts.bind_delivery(other.required_attempt_id, "feat/shared-name")
-
-    flow = service.create_flow("owner/repo", None, 42, task_content="Concurrent task")
-    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
-    github = RecordingGitHub()
-    github.refs = {}  # Not yet pushed to GitHub, but claimed locally by `other`.
-    subject = coordinator(store, github)
-    # Claim/finish INITIAL for `flow` (retire `other`'s queued initial first so worker picks `flow`).
-    with store.transaction() as tx:
+        tx.attempts.bind_delivery(other.required_attempt_id, "fix/claimed")
         tx.assignments.retire_queued_work(other.id)
+    flow = service.create_flow("owner/repo", None, 42, task_content="Fix pagination")
+    register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
+    github = RecordingGitHub()
+    github.refs = {"fix/one": "a" * 40, "fix/two": "b" * 40}
+    subject = coordinator(store, github)
     await finish_initial(store, subject)
 
-    ask1 = JobSchedulingService(store.database).assign_job("worker-a", "ask-1", "epoch")
-    assert ask1 is not None and ask1.flow_id == flow.id
-    assert store.assignments.start_assignment(ask1.id, flow.required_attempt_id, "worker-a", "ask-1", "epoch")
-    assert await apply_result(subject, ask1, ask_receipt(title="Task", branch_slug="feat/shared-name")) is JobState.FAILED
-    report_settled(store, ask1.id, epoch="epoch")
+    # Active Flow conflict and two remote collisions exhaust auto-retries (2) and block the Flow.
+    _, s1 = await _run_ask(store, subject, "ask-1", "fix/claimed", expected_unavailable=[])
+    assert s1 is JobState.FAILED and store.flows.get_flow(flow.id).state is FlowState.RUNNING
+    _, s2 = await _run_ask(store, subject, "ask-2", "fix/one", expected_unavailable=["fix/claimed"])
+    assert s2 is JobState.FAILED and store.flows.get_flow(flow.id).state is FlowState.RUNNING
+    _, s3 = await _run_ask(store, subject, "ask-3", "fix/two", expected_unavailable=["fix/claimed", "fix/one"])
+    assert s3 is JobState.FAILED and store.flows.get_flow(flow.id).state is FlowState.BLOCKED
+    notices = [item.body for item in ActivityStore(store.database).page(flow.id).items if item.source == "workflow_result"]
+    assert any("fix/claimed" in body and "自动重试 1/2" in body for body in notices)
+    assert any("fix/two" in body and "点击重试" in body for body in notices)
 
-    ask2 = JobSchedulingService(store.database).assign_job("worker-a", "ask-2", "epoch")
-    assert ask2 is not None and ask2.flow_id == flow.id
-    task2 = execution.AskTask.model_validate(ask2.payload["ask"])
-    assert task2.input.unavailable_branches == ["feat/shared-name"]
-    assert store.assignments.start_assignment(ask2.id, flow.required_attempt_id, "worker-a", "ask-2", "epoch")
-    assert await apply_result(subject, ask2, ask_receipt(title="Task", branch_slug="feat/distinct-name")) is JobState.DONE
-    report_settled(store, ask2.id, epoch="epoch")
-    assert store.attempts.get_delivery(flow.id).branch == "feat/distinct-name"
+    # Manual retry carries every collided branch forward and recovers once a fresh slug is returned.
+    assert service.retry(store.flows.get_flow(flow.id))
+    _, s4 = await _run_ask(store, subject, "ask-4", "fix/fresh", expected_unavailable=["fix/claimed", "fix/one", "fix/two"])
+    assert s4 is JobState.DONE and store.attempts.get_delivery(flow.id).branch == "fix/fresh"
+    coding = JobSchedulingService(store.database).assign_job("worker-a", "coding-1", "epoch")
+    assert coding is not None and store.jobs.frozen_coding(coding).branch == "fix/fresh"

@@ -396,9 +396,3 @@ class JobStore(Repository):
 
     def set_job_error(self, job_id: int, reason: str) -> None:
         self._db.exec("UPDATE jobs SET last_error=%s WHERE id=%s", (reason, job_id))
-
-    def merge_payload(self, job_id: int, updates: dict[str, object]) -> None:
-        self._db.exec(
-            "UPDATE jobs SET payload=COALESCE(payload,'{}'::jsonb) || %s WHERE id=%s",
-            (Jsonb(updates), job_id),
-        )

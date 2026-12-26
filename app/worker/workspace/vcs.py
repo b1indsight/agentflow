@@ -233,33 +233,6 @@ async def clean_repository(repo: Path) -> None:
     await require_idle_repository(repo)
 
 
-async def reset_to_baseline(repo: Path, revision: str) -> None:
-    """Restore an initialized checkout to its pinned baseline without dropping ignored caches."""
-    await clean_repository(repo)
-    if (repo / ".jj").exists():
-        parents = (await _required_stdout(
-            "workspace", "jj", "log", "-r", "@-", "--no-graph", "-T", 'commit_id ++ "\\n"', cwd=repo,
-        )).splitlines()
-        if parents != [revision]:
-            current = set((await _required_stdout(
-                "workspace", "jj", "file", "list", "-T", r'"\x00" ++ path ++ "\x00"', cwd=repo,
-            )).split("\0"))
-            target = (await _required_stdout(
-                "workspace", "jj", "file", "list", "-r", revision,
-                "-T", r'"\x00" ++ path ++ "\x00"', cwd=repo,
-            )).split("\0")
-            _require_retained_paths(repo, current, target)
-            await _required_stdout("workspace", "jj", "new", revision, cwd=repo)
-            await clean_repository(repo)
-    elif (repo / ".git").exists():
-        head = await _required_stdout("workspace", "git", "rev-parse", "--verify", "HEAD", cwd=repo)
-        if head != revision:
-            await _required_stdout(
-                "workspace", "git", "checkout", "--no-overwrite-ignore", "--detach", revision, cwd=repo,
-            )
-            await clean_repository(repo)
-
-
 async def align_repository(repo: Path, seed: Path, revision: str) -> None:
     """Move only an idle managed copy to the fetched remote commit, preserving caches."""
     await require_idle_repository(seed)

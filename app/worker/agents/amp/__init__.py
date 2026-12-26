@@ -50,54 +50,33 @@ from app.worker.workspace.git_identity import disables_amp_coauthor
 _SESSION_ID = TypeAdapter(SessionId)
 AMP_BIN = "amp"
 EXPORT_TIMEOUT = 20
-_AMP_READ_ONLY_PERMISSIONS: list[dict[str, str]] = [
-    {"tool": "Read", "action": "allow"},
-    {"tool": "Grep", "action": "allow"},
-    {"tool": "glob", "action": "allow"},
-    {"tool": "Glob", "action": "allow"},
-    {"tool": "view_media", "action": "allow"},
-    {"tool": "*", "action": "reject"},
-]
-_AMP_NO_TOOLS_PERMISSIONS: list[dict[str, str]] = [
-    {"tool": "*", "action": "reject"},
-]
-
-
-def _amp_user_settings_path(environment: Mapping[str, str]) -> Path | None:
-    explicit = environment.get("AMP_SETTINGS_FILE")
-    if explicit:
-        return Path(explicit)
-    xdg = environment.get("XDG_CONFIG_HOME")
-    if xdg:
-        return Path(xdg) / "amp" / "settings.json"
-    home = environment.get("HOME")
-    if home:
-        return Path(home) / ".config" / "amp" / "settings.json"
-    return None
+_AMP_READ_ONLY_TOOLS = ("Read", "Grep", "glob", "Glob", "view_media")
 
 
 def _write_restricted_settings(
     run_directory: Path, environment: Mapping[str, str], access: ExecutionAccess,
 ) -> Path:
+    source = (
+        Path(environment["AMP_SETTINGS_FILE"]) if environment.get("AMP_SETTINGS_FILE")
+        else Path(environment["XDG_CONFIG_HOME"]) / "amp/settings.json" if environment.get("XDG_CONFIG_HOME")
+        else Path(environment["HOME"]) / ".config/amp/settings.json" if environment.get("HOME")
+        else None
+    )
     settings: dict[str, Any] = {}
-    source = _amp_user_settings_path(environment)
-    if source is not None:
+    if source and source.is_file():
         try:
-            if source.is_file():
-                loaded = json.loads(source.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict):
-                    settings = dict(loaded)
+            loaded = json.loads(source.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                settings = dict(loaded)
         except (OSError, ValueError):
             pass
     settings.pop("amp.mcpServers", None)
     settings["amp.dangerouslyAllowAll"] = False
-    settings["amp.permissions"] = (
-        _AMP_NO_TOOLS_PERMISSIONS if access == "no_tools" else _AMP_READ_ONLY_PERMISSIONS
-    )
+    allow = [] if access == "no_tools" else [{"tool": t, "action": "allow"} for t in _AMP_READ_ONLY_TOOLS]
+    settings["amp.permissions"] = [*allow, {"tool": "*", "action": "reject"}]
     target = run_directory / "settings.json"
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(settings, handle, ensure_ascii=False)
+    with os.fdopen(os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        json.dump(settings, f, ensure_ascii=False)
     return target
 
 

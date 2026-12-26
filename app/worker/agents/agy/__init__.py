@@ -35,20 +35,12 @@ from app.worker.workspace.credentials import (
 
 
 def _restricted_agy_settings(access: ExecutionAccess) -> dict[str, JsonValue]:
-    deny: list[JsonValue] = [
-        "write_file(*)",
-        "command(*)",
-        "read_url(*)",
-        "execute_url(*)",
-        "mcp(*)",
-    ]
+    deny: list[JsonValue] = ["write_file(*)", "command(*)", "read_url(*)", "execute_url(*)", "mcp(*)"]
     if access == "no_tools":
         deny.insert(0, "read_file(*)")
     return {
-        "agentMode": "",
-        "toolPermission": "request-review",
-        "allowNonWorkspaceAccess": False,
-        "enableTerminalSandbox": True,
+        "agentMode": "", "toolPermission": "request-review",
+        "allowNonWorkspaceAccess": False, "enableTerminalSandbox": True,
         "permissions": {"allow": [], "ask": [], "deny": deny},
     }
 
