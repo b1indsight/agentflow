@@ -9,7 +9,6 @@ import httpx
 import pytest
 
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
-from app.contracts.protocol.common import ExecutionIdentity
 from app.contracts.protocol.execution import CodingTask
 from app.contracts.protocol.tools import ShareFile, ShareOutcome
 from app.controler.config import FileShareRule, ServerSettings
@@ -71,7 +70,7 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
             # Both entry points must reject requests when the shared slots are full.
             async with AsyncExitStack() as busy:
                 for _ in range(4):
-                    await busy.enter_async_context(worker._registration())
+                    await busy.enter_async_context(worker.transport._registration())
                 with pytest.raises(FileFailure, match="query_busy"):
                     await worker.register_file(report)
                 await register(error="query_busy")
@@ -249,18 +248,23 @@ async def test_file_service_without_runtime(workspace_report):
 
 
 async def test_share_checks_lease_before_controller_authorization(workspace_report):
+    from app.worker.transport.client import WorkerTransportClient
+
     _, access, *_ = workspace_report
-    runtime = Mock(spec=WorkerRuntime)
-    assignment = Mock(binding=access.binding, task=CodingTask.model_construct(attempt_id=1))
-    runtime.lookup_execution.return_value.lease.side_effect = [assignment, assignment, assignment, None]
-    identity = ExecutionIdentity(job_id=1, assignment_token="token")
+    client = Mock(spec=WorkerTransportClient)
+    execution = Mock()
+    assignment = Mock(
+        job_id=1, assignment_token="token",
+        binding=access.binding, task=CodingTask.model_construct(attempt_id=1),
+    )
+    execution.lease.side_effect = [assignment, assignment, assignment, None]
     grant = ShareFile(file_ref="a" * 32, target_flow_id=2)
-    runtime._flow_request.return_value.outcome = ShareOutcome(target_flow_id=2, granted=True)
-    assert (await WorkerRuntime._transfer_file(runtime, identity, grant))["granted"]
+    client._flow_request.return_value.outcome = ShareOutcome(target_flow_id=2, granted=True)
+    assert (await WorkerTransportClient._transfer_file(client, execution, assignment, grant))["granted"]
     with pytest.raises(WorkerProtocolError, match="file_not_found"):
-        await WorkerRuntime._transfer_file(runtime, identity, grant)
-    runtime._flow_request.assert_awaited_once()
-    assert runtime._flow_request.await_args.args[0].query == grant
+        await WorkerTransportClient._transfer_file(client, execution, assignment, grant)
+    client._flow_request.assert_awaited_once()
+    assert client._flow_request.await_args.args[0].query == grant
 
 
 async def test_workspace_rejects_unsafe_paths(workspace_report):

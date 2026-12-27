@@ -2,10 +2,17 @@
 
 import os
 import re
+from typing import Literal
 from urllib.parse import quote
 from uuid import uuid4
 
-from app.contracts.conversation import MAX_HISTORY_TOOL_FIELD, Attachment
+from app.contracts.conversation import (
+    MAX_HISTORY_TIMESTAMP,
+    MAX_HISTORY_TOOL_FIELD,
+    Attachment,
+    ConversationContent,
+    HistoryItem,
+)
 from app.worker.workspace.credentials import credential_values, redact_agent_text
 
 _SURROGATES = re.compile(r"[\ud800-\udfff]+")
@@ -36,6 +43,37 @@ def unsafe_call_id(value: str | None, secrets: tuple[str, ...] | None = None) ->
 def redact_history_text(value: str, secrets: tuple[str, ...] | None = None) -> str:
     """Legacy imports use credentials available at startup."""
     return mask_invalid_unicode(redact_agent_text(value, credential_values(os.environ) if secrets is None else secrets))
+
+
+def tool_summary(
+    item_id: str, timestamp: str | None, *, result: bool, truncated: bool = False,
+) -> HistoryItem:
+    """Drop the unpairable ID and all payloads before constructing media or attachment links."""
+    kind: Literal["tool_call", "tool_result"] = "tool_result" if result else "tool_call"
+    return HistoryItem(id=item_id, timestamp=timestamp, role="tool" if result else "assistant",
+                       kind=kind, content=ConversationContent(text=kind), truncated=truncated)
+
+
+def redact_history_item(item: HistoryItem, secrets: tuple[str, ...] | None = None) -> HistoryItem:
+    """Apply current redaction rules to an existing HistoryItem, dropping unsafe tool payloads."""
+    if secrets is None:
+        secrets = credential_values(os.environ)
+    if item.timestamp:
+        item.timestamp = redact_history_field(item.timestamp, secrets, MAX_HISTORY_TIMESTAMP)
+    if unsafe_call_id(item.call_id, secrets):
+        return tool_summary(item.id, item.timestamp, result=item.kind == "tool_result", truncated=item.truncated)
+    content = item.content
+    if content.name:
+        content.name = redact_history_field(content.name, secrets, MAX_HISTORY_TOOL_FIELD)
+    if content.arguments:
+        content.arguments = redact_history_field(content.arguments, secrets)
+    content.text = redact_history_text(content.text, secrets)
+    if item._attachments:
+        item._attachments = [
+            ref for ref in item._attachments
+            if ref.link in content.text and redact_history_text(ref.name, secrets) == ref.name
+        ]
+    return item
 
 
 def _display_name(name: str, secrets: tuple[str, ...]) -> str:

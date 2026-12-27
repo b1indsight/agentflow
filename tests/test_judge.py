@@ -193,16 +193,27 @@ async def test_child_output_and_exit_contract(monkeypatch, tmp_path):
     assert not list(tmp_path.iterdir())
 
 
-@pytest.mark.parametrize("error,failure", [(TimeoutError, "execution_timeout"), (asyncio.CancelledError, None)])
-async def test_timeout_and_cancellation_kill_and_reap_child(monkeypatch, error, failure, judge_for):
+@pytest.mark.parametrize("mode", ["timeout", "cancel"])
+async def test_timeout_and_cancellation_kill_and_reap_child(monkeypatch, mode, judge_for):
     child = child_process(None)
-    child.wait.side_effect = [error, -9]
+    reaped = False
+
+    async def wait():
+        nonlocal reaped
+        if not reaped:
+            reaped = True
+            if mode == "cancel":
+                raise asyncio.CancelledError
+            await asyncio.Event().wait()
+        return -9
+
+    child.wait.side_effect = wait
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=child))
-    judge = judge_for(model="openai:test", api_key=SecretStr("fake"))
-    if failure:
+    judge = judge_for(timeout=0.01 if mode == "timeout" else 60, model="openai:test", api_key=SecretStr("fake"))
+    if mode == "timeout":
         with pytest.raises(InferenceError) as caught:
             await judge.triage(context())
-        assert caught.value.failure.code == failure
+        assert caught.value.failure.code == "execution_timeout"
     else:
         with pytest.raises(asyncio.CancelledError):
             await judge.triage(context())

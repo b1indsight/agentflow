@@ -3,13 +3,17 @@ from unittest.mock import Mock
 
 import pytest
 
+from app.worker.errors import VcsVerificationError
 from app.worker.state.database import KeyValue
+from app.worker.workspace import skill
 from app.worker.workspace.skill import (
     SkillLinks,
     SkillService,
+    latest_key,
     pin_key,
+    version_key,
 )
-from app.worker.workspace.vcs import VcsVerificationError, _required_stdout
+from app.worker.workspace.vcs_cmd import vcs_stdout
 from tests.test_vcs import _git_fixture
 
 
@@ -27,8 +31,8 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
     links = workspace / ".agents/skills"
     (links / "local-owned").mkdir(parents=True)
     (links / "local-owned" / "SKILL.md").write_text("---\nname: local-owned\ndescription: Repo skill\n---\n")
-    await _required_stdout("workspace", "git", "add", ".agents/skills/local-owned/SKILL.md", cwd=workspace)
-    await _required_stdout("workspace", "git", "commit", "-m", "track repo skill", cwd=workspace)
+    await vcs_stdout("workspace", "git", "add", ".agents/skills/local-owned/SKILL.md", cwd=workspace)
+    await vcs_stdout("workspace", "git", "commit", "-m", "track repo skill", cwd=workspace)
 
     receipt = SkillLinks(tmp_path, "test-slot")
     assert receipt.directories(workspace) == ()
@@ -53,7 +57,7 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
         (checkout / "style").resolve(),
         (checkout / "database").resolve(),
     )
-    assert not await _required_stdout("workspace", "git", "status", "--porcelain", cwd=workspace)
+    assert not await vcs_stdout("workspace", "git", "status", "--porcelain", cwd=workspace)
     # Retargeting an installed symlink drops it instead of authorizing the new destination.
     outside = tmp_path / "outside"
     outside.mkdir()
@@ -218,3 +222,38 @@ def test_interrupted_snapshot_change_retains_the_old_target(tmp_path, installed_
     assert (links / "style").readlink() == replacement / "style"
     assert restarted.entries() == {"style": str(replacement / "style")}
     assert restarted.pinned() == replacement.name
+
+
+async def test_corrupted_skill_receipt_raises_vcs_error_and_prune_uses_single_transaction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    KeyValue(tmp_path, "skill/link/bad-slot/INVALID_UPPER").set("/tmp/target")
+    with pytest.raises(VcsVerificationError, match="invalid skill link receipt") as error:
+        SkillLinks(tmp_path, "bad-slot").entries()
+    assert error.value.stage == "bootstrap"
+
+    inference = tmp_path / "inference" / ("1" * 32)
+    snapshots = inference / "skill-repositories"
+    keep_sha, drop_sha = "a" * 40, "b" * 40
+    for sha in (keep_sha, drop_sha):
+        git_dir = snapshots / sha / ".git"
+        git_dir.mkdir(parents=True)
+        (git_dir / "shallow").write_text(f"{sha}\n")
+    KeyValue(tmp_path, latest_key(inference.name)).set(keep_sha)
+    KeyValue(tmp_path, version_key(inference.name, "owner/skills")).set(keep_sha)
+
+    service = SkillService(tmp_path, lambda: inference, lambda: ())
+    service.repository = "owner/skills"
+    transactions = 0
+    original_tx = skill.transaction
+
+    def counting_tx(*args, **kwargs):
+        nonlocal transactions
+        transactions += 1
+        return original_tx(*args, **kwargs)
+
+    monkeypatch.setattr(skill, "transaction", counting_tx)
+    await service._prune(inference)
+    assert transactions == 1
+    assert (snapshots / keep_sha).is_dir()
+    assert not (snapshots / drop_sha).exists()

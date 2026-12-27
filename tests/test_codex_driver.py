@@ -16,7 +16,7 @@ from pydantic import SecretStr
 
 from app.contracts.protocol.tools import flow_tool_names
 from app.domain.models import CodingExecutionContext, PushCapability, SessionUnavailable
-from app.worker.agents.codex import CodexAgent, _app_server_args, _codex_environment
+from app.worker.agents.codex import CodexAgent, _app_server_args
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_conversation_history import SESSION
 
@@ -192,7 +192,7 @@ async def test_full_access_requires_explicit_trusted_host_mode(tmp_path) -> None
 
 
 def test_codex_environment_removes_worker_and_github_credentials() -> None:
-    environment = _codex_environment(
+    environment = CodexAgent._environment(
         {
             "PATH": "/usr/bin",
             "HOME": "/home/worker",
@@ -236,7 +236,7 @@ def test_run_context_injects_only_scoped_push_and_mcp_capabilities() -> None:
         mcp_token=SecretStr("mcp-secret"),
     )
 
-    environment = _codex_environment({"PATH": "/usr/bin"}, context)
+    environment = CodexAgent._environment({"PATH": "/usr/bin"}, context)
     args = _app_server_args(context)
 
     assert environment["AGENTFLOW_PUSH_TOKEN"] == "push-secret"

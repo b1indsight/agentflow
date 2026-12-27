@@ -2,9 +2,7 @@
 
 import asyncio
 import json
-import tempfile
 from pathlib import Path
-from uuid import UUID
 
 from pydantic import JsonValue
 
@@ -14,24 +12,21 @@ from app.contracts.protocol.execution import AgentUsage
 from app.contracts.turn_content import add_backend_instructions
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
-from app.worker.agents.agy.history import agy_working_directory, read_agy_history
+from app.worker.agents.agy.history import (
+    agy_working_directory,
+    parse_agy_session_id,
+    read_agy_history,
+)
 from app.worker.agents.agy.usage import read_usage
 from app.worker.agents.base import (
-    AgentPrompt,
     CliCodingAgent,
+    CliRunContext,
     ExecutionAccess,
-    cli_prompt,
-    execution_access,
-    mcp_endpoint,
-    redact_execution_result,
+    write_images,
 )
 from app.worker.agents.cli_process import ProcessResult, run_cli_process
 from app.worker.agents.model_catalog import CatalogUnavailable, read_catalog_output
 from app.worker.transfer import WorkerFileService, resolve_session_file
-from app.worker.workspace.credentials import (
-    agent_environment,
-    write_images,
-)
 
 
 def _restricted_agy_settings(access: ExecutionAccess) -> dict[str, JsonValue]:
@@ -45,12 +40,6 @@ def _restricted_agy_settings(access: ExecutionAccess) -> dict[str, JsonValue]:
     }
 
 
-def _conversation_id(value: object) -> str:
-    if not isinstance(value, str) or str(UUID(value)) != value:
-        raise ValueError("invalid agy conversation ID")
-    return value
-
-
 def _result(process: ProcessResult, expected: str | None, *, schema: bool, timeout: float) -> CodingExecutionResult:
     """Accept one complete init/result pair from the requested native conversation."""
     lines = (strict_json(line) for line in process.stdout.split(b"\n") if line.strip())
@@ -60,8 +49,9 @@ def _result(process: ProcessResult, expected: str | None, *, schema: bool, timeo
     try:
         first = next(lines, None)
         if isinstance(first, dict) and first.get("event") == "init":
-            candidate = _conversation_id(first.get("conversation_id"))
-            if expected is None or expected == f"agy-{candidate}":
+            raw_id = first.get("conversation_id")
+            candidate = parse_agy_session_id(f"agy-{raw_id}") if isinstance(raw_id, str) else None
+            if candidate is not None and (expected is None or expected == f"agy-{candidate}"):
                 native, session = candidate, f"agy-{candidate}"
     except (ValueError, RecursionError):
         pass  # A truncated init cannot establish a new session on failure.
@@ -120,6 +110,7 @@ class AgyAgent(CliCodingAgent):
     backend = "agy"
     display_name = "Agy"
     trusted_host_requirement = "agy trusted-host execution"
+    include_mcp_token = False
 
     async def read_usage(self, session_id: str) -> AgentUsage | None:
         return await read_usage(session_id)
@@ -139,7 +130,7 @@ class AgyAgent(CliCodingAgent):
         """Group the tiered slugs from `agy models` into base models for --model and --effort."""
         models: dict[str, CatalogModel] = {}
         try:
-            output = await read_catalog_output(["agy", "models"], agent_environment(backend="agy"))
+            output = await read_catalog_output(["agy", "models"], self._environment())
             for row in output.decode().splitlines():
                 if not row.strip():
                     continue
@@ -157,67 +148,55 @@ class AgyAgent(CliCodingAgent):
         except (OSError, ValueError):
             raise CatalogUnavailable("agy model catalog unavailable") from None
 
-    async def _run(
-        self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None,
+    def _validate_session_id(self, session_id: str) -> CodingExecutionResult | None:
+        if parse_agy_session_id(session_id) is None:
+            return CodingExecutionResult(session_id, "", 1, "Expected an agy session ID", "configuration")
+        return None
+
+    async def _run_cli(
+        self, prompt: str, cwd: Path, *, session_id: str | None,
         output_schema: Path | None, context: CodingExecutionContext | None,
-        model: str | None, effort: str | None, max_output_bytes: int,
+        model: str | None, effort: str | None, run: CliRunContext,
     ) -> CodingExecutionResult:
-        self._require_trusted_host()
-        access = execution_access(prompt, context)
         args = ["agy", "--output-format", "stream-json", "--disable-slash-commands"]
-        if access == "write":
+        if run.access == "write":
             args.append("--dangerously-skip-permissions")
         if session_id is not None:
-            prefix, _, native = session_id.partition("-")
-            try:
-                if prefix != "agy":
-                    raise ValueError
-                args.extend(["--conversation", _conversation_id(native)])
-            except ValueError:
-                return CodingExecutionResult(session_id, "", 1, "Expected an agy session ID", "configuration")
+            native = parse_agy_session_id(session_id)
+            assert native is not None
+            args.extend(["--conversation", native])
         if output_schema is not None:
             args.extend(["--json-schema", str(output_schema.absolute())])
         if session_id is None and model is not None:
             args.extend(["--model", model])
         if session_id is None and effort is not None:
             args.extend(["--effort", effort])
-
-        environment = agent_environment(backend="agy", context=context, include_mcp_token=False)
-        text = cli_prompt(prompt)
-        with tempfile.TemporaryDirectory(prefix="agentflow-agy-") as directory:
-            run = Path(directory)
-            if access != "write":
-                settings_path = run / "settings.json"
-                settings_path.write_text(
-                    json.dumps(_restricted_agy_settings(access), ensure_ascii=False), encoding="utf-8",
-                )
-                args.extend(["--sandbox", "--settings", str(settings_path)])
-            secrets = list(self._prepare_environment(environment, context, run))
-            url, token = mcp_endpoint(context)
-            # Supply the reserved server for every turn, including answer-only inference.
-            # Keep its token out of argv, the checkout and the user's permanent configuration.
-            flow: dict[str, JsonValue] = {"serverUrl": "http://127.0.0.1:0/mcp", "disabled": True}
-            if token is not None and url is not None:
-                secrets.append(token)
-                flow = {"serverUrl": url, "headers": {"Authorization": f"Bearer {token}"}}
-            config = run / "tools" / ".agents"
-            config.mkdir(parents=True)
-            (config / "mcp_config.json").write_text(json.dumps({"mcpServers": {"flow": flow}}))
-            args.extend(["--add-dir", str(config.parent)])
-            if context:
-                if context.images:
-                    images = run / "images"
-                    images.mkdir()
-                    paths = write_images(context.images, images)
-                    args.extend(["--add-dir", str(images)])
-                    extra = "\n\nRead the supplied task images:\n" + "\n".join(map(str, paths))
-                    text = add_backend_instructions(text, extra)
-                for skill_dir in dict.fromkeys(context.skill_dirs):
-                    args.extend(["--add-dir", str(skill_dir)])
-            try:
-                process = await run_cli_process([*args, "-p", text], cwd=cwd, env=environment,
-                                                timeout=self.timeout, timeout_kind="idle")
-            except FileNotFoundError:
-                return CodingExecutionResult(session_id, "", 1, "agy executable unavailable", "configuration")
-            result = _result(process, session_id, schema=output_schema is not None, timeout=self.timeout)
-            return redact_execution_result(result, secrets)
+        if run.access != "write":
+            settings_path = run.run_dir / "settings.json"
+            settings_path.write_text(
+                json.dumps(_restricted_agy_settings(run.access), ensure_ascii=False), encoding="utf-8",
+            )
+            args.extend(["--sandbox", "--settings", str(settings_path)])
+        # Supply the reserved server for every turn, including answer-only inference.
+        # Keep its token out of argv, the checkout and the user's permanent configuration.
+        flow: dict[str, JsonValue] = {"serverUrl": "http://127.0.0.1:0/mcp", "disabled": True}
+        if run.mcp_token is not None and run.mcp_url is not None:
+            flow = {"serverUrl": run.mcp_url, "headers": {"Authorization": f"Bearer {run.mcp_token}"}}
+        config = run.run_dir / "tools" / ".agents"
+        config.mkdir(parents=True)
+        (config / "mcp_config.json").write_text(json.dumps({"mcpServers": {"flow": flow}}))
+        args.extend(["--add-dir", str(config.parent)])
+        text = prompt
+        if context:
+            if context.images:
+                images = run.run_dir / "images"
+                images.mkdir()
+                paths = write_images(context.images, images)
+                args.extend(["--add-dir", str(images)])
+                extra = "\n\nRead the supplied task images:\n" + "\n".join(map(str, paths))
+                text = add_backend_instructions(text, extra)
+            for skill_dir in dict.fromkeys(context.skill_dirs):
+                args.extend(["--add-dir", str(skill_dir)])
+        process = await run_cli_process([*args, "-p", text], cwd=cwd, env=run.environment,
+                                        timeout=self.timeout, timeout_kind="idle")
+        return _result(process, session_id, schema=output_schema is not None, timeout=self.timeout)

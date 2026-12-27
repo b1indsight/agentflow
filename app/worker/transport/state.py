@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -55,7 +55,6 @@ from app.contracts.protocol.execution import (
 )
 from app.contracts.protocol.messages import (
     CancelJob,
-    Heartbeat,
     Inventory,
     InventoryPage,
     ProtocolError,
@@ -67,29 +66,23 @@ from app.contracts.protocol.messages import (
     WorkerPayload,
 )
 from app.contracts.protocol.tools import FlowToolResponse
-from app.contracts.protocol.workspace import ProvisionResult, RepositoryDemand, SyncSkills
 from app.contracts.validation import RejectedMessage
 from app.domain.inference_models import InferenceCapability
 from app.domain.models import WorkspaceInventory
-from app.domain.scheduling.resources import MAX_OBSERVED_EXECUTIONS
 from app.worker.errors import WorkerProtocolError
-from app.worker.resources import sample
+from app.worker.execution.lifecycle import WorkerExecution
+from app.worker.transport.framing import (
+    WorkerConnectionState,
+    heartbeat_message,
+    worker_payload,
+)
 from app.worker.transport.inference import WorkerInferenceCallbacks
-from app.worker.workspace.workspaces import RepositoryProvisionError
+from app.worker.transport.workspace import WorkerWorkspaceCallbacks
 
 if TYPE_CHECKING:
     from app.worker.runtime import WorkerRuntime
 
-
 RESOURCE_REPORT_INTERVAL = 15.0
-
-
-def control_ack(ack_id: str) -> WorkerMessageUnion:
-    return WorkerMessage(
-        **(message_header(None) | {"ack": True, "ack_id": ack_id}),
-        control=None,
-        payload=[],
-    )
 
 
 def _accept_result(terminal: TerminalPayload) -> AcceptResultRequest:
@@ -109,6 +102,7 @@ def _accept_result(terminal: TerminalPayload) -> AcceptResultRequest:
 class _Job:
     """Connection-local correlations. A stop can overlap an outstanding result."""
 
+    execution: WorkerExecution | None = None
     reported_token: str | None = None
     authorized: bool = False
     session_reported: bool = False
@@ -136,36 +130,32 @@ class WorkerStateCallbacks:
         worker_id: str,
         session: Session[ServerMessageUnion, WorkerMessageUnion],
         runtime: WorkerRuntime,
-        on_ready: Callable[[bool], None],
+        connection: WorkerConnectionState,
         inference: InferenceCapability | None,
         inference_callbacks: WorkerInferenceCallbacks,
+        workspace: WorkerWorkspaceCallbacks | None = None,
     ) -> None:
         self.worker_id, self.session, self.runtime = worker_id, session, runtime
-        self.on_ready = on_ready
+        self.connection = connection
         self.inference = inference
         self.inference_callbacks = inference_callbacks
+        self._workspace = workspace
         self._reporter: asyncio.Task[None] | None = None
         self.register: Register | None = None
-        self.ready = False
         self._jobs: defaultdict[int, _Job] = defaultdict(_Job)
         self._accepted: dict[str, AcceptResultResponse | StopAccepted] = {}
         self._pages: deque[InventoryPage] = deque()
         self._observing = False
         self._heartbeat_started = False
-        self._inventory_dirty = False
         self._unmatched_error_logged = False
         self._recovery_required = False
-        self._skills_known = False
-        self._skill_clones: set[asyncio.Task[None]] = set()
 
     def bind(self, routes: Dispatcher[ServerMessageUnion]) -> None:
         self.routes = routes
-        if self.runtime.settings.execute:
+        if self._workspace is not None:
             routes.register("worker.execute", ExecuteRequest, self.on_execute)
             routes.register("worker.stop", StopExecution, self.on_stop)
             routes.register("worker.reject_recovery", RecoveryRejected, self.on_reject)
-            routes.register("worker.provision", RepositoryDemand, self.on_provision)
-            routes.register("worker.sync_skills", SyncSkills, self.on_sync_skills)
         routes.configure(
             opened=self.on_opened,
             message_scope=self.message_scope,
@@ -178,7 +168,7 @@ class WorkerStateCallbacks:
         )
 
     async def on_unmatched_reply(self, reply: ToolResult, message: ServerMessageUnion) -> None:
-        if not self.runtime.settings.execute:
+        if self._workspace is None:
             raise WorkerProtocolError("reply has no matching invocation")
         if reply.execution() is None and not isinstance(reply, FlowToolResponse):
             return  # A timed-out independent query, such as file registration, may still finish.
@@ -204,14 +194,15 @@ class WorkerStateCallbacks:
             raise WorkerProtocolError("critical protocol payload rejected; recovery required")
 
     async def on_opened(self) -> None:
-        inventory: tuple[WorkspaceInventory, ...]
-        if not self.runtime.settings.execute:
+        if self._workspace is None:
             # The protocol requires one stable default workspace even without a repository root.
-            inventory = (WorkspaceInventory(workspace="0" * 32, repository=None, generation=1, flow_id=None),)
+            inventory: tuple[WorkspaceInventory, ...] = (
+                WorkspaceInventory(workspace="0" * 32, repository=None, generation=1, flow_id=None),
+            )
             repo_limit = 1
+            resources = None
         else:
-            inventory = self.runtime.workspaces.inventory()
-            repo_limit = self.runtime.workspaces.limit
+            inventory, repo_limit, resources = await self._workspace.registration_inventory()
         coding_agent = self.runtime.registered_coding_agent
         allowed_agents = self.runtime.registered_allowed_agents
         recoveries = []
@@ -219,7 +210,9 @@ class WorkerStateCallbacks:
             recovery = execution.recovery()
             if recovery is not None:
                 recoveries.append(recovery)
-                self._jobs[recovery.job_id].reported_token = recovery.assignment_token
+                job = self._jobs[recovery.job_id]
+                job.execution = execution
+                job.reported_token = recovery.assignment_token
         # All concrete targets must be registered before any recovery can authorize work.
         # Inventory and journal ordering are independent and may span several pages.
         for start in range(0, len(inventory), MAX_PAYLOAD_ITEMS):
@@ -240,15 +233,12 @@ class WorkerStateCallbacks:
         self.register = Register(
             **message_header(None),
             control="register",
-            resources=(
-                await asyncio.to_thread(sample, self.runtime.settings.worker_root)
-                if self.runtime.settings.execute else None
-            ),
+            resources=resources,
             worker_id=self.worker_id,
             workspace=default.workspace,
             repo_workspace_limit=repo_limit,
             execution_limit=self.runtime.settings.worker_execution_limit,
-            execute=self.runtime.settings.execute,
+            execute=self._workspace is not None,
             coding_agent=coding_agent,
             allowed_coding_agents=list(allowed_agents) if allowed_agents is not None else None,
             inference=self.inference,
@@ -275,27 +265,29 @@ class WorkerStateCallbacks:
             ):
                 return  # The error hook checks the epoch before using correlations.
             raise WorkerProtocolError("message belongs to another connection epoch")
-        if not self.runtime.settings.execute and not self.ready and (
+        if self._workspace is None and not self.connection.connected and (
             not isinstance(message, Registered) or not message.ready or message.recoveries
         ):
             raise WorkerProtocolError("expected ready registration without coding recovery")
         if isinstance(message, CancelJob):
-            if not self.ready:
+            if not self.connection.connected:
                 raise WorkerProtocolError("job cancellation requires completed registration")
             self.inference_callbacks.cancel_job(message)
         if isinstance(message, Registered):
-            if self.ready:
+            if self.connection.connected:
                 raise WorkerProtocolError("unexpected registration decision")
             self._bind_epoch(epoch)
             for recovery in message.recoveries:
                 execution, record = self.runtime.execution_for(recovery.job_id, recovery.assignment_token)
                 if recovery.action == "resume":
                     execution.resume(recovery, record)
-                self._jobs[recovery.job_id].authorized = True
+                job = self._jobs[recovery.job_id]
+                job.execution = execution
+                job.authorized = True
             if not self._heartbeat_started:
                 self.session.periodic(message.heartbeat_interval, self.heartbeat)
                 self._heartbeat_started = True
-                if self.runtime.settings.execute:
+                if self._workspace is not None:
                     self._observe_execution()
             if message.ready:
                 if self._pages:
@@ -307,12 +299,11 @@ class WorkerStateCallbacks:
                         await self.session.send(beat)
                 await self.flush_execution()
                 # Executor requests must follow every reconnect heartbeat on this connection.
-                self.ready = True
-                self.on_ready(True)
-                if self.runtime.settings.execute and self._reporter is None:
-                    self._reporter = asyncio.create_task(self._report_resources())
-                if self._inventory_dirty:
-                    await self.report_inventory()
+                self.connection.set_connected(True)
+                if self._workspace is not None:
+                    if self._reporter is None:
+                        self._reporter = asyncio.create_task(self._report_resources(self._workspace))
+                    await self._workspace.flush_dirty_inventory()
                 logger.bind(event="worker_connected", reason_code="ok", worker_id=self.worker_id).info("")
             else:
                 await self.flush_execution()
@@ -325,20 +316,23 @@ class WorkerStateCallbacks:
 
     def _authorize_reported_executions(self) -> None:
         # A running execution may have completed while inventory pages were in flight.
-        for execution in self.runtime.executions.values():
-            record = execution.state.load()
-            if record is None or record.acknowledged:
+        for job_id, job in list(self._jobs.items()):
+            if job.stop or job.authorized or job.reported_token is None or job.execution is None:
                 continue
-            job = self._jobs.get(record.job_id)
-            if job is None or job.stop or job.reported_token != record.assignment_token:
+            execution = job.execution
+            record = execution.state.load()
+            if (
+                record is None
+                or record.acknowledged
+                or (record.job_id, record.assignment_token) != (job_id, job.reported_token)
+            ):
                 continue
             if execution.lease() is not None:
-                execution.state.resume(executor_active=True, record=record)
+                execution.resume_active(record)
             job.authorized = True
 
     def on_closed(self) -> None:
-        self.ready = False
-        self.on_ready(False)
+        self.connection.set_connected(False)
 
     def _observe_execution(self) -> None:
         if not self._observing:
@@ -346,15 +340,12 @@ class WorkerStateCallbacks:
             self._observing = True
 
     async def on_changed(self, _: None) -> None:
-        await self.session.unwatch("executions")
         self._observing = False
         await self.flush_execution()
         self._observe_execution()
 
     async def _send_payload(self, *items: WorkerPayload) -> bool:
-        return await self.session.send(
-            WorkerMessage(**message_header(self.session.epoch), control=None, payload=list(items))
-        )
+        return await self.session.send(worker_payload(self.session.epoch, *items))
 
     async def flush_execution(self) -> None:
         """Publish available sessions and completed work without waiting for a slow stop."""
@@ -376,21 +367,45 @@ class WorkerStateCallbacks:
                 )
                 stopping.stopped = stopped.method, stopped.message_id
                 await self._send_payload(stopped, expected)
-        for execution in list(self.runtime.executions.values()):
+        for job_id, job in list(self._jobs.items()):
+            execution = job.execution
+            if execution is None or not job.authorized or job.stop is not None:
+                continue
+            current = execution.state.assignment
+            if current is not None and current.job_id != job_id:
+                continue
             assignment = execution.lease()
             sid = execution.context.observed_session_id
-            if (assignment and sid and (job := self._jobs.get(assignment.job_id))
-                    and job.authorized and not job.session_reported and not job.stop):
+            if assignment and assignment.job_id == job_id and sid and not job.session_reported:
                 job.session_reported = True
                 await self._send_payload(SessionStarted(
                     **call_header(), method="server.session_started",
-                    arguments=SessionIdentity(job_id=assignment.job_id,
-                                              assignment_token=assignment.assignment_token, session_id=sid),
+                    arguments=SessionIdentity(
+                        job_id=assignment.job_id,
+                        assignment_token=assignment.assignment_token,
+                        session_id=sid,
+                    ),
                 ))
-            terminal = execution.result_for_registration()
-            if (terminal and (job := self._jobs.get(terminal.job_id))
-                    and job.authorized and not job.result_ack and not job.stop):
-                await self.send_terminal(terminal, execution.context.agent_usage)
+            if execution.lease() is None and not job.result_ack:
+                terminal = execution.result_for_registration()
+                if terminal is not None and terminal.job_id == job_id:
+                    await self.send_terminal(terminal, execution.context.agent_usage)
+
+    def _active_execution_ids(self) -> list[str]:
+        observed: list[str] = []
+        for job_id, job in self._jobs.items():
+            if not job.authorized or job.execution is None:
+                continue
+            lease = job.execution.lease()
+            if lease is not None and lease.job_id == job_id:
+                observed.append(execution_call_id(lease.job_id, lease.assignment_token))
+        return observed
+
+    async def _report_resources(self, workspace: WorkerWorkspaceCallbacks) -> None:
+        while self.connection.connected:
+            await asyncio.sleep(RESOURCE_REPORT_INTERVAL)
+            # Capture before sampling so a concurrent dispatch cannot release its own budget.
+            await workspace.report_resources(self._active_execution_ids())
 
     def heartbeat(self) -> list[WorkerMessageUnion]:
         messages: list[WorkerMessageUnion] = []
@@ -400,16 +415,16 @@ class WorkerStateCallbacks:
                 continue
             call, task = stopping.stop
             if not task.done():
-                messages.append(Heartbeat(
-                    **message_header(self.session.epoch), control="heartbeat", payload=[],
-                    job_id=call.arguments.job_id, assignment_token=call.arguments.assignment_token,
+                messages.append(heartbeat_message(
+                    self.session.epoch, call.arguments.job_id, call.arguments.assignment_token,
                 ))
-        for execution in self.runtime.executions.values():
-            assignment = execution.lease()
-            if assignment and (job := self._jobs.get(assignment.job_id)) and job.authorized and not job.stop:
-                messages.append(Heartbeat(
-                    **message_header(self.session.epoch), control="heartbeat", payload=[],
-                    job_id=assignment.job_id, assignment_token=assignment.assignment_token,
+        for job_id, job in self._jobs.items():
+            if not job.authorized or job.stop is not None or job.execution is None:
+                continue
+            assignment = job.execution.lease()
+            if assignment is not None and assignment.job_id == job_id:
+                messages.append(heartbeat_message(
+                    self.session.epoch, assignment.job_id, assignment.assignment_token,
                 ))
         inference = self.inference_callbacks.heartbeat()
         if inference is not None:
@@ -418,21 +433,22 @@ class WorkerStateCallbacks:
 
     async def on_execute(self, call: ExecuteRequest, message: ServerMessageUnion) -> None:
         arguments = call.arguments
-        if not self.ready or call.message_id != execution_call_id(
+        if not self.connection.connected or call.message_id != execution_call_id(
             arguments.job_id, arguments.assignment_token
         ):
             raise WorkerProtocolError("assignment has no authorized execution identity")
         execution, record = self.runtime.receive(arguments)
         if record.state != "received":
             if not record.acknowledged:
-                self._jobs[arguments.job_id].authorized = True
+                job = self._jobs[arguments.job_id]
+                job.execution = execution
+                job.authorized = True
                 await self.flush_execution()
             return  # Duplicate delivery never starts a second agent or rewrites the journal.
-        if not self._skills_known:
-            # The controller sends a configured source before dispatch. Only a fresh assignment
-            # without that message implies no source; registration alone also resumes existing jobs.
-            self.runtime.skills.reset()
-            self._skills_known = True
+        job = self._jobs[arguments.job_id]
+        job.execution = execution
+        assert self._workspace is not None
+        self._workspace.ensure_skills_known()
         started = Started(
             **call_header(),
             method="server.execution_started",
@@ -440,7 +456,6 @@ class WorkerStateCallbacks:
                 job_id=arguments.job_id, assignment_token=arguments.assignment_token
             ),
         )
-        job = self._jobs[arguments.job_id]
         job.started = started.method, started.message_id
         try:
             if not await self._send_payload(started):
@@ -496,6 +511,7 @@ class WorkerStateCallbacks:
             ))
             return
         job = self._jobs[call.arguments.job_id]
+        job.execution = execution
         previous = job.stop
         if previous is not None:
             if previous[0].arguments != call.arguments:
@@ -559,87 +575,21 @@ class WorkerStateCallbacks:
         if len(self._accepted) > MAX_PAYLOAD_ITEMS * 2:
             self._accepted.pop(next(iter(self._accepted)))
 
-    async def on_sync_skills(self, call: SyncSkills, message: ServerMessageUnion) -> None:
-        if not self.ready:
-            raise WorkerProtocolError("skill synchronization requires completed registration")
-        clone = self.runtime.skills.sync(call.source)
-        self._skills_known = True
-        self._skill_clones.add(clone)
-        clone.add_done_callback(self._clone_finished)
-
-    def _clone_finished(self, clone: asyncio.Task[None]) -> None:
-        self._skill_clones.discard(clone)
-        if not clone.cancelled() and clone.exception() is not None:
-            logger.warning("skill repository sync failed; no new snapshot published")
-
-    async def on_provision(self, call: RepositoryDemand, message: ServerMessageUnion) -> None:
-        if not self.ready:
-            raise WorkerProtocolError("inventory demand requires completed registration")
-        error = None
-        try:
-            await self.runtime.workspaces.provision(call.repository, target_count=call.target_count)
-        except RepositoryProvisionError as failure:
-            error = failure.code
-        # Publish partial progress before completing the request. The result grants no
-        # capacity, and must not trigger another demand before inventory is applied.
-        await self.report_inventory(ProvisionResult(
-            **result_header(call.message_id), method=call.method,
-            repository=call.repository, error=error,
-        ))
-
-    async def report_inventory(self, result: ProvisionResult | None = None) -> None:
-        if not self.ready:
-            self._inventory_dirty = True
-            return
-        self._inventory_dirty = False
-        inventory = self.runtime.workspaces.inventory()
-        messages: list[WorkerMessageUnion] = [
-            Inventory(
-                **message_header(self.session.epoch), control="inventory", payload=[],
-                inventory=list(inventory[start:start + MAX_PAYLOAD_ITEMS]), recoveries=[], inventory_complete=True,
-            )
-            for start in range(0, len(inventory), MAX_PAYLOAD_ITEMS)
-        ]
-        if result is not None:
-            messages.append(WorkerMessage(**message_header(self.session.epoch), control=None, payload=[result]))
-        if messages:
-            await self.session.send(*messages)
-
-    async def _report_resources(self) -> None:
-        while self.ready:
-            await asyncio.sleep(RESOURCE_REPORT_INTERVAL)
-            # Capture before sampling so a concurrent dispatch cannot release its own budget.
-            observed = [
-                execution_call_id(lease.job_id, lease.assignment_token)
-                for execution in self.runtime.executions.values()
-                if (lease := execution.lease()) is not None and (job := self._jobs.get(lease.job_id)) and job.authorized
-            ]
-            resources = await asyncio.to_thread(sample, self.runtime.settings.worker_root)
-            if resources is None or not self.ready:
-                continue
-            await self.session.send(Inventory(
-                **message_header(self.session.epoch), control="inventory", payload=[],
-                inventory=[], recoveries=[], inventory_complete=True,
-                resources=resources.model_copy(update={"observed_executions": observed[:MAX_OBSERVED_EXECUTIONS]}),
-            ))
-
     async def aclose(self) -> None:
-        if self._reporter:
-            self._reporter.cancel()
-            await asyncio.gather(self._reporter, return_exceptions=True)
-        observers = [job.stop[1] for job in self._jobs.values() if job.stop]
-        for task in observers:
+        tasks: list[asyncio.Task[object]] = [job.stop[1] for job in self._jobs.values() if job.stop]
+        if self._reporter is not None:
+            tasks.append(self._reporter)
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(*observers, return_exceptions=True)
-        await asyncio.gather(*self._skill_clones, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def send_terminal(self, terminal: TerminalPayload, agent_usage: AgentUsage | None) -> None:
         result_payload = terminal.result if isinstance(terminal, Succeeded) else None
         if isinstance(result_payload, (InitialTaskResult, ArchiveResult)):
             raise WorkerProtocolError("Historical execution receipts cannot be dispatched")
-        if isinstance(result_payload, WorkspaceInitResult):
+        if isinstance(result_payload, WorkspaceInitResult) and self._workspace is not None:
             # Publish any generation advance before a continuation can be dispatched.
-            await self.report_inventory()
+            await self._workspace.report_inventory()
         job = self._jobs[terminal.job_id]
         previous = job.result_ack
         if previous is not None:
@@ -682,10 +632,10 @@ class WorkerStateCallbacks:
     def on_rejected(self, message: RejectedMessage) -> Ready:
         """Reject the whole message without recording ExecuteRequest or granting control effects."""
         if (
-            not self.ready
+            not self.connection.connected
             or message.connection_epoch != self.session.epoch
             or message.control is not None
-            or (not self.runtime.settings.execute and any(
+            or (self._workspace is None and any(
                 not isinstance(item, ToolCall) or item.method != "worker.infer" for item in message.payload
             ))
         ):

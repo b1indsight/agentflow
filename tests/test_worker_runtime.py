@@ -25,7 +25,7 @@ from app.worker.permissions import FULL_ACCESS
 from app.worker.runtime import WorkerRootLock, WorkerRuntime
 from app.worker.state.database import KeyValue
 from app.worker.workspace.credentials import environment_scope
-from app.worker.workspace.vcs import _run
+from app.worker.workspace.vcs_cmd import run_vcs
 from tests.async_helpers import managed_tasks
 from tests.fakes import QueueConnection, QueueSocket, ScriptedConnection, StubExecutor
 from tests.test_remote_e2e import remote_connection
@@ -418,7 +418,7 @@ async def test_runtime_keeps_root_locked_until_owned_process_cleanup_finishes(tm
               "Path(sys.argv[1]).write_text(str(os.getpid())+' '+str(child.pid)); time.sleep(60)")
 
     async def execute(_task, _secret, _tool_caller):
-        process = asyncio.create_task(_run(sys.executable, "-c", script, str(ready)))
+        process = asyncio.create_task(run_vcs(sys.executable, "-c", script, str(ready)))
         try:
             await asyncio.shield(process)
         finally:
@@ -434,7 +434,7 @@ async def test_runtime_keeps_root_locked_until_owned_process_cleanup_finishes(tm
         slot = next(item for item in inventory if item.repository == "owner/repo")
         yield ScriptedConnection(assignment_args(workspace=slot.workspace, generation=slot.generation), worker_id="worker")
 
-    monkeypatch.setattr("app.worker.runtime.connect", connect)
+    monkeypatch.setattr("app.worker.transport.client.connect", connect)
     runtime = WorkerRuntime(worker_settings(
         tmp_path, worker_id="worker", worker_token="secret",
         serve_ws_url="wss://control.example/connect",
@@ -508,7 +508,7 @@ async def test_standalone_restart_checks_authenticated_id_before_registration(tm
         assert additional_headers == {"Authorization": "Bearer example"}
         yield connection
 
-    monkeypatch.setattr("app.worker.runtime.connect", connect)
+    monkeypatch.setattr("app.worker.transport.client.connect", connect)
     # An old controller or a proxy dropping the header cannot authenticate the root.
     connection = ScriptedConnection()
     del connection.response.headers["X-FlowTool-Worker-ID"]
@@ -574,3 +574,80 @@ def test_legacy_codex_app_server_config_and_record_normalize_to_codex(tmp_path, 
         "version": 5, "root_identity": ("owner/repo", 1, 2), "coding_agent": "codex-app-server",
     })
     assert record.coding_agent == "codex"
+
+
+async def test_serve_connection_enforces_root_lock_and_environment_checks(tmp_path, monkeypatch):
+    # Direct connection entry must not bypass root-lock ownership or control-secret isolation.
+    from app.worker.errors import WorkerStartupError
+    from app.worker.transport.client import WebSocketTransport
+
+    runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="worker"))
+    with pytest.raises(WorkerStartupError, match="worker root lock must be held"):
+        await runtime._serve_connection(WebSocketTransport(ScriptedConnection()))
+
+    runtime.root_lock.acquire()
+    try:
+        monkeypatch.setenv("GH_TOKEN", "leaked-control-secret")
+        with pytest.raises(RuntimeError, match="control-plane secrets"):
+            await runtime._serve_connection(WebSocketTransport(ScriptedConnection()))
+    finally:
+        runtime.root_lock.release()
+
+
+async def test_shield_join_handles_prior_pending_and_inflight_cancellations():
+    # Event-based shield_join must:
+    # 1. ignore a previously caught cancellation when a child cancels itself,
+    # 2. propagate a cancellation already pending when shield_join is entered, and
+    # 3. preserve a cancellation delivered while waiting for cleanup to finish.
+    from app.worker.async_utils import shield_join
+
+    async def probe_prior_and_inflight() -> tuple[tuple[object, bool], tuple[object, bool]]:
+        try:
+            await asyncio.sleep(10)
+        except asyncio.CancelledError:
+            pass
+        current = asyncio.current_task()
+        assert current is not None and current.cancelling() == 1
+
+        child = asyncio.create_task(asyncio.sleep(10))
+        await asyncio.sleep(0)
+        child.cancel()
+        first = await shield_join(child)
+
+        entered, finish = asyncio.Event(), asyncio.Event()
+
+        async def slow_cleanup() -> str:
+            entered.set()
+            await finish.wait()
+            return "cleaned"
+
+        cleanup = asyncio.create_task(slow_cleanup())
+        await entered.wait()
+        loop = asyncio.get_running_loop()
+        loop.call_soon(current.cancel)
+        loop.call_later(0.01, finish.set)
+        second = await shield_join(cleanup)
+        return first, second
+
+    task = asyncio.create_task(probe_prior_and_inflight())
+    await asyncio.sleep(0)
+    task.cancel()
+    first, second = await asyncio.wait_for(task, 5)
+    assert first == (None, False)
+    assert second == ("cleaned", True)
+
+    async def probe_pending_before_entry() -> tuple[object, bool]:
+        finish = asyncio.Event()
+
+        async def normal_cleanup() -> str:
+            await finish.wait()
+            return "done"
+
+        cleanup = asyncio.create_task(normal_cleanup())
+        current = asyncio.current_task()
+        assert current is not None
+        current.cancel()  # Pending before shield_join is entered.
+        asyncio.get_running_loop().call_later(0.01, finish.set)
+        return await shield_join(cleanup)
+
+    assert await asyncio.wait_for(asyncio.create_task(probe_pending_before_entry()), 5) == ("done", True)

@@ -1,20 +1,20 @@
 """One connection-owned inference slot, observed without blocking the session driver."""
 
+from __future__ import annotations
+
 import asyncio
-from collections.abc import Callable
 from typing import Protocol
 
 from loguru import logger
 
 from app.communication.dispatch import Dispatcher
 from app.communication.session import Session
-from app.contracts.protocol.common import message_header, result_header
+from app.contracts.protocol.common import result_header
 from app.contracts.protocol.inference import InferenceReceipt, InferenceRequest, InferenceResult
 from app.contracts.protocol.messages import (
     CancelJob,
     Heartbeat,
     ServerMessageUnion,
-    WorkerMessage,
     WorkerMessageUnion,
 )
 from app.domain.inference_models import (
@@ -24,6 +24,9 @@ from app.domain.inference_models import (
     InferenceTask,
 )
 from app.domain.models import CodingBackend
+from app.worker.async_utils import shield_join
+from app.worker.errors import WorkerProtocolError
+from app.worker.transport.framing import WorkerConnectionState, heartbeat_message, worker_payload
 
 
 class WorkerInference(Protocol):
@@ -35,10 +38,6 @@ class WorkerInference(Protocol):
     ) -> InferenceOutput: ...
 
 
-class InferenceProtocolError(RuntimeError):
-    """A peer sent inference traffic without the required connection authority."""
-
-
 class WorkerInferenceCallbacks:
     """Own one inference slot, shared by native workers and the infer-only local endpoint.
 
@@ -46,9 +45,16 @@ class WorkerInferenceCallbacks:
     provider execution and must be closed and joined before its connection is replaced.
     """
 
-    def __init__(self, *, session: Session[ServerMessageUnion, WorkerMessageUnion],
-                 inference: WorkerInference, ready: Callable[[], bool]) -> None:
-        self.session, self.inference, self.ready = session, inference, ready
+    def __init__(
+        self,
+        *,
+        session: Session[ServerMessageUnion, WorkerMessageUnion],
+        inference: WorkerInference,
+        connection: WorkerConnectionState,
+    ) -> None:
+        self.session = session
+        self.inference = inference
+        self.connection = connection
         self._call: InferenceRequest | None = None
         self._task: asyncio.Task[InferenceResult] | None = None
         self._cancel_requested = False
@@ -57,12 +63,12 @@ class WorkerInferenceCallbacks:
         routes.register("worker.infer", InferenceRequest, self.on_infer)
 
     async def on_infer(self, call: InferenceRequest, message: ServerMessageUnion) -> None:
-        if not self.ready():
-            raise InferenceProtocolError("inference requires completed registration")
+        if not self.connection.connected:
+            raise WorkerProtocolError("inference requires completed registration")
         if self._task is not None:
             await self._send(InferenceResult(**result_header(call.message_id), method="worker.infer",
-                                            job_id=call.job_id, assignment_token=call.assignment_token,
-                                            failure=InferenceFailure(code="busy")))
+                                             job_id=call.job_id, assignment_token=call.assignment_token,
+                                             failure=InferenceFailure(code="busy")))
             return
         self._call = call
         self._cancel_requested = False
@@ -88,10 +94,7 @@ class WorkerInferenceCallbacks:
         """Keep an inference-only assignment alive without inventing a coding lease."""
         if self._call is None:
             return None
-        return Heartbeat(
-            **message_header(self.session.epoch), control="heartbeat", payload=[],
-            job_id=self._call.job_id, assignment_token=self._call.assignment_token,
-        )
+        return heartbeat_message(self.session.epoch, self._call.job_id, self._call.assignment_token)
 
     async def _run(self, call: InferenceRequest) -> InferenceResult:
         try:
@@ -130,8 +133,7 @@ class WorkerInferenceCallbacks:
             return self._cancelled_result()
 
     async def _send(self, result: InferenceResult) -> None:
-        await self.session.send(WorkerMessage(**message_header(self.session.epoch),
-                                              control=None, payload=[result]))
+        await self.session.send(worker_payload(self.session.epoch, result))
 
     async def _finished(self, result: InferenceResult) -> None:
         await self._send(self._cancelled_result() if self._cancel_requested else result)
@@ -144,17 +146,10 @@ class WorkerInferenceCallbacks:
             return
         if not task.cancelling():
             task.cancel()
-        cancelled = False
-        while not task.done():
-            try:
-                await asyncio.shield(task)
-            except asyncio.CancelledError:
-                caller = asyncio.current_task()
-                if caller is not None and caller.cancelling():
-                    cancelled = True
-        if not task.cancelled():
-            task.result()
-        self._call = None
-        self._task = None
+        try:
+            _, cancelled = await shield_join(task)
+        finally:
+            self._call = None
+            self._task = None
         if cancelled:
             raise asyncio.CancelledError

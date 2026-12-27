@@ -5,65 +5,28 @@ from __future__ import annotations
 import asyncio
 import fcntl
 import os
-import random
-from collections.abc import AsyncIterator, Mapping
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager
+from collections.abc import Mapping
+from contextlib import AsyncExitStack, ExitStack
 from functools import cached_property
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import IO, Protocol, cast
+from typing import IO, cast
 
-from loguru import logger
 from pydantic import JsonValue
-from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed
 
 from app.communication.dispatch import SessionCallbacks
-from app.communication.gateway import Gateway, Registration
-from app.communication.requests import ReplyRejected, request_reply
-from app.communication.session import Session, SessionClosed, Transport
+from app.communication.gateway import Gateway
+from app.communication.session import Session, Transport
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
-from app.contracts.files import FileFailure, decode_file
-from app.contracts.protocol.common import (
-    ExecutionIdentity,
-    StopFence,
-    ToolResult,
-    call_header,
-    message_header,
-)
+from app.contracts.files import FileFailure
+from app.contracts.protocol.common import StopFence
 from app.contracts.protocol.execution import (
     AssignmentArguments,
-    CodingTask,
     MissingExecution,
     WorkspaceInitTask,
 )
-from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessage, WorkerMessageUnion
-from app.contracts.protocol.queries import FileRegister, FileRegistered
-from app.contracts.protocol.tools import (
-    FORK_TIMEOUT_SECONDS,
-    CreateFlowCall,
-    FlowCall,
-    FlowHistoryCall,
-    FlowInfoCall,
-    FlowResult,
-    ForkFlowCall,
-    LiveOutcome,
-    LiveQuery,
-    LiveResult,
-    MergeCall,
-    ReadFile,
-    ReadFileCall,
-    ReadFileResult,
-    RegisterFile,
-    RegisterFileCall,
-    RegisterFileResult,
-    ShareFile,
-    ShareFileCall,
-    ShareFileResult,
-)
-from app.contracts.protocol.workspace import RenewPushCredential, RenewPushCredentialResult
-from app.contracts.validation import parse_server_input
+from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.domain.inference_models import (
     InferenceCapability,
     InferenceError,
@@ -79,51 +42,32 @@ from app.worker.agents.codex import CodexAgent
 from app.worker.agents.history_links import read_history
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import CatalogUnavailable
+from app.worker.async_utils import shield_join
 from app.worker.config import WorkerSettings
+from app.worker.errors import VcsVerificationError, WorkerProtocolError, WorkerStartupError
 from app.worker.execution.ask import ask_output_fields, run_ask
 from app.worker.execution.executor import WorkerExecutor
-from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
+from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.health import HealthFile
 from app.worker.permissions import FULL_ACCESS
 from app.worker.state.database import WORKER_ID, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.state.record import ExecutionRecord
-from app.worker.transfer import WorkerFileService, WorkspaceAccess
+from app.worker.transfer import WorkerFileService
 from app.worker.transport.business import WorkerBusinessCallbacks
-from app.worker.transport.inference import InferenceProtocolError, WorkerInferenceCallbacks
-from app.worker.transport.state import WorkerStateCallbacks, control_ack
+from app.worker.transport.client import (
+    WebSocketConfig,
+    WebSocketTransport,  # noqa: F401 -- compatibility re-export
+    WorkerTransportClient,
+)
+from app.worker.transport.inference import WorkerInferenceCallbacks
+from app.worker.transport.state import WorkerStateCallbacks
+from app.worker.transport.workspace import WorkerWorkspaceCallbacks
 from app.worker.workspace.credentials import environment_scope
 from app.worker.workspace.skill import SkillService
-from app.worker.workspace.vcs import VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceOwnershipError
 
 HISTORY_TIMEOUT = 25.0  # Leave time for the reply within the controller's 30-second budget.
-
-
-class Connection(Protocol):
-    async def send(self, data: str) -> None: ...
-    async def recv(self) -> str | bytes: ...
-    async def close(self, code: int = 1000) -> None: ...
-
-
-class WebSocketTransport:
-    """Map outbound WebSocket IO to the transport shared with the server."""
-
-    def __init__(self, connection: Connection) -> None:
-        self.connection = connection
-
-    async def send_text(self, data: str) -> None:
-        await self.connection.send(data)
-
-    async def receive_text(self) -> str:
-        try:
-            raw = await self.connection.recv()
-        except ConnectionClosed as error:
-            raise SessionClosed(str(error)) from error
-        return raw.decode() if isinstance(raw, bytes) else raw
-
-    async def close(self, code: int = 1000) -> None:
-        await self.connection.close(code)
 
 
 def validate_worker_environment(
@@ -142,20 +86,20 @@ def validate_worker_environment(
         )
 
 
-class WorkerStartupError(RuntimeError):
-    """Identity or local startup failed and reconnecting would just repeat the error."""
-
-
 class WorkerRootLock:
     """Prevent two worker processes from mutating the same workspace root."""
 
-    def __init__(self, worker_root: Path, worker_id: str | None = None, *, require_identity: bool = False) -> None:
+    def __init__(self, worker_root: Path, worker_id: str | None = None) -> None:
         self.worker_root = worker_root
         self.worker_id = worker_id
-        self._require_identity = require_identity
         self._handle: IO[str] | None = None
 
-    def acquire(self, *, defer_identity: bool = False) -> None:
+    @property
+    def locked(self) -> bool:
+        return self._handle is not None
+
+    def acquire(self, *, bind_identity: bool | None = None) -> None:
+        """Lock the worker root and bind its identity unless deferred or omitted."""
         if self._handle is not None:
             return
         self.worker_root.mkdir(parents=True, exist_ok=True)
@@ -166,7 +110,8 @@ class WorkerRootLock:
             handle.close()
             raise RuntimeError(f"worker root already in use: {self.worker_root}") from exc
         self._handle = handle
-        if not defer_identity and (self._require_identity or self.worker_id is not None):
+        should_bind = (self.worker_id is not None) if bind_identity is None else bind_identity
+        if should_bind:
             try:
                 self.bind(self.worker_id)
             except BaseException:
@@ -200,7 +145,7 @@ class WorkerRootLock:
 
 
 class WorkerRuntime:
-    """Run a worker with the configured capabilities on a supplied transport or WebSocket."""
+    """Composition root and execution/capability registry for a worker process."""
 
     def __init__(self, settings: WorkerSettings, *, agent: CodingAgent | None = None) -> None:
         self.settings = settings
@@ -213,15 +158,19 @@ class WorkerRuntime:
                     raise ValueError("agent does not match the configured coding backend")
                 self._agents[agent.backend] = agent
             self.coding_agent = agent
-        self._shutdown_requested = asyncio.Event()
-        self._connection_task: asyncio.Task[None] | None = None
         self.executions: dict[int, WorkerExecution] = {}
         self._changed = asyncio.Event()
         self._initialized = False
-        self.gateway = Gateway[ServerMessageUnion, WorkerMessageUnion]()
-        self._ready_or_closed = asyncio.Event()
-        self._connected = False
-        self._registrations = 0
+        self._pinned_root: tuple[str, int, int] | None = None
+        self.transport = WorkerTransportClient(execute=settings.execute, files=lambda: self.files)
+
+    @property
+    def connected(self) -> bool:
+        return self.transport.connected
+
+    @property
+    def gateway(self) -> Gateway[ServerMessageUnion, WorkerMessageUnion]:
+        return self.transport.gateway
 
     @cached_property
     def files(self) -> WorkerFileService:
@@ -240,7 +189,7 @@ class WorkerRuntime:
 
     @cached_property
     def root_lock(self) -> WorkerRootLock:
-        return WorkerRootLock(self.settings.worker_root, self.settings.worker_id, require_identity=True)
+        return WorkerRootLock(self.settings.worker_root, self.settings.worker_id)
 
     @property
     def worker_id(self) -> str:
@@ -277,14 +226,108 @@ class WorkerRuntime:
                                   timeout=self.settings.amp_run_timeout_seconds),
         }
 
+    def _verify_root_identity(self) -> None:
+        expected = self._pinned_root or next(
+            (e.state.pinned_root for e in self.executions.values() if e.state.pinned_root is not None),
+            None,
+        )
+        if expected is not None:
+            ExecutionState.root_identity(self.settings.worker_root, expected)
+            self._pinned_root = expected
+
     def initialize(self) -> None:
         """Load every Flow only while the process owns its root; reconnects keep live owners."""
         if not self.settings.execute or self._initialized:
             return
+        self._pinned_root = ExecutionState.root_identity(self.settings.worker_root)
         self.workspaces.initialize()
         for flow_id in ExecutionState.scan(self.settings.worker_root):
             self.executions[flow_id] = self._create_execution(flow_id)
         self._initialized = True
+
+    def _initialize_for_connection(self) -> None:
+        try:
+            self.initialize()
+        except Exception as error:
+            # Retrying a broken local journal as a network failure can hide startup errors indefinitely.
+            raise WorkerStartupError("cannot initialize worker root") from error
+
+    def _bind_handshake(self, worker_id: str) -> None:
+        try:
+            self.root_lock.bind(worker_id)
+        except WorkerStartupError:
+            raise
+        except Exception as error:
+            raise WorkerStartupError("cannot load worker identity") from error
+        self._initialize_for_connection()
+
+    def _websocket_config(self) -> WebSocketConfig | None:
+        settings = self.settings
+        if settings.serve_ws_url is None or settings.worker_token is None:
+            return None
+        return WebSocketConfig(
+            url=settings.serve_ws_url,
+            token=settings.worker_token,
+            min_backoff=settings.reconnect_min_backoff,
+            max_backoff=settings.reconnect_max_backoff,
+            jitter=settings.reconnect_jitter,
+        )
+
+    def _build_callbacks(
+        self,
+        session: Session[ServerMessageUnion, WorkerMessageUnion],
+        cleanup: AsyncExitStack,
+    ) -> list[SessionCallbacks[ServerMessageUnion]]:
+        connection = self.transport.connection
+        inference = WorkerInferenceCallbacks(
+            session=session, inference=self, connection=connection,
+        )
+        workspace = (
+            WorkerWorkspaceCallbacks(
+                session=session,
+                workspaces=self.workspaces,
+                skills=self.skills,
+                worker_root=self.settings.worker_root,
+                connection=connection,
+            )
+            if self.settings.execute
+            else None
+        )
+        state = WorkerStateCallbacks(
+            worker_id=self.worker_id,
+            session=session,
+            runtime=self,
+            connection=connection,
+            inference=self.inference_capability(),
+            inference_callbacks=inference,
+            workspace=workspace,
+        )
+        callbacks: list[SessionCallbacks[ServerMessageUnion]] = [state, inference]
+        if workspace is not None:
+            business = WorkerBusinessCallbacks(
+                session=session, runtime=self, connection=connection,
+            )
+            callbacks.extend((workspace, business))
+            cleanup.push_async_callback(business.aclose)
+            cleanup.push_async_callback(workspace.aclose)
+        cleanup.push_async_callback(inference.aclose)
+        cleanup.push_async_callback(state.aclose)
+        return callbacks
+
+    async def _serve_connection(self, transport: Transport) -> None:
+        """Internal single-connection entry enforcing runtime environment and root-lock checks."""
+        validate_worker_environment(self.settings)
+        if self.settings.execute and not self.root_lock.locked:
+            raise WorkerStartupError("worker root lock must be held before serving a connection")
+        self._initialize_for_connection()
+        await self.transport.serve(transport, self._build_callbacks)
+
+    async def _run_connections(self, transport: Transport | None = None) -> None:
+        """Internal reconnect loop entry enforcing runtime environment and root-lock checks."""
+        validate_worker_environment(self.settings)
+        if (self.settings.execute or transport is None) and not self.root_lock.locked:
+            raise WorkerStartupError("worker root lock must be held before serving a connection")
+        await self._start_transport(transport)
 
     @cached_property
     def coding_agent(self) -> CodingAgent:
@@ -322,13 +365,18 @@ class WorkerRuntime:
         backends = self.settings.allowed_coding_agents
         return dict(zip(backends, await asyncio.gather(*(discover(b) for b in backends)), strict=True))
 
+    async def _renew_push_credential(self, assignment: AssignmentArguments) -> PushCapability:
+        execution = self.executions.get(assignment.flow_id)
+        if execution is None:
+            raise VcsVerificationError("capability", "push credential renewal unavailable")
+        return await self.transport.renew_push_credential(
+            assignment, is_active=lambda: execution.lease() is assignment,
+        )
+
     @cached_property
     def executor(self) -> WorkerExecutor:
-        pool = self.workspaces
-        if pool.root != self.settings.worker_root.absolute() or pool.worker_id != self.worker_id:
-            raise ValueError("shared workspace pool belongs to another worker/root")
         return WorkerExecutor(
-            self.coding_agent, workspaces=pool, skills=self.skills,
+            self.coding_agent, workspaces=self.workspaces, skills=self.skills,
             allowed_agents={name: self._agents[name] for name in self.settings.allowed_coding_agents},
             renew=self._renew_push_credential,
         )
@@ -337,18 +385,33 @@ class WorkerRuntime:
         state = ExecutionState(self.settings.worker_root, flow_id)
         return WorkerExecution(
             worker_id=self.worker_id, executor=self.executor, state=state,
-            on_change=self.notify, dispatch_live=self._dispatch_live,
+            on_change=self.notify, dispatch_live=self.transport.dispatch_live,
         )
+
+    def _load_matching(
+        self, execution: WorkerExecution, job_id: int, token: str,
+    ) -> tuple[WorkerExecution, ExecutionRecord] | None:
+        record = execution.state.load()
+        if record is None or record.job_id != job_id:
+            return None
+        if record.assignment_token != token:
+            raise WorkerProtocolError("execution token does not match its journal")
+        return execution, record
 
     def _match(self, job_id: int, token: str) -> tuple[WorkerExecution, ExecutionRecord] | None:
         """Resolve immutable job credentials, never a worker-wide current pointer."""
         for execution in self.executions.values():
-            record = execution.state.load()
-            if record is not None and record.job_id == job_id:
-                if record.assignment_token != token:
-                    raise WorkerProtocolError("execution token does not match its journal")
-                return execution, record
-        return None
+            assignment = execution.state.assignment
+            if assignment is not None and assignment.job_id == job_id:
+                matched = self._load_matching(execution, job_id, token)
+                if matched is not None:
+                    return matched
+        self._verify_root_identity()
+        flow_id = ExecutionState.flow_for_job(self.settings.worker_root, job_id)
+        if flow_id is None:
+            return None
+        owner = self.executions.get(flow_id)
+        return self._load_matching(owner, job_id, token) if owner is not None else None
 
     def lookup_execution(self, job_id: int, token: str) -> WorkerExecution | None:
         match = self._match(job_id, token)
@@ -389,14 +452,21 @@ class WorkerRuntime:
         except WorkspaceOwnershipError as error:
             raise WorkerProtocolError("assignment workspace is unavailable or has a stale generation") from error
         for other in self.executions.values():
-            if other is execution:
+            if other is execution or not other.has_active_task:
+                continue
+            other_assignment = other.state.assignment
+            if other_assignment is not None:
+                if other_assignment.binding.workspace == workspace.id:
+                    raise WorkerProtocolError("workspace has another live or unknown execution")
                 continue
             record = other.state.load()
-            if (record is not None
-                    and record.workspace is not None
-                    and record.workspace.workspace == workspace.id
-                    and other.may_modify_workspace(record)):
+            if record is not None and record.workspace is not None and record.workspace.workspace == workspace.id:
                 raise WorkerProtocolError("workspace has another live or unknown execution")
+        self._verify_root_identity()
+        if ExecutionState.has_unsettled_workspace(
+            self.settings.worker_root, workspace.id, exclude_flow=assignment.flow_id,
+        ):
+            raise WorkerProtocolError("workspace has another live or unknown execution")
         if execution is None:
             execution = self._create_execution(assignment.flow_id)
         record = execution.receive(assignment, previous)
@@ -456,159 +526,18 @@ class WorkerRuntime:
             ), backend=adapter_version)
         return InferenceOutput(**ask_output_fields(task, result, adapter_version))
 
-    async def _request_server[R: ToolResult](
-        self,
-        call: RenewPushCredential | FlowCall | FileRegister,
-        reply_type: type[R],
-        *,
-        timeout: float,
-        registration: Registration[ServerMessageUnion, WorkerMessageUnion] | None = None,
-    ) -> R:
-        target = self.gateway.get("server") if registration is None else registration
-        if not self._connected or target is None:
-            raise SessionClosed("worker is not connected")
-        message = WorkerMessage(**message_header(target.session.epoch), control=None, payload=[call])
-        response, _ = await request_reply(target, call, reply_type, message, timeout=timeout)
-        return response
-
-    async def _renew_push_credential(self, assignment: AssignmentArguments) -> PushCapability:
-        """Use only the live execution and connection; a failed renewal is never replayed."""
-        registration = self.gateway.get("server")
-        execution = self.executions.get(assignment.flow_id)
-        if registration is None or execution is None or execution.lease() is not assignment:
-            raise VcsVerificationError("capability", "push credential renewal unavailable")
-        call = RenewPushCredential(
-            **call_header(), method="worker.renew_push_credential",
-            arguments=ExecutionIdentity(job_id=assignment.job_id, assignment_token=assignment.assignment_token),
-        )
-        try:
-            # Share the renewal deadline with any remaining reconnect writes.
-            timeout = 25.0
-            if not self._connected:
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + timeout
-                async with asyncio.timeout_at(deadline):
-                    await self._ready_or_closed.wait()
-                timeout = deadline - loop.time()
-                if (timeout <= 0 or not self._connected or self.gateway.get("server") is not registration
-                        or execution.lease() is not assignment):
-                    raise SessionClosed("renewal connection or execution expired")
-            response = await self._request_server(
-                call, RenewPushCredentialResult, timeout=timeout, registration=registration,
-            )
-        except (TimeoutError, SessionClosed, ReplyRejected):
-            raise VcsVerificationError("capability", "push credential renewal unavailable") from None
-        if (response.secret is None or execution.lease() is not assignment
-                or self.gateway.get("server") is not registration):
-            raise VcsVerificationError("capability", "push credential renewal denied")
-        return response.secret
-
-    async def _dispatch_live(self, identity: ExecutionIdentity, query: LiveQuery) -> LiveOutcome:
-        if isinstance(query, (ReadFile, RegisterFile, ShareFile)):
-            return await self._transfer_file(identity, query)
-        call = query.to_call(identity)
-        reply_type: type[LiveResult] = call.reply_type()
-        response = await self._flow_request(call, reply_type)
-        return response.success()
-
-    async def _flow_request[R: FlowResult](
-        self, call: FlowCall, reply_type: type[R],
-    ) -> R:
-        try:
-            # Model discovery and Flow information lookups can each take up to 30 seconds.
-            discover = isinstance(call, CreateFlowCall) and call.command.model is not None
-            if isinstance(call, (ForkFlowCall, MergeCall)):
-                timeout = FORK_TIMEOUT_SECONDS + 5.0
-            else:
-                timeout = 40.0 if discover or isinstance(call, (FlowInfoCall, FlowHistoryCall, ReadFileCall)) else 10.0
-            response = await self._request_server(call, reply_type, timeout=timeout)
-        except TimeoutError:
-            raise WorkerProtocolError("Flow tool timed out") from None
-        except SessionClosed:
-            raise WorkerProtocolError("Flow tool unavailable") from None
-        except ReplyRejected:
-            raise WorkerProtocolError("Invalid Flow tool response") from None
-        if response.error is not None:
-            raise WorkerProtocolError(response.error)
-        return response
-
-    @asynccontextmanager
-    async def _registration(self) -> AsyncIterator[Registration[ServerMessageUnion, WorkerMessageUnion]]:
-        connection = self.gateway.get("server")
-        if not self.settings.execute or not self._connected or connection is None:
-            raise FileFailure("worker_unavailable")
-        if self._registrations >= 4:
-            raise FileFailure("query_busy")
-        self._registrations += 1
-        try:
-            connection.session.check_request()
-            async with asyncio.timeout(10):
-                yield connection
-        except TimeoutError:
-            raise FileFailure("query_timeout") from None
-        except SessionClosed:
-            raise FileFailure("worker_unavailable") from None
-        except ReplyRejected:
-            raise FileFailure("invalid_response") from None
-        finally:
-            self._registrations -= 1
-
     async def register_file(
         self, source: Path | str, backend: str | None = None, *, session_id: str | None = None,
     ) -> str:
         """Publish a console link without granting workspace access."""
-        async with self._registration() as connection:
-            owner = backend or self.settings.coding_agent
-            handle = await self._agents[owner].register_file(source, self.files, session_id=session_id)
-            return await self._publish_handle(handle, connection)
+        owner = backend or self.settings.coding_agent
+        return await self.transport.register_file(
+            lambda: self._agents[owner].register_file(source, self.files, session_id=session_id)
+        )
 
     async def publish_files(self, handle: str) -> str:
         """Register one local handle with the controller and return its public link."""
-        async with self._registration() as connection:
-            return await self._publish_handle(handle, connection)
-
-    async def _publish_handle(self, handle: str, connection: Registration[ServerMessageUnion, WorkerMessageUnion]) -> str:
-        call = FileRegister(**call_header(), method="server.file_register", file_id=handle)
-        result = await self._request_server(call, FileRegistered, timeout=10, registration=connection)
-        if result.error is not None:
-            raise FileFailure(result.error)
-        assert result.link is not None
-        return result.link
-
-    async def _transfer_file(
-        self, identity: ExecutionIdentity, query: ReadFile | RegisterFile | ShareFile,
-    ) -> dict[str, object]:
-        """Dispatch MCP tools under one live coding assignment."""
-        execution = self.lookup_execution(identity.job_id, identity.assignment_token)
-        assignment = execution.lease() if execution else None
-        if not execution or not assignment or not isinstance(assignment.task, CodingTask):
-            raise WorkerProtocolError("inactive coding assignment")
-        access = WorkspaceAccess(assignment.binding, assignment.task.attempt_id, lambda: execution.lease() is assignment)
-
-        try:
-            if isinstance(query, ShareFile):
-                if not access.active():
-                    raise FileFailure("file_not_found")
-                share = ShareFileCall(**call_header(), arguments=identity, method="flow.share_file", query=query)
-                shared = await self._flow_request(share, ShareFileResult)
-                assert shared.outcome is not None
-                return shared.outcome.model_dump(exclude_none=True)
-            if isinstance(query, RegisterFile):
-                async with self._registration() as connection:
-                    handle = await self.files.register_workspace(query.path, access)
-                    register = RegisterFileCall(**call_header(), arguments=identity, method="flow.register_file",
-                                                file_id=handle)
-                    result = await self._request_server(register, RegisterFileResult, timeout=10, registration=connection)
-                    if result.error is not None:
-                        raise FileFailure(result.error)
-                    assert result.file_ref is not None
-                    return {"file_ref": result.file_ref}
-            call = ReadFileCall(**call_header(), arguments=identity, method="flow.read_file", file_ref=query.file_ref)
-            response = await self._flow_request(call, ReadFileResult)
-            assert response.content_base64 is not None
-            return await self.files.receive(access, decode_file(response.content_base64))
-        except FileFailure as exc:
-            raise WorkerProtocolError(exc.code) from None
+        return await self.transport.publish_files(handle)
 
     def notify(self) -> None:
         self._changed.set()
@@ -618,185 +547,102 @@ class WorkerRuntime:
         await self._changed.wait()
         self._changed.clear()
 
-    async def _run_connections(self, transport: Transport | None = None) -> None:
-        """Serve the supplied connection once, or authenticate and reconnect over WebSocket."""
-        if transport is not None:
-            self._connection_task = asyncio.current_task()
-            try:
-                await self._serve_connection(transport)
-            except SessionClosed:
-                pass  # The host owns reconnection for a supplied transport.
-            finally:
-                self._connection_task = None
-            return
-        settings = self.settings
-        if settings.serve_ws_url is None or settings.worker_token is None:
-            raise ValueError("run() requires a transport when no WebSocket is configured")
-        delay = settings.reconnect_min_backoff
-        try:
-            while not self._shutdown_requested.is_set():
-                try:
-                    async with connect(
-                        settings.serve_ws_url,
-                        max_size=16 * 1024 * 1024,
-                        additional_headers={
-                            "Authorization": f"Bearer {settings.worker_token.get_secret_value()}",
-                        },
-                    ) as connection:
-                        if self._shutdown_requested.is_set():
-                            break
-                        response = connection.response
-                        ids = response.headers.get_all("X-FlowTool-Worker-ID") if response else []
-                        if len(ids) != 1 or not ids[0].strip():
-                            raise WorkerStartupError("missing or ambiguous worker ID in WebSocket handshake")
-                        try:
-                            self.root_lock.bind(ids[0])
-                        except WorkerStartupError:
-                            raise
-                        except Exception as error:
-                            raise WorkerStartupError("cannot load worker identity") from error
-                        delay = settings.reconnect_min_backoff
-                        self._connection_task = asyncio.create_task(
-                            self._serve_connection(WebSocketTransport(connection))
-                        )
-                        await self._connection_task
-                except (asyncio.CancelledError, WorkerStartupError):
-                    raise
-                except Exception as error:  # noqa: BLE001 — reconnect after protocol/transport loss.
-                    jitter = random.uniform(
-                        1 - settings.reconnect_jitter, 1 + settings.reconnect_jitter
-                    )
-                    wait = delay * jitter
-                    logger.warning("worker connection lost; retrying in {:.2f}s: {}", wait, error)
-                    try:
-                        await asyncio.wait_for(self._shutdown_requested.wait(), timeout=wait)
-                    except TimeoutError:
-                        delay = min(delay * 2, settings.reconnect_max_backoff)
-        finally:
-            if self._connection_task is not None:
-                self._connection_task.cancel()
-                await asyncio.gather(self._connection_task, return_exceptions=True)
-                self._connection_task = None
-
-    async def _serve_connection(self, transport: Transport) -> None:
-        try:
-            self.initialize()
-        except Exception as error:
-            # Retrying a broken local journal as a network failure can hide startup errors indefinitely.
-            raise WorkerStartupError("cannot initialize worker root") from error
-        session = Session[ServerMessageUnion, WorkerMessageUnion](
-            transport,
-            parse=parse_server_input,
-            make_ack=control_ack,
-        )
-        async with AsyncExitStack() as cleanup:
-            try:
-                inference = WorkerInferenceCallbacks(
-                    session=session, inference=self, ready=lambda: state.ready,
-                )
-                state = WorkerStateCallbacks(
-                    worker_id=self.worker_id, session=session, runtime=self,
-                    on_ready=self._set_connected, inference=self.inference_capability(),
-                    inference_callbacks=inference,
-                )
-                callbacks: list[SessionCallbacks[ServerMessageUnion]] = [state, inference]
-                if self.settings.execute:
-                    business = WorkerBusinessCallbacks(
-                        session=session, runtime=self, ready=lambda: state.ready,
-                    )
-                    callbacks.append(business)
-                    cleanup.push_async_callback(business.aclose)
-                cleanup.push_async_callback(inference.aclose)
-                cleanup.push_async_callback(state.aclose)
-            except BaseException:
-                await session.close()
-                raise
-            try:
-                await self.gateway.serve("server", session, *callbacks, replace=False)
-            except InferenceProtocolError as error:
-                raise WorkerProtocolError(str(error)) from error
-
-    def _set_connected(self, connected: bool) -> None:
-        self._connected = connected
-        self._ready_or_closed.set()
-        if not connected:
-            self._ready_or_closed = asyncio.Event()
-
     async def run(self, transport: Transport | None = None) -> None:
         """Serve one supplied connection, or reconnect over the configured WebSocket until stopped."""
         validate_worker_environment(self.settings)
-        health_task = None
+        health_task: asyncio.Task[None] | None = None
         use_root = transport is None or self.settings.execute or self.settings.worker_id is None
         if use_root:
             # A standalone worker learns its identity only from the authenticated handshake.
-            self.root_lock.acquire(defer_identity=transport is None and self.settings.serve_ws_url is not None)
+            self.root_lock.acquire(
+                bind_identity=not (transport is None and self.settings.serve_ws_url is not None),
+            )
         if self.settings.worker_status_path:
             health_task = asyncio.create_task(self._report_health())
-        communication = asyncio.create_task(self._run_connections(transport))
+        communication = asyncio.create_task(self._start_transport(transport))
         cancelled = False
         try:
             await asyncio.shield(communication)
         except asyncio.CancelledError:
             cancelled = True
         finally:
-            self.gateway.seal()
-            if not communication.done() and not communication.cancelling():
-                communication.cancel()
+            cancelled |= await self._shutdown_runtime(communication, health_task, use_root=use_root)
+        if cancelled and not self.transport.shutdown_requested:
+            raise asyncio.CancelledError
+
+    async def _start_transport(self, transport: Transport | None) -> None:
+        if transport is not None:
+            self._initialize_for_connection()
+        await self.transport.run(
+            transport,
+            build_callbacks=self._build_callbacks,
+            ws=self._websocket_config(),
+            on_handshake=self._bind_handshake,
+        )
+
+    async def _shutdown_runtime(
+        self,
+        communication: asyncio.Task[None],
+        health_task: asyncio.Task[None] | None,
+        *,
+        use_root: bool,
+    ) -> bool:
+        """Join communication, close transport, clean up executions, stop health, then unlock."""
+        cancelled = False
+        self.transport.seal()
+        if not communication.done() and not communication.cancelling():
+            communication.cancel()
+        try:
+            # Join communication before execution cleanup; repeated process cancellation
+            # must not interrupt either join and release the root while children are alive.
+            _, comm_cancelled = await shield_join(communication)
+            cancelled |= comm_cancelled
+        finally:
             try:
-                # Join communication before execution cleanup; repeated process cancellation
-                # must not interrupt either join and release the root while children are alive.
-                while not communication.done():
-                    try:
-                        await asyncio.shield(communication)
-                    except asyncio.CancelledError:
-                        cancelled = True
-                if not communication.cancelled():
-                    communication.result()
+                cancelled |= await self._close_transport_and_executions()
             finally:
                 try:
-                    try:
-                        await self.gateway.close()
-                    finally:
-                        cleanup = asyncio.gather(
-                            *(execution.shutdown() for execution in self.executions.values()),
-                            return_exceptions=True,
+                    if health_task is not None:
+                        health_task.cancel()
+                        _, health_cancelled = await shield_join(
+                            asyncio.gather(health_task, return_exceptions=True)
                         )
-                        while not cleanup.done():
-                            try:
-                                await asyncio.shield(cleanup)
-                            except asyncio.CancelledError:
-                                cancelled = True
-                        outcomes = cleanup.result()
-                        failures = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
-                        if failures:
-                            raise BaseExceptionGroup("worker execution cleanup failed", failures)
-                except asyncio.CancelledError:
-                    cancelled = True
+                        cancelled |= health_cancelled
                 finally:
-                    try:
-                        if health_task is not None:
-                            health_task.cancel()
-                            await asyncio.gather(health_task, return_exceptions=True)
-                    finally:
-                        if use_root:
-                            self.root_lock.release()
-        if cancelled and not self._shutdown_requested.is_set():
-            raise asyncio.CancelledError
+                    if use_root:
+                        self.root_lock.release()
+        return cancelled
+
+    async def _close_transport_and_executions(self) -> bool:
+        cancelled = False
+        try:
+            try:
+                await self.transport.close()
+            finally:
+                cleanup = asyncio.gather(
+                    *(execution.shutdown() for execution in self.executions.values()),
+                    return_exceptions=True,
+                )
+                outcomes, cleanup_cancelled = await shield_join(cleanup)
+                cancelled |= cleanup_cancelled
+                assert outcomes is not None
+                failures = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+                if failures:
+                    raise BaseExceptionGroup("worker execution cleanup failed", failures)
+        except asyncio.CancelledError:
+            cancelled = True
+        return cancelled
 
     async def _report_health(self) -> None:
         assert self.settings.worker_status_path is not None
         marker = HealthFile(self.settings.worker_status_path)
         try:
             while True:
-                marker.write(self._connected)
+                marker.write(self.connected)
                 await asyncio.sleep(5)
         finally:
             marker.write(False)
 
     def stop(self) -> None:
         """Request shutdown from the worker's event loop; await run() to finish cleanup."""
-        self._shutdown_requested.set()
-        self._set_connected(False)
-        self.gateway.seal()
-        if self._connection_task is not None and not self._connection_task.cancelling():
-            self._connection_task.cancel()
+        self.transport.stop()

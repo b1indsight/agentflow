@@ -15,7 +15,8 @@ from pathlib import Path
 import pytest
 
 from app.domain.models import VcsKind
-from app.worker.workspace import vcs
+from app.worker.workspace import vcs, vcs_cmd
+from app.worker.workspace.workspace_diff import workspace_diff
 from tests.test_worker_github_environment import capability
 
 
@@ -145,7 +146,7 @@ async def test_remote_verification_uses_only_current_push_token(monkeypatch, tmp
         assert environment["GIT_CONFIG_GLOBAL"] == os.devnull
         return 0, "abc refs/heads/flow/1\n", ""
 
-    monkeypatch.setattr("app.worker.workspace.vcs._run", run)
+    monkeypatch.setattr("app.worker.workspace.vcs_cmd.run_vcs", run)
     assert await vcs._remote_sha(
         "https://github.com/owner/repo.git", "flow/1", capability("fresh-push-secret"),
     ) == "abc"
@@ -153,7 +154,7 @@ async def test_remote_verification_uses_only_current_push_token(monkeypatch, tmp
 
 async def test_vcs_command_times_out_instead_of_occupying_the_worker() -> None:
     with pytest.raises(vcs.VcsVerificationError, match="timed out") as error:
-        await vcs._run(
+        await vcs_cmd.run_vcs(
             "python3",
             "-c",
             "import time; time.sleep(10)",
@@ -183,7 +184,7 @@ async def test_outer_revision_deadline_kills_and_reaps_vcs_process_group(monkeyp
     try:
         with pytest.raises(TimeoutError):
             async with asyncio.timeout(0.1):
-                await vcs._run(sys.executable, "-c", "import time; time.sleep(10)",
+                await vcs_cmd.run_vcs(sys.executable, "-c", "import time; time.sleep(10)",
                            timeout=30, stage="revision_verification")
         assert len(processes) == 1
         assert killed == [(processes[0].pid, signal.SIGKILL)]
@@ -244,3 +245,65 @@ def test_conflict_details_preserve_rename_groups_without_unmerged_files():
         r'- "old\nname", "new name": CONFLICT (rename/delete) — "renamed on one side"',
         '- "next": CONFLICT (contents) — "both modified"',
     ]
+
+
+async def test_isolated_bare_repo_handles_colon_paths_in_diff_and_merge_conflict(
+    tmp_path: Path,
+) -> None:
+    # Local checkout paths with ':' break unquoted GIT_ALTERNATE_OBJECT_DIRECTORIES in Git.
+    seed, _ = _git_fixture(tmp_path)
+    repo = tmp_path / "dir:with:colon" / "repo"
+    repo.parent.mkdir()
+    shutil.move(seed, repo)
+    baseline = _git("rev-parse", "HEAD", cwd=repo)
+    context = await vcs.prepare_vcs_context(repo, "flow/colon")
+
+    _git("checkout", "-b", "flow/colon", cwd=repo)
+    (repo / "README.md").write_text("branch side\n")
+    _git("commit", "-am", "branch edit", cwd=repo)
+    head = _git("rev-parse", "HEAD", cwd=repo)
+    _git("push", "-u", "origin", "flow/colon", cwd=repo)
+
+    _git("checkout", "main", cwd=repo)
+    (repo / "README.md").write_text("main side\n")
+    _git("commit", "-am", "main edit", cwd=repo)
+    _git("push", "origin", "main", cwd=repo)
+    _git("checkout", "flow/colon", cwd=repo)
+
+    conflict = await vcs.merge_conflict(context, head, "main", VcsKind.GIT)
+    assert conflict is not None and '"README.md"' in conflict
+
+    (repo / "README.md").write_text("branch side\nlive line\n")
+    counts, patch = await workspace_diff(repo, baseline)
+    assert counts.added == 1 and counts.modified == 1
+    assert b"+live line" in patch
+
+
+@pytest.mark.skipif(shutil.which("jj") is None, reason="jj is not installed")
+async def test_verify_pushed_outcome_deduplicates_ls_remote_in_colocated_jj_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _ = _git_fixture(tmp_path)
+    env = dict(os.environ)
+    await _jj("git", "init", "--colocate", cwd=repo, env=env)
+    context = await vcs.prepare_vcs_context(repo, "flow/colocated")
+
+    _git("checkout", "-b", "flow/colocated", cwd=repo)
+    (repo / "README.md").write_text("colocated change\n")
+    _git("commit", "-am", "colocated commit", cwd=repo)
+    _git("push", "-u", "origin", "flow/colocated", cwd=repo)
+    await _jj("git", "import", cwd=repo, env=env)
+
+    original = vcs_cmd.run_vcs
+    ls_remote_calls = 0
+
+    async def counting_run(*args: str, **kwargs):
+        nonlocal ls_remote_calls
+        if "ls-remote" in args:
+            ls_remote_calls += 1
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(vcs_cmd, "run_vcs", counting_run)
+    outcome = await vcs.verify_pushed_outcome(context)
+    assert outcome.commit_sha == outcome.remote_sha
+    assert ls_remote_calls == 1

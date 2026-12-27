@@ -1,5 +1,6 @@
 """Durable workspace identities and inventory validation, independent of filesystem operations."""
 
+import json
 import re
 from pathlib import Path
 from typing import Literal, Self
@@ -10,7 +11,19 @@ from app.domain.models import WorkspaceBinding
 from app.domain.vcs import CommitSha
 from app.worker.errors import VcsVerificationError
 
+POOL_ROOT = "workspace/root"
+INFERENCE = "workspace/inference"
+SLOTS = "workspace/slot/"
+
 _DIRECTORY_IDENTITY = TypeAdapter(tuple[int, int])
+_ROOT_IDENTITY = TypeAdapter(tuple[str, int, int])
+
+
+def validate_worker_id(value: str) -> str:
+    """Reject empty or non-string worker identities before storing or reading inventory."""
+    if not isinstance(value, str) or not value.strip():
+        raise VcsVerificationError("workspace", "empty worker identity")
+    return value
 
 
 def decode_inference(record: object) -> tuple[str, tuple[int, int] | None]:
@@ -105,3 +118,30 @@ def index_workspaces(inference_id: str | None, entries: list[Workspace]) -> dict
     if len(flows) != len(set(flows)):
         raise VcsVerificationError("workspace", "Flow has multiple workspace bindings")
     return workspaces
+
+
+def read_inventory(
+    rows: dict[str, str], owner: str | None,
+) -> tuple[tuple[str, bool] | None, dict[str, Workspace]]:
+    """Consume the full workspace manifest using the same checks at upgrade and startup."""
+    remaining = dict(rows)
+    try:
+        if owner is not None:
+            validate_worker_id(owner)
+        if not remaining:
+            return None, {}
+        if owner is None:
+            raise ValueError("missing worker identity")
+        _ROOT_IDENTITY.validate_json(remaining.pop(POOL_ROOT))
+        raw = remaining.pop(INFERENCE, None)
+        name, identity = decode_inference(json.loads(raw)) if raw is not None else (None, None)
+        entries = []
+        for key, raw in remaining.items():
+            workspace = Workspace.model_validate_json(raw)
+            if key != SLOTS + workspace.id:
+                raise ValueError("workspace identity differs from its key")
+            entries.append(workspace)
+    except (KeyError, ValueError) as error:
+        raise VcsVerificationError("workspace", "invalid workspace manifest") from error
+    inference = (name, identity is not None) if name is not None else None
+    return inference, index_workspaces(name, entries)

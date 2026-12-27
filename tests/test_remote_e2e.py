@@ -27,11 +27,12 @@ from app.github import repositories as repo_api
 from app.github.models import pull_requests as pr_api
 from app.persistence.database import required
 from app.persistence.workers import SettingsStore, TextSetting
+from app.worker.errors import VcsVerificationError
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import KeyValue
 from app.worker.workspace import skill
 from app.worker.workspace.credentials import git_credential_environment
-from app.worker.workspace.vcs import VcsVerificationError, _required_stdout
+from app.worker.workspace.vcs_cmd import vcs_stdout
 from app.worker.workspace.workspaces import WorkspaceCheckout
 from tests.access import AccessIssuer
 from tests.async_helpers import managed_tasks
@@ -57,7 +58,7 @@ def remote_flow(
     flow = required(ControlService(database=store.database).create_flow("owner/repo", 8, 42, base_branch="trunk"))
     # The connection-only fixture has no placement loop. Simulate a legacy fleet
     # unless a test explicitly supplies observations and starts assessment.
-    monkeypatch.setattr("app.worker.transport.state.sample", lambda root: None)
+    monkeypatch.setattr("app.worker.transport.workspace.sample", lambda root: None)
     github = RecordingGitHub()
     server = server_runtime(github=github)
     root = tmp_path / "worker"
@@ -302,6 +303,8 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, service, r
         await asyncio.wait_for(lost.wait(), 5)
     control.cancel(flow)
     intent, = store.stops.pending_for_worker("worker-1")
+    # Simulate the previous worker process exiting and releasing its root lock before restart.
+    worker.root_lock.release()
     restarted = WorkerRuntime(worker.settings)
     monkeypatch.setattr("app.worker.execution.executor.WorkerExecutor.execute",
                         AsyncMock(side_effect=RuntimeError("scripted executor exit")))
@@ -422,7 +425,7 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
         published.write_text(original + "Updated\n")
         _git("commit", "-am", "refresh skill", cwd=skill_repository)
         snapshots = linked.resolve().parents[2]
-        refreshed = snapshots / await _required_stdout("bootstrap", "git", "rev-parse", "HEAD", cwd=skill_repository)
+        refreshed = snapshots / await vcs_stdout("bootstrap", "git", "rev-parse", "HEAD", cwd=skill_repository)
         await subject.receive_webhook("push", "skill-push", {
             "repository": {"full_name": "Owner/Skills", "default_branch": "main"},
             "ref": "refs/heads/main", "sender": {"type": "Bot"},
@@ -433,7 +436,7 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
         # A later sync can reclaim the unused intermediate version, but not the live Flow's.
         published.write_text(original + "Newest\n")
         _git("commit", "-am", "publish newest", cwd=skill_repository)
-        newest = snapshots / await _required_stdout("bootstrap", "git", "rev-parse", "HEAD", cwd=skill_repository)
+        newest = snapshots / await vcs_stdout("bootstrap", "git", "rev-parse", "HEAD", cwd=skill_repository)
         subject.request_skill_sync()
         await wait_until(newest.is_dir)
         assert not refreshed.exists()
@@ -612,7 +615,7 @@ async def test_existing_remote_branch_feeds_back_and_recovers_automatically(stor
 
 @pytest.fixture
 def skill_repository(tmp_path, monkeypatch):
-    from app.worker.workspace.vcs import _vcs_environment
+    from app.worker.workspace.vcs_cmd import vcs_environment
 
     source = tmp_path / "skill-source"
     source.mkdir()
@@ -624,8 +627,11 @@ def skill_repository(tmp_path, monkeypatch):
     _git("commit", "-m", "publish skill", cwd=publisher)
     config = source / "gitconfig"
     config.write_text(f'[url "{publisher.as_uri()}"]\n insteadOf = https://github.com/owner/skills.git\n')
-    monkeypatch.setattr("app.worker.workspace.skill._vcs_environment",
-                        lambda: _vcs_environment() | {"GIT_CONFIG_GLOBAL": str(config)})
+    base_environment = vcs_environment
+    monkeypatch.setattr(
+        "app.worker.workspace.vcs_cmd.vcs_environment",
+        lambda source=None: base_environment(source) | {"GIT_CONFIG_GLOBAL": str(config)},
+    )
     monkeypatch.setattr(RecordingGitHub, "repository_read_token", AsyncMock(return_value=SecretStr("read")))
     return publisher
 
@@ -960,7 +966,7 @@ async def test_running_worker_reconnects_to_new_controller_and_finishes_once(
             tasks.spawn(serve_socket(replacement, new_sock))
             tasks.spawn(run_worker(client, new_conn))
             await asyncio.wait_for(issuing.wait(), 5)
-            await wait_until(lambda: client._connected)
+            await wait_until(lambda: client.connected)
             assert not agent.started
             proceed.set()
             await asyncio.wait_for(agent.coding_started.wait(), 5)

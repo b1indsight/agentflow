@@ -17,7 +17,8 @@ from app.controler.workers.provisioning import PROVISION_RETRY_SECONDS, Workspac
 from app.domain.models import WorkspaceBinding
 from app.telemetry.logging import configure_logging
 from app.worker.state.database import KeyValue
-from app.worker.transport.state import WorkerStateCallbacks
+from app.worker.transport.framing import WorkerConnectionState
+from app.worker.transport.workspace import WorkerWorkspaceCallbacks
 from app.worker.workspace.vcs import VcsVerificationError
 from app.worker.workspace.workspaces import (
     RepositoryProvisionError,
@@ -262,9 +263,11 @@ async def test_reconnect_provisions_only_room_left_by_missing_binding(store, tmp
     await provisioning.poll()
     demand = send.await_args.args[0]
     session = Mock(epoch="next", send=AsyncMock())
-    worker = WorkerStateCallbacks(worker_id="a", session=session, runtime=Mock(workspaces=pool),
-                                  on_ready=Mock(), inference=None, inference_callbacks=Mock())
-    worker.ready = True
+    connection = WorkerConnectionState()
+    connection.set_connected(True)
+    worker = WorkerWorkspaceCallbacks(
+        session=session, workspaces=pool, skills=Mock(), worker_root=tmp_path, connection=connection,
+    )
     for _ in range(2):
         await worker.on_provision(demand, server_message(demand, epoch="next"))
         page, _ = session.send.await_args.args

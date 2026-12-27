@@ -13,3 +13,7 @@ class VcsVerificationError(RuntimeError):
 
 class WorkerProtocolError(RuntimeError):
     """A worker message cannot be applied to the owned execution."""
+
+
+class WorkerStartupError(RuntimeError):
+    """Identity or local startup failed and reconnecting would just repeat the error."""

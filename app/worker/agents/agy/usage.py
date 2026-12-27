@@ -4,18 +4,17 @@ import asyncio
 import json
 import os
 from datetime import datetime
-from uuid import UUID
 
 from app.contracts.protocol.execution import AgentUsage, TokenUsage, UsageWindow
-from app.worker.agents.agy.history import open_transcript
+from app.worker.agents.agy.history import open_transcript, parse_agy_session_id
 from app.worker.agents.cli_process import run_cli_process
 from app.worker.agents.history_file import MAX_LINE, MAX_SCAN
 from app.worker.workspace.credentials import agent_environment
 
 
 def _session(session_id: str) -> tuple[TokenUsage | None, str]:
-    prefix, _, native = session_id.partition("-")
-    if prefix != "agy" or str(UUID(native)) != native:
+    native = parse_agy_session_id(session_id)
+    if native is None:
         return None, ""
     try:
         file, _ = open_transcript(native, prefer_compact=True)
@@ -62,7 +61,7 @@ def _session(session_id: str) -> tuple[TokenUsage | None, str]:
 
 async def _windows(group: str) -> list[UsageWindow]:
     result = await run_cli_process(["agy", "usage", "--json"], cwd=None, env=agent_environment(backend="agy"),
-                                   timeout=5, max_stdout=256 * 1024, max_stderr=16384)
+                                   timeout=5, max_stdout=256 * 1024, discard_stderr=True)
     if result.exit_code or result.timed_out or result.overflow:
         return []
     groups = json.loads(result.stdout)["command"]["data"]["groups"]

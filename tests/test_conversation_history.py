@@ -586,7 +586,7 @@ async def test_byte_budget_does_not_skip_record(tmp_path, monkeypatch):
     rollout(tmp_path, [message("user", "one"), message("assistant", "two")])
     reader = await recovered_agent(tmp_path, monkeypatch)
     all_items = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION)).items
-    monkeypatch.setattr("app.worker.agents.codex.MAX_PAGE", max(len(i.model_dump_json().encode()) for i in all_items))
+    monkeypatch.setattr("app.worker.agents.codex.history.MAX_PAGE", max(len(i.model_dump_json().encode()) for i in all_items))
     first = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
     second = reader.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=first.next_cursor))
     assert first.has_more and first.items + second.items == all_items

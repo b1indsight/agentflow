@@ -1,12 +1,13 @@
 """Build coding instructions without changing the user request."""
 
-from app.contracts.protocol.execution import CodingTask
+from app.contracts.protocol.execution import CodingResult, CodingTask
 from app.contracts.turn_content import (
     INITIAL_START,
     OUTPUT_INSTRUCTION,
     PROGRESS_INSTRUCTION,
     TASK_SEPARATOR,
     add_backend_instructions,
+    coding_failure_status,
     render_turn_message,
 )
 from app.domain.delivery_models import DeliveryReceipt
@@ -88,6 +89,14 @@ def build_initial_correction_prompt(
         "If blocked, describe the remaining blocker in summary; it will still be independently verified."),
         OUTPUT_INSTRUCTION,
     ])
+
+
+def build_pr_correction_prompt(result: CodingResult) -> str:
+    """Build the in-session retry instruction when an existing PR turn fails verification."""
+    return (
+        f"Completion check failed: {coding_failure_status(result)}. Continue in this session. "
+        "Preserve completed work and correct the result."
+    )
 
 
 def agent_guidance(branch: str, *, remote: str = "origin") -> str:

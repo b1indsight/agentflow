@@ -7,22 +7,18 @@ from contextlib import ExitStack, contextmanager
 from functools import partial
 from pathlib import Path
 
+from app.worker.async_utils import shield_join
+
 
 async def filesystem_operation[**P, T](
     function: Callable[P, T], *args: P.args, **kwargs: P.kwargs,
 ) -> T:
     """Hold the worker root lock until a filesystem thread stops, even on cancellation."""
     operation = asyncio.get_running_loop().run_in_executor(None, partial(function, *args, **kwargs))
-    try:
-        return await asyncio.shield(operation)
-    except asyncio.CancelledError:
-        while not operation.done():
-            try:
-                await asyncio.shield(operation)
-            except asyncio.CancelledError:
-                continue
-        operation.result()
-        raise
+    _, cancelled = await shield_join(operation)
+    if cancelled:
+        raise asyncio.CancelledError
+    return operation.result()
 
 
 _DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
