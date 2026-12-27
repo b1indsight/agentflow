@@ -6,7 +6,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app.contracts.protocol.execution import WorkspaceInitResult
+from app.contracts.protocol.execution import AskTask, WorkspaceInitResult
 from app.controler.config import ServerSettings
 from app.controler.workflow.ask import AskJobs
 from app.controler.workflow.job_scheduling import JobSchedulingService
@@ -127,10 +127,10 @@ async def test_wire_assessment_before_workspace_binding(store, remote_flow, monk
         await placement.scan()
         await placement.scan()
         initial = store.jobs.latest_initial(flow.required_attempt_id)
-        assert store.database.scalar("SELECT count(*) FROM jobs WHERE kind='ask' AND inference IS NOT NULL") == 1
+        assert store.database.scalar("SELECT count(*) FROM jobs WHERE kind='ask' AND budget IS NOT NULL") == 1
         assert (
             store.database.scalar(
-                "SELECT source_job_id FROM jobs WHERE kind='ask' AND inference IS NOT NULL AND source_key='placement'"
+                "SELECT source_job_id FROM jobs WHERE kind='ask' AND budget IS NOT NULL AND source_key='placement'"
             )
             == initial.id
         )
@@ -275,9 +275,9 @@ def test_placement_cannot_adopt_an_unrelated_inference(store, service):
     initial = store.jobs.latest_initial(flow.required_attempt_id)
     assert store.assignments.freeze_assessment(initial, "build")
     task = InferenceTask(messages=[InferenceMessage(role="user", content="build")])
-    generic = store.jobs.enqueue_ask(task, flow_id=flow.id)
+    generic = store.jobs.enqueue_ask(AskTask(input=task), flow_id=flow.id)
     with pytest.raises(ValueError, match="another source"):
-        store.jobs.enqueue_ask(task, flow_id=flow.id, initial_id=initial.id)
+        store.jobs.enqueue_ask(AskTask(input=task), flow_id=flow.id, initial_id=initial.id)
     assert store.jobs.get_job(generic.id).source_job_id is None
 
 

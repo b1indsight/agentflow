@@ -13,7 +13,7 @@ from app.communication.reactions import Ready
 from app.communication.server_protocol import ProtocolViolation, ServerProtocol
 from app.communication.session import Session
 from app.contracts.protocol.common import (
-    ClaimIdentity,
+    StopArguments,
     StopFence,
     ToolCall,
     ToolResult,
@@ -227,9 +227,9 @@ class ServerCallbacks:
     async def _claim_jobs(self) -> None:
         if not self.registered:
             return
-        infer = self.register.inference is not None and self.dispatch.reserved(Resource.DEFAULT) is None
+        infer = self.register.inference is not None and not self.dispatch.full(Resource.DEFAULT)
         try:
-            self.coordinator.claim_jobs(
+            await self.coordinator.claim_jobs(
                 self.worker_id, self.epoch, self.heartbeat_interval, self.waiting_jobs, self.enqueue_job,
                 self.session.wake, execute=self.register.execute,
                 blocked_inference_flows=self.blocked_inference_flows() if infer else None,
@@ -257,11 +257,11 @@ class ServerCallbacks:
         entry = self.dispatch.get(job_id, token)
         return entry is not None and entry.awaiting_start
 
-    async def _begin_stop(self, intent: StopIntent | ClaimIdentity) -> None:
-        fence: ClaimIdentity | StopFence
-        if isinstance(intent, ClaimIdentity):
+    async def _begin_stop(self, intent: StopIntent | StopArguments) -> None:
+        fence: StopArguments
+        if isinstance(intent, StopArguments):
             active = self.dispatch.active(intent.job_id, intent.assignment_token)
-            if active is None or not active.inference or active.cancelling:
+            if active is None or active.journaled or active.cancelling:
                 return
             active.cancelling = True
             fence = intent
@@ -338,7 +338,7 @@ class ServerCallbacks:
                 continue
             self.routes.expect_reply(
                 request, ExecuteResult, self.on_result,
-                on_rejected=partial(self._execution_rejected, head) if head.inference else None,
+                on_rejected=partial(self._execution_rejected, head),
             )
             await self._send(request)
             return True
@@ -359,7 +359,7 @@ class ServerCallbacks:
                     and job.result_applied_at is not None
                     and job.assigned_worker_id == self.worker_id
                     and job.assignment_token == message.assignment_token
-                    and (job.inference is None or job.inference.assignment_epoch == self.epoch)):
+                    and (job.budget is None or job.budget.assignment_epoch == self.epoch)):
                 return True  # A queued heartbeat may arrive after its assignment's result.
             self.completion.validate_active(message.job_id, message.assignment_token, heartbeat=True)
         return False
@@ -368,7 +368,7 @@ class ServerCallbacks:
         """Decide liveness for an authorized, current message before handling its payload."""
         return message.control is not None or any(
             (item.execution() is not None and not isinstance(item, (RenewPushCredential, SessionStarted)))
-            or (isinstance(item, ExecuteResult) and item.standalone
+            or (isinstance(item, ExecuteResult) and not item.requires_ack
                 and self.completion.result_owner(item) is not None)
             for item in message.payload
         )
@@ -424,22 +424,25 @@ class ServerCallbacks:
         await self._check_stops()
 
     async def _check_stops(self) -> None:
-        # Collect durable writer stops and expiring ephemeral claims before sending.
-        pending: list[StopIntent | ClaimIdentity] = []
-        entry = self.dispatch.reserved(Resource.DEFAULT)
-        if entry is not None and entry.sent:
-            decision = self.jobs.poll_claim(entry.job_id, entry.token, self.worker_id, self.epoch)
-            if decision == "retired":
-                for route in self.completion.release_execution(entry):
-                    self.routes.forget_reply(route)
-            elif decision == "stop" and not entry.cancelling:
-                pending.append(ClaimIdentity(job_id=entry.job_id, assignment_token=entry.token))
-        pending.extend(
-            stop for stop in self.stops.pending_for_worker(self.worker_id)
-            if not self._awaiting_start(stop.job_id, stop.assignment_token)
-        )
-        for intent in pending:
-            await self._begin_stop(intent)
+        pending: list[StopIntent | StopArguments] = []
+        intents = {(s.job_id, s.assignment_token): s for s in self.stops.pending_for_worker(self.worker_id)}
+        for entry in self.dispatch.executions(workspace_only=False):
+            key = entry.job_id, entry.token
+            intent = intents.pop(key, None)
+            if entry.awaiting_start or entry.cancelling or entry.stop is not None:
+                continue
+            if intent is not None:
+                pending.append(intent)
+            elif entry.sent and entry.job is not None and entry.job.budget is not None:
+                decision = self.jobs.poll_claim(entry.job_id, entry.token, self.worker_id, self.epoch)
+                if decision == "retired":
+                    for route in self.completion.release_execution(entry):
+                        self.routes.forget_reply(route)
+                elif decision == "stop":
+                    pending.append(StopArguments(job_id=entry.job_id, assignment_token=entry.token))
+        pending.extend(intents.values())  # Durable stops can precede recovery of their claims.
+        for request in pending:
+            await self._begin_stop(request)
 
     async def on_session_started(self, item: SessionStarted, message: WorkerMessageUnion) -> None:
         args = item.arguments
@@ -455,7 +458,7 @@ class ServerCallbacks:
 
     async def on_result(self, item: ExecuteResult, message: WorkerMessageUnion | None = None) -> None:
         accepted = await self.completion.receive_result(item)
-        if accepted and item.standalone:
+        if accepted and not item.requires_ack:
             self.routes.forget_reply(item.reply_to)
 
     async def _execution_rejected(self, entry: Execution, reason: str) -> None:
@@ -498,7 +501,7 @@ class ServerCallbacks:
         if message.connection_epoch == self.epoch:
             if error.method == "worker.execute":
                 for entry in self.dispatch.executions(workspace_only=False):
-                    if (entry.awaiting_start or (entry.sent and entry.inference)) and error.reply_to == entry.call_id:
+                    if (entry.awaiting_start or (entry.sent and not entry.journaled)) and error.reply_to == entry.call_id:
                         await self._execution_rejected(entry, "message payload failed validation")
                         return
             if self.replies.was_rejected(error) or (

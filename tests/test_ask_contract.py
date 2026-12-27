@@ -1,0 +1,114 @@
+"""Guard the shared Ask pipeline, including the read-only v73 inbox boundary."""
+
+import ast
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from app.contracts.protocol import execution
+from app.contracts.protocol.common import StopArguments
+from app.contracts.receipts import ResultInbox, decode_result_inbox
+from app.domain.inference_models import (
+    InferenceFailure,
+    InferenceMessage,
+    InferenceOutput,
+    InferenceTask,
+)
+from app.domain.models import Job
+from app.persistence.jobs import JobStore
+from app.worker.state.database import ExecutionStateError, save_execution, transaction
+from app.worker.state.execution import ExecutionState
+
+
+def test_ask_has_one_claim_and_execution_contract():
+    assert "inference" not in Job.model_fields
+    assert (
+        execution.ExecuteRequest.model_fields["arguments"].annotation
+        is execution.AssignmentArguments
+    )
+    assert execution.StopExecution.model_fields["arguments"].annotation is StopArguments
+    assert JobStore.enqueue_ask.__annotations__["task"] in (execution.AskTask, "AskTask")
+    retired = {
+        "InferenceJob",
+        "StandaloneArguments",
+        "StandaloneResult",
+        "_ModelRun",
+        "AskTerminal",
+        "choose_inference_worker",
+        "_freeze_call",
+        "InferenceStore",
+        "WorkspaceAsk",
+    }
+    for path in (Path(__file__).parents[1] / "app").rglob("*.py"):
+        tree = ast.parse(path.read_text())
+        definitions = {
+            n.name
+            for n in ast.walk(tree)
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+        assert not definitions & retired, path
+        assert not any(
+            isinstance(n, ast.arg) and n.arg in {"model_call", "standalone"} for n in ast.walk(tree)
+        ), path
+
+
+@pytest.mark.parametrize("succeeded", [True, False])
+def test_v73_read_checks_digest_and_invocation_before_conversion(succeeded):
+    task = InferenceTask(messages=[InferenceMessage(role="user", content="test")])
+    output = InferenceOutput(
+        request_id=task.request_id, request_digest=task.digest, text="ok", adapter_version="test"
+    )
+    raw = {
+        "type": "ask",
+        "job_id": 2,
+        "assignment_token": "claim",
+        "reply_to": task.request_id,
+        "output": output.model_dump(mode="json") if succeeded else None,
+        "failure": None if succeeded else InferenceFailure(code="cancelled").model_dump(mode="json"),
+    }
+    data = {"version": 1, "source": "worker", "terminal": raw}
+    digest = execution.terminal_digest(raw)
+    with pytest.raises(ValidationError):
+        ResultInbox.model_validate(data)
+    inbox = decode_result_inbox(
+        data,
+        job_id=2,
+        assignment_token="claim",
+        result_digest=digest,
+        expected_reply_to=task.request_id,
+    )
+    assert inbox.terminal.type == ("succeeded" if succeeded else "failed")
+    assert execution.terminal_digest(raw) == digest and data["terminal"]["type"] == "ask"
+    with pytest.raises(ValueError, match="invocation"):
+        decode_result_inbox(
+            data,
+            job_id=2,
+            assignment_token="claim",
+            result_digest=digest,
+            expected_reply_to="a" * 32,
+        )
+    with pytest.raises(ValueError, match="digest"):
+        decode_result_inbox(data, job_id=2, assignment_token="claim", result_digest="bad")
+
+
+def test_connection_local_claim_cannot_acquire_or_persist_workspace_authority(tmp_path):
+    task = execution.AskTask(
+        input=InferenceTask(messages=[InferenceMessage(role="user", content="test")])
+    )
+    args = execution.AssignmentArguments(job_id=7, assignment_token="claim", task=task)
+    with pytest.raises(ValidationError):
+        execution.AssignmentArguments.model_validate(
+            {**args.model_dump(), "workspace": "a" * 32, "generation": 1}
+        )
+    state = ExecutionState(tmp_path, None)
+    record = state.record_received(args)
+    assert state.record_started().state == "started"
+    assert record.flow_id is None and not list(tmp_path.iterdir())
+    with pytest.raises(ValueError, match="cannot be recovered"):
+        record.recovery(executor_active=True)
+    with (
+        transaction(tmp_path, write=True) as db,
+        pytest.raises(ExecutionStateError, match="cannot persist"),
+    ):
+        save_execution(db, record)

@@ -110,25 +110,21 @@ def _coding_failure(
 def _ask_result(job: Job) -> PreparationOutput | None:
     if job.result_payload is None or job.result_digest is None:
         return None
-    terminal = decode_result_inbox(
-        job.result_payload, job_id=job.id, assignment_token=job.assignment_token, result_digest=job.result_digest,
-    ).terminal
-    if isinstance(terminal, Succeeded) and isinstance(terminal.result, AskResult):
-        return terminal.result.output
-    return None
+    answer = JobStore.read_answer(job)
+    return answer if isinstance(answer, PreparationOutput) else None
 
 
 @dataclass(frozen=True)
 class _PreparedEffects:
-    plan: ResultPlan
-    failure: str | None
-    remote: merges.Destination | None
-    content: str | None
-    ask_result: PreparationOutput | None
-    ask_existing_delivery: FlowDelivery | None
-    ask_branch: str | None
-    ask_branch_verified: bool
-    ask_branch_conflict: str | None
+    plan: ResultPlan | None = None
+    failure: str | None = None
+    remote: merges.Destination | None = None
+    content: str | None = None
+    ask_result: PreparationOutput | None = None
+    ask_existing_delivery: FlowDelivery | None = None
+    ask_branch: str | None = None
+    ask_branch_verified: bool = False
+    ask_branch_conflict: str | None = None
 
 
 class ResultApplication:
@@ -216,7 +212,7 @@ class ResultApplication:
         job = self.jobs.get_job(job_id)
         if job is None:
             raise ValueError(f"job {job_id} disappeared")
-        effects = await self._prepare_effects(job) if job.inference is None else None
+        effects = await self._prepare_effects(job)
         if isinstance(effects, JobState):
             return effects  # Another controller already committed the inbox.
         plan = None
@@ -230,27 +226,25 @@ class ResultApplication:
                 return current.state
             if (current.assignment_token, current.result_digest) != (job.assignment_token, job.result_digest):
                 raise ResultPending("assignment or result changed before commit")
-            state = JobState.DONE
-            if effects is not None:
-                if flow is None:
-                    raise ValueError("result workflow disappeared before commit")
-                state, plan = self._commit_effects(tx, flow, current, effects)
+            state, plan = self._commit_effects(tx, flow, current, effects)
             if not jobs.complete_locked_result(current, flow, state):
                 raise ResultPending("result has not reached its atomic completion boundary")
             saved = jobs.get_job(job.id)
             assert saved is not None
-            if effects is not None and flow is not None:
+            if effects.plan is not None and flow is not None:
                 flows = FlowStore(tx)
                 if current.attempt_id == flow.current_attempt_id:
                     flows.try_archive(flow.id)
                 flow = flows.get_flow(flow.id) or flow
-        self._finished(saved, saved.state, flow if effects is not None else None)
+        self._finished(saved, saved.state, flow if effects.plan is not None else None)
         if plan is not None and flow is not None:
             self._after_commit(flow, current, plan, saved.state)
         return saved.state
 
     async def _prepare_effects(self, job: Job) -> _PreparedEffects | JobState:
         """Perform remote work before acquiring the final assignment lock."""
+        if not job.uses_workspace and job.kind is JobKind.ASK:
+            return _PreparedEffects()  # No repository or Flow mutations for this answer.
         job_id = job.id
         revision_error = await verify_revision_result(
             job, github=self.github, database=self.database,
@@ -356,11 +350,15 @@ class ResultApplication:
         )
 
     def _commit_effects(
-        self, tx: Database, flow: Flow, current: Job, effects: _PreparedEffects,
+        self, tx: Database, flow: Flow | None, current: Job, effects: _PreparedEffects,
     ) -> tuple[JobState, ResultPlan | None]:
+        plan, failure = effects.plan, effects.failure
+        if plan is None:
+            return JobState.DONE, None
+        if flow is None:
+            raise ValueError("result workflow disappeared before commit")
         job_id = current.id
         attempts_tx = AttemptStore(tx)
-        plan, failure = effects.plan, effects.failure
         if current.result_digest != plan.digest:
             raise ValueError("result digest changed before commit")
         ask_result, ask_branch = effects.ask_result, effects.ask_branch
@@ -516,6 +514,8 @@ class ResultApplication:
             return base.model_copy(update={"state": JobState.FAILED,
                 "error": "review batch or attempt is no longer current"})
         if isinstance(message, Failed):
+            if not isinstance(message.error, str):
+                raise TypeError("unexpected failure payload")
             return failed_plan(base, message.error)
         assert isinstance(message, Succeeded)
         result = message.result
@@ -526,6 +526,8 @@ class ResultApplication:
         if isinstance(result, WorkspaceInitResult):
             return base
         if isinstance(result, AskResult):
+            if not isinstance(result.output, PreparationOutput):
+                raise TypeError("unexpected Ask output")
             if delivery is None and (
                 not is_valid_flow_title(result.output.title) or not is_valid_branch_slug(result.output.branch_slug)
             ):

@@ -74,8 +74,8 @@ class AssignmentDispatch:
         # A validation error supplies no stop receipt, even if the worker never started.
         if stop_for(self.dispatch, job_id) is not None:
             return ()
-        if not self.assignments.reject_assignment(job_id, self.worker_id, token, self.epoch, model_call=entry.inference):
-            if entry.inference:
+        if not self.assignments.reject_assignment(job_id, self.worker_id, token, self.epoch):
+            if not entry.journaled:
                 return ()  # A late rejection must never release a replacement assignment.
             for intent in self.stops.pending_for_worker(self.worker_id):
                 if intent.job_id == job_id:
@@ -85,7 +85,7 @@ class AssignmentDispatch:
         try:
             await self.results.apply(job_id)
         except ResultPending:
-            if not entry.inference:
+            if entry.journaled:
                 raise
             # No journal acceptance is required. Recovery owns the durable inbox.
             return self.completion.release_execution(entry)

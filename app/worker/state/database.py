@@ -56,6 +56,8 @@ def _execution_values(record: ExecutionRecord) -> dict[str, Any]:
 
 
 def save_execution(db: sqlite3.Connection, record: ExecutionRecord) -> None:
+    if record.flow_id is None:
+        raise ExecutionStateError("cannot persist connection-local execution")
     values = _execution_values(record)
     db.execute(
         f"INSERT OR REPLACE INTO executions ({', '.join(values)}) "
@@ -74,7 +76,10 @@ def _decode(row: sqlite3.Row) -> dict[str, Any]:
 def read_execution(row: sqlite3.Row) -> ExecutionRecord:
     """Read the original evidence, including the root location at assignment time."""
     try:
-        return ExecutionRecord.model_validate(_decode(row))
+        record = ExecutionRecord.model_validate(_decode(row))
+        if record.flow_id is None:
+            raise ValueError("missing journal identity")
+        return record
     except (TypeError, ValueError) as error:
         raise ExecutionStateError("invalid worker journal in SQLite") from error
 

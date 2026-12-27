@@ -7,6 +7,7 @@ import pytest
 from pydantic_core import SchemaValidator, core_schema
 
 from app.contracts.protocol import execution
+from app.contracts.protocol.execution import AskTask
 from app.controler.config import ServerSettings
 from app.controler.workers.flow import FlowToolService
 from app.controler.workflow.coordinator import JobCoordinator
@@ -398,7 +399,7 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, service, pe
 
 @pytest.mark.parametrize("workspace_first", [True, False])
 async def test_ask_modes_share_inbox_and_release_only_their_own_slot(store, pending_naming, workspace_first):
-    from app.contracts.protocol.ask import AskTerminal
+
     from app.contracts.receipts import decode_result_inbox
     from app.controler.workflow.ask import AskJobs, JobPending
     from app.domain.inference_models import (
@@ -410,7 +411,7 @@ async def test_ask_modes_share_inbox_and_release_only_their_own_slot(store, pend
 
     flow, subject, naming = pending_naming
     assert store.workers.worker_ready("worker-a", "epoch", InferenceCapability(adapter_version="test"))
-    model = store.jobs.enqueue_ask(InferenceTask(messages=[InferenceMessage(role="user", content="Summarize")]))
+    model = store.jobs.enqueue_ask(AskTask(input=InferenceTask(messages=[InferenceMessage(role="user", content="Summarize")])))
     caller = AskJobs(store.database)
     scheduler = JobSchedulingService(store.database)
     for job, token in ((naming, "workspace"), (model, "model")):
@@ -422,9 +423,8 @@ async def test_ask_modes_share_inbox_and_release_only_their_own_slot(store, pend
     assert store.assignments.start_assignment(naming.id, flow.required_attempt_id, "worker-a", "workspace", "epoch")
     terminals = [
         execution.Failed(job_id=naming.id, assignment_token="workspace", error="cannot prepare"),
-        AskTerminal(
-            job_id=model.id, assignment_token="model", reply_to=execution.execution_call_id(model.id, "model"),
-            failure=InferenceFailure(code="invalid_response"),
+        execution.Failed(
+            job_id=model.id, assignment_token="model", error=InferenceFailure(code="invalid_response"),
         ),
     ]
     if not workspace_first:
@@ -441,6 +441,7 @@ async def test_ask_modes_share_inbox_and_release_only_their_own_slot(store, pend
             saved.result_payload, job_id=saved.id, assignment_token=saved.assignment_token, result_digest=saved.result_digest,
         )
         assert inbox.source == "worker" and inbox.terminal == terminal
+        assert store.jobs.get_job(saved.id).failure_consumed
         assert not store.assignments.assignment_active(saved.id, "worker-a", saved.assignment_token, "epoch")
         if terminal is terminals[0]:
             other = terminals[1]

@@ -1,10 +1,12 @@
 # 当前版本部署与重启
 
-## 升级到协议 v73
+## 升级到协议 v74
 
-控制端与 Worker 需一起升级。先停止派发，等运行中的任务结束，备份数据库后停止旧版服务。启动新版控制端时，数据库会把独立推理的 Job 类型从 `inference` 更新为 `ask`，保留原有任务 ID、请求、截止时间和回执摘要。升级后再启动新版 Worker。从 v71 升级后若要回滚，需要同时还原升级前的数据库。
+控制端和 Worker 需要一起升级。先停止派发，等运行中的任务结束，备份数据库并停止旧服务。启动新版控制端完成迁移后，再启动新版 Worker。回滚时同时恢复旧版程序和升级前的数据库。
 
-v73 将两类 Ask 的任务和回执标识统一为 `ask`。独立推理失败通过 `worker.execute` 的 `error` 字段返回，停止请求使用 Job ID 和分配令牌。工作区任务的停止请求仍须携带 Flow 和停止请求 ID。v72 的网络协议与此版本不兼容。新回执以 `ResultInbox` 保存。读取旧的 `worker.infer` 和 `worker.execute` 回执时，控制端先按原格式核对摘要，再在内存中转换。旧版控制端无法读取新版独立推理回执，回滚时需恢复升级前的数据库备份。
+控制端将旧的 `inference` Job 和 v73 独立 Ask 的原始任务迁入 `jobs.payload.ask`。原 Job ID、请求 ID、截止时间、失败消费状态和回执摘要都保留。新任务使用 `jobs.budget` 保存执行预算，旧列 `jobs.inference` 留空。
+
+两类 Ask 都用 `worker.execute` 和 `worker.stop`。模型后端由 `arguments.task.coding_agent` 指定。成功回执的输出位于 `terminal.result.output`，失败原因位于 `terminal.error`。旧版 `worker.infer`、`worker.execute` 和 v73 的 `type=ask` 回执仅在读取时校验和转换。
 
 ## 检查 Worker 执行权限
 

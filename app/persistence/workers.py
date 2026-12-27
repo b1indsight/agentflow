@@ -350,8 +350,8 @@ def _fence_recovery(
         "SELECT id,flow_id FROM jobs"
         f" WHERE kind IN {WORKSPACE_KINDS_SQL} AND state='running' AND {WRITABLE_JOB_SQL}"
         " AND (%s::text IS NULL OR assigned_worker_id=%s)"
-        " AND ((inference IS NOT NULL AND result_received_at IS NULL)"
-        " OR (inference IS NULL AND %s AND (started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)))"
+        " AND ((budget IS NOT NULL AND result_received_at IS NULL)"
+        " OR (budget IS NULL AND %s AND (started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)))"
         " ORDER BY flow_id,id", (worker_id, worker_id, deadline is not None),
     )
     jobs = JobStore(tx)

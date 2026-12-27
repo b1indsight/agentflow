@@ -3,16 +3,16 @@
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
-from app.contracts.protocol.execution import execution_call_id
-from app.domain.inference_models import InferenceFailure
+from app.contracts.protocol.execution import AskTask, execution_call_id
+from app.domain.inference_models import InferenceFailure, InferenceTask
 from app.domain.inference_policy import (
     MAX_INFERENCE_ATTEMPTS,
-    choose_inference_worker,
+    capability_rank,
     plan_inference_attempt,
     resolve_inference_backend,
 )
 from app.domain.models import Flow, Job, WorkerRecord
-from app.domain.scheduling.policy import evaluate
+from app.domain.scheduling.policy import evaluate, select_slot
 from app.persistence.assignments import AssignmentStore, WorkspaceCandidate
 from app.persistence.database import Database, required
 from app.persistence.flows import AttemptStore
@@ -49,7 +49,7 @@ class JobSchedulingService:
             assignments = AssignmentStore(tx)
             now = tx.now()
             candidates, workers = assignments.candidates(
-                worker_id, connection_epoch, now, execute=execute, standalone=blocked_flows is not None,
+                worker_id, connection_epoch, now, execute=execute, allow_default=blocked_flows is not None,
             )
             unbound = {c.flow_id for c in candidates if c.workspace is not None and c.bound_flow is None
                        and c.flow_id is not None}
@@ -85,6 +85,8 @@ class JobSchedulingService:
         blocked_flows: AbstractSet[tuple[str, str, int]],
     ) -> Placement | None:
         """Recheck the locked candidate and return its concrete slot and frozen inputs."""
+        if JobStore(tx).check_cancellation(job, flow=flow) is not None:
+            return None
         if row is not None:
             assert flow is not None
             assignments = AssignmentStore(tx)
@@ -98,10 +100,10 @@ class JobSchedulingService:
 
         jobs = JobStore(tx)
         attempts = AttemptStore(tx)
-        if jobs.cancel_locked_inference(job, flow=flow) is not None:
-            return None
-        call = required(job.inference)
-        attempt = plan_inference_attempt(call, request_id=execution_call_id(job.id, token), now=tx.now())
+        call = required(job.budget)
+        task = AskTask.from_job(job)
+        assert isinstance(task.input, InferenceTask)
+        attempt = plan_inference_attempt(call, task.input, request_id=execution_call_id(job.id, token), now=tx.now())
         if attempt is None:
             return None
         if isinstance(attempt, InferenceFailure):
@@ -120,7 +122,9 @@ class JobSchedulingService:
                 if (w.worker_id, w.connection_epoch, job.flow_id) not in blocked_flows
             ]
         )
-        chosen = choose_inference_worker(call, attempt, candidates, preferred_agent=flow_agent)
+        chosen = select_slot(
+            (w, capability_rank(call, attempt, w, preferred_agent=flow_agent)) for w in candidates
+        )
         if chosen is not None and chosen.worker_id == worker_id:
             assert job.attempt < MAX_INFERENCE_ATTEMPTS and chosen.inference is not None
             agent = resolve_inference_backend(
@@ -140,6 +144,6 @@ class JobSchedulingService:
                     "next_attempt_at": None,
                 }
             )
-            return Placement(job.model_copy(update={"inference": prepared}),
+            return Placement(job.model_copy(update={"budget": prepared}),
                              chosen.workspace, chosen.generation)
         return None

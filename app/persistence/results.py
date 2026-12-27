@@ -185,7 +185,7 @@ class ResultStore(Repository):
         """Find a unique unapplied inbox plan; the caller holds the workflow lock."""
         jobs = self._db.all(
             "SELECT id FROM jobs WHERE flow_id=%s AND result_received_at IS NOT NULL"
-            " AND inference IS NULL AND result_applied_at IS NULL FOR UPDATE",
+            " AND budget IS NULL AND result_applied_at IS NULL FOR UPDATE",
             (flow_id,),
         )
         return self.get_plan(jobs[0]["id"]) if len(jobs) == 1 else None

@@ -556,9 +556,9 @@ class InferenceNoticeStore(Repository):
             attempt_id = tx.scalar(
                 "SELECT j.attempt_id FROM jobs j JOIN review_batches b ON b.id=%s AND b.flow_id=j.flow_id"
                 " AND b.attempt_id=j.attempt_id"
-                " WHERE j.flow_id=%s AND j.inference IS NOT NULL"
-                " AND j.inference->'task'->>'request_id'=%s"
-                " AND (j.inference->>'batch_id')::bigint=b.id",
+                " WHERE j.flow_id=%s AND j.budget IS NOT NULL"
+                " AND j.budget->>'logical_call_id'=%s"
+                " AND (j.budget->>'batch_id')::bigint=b.id",
                 (batch_id, flow_id, summary.logical_call_id),
             )
             if attempt_id is None:

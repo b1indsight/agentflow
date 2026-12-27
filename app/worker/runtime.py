@@ -359,6 +359,7 @@ class WorkerRuntime:
         return dict(zip(backends, await asyncio.gather(*(discover(b) for b in backends)), strict=True))
 
     async def _renew_push_credential(self, assignment: AssignmentArguments) -> PushCapability:
+        assert assignment.flow_id is not None
         execution = self.executions.get(assignment.flow_id)
         if execution is None:
             raise VcsVerificationError("capability", "push credential renewal unavailable")
@@ -425,8 +426,16 @@ class WorkerRuntime:
 
     def receive(self, assignment: AssignmentArguments) -> tuple[WorkerExecution, ExecutionRecord]:
         """Validate the supplied concrete location before recording or starting an executor."""
+        if assignment.flow_id is None:
+            local = WorkerExecution(
+                worker_id=self.settings.worker_id or "local", executor=WorkerExecutor(asks=self.asks),
+                state=ExecutionState(self.settings.worker_root, None),
+                on_change=self.notify,
+            )
+            return local, local.receive(assignment)
         if not self.settings.execute:
             raise WorkerProtocolError("coding is disabled for this worker")
+        assert assignment.flow_id is not None
         execution = self.executions.get(assignment.flow_id)
         previous = execution.state.load() if execution else None
         if execution and previous and (previous.job_id, previous.assignment_token) == (

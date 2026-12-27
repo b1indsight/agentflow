@@ -90,22 +90,21 @@ class InferenceSummary(InferenceModel):
         ))
 
 
-class InferenceJob(InferenceModel):
+class ExecutionBudget(InferenceModel):
     """One durable logical call; only authorized dispatches consume its three attempts.
 
-    ``task`` never changes. ``current_task`` and its epoch identify one dispatch, even
+    The original input lives in payload.ask. ``current_task`` and its epoch identify one dispatch, even
     across controller restarts. Excluded workers cannot be reused for unknown outcomes;
     other failed workers are merely deprioritized after confirmed cleanup.
     """
 
-    task: InferenceTask
+    logical_call_id: RequestId
     current_task: InferenceTask | None = None
     deadline_at: datetime
     # Retain "flow_naming" solely so persisted historical inference rows still deserialize.
     validation: Literal["text", "review", "flow_naming"] = "text"
     batch_id: int | None = None
     summary: InferenceSummary | None = None
-    consumed: bool = False
     cancel_failure: InferenceFailure | None = None
     failures: list[InferenceFailure] = Field(default_factory=list, max_length=3)
     avoid_workers: frozenset[str] = frozenset()

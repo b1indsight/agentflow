@@ -6,7 +6,6 @@ from dataclasses import dataclass, field
 from pluggy import PluginManager
 
 from app.communication.server_protocol import ProtocolViolation
-from app.contracts.protocol.ask import AskTerminal
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.execution import (
     AcceptResultRequest,
@@ -75,7 +74,7 @@ class WorkerCompletion:
     def matches_current(self, job_id: int, token: str) -> bool:
         """Workspace-only authority for tools, credentials and journal receipts."""
         entry = self.dispatch.active(job_id, token)
-        return entry is not None and not entry.inference
+        return entry is not None and entry.journaled
 
     def validate_active(self, job_id: int, token: str, *, heartbeat: bool = False) -> None:
         stop = stop_for(self.dispatch, job_id)
@@ -84,19 +83,19 @@ class WorkerCompletion:
                 raise ProtocolViolation("stop reply has stale assignment credentials")
             return
         entry = self.dispatch.active(job_id, token)
-        if entry is None or (entry.inference and not heartbeat):
+        if entry is None or (not entry.journaled and not heartbeat):
             raise ProtocolViolation("message does not match the active assignment")
         if heartbeat and entry.awaiting_start:
             raise ProtocolViolation("assignment must be acknowledged with Started")
 
     def result_owner(self, item: ExecuteResult) -> Execution | None:
         entry = self.dispatch.active(item.job_id, item.assignment_token)
-        if entry is None or entry.inference != item.standalone or entry.call_id != item.reply_to:
+        if entry is None or entry.journaled != item.requires_ack or entry.call_id != item.reply_to:
             return None
         return entry
 
-    def _workspace_result(self, item: ExecuteResult, terminal: TerminalPayload) -> Job:
-        """Validate workspace-specific terminal identity and durable replay."""
+    def _validate_result(self, item: ExecuteResult, terminal: TerminalPayload) -> Job | None:
+        """Validate the active claim or a durable replay before recording either outcome."""
         stopping = stop_for(self.dispatch, item.job_id) is not None
         if stopping:
             self.validate_active(item.job_id, item.assignment_token)
@@ -104,7 +103,7 @@ class WorkerCompletion:
             item.job_id, item.assignment_token
         ) or item.message_id != terminal_id(terminal):
             raise ProtocolViolation("terminal has invalid execution/result identity")
-        if self.registration.ready and not stopping:
+        if item.requires_ack and self.registration.ready and not stopping:
             self.recovery.synchronize(item.job_id, item.assignment_token, digest=terminal_digest(terminal))
         job = self.jobs.get_job(item.job_id)
         if (
@@ -117,29 +116,29 @@ class WorkerCompletion:
                 and job.result_payload is None
             )
         ):
+            if not item.requires_ack:
+                return None
             raise ProtocolViolation("result belongs to another assignment")
         return job
 
     async def receive_result(self, item: ExecuteResult) -> bool:
         """Persist before applying effects. Only inference ends without an acceptance handshake."""
-        owner = self.result_owner(item) if item.standalone else None
-        if item.standalone and owner is None:
+        owner = self.result_owner(item)
+        if not item.requires_ack and owner is None:
             return False
-        terminal = item.outcome()
-        if isinstance(terminal, AskTerminal):
-            assert owner is not None and owner.job is not None
-            job = owner.job
-        else:
-            job = self._workspace_result(item, terminal)
+        terminal = item.terminal()
+        job = self._validate_result(item, terminal)
+        if job is None:
+            return False
 
         receipt = self.assignments.record_assignment_result(
             job.id, self.worker_id, item.assignment_token, self.epoch, terminal,
         )
         if receipt in {"conflict", "rejected"}:
-            if item.standalone:
+            if not item.requires_ack:
                 return False  # A stale inference reply cannot release the current slot.
             raise ProtocolViolation("result conflicts with persisted assignment facts")
-        if not item.standalone:
+        if item.requires_ack:
             self.recovery.update(RecoveryUpdate(self.epoch, job.id, item.assignment_token, "result_received"))
             if (receipt != "applied" and job.kind is JobKind.CODING
                     and item.agent_usage and job.result_digest is None):
@@ -150,10 +149,10 @@ class WorkerCompletion:
             try:
                 await self.results.apply(job.id)
             except ResultPending:
-                if not item.standalone:
+                if item.requires_ack:
                     raise
                 # The recovery sweep retries the persisted inference result.
-        if item.standalone:
+        if not item.requires_ack:
             assert owner is not None
             self.release_execution(owner)
         return True

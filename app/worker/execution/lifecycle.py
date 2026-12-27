@@ -31,6 +31,7 @@ from app.contracts.protocol.tools import (
     LiveQuery,
 )
 from app.domain.delivery_models import DeliveryReceipt
+from app.domain.inference_models import InferenceError, InferenceFailure
 from app.domain.models import JobState
 from app.worker.agents.process_identity import agent_exited, current_process, process_key
 from app.worker.async_utils import shield_join
@@ -209,19 +210,24 @@ class WorkerExecution:
         if run is None or not run.task.done() or run.cancel_requested:
             return record
         assignment = self.state.assignment
-        if assignment is None or run.task.cancelled():
+        if assignment is None or (run.task.cancelled() and self.state.journaled):
             raise WorkerProtocolError("cannot record an unfinished or missing executor")
         try:
+            if run.task.cancelled() or (not self.state.journaled and run.task.cancelling()):
+                raise InferenceError(InferenceFailure(code="cancelled"))
             outcome: ExecutionResult | Exception = run.task.result()
         except Exception as exc:  # noqa: BLE001
-            logger.bind(
-                event="job_failed",
-                reason_code="execution_failed",
-                job_id=assignment.job_id,
-                flow_id=assignment.flow_id,
-                worker_id=self.worker_id,
-            ).opt(exception=exc).error("")
-            outcome = exc
+            if not self.state.journaled:
+                outcome = exc if isinstance(exc, InferenceError) else InferenceError(InferenceFailure(code="backend_error"))
+            else:
+                logger.bind(
+                    event="job_failed",
+                    reason_code="execution_failed",
+                    job_id=assignment.job_id,
+                    flow_id=assignment.flow_id,
+                    worker_id=self.worker_id,
+                ).opt(exception=exc).error("")
+                outcome = exc
         record = self.state.complete(outcome, record)
         self._retire_execution()
         return record
@@ -333,7 +339,7 @@ class WorkerExecution:
     ) -> DeliveryReceipt:
         """Queue one execution-local call and await its original future across connections."""
         assignment = self.lease()
-        if assignment is None:
+        if assignment is None or assignment.flow_id is None or assignment.task.attempt_id is None:
             raise WorkerProtocolError("Flow tool call has no active assignment")
         future: asyncio.Future[DeliveryReceipt] = asyncio.get_running_loop().create_future()
         request = FlowToolRequest(
@@ -405,12 +411,21 @@ class WorkerExecution:
             if not call.future.done():
                 call.future.set_exception(WorkerProtocolError("assignment was cancelled"))
 
+    def cancel_local(self, token: str | None = None) -> asyncio.Task[ExecutionResult] | None:
+        """Keep the lease until the provider has joined, then publish a cancelled outcome."""
+        assignment = self.state.assignment
+        if self.state.journaled or assignment is None or (token is not None and token != assignment.assignment_token):
+            return None
+        if self._run is None:
+            return None
+        return self._request_cancel()
+
     def _request_cancel(self) -> asyncio.Task[ExecutionResult] | None:
         run = self._run
         if run is None:
             return None
-        if not run.cancel_requested:
-            run.cancel_requested = True
+        if not run.cancel_requested and not run.task.cancelling():
+            run.cancel_requested = self.state.journaled
             if not run.task.done():
                 run.task.cancel()
         return run.task

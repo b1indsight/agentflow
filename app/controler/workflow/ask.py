@@ -2,6 +2,7 @@
 
 import psycopg
 
+from app.contracts.protocol.execution import AskTask
 from app.controler.tasks import database_work
 from app.domain.inference_models import (
     InferenceError,
@@ -38,14 +39,14 @@ class AskJobs:
 
     async def ask(self, task: InferenceTask, *, wait: bool = False) -> InferenceOutput:
         job = await database_work(
-            self.jobs.enqueue_ask, task, flow_id=self.flow_id, batch_id=self.batch_id, initial_id=self.initial_id,
+            self.jobs.enqueue_ask, AskTask(input=task), flow_id=self.flow_id, batch_id=self.batch_id, initial_id=self.initial_id,
             validation="review" if self.batch_id is not None else "text",
         )
         try:
             job = await self.resolve(job, wait=wait)
         except psycopg.Error as exc:
             raise InferenceError(InferenceFailure(code="connection_closed")) from exc
-        state = job.inference
+        state = job.budget
         assert state is not None
         if job.state is JobState.FAILED:
             summary = state.summary
@@ -55,8 +56,8 @@ class AskJobs:
                 InferenceFailure(code=summary.last_failure_code), backend=summary.backend,
             )
         result = self.jobs.read_answer(job)
-        assert result.output is not None
-        return result.output
+        assert isinstance(result, InferenceOutput)
+        return result
 
     async def resolve(self, job: Job, *, wait: bool) -> Job:
         """Resolve a queued Ask for a polling caller or a waiting tool."""
@@ -64,6 +65,6 @@ class AskJobs:
             job = await self.jobs.wait_for_job(job)
         if job.state in (JobState.QUEUED, JobState.RUNNING):
             raise JobPending(job.id)
-        if job.state is JobState.FAILED and job.inference is not None and job.inference.summary is not None:
+        if job.state is JobState.FAILED and not job.failure_consumed:
             await database_work(self.jobs.consume_failure, job.id)
         return job

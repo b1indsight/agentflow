@@ -87,7 +87,7 @@ _SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
          " OR default_coding_agent='codex-app-server'"
          " OR 'codex-app-server' = ANY(COALESCE(allowed_coding_agents, ARRAY[]::TEXT[])))"
          " OR EXISTS (SELECT 1 FROM attempts WHERE coding_agent='codex-app-server')"
-         " OR EXISTS (SELECT 1 FROM jobs WHERE inference IS NOT NULL AND inference->>'coding_agent'='codex-app-server')"),
+         " OR EXISTS (SELECT 1 FROM jobs WHERE {job_budget}->>'coding_agent'='codex-app-server')"),
         (
             "UPDATE workers SET coding_agent='codex' WHERE coding_agent='codex-app-server'",
             "UPDATE workers SET default_coding_agent='codex' WHERE default_coding_agent='codex-app-server'",
@@ -96,8 +96,8 @@ _SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
              " FROM unnest(allowed_coding_agents) AS item ORDER BY 1))"
              " WHERE allowed_coding_agents IS NOT NULL AND 'codex-app-server' = ANY(allowed_coding_agents)"),
             "UPDATE attempts SET coding_agent='codex' WHERE coding_agent='codex-app-server'",
-            ("UPDATE jobs SET inference = jsonb_set(inference, '{coding_agent}', '\"codex\"'::jsonb)"
-             " WHERE inference IS NOT NULL AND inference->>'coding_agent'='codex-app-server'"),
+            ("UPDATE jobs SET budget = jsonb_set(budget, '{coding_agent}', '\"codex\"'::jsonb)"
+             " WHERE budget IS NOT NULL AND budget->>'coding_agent'='codex-app-server'"),
         ),
     ),
     *((
@@ -248,9 +248,10 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         " AND NOT attisdropped AND NOT attnotnull"
     ).fetchone():
         updates.extend(BASE_BRANCH_UPGRADE)
-    if "ux_jobs_ask_request" not in relations:
-        updates.extend((CONSOLE_FACTS_VIEW, ASK_JOB_UPGRADE))
+    if "ux_jobs_ask_request" not in relations or not {("jobs", "budget"), ("jobs", "failure_consumed")} <= columns:
+        updates.extend((ASK_JOB_UPGRADE, CONSOLE_FACTS_VIEW))
     for probe, ddl in _SCHEMA_PROBES:
+        probe = probe.replace("{job_budget}", "budget" if ("jobs", "budget") in columns else "inference")
         if connection.execute(probe).fetchone():
             updates.extend(ddl)
     return updates

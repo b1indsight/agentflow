@@ -110,6 +110,7 @@ async def assigned_workspace(root: Path) -> tuple[ExecutionState, RepositoryWork
     await pool.provision("owner/repo")
     target = pool.inventory()[1]
     received = assignment_args(workspace=target.workspace, generation=target.generation, attempt_id=1)
+    assert received.flow_id is not None
     journal = ExecutionState(root, received.flow_id)
     journal.record_received(received)
     journal.record_started()

@@ -149,7 +149,7 @@ def test_upgrade_preserves_archived_history(legacy):
             (r["key"], r["attempt_id"], r["parent_key"])
             for r in c.execute("SELECT * FROM console_activity WHERE flow_id=7 ORDER BY version")
         ] == [("archive", 42, None), ("reopen", second["id"], None), ("shared", None, "archive")]
-        assert c.execute("SELECT kind FROM jobs WHERE inference IS NOT NULL").fetchone()["kind"] == "ask"
+        assert c.execute("SELECT kind FROM jobs WHERE budget IS NOT NULL").fetchone()["kind"] == "ask"
         assert [r["attempt_id"] for r in c.execute("SELECT attempt_id FROM jobs ORDER BY id")] == [
             None,
             42,

@@ -10,8 +10,17 @@ from uuid import uuid4
 from psycopg.rows import kwargs_row
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol.ask import AskTerminal
-from app.contracts.protocol.execution import AskTask, CodingTask, Failed, terminal_digest
+from app.contracts.protocol.execution import (
+    AskOutput,
+    AskResult,
+    AskTask,
+    CodingTask,
+    Failed,
+    PreparationInput,
+    PreparationOutput,
+    Succeeded,
+    terminal_digest,
+)
 from app.contracts.receipts import (
     MergeArchiveNotice,
     ResultInbox,
@@ -21,12 +30,13 @@ from app.contracts.receipts import (
 from app.contracts.turn import NotificationMember
 from app.domain.flow_policy import FlowEvent
 from app.domain.inference_models import (
+    ExecutionBudget,
     InferenceError,
     InferenceFailure,
-    InferenceJob,
+    InferenceOutput,
     InferenceTask,
 )
-from app.domain.inference_policy import decide_inference_cancellation, decide_inference_settlement
+from app.domain.inference_policy import decide_inference_cancellation, decide_settlement
 from app.domain.json import strict_json
 from app.domain.models import (
     WORKSPACE_KINDS,
@@ -60,8 +70,8 @@ WRITABLE_JOB_SQL = (
 CURRENT_WORKSPACE_SQL = (
     f" {WRITABLE_JOB_SQL} AND EXISTS (SELECT 1 FROM workers slot WHERE slot.worker_id=jobs.assigned_worker_id"
     " AND slot.workspace=jobs.workspace AND slot.generation=jobs.generation"
-    " AND ((jobs.inference IS NOT NULL AND slot.current_inference_job_id=jobs.id)"
-    f" OR (jobs.inference IS NULL AND jobs.kind IN {WORKSPACE_KINDS_SQL} AND slot.current_job_id=jobs.id)))"
+    " AND ((jobs.budget IS NOT NULL AND slot.current_inference_job_id=jobs.id)"
+    f" OR (jobs.budget IS NULL AND jobs.kind IN {WORKSPACE_KINDS_SQL} AND slot.current_job_id=jobs.id)))"
 )
 
 
@@ -139,7 +149,7 @@ class JobStore(Repository):
     def reopen_blocked(self, flow_id: int) -> bool:
         """A timeout cannot prove that an executor exited or a dispatched effect settled."""
         return self._db.exists(
-            "SELECT 1 FROM jobs WHERE flow_id=%s AND inference IS NULL"
+            "SELECT 1 FROM jobs WHERE flow_id=%s AND budget IS NULL"
             " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id) AND (state='running'"
             " OR (result_received_at IS NOT NULL AND result_applied_at IS NULL)"
             " OR (started_at IS NOT NULL AND result_received_at IS NULL"
@@ -163,7 +173,7 @@ class JobStore(Repository):
 
     def has_pending_result(self, flow_id: int) -> bool:
         return self._db.exists(
-            "SELECT 1 FROM jobs j WHERE flow_id=%s AND inference IS NULL AND result_received_at IS NOT NULL"
+            "SELECT 1 FROM jobs j WHERE flow_id=%s AND budget IS NULL AND result_received_at IS NOT NULL"
             " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=j.flow_id)"
             f" AND result_applied_at IS NULL AND {RESOURCE_JOB_SQL} LIMIT 1",
             (flow_id,),
@@ -177,7 +187,7 @@ class JobStore(Repository):
         *,
         source_job_id: int | None = None,
         source_key: str | None = None,
-        inference: InferenceJob | None = None,
+        budget: ExecutionBudget | None = None,
     ) -> Job:
         """Queue with fresh Flow facts in the caller's workflow transaction.
 
@@ -186,8 +196,8 @@ class JobStore(Repository):
         """
         if kind is JobKind.SESSION_ARCHIVE:
             raise ValueError("use SessionArchiveStore.enqueue for session archive jobs")
-        if inference is not None:
-            if kind is not JobKind.ASK or payload is not None:
+        if budget is not None:
+            if kind is not JobKind.ASK or not (payload or {}).get("ask"):
                 raise ValueError("inference requires an Ask job without workspace inputs")
         elif flow is None:
             raise ValueError("workspace jobs require a Flow")
@@ -199,7 +209,7 @@ class JobStore(Repository):
         flow_id = flow.id if flow else None
         attempt_id = flow.required_attempt_id if flow else None
         row = self._db.one(
-            "INSERT INTO jobs(flow_id,attempt_id,kind,state,attempt,payload,inference,created_at,"
+            "INSERT INTO jobs(flow_id,attempt_id,kind,state,attempt,payload,budget,created_at,"
             " updated_at,source_job_id,source_key) SELECT %s,%s,%s,%s,0,%s,%s,%s,%s,%s,%s"
             " WHERE (%s::bigint IS NULL OR EXISTS (SELECT FROM flows WHERE NOT history_only AND id=%s"
             " AND current_attempt_id=%s)) AND (%s::bigint IS NULL OR EXISTS"
@@ -208,15 +218,15 @@ class JobStore(Repository):
             " DO UPDATE SET source_key=excluded.source_key"
             " WHERE jobs.attempt_id=excluded.attempt_id AND jobs.kind=excluded.kind"
             " AND jobs.payload IS NOT DISTINCT FROM excluded.payload"
-            " AND jobs.inference IS NOT DISTINCT FROM excluded.inference RETURNING *",
+            " AND jobs.budget IS NOT DISTINCT FROM excluded.budget RETURNING *",
             (flow_id, attempt_id, kind, JobState.QUEUED, Jsonb(payload) if payload else None,
-             Jsonb(inference.model_dump(mode="json")) if inference else None, now, now,
+             Jsonb(budget.model_dump(mode="json")) if budget else None, now, now,
              source_job_id, source_key, flow_id, flow_id, attempt_id, source_job_id, source_job_id, attempt_id),
             model=Job,
         )
         if row is None:
             raise ValueError("job does not belong to the current Attempt or conflicts with its source")
-        if flow is not None and inference is None and kind is not JobKind.ARCHIVE and "awaiting_turn" not in (payload or {}):
+        if flow is not None and budget is None and kind is not JobKind.ARCHIVE and "awaiting_turn" not in (payload or {}):
             FlowStore(self._db).transition(flow, FlowEvent.JOB_ENQUEUED, now=now)
         return row
 
@@ -247,7 +257,7 @@ class JobStore(Repository):
         with self._db.connection() as connection:
             retired = connection.execute(
                 "UPDATE jobs SET state='done',result_applied_at=%s,updated_at=%s"
-                " WHERE id=%s AND inference IS NULL AND state='running'"
+                " WHERE id=%s AND budget IS NULL AND state='running'"
                 " AND started_at IS NULL AND dispatch_authorized_at IS NULL"
                 " AND result_received_at IS NULL AND result_payload IS NULL",
                 (now, now, job.id),
@@ -358,7 +368,7 @@ class JobStore(Repository):
     def latest_failed_job(self, flow_id: int) -> Job | None:
         """Return the current failed job; a later job retires every earlier retry candidate."""
         return self._db.one(
-            "SELECT * FROM (SELECT * FROM jobs WHERE flow_id=%s AND inference IS NULL"
+            "SELECT * FROM (SELECT * FROM jobs WHERE flow_id=%s AND budget IS NULL"
             " AND NOT COALESCE(payload ? 'awaiting_turn',FALSE)"
             " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id)"
             " ORDER BY updated_at DESC,id DESC LIMIT 1) latest WHERE state=%s",
@@ -388,48 +398,37 @@ class JobStore(Repository):
     ) -> JobState:
         """Apply the outcome policy to a locked job before committing and releasing its exact slot."""
         now = self._db.now()
-        inference = job.inference
-        if inference is not None:
-            if job.state is JobState.RUNNING and not self._db.exists(
-                "SELECT 1 FROM jobs WHERE id=%s AND " + CURRENT_WORKSPACE_SQL, (job.id,),
-            ):
-                raise ValueError("settlement lost its worker generation")
-            decision = decide_inference_settlement(
-                job, failure, cancellation=self._cancellation(job, now, flow=flow), now=now,
-            )
-            state, inference = decision.state, decision.call
-            last_error: str | None = decision.failure.code if decision.failure else None
-        else:
-            if state is None or failure is not None:
-                raise ValueError("workspace settlement requires a terminal state")
-            last_error = job.last_error
-            if state is JobState.DONE and last_error == job.verify_last_error:
-                last_error = None
+        if job.budget is not None and job.state is JobState.RUNNING and not self._db.exists(
+            "SELECT 1 FROM jobs WHERE id=%s AND " + CURRENT_WORKSPACE_SQL, (job.id,),
+        ):
+            raise ValueError("settlement lost its worker generation")
+        decision = decide_settlement(job, failure, cancellation=self._cancellation(job, now, flow=flow), now=now, state=state)
+        state, budget, last_error = decision.state, decision.budget, decision.last_error
         self._db.exec(
-            "UPDATE jobs SET state=%s,inference=%s,last_error=%s,updated_at=%s,"
+            "UPDATE jobs SET state=%s,budget=%s,last_error=%s,updated_at=%s,"
             " lease_expires_at=NULL,recovery_deadline=NULL,"
             " verify_failures=0,verify_next_at=NULL,verify_last_error=NULL,"
             " result_applied_at=CASE WHEN result_received_at IS NOT NULL THEN %s ELSE NULL END WHERE id=%s",
-            (state, Jsonb(inference.model_dump(mode="json")) if inference else None, last_error, now, now, job.id),
+            (state, Jsonb(budget.model_dump(mode="json")) if budget else None, last_error, now, now, job.id),
         )
         if state in (JobState.DONE, JobState.FAILED):
             self._db.exec("SELECT pg_notify('inference_' || md5(current_schema()), %s)", (str(job.id),))
         # Release only the matching generation. A control error cannot prove a started writer exited.
         self._db.exec(
             "UPDATE workers w SET"
-            " current_job_id=CASE WHEN j.inference IS NULL THEN NULL ELSE w.current_job_id END,"
-            " current_inference_job_id=CASE WHEN j.inference IS NOT NULL THEN NULL ELSE w.current_inference_job_id END"
+            " current_job_id=CASE WHEN j.budget IS NULL THEN NULL ELSE w.current_job_id END,"
+            " current_inference_job_id=CASE WHEN j.budget IS NOT NULL THEN NULL ELSE w.current_inference_job_id END"
             " FROM jobs j WHERE j.id=%s AND w.worker_id=j.assigned_worker_id AND w.workspace=j.workspace"
             " AND w.generation=j.generation AND ("
-            " (j.inference IS NOT NULL AND w.repository IS NULL AND w.current_inference_job_id=j.id)"
-            f" OR (j.inference IS NULL AND j.kind IN {WORKSPACE_KINDS_SQL} AND w.current_job_id=j.id"
+            " (j.budget IS NOT NULL AND w.repository IS NULL AND w.current_inference_job_id=j.id)"
+            f" OR (j.budget IS NULL AND j.kind IN {WORKSPACE_KINDS_SQL} AND w.current_job_id=j.id"
             " AND (j.result_payload->>'source'='worker' OR (j.started_at IS NULL"
             " AND j.result_payload->>'source'='control'))))",
             (job.id,),
         )
-        if inference is not None:
-            if inference.summary is not None and inference.batch_id is not None and job.flow_id is not None:
-                InferenceNoticeStore(self._db).append(job.flow_id, inference.batch_id, inference.summary)
+        if budget is not None:
+            if budget.summary is not None and budget.batch_id is not None and job.flow_id is not None:
+                InferenceNoticeStore(self._db).append(job.flow_id, budget.batch_id, budget.summary)
             if job.flow_id is not None:
                 current_flow = flow or FlowStore(self._db).get_flow(job.flow_id)
                 if current_flow is not None and job.attempt_id == current_flow.current_attempt_id:
@@ -461,7 +460,7 @@ class JobStore(Repository):
             return False
         if not self._db.exists(
             "SELECT 1 FROM jobs WHERE id=%s AND (" + CURRENT_WORKSPACE_SQL
-            + f" OR ({WRITABLE_JOB_SQL} AND inference IS NULL AND (assigned_worker_id IS NULL OR EXISTS ("
+            + f" OR ({WRITABLE_JOB_SQL} AND budget IS NULL AND (assigned_worker_id IS NULL OR EXISTS ("
             " SELECT 1 FROM workers w, execution_stops s WHERE s.job_id=jobs.id"
             " AND s.assignment_token=jobs.assignment_token AND s.state IN ('stopped','confirmed')"
             " AND w.worker_id=jobs.assigned_worker_id AND w.workspace=jobs.workspace"
@@ -469,42 +468,63 @@ class JobStore(Repository):
             (job.id,),
         ):
             return False
-        if job.inference is not None:
+        if job.kind is JobKind.ASK:
             if job.result_payload is None:
                 return False
             try:
                 result = self.read_answer(job)
-                failure = failure or result.failure
-                if result.output is not None:
-                    result.output.validate_for(required(job.inference.current_task))
-                    if job.inference.validation == "review":
-                        TriageVerdict.model_validate(strict_json(result.output.text), context={"judge_response": True})
+                failure = failure or (result if isinstance(result, InferenceFailure) else None)
+                if isinstance(result, InferenceOutput):
+                    assert job.budget is not None
+                    result.validate_for(required(job.budget.current_task))
+                    if job.budget.validation == "review":
+                        TriageVerdict.model_validate(strict_json(result.text), context={"judge_response": True})
             except InferenceError as error:
                 failure = error.failure
             except ValueError:
+                if job.budget is None:
+                    raise
                 failure = InferenceFailure(code="invalid_response")
         self.settle_locked(job, failure, state=state, flow=flow)
         return True
 
     @staticmethod
-    def read_answer(job: Job) -> AskTerminal:
-        """Check the same durable identity during application, recovery and consumption."""
-        call = job.inference
-        if call is None or job.result_payload is None or job.result_digest is None:
-            raise ValueError("missing model answer")
+    def read_terminal(job: Job) -> Succeeded | Failed:
+        if job.result_payload is None or job.result_digest is None:
+            raise ValueError("missing execution result")
         result = decode_result_inbox(
             job.result_payload, job_id=job.id, assignment_token=job.assignment_token, result_digest=job.result_digest,
+            expected_reply_to=job.budget.current_task.request_id if job.budget and job.budget.current_task else None,
         ).terminal
-        if (not isinstance(result, AskTerminal) or call.current_task is None
-                or result.reply_to != call.current_task.request_id
-                or (result.output is not None and result.output.adapter_version != call.backend)):
-            raise ValueError("answer does not match its authorized call")
+        if not isinstance(result, (Succeeded, Failed)):
+            raise TypeError("expected execution terminal")
         return result
+
+    @staticmethod
+    def read_answer(job: Job) -> AskOutput | InferenceFailure | str:
+        """Check the same durable identity during application, recovery and consumption."""
+        result = JobStore.read_terminal(job)
+        if isinstance(result, Failed):
+            if isinstance(result.error, str) != job.uses_workspace:
+                raise ValueError("failure does not match Ask input")
+            return result.error
+        if not isinstance(result.result, AskResult):
+            raise TypeError("expected Ask result")
+        output = result.result.output
+        if isinstance(output, PreparationOutput):
+            if not job.uses_workspace:
+                raise ValueError("unexpected workspace answer")
+        else:
+            call = job.budget
+            if (call is None or call.current_task is None or output.request_id != call.current_task.request_id
+                    or output.adapter_version != call.backend):
+                raise ValueError("answer does not match its authorized call")
+        return output
 
     def record_control_result(self, job: Job, terminal: Failed, reason: str) -> None:
         """Record a control-generated terminal outcome while holding the workflow/job locks."""
         if (
-            job.inference is not None
+            job.budget is not None
             or terminal.job_id != job.id
             or terminal.assignment_token != (job.assignment_token if job.assignment_token is not None else "control")
         ):
@@ -521,7 +541,7 @@ class JobStore(Repository):
         self._db.exec("UPDATE jobs SET last_error=%s WHERE id=%s", (reason, job_id))
 
     def enqueue_ask(
-        self, task: InferenceTask | AskTask, *, flow_id: int | None = None, owner: Flow | None = None,
+        self, task: AskTask, *, flow_id: int | None = None, owner: Flow | None = None,
         metadata: dict[str, object] | None = None, source_job_id: int | None = None, source_key: str | None = None,
         batch_id: int | None = None, initial_id: int | None = None, validation: Literal["text", "review"] = "text",
     ) -> Job:
@@ -535,35 +555,38 @@ class JobStore(Repository):
             if flow is not None and flow.history_only:
                 raise ValueError("history-only Flow cannot enqueue inference")
             jobs = JobStore(tx)
-            payload = None
-            inference = None
-            if isinstance(task, AskTask):
+            task = AskTask.model_validate_json(task.model_dump_json())
+            budget = None
+            if isinstance(task.input, PreparationInput):
                 if (batch_id is not None or initial_id is not None or validation != "text"
                         or owner is None or task.flow_id != owner.id or task.attempt_id != owner.required_attempt_id):
                     raise ValueError("Ask preparation belongs to another Flow or Attempt")
-                payload = {**(metadata or {}), "ask": task.model_dump(mode="json")}
             else:
                 if owner is not None or metadata is not None or source_job_id is not None or source_key is not None:
                     raise ValueError("a frozen call cannot inherit workspace metadata")
-                prepared = jobs._freeze_call(task, flow, batch_id, initial_id, validation)
+                prepared = jobs._resolve_source(task.input, flow, batch_id, initial_id, validation)
                 if isinstance(prepared, Job):
                     return prepared
-                inference = prepared
+                budget = prepared
                 if initial_id is not None:
                     source_job_id, source_key = initial_id, "placement"
+                if task.input.request_id != budget.logical_call_id:
+                    task = task.model_copy(update={"input": task.input.model_copy(update={"request_id": budget.logical_call_id})})
+            payload = {**(metadata or {}), "ask": task.model_dump(mode="json")}
             job = jobs.enqueue_job(
-                flow, JobKind.ASK, payload, inference=inference, source_job_id=source_job_id, source_key=source_key,
+                flow, JobKind.ASK, payload, budget=budget, source_job_id=source_job_id, source_key=source_key,
             )
-            if isinstance(task, AskTask) and task.input.need_naming:
+            if isinstance(task.input, PreparationInput) and task.input.need_naming:
+                assert task.flow_id is not None
                 FlowStore(tx).set_title_job(task.flow_id, job.id)
             if batch_id is not None:
                 tx.exec("UPDATE review_batches SET inference_job_id=%s WHERE id=%s", (job.id, batch_id))
             return job
 
-    def _freeze_call(
+    def _resolve_source(
         self, task: InferenceTask, flow: Flow | None, batch_id: int | None, initial_id: int | None,
         validation: Literal["text", "review"],
-    ) -> InferenceJob | Job:
+    ) -> ExecutionBudget | Job:
         """Reuse the original logical request and deadline across scans and restarts."""
         tx = self._db
         now = tx.now()
@@ -597,19 +620,19 @@ class JobStore(Repository):
                 raise ValueError("batch belongs to another Flow")
             if batch.inference_job_id is not None:
                 previous = self.get_job(batch.inference_job_id)
-                assert previous is not None and previous.inference is not None
-                summary = previous.inference.summary
+                assert previous is not None and previous.budget is not None
+                summary = previous.budget.summary
                 repeatable = summary is not None and (
                     InferenceFailure(code=summary.last_failure_code).recoverable
                     or summary.last_failure_code == "unavailable"
                     or (summary.attempts == 0 and summary.stop_reason == "deadline")
                 )
-                same_context = previous.inference.context_digest == (
+                same_context = previous.budget.context_digest == (
                     batch.context.digest if batch.context else None
                 )
-                if same_context and (previous.state is not JobState.FAILED or not previous.inference.consumed
-                        or not repeatable or (previous.inference.cancel_failure is not None
-                                              and previous.inference.cancel_failure.code == "cancelled")
+                if same_context and (previous.state is not JobState.FAILED or not previous.failure_consumed
+                        or not repeatable or (previous.budget.cancel_failure is not None
+                                              and previous.budget.cancel_failure.code == "cancelled")
                         or not BatchReader(tx).current(batch)):
                     return previous
             if not BatchReader(tx).current(batch) or batch.decision is not None:
@@ -618,23 +641,21 @@ class JobStore(Repository):
         if batch is None:
             tx.exec("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (f"inference:{task.request_id}",))
             existing = tx.one(
-                "SELECT * FROM jobs WHERE inference IS NOT NULL AND inference->'task'->>'request_id'=%s",
+                "SELECT * FROM jobs WHERE budget IS NOT NULL AND payload->'ask'->'input'->>'request_id'=%s",
                 (task.request_id,), model=Job,
             )
             if existing is not None:
                 if (existing.flow_id != flow_id or existing.attempt_id != attempt_id
-                        or existing.inference is None or existing.inference.batch_id is not None):
+                        or existing.budget is None or existing.budget.batch_id is not None):
                     raise ValueError("logical inference request belongs to another caller")
-                if existing.inference.task != task or existing.inference.validation != validation:
+                if AskTask.from_job(existing).input != task or existing.budget.validation != validation:
                     raise ValueError("logical inference request does not match its frozen call")
                 if initial_id is not None or existing.source_job_id is not None:
                     raise ValueError("logical inference request belongs to another source")
                 return existing
-        frozen = InferenceTask.model_validate_json(task.model_dump_json())
-        if previous is not None:
-            frozen = frozen.model_copy(update={"request_id": uuid4().hex})
-        return InferenceJob(
-            task=frozen, deadline_at=now + timedelta(seconds=frozen.timeout_seconds),
+        return ExecutionBudget(
+            logical_call_id=uuid4().hex if previous is not None else task.request_id,
+            deadline_at=now + timedelta(seconds=task.timeout_seconds),
             validation=validation, batch_id=batch_id,
             source_attempt_id=attempt_id,
             context_digest=batch.context.digest if batch and batch.context else None,
@@ -653,8 +674,8 @@ class JobStore(Repository):
     def consume_failure(self, job_id: int) -> None:
         """Record that a caller observed a failed call, without creating another job."""
         self._db.exec(
-            "UPDATE jobs SET inference=jsonb_set(inference,'{consumed}','true'::jsonb)"
-            " WHERE id=%s AND inference IS NOT NULL AND state='failed'", (job_id,),
+            "UPDATE jobs SET failure_consumed=TRUE WHERE id=%s AND kind='ask'"
+            " AND state='failed' AND NOT failure_consumed", (job_id,),
         )
 
     def lock_assignment(self, job_id: int) -> tuple[Job, Flow | None] | None:
@@ -678,7 +699,9 @@ class JobStore(Repository):
 
     def _cancellation(self, job: Job, now: datetime, *, flow: Flow | None = None) -> InferenceFailure | None:
         """Read the source facts of a locked call and decide whether it must stop."""
-        call = required(job.inference)
+        call = job.budget
+        if call is None:
+            return None
         if flow is None and job.flow_id is not None:
             flow = FlowStore(self._db).get_flow(job.flow_id)
         batch, batch_current = None, False
@@ -689,30 +712,30 @@ class JobStore(Repository):
         return decide_inference_cancellation(
             job, flow=flow, batch=batch, batch_current=batch_current, now=now)
 
-    def cancel_locked_inference(self, job: Job, *, flow: Flow | None = None) -> JobState | None:
+    def check_cancellation(self, job: Job, *, flow: Flow | None = None) -> JobState | None:
         """Apply cancellation to a job already locked in worker -> Flow -> job order."""
         if job.state not in {JobState.QUEUED, JobState.RUNNING}:
             return None
         failure = self._cancellation(job, self._db.now(), flow=flow)
         if failure is None:
             return None
-        assert job.inference is not None
-        job.inference = job.inference.model_copy(update={"cancel_failure": failure})
+        assert job.budget is not None
+        job.budget = job.budget.model_copy(update={"cancel_failure": failure})
         if job.state is JobState.QUEUED:
             return self.settle_locked(job, failure, flow=flow)
         self._db.exec(
-            "UPDATE jobs SET inference=%s WHERE id=%s",
-            (Jsonb(job.inference.model_dump(mode="json")), job.id),
+            "UPDATE jobs SET budget=%s WHERE id=%s",
+            (Jsonb(job.budget.model_dump(mode="json")), job.id),
         )
         return job.state
 
-    def prepare_locked_call(self, job: Job, flow: Flow | None, now: datetime) -> InferenceJob | None:
+    def prepare_locked_call(self, job: Job, flow: Flow | None, now: datetime) -> ExecutionBudget | None:
         """Retire cancelled calls or deduct queue time before the assignment is sent."""
         failure = self._cancellation(job, now, flow=flow)
         if failure is not None:
             self.settle_locked(job, failure, flow=flow)
             return None
-        call = required(job.inference)
+        call = required(job.budget)
         task = required(call.current_task).model_copy(update={
             "timeout_seconds": (call.deadline_at - now).total_seconds(),
         })
@@ -729,12 +752,12 @@ class JobStore(Repository):
                 return "retired"
             job, flow = locked
             if (job.state is not JobState.RUNNING or job.assignment_token != token
-                    or job.assigned_worker_id != worker or job.inference is None
-                    or job.inference.assignment_epoch != epoch):
+                    or job.assigned_worker_id != worker or job.budget is None
+                    or job.budget.assignment_epoch != epoch):
                 return "retired"
             if job.result_received_at is not None:
                 return "keep"
-            if job.inference.cancel_failure or jobs.cancel_locked_inference(job, flow=flow) is not None:
+            if job.budget.cancel_failure or jobs.check_cancellation(job, flow=flow) is not None:
                 return "stop"
             return "keep"
 
@@ -746,29 +769,29 @@ class JobStore(Repository):
         failure = InferenceFailure(code="cancelled")
         with self._db.transaction() as tx:
             locked_flow = flow if flow is not None else tx.lock_workflow(flow_id)
-            inference = JobStore(tx)
+            jobs = JobStore(tx)
             cancelled = tx.all(
-                "WITH target AS (SELECT id FROM jobs WHERE flow_id=%s AND inference IS NOT NULL"
+                "WITH target AS (SELECT id FROM jobs WHERE flow_id=%s AND budget IS NOT NULL"
                 " AND state IN ('queued','running') ORDER BY id FOR UPDATE)"
-                " UPDATE jobs SET inference=jsonb_set(inference,'{cancel_failure}',%s)"
+                " UPDATE jobs SET budget=jsonb_set(budget,'{cancel_failure}',%s)"
                 " FROM target WHERE jobs.id=target.id RETURNING jobs.*",
                 (flow_id, Jsonb(failure.model_dump(mode="json"))),
                 model=Job,
             )
             for job in cancelled:
                 if job.state is JobState.QUEUED:
-                    inference.settle_locked(job, failure, flow=locked_flow)
+                    jobs.settle_locked(job, failure, flow=locked_flow)
 
     def recover_locked(
         self, job: Job, flow: Flow | None, *, now: datetime, has_pending_stop: bool = False,
         disconnected: bool = False, deadline: datetime | None = None,
     ) -> JobState | None:
         """Recover one locked claim. Never overwrite an inbox or free an unconfirmed writer."""
-        if not disconnected and job.inference is not None and job.state is JobState.RUNNING:
+        if not disconnected and job.budget is not None and job.state is JobState.RUNNING:
             disconnected = not self._db.exists(
                 "SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s AND connection_epoch=%s"
                 " AND status IN ('online','busy')",
-                (job.assigned_worker_id, job.inference.assignment_epoch),
+                (job.assigned_worker_id, job.budget.assignment_epoch),
             )
         action = decide_job_recovery(job, now, disconnected=disconnected, has_pending_stop=has_pending_stop)
         if action is RecoveryAction.FENCE and deadline is not None:
@@ -779,7 +802,7 @@ class JobStore(Repository):
         if action is RecoveryAction.LOST:
             return self.settle_locked(job, InferenceFailure(code="connection_closed"), flow=flow)
         if action is RecoveryAction.CHECK_CANCEL:
-            return self.cancel_locked_inference(job, flow=flow)
+            return self.check_cancellation(job, flow=flow)
         if action is RecoveryAction.REQUEUE:
             self._db.exec(
                 "UPDATE jobs SET state='queued',assigned_worker_id=NULL,assignment_token=NULL,"

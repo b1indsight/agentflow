@@ -435,10 +435,10 @@ class ConsoleStore(Repository):
             position, upper = _page_position(cursor, scope, high)
             rows = tx.all(
                 # Preserve the public display label and dispatch-count semantics for standalone Ask.
-                "SELECT id,flow_id,attempt_id,attempt,CASE WHEN inference IS NOT NULL THEN 'inference' ELSE kind END AS kind,"
+                "SELECT id,flow_id,attempt_id,attempt,CASE WHEN budget IS NOT NULL THEN 'inference' ELSE kind END AS kind,"
                 " state,assigned_worker_id AS worker_id,"
                 " (SELECT coding_agent FROM attempts a WHERE a.id=jobs.attempt_id"
-                " AND jobs.inference IS NULL AND jobs.kind IN ('ask','coding','revision')) AS coding_agent,"
+                " AND jobs.budget IS NULL AND jobs.kind IN ('ask','coding','revision')) AS coding_agent,"
                 "started_at,updated_at,created_at,CASE WHEN state IN ('succeeded','failed')"
                 " THEN updated_at ELSE NULL END AS finished_at,CASE WHEN last_error IS NOT NULL"
                 " OR prepare_last_error IS NOT NULL OR verify_last_error IS NOT NULL"

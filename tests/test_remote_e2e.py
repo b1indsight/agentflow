@@ -315,7 +315,7 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, service, r
         assert required(store.flows.get_flow_execution(flow.id)).released_at is not None
         other = required(control.create_flow("owner/repo", 9, 42, base_branch="trunk"))
         await wait_until(lambda: any(j.kind.value == "initial" and j.started_at for j in store.jobs.list_jobs(other.id)))
-        assert stops == [intent.fence()]
+        assert [stop.model_dump() for stop in stops] == [intent.fence().model_dump()]
 
 
 async def test_console_reads_live_diff_and_keeps_only_completed_counts(store, remote_flow):

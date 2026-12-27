@@ -97,7 +97,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         assert matches["state"] == "ambiguous"
         assert ConsoleStore(store.database).detail(source.id).child_flow_ids == []
         assert [c["excerpt"] for c in matches["candidates"]] == ["Export CSV and JSON.", requirements]
-        assert not store.database.exists("SELECT 1 FROM jobs WHERE kind='ask' AND inference IS NOT NULL")
+        assert not store.database.exists("SELECT 1 FROM jobs WHERE kind='ask' AND budget IS NOT NULL")
 
         baseline = await vcs_stdout("workspace", "git", "rev-parse", "HEAD", cwd=original)
         initial = store.jobs.latest_initial(source.required_attempt_id)
@@ -142,10 +142,11 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
             patch.setattr(worker.workspaces, "get", only_new_workspace)
             completed = await asyncio.wait_for(fork(through_item_id=cutoff, notify=["user:alice"]), 10)
         assert set(completed) == {"flow_id"}
-        [row] = store.database.all("SELECT id FROM jobs WHERE kind='ask' AND inference IS NOT NULL")
+        [row] = store.database.all("SELECT id FROM jobs WHERE kind='ask' AND budget IS NOT NULL")
         summary = store.jobs.get_job(row["id"])
         assert summary.state is JobState.DONE
-        task = summary.inference.task
+        from app.contracts.protocol.execution import AskTask
+        task = AskTask.from_job(summary).input
         history = ET.fromstring(task.messages[-1].content)
         assert [node.text for node in history] == ["Export CSV and JSON.", None, None, "Use UTF-8?", requirements]
         assert history[2].tag == "masked" and history[2].attrib == {"type": "system"}

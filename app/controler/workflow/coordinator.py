@@ -92,7 +92,7 @@ class JobCoordinator:
         await triage_review(batch, judge, database=self.database, github=self.github,
                             confidence_threshold=self.settings.confidence_threshold, plugins=self.plugins)
 
-    def claim_jobs(
+    async def claim_jobs(
         self, worker: str, epoch: str, heartbeat_interval: float, queued: Callable[[], tuple[Job, ...]],
         enqueue: Callable[[Job, ExecutionInputs], object], wake: Callable[[], None],
         *, execute: bool = True, blocked_inference_flows: set[tuple[str, str, int]] | None = None,
@@ -121,18 +121,17 @@ class JobCoordinator:
             )
             if claimed is None:
                 break
-            if not claimed.uses_workspace:
-                assert claimed.inference is not None
-                enqueue(claimed, self._execution_inputs(claimed.inference.coding_agent))
-                blocked_inference_flows = None
-                if not execute:
-                    break
-                continue
             task = asyncio.create_task(self._initialize_and_enqueue(
                 connection, claimed, worker, token, epoch, enqueue,
             ))
             connection.pending[token] = (claimed, task)
             task.add_done_callback(lambda _: wake())
+            if not claimed.uses_workspace:
+                # No external reads. Publish the reservation before this poll can dispatch another slot.
+                await task
+                blocked_inference_flows = None
+                if not execute:
+                    break
         else:
             wake()  # Other free workspaces may still have eligible jobs.
 
@@ -215,7 +214,7 @@ class JobCoordinator:
                 self.assignments.requeue_assignment(job.id, worker, token, epoch)
 
     def _execution_inputs(
-        self, agent: CodingBackend | None, task: ExecutionTask | None = None, *,
+        self, agent: CodingBackend | None, task: ExecutionTask, *,
         secret: PushCapability | None = None, coding_model: str | None = None,
     ) -> ExecutionInputs:
         """Apply one backend configuration to both forms of Ask."""
@@ -241,6 +240,11 @@ class JobCoordinator:
         """Build an unstarted assignment, keeping read retries separate from signing failures."""
         if job.assignment_token != token or job.assigned_worker_id != worker:
             raise PreparationStale("job does not match the claim being prepared")
+        if job.workspace is None or job.generation is None:
+            raise PreparationStale("assignment has no claimed workspace")
+        if not job.uses_workspace:
+            assert job.budget is not None
+            return self._execution_inputs(job.budget.coding_agent, AskTask.from_job(job))
         prepared = await self._prepare_task(job, worker, token, epoch)
         if isinstance(prepared, JobState):
             return prepared
@@ -251,6 +255,7 @@ class JobCoordinator:
         if isinstance(prepared, (AskTask, CodingTask)):
             owner = next((item for item in self.workers.list_workspaces(worker)
                           if item.repository is None and item.connection_epoch == epoch), None)
+            assert prepared.attempt_id is not None
             attempt = self.attempts.get_attempt(prepared.attempt_id)
             if (owner is None or owner.coding_agent is None or attempt is None or attempt.coding_agent is None
                     or attempt.coding_agent not in (owner.allowed_coding_agents or [owner.coding_agent])):
@@ -275,8 +280,6 @@ class JobCoordinator:
                 return JobState.DONE
             await self.fail(job, "PR merged before task dispatch")
             return JobState.FAILED
-        if job.workspace is None or job.generation is None:
-            raise PreparationStale("assignment has no claimed workspace")
         if prepared.attempt_id != job.attempt_id:
             raise PreparationStale("task belongs to a different Attempt")
         return self._execution_inputs(agent, prepared, secret=secret, coding_model=coding_model)

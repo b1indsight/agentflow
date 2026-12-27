@@ -1,10 +1,17 @@
 """Evaluate one consistent snapshot for diagnostics, dispatch or locked rechecks."""
 
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime
 
 from app.domain.scheduling.models import Scheduling, SchedulingSnapshot, WorkerCapacity
 from app.domain.scheduling.resources import DEFAULT_DEMAND, reservation_total, resource_fit
+
+
+def select_slot[T, R: tuple](offers: Iterable[tuple[T, R | None]]) -> T | None:
+    """Ignore ineligible slots and preserve the provider's fair order for equal ranks."""
+    best = min(((rank, item) for item, rank in offers if rank is not None), key=lambda pair: pair[0], default=None)
+    return best[1] if best else None
 
 
 @dataclass(frozen=True)
@@ -30,9 +37,8 @@ class SchedulingStatus:
         ready = [w for w in self.candidates if w.reason is None]
         if not any(w.score is not None for w in ready):
             return None
-        return min(
-            ready,
-            key=lambda w: (-(w.score or 0), w.execution_used / w.execution_limit, w.worker_id),
+        return select_slot(
+            (w, (-(w.score or 0), w.execution_used / w.execution_limit, w.worker_id)) for w in ready
         )
 
     @property

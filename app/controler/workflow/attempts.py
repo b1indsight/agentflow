@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 from app.contracts.protocol.execution import (
-    AskResult,
     AskTask,
     CodingTask,
     PreparationInput,
-    Succeeded,
+    PreparationOutput,
     WorkspaceInitTask,
 )
-from app.contracts.receipts import decode_result_inbox
 from app.contracts.turn import NotificationBatch, TurnContext
 from app.controler.workflow.preparation import AttemptTaskUnavailable, PreparationReads
 from app.domain.models import (
@@ -117,13 +115,11 @@ class AttemptService:
         task = self.load_ask_task(failed_ask, flow)
         if (rejected_branch is None and (failed_ask.last_error or "").startswith("Flow branch ")
                 and failed_ask.result_payload is not None and failed_ask.result_digest is not None):
-            terminal = decode_result_inbox(
-                failed_ask.result_payload, job_id=failed_ask.id,
-                assignment_token=failed_ask.assignment_token, result_digest=failed_ask.result_digest,
-            ).terminal
-            if isinstance(terminal, Succeeded) and isinstance(terminal.result, AskResult):
-                rejected_branch = terminal.result.output.branch_slug
+            answer = self._jobs.read_answer(failed_ask)
+            if isinstance(answer, PreparationOutput):
+                rejected_branch = answer.branch_slug
         if rejected_branch is not None:
+            assert isinstance(task.input, PreparationInput)
             unavailable = list(dict.fromkeys([*task.input.unavailable_branches, rejected_branch]))[-32:]
             task = task.model_copy(update={"input": task.input.model_copy(update={"unavailable_branches": unavailable})})
         details: dict[str, object] = {}
@@ -143,7 +139,7 @@ class AttemptService:
         frozen = (job.payload or {}).get("ask")
         if frozen is None:
             raise AttemptTaskUnavailable("Ask job has no prepared task")
-        task = AskTask.model_validate(frozen)
+        task = AskTask.from_job(job)
         if task.flow_id != flow.id or task.attempt_id != job.attempt_id or task.repo != flow.repo:
             raise AttemptTaskUnavailable("Ask task no longer matches its workspace")
         return task

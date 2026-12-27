@@ -8,11 +8,11 @@ import pytest
 from pydantic import JsonValue, ValidationError
 
 from app.contracts.protocol import execution, messages
-from app.contracts.protocol.ask import AskTerminal, StoredInferenceResult
 from app.contracts.protocol.common import PROTOCOL_VERSION, call_header, result_header
+from app.contracts.protocol.execution import Failed
 from app.contracts.protocol.tools import FlowToolRequest, FlowToolResponse, SendCodingCommand
 from app.contracts.protocol.workspace import FlowArchived
-from app.contracts.receipts import decode_result_inbox
+from app.contracts.receipts import StoredInferenceResult, decode_result_inbox
 from app.domain.models import Job, JobKind, JobState
 from tests.wire import server_message, worker_message
 
@@ -330,6 +330,7 @@ def test_mixed_control_ack_and_business_have_independent_identities() -> None:
         "f923bcb707fd5c7badd5c2ead8bb0a72",
         "73ccd3b4d6f85aaf92c6bc967f5328be",
     )
+    assert isinstance(terminal.error, str)
     terminal_item = {
         **result("worker.execute", **IDENTITY, error=terminal.error),
         "message_id": T,
@@ -450,7 +451,7 @@ def test_legacy_inference_receipt_preserves_digest_input_but_is_not_a_wire_resul
     terminal = decode_result_inbox(
         old, job_id=5, assignment_token="assignment-1", result_digest=digest,
     ).terminal
-    assert isinstance(terminal, AskTerminal) and terminal.failure and terminal.failure.code == "cancelled"
+    assert isinstance(terminal, Failed) and not isinstance(terminal.error, str) and terminal.error.code == "cancelled"
     with pytest.raises(ValueError, match="digest"):
         decode_result_inbox(old, job_id=5, assignment_token="assignment-1", result_digest="0" * 64)
     with pytest.raises(ValidationError):
@@ -625,8 +626,7 @@ def test_legacy_codex_app_server_wire_messages_normalize_to_codex() -> None:
     task = InferenceTask(messages=[InferenceMessage(role="user", content="hi")])
     infer = execution.ExecuteRequest.model_validate({
         **call_header(task.request_id), "method": "worker.execute", "arguments": {"job_id": 3, "assignment_token": "tok",
-        "coding_agent": "codex-app-server",
-        "task": {"kind": "ask", "input": task.model_dump(mode="json")}},
+        "task": {"kind": "ask", "coding_agent": "codex-app-server", "input": task.model_dump(mode="json")}},
     })
-    assert not isinstance(infer.arguments, execution.AssignmentArguments)
-    assert infer.arguments.coding_agent == "codex"
+    assert isinstance(infer.arguments.task, execution.AskTask)
+    assert infer.arguments.task.coding_agent == "codex"

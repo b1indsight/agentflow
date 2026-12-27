@@ -7,8 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from starlette.testclient import TestClient
 
-from app.contracts.protocol.ask import AskTerminal
-from app.contracts.protocol.execution import ExecutionStopped
+from app.contracts.protocol.execution import AskResult, ExecutionStopped, Failed, Succeeded
 from app.controler.http.api import create_app
 from app.controler.review.judge import ReviewJudge
 from app.controler.workflow.ask import AskJobs, JobPending
@@ -122,18 +121,16 @@ async def test_slow_judge_keeps_settle_available_without_a_second_execution(tria
 
 async def finish_inference(store, subject, reply: str | InferenceFailure):
     job = JobSchedulingService(store.database).assign_job("plain", "token", "epoch", execute=False, blocked_flows=frozenset())
-    assert job and job.assignment_token and job.inference and job.inference.current_task
+    assert job and job.assignment_token and job.budget and job.budget.current_task
     authorized = store.assignments.authorize_dispatch(job.id, "plain", "token", "epoch")
-    assert authorized and authorized.inference
-    task = authorized.inference.current_task
+    assert authorized and authorized.budget
+    task = authorized.budget.current_task
     assert task is not None
-    response = AskTerminal(
-        reply_to=task.request_id,
-        job_id=job.id, assignment_token=job.assignment_token,
-        output=InferenceOutput(request_id=task.request_id, request_digest=task.digest,
-            text=reply, adapter_version="codex/v1") if isinstance(reply, str) else None,
-        failure=reply if isinstance(reply, InferenceFailure) else None,
-    )
+    response = (Failed(job_id=job.id, assignment_token=job.assignment_token, error=reply)
+                if isinstance(reply, InferenceFailure) else Succeeded(
+            job_id=job.id, assignment_token=job.assignment_token,
+            result=AskResult(output=InferenceOutput(request_id=task.request_id, request_digest=task.digest,
+            text=reply, adapter_version="codex/v1"))))
     assert store.assignments.record_assignment_result(
         job.id, "plain", job.assignment_token, "epoch", response,
     ) == "pending"
@@ -170,7 +167,7 @@ async def test_review_recomputes_after_pr_push_without_replaying_old_answer(
     assert replacement.value.job_id != first.value.job_id
     fresh = store.reviews.get_batch(batch.id)
     job = store.jobs.get_job(replacement.value.job_id)
-    assert job.inference.context_digest == fresh.context.digest != old_context.digest
+    assert job.budget.context_digest == fresh.context.digest != old_context.digest
     assert job.attempt == 0
     assert github.comments == []
 

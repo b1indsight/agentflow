@@ -14,11 +14,11 @@ from loguru import logger
 from app.communication.dispatch import Dispatcher
 from app.communication.reactions import Ready
 from app.communication.session import Session
-from app.contracts.protocol.ask import StandaloneArguments, StandaloneResult
 from app.contracts.protocol.common import (
     MAX_PAYLOAD_ITEMS,
     ClaimIdentity,
     ExecutionIdentity,
+    StopFence,
     ToolCall,
     ToolResult,
     ValidationErrorResult,
@@ -37,6 +37,7 @@ from app.contracts.protocol.execution import (
     ExecuteRequest,
     ExecuteResult,
     ExecutionStopped,
+    Failed,
     InitialTaskResult,
     RecoveryRejected,
     SessionIdentity,
@@ -70,9 +71,7 @@ from app.contracts.protocol.tools import FlowToolResponse
 from app.contracts.validation import RejectedMessage
 from app.domain.inference_models import (
     InferenceCapability,
-    InferenceError,
     InferenceFailure,
-    InferenceOutput,
 )
 from app.domain.models import WorkspaceInventory
 from app.worker.async_utils import shield_join
@@ -105,63 +104,10 @@ def _accept_result(terminal: TerminalPayload) -> AcceptResultRequest:
 
 
 @dataclass
-class _ModelRun:
-    """A connection-owned execution without a workspace journal."""
-
-    request: StandaloneArguments
-    runtime: WorkerRuntime
-    task: asyncio.Task[InferenceOutput] | None = None
-    cancelling: bool = False
-    published: bool = False
-
-    def start(self) -> None:
-        assert self.task is None
-        args = self.request
-        self.task = asyncio.create_task(self.runtime.asks.ask(
-            args.task.input, coding_agent=args.coding_agent, model=args.model, effort=args.effort,
-        ))
-        self.task.add_done_callback(lambda _: self.runtime.notify())
-
-    def lease(self) -> StandaloneArguments | None:
-        return self.request if self.task is not None and not self.task.done() else None
-
-    def cancel(self, fence: ClaimIdentity) -> None:
-        if self.request.assignment_token != fence.assignment_token or self.cancelling or self.published:
-            return
-        self.cancelling = True
-        if self.task is not None and not self.task.cancelling():
-            self.task.cancel()
-
-    def result_for_registration(self) -> ExecuteResult | None:
-        if self.task is None or not self.task.done() or self.published:
-            return None
-        self.published = True
-        request = self.request
-        output = None
-        failure = None
-        try:
-            output = self.task.result()
-        except asyncio.CancelledError:
-            failure = InferenceFailure(code="cancelled")
-        except InferenceError as error:
-            failure = error.failure
-        except Exception as error:  # noqa: BLE001 — never send provider diagnostics.
-            logger.warning("Ask failed: {}", type(error).__name__)
-            failure = InferenceFailure(code="backend_error")
-        if self.cancelling:
-            failure = InferenceFailure(code="cancelled")
-        return ExecuteResult(
-            **result_header(request.task.input.request_id), method="worker.execute",
-            job_id=request.job_id, assignment_token=request.assignment_token,
-            result=StandaloneResult(output=output) if output is not None and failure is None else None,
-            error=failure,
-        )
-
-@dataclass
 class _Job:
     """Connection-local correlations. A stop can overlap an outstanding result."""
 
-    execution: WorkerExecution | _ModelRun | None = None
+    execution: WorkerExecution | None = None
     reported_token: str | None = None
     authorized: bool = False
     session_reported: bool = False
@@ -177,7 +123,7 @@ class _Job:
             return None
         return self.execution.lease() if self.execution is not None else None
 
-    def take_terminal(self) -> TerminalPayload | ExecuteResult | None:
+    def take_terminal(self) -> TerminalPayload | None:
         """Reserve one publication until journal acknowledgement or provider disposal."""
         if self.result_ack or self.stop is not None or self.execution is None or self.execution.lease() is not None:
             return None
@@ -381,7 +327,7 @@ class WorkerStateCallbacks:
     def _authorize_reported_executions(self) -> None:
         # A running execution may have completed while inventory pages were in flight.
         for job_id, job in list(self._jobs.items()):
-            if job.stop or job.authorized or job.reported_token is None or not isinstance(job.execution, WorkerExecution):
+            if job.stop or job.authorized or job.reported_token is None or job.execution is None:
                 continue
             execution = job.execution
             record = execution.state.load()
@@ -434,7 +380,7 @@ class WorkerStateCallbacks:
         for job_id, job in list(self._jobs.items()):
             if not job.authorized or job.stop is not None:
                 continue
-            execution = job.execution if isinstance(job.execution, WorkerExecution) else None
+            execution = job.execution
             assignment = job.lease()
             if execution is not None:
                 current = execution.state.assignment
@@ -452,13 +398,13 @@ class WorkerStateCallbacks:
             terminal = job.take_terminal()
             if terminal is not None and terminal.job_id == job_id:
                 await self.send_terminal(terminal, execution.context.agent_usage if execution else None)
-                if execution is None and self._jobs.get(job_id) is job:
+                if execution is not None and not execution.state.journaled and self._jobs.get(job_id) is job:
                     del self._jobs[job_id]
 
     def _active_execution_ids(self) -> list[str]:
         observed: list[str] = []
         for job_id, job in self._jobs.items():
-            if not job.authorized or not isinstance(job.execution, WorkerExecution):
+            if not job.authorized or job.execution is None:
                 continue
             lease = job.execution.lease()
             if lease is not None and lease.job_id == job_id:
@@ -493,31 +439,32 @@ class WorkerStateCallbacks:
         arguments = call.arguments
         if not self.connection.connected:
             raise WorkerProtocolError("assignment requires completed registration")
-        if isinstance(arguments, StandaloneArguments):
-            if arguments.job_id in self._jobs or any(isinstance(j.execution, _ModelRun) for j in self._jobs.values()):
-                await self.send_terminal(ExecuteResult(
-                    **result_header(call.message_id), method="worker.execute",
-                    job_id=arguments.job_id, assignment_token=arguments.assignment_token,
-                    error=InferenceFailure(code="busy"),
-                ), None)
-                return
-            job = self._jobs[arguments.job_id]
-            job.execution = _ModelRun(arguments, self.runtime)
-        else:
-            if self._workspace is None or call.message_id != execution_call_id(
-                arguments.job_id, arguments.assignment_token
-            ):
-                raise WorkerProtocolError("assignment has no authorized execution identity")
-            execution, record = self.runtime.receive(arguments)
-            if record.state != "received":
-                if not record.acknowledged:
-                    job = self._jobs[arguments.job_id]
-                    job.execution = execution
-                    job.authorized = True
-                    await self.flush_execution()
-                return  # Duplicate delivery never starts a second agent or rewrites the journal.
-            job = self._jobs[arguments.job_id]
-            job.execution = execution
+        if ((arguments.journaled and self._workspace is None)
+                or call.message_id != execution_call_id(arguments.job_id, arguments.assignment_token)):
+            raise WorkerProtocolError("assignment has no authorized execution identity")
+        existing = self._jobs.get(arguments.job_id)
+        # Redelivery must not produce a competing busy receipt while the original claim is active.
+        if (existing is not None and existing.execution is not None
+                and existing.execution.state.assignment == arguments and existing.execution.has_active_task):
+            return
+        if not arguments.journaled and (arguments.job_id in self._jobs or any(
+                j.execution is not None and not j.execution.state.journaled for j in self._jobs.values())):
+            await self.send_terminal(Failed(
+                job_id=arguments.job_id, assignment_token=arguments.assignment_token,
+                error=InferenceFailure(code="busy"),
+            ), None)
+            return
+        execution, record = self.runtime.receive(arguments)
+        if record.state != "received":
+            if not record.acknowledged:
+                job = self._jobs[arguments.job_id]
+                job.execution = execution
+                job.authorized = True
+                await self.flush_execution()
+            return
+        job = self._jobs[arguments.job_id]
+        job.execution = execution
+        if arguments.journaled:
             assert self._workspace is not None
             self._workspace.ensure_skills_known()
             started = Started(
@@ -570,18 +517,19 @@ class WorkerStateCallbacks:
         self._clear_accepted(reply)
 
     async def on_stop(self, call: StopExecution, message: ServerMessageUnion) -> None:
-        fence = call.arguments
-        if call.message_id != stop_call_id(fence):
+        target = call.arguments
+        if call.message_id != stop_call_id(target):
             raise WorkerProtocolError("stop invocation identity does not match its fence")
         assert message.connection_epoch is not None
         self._bind_epoch(message.connection_epoch)
-        if isinstance(fence, ClaimIdentity):
+        active = self._jobs.get(target.job_id)
+        if target.request_id is None:
             if not self.connection.connected:
                 raise WorkerProtocolError("job cancellation requires completed registration")
-            active = self._jobs.get(fence.job_id)
-            if active is not None and isinstance(active.execution, _ModelRun):
-                active.execution.cancel(fence)
+            if active is not None and active.execution is not None:
+                active.execution.cancel_local(target.assignment_token)
             return
+        fence = StopFence.model_validate(target.model_dump())
         if self._workspace is None:
             raise WorkerProtocolError("workspace stop requires a workspace worker")
         execution = self.runtime.lookup_execution(fence.job_id, fence.assignment_token)
@@ -661,8 +609,8 @@ class WorkerStateCallbacks:
         if self._reporter is not None:
             tasks.append(self._reporter)
         for job in self._jobs.values():
-            if isinstance(job.execution, _ModelRun) and job.execution.task is not None:
-                tasks.append(job.execution.task)
+            if job.execution is not None and (pending := job.execution.cancel_local()) is not None:
+                tasks.append(pending)
         for task in tasks:
             if not task.cancelling():
                 task.cancel()
@@ -670,24 +618,14 @@ class WorkerStateCallbacks:
         if cancelled:
             raise asyncio.CancelledError
 
-    async def send_terminal(self, terminal: TerminalPayload | ExecuteResult, agent_usage: AgentUsage | None) -> None:
+    async def send_terminal(self, terminal: TerminalPayload, agent_usage: AgentUsage | None) -> None:
         """Publish job results on this session. Only workspace journals require an acceptance call."""
-        if isinstance(terminal, ExecuteResult):
-            await self._send_payload(terminal)
-            return
         result_payload = terminal.result if isinstance(terminal, Succeeded) else None
         if isinstance(result_payload, (InitialTaskResult, ArchiveResult)):
             raise WorkerProtocolError("Historical execution receipts cannot be dispatched")
         if isinstance(result_payload, WorkspaceInitResult) and self._workspace is not None:
             # Publish any generation advance before a continuation can be dispatched.
             await self._workspace.report_inventory()
-        job = self._jobs[terminal.job_id]
-        previous = job.result_ack
-        if previous is not None:
-            self.routes.forget_reply(previous.message_id)
-        expected = _accept_result(terminal)
-        job.result_ack = expected
-        self.routes.expect_reply(expected, AcceptResultResponse, self.on_accept_result)
         result = ExecuteResult(
             **result_header(
                 execution_call_id(terminal.job_id, terminal.assignment_token), terminal_id(terminal)
@@ -699,6 +637,16 @@ class WorkerStateCallbacks:
             agent_usage=agent_usage,
             error=None if isinstance(terminal, Succeeded) else terminal.error,
         )
+        if not result.requires_ack:
+            await self._send_payload(result)
+            return
+        job = self._jobs[terminal.job_id]
+        previous = job.result_ack
+        if previous is not None:
+            self.routes.forget_reply(previous.message_id)
+        expected = _accept_result(terminal)
+        job.result_ack = expected
+        self.routes.expect_reply(expected, AcceptResultResponse, self.on_accept_result)
         job.terminal = result.method, result.message_id
         try:
             await self._send_payload(result, expected)

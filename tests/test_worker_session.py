@@ -81,7 +81,7 @@ def test_flow_records_preserve_previous_evidence_and_recover_current(tmp_path: P
     assert journal_json(restarted) == current
     assert journal_json(first) == original
     record = restarted.load()
-    assert record is not None and record.root_identity[0] == str(tmp_path.resolve())
+    assert record is not None and record.root_identity is not None and record.root_identity[0] == str(tmp_path.resolve())
 
 
 @pytest.mark.parametrize("phase", ["received", "started", "terminal", "stopped"])
