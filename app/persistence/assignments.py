@@ -641,7 +641,7 @@ class AssignmentStore(Repository):
                 "UPDATE jobs SET heartbeat_at=%s,"
                 " lease_expires_at=CASE WHEN kind='inference' THEN lease_expires_at ELSE %s END,updated_at=%s"
                 f" WHERE {ACTIVE_ASSIGNMENT_SQL}"
-                " AND ((kind='inference' AND inference->>'assignment_epoch'=%s) OR"
+                " AND ((kind='inference' AND dispatch_authorized_at IS NOT NULL AND inference->>'assignment_epoch'=%s) OR"
                 " (kind<>'inference' AND (started_at IS NOT NULL OR (lease_expires_at>%s AND EXISTS"
                 " (SELECT 1 FROM flows f WHERE f.id=jobs.flow_id AND f.state<>'archived')))))",
                 (now, now + self._db.lease_duration, now, job_id, worker_id, token,

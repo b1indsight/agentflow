@@ -693,6 +693,7 @@ class WorkerRuntime:
             try:
                 inference = WorkerInferenceCallbacks(
                     session=session, inference=self, ready=lambda: state.ready,
+                    send_result=lambda result: state.send_terminal(result, None),
                 )
                 state = WorkerStateCallbacks(
                     worker_id=self.worker_id, session=session, runtime=self,

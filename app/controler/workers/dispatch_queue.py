@@ -81,6 +81,13 @@ class DispatchQueue:
         self.inference: Execution | None = None
         self._executions: dict[tuple[int, str], Execution] = {}
 
+    def active(self, job_id: int, token: str) -> Execution | None:
+        """Include sent or recovered assignments, never unsent reservations."""
+        entry = self._executions.get((job_id, token))
+        if entry is None or entry.job is None or entry.inputs is not None or (entry.inference and not entry.sent):
+            return None
+        return entry
+
     def get(self, job_id: int, token: str) -> Execution | None:
         """Only workspace executions participate in Started, stop and journal recovery."""
         entry = self._executions.get((job_id, token))

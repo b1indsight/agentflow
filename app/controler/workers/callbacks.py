@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from functools import partial
 
 from loguru import logger
 
@@ -17,6 +18,7 @@ from app.contracts.protocol.common import (
     ValidationErrorResult,
     call_header,
     message_header,
+    result_header,
 )
 from app.contracts.protocol.execution import (
     AcceptResultRequest,
@@ -33,6 +35,7 @@ from app.contracts.protocol.execution import (
 )
 from app.contracts.protocol.inference import InferenceRequest, InferenceResult
 from app.contracts.protocol.messages import (
+    CancelJob,
     Heartbeat,
     Inventory,
     InventoryPage,
@@ -54,7 +57,6 @@ from app.controler.workers.dispatch_queue import (
     SessionArchiveCall,
     stop_for,
 )
-from app.controler.workers.inference import WorkerInferenceSlot
 from app.controler.workers.provisioning import WorkspaceProvisioning
 from app.controler.workers.recovery import (
     RecoveryResult,
@@ -68,9 +70,11 @@ from app.controler.workers.session_archives import SessionArchives
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
 from app.controler.workflow.results import ResultApplication
+from app.domain.inference_models import InferenceFailure
 from app.domain.models import Job, JobState
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
+from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
 from app.persistence.session_archives import SessionArchiveStore
 from app.persistence.stops import StopIntent, StopStore
@@ -98,6 +102,7 @@ class ServerCallbacks:
     ) -> None:
         self.worker_id, self.register, self.session = worker_id, register, session
         self.jobs = JobStore(database)
+        self.inference = InferenceStore(database)
         self.stops = StopStore(database)
         self.assignments = AssignmentStore(database)
         self.database = database
@@ -153,9 +158,6 @@ class ServerCallbacks:
         routes.before_wait(self._claim_jobs)
         self.provisioning = WorkspaceProvisioning(
             self.worker_id, self.epoch, self.assignments, routes, self._send, self.session.wake, self.heartbeat_timeout,
-        )
-        self.inference_slot = WorkerInferenceSlot(
-            self.register, self.epoch, self.database, self.results, self.dispatch, routes, self.session.send,
         )
         self.session_archives = SessionArchives(
             SessionArchiveStore(self.database), self.worker_id, self.epoch, self.dispatch, routes,
@@ -227,11 +229,32 @@ class ServerCallbacks:
             recoveries=[], ready=self.registered, heartbeat_interval=self.heartbeat_interval,
         ))
 
+    async def _check_inference_cancel(self) -> None:
+        """Only sent Jobs need worker cleanup on cancellation."""
+        entry = self.dispatch.inference
+        if entry is None or not entry.sent:
+            return
+        current = entry.job
+        assert current is not None
+        stored = self.jobs.get_job(current.id)
+        if (stored is None or stored.state is not JobState.RUNNING
+                or stored.assignment_token != current.assignment_token):
+            assert current.inference is not None and current.inference.current_task is not None
+            self.routes.forget_reply(current.inference.current_task.request_id)
+            self.dispatch.remove(entry.flow_id, entry)
+        elif not entry.cancelling and self.inference.inference_needs_cancel(current.id):
+            assert current.assignment_token is not None
+            entry.cancelling = True
+            await self.session.send(CancelJob(
+                **message_header(self.epoch), control="cancel_job", payload=[],
+                job_id=current.id, assignment_token=current.assignment_token,
+            ))
+
     async def _claim_jobs(self) -> None:
         if not self.registered:
             return
-        await self.inference_slot.poll()
-        infer = self.register.inference is not None and self.inference_slot.current is None
+        await self._check_inference_cancel()
+        infer = self.register.inference is not None and self.dispatch.inference is None
         try:
             self.coordinator.claim_jobs(
                 self.worker_id, self.epoch, self.heartbeat_interval, self.waiting_jobs, self.enqueue_job,
@@ -312,7 +335,7 @@ class ServerCallbacks:
         until = now + self.poll_interval
         if self.session_archives.reply_deadline is not None:
             until = min(until, self.session_archives.reply_deadline)
-        active = self.inference_slot.current or any(e.inputs is None for e in self.dispatch.executions())
+        active = self.dispatch.inference or any(e.inputs is None for e in self.dispatch.executions())
         self.session.set_receive_timeout(self.heartbeat_timeout if active else None)
         return until
 
@@ -332,7 +355,10 @@ class ServerCallbacks:
                 self.session.wake()
                 continue
             if isinstance(request, InferenceRequest):
-                self.inference_slot.expect_reply(request)
+                self.routes.expect_reply(
+                    request, InferenceResult, self.on_result,
+                    on_rejected=partial(self._inference_rejected, request),
+                )
             else:
                 self.routes.expect_reply(request, ExecuteResult, self.on_result)
             await self._send(request)
@@ -357,18 +383,14 @@ class ServerCallbacks:
                     and job.assignment_token == message.assignment_token
                     and (job.inference is None or job.inference.assignment_epoch == self.epoch)):
                 return True  # A queued heartbeat may arrive after its assignment's result.
-            if self.inference_slot.matches_heartbeat(message):
-                return False
-            if self._awaiting_start(message.job_id, message.assignment_token):
-                raise ProtocolViolation("assignment must be acknowledged with Started")
-            self.validate_active(message.job_id, message.assignment_token)
+            self.completion.validate_active(message.job_id, message.assignment_token, heartbeat=True)
         return False
 
     def should_refresh_deadline(self, message: WorkerMessageUnion) -> bool:
         """Decide liveness for an authorized, current message before handling its payload."""
         return message.control is not None or any(
             (item.execution() is not None and not isinstance(item, (RenewPushCredential, SessionStarted)))
-            or (isinstance(item, InferenceResult) and self.inference_slot.matches_result(item))
+            or (isinstance(item, InferenceResult) and self.completion.inference_owner(item) is not None)
             for item in message.payload
         )
 
@@ -384,8 +406,7 @@ class ServerCallbacks:
         )
         refresh = False
         if (isinstance(message, Heartbeat) and message.connection_epoch == self.epoch and self.registered
-                and not self.matches_current(message.job_id, message.assignment_token)
-                and not self.inference_slot.matches_heartbeat(message)):
+                and self.dispatch.active(message.job_id, message.assignment_token) is None):
             await self._check_stops()
             self.recovery.synchronize(message.job_id, message.assignment_token)
         if not stale_errors and not self._validate_control(message):
@@ -402,7 +423,7 @@ class ServerCallbacks:
             renewed = self.assignments.heartbeat_assignment(
                 message.job_id, self.worker_id, message.assignment_token, self.epoch,
             )
-            if renewed or self.inference_slot.matches_heartbeat(message):
+            if renewed:
                 return
             applied, _ = self.recovery.verify_stored_result(message.job_id, message.assignment_token)
             if applied.result_applied_at is None or applied.state not in {
@@ -440,8 +461,18 @@ class ServerCallbacks:
     async def on_started(self, item: Started, message: WorkerMessageUnion) -> None:
         self.assignment_dispatch.started(item.arguments.job_id, item.arguments.assignment_token)
 
-    async def on_result(self, item: ExecuteResult, message: WorkerMessageUnion) -> None:
-        await self.completion.receive_result(item)
+    async def on_result(self, item: ExecuteResult | InferenceResult, message: WorkerMessageUnion | None = None) -> None:
+        accepted = await self.completion.receive_result(item)
+        if accepted and isinstance(item, InferenceResult):
+            self.routes.forget_reply(item.reply_to)
+
+    async def _inference_rejected(self, request: InferenceRequest, reason: str) -> None:
+        """A rejected request or malformed reply ends the slot as an invalid provider response."""
+        await self.on_result(InferenceResult(
+            **result_header(request.message_id), method="worker.infer",
+            job_id=request.job_id, assignment_token=request.assignment_token,
+            failure=InferenceFailure(code="invalid_response"),
+        ))
 
     async def on_accept_result(self, item: AcceptResultRequest, message: WorkerMessageUnion) -> None:
         args = item.arguments

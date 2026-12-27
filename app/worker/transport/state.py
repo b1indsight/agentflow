@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -53,6 +53,7 @@ from app.contracts.protocol.execution import (
     stop_receipt_id,
     terminal_id,
 )
+from app.contracts.protocol.inference import InferenceResult
 from app.contracts.protocol.messages import (
     CancelJob,
     Heartbeat,
@@ -392,29 +393,29 @@ class WorkerStateCallbacks:
                     and job.authorized and not job.result_ack and not job.stop):
                 await self.send_terminal(terminal, execution.context.agent_usage)
 
-    def heartbeat(self) -> list[WorkerMessageUnion]:
-        messages: list[WorkerMessageUnion] = []
-        # The controller tracks connection liveness during stops without renewing the job lease.
+    def _heartbeat_assignments(self) -> Iterator[tuple[int, str]]:
+        # Stops maintain connection liveness without extending the assignment lease.
         for stopping in self._jobs.values():
-            if stopping.stop is None:
-                continue
-            call, task = stopping.stop
-            if not task.done():
-                messages.append(Heartbeat(
-                    **message_header(self.session.epoch), control="heartbeat", payload=[],
-                    job_id=call.arguments.job_id, assignment_token=call.arguments.assignment_token,
-                ))
+            if stopping.stop is not None:
+                call, task = stopping.stop
+                if not task.done():
+                    yield call.arguments.job_id, call.arguments.assignment_token
         for execution in self.runtime.executions.values():
             assignment = execution.lease()
             if assignment and (job := self._jobs.get(assignment.job_id)) and job.authorized and not job.stop:
-                messages.append(Heartbeat(
-                    **message_header(self.session.epoch), control="heartbeat", payload=[],
-                    job_id=assignment.job_id, assignment_token=assignment.assignment_token,
-                ))
-        inference = self.inference_callbacks.heartbeat()
+                yield assignment.job_id, assignment.assignment_token
+        inference = self.inference_callbacks.current
         if inference is not None:
-            messages.append(inference)
-        return messages
+            yield inference.job_id, inference.assignment_token
+
+    def heartbeat(self) -> list[WorkerMessageUnion]:
+        return [
+            Heartbeat(
+                **message_header(self.session.epoch), control="heartbeat", payload=[],
+                job_id=job_id, assignment_token=token,
+            )
+            for job_id, token in self._heartbeat_assignments()
+        ]
 
     async def on_execute(self, call: ExecuteRequest, message: ServerMessageUnion) -> None:
         arguments = call.arguments
@@ -633,7 +634,11 @@ class WorkerStateCallbacks:
         await asyncio.gather(*observers, return_exceptions=True)
         await asyncio.gather(*self._skill_clones, return_exceptions=True)
 
-    async def send_terminal(self, terminal: TerminalPayload, agent_usage: AgentUsage | None) -> None:
+    async def send_terminal(self, terminal: TerminalPayload | InferenceResult, agent_usage: AgentUsage | None) -> None:
+        """Publish job results on this session. Only workspace journals require an acceptance call."""
+        if isinstance(terminal, InferenceResult):
+            await self._send_payload(terminal)
+            return
         result_payload = terminal.result if isinstance(terminal, Succeeded) else None
         if isinstance(result_payload, (InitialTaskResult, ArchiveResult)):
             raise WorkerProtocolError("Historical execution receipts cannot be dispatched")

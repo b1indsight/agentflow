@@ -365,6 +365,53 @@ async def test_retire_before_inference_dispatch_releases_job_without_worker_clea
     ).total_seconds()
 
 
+async def test_inference_heartbeat_and_receipt_share_active_assignment_without_workspace_access(store, server_runtime):
+    from app.communication.dispatch import Dispatcher
+    from app.communication.server_protocol import ProtocolViolation
+
+    callbacks = worker_fixtures.server_callbacks(server_runtime(), "worker-a", "epoch")
+    callbacks.register.inference = inference_models.InferenceCapability(adapter_version="codex/v1")
+    callbacks.session.send = AsyncMock(return_value=True)
+    callbacks._send = AsyncMock(return_value=True)
+    callbacks.bind(Dispatcher())
+    callbacks.routes.freeze()
+    callbacks.on_published()
+    await callbacks.on_opened()
+    job = store.inference.enqueue_inference(request())
+    await callbacks.routes.prepare()
+    entry = callbacks.dispatch.inference
+    beat = wire.heartbeat_message("epoch", job.id, entry.token)
+    assert not store.assignments.heartbeat_assignment(job.id, "worker-a", entry.token, "epoch")
+    with pytest.raises(ProtocolViolation, match="active assignment"):
+        callbacks._validate_control(beat)
+
+    await callbacks.poll()
+    assert not callbacks.matches_current(job.id, entry.token)
+    with pytest.raises(ProtocolViolation, match="active assignment"):
+        callbacks.validate_active(job.id, entry.token)
+    async with callbacks.message_scope(beat) as refresh:
+        assert refresh
+    assert store.jobs.get_job(job.id).lease_expires_at == job.inference.deadline_at
+
+    call = callbacks._send.await_args.args[0]
+    reply = InferenceResult(
+        **common.result_header(call.message_id), method="worker.infer", job_id=job.id,
+        assignment_token=entry.token, failure=inference_models.InferenceFailure(code="invalid_response"),
+    )
+    for stale in (reply.model_copy(update={"assignment_token": "old"}), reply.model_copy(update={"reply_to": "old"})):
+        assert not callbacks.should_refresh_deadline(wire.worker_message(stale, epoch="epoch"))
+        await callbacks.on_result(stale)
+        assert callbacks.dispatch.inference is entry
+        assert store.jobs.get_job(job.id).result_received_at is None
+
+    await callbacks.on_result(reply)
+    assert callbacks.dispatch.inference is None
+    stored = required(store.jobs.get_job(job.id))
+    assert stored.result_received_at is not None and stored.result_applied_at is not None
+    await callbacks.on_result(reply)
+    assert store.jobs.get_job(job.id) == stored
+
+
 async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(store, server_runtime):
     from app.communication.dispatch import Dispatcher
     from tests.worker_fixtures import bind_recovered_job, server_callbacks
@@ -387,7 +434,7 @@ async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(sto
     queued = store.inference.enqueue_inference(request(), flow_id=flow.id)
     await routes.prepare()
     await callbacks.poll()
-    assert callbacks.inference_slot.current is None
+    assert callbacks.dispatch.inference is None
     assert store.jobs.get_job(queued.id).state is JobState.QUEUED
     assert not callbacks._send.await_args_list
 
@@ -404,19 +451,19 @@ async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(sto
     peer.routes.freeze()
     await peer.routes.prepare()
     await peer.poll()
-    assert peer.inference_slot.current.id == queued.id
+    assert peer.dispatch.inference.job_id == queued.id
 
     queued = store.inference.enqueue_inference(request(), flow_id=flow.id)
     other = store.inference.enqueue_inference(request())
     await routes.prepare()
     await callbacks.poll()
-    assert callbacks.inference_slot.current.id == other.id
+    assert callbacks.dispatch.inference.job_id == other.id
     assert callbacks._send.await_args.args[0].job_id == other.id
 
     store.inference.cancel_flow_inference(flow.id)
     await routes.prepare()
     await callbacks.poll()
-    assert callbacks.inference_slot.current.id == other.id
+    assert callbacks.dispatch.inference.job_id == other.id
     assert store.jobs.get_job(queued.id).state is JobState.FAILED
     assert callbacks._send.await_count == 1
     assert len(callbacks.dispatch.entries(flow.id)) == 1
