@@ -217,7 +217,8 @@ class ScriptedSocket(_ScriptedPeer):
         return epoch
     def assignment(self) -> tuple[execution.AssignmentArguments, str]:
         return next((i.arguments, m.connection_epoch) for m in self.messages_sent for i in m.payload
-                    if isinstance(i, execution.ExecuteRequest) and m.connection_epoch is not None)
+                    if isinstance(i, execution.ExecuteRequest) and isinstance(i.arguments, execution.AssignmentArguments)
+                    and m.connection_epoch is not None)
     def stop_epoch(self) -> str:
         return next(m.connection_epoch for m in self.messages_sent if m.connection_epoch
                     and any(isinstance(i, execution.StopExecution) for i in m.payload))

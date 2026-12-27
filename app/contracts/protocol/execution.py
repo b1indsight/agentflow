@@ -11,12 +11,12 @@ from pydantic import Discriminator, Field, Tag, model_validator
 
 from app.contracts.conversation import CODEX_THREAD_ID
 from app.contracts.input_images import InputImage
-from app.contracts.protocol.ask import Receipt, Task
 from app.contracts.protocol.common import (
+    ClaimIdentity,
     ExecutionIdentity,
     MessageId,
     ProtocolModel,
-    StopFence,
+    StopArguments,
     ToolCall,
     ToolResult,
     WirePushCapability,
@@ -27,11 +27,13 @@ from app.contracts.protocol.common import (
 )
 from app.contracts.turn import NotificationBatch, TurnContext
 from app.domain.delivery_models import DeliveryReceipt
+from app.domain.inference_models import InferenceFailure, InferenceOutput, InferenceTask
 from app.domain.jobs import CodingPurpose
 from app.domain.models import (
     CodingBackend,
     CodingOutput,
     Job,
+    JobKind,
     JobState,
     PushCapability,
     VcsKind,
@@ -66,14 +68,33 @@ class PreparationInput(ProtocolModel):
     unavailable_branches: list[str] = Field(default_factory=list, max_length=32, exclude_if=lambda value: not value)
 
 
-class AskTask(Task[PreparationInput]):
-    """Preparation assignment. The worker builds the model input from its local skill snapshot."""
+type AskInput = PreparationInput | InferenceTask
+
+
+class AskTask(ProtocolModel):
+    """Frozen input and optional workspace provenance for every Ask."""
 
     kind: Literal["ask"] = "ask"
+    input: AskInput
     coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
-    flow_id: int = Field(gt=0)
-    attempt_id: int
-    repo: str
+    flow_id: int | None = Field(default=None, gt=0, exclude_if=lambda v: v is None)
+    attempt_id: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    repo: str | None = Field(default=None, exclude_if=lambda v: v is None)
+
+    @classmethod
+    def from_job(cls, job: Job) -> Self:
+        """Load the same immutable payload at scheduling, dispatch and retry."""
+        task = cls.model_validate((job.payload or {}).get("ask"))
+        if job.kind is not JobKind.ASK or job.uses_workspace != isinstance(task.input, PreparationInput):
+            raise ValueError("Ask input does not match its job")
+        return task
+
+    @model_validator(mode="after")
+    def _validate_scope(self) -> Self:
+        bound = isinstance(self.input, PreparationInput)
+        if any((field is not None) != bound for field in (self.flow_id, self.attempt_id, self.repo)):
+            raise ValueError("Ask input and workspace provenance disagree")
+        return self
 
 
 class PreparationOutput(ProtocolModel):
@@ -82,8 +103,14 @@ class PreparationOutput(ProtocolModel):
     session_id: str | None = None
 
 
-class AskResult(Receipt[PreparationOutput]):
+type AskOutput = PreparationOutput | InferenceOutput
+
+
+class AskResult(ProtocolModel):
+    """Typed output of a successful Ask."""
+
     kind: Literal["ask"] = "ask"
+    output: AskOutput
 
 
 class CodingTask(ProtocolModel):
@@ -218,16 +245,16 @@ class Succeeded(ExecutionIdentity):
 
 class Failed(ExecutionIdentity):
     type: Literal["failed"] = "failed"
-    error: str
+    error: str | InferenceFailure
 
 
-class ExecutionStopped(StopFence):
+class ExecutionStopped(StopArguments):
     """Durable evidence of stopped execution, without delivery metadata."""
 
     execution_nonce: str = Field(min_length=1, max_length=128)
 
 
-class MissingExecution(StopFence):
+class MissingExecution(StopArguments):
     """Stop result for an assignment the worker has not received."""
 
     outcome: Literal["not_received"]
@@ -256,24 +283,34 @@ def matches_terminal_digest(message: TerminalPayload | Mapping[str, object], sto
     return terminal_digest(message) == stored
 
 
-class AssignmentArguments(ExecutionIdentity):
-    flow_id: int
-    workspace: str = Field(pattern=r"^[0-9a-f]{32}$")
-    generation: int = Field(strict=True, gt=0)
+class AssignmentArguments(ClaimIdentity):
     task: ExecutionTask
-    secret: WirePushCapability | None = None
     model: str | None = None
     effort: str | None = None
+    flow_id: int | None = None
+    workspace: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
+    generation: int | None = Field(default=None, strict=True, gt=0)
+    secret: WirePushCapability | None = None
+
+    @property
+    def journaled(self) -> bool:
+        return self.task.flow_id is not None
 
     @property
     def binding(self) -> WorkspaceBinding:
         """Project the wire fields onto the same identity used by inventory and recovery."""
+        assert self.workspace is not None and self.generation is not None
+        assert self.flow_id is not None and self.task.repo is not None
         return WorkspaceBinding(
             workspace=self.workspace, repository=self.task.repo, generation=self.generation, flow_id=self.flow_id,
         )
 
     @model_validator(mode="after")
     def _flow_identity(self) -> Self:
+        if any((value is not None) != self.journaled for value in (self.workspace, self.generation)):
+            raise ValueError("assignment requires matching workspace identity")
+        if not self.journaled and self.secret is not None:
+            raise ValueError("push capability requires a workspace")
         if self.task.flow_id != self.flow_id:
             raise ValueError("assignment and task belong to different Flows")
         return self
@@ -289,7 +326,7 @@ class AcceptResultArguments(ExecutionIdentity):
     result_id: MessageId
 
 
-class AcceptStopArguments(StopFence):
+class AcceptStopArguments(StopArguments):
     receipt_id: MessageId
 
 
@@ -303,6 +340,13 @@ class ExecuteRequest(ToolCall):
     method: Literal["worker.execute"]
     arguments: AssignmentArguments
 
+    @model_validator(mode="after")
+    def _request_identity(self) -> Self:
+        task = self.arguments.task
+        if isinstance(task, AskTask) and isinstance(task.input, InferenceTask) and self.message_id != task.input.request_id:
+            raise ValueError("inference request identity mismatch")
+        return self
+
     @classmethod
     def from_job(
         cls, job: Job, task: ExecutionTask, *, secret: PushCapability | None = None,
@@ -313,11 +357,20 @@ class ExecuteRequest(ToolCall):
         if (job.state is not JobState.RUNNING or job.assigned_worker_id is None or token is None
                 or job.workspace is None or job.generation is None):
             raise ValueError("worker.execute requires a claimed job with a workspace")
-        if task.attempt_id != job.attempt_id:
+        if job.uses_workspace != (task.flow_id is not None):
+            raise ValueError("execution resource does not match its claim")
+        if job.uses_workspace and task.attempt_id != job.attempt_id:
             raise ValueError("execution task belongs to a different Attempt")
+        if isinstance(task, AskTask) and task.input != AskTask.from_job(job).input:
+            raise ValueError("Ask input differs from the queued request")
+        if job.budget is not None:
+            if not isinstance(task, AskTask) or job.budget.current_task is None:
+                raise ValueError("Ask requires its authorized input")
+            task = task.model_copy(update={"input": job.budget.current_task, "coding_agent": job.budget.coding_agent})
         arguments = AssignmentArguments(
-            job_id=job.id, flow_id=job.required_flow_id, assignment_token=token,
-            workspace=job.workspace, generation=job.generation, task=task, secret=secret,
+            job_id=job.id, flow_id=job.required_flow_id if job.uses_workspace else None, assignment_token=token,
+            workspace=job.workspace if job.uses_workspace else None,
+            generation=job.generation if job.uses_workspace else None, task=task, secret=secret,
             model=model, effort=effort,
         )
         return cls(**call_header(execution_call_id(job.id, token)), method="worker.execute", arguments=arguments)
@@ -325,7 +378,7 @@ class ExecuteRequest(ToolCall):
 
 class StopExecution(ToolCall):
     method: Literal["worker.stop"]
-    arguments: StopFence
+    arguments: StopArguments
 
 
 class RecoveryRejected(ToolCall):
@@ -384,22 +437,40 @@ class AgentUsage(ProtocolModel):
     tokens: TokenUsage | None = None
 
 
+def requires_journal(terminal: TerminalPayload) -> bool:
+    if isinstance(terminal, Failed):
+        return isinstance(terminal.error, str)
+    return not (isinstance(terminal.result, AskResult) and isinstance(terminal.result.output, InferenceOutput))
+
+
 class ExecuteResult(ToolResult):
     _outcome_spec = ("result", "error", "execution result requires exactly one of result or error")
 
     method: Literal["worker.execute"]
-    job_id: int
-    assignment_token: str
+    job_id: int = Field(strict=True, gt=0)
+    assignment_token: str = Field(strict=True, min_length=1)
     # Display-only metadata stays outside terminal() and its durable digest.
     agent_usage: AgentUsage | None = Field(default=None, exclude_if=lambda v: v is None)
     result: ExecutionResult | None = None
-    error: str | None = None
+    error: str | InferenceFailure | None = None
 
-    def execution(self) -> tuple[int, str]:
+    @property
+    def requires_ack(self) -> bool:
+        return requires_journal(self.terminal())
+
+    @model_validator(mode="after")
+    def _receipt(self) -> Self:
+        if not self.requires_ack and self.agent_usage is not None:
+            raise ValueError("inference has no workspace usage")
+        return self
+
+    def execution(self) -> tuple[int, str] | None:
+        if not self.requires_ack:
+            return None  # Connection-local receipts have no workspace replay authority.
         return self.job_id, self.assignment_token
 
     def terminal(self) -> TerminalPayload:
-        """Project only durable fields; message and invocation metadata never enter the journal."""
+        """Strip transport metadata for both journaled and connection-local executions."""
         if self.result is not None:
             return Succeeded(
                 job_id=self.job_id, assignment_token=self.assignment_token, result=self.result
@@ -420,7 +491,7 @@ class AcceptResultResponse(_ExecutionResult):
 
 class StopAccepted(_ExecutionResult):
     method: Literal["server.accept_stop"]
-    result: StopFence
+    result: StopArguments
 
 
 def execution_call_id(job_id: int, assignment_token: str) -> MessageId:
@@ -442,11 +513,12 @@ def accept_result_id(result_id: MessageId) -> MessageId:
     return _stable_id(["server.accept_result", result_id])
 
 
-def stop_call_id(fence: StopFence) -> MessageId:
+def stop_call_id(fence: StopArguments) -> MessageId:
     """C: the same stop invocation across reconnects."""
-    return _stable_id(
-        ["stop_execution", fence.request_id, fence.flow_id, fence.job_id, fence.assignment_token]
-    )
+    parts: list[str | int] = ["stop_execution", fence.request_id]
+    if fence.flow_id is not None:
+        parts.append(fence.flow_id)
+    return _stable_id([*parts, fence.job_id, fence.assignment_token])
 
 
 def stop_receipt_id(receipt: ExecutionStopped | MissingExecution) -> MessageId:
@@ -457,7 +529,7 @@ def stop_receipt_id(receipt: ExecutionStopped | MissingExecution) -> MessageId:
         [
             "execution_stopped",
             receipt.request_id,
-            receipt.flow_id,
+            receipt.flow_id if receipt.flow_id is not None else "local",
             receipt.job_id,
             receipt.assignment_token,
             receipt.execution_nonce,

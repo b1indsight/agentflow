@@ -15,7 +15,6 @@ from loguru import logger
 from pydantic import ValidationError
 
 from app.contracts.conversation import ConversationFailure
-from app.contracts.protocol.ask import WorkspaceAskOutput
 from app.contracts.protocol.execution import (
     AgentUsage,
     AskResult,
@@ -25,11 +24,13 @@ from app.contracts.protocol.execution import (
     CodingTask,
     ExecutionResult,
     ExecutionTask,
+    PreparationInput,
     PreparationOutput,
     WorkspaceInitResult,
     WorkspaceInitTask,
 )
 from app.domain.ask import AskResponseError
+from app.domain.inference_models import InferenceTask
 from app.domain.models import (
     CodingExecutionContext,
     CodingExecutionResult,
@@ -41,7 +42,7 @@ from app.domain.models import (
     utcnow,
 )
 from app.worker.agents.base import CodingAgent
-from app.worker.execution.ask import ask_output_fields, run_ask
+from app.worker.execution.ask import AskExecutionError, AskRunner
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
 from app.worker.execution.merge_check import JobMergeCheck
 from app.worker.execution.preparation import apply_preparation, preparation_request
@@ -101,20 +102,28 @@ class WorkerExecutor:
 
     def __init__(
         self,
-        code_agent: CodingAgent,
+        code_agent: CodingAgent | None = None,
         *,
-        workspaces: RepositoryWorkspaces,
+        workspaces: RepositoryWorkspaces | None = None,
         skills: SkillService | None = None,
+        asks: AskRunner | None = None,
         allowed_agents: Mapping[str, CodingAgent] | None = None,
         renew: Callable[[AssignmentArguments], Awaitable[PushCapability]] | None = None,
     ) -> None:
         self.code_agent = code_agent
+        self.asks = asks or AskRunner()
         self.allowed_agents = allowed_agents or {}
         self.renew = renew
         self.workspaces = workspaces
-        self.skills = skills or SkillService.for_pool(workspaces)
+        self._skills = skills or (SkillService.for_pool(workspaces) if workspaces else None)
+
+    @property
+    def skills(self) -> SkillService:
+        assert self._skills is not None
+        return self._skills
 
     def _resolve_agent(self, task: AskTask | CodingTask) -> CodingAgent:
+        assert self.code_agent is not None
         if task.coding_agent is None or task.coding_agent == self.code_agent.backend:
             return self.code_agent
         agent = self.allowed_agents.get(task.coding_agent)
@@ -146,6 +155,10 @@ class WorkerExecutor:
             with self._redaction_scope(state):
                 workspace = await self._open_workspace(state, assignment, secret)
                 return WorkspaceInitResult(base_sha=workspace.baseline)
+        if isinstance(task, AskTask) and isinstance(task.input, InferenceTask):
+            return AskResult(output=await self.asks.ask(
+                task.input, coding_agent=task.coding_agent, model=assignment.model, effort=assignment.effort,
+            ))
         agent = self._resolve_agent(task)
         if isinstance(task, AskTask):
             with self._redaction_scope(state):
@@ -179,12 +192,14 @@ class WorkerExecutor:
         task = assignment.task
         if isinstance(task, WorkspaceInitTask):
             capability = await self._credentials(state, secret, task.repo, assignment)
+            assert self.workspaces is not None
             workspace = await self.workspaces.prepare(
                 binding, current_target=lambda: state.workspace_target(assignment),
                 base_branch=task.base_branch, base_sha=task.base_sha, push_token=capability, skills=self.skills,
             )
         else:
             try:
+                assert self.workspaces is not None
                 workspace = self.workspaces.get(binding)
             except WorkspaceOwnershipError as error:
                 # Keep the public failure detail used in retry prompts.
@@ -201,21 +216,28 @@ class WorkerExecutor:
         skills = self.skills.for_workspace(workspace)
         candidates = skills.optional_candidates()
         try:
+            assert isinstance(task.input, PreparationInput)
             request = preparation_request(task.input, candidates)
             if request is None:
                 return AskResult(output=PreparationOutput())
         except ValidationError as exc:
             raise VcsVerificationError("ask", "invalid ask preparation input") from exc
         head_before, jj_before = await head_snapshot(workspace.path)
-        run = await run_ask(
-            agent, request, workspace.path, model=assignment.model, effort=assignment.effort,
-            skill_dirs=self.skills.directories(workspace),
-        )
-        state.record_invocation(AgentInvocationRecord(
-            mode="start", session_id=run.session_id, exit_code=run.exit_code, failure=run.failure_kind,
-        ))
-        if run.exit_code or run.failure_kind:
-            raise VcsVerificationError("ask", run.failure_detail or "ask preparation failed")
+
+        def record(run: CodingExecutionResult) -> None:
+            state.record_invocation(AgentInvocationRecord(
+                mode="start", session_id=run.session_id, exit_code=run.exit_code, failure=run.failure_kind,
+            ))
+
+        try:
+            response = await self.asks.ask(
+                request, agent=agent, cwd=workspace.path, model=assignment.model, effort=assignment.effort,
+                skill_dirs=self.skills.directories(workspace), record=record,
+            )
+        except AskExecutionError as exc:
+            raise VcsVerificationError("ask", exc.run.failure_detail or "ask preparation failed") from exc
+        except ValidationError as exc:
+            raise VcsVerificationError("ask", "invalid ask response JSON") from exc
         await require_idle_repository(workspace.path)
         head_after, jj_after = await head_snapshot(
             workspace.path, check_git=head_before is not None, check_jj=jj_before is not None,
@@ -226,9 +248,6 @@ class WorkerExecutor:
             raise VcsVerificationError("ask", "ask preparation moved jj working copy")
 
         try:
-            response = WorkspaceAskOutput(
-                **ask_output_fields(request, run, agent.adapter_version), session_id=run.session_id,
-            )
             output = response.parse_for(request)
         except (AskResponseError, ValidationError) as exc:
             raise VcsVerificationError("ask", "invalid ask response JSON") from exc

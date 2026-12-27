@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from loguru import logger
 
-from app.contracts.protocol.common import StopFence, result_header
+from app.contracts.protocol.common import StopArguments, result_header
 from app.contracts.protocol.execution import (
     AssignmentArguments,
     CodingTask,
@@ -31,6 +31,7 @@ from app.contracts.protocol.tools import (
     LiveQuery,
 )
 from app.domain.delivery_models import DeliveryReceipt
+from app.domain.inference_models import InferenceError, InferenceFailure
 from app.domain.models import JobState
 from app.worker.agents.process_identity import agent_exited, current_process, process_key
 from app.worker.async_utils import shield_join
@@ -99,7 +100,7 @@ class WorkerExecution:
         self._run: _ActiveRun | None = None
         self._tool_calls: deque[PendingToolCall] = deque()
         self.context = ExecutionContext(state, on_change)
-        self._stop: tuple[StopFence, asyncio.Task[ExecutionStopped | None]] | None = None
+        self._stop: tuple[StopArguments, asyncio.Task[ExecutionStopped | None]] | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
 
     @property
@@ -159,7 +160,7 @@ class WorkerExecution:
         ):
             raise WorkerProtocolError("active assignment is missing or already executing")
         record = self.state.record_started()
-        key = process_key(self.state.worker_root, record.execution_nonce) if record.execution_nonce else None
+        key = process_key(self.state.worker_root, record.execution_nonce) if self.state.journaled and record.execution_nonce else None
         token = current_process.set(key)
         try:
             self._launch(assignment)
@@ -209,19 +210,24 @@ class WorkerExecution:
         if run is None or not run.task.done() or run.cancel_requested:
             return record
         assignment = self.state.assignment
-        if assignment is None or run.task.cancelled():
+        if assignment is None or (run.task.cancelled() and self.state.journaled):
             raise WorkerProtocolError("cannot record an unfinished or missing executor")
         try:
+            if run.task.cancelled() or (not self.state.journaled and run.task.cancelling()):
+                raise InferenceError(InferenceFailure(code="cancelled"))
             outcome: ExecutionResult | Exception = run.task.result()
         except Exception as exc:  # noqa: BLE001
-            logger.bind(
-                event="job_failed",
-                reason_code="execution_failed",
-                job_id=assignment.job_id,
-                flow_id=assignment.flow_id,
-                worker_id=self.worker_id,
-            ).opt(exception=exc).error("")
-            outcome = exc
+            if not self.state.journaled:
+                outcome = exc if isinstance(exc, InferenceError) else InferenceError(InferenceFailure(code="backend_error"))
+            else:
+                logger.bind(
+                    event="job_failed",
+                    reason_code="execution_failed",
+                    job_id=assignment.job_id,
+                    flow_id=assignment.flow_id,
+                    worker_id=self.worker_id,
+                ).opt(exception=exc).error("")
+                outcome = exc
         record = self.state.complete(outcome, record)
         self._retire_execution()
         return record
@@ -333,7 +339,7 @@ class WorkerExecution:
     ) -> DeliveryReceipt:
         """Queue one execution-local call and await its original future across connections."""
         assignment = self.lease()
-        if assignment is None:
+        if assignment is None or assignment.flow_id is None or assignment.task.attempt_id is None:
             raise WorkerProtocolError("Flow tool call has no active assignment")
         future: asyncio.Future[DeliveryReceipt] = asyncio.get_running_loop().create_future()
         request = FlowToolRequest(
@@ -405,17 +411,23 @@ class WorkerExecution:
             if not call.future.done():
                 call.future.set_exception(WorkerProtocolError("assignment was cancelled"))
 
+    def cancel_local(self) -> asyncio.Task[ExecutionResult] | None:
+        """Join connection-local work on disconnect without publishing a terminal."""
+        if self.state.journaled or self.state.assignment is None:
+            return None
+        return self._request_cancel()
+
     def _request_cancel(self) -> asyncio.Task[ExecutionResult] | None:
         run = self._run
         if run is None:
             return None
-        if not run.cancel_requested:
+        if not run.cancel_requested and not run.task.cancelling():
             run.cancel_requested = True
             if not run.task.done():
                 run.task.cancel()
         return run.task
 
-    async def stop(self, request: StopFence) -> ExecutionStopped | None:
+    async def stop(self, request: StopArguments) -> ExecutionStopped | None:
         """Join the owned stop attempt. None leaves the assignment fenced for another probe."""
         record = self.state.load()
         if record is None or (record.job_id, record.flow_id, record.assignment_token) != (
@@ -439,7 +451,7 @@ class WorkerExecution:
             self._stop = request, task
         return await asyncio.shield(self._stop[1])
 
-    async def _stop_execution(self, request: StopFence) -> ExecutionStopped | None:
+    async def _stop_execution(self, request: StopArguments) -> ExecutionStopped | None:
         record = self._collect_finished() or self.state.load()
         assert record is not None
         receipt = record.stopped
@@ -450,6 +462,7 @@ class WorkerExecution:
             if (
                 record.state == "started"
                 and self._run is None
+                and self.state.journaled
                 and not await asyncio.to_thread(agent_exited, self.state.worker_root, nonce)
             ):
                 return None
@@ -479,7 +492,7 @@ class WorkerExecution:
         if not task.cancelled() and task.exception() is not None:
             logger.opt(exception=task.exception()).error("worker stop remains blocked")
 
-    def on_stop_accepted(self, accepted: StopFence, record: ExecutionRecord | None = None) -> None:
+    def on_stop_accepted(self, accepted: StopArguments, record: ExecutionRecord | None = None) -> None:
         """Retire stop state only after the server accepts the durable receipt."""
         self.state.acknowledge_stop(accepted, record)
         self._stop = None

@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 import pytest
 
 from app.contracts.protocol import execution as execution_rpc
-from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.common import StopArguments
 from app.contracts.protocol.tools import FlowToolResponse
 from app.domain.delivery_models import DeliveryReceipt, PreparedDelivery
 from app.domain.models import JobState, VcsKind, WorkspaceBinding
@@ -81,7 +81,7 @@ def test_flow_records_preserve_previous_evidence_and_recover_current(tmp_path: P
     assert journal_json(restarted) == current
     assert journal_json(first) == original
     record = restarted.load()
-    assert record is not None and record.root_identity[0] == str(tmp_path.resolve())
+    assert record is not None and record.root_identity is not None and record.root_identity[0] == str(tmp_path.resolve())
 
 
 @pytest.mark.parametrize("phase", ["received", "started", "terminal", "stopped"])
@@ -276,7 +276,7 @@ async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path
     owner.receive(assignment_args(workspace=slot.workspace, generation=slot.generation))
     owner.start()
     await asyncio.wait_for(entered.wait(), 1)
-    fence = StopFence(request_id="stop", flow_id=3, job_id=5, assignment_token="assignment-1")
+    fence = StopArguments(request_id="stop", flow_id=3, job_id=5, assignment_token="assignment-1")
     competing = assignment_args(
         job_id=6, flow_id=4, assignment_token="assignment-2",
         workspace=slot.workspace, generation=slot.generation + 1,
@@ -302,7 +302,7 @@ async def test_registration_result_is_withheld_during_stop_and_shutdown(tmp_path
         with pytest.raises(WorkerProtocolError, match="conflicts"):
             await owner.stop(fence.model_copy(update={"request_id": "other"}))
         release.set()
-        receipt = await owner.stop(StopFence.model_validate(fence.model_dump()))
+        receipt = await owner.stop(StopArguments.model_validate(fence.model_dump()))
         assert await owner.stop(fence) is receipt
         executor.execute.assert_awaited_once()
         record = state.load()

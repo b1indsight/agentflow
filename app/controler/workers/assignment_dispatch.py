@@ -35,35 +35,39 @@ class AssignmentDispatch:
     completion: WorkerCompletion
 
     def prepare_dispatch(self, entry: Execution) -> ExecuteRequest | None:
-        """Authorize a ready head before rotating its Flow. Return None for a retired claim."""
-        job, inputs = entry.job, entry.inputs
-        assert job is not None and inputs is not None and entry.stop is None
-        if not self.assignments.authorize_dispatch(entry.job_id, self.worker_id, entry.token, self.epoch):
-            if not self.coordinator.claim_retired(job):
+        """Authorize one ready queue head, then construct and mark its request."""
+        assert entry.ready and entry.job is not None
+        job = self.assignments.authorize_dispatch(entry.job_id, self.worker_id, entry.token, self.epoch)
+        if job is None:
+            if not self.coordinator.claim_retired(entry.job):
                 raise ProtocolViolation("assignment changed before dispatch authorization")
             self.dispatch.remove(entry.flow_id, entry)
             return None
 
-        self.dispatch.rotate(entry.flow_id)
+        inputs = entry.inputs
+        assert inputs is not None
         request = ExecuteRequest.from_job(
             job, inputs.task, secret=inputs.secret, model=inputs.model, effort=inputs.effort,
         )
+        entry.job = job
         entry.dispatched()
+        self.dispatch.rotate(entry.flow_id, dispatched=True)
         return request
 
     def started(self, job_id: int, token: str) -> None:
         """Commit the start before notifying Workflow and updating local recovery."""
-        entry = self.dispatch.get(job_id, token)
+        entry = self.dispatch.active(job_id, token)
         if entry is None or not entry.awaiting_start or entry.job is None or entry.stop is not None:
             raise ProtocolViolation("unexpected Started")
-        self.completion.validate_active(job_id, token)
+        if entry.journaled:
+            self.completion.validate_active(job_id, token)
         job = entry.job
-        assert job.attempt_id is not None
         if not self.assignments.start_assignment(job_id, job.attempt_id, self.worker_id, token, self.epoch):
             raise ProtocolViolation("assignment is no longer active")
-        self.coordinator.mark_started(job, self.worker_id)
         entry.started()
-        self.recovery.update(RecoveryUpdate(self.epoch, job_id, token, "started"))
+        if entry.journaled:
+            self.coordinator.mark_started(job, self.worker_id)
+            self.recovery.update(RecoveryUpdate(self.epoch, job_id, token, "started"))
 
     async def rejected(self, entry: Execution) -> StopIntent | tuple[str, ...]:
         """Handle a correlated pre-start rejection, returning a stop to begin or routes to forget."""
@@ -72,12 +76,20 @@ class AssignmentDispatch:
         if stop_for(self.dispatch, job_id) is not None:
             return ()
         if not self.assignments.reject_assignment(job_id, self.worker_id, token, self.epoch):
+            if not entry.journaled:
+                return ()  # A late rejection must never release a replacement assignment.
             for intent in self.stops.pending_for_worker(self.worker_id):
                 if intent.job_id == job_id:
                     return intent
             raise ProtocolViolation("assignment rejection fence expired; recovery required")
 
-        await self.results.apply(job_id)
+        try:
+            await self.results.apply(job_id)
+        except ResultPending:
+            if entry.journaled:
+                raise
+            # No journal acceptance is required. Recovery owns the durable inbox.
+            return self.completion.release_execution(entry)
         current = self.jobs.get_job(job_id)
         if current is None or current.result_applied_at is None or current.state is not JobState.FAILED:
             raise ResultPending("assignment rejection application has not committed")

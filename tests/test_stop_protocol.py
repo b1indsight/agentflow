@@ -14,7 +14,12 @@ from psycopg import sql
 from app.communication.dispatch import Dispatcher
 from app.communication.session import Session
 from app.contracts.protocol import execution as execution_rpc
-from app.contracts.protocol.common import PROTOCOL_VERSION, StopFence, call_header, result_header
+from app.contracts.protocol.common import (
+    PROTOCOL_VERSION,
+    StopArguments,
+    call_header,
+    result_header,
+)
 from app.contracts.protocol.messages import Registered, parse_server_message, parse_worker_message
 from app.contracts.protocol.tools import FlowToolArguments, FlowToolRequest
 from app.contracts.receipts import stop_receipt_digest
@@ -60,7 +65,7 @@ def assignment():
     )
 
 
-def _ack_connection(request: StopFence, *, lost: bool = False, epoch: str = "epoch") -> fakes.ScriptedConnection:
+def _ack_connection(request: StopArguments, *, lost: bool = False, epoch: str = "epoch") -> fakes.ScriptedConnection:
     async def script(conn: fakes.ScriptedConnection):
         yield wire.server_message(
             execution_rpc.StopExecution(**call_header(execution_rpc.stop_call_id(request)), method="worker.stop", arguments=request),
@@ -101,7 +106,7 @@ async def test_stop_kills_owned_process_and_child_then_replays_lost_ack(tmp_path
             while not ready.exists():
                 await asyncio.sleep(0.01)
         client = await worker_fixtures.worker_runtime(worker_token="secret", execution=owner)
-        request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
+        request = StopArguments(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
         with pytest.raises(ConnectionError, match="ack lost"):
             await worker_fixtures.run_worker(client, _ack_connection(request, lost=True))
         assert journal.load().stopped is not None
@@ -148,7 +153,7 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
     owner = WorkerExecution(worker_id="w", executor=executor, state=state)
     owner.receive(assignment())
     owner.start()
-    request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
+    request = StopArguments(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
     client = await worker_fixtures.worker_runtime(execution=owner)
     try:
         await asyncio.wait_for(executor.started.wait(), 1)
@@ -194,7 +199,7 @@ async def test_stop_and_result_acknowledgements_overlap(tmp_path, result_first):
     owner.receive(assignment())
     journal.record_started()
     journal.complete(execution_rpc.CodingResult(session_id="s", last_message="done", exit_code=0))
-    fence = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="cancel")
+    fence = StopArguments(job_id=1, flow_id=1, assignment_token="token", request_id="cancel")
 
     async def script(conn):
         yield wire.registered()
@@ -237,7 +242,7 @@ async def test_result_ack_during_another_jobs_stop_send_preserves_both_routes(tm
         worker_root=runtime.settings.worker_root, connection=connection,
     )
     callbacks = WorkerStateCallbacks(worker_id=runtime.worker_id, runtime=runtime, session=session,
-                                     connection=connection, inference=None, inference_callbacks=Mock(),
+                                     connection=connection, inference=None,
                                      workspace=workspace)
     routes = Dispatcher()
     callbacks.bind(routes)
@@ -265,7 +270,7 @@ async def test_result_ack_during_another_jobs_stop_send_preserves_both_routes(tm
         owner.state.record_started()
         record = owner.state.complete(execution_rpc.CodingResult(session_id=str(job), last_message="done", exit_code=0))
         await callbacks.send_terminal(record.terminal, None)
-        fences[job] = StopFence(job_id=job, flow_id=job, assignment_token=record.assignment_token,
+        fences[job] = StopArguments(job_id=job, flow_id=job, assignment_token=record.assignment_token,
                                 request_id=f"cancel-{job}")
         await routes.route(wire.server_message(execution_rpc.StopExecution(
             **call_header(execution_rpc.stop_call_id(fences[job])), method="worker.stop", arguments=fences[job],
@@ -295,7 +300,7 @@ async def test_missing_journal_answers_stop_without_closing_session(tmp_path):
     client = await worker_fixtures.worker_runtime(execution=WorkerExecution(
         worker_id="w", executor=SimpleNamespace(), state=ExecutionState(tmp_path, 1),
     ))
-    request = StopFence(job_id=473, flow_id=69, assignment_token="legacy", request_id="cancel")
+    request = StopArguments(job_id=473, flow_id=69, assignment_token="legacy", request_id="cancel")
     before = set(tmp_path.iterdir())
     # After a lost reply, a restarted worker can answer the same stop without a saved receipt.
     for runtime in (client, WorkerRuntime(client.settings)):
@@ -318,7 +323,7 @@ async def test_missing_or_unreadable_process_record_keeps_connection_alive(tmp_p
         worker_token="secret",
         execution=WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal),
     )
-    request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
+    request = StopArguments(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
     if unreadable:
         evidence = Mock()
         evidence.get.side_effect = PermissionError
@@ -363,7 +368,7 @@ async def test_stop_probe_failure_retries_while_another_workspace_finishes(tmp_p
     client.executions[work.flow_id] = WorkerExecution(
         worker_id="w", executor=fakes.StubExecutor(), state=other, on_change=client.notify,
     )
-    request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
+    request = StopArguments(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
     from app.worker.transport import state
 
     retrying, resume = asyncio.Event(), asyncio.Event()
@@ -423,7 +428,7 @@ async def test_restarted_worker_confirms_stop_only_after_agent_exit(tmp_path):
     original = WorkerExecution(worker_id="w", executor=fakes.StubExecutor(execute), state=ExecutionState(tmp_path, 1))
     original.receive(assignment())
     original.start()
-    request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
+    request = StopArguments(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
     try:
         pid = await asyncio.wait_for(started, 5)
         journal = ExecutionState(tmp_path, 1)
@@ -476,7 +481,7 @@ async def test_stop_after_restart_with_missing_or_inaccessible_group(tmp_path, m
         worker_token="secret",
         execution=WorkerExecution(worker_id="w", executor=SimpleNamespace(), state=journal),
     )
-    request = StopFence(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
+    request = StopArguments(job_id=1, flow_id=1, assignment_token="token", request_id="stop")
     with pytest.raises(ConnectionError, match="script complete"):
         await worker_fixtures.run_worker(client, _ack_connection(request))
     probe.assert_called_once_with(123, 0)
@@ -798,7 +803,8 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
         if any(isinstance(item, execution_rpc.StopAccepted) for item in message.payload):
             await sock.send_raw(raw)  # Replayed ACKs must be journal-only and idempotent.
         if any(
-            isinstance(item, execution_rpc.ExecuteRequest) and item.arguments.flow_id == flows[1].id
+            isinstance(item, execution_rpc.ExecuteRequest) and isinstance(item.arguments, execution_rpc.AssignmentArguments)
+            and item.arguments.flow_id == flows[1].id
             for item in message.payload
         ):
             successor_dispatched.set()

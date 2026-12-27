@@ -415,16 +415,16 @@ async def test_final_commit_failure_rolls_back_completion_but_keeps_effect_recei
     # Even a failure after setting the result marker must roll back the whole database unit.
     store, github, job, result = scenario
 
-    original = JobStore.complete_persisted_result
+    original = JobStore.complete_locked_result
     before = store.reviews.for_job(job)
 
-    def interrupted_finalization(repository, job_id, state):
-        assert original(repository, job_id, state)
-        assert repository.get_job(job_id).result_applied_at is not None
+    def interrupted_finalization(repository, current, *args, **kwargs):
+        assert original(repository, current, *args, **kwargs)
+        assert repository.get_job(current.id).result_applied_at is not None
         raise RuntimeError("commit interrupted")
 
     with monkeypatch.context() as patch:
-        patch.setattr(JobStore, "complete_persisted_result", interrupted_finalization)
+        patch.setattr(JobStore, "complete_locked_result", interrupted_finalization)
         with pytest.raises(RuntimeError, match="commit interrupted"):
             await apply_result(coordinator(store, github), job, result)
     assert [j.kind for j in store.jobs.list_jobs(job.flow_id)] == [models.JobKind.INITIAL, models.JobKind.ASK, models.JobKind.CODING, models.JobKind.CODING]

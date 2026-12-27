@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 from app.contracts.protocol.execution import (
-    AskResult,
     AskTask,
     CodingTask,
     PreparationInput,
-    Succeeded,
+    PreparationOutput,
     WorkspaceInitTask,
 )
-from app.contracts.receipts import decode_result_inbox
 from app.contracts.turn import NotificationBatch, TurnContext
 from app.controler.workflow.preparation import AttemptTaskUnavailable, PreparationReads
 from app.domain.models import (
@@ -87,13 +85,6 @@ class AttemptService:
         if content is None:
             raise ValueError("missing task content for workspace preparation")
         issue_content = content if flow.issue_number is not None else None
-        self.enqueue_ask(flow, content, initial=initial, need_naming=delivery is None, issue_content=issue_content)
-
-    def enqueue_ask(
-        self, flow: Flow, task_content: str, *, initial: Job, need_naming: bool,
-        issue_content: str | None = None,
-    ) -> Job:
-        """Freeze the read-only Ask preparation job on the initialized workspace."""
         self.check_execution_binding(flow)
         attempt = self._attempts.get_current_attempt(flow)
         inputs = AgentInputStore(self._database)
@@ -102,21 +93,18 @@ class AttemptService:
             attempt_id=attempt.id,
             repo=flow.repo,
             input=PreparationInput(
-                issue_number=flow.issue_number, task_content=task_content,
-                images=inputs.images_for(flow.id, task_content), need_naming=need_naming,
+                issue_number=flow.issue_number, task_content=content,
+                images=inputs.images_for(flow.id, content), need_naming=delivery is None,
             ),
         )
-        details: dict[str, object] = {"ask": task.model_dump(mode="json")}
+        details: dict[str, object] = {}
         if initial.payload and "turn" in initial.payload:
             details["turn"] = initial.payload["turn"]
         if issue_content is not None:
             details["issue_content"] = issue_content
-        ask = self._jobs.enqueue_job(
-            flow, JobKind.ASK, details, source_job_id=initial.id, source_key="ask",
+        self._jobs.enqueue_ask(
+            task, owner=flow, metadata=details, source_job_id=initial.id, source_key="ask",
         )
-        if need_naming:
-            self._flows.set_title_job(flow.id, ask.id)
-        return ask
 
     def retry_ask(
         self, flow: Flow, failed_ask: Job, *, rejected_branch: str | None = None,
@@ -127,16 +115,14 @@ class AttemptService:
         task = self.load_ask_task(failed_ask, flow)
         if (rejected_branch is None and (failed_ask.last_error or "").startswith("Flow branch ")
                 and failed_ask.result_payload is not None and failed_ask.result_digest is not None):
-            terminal = decode_result_inbox(
-                failed_ask.result_payload, job_id=failed_ask.id,
-                assignment_token=failed_ask.assignment_token, result_digest=failed_ask.result_digest,
-            ).terminal
-            if isinstance(terminal, Succeeded) and isinstance(terminal.result, AskResult):
-                rejected_branch = terminal.result.output.branch_slug
+            answer = self._jobs.read_answer(failed_ask)
+            if isinstance(answer, PreparationOutput):
+                rejected_branch = answer.branch_slug
         if rejected_branch is not None:
+            assert isinstance(task.input, PreparationInput)
             unavailable = list(dict.fromkeys([*task.input.unavailable_branches, rejected_branch]))[-32:]
             task = task.model_copy(update={"input": task.input.model_copy(update={"unavailable_branches": unavailable})})
-        details: dict[str, object] = {"ask": task.model_dump(mode="json")}
+        details: dict[str, object] = {}
         if branch_conflict_retries:
             details["branch_conflict_retries"] = branch_conflict_retries
         if failed_ask.payload and "turn" in failed_ask.payload:
@@ -144,19 +130,16 @@ class AttemptService:
         saved_issue = (failed_ask.payload or {}).get("issue_content")
         if isinstance(saved_issue, str):
             details["issue_content"] = saved_issue
-        retry = self._jobs.enqueue_job(
-            flow, JobKind.ASK, details, source_job_id=source_job_id, source_key=source_key,
+        return self._jobs.enqueue_ask(
+            task, owner=flow, metadata=details, source_job_id=source_job_id, source_key=source_key,
         )
-        if task.input.need_naming:
-            self._flows.set_title_job(flow.id, retry.id)
-        return retry
 
     def load_ask_task(self, job: Job, flow: Flow) -> AskTask:
         """Load the queued Ask task and verify its identity against the assigned workspace."""
         frozen = (job.payload or {}).get("ask")
         if frozen is None:
             raise AttemptTaskUnavailable("Ask job has no prepared task")
-        task = AskTask.model_validate(frozen)
+        task = AskTask.from_job(job)
         if task.flow_id != flow.id or task.attempt_id != job.attempt_id or task.repo != flow.repo:
             raise AttemptTaskUnavailable("Ask task no longer matches its workspace")
         return task

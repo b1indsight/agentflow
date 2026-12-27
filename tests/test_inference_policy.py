@@ -13,15 +13,17 @@ DEADLINE = NOW + timedelta(seconds=60)
 TASK = inference_models.InferenceTask(request_id="a" * 32, messages=[inference_models.InferenceMessage(role="user", content="hi")])
 
 
-def call(**changes) -> inference_models.InferenceJob:
-    return inference_models.InferenceJob(task=TASK, deadline_at=DEADLINE, **changes)
+def call(**changes) -> inference_models.ExecutionBudget:
+    return inference_models.ExecutionBudget(logical_call_id=TASK.request_id, **changes)
 
 
 def job(*, state=models.JobState.RUNNING, attempt=1, worker="w1", flow_id=None, **changes) -> models.Job:
     inference = changes.pop("inference", None) or call()
     return models.Job(
-        id=7, flow_id=flow_id, attempt_id=inference.source_attempt_id, kind=models.JobKind.INFERENCE, state=state, attempt=attempt,
-        assigned_worker_id=worker if state is models.JobState.RUNNING else None, inference=inference,
+        id=7, flow_id=flow_id, attempt_id=inference.source_attempt_id, kind=models.JobKind.ASK, state=state, attempt=attempt,
+        lease_expires_at=DEADLINE if state is models.JobState.RUNNING else None,
+        dispatch_authorized_at=NOW if state is models.JobState.RUNNING else None,
+        assigned_worker_id=worker if state is models.JobState.RUNNING else None, budget=inference, payload={"ask": {"kind": "ask", "input": TASK.model_dump(mode="json")}},
         created_at=NOW - timedelta(seconds=2), **changes,
     )
 
@@ -35,75 +37,25 @@ def worker(worker_id: str, **capability) -> models.WorkerRecord:
 
 
 def settle(current: models.Job, failure: inference_models.InferenceFailure | None, *, cancellation=None, now=NOW):
-    return inference_policy.decide_inference_settlement(current, failure, cancellation=cancellation, now=now)
+    return inference_policy.decide_settlement(current, failure, cancellation=cancellation, now=now)
 
 
 def test_success_finishes_without_touching_the_call():
     current = job()
     settled = settle(current, None)
-    assert (settled.state, settled.failure, settled.call) == (models.JobState.DONE, None, current.inference)
+    assert (settled.state, settled.failure, settled.budget) == (models.JobState.DONE, None, current.budget)
 
 
-@pytest.mark.parametrize(("attempt", "state", "reason"), [
-    (1, models.JobState.QUEUED, None),
-    (2, models.JobState.QUEUED, None),
-    (3, models.JobState.FAILED, "max_attempts"),
+@pytest.mark.parametrize("code", [
+    "rate_limited", "backend_unavailable", "busy", "connection_closed", "rpc_timeout", "invalid_response",
 ])
-def test_recoverable_failure_retries_until_the_third_attempt(attempt, state, reason):
-    settled = settle(job(attempt=attempt), inference_models.InferenceFailure(code="rate_limited"))
-
-    assert settled.state is state
-    assert settled.call.failures == [inference_models.InferenceFailure(code="rate_limited")]
-    assert settled.call.avoid_workers == {"w1"} and settled.call.excluded_workers == frozenset()
-    if state is models.JobState.QUEUED:
-        # Backoff grows with the attempt that just failed.
-        assert settled.call.next_attempt_at == NOW + timedelta(seconds=0.25 * attempt)
-        assert settled.call.summary is None
-    else:
-        summary = settled.call.summary
-        assert settled.call.next_attempt_at is None
-        assert (summary.stop_reason, summary.attempts, summary.last_failure_code) == (reason, 3, "rate_limited")
-        assert (summary.logical_call_id, summary.last_worker_id) == (TASK.request_id, "w1")
-        assert (summary.finished_at, summary.elapsed_ms) == (NOW, 2000)
-
-
-def test_non_retryable_failure_ends_the_call_on_its_first_attempt():
-    settled = settle(job(), inference_models.InferenceFailure(code="authentication"))
-
+def test_model_failure_is_terminal_even_when_provider_suggests_retry(code):
+    failure = inference_models.InferenceFailure(code=code, retry_after_seconds=30)
+    settled = settle(job(), failure)
     assert settled.state is models.JobState.FAILED
-    assert settled.call.summary.stop_reason == "non_retryable"
-    assert settled.call.avoid_workers == {"w1"}
-
-
-@pytest.mark.parametrize(("code", "excluded"), [
-    ("busy", True), ("connection_closed", True), ("rpc_timeout", True),
-    # Confirmed cleanup: the worker may be tried again when nobody else is ready.
-    ("execution_timeout", False), ("backend_unavailable", False),
-])
-def test_only_unknown_outcomes_exclude_the_worker(code, excluded):
-    settled = settle(job(), inference_models.InferenceFailure(code=code))
-
-    assert settled.state is models.JobState.QUEUED
-    assert settled.call.avoid_workers == {"w1"}
-    assert settled.call.excluded_workers == ({"w1"} if excluded else frozenset())
-    # Only provider pressure waits before the next attempt.
-    wait = 0.25 if code == "backend_unavailable" else 0
-    assert settled.call.next_attempt_at == NOW + timedelta(seconds=wait)
-
-
-def test_retry_after_beyond_the_deadline_ends_the_call_instead_of_waiting():
-    # Larger than datetime can represent: must be compared before building a timestamp.
-    settled = settle(job(), inference_models.InferenceFailure(code="rate_limited", retry_after_seconds=1e300))
-
-    assert settled.state is models.JobState.FAILED
-    assert settled.call.summary.stop_reason == "deadline"
-
-
-def test_retry_after_within_the_budget_is_honored():
-    settled = settle(job(), inference_models.InferenceFailure(code="rate_limited", retry_after_seconds=30))
-
-    assert settled.state is models.JobState.QUEUED
-    assert settled.call.next_attempt_at == NOW + timedelta(seconds=30)
+    assert settled.budget.failures == [failure]
+    assert settled.budget.summary.attempts == settled.budget.summary.max_attempts == 1
+    assert settled.budget.summary.stop_reason == "non_retryable"
 
 
 def test_cancellation_overrides_a_successful_result():
@@ -111,16 +63,16 @@ def test_cancellation_overrides_a_successful_result():
     settled = settle(job(), None, cancellation=cancelled)
 
     assert (settled.state, settled.failure) == (models.JobState.FAILED, cancelled)
-    assert settled.call.cancel_failure == cancelled
-    assert settled.call.summary.stop_reason == "non_retryable"
+    assert settled.budget.cancel_failure == cancelled
+    assert settled.budget.summary.stop_reason == "non_retryable"
 
 
-def test_expired_deadline_stops_retries_that_the_budget_would_allow():
+def test_lease_expiry_overrides_provider_failure():
     timeout = inference_models.InferenceFailure(code="execution_timeout")
     settled = settle(job(attempt=1), inference_models.InferenceFailure(code="rate_limited"), cancellation=timeout)
 
     assert settled.state is models.JobState.FAILED
-    assert (settled.call.summary.stop_reason, settled.call.summary.last_failure_code) == (
+    assert (settled.budget.summary.stop_reason, settled.budget.summary.last_failure_code) == (
         "deadline", "execution_timeout")
 
 
@@ -130,8 +82,8 @@ def test_queued_call_settles_without_recording_an_attempt_failure():
     settled = settle(queued, None, cancellation=inference_models.InferenceFailure(code="execution_timeout"))
 
     assert settled.state is models.JobState.FAILED
-    assert settled.call.failures == [] and settled.call.avoid_workers == frozenset()
-    assert (settled.call.summary.attempts, settled.call.summary.last_worker_id) == (0, None)
+    assert settled.budget.failures == []
+    assert (settled.budget.summary.attempts, settled.budget.summary.last_worker_id) == (0, None)
 
 
 def flow(**changes) -> models.Flow:
@@ -204,28 +156,20 @@ def test_answer_received_on_time_survives_application_after_the_deadline():
     assert cancellation(late, now=DEADLINE + timedelta(hours=1)) == inference_models.InferenceFailure(code="execution_timeout")
 
 
-def test_attempt_waits_for_backoff_then_gets_only_the_remaining_budget():
-    backing_off = call(next_attempt_at=NOW + timedelta(seconds=1))
-
-    assert inference_policy.plan_inference_attempt(backing_off, request_id="b" * 32, now=NOW) is None
-    task = inference_policy.plan_inference_attempt(backing_off, request_id="b" * 32, now=NOW + timedelta(seconds=1))
-    assert (task.request_id, task.timeout_seconds, task.messages) == ("b" * 32, 59, TASK.messages)
-    assert inference_policy.plan_inference_attempt(call(), request_id="b" * 32, now=DEADLINE) == inference_models.InferenceFailure(
-        code="execution_timeout")
+def test_queue_wait_does_not_expire_the_call():
+    assert cancellation(job(state=models.JobState.QUEUED), now=DEADLINE) is None
 
 
-def test_worker_choice_excludes_then_avoids_then_prefers_local():
+def test_worker_choice_prefers_supported_local():
     remote, other, local = worker("w1"), worker("w2"), worker(inference_models.LOCAL_BUB_WORKER_ID)
 
-    def chosen(current, available):
-        return getattr(inference_policy.choose_inference_worker(current, TASK, available), "worker_id", None)
+    def chosen(available):
+        from app.domain.scheduling.policy import select_slot
+        winner = select_slot((w, inference_policy.capability_rank(TASK, w)) for w in available)
+        return getattr(winner, "worker_id", None)
 
     # Fair base order decides between equals; the local worker jumps that order.
-    assert chosen(call(), [remote, other]) == "w1"
-    assert chosen(call(), [remote, other, local]) == inference_models.LOCAL_BUB_WORKER_ID
-    # A worker that failed this call yields to any other ready worker, local or not.
-    assert chosen(call(avoid_workers={inference_models.LOCAL_BUB_WORKER_ID}), [local, other]) == "w2"
-    assert chosen(call(avoid_workers={"w1"}), [remote]) == "w1"
-    # Unknown outcomes and unsupported requests never qualify.
-    assert chosen(call(excluded_workers={"w1"}), [remote]) is None
-    assert chosen(call(), [worker("w1", formats={"json"}), other]) == "w2"
+    assert chosen([remote, other]) == "w1"
+    assert chosen([remote, other, local]) == inference_models.LOCAL_BUB_WORKER_ID
+    # Unsupported requests never qualify.
+    assert chosen([worker("w1", formats={"json"}), other]) == "w2"

@@ -22,7 +22,7 @@
 | Session | 接收期限和连接等待。 | ServerCallbacks 根据在途工作启停计时，并在接受有效消息后报告活动。 |
 | JobCoordinator | 按 worker 和连接代次管理已领取的普通 Job，初始化正文、配置和凭据，并为未发分配续租。 | 初始化成功后把 Job 和执行参数放进该 Flow 的 DispatchQueue。[_initialize_and_enqueue](../../app/controler/workflow/coordinator.py) |
 | WorkspaceProvisioning | 查询目录需求，维护各仓库的在途请求、超时和重试时间，处理增配回复。 | poll 在每轮普通执行派发后检查增配。worker 上报实际库存时仍由注册和库存入口处理。[工作区增配](../../app/controler/workers/provisioning.py) |
-| WorkerInferenceSlot | 独立推理槽的当前 Job、取消状态、请求和结果。 | 推理槽在 before_wait 检查结果和取消。轮到派发时只领取 Flow 可运行的请求，登记队首后立即发送。[推理槽](../../app/controler/workers/inference.py) |
+| DispatchQueue.inference | 当前推理 Job 的执行条目和取消状态。 | [ServerCallbacks](../../app/controler/workers/callbacks.py) 检查取消状态，推理和工作区 Job 共用[派发](../../app/controler/workers/assignment_dispatch.py)和[回执处理](../../app/controler/workers/completion.py)。 |
 | PushCredentialRenewals | 正在签发的凭据请求、签发结果，以及写出凭据时的归属复核。 | 由 ServerFlowCallbacks 持有，随 Flow 路由绑定请求和 before_wait；读取本连接当前分配与停止状态。断开时取消并等待签发任务。[凭据续签](../../app/controler/workers/credentials.py) |
 
 Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCallbacks 处理，skills 配置由 WorkerSkillSync 准备后排入连接队列。上述处理器都使用当前连接的身份；需要跨重连保留的分配、结果和停止记录由存储层维护。[连接组装](../../app/controler/runtime.py#L149)
@@ -46,7 +46,7 @@ Flow 工具请求由 ServerFlowCallbacks 处理，文件请求由 ServerFileCall
 3. **接收执行进度。** worker 发 server.execution_started，回调核对 Job 和 token，调用 AssignmentStore 写启动记录，清除等待启动标记。心跳走续租路径。执行中的 Flow 工具请求由 Dispatcher 直接交给 Flow 子回调；文件登记由 Runtime 同时挂载的 ServerFileCallbacks 处理。[启动](../../app/controler/workers/callbacks.py) · [心跳](../../app/controler/workers/callbacks.py) · [同连接的文件回调](../../app/controler/runtime.py#L163)
 4. **保存结果并确认。** worker.execute 的终态回复进入 on_result，先持久化，再调用 ResultApplication.apply。worker 随后的 server.accept_result 进入 on_accept_result；接受完成后移除匹配的执行条目并唤醒调度。业务回执和 Session 的传输 ACK 各自有独立的处理点。[终态处理](../../app/controler/workers/callbacks.py) · [结果确认](../../app/controler/workers/callbacks.py)
 
-另外几条路径与普通执行共享同一连接：停止通过 worker.stop、StopResult、server.accept_stop 完成；重连按数据库和 worker journal 决定恢复、重放或拒绝；WorkerInferenceSlot 收发 worker.infer 和取消消息。poll 还负责发送连接队列里的消息、调用 WorkspaceProvisioning 检查容量需求。Flow 可在 worker 离线时归档；归档事务将目标 worker、Flow、Attempt 和会话 ID 存成 session_archive Job；迟到的会话 ID 也走同一入队入口。Job 到达该 Flow 的队首后发出 worker.flow_archived，收到回执后写入 done 或 failed。worker 自行识别会话类型，只有 Amp 会话才由 [Amp 后端](../../app/worker/amp/archive.py) 在后台隐藏 thread，Flow 归档无需等待 CLI 结果。skills 消息的生成归 [WorkerSkillSync](../../app/controler/workers/skills.py) 管理。这些都是讨论职责范围时需要算入的实际交互。[停止](../../app/controler/workers/callbacks.py) · [重连](../../app/controler/workers/callbacks.py) · [推理](../../app/controler/workers/inference.py) · [连接维护](../../app/controler/workers/callbacks.py)
+另外几条路径与普通执行共享同一连接：停止通过 worker.stop、StopResult、server.accept_stop 完成；重连按数据库和 worker journal 决定恢复、重放或拒绝；ServerCallbacks 派发 worker.infer 并处理取消消息。poll 还负责发送连接队列里的消息、调用 WorkspaceProvisioning 检查容量需求。Flow 可在 worker 离线时归档；归档事务将目标 worker、Flow、Attempt 和会话 ID 存成 session_archive Job；迟到的会话 ID 也走同一入队入口。Job 到达该 Flow 的队首后发出 worker.flow_archived，收到回执后写入 done 或 failed。worker 自行识别会话类型，只有 Amp 会话才由 [Amp 后端](../../app/worker/amp/archive.py) 在后台隐藏 thread，Flow 归档无需等待 CLI 结果。skills 消息的生成归 [WorkerSkillSync](../../app/controler/workers/skills.py) 管理。这些都是讨论职责范围时需要算入的实际交互。[停止](../../app/controler/workers/callbacks.py) · [重连](../../app/controler/workers/callbacks.py) · [推理回执](../../app/controler/workers/completion.py) · [连接维护](../../app/controler/workers/callbacks.py)
 
 ## 派发顺序、心跳和错误入口
 

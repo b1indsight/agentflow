@@ -27,7 +27,7 @@ from tests.test_coordinator import claim_coding
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_vcs import _git
-from tests.worker_fixtures import StubInference, call_mcp
+from tests.worker_fixtures import StubInference, call_mcp, stub_standalone_ask
 from tests.workspace_fixtures import register_worker
 
 
@@ -52,7 +52,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
 
     monkeypatch.setattr(agent, "start", expose)
     requirements = "Export UTF-8 CSV with column headers."
-    monkeypatch.setattr(worker, "infer", StubInference(text=requirements).infer)
+    stub_standalone_ask(monkeypatch, worker, StubInference(text=requirements).infer)
     transcript = rollout(tmp_path / "codex", [
         message("user", "Export CSV and JSON."),
         {"type": "response_item", "payload": {"type": "function_call", "call_id": "c1",
@@ -97,7 +97,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         assert matches["state"] == "ambiguous"
         assert ConsoleStore(store.database).detail(source.id).child_flow_ids == []
         assert [c["excerpt"] for c in matches["candidates"]] == ["Export CSV and JSON.", requirements]
-        assert not store.database.exists("SELECT 1 FROM jobs WHERE kind='inference'")
+        assert not store.database.exists("SELECT 1 FROM jobs WHERE kind='ask' AND budget IS NOT NULL")
 
         baseline = await vcs_stdout("workspace", "git", "rev-parse", "HEAD", cwd=original)
         initial = store.jobs.latest_initial(source.required_attempt_id)
@@ -142,10 +142,11 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
             patch.setattr(worker.workspaces, "get", only_new_workspace)
             completed = await asyncio.wait_for(fork(through_item_id=cutoff, notify=["user:alice"]), 10)
         assert set(completed) == {"flow_id"}
-        [row] = store.database.all("SELECT id FROM jobs WHERE kind='inference'")
+        [row] = store.database.all("SELECT id FROM jobs WHERE kind='ask' AND budget IS NOT NULL")
         summary = store.jobs.get_job(row["id"])
         assert summary.state is JobState.DONE
-        task = summary.inference.task
+        from app.contracts.protocol.execution import AskTask
+        task = AskTask.from_job(summary).input
         history = ET.fromstring(task.messages[-1].content)
         assert [node.text for node in history] == ["Export CSV and JSON.", None, None, "Use UTF-8?", requirements]
         assert history[2].tag == "masked" and history[2].attrib == {"type": "system"}
@@ -184,7 +185,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
             return await StubInference(text=requirements).infer(task, **kwargs)
 
         with monkeypatch.context() as patch:
-            patch.setattr(worker, "infer", fill_during_summary)
+            stub_standalone_ask(patch, worker, fill_during_summary)
             await asyncio.wait_for(fork(through="UTF-8 CSV", error="flow_quota_exceeded"), 10)
         assert store.flows.quota() == (2, 2)
         assert store.flows.get_flow(created.id).child_flow_ids == [created.id]
@@ -201,7 +202,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         assert len(store.database.all("SELECT id FROM flows")) == 2
 
         # Summary failures reach the original call and never create a Flow.
-        monkeypatch.setattr(worker, "infer", StubInference(text=" ").infer)
+        stub_standalone_ask(monkeypatch, worker, StubInference(text=" ").infer)
         await asyncio.wait_for(fork(error="invalid_response"), 10)
         assert len(store.database.all("SELECT id FROM flows")) == 2
 
@@ -214,7 +215,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
             service.cancel(source)
             return await StubInference(text=requirements).infer(task, **kwargs)
 
-        monkeypatch.setattr(worker, "infer", archive_source)
+        stub_standalone_ask(monkeypatch, worker, archive_source)
         await asyncio.wait_for(fork(through="UTF-8 CSV", error="fork_source_unavailable"), 10)
         assert len(store.database.all("SELECT id FROM flows")) == 2
         assert store.flows.get_flow(source.id).child_flow_ids == [created.id]

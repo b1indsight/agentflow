@@ -40,7 +40,7 @@
 ## 已解除的历史回引与循环
 
 - **GitHub 资源与领域层**：`PushCapability` 与 `ProjectStatus` 归入 `app/github`（`domain.models` 保留 `PushCapability` 领域重导出），`review_threads.py` 并入 `threads.py`，消除了 `domain ↔ github` 双向包依赖以及 `review_threads ↔ threads` 模块循环。
-- **本地推理与工作端**：原 `app/inference/` 拆解并归位：`transport.py` 移入 `app/worker/transport/inference.py`，`local.py` 移入 `app/worker/local_inference.py`，消除了 `inference ↔ worker` 双向依赖。
+- **本地推理与工作端**：原 `app/inference/` 拆解并归位：`transport.py` 移入 `app/worker/transport/state.py`，`local.py` 移入 `app/worker/local_inference.py`，消除了 `inference ↔ worker` 双向依赖。
 - **消息与文件边界**：编码后端和历史工具直接使用 `contracts.turn_content` 的 CDATA 操作。工作区包不依赖编码模板。文件传输、历史附件和产物清理共用 `workspace.filesystem.open_directory`。
 - **Worker 后端依赖**由[边界测试](../../tests/test_boundaries.py)约束。`transport` 通过 Runtime 调用 Agent，`agents` 不导入 `app.communication` 或 `anyio`。共享历史代码用 [AmpAttachmentURL](../../app/worker/agents/history_file.py) 校验附件，下载能力留在 Amp。单独导入 Codex 不加载 Amp 或 `ijson`，只有大记录恢复需要流式解析器。
 - **工作端内部回引**：提取 `app/worker/errors.py` 并拆分 `workspace/` 与 `agents/`，将 `history_links.py` 移出 `state/`、将 `mcp.py` 移入 `execution/`，消除了 `credentials → inventory → vcs → credentials` 三模块运行时循环及 4 对子包双向依赖；第二轮单元 2 进一步将 `workspace/vcs.py` 单向拆分为 `vcs_cmd.py` → `checkout.py` / `vcs.py`（消除 8 处跨模块私有导入与 `merge_conflict`/`workspace_diff` 孤立裸仓配置漂移），并将 `write_images()` 从 `workspace/credentials.py` 迁入 `agents/base.py`，由[边界测试](../../tests/test_boundaries.py)禁止 `worker/workspace` 导入 `app.contracts.input_images`。

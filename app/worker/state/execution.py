@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from pydantic import SecretStr
 
-from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.common import StopArguments
 from app.contracts.protocol.execution import (
     AssignmentArguments,
     ExecutionResult,
@@ -20,6 +20,7 @@ from app.contracts.protocol.execution import (
     WorkspaceInitTask,
     terminal_digest,
 )
+from app.domain.inference_models import InferenceError
 from app.domain.models import JobState, VcsKind, WorkspaceBinding
 from app.worker.state.database import (
     ExecutionStateError,
@@ -41,15 +42,26 @@ class ExecutionState:
     The runtime holds the worker-root lock across recovery and execution.
     """
 
-    def __init__(self, worker_root: Path, flow_id: int) -> None:
-        if type(flow_id) is not int or flow_id <= 0:
+    def __init__(self, worker_root: Path, flow_id: int | None) -> None:
+        if flow_id is not None and (type(flow_id) is not int or flow_id <= 0):
             raise ValueError("journal Flow must be a positive integer")
         self.worker_root = worker_root
         self._opened_root: tuple[str, int, int] | None = None
-        self.flow_id = flow_id
+        self._flow_id = flow_id
+        self._memory: ExecutionRecord | None = None
         self.assignment: AssignmentArguments | None = None
         # Any issued token may be echoed much later in the agent's terminal output.
         self.push_tokens: set[SecretStr] = set()
+
+    @property
+    def journaled(self) -> bool:
+        return self._flow_id is not None
+
+    @property
+    def flow_id(self) -> int:
+        if self._flow_id is None:
+            raise ExecutionStateError("connection-local execution has no journal")
+        return self._flow_id
 
     def coding_vcs(self, attempt_id: int) -> VcsKind | None:
         with transaction(self.worker_root) as db:
@@ -64,9 +76,12 @@ class ExecutionState:
     def scan(cls, root: Path) -> list[int]:
         """Load live journal owners. Old archive records remain available by Flow ID."""
         with transaction(root) as db:
-            return [read_execution(row).flow_id for row in db.execute(
-                "SELECT * FROM executions WHERE archive_task IS NULL ORDER BY flow_id"
-            )]
+            owners = []
+            for row in db.execute("SELECT * FROM executions WHERE archive_task IS NULL ORDER BY flow_id"):
+                owner = read_execution(row).flow_id
+                assert owner is not None
+                owners.append(owner)
+            return owners
 
     @classmethod
     def flow_for_job(cls, root: Path, job_id: int) -> int | None:
@@ -177,7 +192,7 @@ class ExecutionState:
             terminal: TerminalPayload = Failed(
                 job_id=assignment.job_id,
                 assignment_token=assignment.assignment_token,
-                error=str(outcome),
+                error=outcome.failure if isinstance(outcome, InferenceError) and not self.journaled else str(outcome),
             )
         else:
             terminal = Succeeded(
@@ -197,6 +212,8 @@ class ExecutionState:
         return record
 
     def load(self) -> ExecutionRecord | None:
+        if not self.journaled:
+            return self._memory
         self._root_identity()
         with transaction(self.worker_root) as db:
             return load_execution(db, self.flow_id)
@@ -204,6 +221,10 @@ class ExecutionState:
     @contextmanager
     def _edit(self, snapshot: ExecutionRecord | None = None) -> Iterator[ExecutionRecord]:
         """Validate and update the current evidence under the same SQLite write lock."""
+        if not self.journaled:
+            assert self._memory is not None
+            yield self._memory
+            return
         self._root_identity()
         with transaction(self.worker_root, write=True) as db:
             current = load_execution(db, self.flow_id, snapshot)
@@ -216,6 +237,14 @@ class ExecutionState:
     def record_received(
         self, assignment: AssignmentArguments, previous: ExecutionRecord | None = None,
     ) -> ExecutionRecord:
+        if assignment.journaled != self.journaled:
+            raise ExecutionStateError("assignment scope mismatch")
+        if not self.journaled:
+            # The connection owns this record. It never enters SQLite or recovery.
+            self._memory = ExecutionRecord(job_id=assignment.job_id, flow_id=None, execution_nonce=uuid4().hex,
+                assignment_token=assignment.assignment_token, state="received", root_identity=None)
+            self.assignment = assignment
+            return self._memory
         if assignment.flow_id != self.flow_id:
             raise ExecutionStateError("assignment does not match this Flow journal")
         self._root_identity()
@@ -254,7 +283,7 @@ class ExecutionState:
             raise ExecutionStateError("assignment target differs from original workspace")
         return ExecutionRecord(
             job_id=assignment.job_id,
-            flow_id=assignment.flow_id,
+            flow_id=self.flow_id,
             assignment_token=assignment.assignment_token,
             state="received",
             execution_nonce=uuid4().hex,
@@ -277,7 +306,7 @@ class ExecutionState:
             record.acknowledged = False
         self.push_tokens.clear()
 
-    def acknowledge_stop(self, accepted: StopFence, record: ExecutionRecord | None = None) -> None:
+    def acknowledge_stop(self, accepted: StopArguments, record: ExecutionRecord | None = None) -> None:
         with self._edit(record) as current:
             if current.stopped is None or (
                 current.stopped.request_id,

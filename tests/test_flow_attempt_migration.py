@@ -26,6 +26,8 @@ def legacy(postgresql_url):
             DROP TABLE flowtool_schema_version;
             ALTER TABLE flows DROP history_only;
             DROP TRIGGER preserve_job_owner ON jobs;
+            ALTER TABLE jobs DROP CONSTRAINT ck_jobs_kind_fields;
+            DROP INDEX ux_jobs_ask_request;
             DROP TRIGGER require_selected_attempt ON flows;
             ALTER TABLE flows ADD current_round_no integer NOT NULL DEFAULT 1;
             ALTER TABLE attempts ADD round_no integer NOT NULL DEFAULT 1;
@@ -147,6 +149,7 @@ def test_upgrade_preserves_archived_history(legacy):
             (r["key"], r["attempt_id"], r["parent_key"])
             for r in c.execute("SELECT * FROM console_activity WHERE flow_id=7 ORDER BY version")
         ] == [("archive", 42, None), ("reopen", second["id"], None), ("shared", None, "archive")]
+        assert c.execute("SELECT kind FROM jobs WHERE budget IS NOT NULL").fetchone()["kind"] == "ask"
         assert [r["attempt_id"] for r in c.execute("SELECT attempt_id FROM jobs ORDER BY id")] == [
             None,
             42,

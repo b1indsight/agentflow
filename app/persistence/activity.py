@@ -532,7 +532,7 @@ def _notice(row: Row) -> InferenceNotice:
     if historical:
         condition = "该批次已继续处理、结束或被取代；这是一条历史通知，不会因此重新推理。"
     elif row["batch_state"] == "ready":
-        condition = "批次仍待推理；后续扫描可在有可用推理后端时继续尝试。"
+        condition = "批次等待处理已保存的推理结果，同一评审上下文不会自动重试。"
     else:
         condition = "批次正在等待新的有效 PR 反馈等现有触发；仅修复配置或刷新页面不会重新推理。"
     return InferenceNotice(
@@ -556,9 +556,9 @@ class InferenceNoticeStore(Repository):
             attempt_id = tx.scalar(
                 "SELECT j.attempt_id FROM jobs j JOIN review_batches b ON b.id=%s AND b.flow_id=j.flow_id"
                 " AND b.attempt_id=j.attempt_id"
-                " WHERE j.flow_id=%s AND j.kind='inference'"
-                " AND j.inference->'task'->>'request_id'=%s"
-                " AND (j.inference->>'batch_id')::bigint=b.id",
+                " WHERE j.flow_id=%s AND j.budget IS NOT NULL"
+                " AND j.budget->>'logical_call_id'=%s"
+                " AND (j.budget->>'batch_id')::bigint=b.id",
                 (batch_id, flow_id, summary.logical_call_id),
             )
             if attempt_id is None:

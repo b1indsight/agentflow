@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from pydantic import BaseModel
 
-from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.common import StopArguments
 from app.contracts.protocol.execution import ExecutionStopped, MissingExecution
 from app.contracts.receipts import matches_stop_receipt, stop_receipt_digest
 from app.domain.models import DeliveryState, FlowState
@@ -37,8 +37,8 @@ class StopIntent(BaseModel):
     confirmed_at: datetime | None
     receipt_digest: str | None
 
-    def fence(self) -> StopFence:
-        return StopFence(
+    def fence(self) -> StopArguments:
+        return StopArguments(
             request_id=self.request_id,
             flow_id=self.flow_id,
             job_id=self.job_id,
@@ -57,7 +57,7 @@ class StopStore(Repository):
             job = conn.execute(
                 "SELECT id,assignment_token FROM jobs WHERE flow_id=%s AND assigned_worker_id=%s"
                 " AND workspace=%s AND generation=%s"
-                " AND kind<>'inference'"
+                " AND budget IS NULL"
                 " AND (started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)"
                 " AND (started_at IS NOT NULL OR result_payload->>'source' IS DISTINCT FROM 'control')"
                 " AND assignment_token IS NOT NULL"
@@ -97,6 +97,8 @@ class StopStore(Repository):
 
     def confirm(self, worker_id: str, receipt: ExecutionStopped | MissingExecution, connection_epoch: str) -> bool:
         """Record writer exit immediately; confirm business completion only after effects settle."""
+        if receipt.flow_id is None:
+            return False
         with self._db.transaction() as tx:
             flow = tx.lock_workflow(receipt.flow_id)
             if flow is None:

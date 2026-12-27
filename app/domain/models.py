@@ -35,7 +35,11 @@ from app.domain.attempts import (  # noqa: F401 -- public model imports
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.identity import IdentityRef
-from app.domain.inference_models import FailureCode, InferenceCapability, InferenceJob
+from app.domain.inference_models import (
+    ExecutionBudget,
+    FailureCode,
+    InferenceCapability,
+)
 from app.domain.jobs import CodingPurpose, JobKind, JobState
 from app.github.apps import PushCapability
 
@@ -229,7 +233,8 @@ class Job(BaseModel):
     attempt_id: int | None = Field(frozen=True)
     kind: JobKind
     state: JobState
-    inference: InferenceJob | None = None
+    budget: ExecutionBudget | None = None
+    failure_consumed: bool = False
     attempt: int = 0
     heartbeat_at: datetime | None = None
     target_worker_id: str | None = None
@@ -265,12 +270,12 @@ class Job(BaseModel):
         if (self.flow_id is None) != (self.attempt_id is None):
             raise ValueError("Flow and Attempt provenance must be present together")
         if self.kind is JobKind.SESSION_ARCHIVE:
-            if self.target_worker_id is None or self.flow_id is not None or self.inference is not None:
+            if self.target_worker_id is None or self.flow_id is not None or self.budget is not None:
                 raise ValueError("session archive jobs require a target worker and independent lifecycle")
-        elif self.kind is JobKind.INFERENCE:
-            if self.inference is None:
-                raise ValueError("inference jobs require a frozen inference call")
-        elif self.flow_id is None or self.inference is not None:
+        elif self.budget is not None:
+            if self.kind is not JobKind.ASK or not (self.payload or {}).get("ask") or self.target_worker_id is not None:
+                raise ValueError("a frozen inference call requires a standalone Ask payload")
+        elif self.flow_id is None:
             raise ValueError("coding jobs require a Flow and cannot contain inference")
         return self
 
@@ -302,12 +307,12 @@ class Job(BaseModel):
 
     @property
     def uses_workspace(self) -> bool:
-        return self.kind in WORKSPACE_KINDS
+        return self.budget is None and self.kind in WORKSPACE_KINDS
 
     @property
     def required_flow_id(self) -> int:
         """Workspace jobs and local merge notices belong to a Flow."""
-        if self.kind in (JobKind.INFERENCE, JobKind.SESSION_ARCHIVE) or self.flow_id is None:
+        if self.budget is not None or self.kind is JobKind.SESSION_ARCHIVE or self.flow_id is None:
             raise ValueError(f"{self.kind.value} jobs have no coding Flow authority")
         return self.flow_id
 

@@ -20,7 +20,7 @@ from app.communication.session import Session, Transport
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
-from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.common import StopArguments
 from app.contracts.protocol.execution import (
     AssignmentArguments,
     MissingExecution,
@@ -31,8 +31,6 @@ from app.domain.inference_models import (
     InferenceCapability,
     InferenceError,
     InferenceFailure,
-    InferenceOutput,
-    InferenceTask,
 )
 from app.domain.models import CODING_BACKENDS, CodingBackend, PushCapability
 from app.worker.agents.agy import AgyAgent
@@ -45,7 +43,7 @@ from app.worker.agents.model_catalog import CatalogUnavailable
 from app.worker.async_utils import shield_join
 from app.worker.config import WorkerSettings
 from app.worker.errors import VcsVerificationError, WorkerProtocolError, WorkerStartupError
-from app.worker.execution.ask import ask_output_fields, run_ask
+from app.worker.execution.ask import AskRunner
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.health import HealthFile
@@ -60,7 +58,6 @@ from app.worker.transport.client import (
     WebSocketTransport,  # noqa: F401 -- compatibility re-export
     WorkerTransportClient,
 )
-from app.worker.transport.inference import WorkerInferenceCallbacks
 from app.worker.transport.state import WorkerStateCallbacks
 from app.worker.transport.workspace import WorkerWorkspaceCallbacks
 from app.worker.workspace.credentials import environment_scope
@@ -149,6 +146,7 @@ class WorkerRuntime:
 
     def __init__(self, settings: WorkerSettings, *, agent: CodingAgent | None = None) -> None:
         self.settings = settings
+        self.asks = AskRunner(self._ask_context)
         self._custom_agent = agent is not None
         if agent is not None:
             if agent.trusted_host and not settings.trusted_host_execution:
@@ -279,9 +277,6 @@ class WorkerRuntime:
         cleanup: AsyncExitStack,
     ) -> list[SessionCallbacks[ServerMessageUnion]]:
         connection = self.transport.connection
-        inference = WorkerInferenceCallbacks(
-            session=session, inference=self, connection=connection,
-        )
         workspace = (
             WorkerWorkspaceCallbacks(
                 session=session,
@@ -299,10 +294,9 @@ class WorkerRuntime:
             runtime=self,
             connection=connection,
             inference=self.inference_capability(),
-            inference_callbacks=inference,
             workspace=workspace,
         )
-        callbacks: list[SessionCallbacks[ServerMessageUnion]] = [state, inference]
+        callbacks: list[SessionCallbacks[ServerMessageUnion]] = [state]
         if workspace is not None:
             business = WorkerBusinessCallbacks(
                 session=session, runtime=self, connection=connection,
@@ -310,7 +304,6 @@ class WorkerRuntime:
             callbacks.extend((workspace, business))
             cleanup.push_async_callback(business.aclose)
             cleanup.push_async_callback(workspace.aclose)
-        cleanup.push_async_callback(inference.aclose)
         cleanup.push_async_callback(state.aclose)
         return callbacks
 
@@ -366,6 +359,7 @@ class WorkerRuntime:
         return dict(zip(backends, await asyncio.gather(*(discover(b) for b in backends)), strict=True))
 
     async def _renew_push_credential(self, assignment: AssignmentArguments) -> PushCapability:
+        assert assignment.flow_id is not None
         execution = self.executions.get(assignment.flow_id)
         if execution is None:
             raise VcsVerificationError("capability", "push credential renewal unavailable")
@@ -378,7 +372,7 @@ class WorkerRuntime:
         return WorkerExecutor(
             self.coding_agent, workspaces=self.workspaces, skills=self.skills,
             allowed_agents={name: self._agents[name] for name in self.settings.allowed_coding_agents},
-            renew=self._renew_push_credential,
+            renew=self._renew_push_credential, asks=self.asks,
         )
 
     def _create_execution(self, flow_id: int) -> WorkerExecution:
@@ -424,16 +418,24 @@ class WorkerRuntime:
             raise WorkerProtocolError("execution journal is missing")
         return execution
 
-    def missing_stop(self, fence: StopFence) -> MissingExecution:
-        owner = self.executions.get(fence.flow_id)
+    def missing_stop(self, fence: StopArguments) -> MissingExecution:
+        owner = self.executions.get(fence.flow_id) if fence.flow_id is not None else None
         if owner is not None and owner.state.assignment is not None and owner.state.assignment.job_id == fence.job_id:
             raise ExecutionStateError("accepted assignment lost its journal")
         return MissingExecution(**fence.model_dump(), outcome="not_received")
 
     def receive(self, assignment: AssignmentArguments) -> tuple[WorkerExecution, ExecutionRecord]:
         """Validate the supplied concrete location before recording or starting an executor."""
+        if assignment.flow_id is None:
+            local = WorkerExecution(
+                worker_id=self.settings.worker_id or "local", executor=WorkerExecutor(asks=self.asks),
+                state=ExecutionState(self.settings.worker_root, None),
+                on_change=self.notify,
+            )
+            return local, local.receive(assignment)
         if not self.settings.execute:
             raise WorkerProtocolError("coding is disabled for this worker")
+        assert assignment.flow_id is not None
         execution = self.executions.get(assignment.flow_id)
         previous = execution.state.load() if execution else None
         if execution and previous and (previous.job_id, previous.assignment_token) == (
@@ -498,11 +500,8 @@ class WorkerRuntime:
             return None
         return InferenceCapability(adapter_version=self.coding_agent.adapter_version)
 
-    async def infer(
-        self, task: InferenceTask, *, coding_agent: CodingBackend | None = None,
-        model: str | None = None, effort: str | None = None,
-    ) -> InferenceOutput:
-        """Adapt the external inference contract to the authorized coding agent's start API."""
+    def _ask_context(self, cleanup: ExitStack, coding_agent: CodingBackend | None) -> tuple[CodingAgent, Path]:
+        """Authorize a repository-free backend and allocate its directory for this invocation."""
         if coding_agent is None or coding_agent == self.registered_coding_agent:
             agent = self.coding_agent
         else:
@@ -514,17 +513,9 @@ class WorkerRuntime:
         if self.inference_capability() is None or agent.trusted_host is False:
             raise InferenceError(InferenceFailure(code="configuration"), backend=adapter_version)
         validate_worker_environment(self.settings)  # Library callers need not have entered run().
-        with ExitStack() as cleanup:
-            cwd = (self.workspaces.inference_path if self.settings.execute else
-                   Path(cleanup.enter_context(TemporaryDirectory(prefix="agentflow-infer-"))))
-            result = await run_ask(agent, task, cwd, model=model, effort=effort)
-        if result.exit_code != 0 or result.failure_kind is not None:
-            raise InferenceError(InferenceFailure(
-                code="execution_timeout" if result.failure_kind == "timeout"
-                else result.failure_kind or "backend_error",
-                retry_after_seconds=result.retry_after_seconds,
-            ), backend=adapter_version)
-        return InferenceOutput(**ask_output_fields(task, result, adapter_version))
+        cwd = (self.workspaces.inference_path if self.settings.execute else
+               Path(cleanup.enter_context(TemporaryDirectory(prefix="agentflow-infer-"))))
+        return agent, cwd
 
     async def register_file(
         self, source: Path | str, backend: str | None = None, *, session_id: str | None = None,

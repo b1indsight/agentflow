@@ -69,6 +69,18 @@ def worker_settings(
     )
 
 
+def stub_standalone_ask(patch, runtime, answer):
+    """Keep workspace preparation on the real runner when stubbing supplied-message calls."""
+    from app.domain.inference_models import InferenceTask
+
+    run = runtime.asks.ask
+
+    async def dispatch(request, **kwargs):
+        return await (answer if isinstance(request, InferenceTask) else run)(request, **kwargs)
+
+    patch.setattr(runtime.asks, "ask", dispatch)
+
+
 class StubInference:
     """Runtime mixin scripting only the model answer, not dispatch or result handling."""
 

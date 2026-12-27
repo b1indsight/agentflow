@@ -131,7 +131,7 @@ Register 仍不得携带推理请求/结果；Heartbeat 混合 payload 时，推
 
 #### Controller 调用与关联
 
-新增 `app/controler/workers/inference.py`，不让 `controler/review` 反向依赖 workers 包。
+推理调用由 [AssignmentDispatch](../../app/controler/workers/assignment_dispatch.py) 派发，回执由 [WorkerCompletion](../../app/controler/workers/completion.py) 处理。`controler/review` 无需反向依赖 workers 包。
 
 | 类型 | 全部状态字段 |
 | --- | --- |

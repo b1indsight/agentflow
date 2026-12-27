@@ -29,9 +29,10 @@ from app.domain.review_policy import decide_review_batch
 from app.github import ReviewThreads
 from app.github.text import visible_text
 from app.github.webhooks import Feedback, GitHubEvent, after_issue_cutoff
-from app.persistence.database import LIVE_FLOW_SQL, Repository, Row, required
+from app.persistence.database import Row, required
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
+from app.persistence.review_batches import _BATCH_COLUMNS, _REVIEWABLE, BatchReader
 from app.persistence.webhooks import WebhookStore
 
 # A feedback object's current version is its highest one.
@@ -43,16 +44,9 @@ _ACTIVE_FEEDBACK = (
 )
 _KIND_CODES = {ReviewItemKind.REVIEW_BODY: 1, ReviewItemKind.INLINE: 2, ReviewItemKind.CONVERSATION: 3}
 _BATCH_FIELDS = ",".join(ReviewBatch.model_fields)
-_BATCH_COLUMNS = ",".join(f"b.{name}" for name in ReviewBatch.model_fields)
-
-_REVIEWABLE = f"{LIVE_FLOW_SQL} AND a.delivery_state='open' AND NOT a.awaiting_input"
-_TRIAGE_FROM = (
-    " FROM review_batches b JOIN flows f ON f.id=b.flow_id JOIN attempts a ON a.id=f.current_attempt_id"
-    f" WHERE b.attempt_id=a.id AND b.state='ready' AND b.job_id IS NULL AND {_REVIEWABLE}"
-)
 
 
-class ReviewStore(Repository):
+class ReviewStore(BatchReader):
     """Use the database clock and explicit transaction views; never hold locks across I/O."""
 
     def ingest(
@@ -332,26 +326,6 @@ class ReviewStore(Repository):
              Jsonb([f.model_dump(mode="json") for f in feedback]), self._db.now()),
             model=ReviewBatch,
         ))
-
-    def pending_triage(self) -> list[ReviewBatch]:
-        """Read unfinished prerequisites; they have no job or execution ownership."""
-        return self._db.all(f"SELECT {_BATCH_COLUMNS}{_TRIAGE_FROM} ORDER BY b.id", model=ReviewBatch)
-
-    def current(self, batch: ReviewBatch) -> bool:
-        """Recheck the same eligibility under the workflow lock after remote I/O."""
-        return self._db.exists(
-            f"SELECT 1{_TRIAGE_FROM} AND b.id=%s AND b.flow_id=%s AND b.attempt_id=%s",
-            (batch.id, batch.flow_id, batch.attempt_id),
-        )
-
-    def get_batch(self, batch_id: int) -> ReviewBatch:
-        """Load persisted input content, never the live item projection."""
-        batch = self._db.one(
-            f"SELECT {_BATCH_COLUMNS} FROM review_batches b WHERE b.id=%s", (batch_id,), model=ReviewBatch,
-        )
-        if batch is None:
-            raise ValueError(f"review batch {batch_id} does not exist")
-        return batch
 
     def batch_for_job(self, job: Job) -> ReviewBatch | None:
         """Look up the batch currently assigned to this job under its attempt."""

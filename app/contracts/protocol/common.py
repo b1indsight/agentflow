@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, model_valida
 
 from app.domain.models import PushCapability
 
-ProtocolVersion = Literal[71]
+ProtocolVersion = Literal[72]
 PROTOCOL_VERSION: ProtocolVersion = get_args(ProtocolVersion)[0]
 
 
@@ -49,11 +49,16 @@ class ExecutionIdentity(ProtocolModel):
     assignment_token: str
 
 
-class StopFence(ProtocolModel):
-    request_id: str
-    flow_id: int
-    job_id: int
-    assignment_token: str
+class ClaimIdentity(ExecutionIdentity):
+    job_id: int = Field(strict=True, gt=0)
+    assignment_token: str = Field(strict=True, min_length=1)
+
+
+class StopArguments(ClaimIdentity):
+    """Every cancellation requires a proof identity, even without a Flow journal."""
+
+    request_id: str = Field(min_length=1)
+    flow_id: int | None = None
 
 
 class ToolCall(ProtocolModel):
@@ -70,7 +75,7 @@ class ToolCall(ProtocolModel):
 
 
 class _ExecutionCall(ToolCall):
-    arguments: ExecutionIdentity | StopFence
+    arguments: ExecutionIdentity | StopArguments
 
     def execution(self) -> tuple[int, str]:
         return self.arguments.job_id, self.arguments.assignment_token
@@ -102,7 +107,7 @@ class ToolResult(ProtocolModel):
 
 
 class _ExecutionResult(ToolResult):
-    result: ExecutionIdentity | StopFence
+    result: ExecutionIdentity | StopArguments
 
     def execution(self) -> tuple[int, str]:
         return self.result.job_id, self.result.assignment_token

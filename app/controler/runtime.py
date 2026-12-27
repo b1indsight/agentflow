@@ -33,10 +33,10 @@ from app.controler.workers.credentials import PushCredentialRenewals
 from app.controler.workers.files import FileService, ServerFileCallbacks
 from app.controler.workers.flow import FlowToolService, ServerFlowCallbacks
 from app.controler.workers.skills import WorkerSkillSync
+from app.controler.workflow.ask import AskJobs, JobPending
 from app.controler.workflow.blocks import monitor_blocks
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
-from app.controler.workflow.inference import InferencePending, JobInference
 from app.controler.workflow.placement import PlacementService
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.scheduler import FlowSchedulingService
@@ -295,12 +295,12 @@ class ServerRuntime:
             logger.exception("could not read pending review batches")
             return
         for batch in batches:
-            judge = ReviewJudge(JobInference(
+            judge = ReviewJudge(AskJobs(
                 self.database, flow_id=batch.flow_id, batch_id=batch.id,
             ), timeout=self.settings.judge_timeout_seconds)
             try:
                 await self.coordinator.triage(batch, judge)
-            except InferencePending:
+            except JobPending:
                 continue  # Other batches can enqueue while this job waits for a worker or result.
             except InferenceError as error:
                 logger.warning("review inference interrupted for batch {}: {}",

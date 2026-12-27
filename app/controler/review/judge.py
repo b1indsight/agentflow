@@ -13,7 +13,7 @@ from app.domain.inference_models import (
 from app.domain.json import strict_json
 from app.domain.judge_models import JudgeDecision, JudgeRequest, waiting
 from app.domain.models import TriageVerdict
-from app.domain.ports import Inference
+from app.domain.ports import Ask
 
 SYSTEM_PROMPT = """You judge a GitHub pull request feedback batch. Return exactly one JSON object:
 {"verdict":"revise|wait|answer|ignore","confidence":0.0,"reason":"...",
@@ -38,7 +38,7 @@ class ReviewJudge:
     failures retain conservative WAIT handling. Neither path applies GitHub effects.
     """
 
-    def __init__(self, inference: Inference, *, timeout: float = 60.0) -> None:
+    def __init__(self, inference: Ask, *, timeout: float = 60.0) -> None:
         self.inference, self.timeout = inference, timeout
 
     async def triage(self, context: ReviewContext) -> JudgeDecision:
@@ -60,9 +60,9 @@ class ReviewJudge:
         except ValidationError:
             return waiting(request, None, "incomplete-context")
         try:
-            output = await self.inference.infer(task)
+            output = await self.inference.ask(task)
         except InferenceError as error:
-            if error.failure.recoverable or error.failure.code == "unavailable":
+            if not error.settled and (error.failure.recoverable or error.failure.code == "unavailable"):
                 raise
             return waiting(request, None, error.failure.code,
                            adapter_version=error.backend or "review/v1")

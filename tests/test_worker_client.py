@@ -852,7 +852,7 @@ async def test_result_ack_reads_journal_once(journal, monkeypatch):
         worker_root=runtime.settings.worker_root, connection=connection,
     )
     callbacks = WorkerStateCallbacks(worker_id="w", session=session, runtime=runtime, connection=connection,
-                                     inference=None, inference_callbacks=Mock(), workspace=workspace)
+                                     inference=None, workspace=workspace)
     callbacks.bind(Mock())
     await callbacks.send_terminal(terminal, None)
     request = session.send.await_args.args[0].payload[-1]
@@ -1121,7 +1121,7 @@ async def test_state_callbacks_flush_authorize_and_duplicate_execute_skip_settle
         )
         state_cb = WorkerStateCallbacks(
             worker_id="w", session=session, runtime=runtime, connection=connection,
-            inference=None, inference_callbacks=Mock(heartbeat=Mock(return_value=None)),
+            inference=None,
             workspace=workspace_cb,
         )
         state_cb.bind(routes)
@@ -1145,6 +1145,16 @@ async def test_state_callbacks_flush_authorize_and_duplicate_execute_skip_settle
         state_cb._authorize_reported_executions()
         assert state_cb._jobs[300].authorized
         assert decode.call_count == 1
+
+        state_cb._jobs[301].execution = Mock()
+        state_cb._jobs[301].execution.lease.return_value = Mock(job_id=301, assignment_token="tok-301")
+        # Both kinds of job require authorization before they can renew an assignment.
+        assert [beat.job_id for beat in state_cb.heartbeat()] == [300]
+        state_cb._jobs[301].authorized = True
+        # The stale reference under 999 must not duplicate the live lease in the combined batch.
+        assert [(beat.job_id, beat.assignment_token, beat.connection_epoch) for beat in state_cb.heartbeat()] == [
+            (300, "tok-300", "epoch-1"), (301, "tok-301", "epoch-1"),
+        ]
 
         # Replaying an acknowledged terminal assignment must not allocate a _jobs entry.
         settled_dup = wire.assignment_args(

@@ -33,6 +33,7 @@ from app.controler.workflow.preparation import (
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.revisions import prepare_revision
 from app.domain.models import (
+    CodingBackend,
     DeliveryState,
     Flow,
     Job,
@@ -91,11 +92,18 @@ class JobCoordinator:
         await triage_review(batch, judge, database=self.database, github=self.github,
                             confidence_threshold=self.settings.confidence_threshold, plugins=self.plugins)
 
-    def claim_executions(
+    async def claim_jobs(
         self, worker: str, epoch: str, heartbeat_interval: float, queued: Callable[[], tuple[Job, ...]],
         enqueue: Callable[[Job, ExecutionInputs], object], wake: Callable[[], None],
+        *, execute: bool = True, blocked_inference_flows: set[tuple[str, str, int]] | None = None,
     ) -> None:
-        """Start initialization outside the connection driver; renew reservations through dispatch."""
+        """Claim available slots and queue each Job as soon as its inputs are ready.
+
+        Inference already has frozen inputs and a deadline. Only workspace Jobs
+        need asynchronous preparation and reservation renewal.
+        """
+        if not execute and blocked_inference_flows is None:
+            return
         connection = self.claims.setdefault((worker, epoch), ConnectionClaims())
         if connection.renewal is not None and connection.renewal.done():
             connection.renewal.result()
@@ -108,7 +116,9 @@ class JobCoordinator:
 
         for _ in range(MAX_PAYLOAD_ITEMS):
             token = uuid4().hex
-            claimed = self.scheduler.assign_job(worker, token, epoch)
+            claimed = self.scheduler.assign_job(
+                worker, token, epoch, execute=execute, blocked_flows=blocked_inference_flows,
+            )
             if claimed is None:
                 break
             task = asyncio.create_task(self._initialize_and_enqueue(
@@ -116,6 +126,12 @@ class JobCoordinator:
             ))
             connection.pending[token] = (claimed, task)
             task.add_done_callback(lambda _: wake())
+            if not claimed.uses_workspace:
+                # No external reads. Publish the reservation before this poll can dispatch another slot.
+                await task
+                blocked_inference_flows = None
+                if not execute:
+                    break
         else:
             wake()  # Other free workspaces may still have eligible jobs.
 
@@ -197,6 +213,23 @@ class JobCoordinator:
             for token, job, _ in selected:
                 self.assignments.requeue_assignment(job.id, worker, token, epoch)
 
+    def _execution_inputs(
+        self, agent: CodingBackend | None, task: ExecutionTask, *,
+        secret: PushCapability | None = None, coding_model: str | None = None,
+    ) -> ExecutionInputs:
+        """Apply one backend configuration to both forms of Ask."""
+        model = effort = None
+        defaults = SettingsStore(self.database).get().for_backend(agent) if agent is not None else None
+        if defaults is not None:
+            if isinstance(task, CodingTask):
+                model, effort = defaults.model, defaults.effort
+            else:
+                model, effort = defaults.utility_model, defaults.utility_effort
+        if isinstance(task, CodingTask) and coding_model not in (None, model):
+            # A different model may not support the default model's reasoning effort.
+            model, effort = coding_model, None
+        return ExecutionInputs(task, secret, model, effort)
+
     async def initialize_execution(
         self,
         job: Job,
@@ -207,16 +240,22 @@ class JobCoordinator:
         """Build an unstarted assignment, keeping read retries separate from signing failures."""
         if job.assignment_token != token or job.assigned_worker_id != worker:
             raise PreparationStale("job does not match the claim being prepared")
+        if job.workspace is None or job.generation is None:
+            raise PreparationStale("assignment has no claimed workspace")
+        if not job.uses_workspace:
+            assert job.budget is not None
+            return self._execution_inputs(job.budget.coding_agent, AskTask.from_job(job))
         prepared = await self._prepare_task(job, worker, token, epoch)
         if isinstance(prepared, JobState):
             return prepared
         if not self.assignments.clear_preparation(job.id, worker, token, epoch):
             raise PreparationStale("preparation changed before dispatch")
-        model = None
-        effort = None
+        agent = None
+        coding_model = None
         if isinstance(prepared, (AskTask, CodingTask)):
             owner = next((item for item in self.workers.list_workspaces(worker)
                           if item.repository is None and item.connection_epoch == epoch), None)
+            assert prepared.attempt_id is not None
             attempt = self.attempts.get_attempt(prepared.attempt_id)
             if (owner is None or owner.coding_agent is None or attempt is None or attempt.coding_agent is None
                     or attempt.coding_agent not in (owner.allowed_coding_agents or [owner.coding_agent])):
@@ -224,15 +263,7 @@ class JobCoordinator:
             # A legacy worker supports only its startup agent and rejects unknown task fields.
             if owner.allowed_coding_agents is not None:
                 prepared.coding_agent = attempt.coding_agent
-            defaults = SettingsStore(self.database).get().for_backend(attempt.coding_agent)
-            if defaults is not None:
-                if isinstance(prepared, AskTask):
-                    model, effort = defaults.utility_model, defaults.utility_effort
-                else:
-                    model, effort = defaults.model, defaults.effort
-            if isinstance(prepared, CodingTask) and attempt.coding_model not in (None, model):
-                # A different model may not support the default model's reasoning effort.
-                model, effort = attempt.coding_model, None
+            agent, coding_model = attempt.coding_agent, attempt.coding_model
         try:
             secret = await self._assignment_secret(job, prepared)
         except Exception as exc:  # noqa: BLE001 - signing errors become durable control failures
@@ -249,11 +280,9 @@ class JobCoordinator:
                 return JobState.DONE
             await self.fail(job, "PR merged before task dispatch")
             return JobState.FAILED
-        if job.workspace is None or job.generation is None:
-            raise PreparationStale("assignment has no claimed workspace")
         if prepared.attempt_id != job.attempt_id:
             raise PreparationStale("task belongs to a different Attempt")
-        return ExecutionInputs(prepared, secret, model, effort)
+        return self._execution_inputs(agent, prepared, secret=secret, coding_model=coding_model)
 
     async def _prepare_task(
         self, job: Job, worker: str, token: str, epoch: str,

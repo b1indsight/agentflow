@@ -1675,7 +1675,7 @@ function DetailPanel({
                                     <div className="job-top">
                                       <strong>
                                         {jobs[i].kind === "inference"
-                                          ? `推理 · 派发次数 ${jobs[i].attempt}`
+                                          ? `推理 · 领取次数 ${jobs[i].attempt}`
                                           : `${jobs[i].kind} #${jobs[i].attempt}`}
                                       </strong>
                                       <span className="badge">

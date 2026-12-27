@@ -8,7 +8,7 @@ from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage
 from app.contracts.protocol import execution
-from app.contracts.protocol.common import StopFence, call_header, message_header, result_header
+from app.contracts.protocol.common import StopArguments, call_header, message_header, result_header
 from app.contracts.protocol.messages import Register, ServerMessage
 from app.contracts.protocol.queries import (
     ConversationQuery,
@@ -238,7 +238,7 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
         execution=owner,
         read_history=lambda query: HistoryPage(session_id=query.session_id),
     )
-    fence = StopFence(
+    fence = StopArguments(
         job_id=work.job_id, flow_id=work.flow_id, assignment_token=work.assignment_token, request_id="stop",
     )
     request = execution.StopExecution(**call_header(execution.stop_call_id(fence)), method="worker.stop", arguments=fence)

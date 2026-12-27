@@ -16,6 +16,7 @@ from app.contracts.protocol.execution import (
     ResultAcceptance,
     StopAccepted,
     StopResult,
+    TerminalPayload,
     accept_result_id,
     accept_stop_id,
     execution_call_id,
@@ -24,6 +25,7 @@ from app.contracts.protocol.execution import (
     terminal_digest,
     terminal_id,
 )
+from app.contracts.result_models import ResultPending
 from app.controler.workers.dispatch_queue import DispatchQueue, Execution, stop_for
 from app.controler.workers.recovery import RecoveryUpdate, WorkerRecovery
 from app.controler.workers.registration import WorkerRegistration
@@ -70,28 +72,38 @@ class WorkerCompletion:
     _historical: dict[str, tuple[StopIntent, StopResult]] = field(default_factory=dict, init=False)
 
     def matches_current(self, job_id: int, token: str) -> bool:
-        entry = self.dispatch.get(job_id, token)
-        return entry is not None and entry.job is not None and entry.inputs is None
+        """Workspace-only authority for tools, credentials and journal receipts."""
+        entry = self.dispatch.active(job_id, token)
+        return entry is not None and entry.journaled
 
-    def validate_active(self, job_id: int, token: str) -> None:
+    def validate_active(self, job_id: int, token: str, *, heartbeat: bool = False) -> None:
         stop = stop_for(self.dispatch, job_id)
         if stop is not None:
             if not hmac.compare_digest(token, stop.assignment_token):
                 raise ProtocolViolation("stop reply has stale assignment credentials")
-        elif not self.matches_current(job_id, token):
+            return
+        entry = self.dispatch.active(job_id, token)
+        if entry is None or (not entry.journaled and not heartbeat):
             raise ProtocolViolation("message does not match the active assignment")
+        if heartbeat and entry.awaiting_start:
+            raise ProtocolViolation("assignment must be acknowledged with Started")
 
-    async def receive_result(self, item: ExecuteResult) -> None:
-        """Record the terminal before applying any workflow effects."""
+    def result_owner(self, item: ExecuteResult) -> Execution | None:
+        entry = self.dispatch.active(item.job_id, item.assignment_token)
+        if entry is None or entry.journaled != item.requires_ack or entry.call_id != item.reply_to:
+            return None
+        return entry
+
+    def _validate_result(self, item: ExecuteResult, terminal: TerminalPayload) -> Job | None:
+        """Validate the active claim or a durable replay before recording either outcome."""
         stopping = stop_for(self.dispatch, item.job_id) is not None
         if stopping:
             self.validate_active(item.job_id, item.assignment_token)
-        terminal = item.terminal()
         if item.reply_to != execution_call_id(
             item.job_id, item.assignment_token
         ) or item.message_id != terminal_id(terminal):
             raise ProtocolViolation("terminal has invalid execution/result identity")
-        if self.registration.ready and not stopping:
+        if item.requires_ack and self.registration.ready and not stopping:
             self.recovery.synchronize(item.job_id, item.assignment_token, digest=terminal_digest(terminal))
         job = self.jobs.get_job(item.job_id)
         if (
@@ -100,23 +112,50 @@ class WorkerCompletion:
             or job.assignment_token != item.assignment_token
             or (
                 not stopping
-                and not self.matches_current(job.id, item.assignment_token)
+                and self.result_owner(item) is None
                 and job.result_payload is None
             )
         ):
+            if not item.requires_ack:
+                return None
             raise ProtocolViolation("result belongs to another assignment")
+        return job
+
+    async def receive_result(self, item: ExecuteResult) -> bool:
+        """Persist before applying effects. Only inference ends without an acceptance handshake."""
+        owner = self.result_owner(item)
+        if not item.requires_ack and owner is None:
+            return False
+        terminal = item.terminal()
+        job = self._validate_result(item, terminal)
+        if job is None:
+            return False
+
         receipt = self.assignments.record_assignment_result(
-            job.id, self.worker_id, item.assignment_token, self.epoch, terminal
+            job.id, self.worker_id, item.assignment_token, self.epoch, terminal,
         )
         if receipt in {"conflict", "rejected"}:
+            if not item.requires_ack:
+                return False  # A stale inference reply cannot release the current slot.
             raise ProtocolViolation("result conflicts with persisted assignment facts")
-        self.recovery.update(RecoveryUpdate(self.epoch, job.id, item.assignment_token, "result_received"))
-        if receipt != "applied":
-            if job.kind is JobKind.CODING and item.agent_usage and job.result_digest is None:
+        if item.requires_ack:
+            self.recovery.update(RecoveryUpdate(self.epoch, job.id, item.assignment_token, "result_received"))
+            if (receipt != "applied" and job.kind is JobKind.CODING
+                    and item.agent_usage and job.result_digest is None):
                 assert job.attempt_id is not None
                 emit_hook(self.plugins, "on_agent_usage",
                           worker_id=self.worker_id, attempt_id=job.attempt_id, usage=item.agent_usage)
-            await self.results.apply(job.id)
+        if receipt != "applied":
+            try:
+                await self.results.apply(job.id)
+            except ResultPending:
+                if item.requires_ack:
+                    raise
+                # The recovery sweep retries the persisted inference result.
+        if not item.requires_ack:
+            assert owner is not None
+            self.release_execution(owner)
+        return True
 
     def _validate_result_call(self, call: AcceptResultRequest) -> Job:
         args = call.arguments
@@ -159,6 +198,24 @@ class WorkerCompletion:
     def receive_stop(self, item: StopResult) -> tuple[str, ...]:
         """MissingExecution has no journal and therefore needs no second exchange."""
         receipt = item.result
+        if receipt.flow_id is None:
+            entry = self.dispatch.active(receipt.job_id, receipt.assignment_token)
+            if isinstance(receipt, MissingExecution) and entry is None:
+                # The terminal crossed the stop in flight and already retired this slot.
+                job = self.jobs.get_job(receipt.job_id)
+                if (job is not None and job.assignment_token == receipt.assignment_token
+                        and job.assigned_worker_id == self.worker_id and job.budget is not None
+                        and job.budget.assignment_epoch == self.epoch and job.result_received_at is not None
+                        and item.reply_to == stop_call_id(receipt) and item.message_id == stop_receipt_id(receipt)):
+                    return (item.reply_to,)
+            if (entry is None or entry.local_stop is None or isinstance(receipt, MissingExecution)
+                    or receipt.request_id != entry.local_stop.request_id
+                    or item.reply_to != stop_call_id(entry.local_stop)
+                    or item.message_id != stop_receipt_id(receipt)
+                    or (entry.receipt is not None and entry.receipt != item)):
+                raise ProtocolViolation("invalid local stop proof")
+            entry.receipt = item
+            return ()
         stop = stop_for(self.dispatch, receipt.job_id)
         historical = stop is None
         if stop is None:
@@ -190,22 +247,29 @@ class WorkerCompletion:
     def prepare_stop(self, item: AcceptStop) -> PreparedStop | None:
         """Return None when only a cached communication reply could satisfy the call."""
         args = item.arguments
-        entry = self.dispatch.get(args.job_id, args.assignment_token)
-        if entry is not None and entry.stop is not None and entry.receipt is not None:
-            stop, stopped = entry.stop, entry.receipt
-        else:
-            historical = self._historical.get(args.request_id)
-            if historical is None:
+        if args.flow_id is None:
+            entry = self.dispatch.active(args.job_id, args.assignment_token)
+            if entry is None or entry.local_stop is None or entry.receipt is None:
                 return None
-            stop, stopped = historical
-            entry = None
-        fence = stop.fence()
+            fence, stopped = entry.local_stop, entry.receipt
+        else:
+            entry = self.dispatch.get(args.job_id, args.assignment_token)
+            if entry is not None and entry.stop is not None and entry.receipt is not None:
+                stop, stopped = entry.stop, entry.receipt
+            else:
+                historical = self._historical.get(args.request_id)
+                if historical is None:
+                    return None
+                stop, stopped = historical
+                entry = None
+            fence = stop.fence()
         if (
             args.receipt_id != stopped.message_id
             or item.message_id != accept_stop_id(stopped.message_id)
             or (args.request_id, args.flow_id, args.job_id, args.assignment_token)
             != (fence.request_id, fence.flow_id, fence.job_id, fence.assignment_token)
-            or not self.stops.confirm(self.worker_id, stopped.result, self.epoch)
+            or not (self.jobs.confirm_local_stop(args.job_id, args.assignment_token, self.worker_id, self.epoch)
+                    if fence.flow_id is None else self.stops.confirm(self.worker_id, stopped.result, self.epoch))
         ):
             raise ProtocolViolation("stop acceptance conflicts with persisted facts")
 
@@ -219,6 +283,11 @@ class WorkerCompletion:
         if isinstance(pending, PreparedStop) and pending.entry is None:
             self._historical.pop(pending.reply.result.request_id, None)
             return ()
+        if isinstance(pending, PreparedStop) and pending.reply.result.flow_id is None:
+            entry = self.dispatch.active(job_id, token)
+            if entry is None or entry is not pending.entry or entry.receipt != pending.receipt:
+                return ()
+            return (*self.release_execution(entry), stop_call_id(pending.reply.result))
         entry = self.dispatch.get(job_id, token)
         if entry is not pending.entry:
             return ()
@@ -233,13 +302,13 @@ class WorkerCompletion:
 
     def release_execution(self, entry: Execution) -> tuple[str, ...]:
         """Release a committed rejection or acknowledged result, preserving a concurrent stop."""
-        if self.dispatch.get(entry.job_id, entry.token) is not entry or entry.inputs is not None:
+        if self.dispatch.active(entry.job_id, entry.token) is not entry or entry.inputs is not None:
             return ()
         if entry.stop is None:
             self.dispatch.remove(entry.flow_id, entry)
         else:
             entry.release_job()
-        return (execution_call_id(entry.job_id, entry.token),)
+        return (entry.call_id,)
 
     def _finish_stop(self, stop: StopIntent) -> tuple[str, ...]:
         job_id, token = stop.job_id, stop.assignment_token

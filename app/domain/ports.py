@@ -15,7 +15,7 @@ class Judge(Protocol):
     async def triage(self, context: ReviewContext) -> JudgeDecision: ...
 
 
-class Inference(Protocol):
+class Ask(Protocol):
     """Generate text or JSON from supplied messages without a business task enum."""
 
-    async def infer(self, task: InferenceTask) -> InferenceOutput: ...
+    async def ask(self, task: InferenceTask) -> InferenceOutput: ...

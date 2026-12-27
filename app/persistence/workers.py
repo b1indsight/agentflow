@@ -23,8 +23,7 @@ from app.domain.models import (
 )
 from app.domain.scheduling.resources import ResourceSnapshot
 from app.persistence.database import Database, Repository, Row, required
-from app.persistence.inference import InferenceStore
-from app.persistence.jobs import WORKSPACE_KINDS_SQL
+from app.persistence.jobs import WORKSPACE_KINDS_SQL, WRITABLE_JOB_SQL, JobStore
 from app.persistence.scheduling import WaitStore
 from app.persistence.session_archives import SessionArchiveStore
 
@@ -171,8 +170,7 @@ class WorkerStore(Repository):
             ):
                 raise ValueError("default workspace conflicts with repository inventory")
             if previous is not None and previous.connection_epoch != connection_epoch:
-                SessionArchiveStore(tx).requeue_disconnected(worker_id)
-                InferenceStore(tx).recover_inference(worker_id)
+                _fence_recovery(tx, None, now, worker_id=worker_id)
             row = tx.one(
                 "INSERT INTO workers(worker_id,workspace,repo_workspace_limit, execution_limit, protocol_version, status, connection_epoch,"
                 " current_job_id, first_connected_at, last_connected_at, last_seen_at,"
@@ -295,7 +293,7 @@ class WorkerStore(Repository):
             )
 
     def recover_abandoned_assignments(self) -> None:
-        """Fence startup: preserve coding recovery and retry unknown inference attempts."""
+        """Fence startup: preserve coding recovery and settle lost inference assignments."""
         now = self._db.now()
         with self._db.transaction() as tx:
             tx.lock_workers()
@@ -344,16 +342,21 @@ class WorkerStore(Repository):
 
 
 def _fence_recovery(
-    tx: Database, deadline: datetime, now: datetime, worker_id: str | None = None,
+    tx: Database, deadline: datetime | None, now: datetime, worker_id: str | None = None,
 ) -> None:
-    """Requeue unstarted/inference work and set recovery deadlines on jobs that may have run."""
+    """Fence lost assignments under worker locks. Replacement preserves existing workspace deadlines."""
     SessionArchiveStore(tx).requeue_disconnected(worker_id)
-    InferenceStore(tx).recover_inference(worker_id)
-    assigned_filter = " AND assigned_worker_id=%s" if worker_id is not None else ""
-    extra = (worker_id,) if worker_id is not None else ()
-    tx.exec(
-        "UPDATE jobs SET recovery_deadline=COALESCE(recovery_deadline,%s), updated_at=%s"
-        f" WHERE kind IN {WORKSPACE_KINDS_SQL} AND state=%s"
-        " AND (started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)" + assigned_filter,
-        (deadline, now, JobState.RUNNING, *extra),
+    candidates = tx.all(
+        "SELECT id,flow_id FROM jobs"
+        f" WHERE kind IN {WORKSPACE_KINDS_SQL} AND state='running' AND {WRITABLE_JOB_SQL}"
+        " AND (%s::text IS NULL OR assigned_worker_id=%s)"
+        " AND ((budget IS NOT NULL AND result_received_at IS NULL)"
+        " OR (budget IS NULL AND %s AND (started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)))"
+        " ORDER BY flow_id,id", (worker_id, worker_id, deadline is not None),
     )
+    jobs = JobStore(tx)
+    for row in candidates:
+        flow = tx.lock_workflow(row["flow_id"]) if row["flow_id"] is not None else None
+        job = tx.lock_job(row["id"])
+        if job is not None and job.state is JobState.RUNNING:
+            jobs.recover_locked(job, flow, now=now, disconnected=True, deadline=deadline)

@@ -7,12 +7,10 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from starlette.testclient import TestClient
 
-from app.contracts.protocol.common import result_header
-from app.contracts.protocol.execution import ExecutionStopped
-from app.contracts.protocol.inference import InferenceReceipt, InferenceResult
+from app.contracts.protocol.execution import AskResult, ExecutionStopped, Failed, Succeeded
 from app.controler.http.api import create_app
 from app.controler.review.judge import ReviewJudge
-from app.controler.workflow.inference import InferencePending, JobInference
+from app.controler.workflow.ask import AskJobs, JobPending
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain import models
 from app.domain.inference_models import InferenceCapability, InferenceFailure, InferenceOutput
@@ -122,16 +120,18 @@ async def test_slow_judge_keeps_settle_available_without_a_second_execution(tria
 
 
 async def finish_inference(store, subject, reply: str | InferenceFailure):
-    job = JobSchedulingService(store.database).assign_job("plain", "token", "epoch", slot="infer")
-    assert job and job.assignment_token and job.inference and job.inference.current_task
-    task = job.inference.current_task
-    response = InferenceResult(
-        **result_header(task.request_id), method="worker.infer",
-        job_id=job.id, assignment_token=job.assignment_token,
-        output=InferenceReceipt(output=InferenceOutput(request_id=task.request_id, request_digest=task.digest,
-            text=reply, adapter_version="codex/v1")) if isinstance(reply, str) else None,
-        failure=reply if isinstance(reply, InferenceFailure) else None,
-    )
+    job = JobSchedulingService(store.database).assign_job("plain", "token", "epoch", execute=False, blocked_flows=frozenset())
+    assert job and job.assignment_token and job.budget and job.budget.current_task
+    authorized = store.assignments.authorize_dispatch(job.id, "plain", "token", "epoch")
+    assert authorized and authorized.budget
+    assert store.assignments.start_assignment(job.id, job.attempt_id, "plain", "token", "epoch")
+    task = authorized.budget.current_task
+    assert task is not None
+    response = (Failed(job_id=job.id, assignment_token=job.assignment_token, error=reply)
+                if isinstance(reply, InferenceFailure) else Succeeded(
+            job_id=job.id, assignment_token=job.assignment_token,
+            result=AskResult(output=InferenceOutput(request_id=task.request_id, request_digest=task.digest,
+            text=reply, adapter_version="codex/v1"))))
     assert store.assignments.record_assignment_result(
         job.id, "plain", job.assignment_token, "epoch", response,
     ) == "pending"
@@ -148,13 +148,13 @@ async def test_review_recomputes_after_pr_push_without_replaying_old_answer(
     github.threads = feedback_threads(batch.feedback)
     runtime = server_runtime(github=github, clock=lambda: clock.now)
     subject = runtime.coordinator
-    judge = ReviewJudge(JobInference(
+    judge = ReviewJudge(AskJobs(
         runtime.database, flow_id=review_flow.id, batch_id=batch.id,
     ))
     register_worker(store, "plain", epoch="epoch")
     store.workers.worker_ready("plain", "epoch", InferenceCapability(adapter_version="codex/v1"))
 
-    with pytest.raises(InferencePending) as first:
+    with pytest.raises(JobPending) as first:
         await subject.triage(batch, judge)
     old_context = store.reviews.get_batch(batch.id).context
     await finish_inference(store, subject, '{"verdict":"answer","instruction":"Explain old snapshot"}')
@@ -163,12 +163,12 @@ async def test_review_recomputes_after_pr_push_without_replaying_old_answer(
     assert store.reviews.get_batch(batch.id).context is None
     assert github.comments == []
 
-    with pytest.raises(InferencePending) as replacement:
+    with pytest.raises(JobPending) as replacement:
         await subject.triage(store.reviews.get_batch(batch.id), judge)
     assert replacement.value.job_id != first.value.job_id
     fresh = store.reviews.get_batch(batch.id)
     job = store.jobs.get_job(replacement.value.job_id)
-    assert job.inference.context_digest == fresh.context.digest != old_context.digest
+    assert job.budget.context_digest == fresh.context.digest != old_context.digest
     assert job.attempt == 0
     assert github.comments == []
 
@@ -181,7 +181,7 @@ async def test_review_recomputes_after_pr_push_without_replaying_old_answer(
     assert store.jobs.get_job(first.value.job_id).state is JobState.DONE
 
 
-async def test_exhausted_inference_recovers_notice_without_a_fourth_attempt(
+async def test_exhausted_inference_recovers_notice_without_a_second_attempt(
     store, review_flow, clock, recording_resources, console_runtime, monkeypatch, server_runtime,
 ):
     ingest(store, review_flow, feedback(clock))
@@ -192,8 +192,6 @@ async def test_exhausted_inference_recovers_notice_without_a_fourth_attempt(
     store.workers.worker_ready("plain", "epoch", InferenceCapability(adapter_version="codex/v1"))
     await runtime._run_triage()
     timeout = InferenceFailure(code="execution_timeout")
-    for _ in range(2):
-        await finish_inference(store, runtime.coordinator, timeout)
 
     # A crash after the last receipt must recover that receipt, not call the provider again.
     with monkeypatch.context() as patch:
@@ -202,7 +200,7 @@ async def test_exhausted_inference_recovers_notice_without_a_fourth_attempt(
             await finish_inference(store, runtime.coordinator, timeout)
         await runtime._run_triage()
         job, = store.jobs.list_jobs(review_flow.id)
-        assert job.attempt == 3 and job.state is JobState.RUNNING
+        assert job.attempt == 1 and job.state is JobState.RUNNING
         assert job.result_received_at is not None and job.result_applied_at is None
 
     runtime = server_runtime(
@@ -213,8 +211,10 @@ async def test_exhausted_inference_recovers_notice_without_a_fourth_attempt(
     await runtime.results.recover_pending_results()
     await runtime._run_triage()
     job, = store.jobs.list_jobs(review_flow.id)
-    assert job.kind is JobKind.INFERENCE and job.state is JobState.FAILED and job.attempt == 3
-    assert store.reviews.get_batch(batch.id).state is BatchState.READY
+    assert job.kind is JobKind.ASK and job.state is JobState.FAILED and job.attempt == 1
+    assert store.reviews.get_batch(batch.id).state is BatchState.WAITING
+    await runtime._run_triage()
+    assert store.jobs.list_jobs(review_flow.id) == [job]
     assert not runtime.coordinator.github.comments
     with TestClient(create_app(console_runtime)) as client:
         response = client.get(f"/api/flows/{review_flow.id}/inference-notices",
@@ -222,7 +222,7 @@ async def test_exhausted_inference_recovers_notice_without_a_fourth_attempt(
         assert response.status_code == 200
         notice, = response.json()["items"]
         assert notice["key"] == f"inference-exhausted:{batch.id}"
-        assert notice["attempts"] == 3 and notice["last_failure_code"] == "execution_timeout"
+        assert notice["attempts"] == 1 and notice["last_failure_code"] == "execution_timeout"
 
 
 async def test_revision_and_batch_transition_commit_together(

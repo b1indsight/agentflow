@@ -40,7 +40,7 @@ class ExecutionRecord(ProtocolModel):
     version: Annotated[Literal[5], BeforeValidator(_INTEGER.validate_python)] = 5
     coding_agent: CodingBackend | None = None
     job_id: int
-    flow_id: int
+    flow_id: int | None
     assignment_token: str
     state: Literal["received", "started", "succeeded", "failed"]
     result_digest: str | None = None
@@ -49,7 +49,7 @@ class ExecutionRecord(ProtocolModel):
     invocations: list[AgentInvocationRecord] = Field(default_factory=list)
     # Legacy SQLite columns remain readable for stored execution evidence.
     archive_task: ArchiveIdentity | None = None
-    root_identity: tuple[str, int, int]
+    root_identity: tuple[str, int, int] | None
     acknowledged: bool = False
     workspace: WorkspaceBinding | None = None
     workspace_bound: bool = False
@@ -57,6 +57,8 @@ class ExecutionRecord(ProtocolModel):
     stopped: ExecutionStopped | None = None
 
     def recovery(self, *, executor_active: bool) -> RecoveryDescriptor:
+        if self.flow_id is None:
+            raise ValueError("connection-local executions cannot be recovered")
         return RecoveryDescriptor(
             job_id=self.job_id,
             assignment_token=self.assignment_token,
@@ -68,6 +70,8 @@ class ExecutionRecord(ProtocolModel):
 
     @model_validator(mode="after")
     def _evidence(self) -> Self:
+        if (self.flow_id is None) != (self.root_identity is None):
+            raise ValueError("journal requires both a Flow and a root")
         if self.workspace_bound and self.workspace is None:
             raise ValueError("bound execution is missing its workspace")
         if self.workspace is not None and self.workspace.flow_id != self.flow_id:

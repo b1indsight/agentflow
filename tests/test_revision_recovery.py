@@ -300,14 +300,14 @@ async def test_result_commit_failure_replays_facts_without_new_execution(store, 
                          settle_seconds=0, submit_grace_seconds=0)
     assert accept(store, job, result) == "pending"
     accepted = store.jobs.get_job(job.id)
-    original = JobStore.complete_persisted_result
+    original = JobStore.complete_locked_result
 
-    def crash(self, job_id, state):
-        original(self, job_id, state)
+    def crash(self, *args, **kwargs):
+        assert original(self, *args, **kwargs)
         raise RuntimeError("crash after final SQL")
 
     with monkeypatch.context() as patch:
-        patch.setattr(JobStore, "complete_persisted_result", crash)
+        patch.setattr(JobStore, "complete_locked_result", crash)
         with pytest.raises(RuntimeError, match="final SQL"):
             await subject.results.apply(job.id)
     assert store.attempts.get_delivery(flow.id).head_sha == "baseline"

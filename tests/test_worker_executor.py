@@ -11,7 +11,7 @@ from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import execution as execution_rpc
-from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.common import StopArguments
 from app.contracts.turn import NotificationBatch, NotificationMember, TurnContext
 from app.contracts.turn_content import coding_failure_status
 from app.domain import models
@@ -110,6 +110,7 @@ async def assigned_workspace(root: Path) -> tuple[ExecutionState, RepositoryWork
     await pool.provision("owner/repo")
     target = pool.inventory()[1]
     received = assignment_args(workspace=target.workspace, generation=target.generation, attempt_id=1)
+    assert received.flow_id is not None
     journal = ExecutionState(root, received.flow_id)
     journal.record_received(received)
     journal.record_started()
@@ -648,7 +649,7 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
     repo = pool.get(binding).path
     before = manifest_json(pool)
     owner = WorkerExecution(worker_id="worker-1", executor=executor, state=journal)
-    fence = StopFence(request_id="stop", flow_id=received.flow_id, job_id=received.job_id,
+    fence = StopArguments(request_id="stop", flow_id=received.flow_id, job_id=received.job_id,
                      assignment_token=received.assignment_token)
     receipt = await owner.stop(fence)
     assert journal.load().stopped == receipt

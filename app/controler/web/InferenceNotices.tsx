@@ -85,7 +85,7 @@ export function InferenceNotices({ id }: { id: number }) {
       </h2>
       <p className="panel-note">
         记录未成功的推理请求，不代表整个 Flow
-        失败。尝试次数包含已授权派发但结果未知的任务。
+        失败。领取后即计次，派发前断线重新领取会再计一次。
       </p>
       <WindowList
         count={items.length}
@@ -108,8 +108,9 @@ export function InferenceNotices({ id }: { id: number }) {
                 发生于 {new Date(notice.occurred_at).toLocaleString()}
               </time>
               <p className="inference-attempts">
-                尝试 {notice.attempts} / {notice.max_attempts} 次 ·{" "}
-                {stopLabels[notice.stop_reason]}
+                {notice.max_attempts === 1
+                  ? `领取 ${notice.attempts} 次 · ${notice.stop_reason === "deadline" ? "执行超时" : "未自动重试"}`
+                  : `尝试 ${notice.attempts} / ${notice.max_attempts} 次 · ${stopLabels[notice.stop_reason]}`}
               </p>
               <dl>
                 <dt>最后失败</dt>

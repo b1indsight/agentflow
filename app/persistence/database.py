@@ -27,6 +27,7 @@ from app.persistence.console_schema import (
     OBSOLETE_ACTIVITY_INDEXES,
 )
 from app.persistence.schema import (
+    ASK_JOB_UPGRADE,
     BASE_BRANCH_UPGRADE,
     COLUMN_ADDITIONS,
     DISPATCH_NOTIFY,
@@ -86,7 +87,7 @@ _SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
          " OR default_coding_agent='codex-app-server'"
          " OR 'codex-app-server' = ANY(COALESCE(allowed_coding_agents, ARRAY[]::TEXT[])))"
          " OR EXISTS (SELECT 1 FROM attempts WHERE coding_agent='codex-app-server')"
-         " OR EXISTS (SELECT 1 FROM jobs WHERE kind='inference' AND inference->>'coding_agent'='codex-app-server')"),
+         " OR EXISTS (SELECT 1 FROM jobs WHERE {job_budget}->>'coding_agent'='codex-app-server')"),
         (
             "UPDATE workers SET coding_agent='codex' WHERE coding_agent='codex-app-server'",
             "UPDATE workers SET default_coding_agent='codex' WHERE default_coding_agent='codex-app-server'",
@@ -95,8 +96,8 @@ _SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
              " FROM unnest(allowed_coding_agents) AS item ORDER BY 1))"
              " WHERE allowed_coding_agents IS NOT NULL AND 'codex-app-server' = ANY(allowed_coding_agents)"),
             "UPDATE attempts SET coding_agent='codex' WHERE coding_agent='codex-app-server'",
-            ("UPDATE jobs SET inference = jsonb_set(inference, '{coding_agent}', '\"codex\"'::jsonb)"
-             " WHERE kind='inference' AND inference->>'coding_agent'='codex-app-server'"),
+            ("UPDATE jobs SET budget = jsonb_set(budget, '{coding_agent}', '\"codex\"'::jsonb)"
+             " WHERE budget IS NOT NULL AND budget->>'coding_agent'='codex-app-server'"),
         ),
     ),
     *((
@@ -247,7 +248,10 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         " AND NOT attisdropped AND NOT attnotnull"
     ).fetchone():
         updates.extend(BASE_BRANCH_UPGRADE)
+    if "ux_jobs_ask_request" not in relations or not {("jobs", "budget"), ("jobs", "failure_consumed")} <= columns:
+        updates.extend((ASK_JOB_UPGRADE, CONSOLE_FACTS_VIEW))
     for probe, ddl in _SCHEMA_PROBES:
+        probe = probe.replace("{job_budget}", "budget" if ("jobs", "budget") in columns else "inference")
         if connection.execute(probe).fetchone():
             updates.extend(ddl)
     return updates
@@ -532,7 +536,7 @@ class ControllerListener:
         self.first_listen = asyncio.Event()
         self._scheduling_change = asyncio.Event()
         self._flow_change = asyncio.Event()
-        self._inference: dict[asyncio.Event, int] = {}
+        self._job_waiters: dict[asyncio.Event, int] = {}
 
     def next_scheduling_change(self) -> asyncio.Event:
         if self._scheduling_change.is_set():
@@ -547,13 +551,13 @@ class ControllerListener:
         return self._flow_change
 
     @contextmanager
-    def inference_finished(self, job_id: int) -> Iterator[asyncio.Event]:
+    def job_finished(self, job_id: int) -> Iterator[asyncio.Event]:
         event = asyncio.Event()
-        self._inference[event] = job_id
+        self._job_waiters[event] = job_id
         try:
             yield event
         finally:
-            del self._inference[event]
+            del self._job_waiters[event]
 
     async def run(self, notify_detail: Callable[[int], None], notify_resync: Callable[[], None],
                   wake_workers: Callable[[], None]) -> None:
@@ -583,7 +587,7 @@ class ControllerListener:
                         await connection.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
                     wake_workers()
                     # First connect and reconnect can both race a completion.
-                    for event in self._inference:
+                    for event in self._job_waiters:
                         event.set()
                     notify_flow()
                     delay = 1
@@ -600,7 +604,7 @@ class ControllerListener:
                         except ValueError:
                             continue
                         if notice.channel == inference:
-                            for event, job_id in self._inference.items():
+                            for event, job_id in self._job_waiters.items():
                                 if job_id == identifier:
                                     event.set()
                         elif identifier > 0:
