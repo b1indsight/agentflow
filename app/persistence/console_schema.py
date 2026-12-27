@@ -39,7 +39,10 @@ SELECT f.id, f.repo, f.issue_number, f.state AS lifecycle, f.created_at,
 FROM flows f
 LEFT JOIN flow_executions x ON x.flow_id=f.id
 LEFT JOIN attempts a ON a.id=f.current_attempt_id
-LEFT JOIN LATERAL (SELECT candidate.*
+LEFT JOIN LATERAL (SELECT candidate.id, candidate.updated_at, candidate.state, candidate.kind,
+ candidate.result_received_at, candidate.result_applied_at, candidate.recovery_deadline,
+ candidate.assigned_worker_id, candidate.attempt, candidate.started_at, candidate.last_error,
+ candidate.prepare_last_error, candidate.verify_last_error
  FROM jobs candidate WHERE flow_id=f.id AND attempt_id=f.current_attempt_id
  AND budget IS NULL AND NOT COALESCE(candidate.payload ? 'awaiting_turn',FALSE) ORDER BY updated_at DESC,id DESC LIMIT 1) j ON TRUE
 LEFT JOIN LATERAL (

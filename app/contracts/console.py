@@ -299,7 +299,7 @@ class InferenceNotice(ConsoleModel):
     occurred_at: datetime
     updated_at: datetime
     attempts: int = Field(strict=True, ge=1)
-    max_attempts: Literal[1, 3]
+    max_attempts: int = Field(ge=1)
     last_failure_code: FailureCode
     last_worker_id: str | None
     backend: AdapterVersion | None

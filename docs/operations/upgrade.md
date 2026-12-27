@@ -1,16 +1,24 @@
 # 当前版本部署与重启
 
-## 升级到协议 v72
+## 从 v72 的 main 一次性迁移 Ask
 
-控制端和 Worker 需要一起升级。先停止派发，等运行中的任务结束，备份数据库并停止旧服务。启动新版控制端完成迁移后，再启动新版 Worker。回滚时同时恢复旧版程序和升级前的数据库。
+已有数据库以 `main` 提交 `db0bdeca` 的 v72 结构为起点。**先迁移，再启动新版控制端。** 新建空库可直接启动。仍在使用 v71 的库先用 `db0bdeca` 完成当时的升级。即使已经运行 v72，库里仍可能留有更早的回执。
 
-控制端将 v71 `inference` Job 的原始任务迁入 `jobs.payload.ask`。原 Job ID、请求 ID、失败消费状态和回执摘要都保留。旧的绝对截止时间和重试策略不再生效。新任务使用 `jobs.budget` 保存调用身份与来源，旧列 `jobs.inference` 留空。
+1. 停止新任务派发，等待执行结束，停掉旧控制端、Worker 和其他写入方。备份 PostgreSQL，先用恢复出的副本演练。新旧控制端的槽位字段和完成通知通道不同，不能混用。
+2. 在新版源码根目录运行[迁移脚本](../../scripts/migrate_ask.py)。把示例里的 `ask_target` 换成指向目标数据库和正确 schema 的 libpq 服务名，使用能修改表和视图的账号。第一条命令只读，检查 `pending` 报告中的独立 Ask 数、待转换回执数和关联结果计划数。
+3. 核对备份和预检结果后执行第二条命令。脚本在同一事务中获取排他锁、重新校验并写入。成功返回 `migrated`，再次检查应返回 `current`。在正式库重复相同步骤，再启动新版控制端和 Worker。
 
-如果已部署过仍使用旧槽位字段的 v72，也请按上面的步骤升级。Job 完成通知改用 `job_finished_` 前缀，新旧控制端不能混用。启动时控制端[迁移槽位和评审批次](../../app/persistence/database.py)。默认槽位将 `current_inference_job_id` 和 `last_inference_assigned_at` 迁入本行的 `current_job_id` 和 `last_assigned_at`，仓库槽位保留原值。评审批次的 `inference_job_id` 改名为 `ask_job_id`。
+```bash
+uv run --locked python -m scripts.migrate_ask --database-url 'service=ask_target'
+uv run --locked python -m scripts.migrate_ask --database-url 'service=ask_target' --apply
+uv run --locked python -m scripts.migrate_ask --database-url 'service=ask_target'
+```
 
-若[迁移检查](../../app/persistence/schema.py)发现仓库槽位记录了独立 Ask，或默认槽位的两列占用记录冲突，升级会中止。保持服务停止，核对原始 Job、Worker 槽位和分配令牌，确认任务归属后再继续。
+脚本把默认槽位的占用和领取时间迁入本行的 `current_job_id` 和 `last_assigned_at`，保留仓库槽位的值。评审批次原有任务关联迁到 `ask_job_id`。每次调用只保留请求 ID 和超时，提示词从冻结输入读取。旧 `flow_naming` 按文本处理。历史失败次数、通知和消费状态保留。
 
-v72 要求独立推理也发送 `Started` 和停止证明。两类 Ask 都用 `worker.execute` 和 `worker.stop`。模型后端由 `arguments.task.coding_agent` 指定。成功回执的输出位于 `terminal.result.output`，失败原因位于 `terminal.error`。v71 的 `worker.infer` 回执仅在读取时校验和转换。
+旧 `worker.infer` 回执校验通过后转入 `ResultInbox`，重算回执摘要并同步关联结果计划。已有 v72 回执的摘要保持不变。脚本不会重放模型调用或外部操作。迁移完成后删除 `jobs.inference` 和旧槽位列。
+
+如果锁冲突、任务归属冲突或回执校验失败，写入会回滚。保持服务停止，按报错检查写入方、Job、槽位或回执，处理后重新预检。成功后如需回退，恢复升级前的数据库备份和对应旧版程序。
 
 ## 检查 Worker 执行权限
 

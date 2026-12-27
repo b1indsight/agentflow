@@ -120,16 +120,14 @@ CREATE TABLE IF NOT EXISTS jobs (
   source_key TEXT,
   last_error TEXT,
   payload JSONB,
-  inference JSONB,
-  CONSTRAINT ck_jobs_kind_fields CHECK (
-    (kind='inference' AND inference IS NOT NULL)
-    OR (kind<>'inference' AND flow_id IS NOT NULL AND inference IS NULL)),
+  budget JSONB,
+  failure_consumed BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL,
   updated_at TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS ix_jobs_state ON jobs(state);
-CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_inference_request
-  ON jobs ((inference->'task'->>'request_id')) WHERE kind='inference';
+CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_ask_request
+  ON jobs ((payload->'ask'->'input'->>'request_id')) WHERE kind='ask';
 CREATE OR REPLACE FUNCTION preserve_job_owner() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF (OLD.flow_id,OLD.attempt_id) IS DISTINCT FROM (NEW.flow_id,NEW.attempt_id) THEN
@@ -371,6 +369,16 @@ BASE_BRANCH_UPGRADE = (
 )
 
 
+JOB_KIND_CONSTRAINT = """
+ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_kind_fields,
+  ADD CONSTRAINT ck_jobs_kind_fields CHECK (
+    (kind='session_archive' AND target_worker_id IS NOT NULL AND flow_id IS NULL
+        AND budget IS NULL AND payload IS NOT NULL)
+    OR (target_worker_id IS NULL AND (
+        (kind='ask' AND budget IS NOT NULL AND payload IS NOT NULL AND payload ? 'ask')
+        OR (kind NOT IN ('inference','session_archive') AND flow_id IS NOT NULL AND budget IS NULL))));
+"""
+
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
     ("workers", "resources_at"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS resources_at TIMESTAMPTZ",
@@ -418,12 +426,7 @@ COLUMN_ADDITIONS = {
     """,
     ("jobs", "target_worker_id"): """
         ALTER TABLE jobs ADD COLUMN IF NOT EXISTS target_worker_id TEXT;
-        ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_kind_fields,
-          ADD CONSTRAINT ck_jobs_kind_fields CHECK (
-            (kind='session_archive' AND target_worker_id IS NOT NULL AND flow_id IS NULL
-             AND inference IS NULL AND payload IS NOT NULL)
-            OR (target_worker_id IS NULL AND ((kind='inference' AND inference IS NOT NULL)
-            OR (kind NOT IN ('inference','session_archive') AND flow_id IS NOT NULL AND inference IS NULL))));
+    """ + JOB_KIND_CONSTRAINT + """
         CREATE UNIQUE INDEX IF NOT EXISTS worker_archive_job_identity ON jobs
           (target_worker_id, (payload->>'attempt_id'), (md5(payload->>'session_id')))
           NULLS NOT DISTINCT WHERE kind='session_archive';
@@ -587,47 +590,6 @@ CREATE TABLE IF NOT EXISTS task_schedules (
 );
 """
 
-# The default row used to carry both the worker's last workspace assignment
-# and its own Ask timestamp. Only the latter belongs to the default slot.
-WORKER_SLOT_UPGRADE = """
-DO $$
-BEGIN
-    IF EXISTS (SELECT FROM workers WHERE
-        (repository IS NOT NULL AND current_inference_job_id IS NOT NULL)
-        OR (repository IS NULL AND current_job_id IS NOT NULL
-            AND current_job_id IS DISTINCT FROM current_inference_job_id)) THEN
-        RAISE EXCEPTION 'conflicting worker slot assignments; inspect offline';
-    END IF;
-END $$;
-UPDATE workers SET current_job_id=current_inference_job_id,
-    last_assigned_at=last_inference_assigned_at WHERE repository IS NULL;
-ALTER TABLE workers DROP COLUMN current_inference_job_id,
-    DROP COLUMN last_inference_assigned_at,
-    ADD FOREIGN KEY (current_job_id) REFERENCES jobs(id);
-"""
-
-# Migrate v71 inference rows once, discarding the retired deadline and retry policy.
-ASK_JOB_UPGRADE = """
-ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_kind_fields;
-ALTER TABLE jobs ADD COLUMN IF NOT EXISTS budget JSONB;
-ALTER TABLE jobs ADD COLUMN IF NOT EXISTS failure_consumed BOOLEAN NOT NULL DEFAULT FALSE;
-UPDATE jobs SET kind='ask',
-    payload=jsonb_build_object('ask', jsonb_build_object('kind','ask','input',inference->'task')),
-    failure_consumed=COALESCE((inference->>'consumed')::boolean,FALSE),
-    budget=(inference - ARRAY['task','consumed','deadline_at','avoid_workers','excluded_workers','next_attempt_at'])
-        || jsonb_build_object('logical_call_id',inference->'task'->>'request_id'),
-    inference=NULL WHERE kind='inference';
-ALTER TABLE jobs ADD CONSTRAINT ck_jobs_kind_fields CHECK (inference IS NULL AND (
-    (kind='session_archive' AND target_worker_id IS NOT NULL AND flow_id IS NULL
-        AND budget IS NULL AND payload IS NOT NULL)
-    OR (target_worker_id IS NULL AND (
-        (kind='ask' AND budget IS NOT NULL AND payload IS NOT NULL AND payload ? 'ask')
-        OR (kind NOT IN ('inference','session_archive') AND flow_id IS NOT NULL AND budget IS NULL)))));
-CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_ask_request
-    ON jobs ((payload->'ask'->'input'->>'request_id')) WHERE kind='ask';
-DROP INDEX IF EXISTS ux_jobs_inference_request;
-"""
-
 SCHEMAS = (
     SCHEMA,
     TASK_SCHEDULES,
@@ -636,7 +598,6 @@ SCHEMAS = (
     MERGE_SCHEMA,
     WORKER_IDENTITIES,
     *COLUMN_ADDITIONS.values(),
-    ASK_JOB_UPGRADE,
     SCHEDULING_SCHEMA,
     JOB_FLOW_KIND_INDEX,
     STOP_SCHEMA,

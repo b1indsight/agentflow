@@ -89,23 +89,11 @@ class AskTask(ProtocolModel):
             raise ValueError("Ask input does not match its job")
         return task
 
-    @staticmethod
-    def invocation_id(job: Job) -> str | None:
-        """Recover the invocation identity used to correlate a standalone answer."""
-        if job.budget is None:
-            return None
-        if job.budget.current_task is not None:
-            return job.budget.current_task.request_id
-        if job.assignment_token is None or job.budget.assignment_epoch is None:
-            return None
-        return execution_call_id(job.id, job.assignment_token)
-
     def invocation_input(self, job: Job) -> StandaloneAskInput:
-        """Rebuild the assigned input without storing another copy of the prompt."""
-        request_id = self.invocation_id(job)
-        if request_id is None or job.budget is None or not isinstance(self.input, StandaloneAskInput):
+        """Combine the frozen prompt with the claimed invocation."""
+        if job.budget is None or job.budget.invocation is None or not isinstance(self.input, StandaloneAskInput):
             raise ValueError("Ask requires its authorized input")
-        return job.budget.current_task or self.input.model_copy(update={"request_id": request_id})
+        return self.input.model_copy(update=job.budget.invocation.model_dump())
 
     @model_validator(mode="after")
     def _validate_scope(self) -> Self:

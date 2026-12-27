@@ -24,7 +24,7 @@ from app.controler.workflow.ask import AskJobs, JobPending
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.preparation import ExecutionInputs
 from app.domain import ask
-from app.domain.models import CodingExecutionResult, Job, JobKind, JobState
+from app.domain.models import CodingExecutionResult, JobKind, JobState
 from app.github import Batch, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
 from app.persistence.console import ConsoleStore
@@ -56,19 +56,6 @@ def request():
                                   timeout_seconds=10)
 
 
-def test_historical_ask_keeps_its_recorded_invocation_during_recovery():
-    frozen = request()
-    historical = frozen.model_copy(update={"request_id": "c" * 32, "timeout_seconds": 4.0})
-    job = Job.model_validate({
-        "id": 7, "flow_id": None, "attempt_id": None, "kind": "ask", "state": "done",
-        "payload": {"ask": AskTask(input=frozen).model_dump(mode="json")},
-        "assignment_token": "old-token",
-        "budget": {"logical_call_id": frozen.request_id, "current_task": historical.model_dump(mode="json")},
-    })
-    assert AskTask.invocation_id(job) == historical.request_id
-    assert AskTask.from_job(job).invocation_input(job).digest == historical.digest
-
-
 def test_enqueuing_ask_enforces_capacity_before_mutating_queue(store):
     queue = DispatchQueue()
     first, second = (
@@ -93,35 +80,6 @@ def test_standalone_ask_retains_console_dispatch_counter(store):
     job = store.jobs.enqueue_ask(AskTask(input=request()), flow_id=flow.id)
     summary = next(item for item in ConsoleStore(store.database).jobs(flow.id).items if item.id == job.id)
     assert job.kind is JobKind.ASK and summary.kind == "inference" and summary.attempt == 0
-
-
-@pytest.mark.isolated_schema
-def test_upgrade_standalone_ask_preserves_identity_and_deduplication(store):
-    from app.persistence.console_schema import CONSOLE_FACTS_VIEW
-
-    task = request()
-    job = store.jobs.enqueue_ask(AskTask(input=task))
-    with store.connection() as connection:
-        connection.execute("ALTER TABLE jobs DROP CONSTRAINT ck_jobs_kind_fields")
-        connection.execute("DROP INDEX ux_jobs_ask_request")
-        connection.execute(
-            "CREATE UNIQUE INDEX ux_jobs_inference_request ON jobs ((inference->'task'->>'request_id'))"
-            " WHERE kind='inference'"
-        )
-        connection.execute(
-            "UPDATE jobs SET kind='inference',inference=(budget-'logical_call_id')"
-            " || jsonb_build_object('task',payload->'ask'->'input','deadline_at',now(),"
-            " 'avoid_workers',ARRAY['w1'],'excluded_workers',ARRAY['w2'],'next_attempt_at',now()),"
-            " payload=NULL WHERE id=%s", (job.id,),
-        )
-        connection.execute("DROP VIEW console_facts")
-        connection.execute("ALTER TABLE jobs DROP COLUMN budget, DROP COLUMN failure_consumed")
-        connection.execute(CONSOLE_FACTS_VIEW.replace("budget IS NULL", "kind<>'inference'"))
-    store.database.init_db()
-    store.database.init_db()
-    restored = required(store.jobs.get_job(job.id))
-    assert restored == job and restored.kind is JobKind.ASK and not restored.uses_workspace
-    assert store.jobs.enqueue_ask(AskTask(input=task)).id == job.id
 
 
 async def settled(store, job, state):

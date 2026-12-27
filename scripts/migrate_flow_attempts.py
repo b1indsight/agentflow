@@ -10,13 +10,13 @@ from psycopg.rows import dict_row
 from app.persistence.database import (
     FLOW_TABLES,
     Row,
-    ask_column_updates,
     require_current_schema,
     require_worker_key,
     schema_columns,
     schema_relations,
 )
 from app.persistence.schema import GITHUB_SYNC_UPGRADE, SCHEMAS
+from scripts.migrate_ask import migrate_jobs, migrate_slots
 
 
 def flow_schema_version(connection: Connection[Row]) -> str:
@@ -200,8 +200,22 @@ def _freeze(c: Connection[Row]) -> None:
     # A public link names a worker file, not a Flow. Retire old capabilities as one registry.
     c.execute("ALTER TABLE worker_file_links RENAME TO historical_worker_file_links")
     c.execute(GITHUB_SYNC_UPGRADE)
-    for update in ask_column_updates(schema_columns(c)):
-        c.execute(update)
+    migrate_slots(c, apply=True)
+    # Only this archived round-ledger importer predates the v72 Ask envelope.
+    if ("jobs", "inference") in schema_columns(c):
+        c.execute("""
+            ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_kind_fields,
+                ADD COLUMN IF NOT EXISTS budget JSONB,
+                ADD COLUMN IF NOT EXISTS failure_consumed BOOLEAN NOT NULL DEFAULT FALSE;
+            UPDATE jobs SET kind='ask',
+                payload=jsonb_build_object('ask',jsonb_build_object('kind','ask','input',inference->'task')),
+                failure_consumed=COALESCE((inference->>'consumed')::boolean,FALSE),
+                budget=(inference - ARRAY['task','consumed','deadline_at','avoid_workers','excluded_workers','next_attempt_at'])
+                    || jsonb_build_object('logical_call_id',inference->'task'->>'request_id')
+                WHERE kind='inference';
+            ALTER TABLE jobs DROP COLUMN inference;
+        """)
+        migrate_jobs(c, apply=True)
     for schema in SCHEMAS:
         c.execute(schema)
     # Keep coverage, timestamps, gaps, cursors and source content. Stopping a scan does not

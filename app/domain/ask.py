@@ -148,7 +148,8 @@ class InferenceSummary(AskModel):
 
     logical_call_id: RequestId
     attempts: int = Field(strict=True, ge=0)
-    max_attempts: Literal[1, 3] = 1
+    # A recorded fact for notifications, never a retry budget.
+    max_attempts: int = Field(default=1, ge=1, strict=True)
     stop_reason: StopReason
     last_failure_code: FailureCode
     last_worker_id: str | None = None
@@ -158,24 +159,26 @@ class InferenceSummary(AskModel):
 
     @property
     def notify(self) -> bool:
-        return self.last_failure_code != "cancelled" and (self.attempts >= self.max_attempts or (
-            self.attempts > 0 and self.stop_reason == "deadline"
-        ))
+        return self.attempts > 0 and self.last_failure_code != "cancelled"
+
+
+class AskInvocation(AskModel):
+    """The two input fields fixed at dispatch for receipt verification."""
+
+    request_id: RequestId
+    timeout_seconds: float = Field(gt=0, allow_inf_nan=False)
 
 
 class ExecutionBudget(AskModel):
     """Attribution, assignment and settlement facts for a standalone Ask."""
 
     logical_call_id: RequestId
-    # Historical invocations may have a distinct timeout or a pre-v72 request ID.
-    # New assignments derive the input from the frozen payload and assignment token.
-    current_task: StandaloneAskInput | None = Field(default=None, exclude_if=lambda value: value is None)
-    # Retain "flow_naming" solely so persisted historical inference rows still deserialize.
-    validation: Literal["text", "review", "flow_naming"] = "text"
+    validation: Literal["text", "review"] = "text"
     batch_id: int | None = None
     source_attempt_id: int | None = None
     context_digest: str | None = None
 
+    invocation: AskInvocation | None = None
     assignment_epoch: str | None = None
     coding_agent: CodingBackend | None = None
     backend: AdapterVersion | None = None

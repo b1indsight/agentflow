@@ -7,7 +7,6 @@ from threading import Barrier
 from uuid import NAMESPACE_URL, uuid5
 
 import pytest
-from psycopg.errors import RaiseException
 
 from app.communication.server_protocol import ProtocolViolation
 from app.contracts.protocol.common import PROTOCOL_VERSION, message_header
@@ -21,6 +20,7 @@ from app.domain.scheduling.policy import evaluate
 from app.persistence.console import ConsoleStore
 from app.persistence.database import required
 from app.persistence.store import Store
+from scripts.migrate_ask import migrate
 from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec
 
 
@@ -561,7 +561,7 @@ def test_mixed_jobs_use_creation_order_and_independent_capacity(store: Store, wo
 
 
 @pytest.mark.isolated_schema
-def test_slot_upgrade_preserves_both_claims_and_review_link(store: Store) -> None:
+def test_slot_upgrade_preserves_both_claims_and_review_link(store: Store, postgresql_url: str) -> None:
     connect(store, "a")
     provision(store, "a")
     assert store.workers.worker_ready("a", "epoch", ask.InferenceCapability(adapter_version="test"))
@@ -579,6 +579,7 @@ def test_slot_upgrade_preserves_both_claims_and_review_link(store: Store) -> Non
 
     # Recreate the old default row, including a later workspace assignment timestamp.
     sql_exec(store, """
+        ALTER TABLE jobs ADD COLUMN inference JSONB;
         ALTER TABLE workers DROP CONSTRAINT workers_current_job_id_fkey,
             ADD COLUMN current_inference_job_id BIGINT REFERENCES jobs(id),
             ADD COLUMN last_inference_assigned_at TIMESTAMPTZ;
@@ -586,18 +587,26 @@ def test_slot_upgrade_preserves_both_claims_and_review_link(store: Store) -> Non
             last_inference_assigned_at=last_assigned_at, last_assigned_at=last_assigned_at + interval '1 hour'
             WHERE repository IS NULL;
         ALTER TABLE review_batches RENAME COLUMN ask_job_id TO inference_job_id;
+        ALTER TABLE review_batches RENAME CONSTRAINT review_batches_ask_job_id_fkey TO review_batches_inference_job_id_fkey;
     """)
     sql_exec(store, "UPDATE review_batches SET inference_job_id=%s WHERE id=%s", (standalone.id, batch.id))
     # A contradictory ownership record must stop the upgrade before either claim is lost.
     sql_exec(store, "UPDATE workers SET current_job_id=%s WHERE repository IS NULL", (initial.id,))
-    with pytest.raises(RaiseException, match="conflicting worker slot assignments"):
+    with pytest.raises(ValueError, match="scripts.migrate_ask"):
         store.init_db()
+    for apply in (False, True):
+        with pytest.raises(ValueError, match="conflicting worker slot assignments"):
+            migrate(postgresql_url, apply=apply)
     assert store.database.scalar("SELECT current_inference_job_id FROM workers WHERE repository IS NULL") == standalone.id
     sql_exec(store, "UPDATE workers SET current_job_id=NULL WHERE repository IS NULL")
-    store.init_db()
+    assert migrate(postgresql_url)["status"] == "pending"
+    assert migrate(postgresql_url, apply=True)["applied"]
+    assert migrate(postgresql_url, apply=True)["status"] == "current"
     store.init_db()
     assert store.workers.list_workspaces("a") == slots
     assert store.database.scalar("SELECT ask_job_id FROM review_batches WHERE id=%s", (batch.id,)) == standalone.id
+    assert store.database.scalar("""SELECT count(*) FROM pg_constraint WHERE conrelid='review_batches'::regclass
+        AND conname='review_batches_ask_job_id_fkey'""") == 1
 
 
 def test_standalone_ask_uses_one_default_slot_with_local_preference(store: Store) -> None:

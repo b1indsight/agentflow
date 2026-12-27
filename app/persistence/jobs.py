@@ -489,7 +489,6 @@ class JobStore(Repository):
             raise ValueError("missing execution result")
         result = decode_result_inbox(
             job.result_payload, job_id=job.id, assignment_token=job.assignment_token, result_digest=job.result_digest,
-            expected_reply_to=AskTask.invocation_id(job),
         ).terminal
         if not isinstance(result, (Succeeded, Failed)):
             raise TypeError("expected execution terminal")
@@ -511,7 +510,7 @@ class JobStore(Repository):
                 raise ValueError("unexpected workspace answer")
         else:
             call = job.budget
-            if (call is None or output.request_id != AskTask.invocation_id(job)
+            if (call is None or call.invocation is None or output.request_id != call.invocation.request_id
                     or output.adapter_version != call.backend):
                 raise ValueError("answer does not match its authorized call")
         return output

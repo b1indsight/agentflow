@@ -3,8 +3,8 @@
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
-from app.contracts.protocol.execution import AskTask
-from app.domain.ask import StandaloneAskInput
+from app.contracts.protocol.execution import AskTask, execution_call_id
+from app.domain.ask import AskInvocation, StandaloneAskInput
 from app.domain.job_policy import (
     capability_rank,
     resolve_inference_backend,
@@ -64,7 +64,7 @@ class JobSchedulingService:
                     continue
                 flow, job, row = locked
                 selected = self._place(
-                    tx, job, flow, row, workers, worker_id, connection_epoch, blocked_flows or frozenset(),
+                    tx, job, flow, row, workers, worker_id, connection_epoch, token, blocked_flows or frozenset(),
                 )
                 if selected is None:
                     continue
@@ -76,7 +76,7 @@ class JobSchedulingService:
     @staticmethod
     def _place(
         tx: Database, job: Job, flow: Flow | None, row: WorkspaceCandidate | None,
-        available: list[WorkerRecord], worker_id: str, connection_epoch: str,
+        available: list[WorkerRecord], worker_id: str, connection_epoch: str, token: str,
         blocked_flows: AbstractSet[tuple[str, str, int]],
     ) -> Placement | None:
         """Recheck the locked candidate and return its concrete slot and frozen inputs."""
@@ -126,7 +126,9 @@ class JobSchedulingService:
             )
             prepared = call.model_copy(
                 update={
-                    "current_task": None,
+                    "invocation": AskInvocation(
+                        request_id=execution_call_id(job.id, token), timeout_seconds=request.timeout_seconds,
+                    ),
                     "assignment_epoch": connection_epoch,
                     "coding_agent": agent,
                     "backend": backend,

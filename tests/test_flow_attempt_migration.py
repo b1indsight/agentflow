@@ -26,7 +26,7 @@ def legacy(postgresql_url):
             DROP TABLE flowtool_schema_version;
             ALTER TABLE flows DROP history_only;
             DROP TRIGGER preserve_job_owner ON jobs;
-            ALTER TABLE jobs DROP CONSTRAINT ck_jobs_kind_fields;
+            ALTER TABLE jobs DROP CONSTRAINT ck_jobs_kind_fields, ADD COLUMN inference JSONB;
             DROP INDEX ux_jobs_ask_request;
             DROP TRIGGER require_selected_attempt ON flows;
             ALTER TABLE flows ADD current_round_no integer NOT NULL DEFAULT 1;
@@ -73,7 +73,8 @@ def legacy(postgresql_url):
               VALUES(10,7,'archive','done',1,'2026-01-02','2026-01-02'),
                     (11,7,'initial','failed',2,'2026-01-03','2026-01-03');
             INSERT INTO jobs(kind,state,inference,created_at,updated_at)
-              VALUES ('inference','failed','{}',now(),now());
+              VALUES ('inference','failed','{"task":{"request_id":"11111111111111111111111111111111",
+                "messages":[{"role":"user","content":"old call"}]}}',now(),now());
             UPDATE jobs SET started_at=created_at,result_payload='{"old":"receipt"}',result_digest='original',
               result_received_at=now(),result_applied_at=now() WHERE id=10;
             INSERT INTO result_applications VALUES(10,'original','{"old":"plan"}',now());
