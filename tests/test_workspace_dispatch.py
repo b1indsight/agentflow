@@ -130,7 +130,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
         os="linux", arch="x86_64", available_cores=4 * capacity,
         available_ram_bytes=8 * GiB * capacity, free_disk_bytes=20 * GiB * capacity,
     )
-    monkeypatch.setattr("app.worker.transport.state.sample", lambda _: snapshot)
+    monkeypatch.setattr("app.worker.transport.workspace.sample", lambda _: snapshot)
     monkeypatch.setattr("app.worker.transport.state.RESOURCE_REPORT_INTERVAL", 0.2)
     root, _ = managed_seed(tmp_path)
     shutil.copytree(root / "repos/owner/repo", root / "repos/owner/other")
@@ -166,7 +166,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
             host_transport, worker_transport = in_process_transport_pair()
             host_task = asyncio.create_task(host(host_transport))
             worker_task = asyncio.create_task(worker._serve_connection(worker_transport))
-            await wait_until(lambda: worker._connected)
+            await wait_until(lambda: worker.connected)
             callbacks = state["callbacks"]
             assert callbacks is not None
             # Ready permits the first heartbeats. Each installs its own route on arrival.
@@ -274,7 +274,7 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
             assert required(store.jobs.get_job(bad_job.id)).state is JobState.QUEUED
             worker.finish[good_job.id].set()
             await wait_until(lambda: worker.executions[good_job.required_flow_id].state.load().acknowledged)
-            assert worker._connected
+            assert worker.connected
             replies = [(index, item) for index, message in enumerate(messages)
                        for item in message.payload if isinstance(item, ProvisionResult)]
             assert [(item.repository, item.error) for _, item in replies] == [

@@ -9,11 +9,15 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
-from pydantic import TypeAdapter
-
 from app.worker.errors import VcsVerificationError
 from app.worker.state.history import migrate_history
-from app.worker.state.inventory import Workspace, decode_inference, index_workspaces
+from app.worker.state.inventory import (
+    INFERENCE,
+    POOL_ROOT,
+    SLOTS,  # noqa: F401 -- compatibility re-export
+    read_inventory,
+    validate_worker_id,  # noqa: F401 -- compatibility re-export
+)
 from app.worker.state.legacy import (
     normalize_execution,
     normalize_slot,
@@ -45,7 +49,6 @@ _COLUMNS = """
 
 def _execution_values(record: ExecutionRecord) -> dict[str, Any]:
     values = record.model_dump(mode="json")
-    values.setdefault("coding_agent", None)
     for key in _COMPOUND:
         if values[key] is not None:
             values[key] = json.dumps(values[key])
@@ -158,41 +161,6 @@ def _upgrade_execution_storage(db: sqlite3.Connection) -> None:
     db.execute("DROP TABLE old_executions")
 
 
-_ROOT_IDENTITY = TypeAdapter(tuple[str, int, int])
-
-
-def validate_worker_id(value: str) -> str:
-    if not isinstance(value, str) or not value.strip():
-        raise VcsVerificationError("workspace", "empty worker identity")
-    return value
-
-
-def read_inventory(
-    rows: dict[str, str], owner: sqlite3.Row | None,
-) -> tuple[tuple[str, bool] | None, dict[str, Workspace]]:
-    """Consume the full workspace manifest using the same checks at upgrade and startup."""
-    try:
-        if owner is not None:
-            validate_worker_id(owner[0])
-        if not rows:
-            return None, {}
-        if owner is None:
-            raise ValueError("missing worker identity")
-        _ROOT_IDENTITY.validate_json(rows.pop(POOL_ROOT))
-        raw = rows.pop(INFERENCE, None)
-        name, identity = decode_inference(json.loads(raw)) if raw is not None else (None, None)
-        entries = []
-        for key, raw in rows.items():
-            workspace = Workspace.model_validate_json(raw)
-            if key != SLOTS + workspace.id:
-                raise ValueError("workspace identity differs from its key")
-            entries.append(workspace)
-    except (KeyError, ValueError) as error:
-        raise VcsVerificationError("workspace", "invalid workspace manifest") from error
-    inference = (name, identity is not None) if name is not None else None
-    return inference, index_workspaces(name, entries)
-
-
 def _upgrade_inventory(db: sqlite3.Connection) -> None:
     rows = dict(db.execute("SELECT key,value FROM kv WHERE key GLOB 'workspace/*'"))
     owner = db.execute("SELECT value FROM kv WHERE key=?", (WORKER_ID,)).fetchone()
@@ -205,7 +173,7 @@ def _upgrade_inventory(db: sqlite3.Connection) -> None:
             if entry != raw:
                 rows[key] = json.dumps(entry)
                 db.execute("UPDATE kv SET value=? WHERE key=?", (rows[key], key))
-        read_inventory(rows, owner)
+        read_inventory(rows, owner[0] if owner is not None else None)
     except (TypeError, ValueError, VcsVerificationError) as error:
         raise ExecutionStateError("invalid workspace manifest") from error
 
@@ -247,9 +215,6 @@ def _initialize(db: sqlite3.Connection) -> None:
 
 
 WORKER_ID = "worker/id"
-POOL_ROOT = "workspace/root"
-INFERENCE = "workspace/inference"
-SLOTS = "workspace/slot/"
 
 
 @contextmanager

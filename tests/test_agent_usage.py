@@ -86,6 +86,7 @@ async def test_agy_session_counters_and_model_quota(tmp_path, monkeypatch, model
 
     async def quota(command, **kwargs):
         assert command == ["agy", "usage", "--json"]
+        assert kwargs["discard_stderr"] is True
         groups = [{"buckets": [
             {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.45,
              "reset_time": "2030-01-01T00:00:00Z"},
@@ -142,3 +143,8 @@ async def test_agy_tail_identifies_group_without_reporting_partial_totals(tmp_pa
     usage = await AgyAgent().read_usage(f"agy-{SESSION}")
     assert usage and usage.quota_group == "agy-3p" and usage.tokens is None
     assert usage.windows[0].used_percent == 30
+
+
+@pytest.mark.parametrize("bad_session", ["agy-not-a-uuid", SESSION, f"agy-{SESSION.upper()}"])
+async def test_agy_usage_ignores_invalid_session_ids(bad_session):
+    assert await AgyAgent().read_usage(bad_session) is None

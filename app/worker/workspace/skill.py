@@ -19,16 +19,11 @@ from pydantic import AliasChoices, AliasPath, BaseModel, Field, TypeAdapter
 
 from app.contracts.protocol.workspace import SkillRepositorySource
 from app.domain.vcs import is_commit_sha
+from app.worker.errors import VcsVerificationError
 from app.worker.state.database import KeyValue, transaction, write_private_record
+from app.worker.workspace import vcs_cmd
 from app.worker.workspace.credentials import repository_credential_environment
 from app.worker.workspace.filesystem import filesystem_operation
-from app.worker.workspace.vcs import (
-    VcsVerificationError,
-    _required_stdout,
-    _run,
-    _vcs_environment,
-    git_args,
-)
 
 if TYPE_CHECKING:
     from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceCheckout
@@ -53,6 +48,12 @@ def pin_key(slot: str) -> str:
     return f"skill/pin/{slot}"
 
 
+def _validate_sha(sha: str | None, message: str) -> str | None:
+    if sha is not None and not is_commit_sha(sha):
+        raise VcsVerificationError("bootstrap", message)
+    return sha
+
+
 class SkillLinks:
     """Installed link targets and pinned snapshot for one workspace slot."""
 
@@ -66,20 +67,18 @@ class SkillLinks:
     def entries(self) -> dict[str, str]:
         with transaction(self.root) as db:
             rows = db.execute("SELECT key,value FROM kv WHERE key>=? AND key<? ORDER BY rowid", self.bounds)
-            return SKILL_LINKS.validate_python({key[len(self.prefix):]: value for key, value in rows})
+            raw = {key[len(self.prefix):]: value for key, value in rows}
+        try:
+            return SKILL_LINKS.validate_python(raw)
+        except ValueError as error:
+            raise VcsVerificationError("bootstrap", "invalid skill link receipt") from error
 
     def pinned(self) -> str | None:
-        sha = KeyValue(self.root, self.pin_entry).get()
-        if sha is not None and not is_commit_sha(sha):
-            raise VcsVerificationError("bootstrap", "invalid skill snapshot pin")
-        return sha
+        return _validate_sha(KeyValue(self.root, self.pin_entry).get(), "invalid skill snapshot pin")
 
     def directories(self, workspace: Path) -> tuple[Path, ...]:
         """Return verified real target directories for worker-installed skill links."""
-        try:
-            entries = self.entries()
-        except ValueError as error:
-            raise VcsVerificationError("bootstrap", "invalid skill link receipt") from error
+        entries = self.entries()
         links = workspace / ".agents/skills"
         if _unsafe_links(links):
             return ()
@@ -126,8 +125,7 @@ class SkillLinks:
         if checkout is None:
             self.clear(workspace)
             return []
-        if not is_commit_sha(checkout.name):
-            raise VcsVerificationError("bootstrap", "invalid skill snapshot pin")
+        _validate_sha(checkout.name, "invalid skill snapshot pin")
         return self._replace(workspace, checkout, None)
 
     def _replace(self, workspace: Path, checkout: Path, selected: list[str] | None) -> list[str]:
@@ -221,8 +219,9 @@ async def clone_skills(inference: Path, source: SkillRepositorySource) -> Path:
     snapshots.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=snapshots) as temporary:
         checkout = Path(temporary) / "checkout"
-        code, _, _ = await _run(
-            *git_args(allow_credentials=True),
+        await vcs_cmd.vcs_stdout(
+            "bootstrap",
+            "git",
             "clone",
             "--depth=1",
             "--single-branch",
@@ -230,12 +229,11 @@ async def clone_skills(inference: Path, source: SkillRepositorySource) -> Path:
             f"https://github.com/{source.repository}.git",
             str(checkout),
             cwd=Path(temporary),
-            environment=_vcs_environment() | repository_credential_environment(source.repository, source.token),
-            stage="bootstrap",
+            environment=vcs_cmd.vcs_environment() | repository_credential_environment(source.repository, source.token),
+            allow_credentials=True,
+            error_message="skill repository clone failed",
         )
-        if code:
-            raise VcsVerificationError("bootstrap", "skill repository clone failed")
-        sha = await _required_stdout(
+        sha = await vcs_cmd.vcs_stdout(
             "bootstrap", "git", "rev-parse", "--verify", "HEAD^{commit}", cwd=checkout
         )
         target = snapshots / sha
@@ -313,10 +311,7 @@ class SkillService:
     def _version(self, inference: Path, repository: str | None) -> str | None:
         slot = self._slot_id(inference)
         key = latest_key(slot) if repository is None else version_key(slot, repository)
-        sha = KeyValue(self.root, key).get()
-        if sha is not None and not is_commit_sha(sha):
-            raise VcsVerificationError("bootstrap", "invalid skill snapshot record")
-        return sha
+        return _validate_sha(KeyValue(self.root, key).get(), "invalid skill snapshot record")
 
     async def _refresh(self, source: SkillRepositorySource | None) -> None:
         inference = self._inference()
@@ -372,13 +367,19 @@ class SkillService:
         snapshots = {p for p in root.iterdir() if _published_snapshot(p)}
         if len(snapshots) < 2:
             return
-        last = root / (self._version(inference, None) or "")
+        slot = self._slot_id(inference)
+        latest = latest_key(slot)
+        repo_key = version_key(slot, self.repository) if self.repository is not None else None
+        with transaction(self.root) as db:
+            keys = (latest, repo_key) if repo_key is not None else (latest,)
+            placeholders = ",".join("?" for _ in keys)
+            versions = dict(db.execute(f"SELECT key,value FROM kv WHERE key IN ({placeholders})", keys))
+            pinned_rows = db.execute("SELECT value FROM kv WHERE key GLOB 'skill/pin/*'").fetchall()
+        last = root / (_validate_sha(versions.get(latest), "invalid skill snapshot record") or "")
         # On upgrade with no publication record, keep one even if all links are gone.
         keep = set(self._pins) | {last if last in snapshots else min(snapshots)}
-        if self.repository is not None and (sha := self._version(inference, self.repository)):
+        if repo_key is not None and (sha := _validate_sha(versions.get(repo_key), "invalid skill snapshot record")):
             keep.add(root / sha)
-        with transaction(self.root) as db:
-            pinned_rows = db.execute("SELECT value FROM kv WHERE key GLOB 'skill/pin/*'").fetchall()
         for (sha,) in pinned_rows:
             if is_commit_sha(sha):
                 keep.add(root / sha)

@@ -9,10 +9,8 @@ from pydantic import SecretStr
 
 from app.communication.inprocess import in_process_transport_pair
 from app.communication.session import Session, SessionClosed
-from app.contracts.protocol.common import message_header
 from app.contracts.protocol.messages import (
     Register,
-    ServerMessage,
     ServerMessageUnion,
     WorkerMessageUnion,
     parse_worker_message,
@@ -22,8 +20,9 @@ from app.domain.inference_models import LOCAL_BUB_WORKER_ID
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.bub import BubCodingAgent
 from app.worker.config import WorkerSettings
+from app.worker.errors import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
-from app.worker.transport.inference import InferenceProtocolError
+from app.worker.transport.framing import server_control_ack
 
 type ServeSession = Callable[[str, Register, Session[WorkerMessageUnion, ServerMessageUnion]], Awaitable[None]]
 
@@ -51,14 +50,6 @@ def start_local_bub(
     return asyncio.create_task(supervise())
 
 
-def _server_ack(message_id: str) -> ServerMessage:
-    # Same directional receipt as controller transport, without importing controller ownership.
-    return ServerMessage(
-        **(message_header(None) | {"ack": True, "ack_id": message_id}),
-        control=None, payload=[],
-    )
-
-
 async def serve_local_inference(serve: ServeSession, agent: CodingAgent) -> None:
     """Serve a preflighted bub provider until disconnect or controller task cancellation.
 
@@ -69,7 +60,7 @@ async def serve_local_inference(serve: ServeSession, agent: CodingAgent) -> None
     """
     host_transport, worker_transport = in_process_transport_pair()
     host = Session[WorkerMessageUnion, ServerMessageUnion](
-        host_transport, parse=parse_worker_input, make_ack=_server_ack, epoch=uuid4().hex,
+        host_transport, parse=parse_worker_input, make_ack=server_control_ack, epoch=uuid4().hex,
     )
     # Bub shares the control process and must never enable native host execution.
     settings = WorkerSettings(
@@ -81,7 +72,7 @@ async def serve_local_inference(serve: ServeSession, agent: CodingAgent) -> None
         try:
             register = parse_worker_message(await host_transport.receive_text())
             if not isinstance(register, Register) or register.worker_id != LOCAL_BUB_WORKER_ID:
-                raise InferenceProtocolError("invalid local worker registration")
+                raise WorkerProtocolError("invalid local worker registration")
             host.register_control(register)
             host.start()
             await serve(LOCAL_BUB_WORKER_ID, register, host)

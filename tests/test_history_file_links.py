@@ -927,7 +927,7 @@ async def test_read_only_page_charges_stored_pairing_key_once(worker, tmp_path, 
     assert "anonymous_id" not in together.model_dump_json()
     assert "private" not in together.model_dump_json()
     size = sum(len(item.model_dump_json().encode()) for item in together.items)
-    monkeypatch.setattr("app.worker.agents.codex.MAX_PAGE", size - 1)
+    monkeypatch.setattr("app.worker.agents.codex.history.MAX_PAGE", size - 1)
     first = await worker.read_history(query)
     assert first.has_more and first.items == together.items[:1]
     tail = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, read_only=True, cursor=first.next_cursor))
@@ -981,3 +981,82 @@ async def test_encoded_secret_cannot_reappear_when_link_does_not_fit(worker, tmp
     await HistoryRecovery(worker.history_store, history).recover(path, (_BINDING, 1))
     (line, refs), = worker.history_store.export_jsonl(1, offset=0, limit=1, with_attachments=True)
     assert b"turn" not in line and not refs
+
+
+async def test_link_record_short_circuits_plain_text_while_enforcing_limits_and_file_url_mask(monkeypatch):
+    from app.worker.agents import history_links
+
+    to_thread_calls = 0
+    real_to_thread = asyncio.to_thread
+
+    async def counting_to_thread(func, /, *args, **kwargs):
+        nonlocal to_thread_calls
+        to_thread_calls += 1
+        return await real_to_thread(func, *args, **kwargs)
+
+    async def forbid_register(_source):
+        pytest.fail("plain text with no spans must not register files")
+
+    monkeypatch.setattr("app.worker.agents.history_links.asyncio.to_thread", counting_to_thread)
+    monkeypatch.setattr(history_links, "_resolve", AsyncMock(side_effect=AssertionError("unexpected _resolve")))
+    monkeypatch.setattr(history_links, "_finalize", Mock(side_effect=AssertionError("unexpected _finalize")))
+
+    file_ref = "/api/files/" + "a" * 32
+    plain = HistoryItem(id="live:1", role="assistant", kind="message", content={"text": f"see {file_ref}"})
+    linked = await history_links.link_record(plain, forbid_register, deadline=asyncio.get_running_loop().time() + 5, live=True)
+    assert linked.content.text == "see " + "*" * len(file_ref)
+    assert to_thread_calls == 1
+
+    monkeypatch.setattr(history_links, "MAX_HISTORY_CONTENT", 4)
+    oversized = HistoryItem(id="live:2", role="assistant", kind="message", content={"text": "too long"})
+    capped = await history_links.link_record(oversized, forbid_register, deadline=asyncio.get_running_loop().time() + 5, live=True)
+    assert capped.content.text == "[history_limit]" and capped.truncated is True
+    with pytest.raises(ConversationFailure, match="history_limit"):
+        await history_links.link_record(oversized, forbid_register, deadline=asyncio.get_running_loop().time() + 5, live=False)
+
+
+async def test_recovery_cancellation_signals_abort_before_sqlite_commit(worker, tmp_path, monkeypatch):
+    store = worker.history_store
+    recovery = HistoryRecovery(store, CodexHistory(CodexRollouts()))
+    path = rollout(tmp_path / "codex", [message("assistant", "old")])
+    await recovery.recover(path, (_BINDING, 1))
+    before = list(store.export_jsonl(1))
+
+    new_path = rollout(tmp_path / "codex", [message("assistant", "new")])
+    entered = asyncio.Event()
+    abort_observed = False
+    loop = asyncio.get_running_loop()
+    real_insert = HistoryStore._insert
+
+    def paused_insert(self, batch, *, replace=None):
+        nonlocal abort_observed
+        assert replace is not None
+        _, _, abort = replace
+        loop.call_soon_threadsafe(entered.set)
+        # Wait briefly for caller cancellation to flip abort via shield_join(..., on_cancel=abort.set).
+        abort_observed = abort.wait(timeout=5)
+        return real_insert(self, batch, replace=replace)
+
+    monkeypatch.setattr(HistoryStore, "_insert", paused_insert)
+    task = asyncio.create_task(recovery.recover(new_path, (_BINDING, 1)))
+    await asyncio.wait_for(entered.wait(), 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert abort_observed
+    assert list(store.export_jsonl(1)) == before
+
+
+def test_codex_rollout_converter_excludes_live_only_block_types():
+    converter = CodexHistoryConverter()
+    live_only = [
+        {"type": "inputText", "text": "hidden"},
+        {"type": "localImage", "path": "/tmp/x.png"},
+        {"type": "inputImage", "url": PNG_IMAGE},
+    ]
+    item, = converter.convert(
+        SESSION,
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": live_only}},
+        offset=0,
+    )
+    assert item.role == "system" and item.content.text == "[masked]"

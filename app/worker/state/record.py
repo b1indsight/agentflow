@@ -38,7 +38,7 @@ class ExecutionRecord(ProtocolModel):
     """Validated execution evidence for one Flow."""
 
     version: Annotated[Literal[5], BeforeValidator(_INTEGER.validate_python)] = 5
-    coding_agent: CodingBackend | None = Field(default=None, exclude_if=lambda value: value is None)
+    coding_agent: CodingBackend | None = None
     job_id: int
     flow_id: int
     assignment_token: str

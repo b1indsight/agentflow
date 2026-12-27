@@ -1,22 +1,18 @@
 """Count delivered or live changes without staging files or snapshotting jj's @."""
 
+from __future__ import annotations
+
 import asyncio
 import shutil
-import tempfile
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Literal
 
 from app.domain.models import MAX_WORKSPACE_DIFF_BYTES, WorkspaceDiff
+from app.worker.errors import VcsVerificationError
+from app.worker.workspace import vcs_cmd
 from app.worker.workspace.filesystem import filesystem_operation
-from app.worker.workspace.vcs import (
-    VcsVerificationError,
-    _kill_group,
-    _required_stdout,
-    _run,
-    _vcs_environment,
-    git_args,
-    git_dir,
-)
+from app.worker.workspace.vcs import local_commit
 
 
 async def _line_prefixes(stream: asyncio.StreamReader, patch: bytearray | None) -> AsyncIterator[bytes]:
@@ -61,68 +57,69 @@ async def _change_counts(stream: asyncio.StreamReader, patch: bytearray | None) 
 
 async def _branch_base(
     repo: Path, metadata: Path, allocation: str, target_ref: str, delivered: str | None,
-    git: list[str], env: dict[str, str],
+    git_flags: tuple[str, ...], env: dict[str, str],
 ) -> str:
     """Advance only to a shared descendant of the allocation, without fetching during a read."""
-    code, output, _ = await _run(
-        *git_args("--git-dir", str(metadata), "show-ref", "--verify", "--hash", target_ref), cwd=repo,
+    code, output, _ = await vcs_cmd.run_vcs(
+        *vcs_cmd.git_args("--git-dir", str(metadata), "show-ref", "--verify", "--hash", target_ref),
+        cwd=repo,
     )
     target = output.strip()
     if code or target == allocation:
         return allocation
-    if delivered:
-        tip = delivered
-    elif (repo / ".jj").exists():
-        tip = await _required_stdout(
-            "workspace", "jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph",
-            "-T", "commit_id", cwd=repo,
-        )
-    else:
-        tip = await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=repo)
+    tip = delivered or await local_commit(repo, stage="workspace")
     # Resolve history in the same isolated object store as the diff.
-    code, output, _ = await _run(*git, "merge-base", target, tip, cwd=repo, environment=env)
+    code, output, _ = await vcs_cmd.run_vcs(
+        *vcs_cmd.git_args(*git_flags, "merge-base", target, tip), cwd=repo, environment=env,
+    )
     if code:
         return allocation
     candidate = output.strip()
     if candidate == allocation:
         return allocation
-    code, _, _ = await _run(*git, "merge-base", "--is-ancestor", allocation, candidate, cwd=repo, environment=env)
+    code, _, _ = await vcs_cmd.run_vcs(
+        *vcs_cmd.git_args(*git_flags, "merge-base", "--is-ancestor", allocation, candidate),
+        cwd=repo, environment=env,
+    )
     return allocation if code else candidate
 
 
-async def _checked(repo: Path, env: dict[str, str], *args: str) -> str:
-    code, output, _ = await _run(*args, cwd=repo, environment=env, stage="workspace")
-    if code:
-        raise VcsVerificationError("workspace", "diff unavailable")
-    return output.strip()
-
-
-async def _previous_base(repo: Path, allocation: str, git: list[str], env: dict[str, str]) -> str:
+async def _previous_base(
+    repo: Path, allocation: str, git_flags: tuple[str, ...], env: dict[str, str],
+) -> str:
     """Resolve the first parent using the private index, without snapshotting jj's working copy."""
     if (repo / ".jj").exists():
-        tip = await _required_stdout(
-            "workspace", "jj", "--ignore-working-copy", "log", "-r", "@", "--no-graph",
-            "-T", "parents.first().commit_id()", cwd=repo,
+        tip = await vcs_cmd.jj_log(
+            "workspace", "@", "parents.first().commit_id()", cwd=repo, ignore_working_copy=True,
         )
     else:
-        tip = await _required_stdout("workspace", "git", "rev-parse", "HEAD", cwd=repo)
+        tip = await vcs_cmd.vcs_stdout("workspace", "git", "rev-parse", "HEAD", cwd=repo)
     if tip == allocation:
         return tip
     if tip.strip("0"):
         # Show only live edits when present, otherwise show the latest commit.
-        code, _, _ = await _run(
-            *git, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--quiet", tip, "--",
+        code, _, _ = await vcs_cmd.run_vcs(
+            *vcs_cmd.git_args(
+                *git_flags, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all",
+                "--quiet", tip, "--",
+            ),
             cwd=repo, environment=env, stage="workspace",
         )
         if code == 1:
             return tip
         if code:
             raise VcsVerificationError("workspace", "diff unavailable")
-        commits = (await _checked(repo, env, *git, "rev-list", "--parents", "-1", tip)).split()
+        commits = (await vcs_cmd.vcs_stdout(
+            "workspace", "git", *git_flags, "rev-list", "--parents", "-1", tip,
+            cwd=repo, environment=env, error_message="diff unavailable",
+        )).split()
         if len(commits) > 1:
             return commits[1]
     # Both Git's initial commit and jj's synthetic root compare against an empty tree.
-    return await _checked(repo, env, *git, "mktree")
+    return await vcs_cmd.vcs_stdout(
+        "workspace", "git", *git_flags, "mktree",
+        cwd=repo, environment=env, error_message="diff unavailable",
+    )
 
 
 async def workspace_diff(
@@ -131,33 +128,42 @@ async def workspace_diff(
 ) -> tuple[WorkspaceDiff, bytearray]:
     """Preview live changes, or count a verified delivery without reading the index or keeping a patch."""
     async with asyncio.timeout(8):
-        metadata = await git_dir(repo)
-        common = Path(await _required_stdout("workspace", "git", "--git-dir", str(metadata), "rev-parse",
-                                             "--path-format=absolute", "--git-common-dir", cwd=repo))
+        metadata = await vcs_cmd.git_dir(repo)
+        common = Path(await vcs_cmd.vcs_stdout(
+            "workspace", "git", "--git-dir", str(metadata), "rev-parse",
+            "--path-format=absolute", "--git-common-dir", cwd=repo,
+        ))
+        fmt: Literal["sha1", "sha256"] = "sha256" if len(baseline) == 64 else "sha1"
         # Use the source objects and ignores, but never its writable index, hooks or diff/clean drivers.
-        with tempfile.TemporaryDirectory() as scratch:
-            private = Path(scratch) / "git"
-            await _required_stdout("workspace", "git", "init", "--bare", "--template=",
-                                   f"--object-format={'sha256' if len(baseline) == 64 else 'sha1'}",
-                                   str(private), cwd=repo)
-            env = {**_vcs_environment(), "GIT_DIR": str(private), "GIT_WORK_TREE": str(repo),
-                   "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common / "objects")}
-            git = [*git_args(), "-c", "core.quotePath=false", "-c", f"core.excludesFile={common / 'info/exclude'}"]
+        async with vcs_cmd.isolated_bare_repo(
+            stage="workspace", object_format=fmt, prefix="agentflow-diff-",
+            alternate_objects=common / "objects", work_tree=repo,
+        ) as (private, env):
+            git_flags = ("-c", "core.quotePath=false", "-c", f"core.excludesFile={common / 'info/exclude'}")
             if delivered is None:
                 index = metadata / "index"
                 if (repo / ".git").exists() and index.is_file():
                     await filesystem_operation(shutil.copyfile, index, private / "index")
                 else:
-                    await _checked(repo, env, *git, "read-tree", baseline)
-                await _checked(repo, env, *git, "add", "--intent-to-add", "--", ".", ":(exclude).jj")
+                    await vcs_cmd.vcs_stdout(
+                        "workspace", "git", *git_flags, "read-tree", baseline,
+                        cwd=repo, environment=env, error_message="diff unavailable",
+                    )
+                await vcs_cmd.vcs_stdout(
+                    "workspace", "git", *git_flags, "add", "--intent-to-add", "--", ".", ":(exclude).jj",
+                    cwd=repo, environment=env, error_message="diff unavailable",
+                )
                 if previous:
-                    baseline = await _previous_base(repo, baseline, git, env)
+                    baseline = await _previous_base(repo, baseline, git_flags, env)
             if not previous:
-                baseline = await _branch_base(repo, metadata, baseline, target_ref, delivered, git, env)
+                baseline = await _branch_base(repo, metadata, baseline, target_ref, delivered, git_flags, env)
             revisions = [baseline, delivered] if delivered else [baseline]
             proc = await asyncio.create_subprocess_exec(
-                *git, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--find-renames",
-                "--no-color", "--unified=0" if delivered else "--unified=10", *revisions, "--",
+                *vcs_cmd.git_args(
+                    *git_flags, "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all",
+                    "--find-renames", "--no-color", "--unified=0" if delivered else "--unified=10",
+                    *revisions, "--",
+                ),
                 cwd=repo, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
             )
@@ -167,7 +173,7 @@ async def workspace_diff(
                 counts = await _change_counts(proc.stdout, None if delivered else patch)
                 code = await proc.wait()
             except BaseException:
-                await _kill_group(proc)
+                await vcs_cmd.kill_process_group(proc)
                 raise
             if code:
                 raise VcsVerificationError("workspace", "diff unavailable")

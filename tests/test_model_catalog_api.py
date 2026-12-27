@@ -46,7 +46,7 @@ async def test_catalog_unions_live_workers_and_survives_partial_failure(server_r
             for agent, responses in catalogs.items():
                 monkeypatch.setattr(worker._agents[agent], "discover_models", AsyncMock(side_effect=responses))
             await stack.enter_async_context(remote_connection(runtime, worker))
-            await wait_until(lambda worker=worker: worker._connected)
+            await wait_until(lambda worker=worker: worker.connected)
         before = (await http.get("/api/settings")).json()
         first = (await http.get(path)).json()
         assert first["agy"] == {"status": "ok", "models": [model("gemini", "low", "high").model_dump()]}
@@ -85,7 +85,7 @@ async def test_legacy_codex_app_server_catalog_folds_into_codex(server_runtime, 
     discovery = AsyncMock(return_value=[CatalogModel(id="shared", displayName="Shared", efforts=["low"])])
     monkeypatch.setattr(worker._agents["codex"], "discover_models", discovery)
     async with remote_connection(runtime, worker):
-        await wait_until(lambda: worker._connected)
+        await wait_until(lambda: worker.connected)
         catalog = await read_catalog(runtime.gateway, runtime.worker_sessions)
         assert [m.id for m in catalog["codex"].models] == ["shared"]
         discovery.assert_awaited_once()

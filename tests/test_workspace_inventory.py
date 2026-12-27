@@ -24,7 +24,9 @@ from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import INFERENCE, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.transport.business import WorkerBusinessCallbacks
+from app.worker.transport.framing import WorkerConnectionState
 from app.worker.transport.state import WorkerStateCallbacks
+from app.worker.transport.workspace import WorkerWorkspaceCallbacks
 from app.worker.workspace.credentials import push_redactions
 from app.worker.workspace.vcs import VcsOutcome, VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceBinding
@@ -299,10 +301,17 @@ async def test_shared_executor_isolates_concurrent_assignments(tmp_path, monkeyp
                          targets[1].workspace: ("codex", "model-2", "effort-2", ())}
         assert runtime.coding_agent.backend == "amp"
         session = Mock(epoch="epoch-1", closed=False, send=AsyncMock(return_value=True))
-        callbacks = WorkerBusinessCallbacks(runtime=runtime, session=session, ready=lambda: True)
+        connection = WorkerConnectionState()
+        connection.set_connected(True)
+        callbacks = WorkerBusinessCallbacks(runtime=runtime, session=session, connection=connection)
         routes = Dispatcher()
+        workspace_callbacks = WorkerWorkspaceCallbacks(
+            session=session, workspaces=runtime.workspaces, skills=runtime.skills,
+            worker_root=runtime.settings.worker_root, connection=connection,
+        )
         WorkerStateCallbacks(worker_id=runtime.worker_id, runtime=runtime, session=session,
-                             on_ready=Mock(), inference=None, inference_callbacks=Mock()).bind(routes)
+                             connection=connection, inference=None, inference_callbacks=Mock(),
+                             workspace=workspace_callbacks).bind(routes)
         callbacks.bind(routes)
         routes.freeze()
         outcome = VcsOutcome(backend=models.VcsKind.GIT, branch="test", commit_sha="abc", remote_sha="abc")
@@ -679,8 +688,8 @@ async def test_cancelled_executor_must_finish_its_writes_before_handoff(tmp_path
     first.executor = Executor()
     first.start()
     try:
-        assert first._execution is not None
-        await wait_signal(entered, first._execution)
+        assert first._run is not None
+        await wait_signal(entered, first._run.task)
         fence = StopFence(request_id="stop", flow_id=1, job_id=1, assignment_token="token-1")
         async with managed_tasks(first.stop(fence)) as (stop,):
             try:

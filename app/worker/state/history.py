@@ -8,18 +8,13 @@ from pydantic_core import to_json
 
 from app.contracts.conversation import (
     MAX_HISTORY_CONTENT,
-    MAX_HISTORY_TIMESTAMP,
-    MAX_HISTORY_TOOL_FIELD,
     Attachment,
-    ConversationContent,
     HistoryItem,
 )
 from app.worker.history_redaction import (
     FILE_URL,
     local_attachment,
-    redact_history_field,
-    redact_history_text,
-    unsafe_call_id,
+    redact_history_item,
 )
 
 _LEGACY_LINK = re.compile(r"attachment:[0-9]+|" + FILE_URL.pattern)
@@ -56,19 +51,7 @@ def _upgrade_record(raw: str, refs: list[Attachment]) -> tuple[bytes, list[Attac
     if "content" not in data:
         return raw.encode(), refs
     item = HistoryItem.model_validate(data)
-    converted = item.model_copy(deep=True)
-    if converted.timestamp:
-        converted.timestamp = redact_history_field(converted.timestamp, limit=MAX_HISTORY_TIMESTAMP)
-    if unsafe_call_id(converted.call_id):
-        converted.call_id = None
-        converted.content = ConversationContent(text=converted.kind)
-    else:
-        content = converted.content
-        if content.name:
-            content.name = redact_history_field(content.name, limit=MAX_HISTORY_TOOL_FIELD)
-        if content.arguments:
-            content.arguments = redact_history_field(content.arguments)
-        content.text = redact_history_text(content.text)
+    converted = redact_history_item(item.model_copy(deep=True))
     text = converted.content.text
     links = {ref.link: local_attachment(ref.handle, ref.name, ref.media_type, text)
              for ref in refs if _LEGACY_LINK.fullmatch(ref.link)}

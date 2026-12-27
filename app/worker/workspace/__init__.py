@@ -1,1 +1,1 @@
-"""Worker repository workspaces, VCS operations, credentials, skills and prompts."""
+"""Worker repository workspaces, VCS operations, credentials, skills, artifacts and diffs."""

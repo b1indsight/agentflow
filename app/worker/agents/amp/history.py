@@ -8,12 +8,12 @@ import re
 import tempfile
 import threading
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import IO, Any, BinaryIO, Literal
 
 import ijson
 from ijson.backends import python as json_backend
@@ -21,7 +21,6 @@ from loguru import logger
 from pydantic import JsonValue
 
 from app.contracts.conversation import (
-    AMP_THREAD_PATTERN,
     ConversationContent,
     ConversationFailure,
     HistoryItem,
@@ -35,6 +34,7 @@ from app.worker.agents.history_file import (
     check_boundary,
     fit_history_item,
     masked_message,
+    open_history_file,
 )
 from app.worker.state.database import write_private_record
 from app.worker.workspace.credentials import credential_values, redact_agent_text
@@ -107,7 +107,10 @@ class Checkpoint:
         self.size, self.modified = info.st_size, info.st_mtime_ns
 
 
-def align_text(known: list[tuple[str, str]], segment: list[tuple[str, HistoryItem]]) -> dict[int, str]:
+def align_text(
+    known: Sequence[tuple[str, str]],
+    segment: Sequence[tuple[str, HistoryItem, str | None]],
+) -> dict[int, str]:
     """A subsequence is unique iff its leftmost and rightmost placements are identical."""
     def locate(indices: range, reverse: bool) -> dict[int, str]:
         matches = {}
@@ -143,46 +146,144 @@ def redact_amp_json(value: JsonValue, secrets: Iterable[str] = ()) -> str:
     return json.dumps(walk(value), separators=(",", ":"))
 
 
-def _items(message: dict[str, Any], session_id: str,
-           secrets: tuple[str, ...] = ()) -> list[HistoryItem]:
+def _project_block(
+    block: object,
+    *,
+    item_id: str,
+    role: Literal["user", "assistant", "system", "developer"],
+    timestamp: str | None,
+    automated: bool,
+    secrets: tuple[str, ...],
+) -> HistoryItem | None:
+    """Project one native or streaming content block, returning None for hidden thinking blocks."""
+    kind = block.get("type") if isinstance(block, dict) else None
+    if kind == "thinking":
+        return None
+    if kind == "text" and isinstance(block, dict) and isinstance(block.get("text"), str):
+        text = redact_agent_text(block["text"], secrets)
+        return HistoryItem(
+            id=item_id, timestamp=timestamp, role="system" if automated else role,
+            kind="message", content=ConversationContent(text=text),
+        )
+    if (
+        kind == "tool_use"
+        and isinstance(block, dict)
+        and isinstance(block.get("name"), str)
+        and isinstance(block.get("id"), str)
+    ):
+        arguments = redact_amp_json(block.get("input", {}), secrets)
+        return HistoryItem(
+            id=item_id, timestamp=timestamp, role="assistant", kind="tool_call",
+            call_id=block["id"], content=ConversationContent(name=block["name"], arguments=arguments),
+        )
+    if (
+        kind == "tool_result"
+        and isinstance(block, dict)
+        and isinstance(block.get("toolUseID"), str)
+        and isinstance(block.get("run"), dict)
+    ):
+        text = redact_amp_json(block["run"].get("result", {}), secrets)
+        return HistoryItem(
+            id=item_id, timestamp=timestamp, role="tool", kind="tool_result",
+            call_id=block["toolUseID"], content=ConversationContent(text=text),
+        )
+    return masked_message(item_id, timestamp)
+
+
+def _export_items(
+    message: dict[str, Any], session_id: str, secrets: tuple[str, ...],
+) -> list[tuple[HistoryItem, str | None]]:
+    """Project one exported message into ``(item, native_id)`` pairs."""
     role = message.get("role")
     message_id = message.get("protocolMessageID")
     blocks = message.get("content")
     timestamp = message.get("createdAt") if isinstance(message.get("createdAt"), str) else None
     if not isinstance(message_id, str):
-        # The transcript assigns an offset-based ID to records without a native identity.
-        return [masked_message(session_id, timestamp)]
+        # Records without a native message ID receive an offset-based ID during alignment.
+        return [(masked_message(session_id, timestamp), None)]
     if role not in ("user", "assistant", "system", "developer") or not isinstance(blocks, list):
-        return [masked_message(f"{session_id}:{message_id}:0", timestamp)]
+        item_id = f"{session_id}:{message_id}:0"
+        return [(masked_message(item_id, timestamp), item_id)]
     # Amp delivers automated events as user messages, but they are not human input.
     meta = message.get("meta")
     automated = role == "user" and isinstance(meta, dict) and meta.get("fromAutomation") is True
-    items: list[HistoryItem] = []
-    secrets += credential_values(os.environ)
+    items: list[tuple[HistoryItem, str | None]] = []
     for block_index, block in enumerate(blocks):
-        kind = block.get("type") if isinstance(block, dict) else None
-        if kind == "thinking":
-            continue
         item_id = f"{session_id}:{message_id}:{block_index}"
-        if kind == "text" and isinstance(block.get("text"), str):
-            text = redact_agent_text(block["text"], secrets)
-            items.append(HistoryItem(id=item_id, timestamp=timestamp,
-                                     role="system" if automated else role, kind="message",
-                                     content=ConversationContent(text=text)))
-        elif (kind == "tool_use" and isinstance(block.get("name"), str)
-              and isinstance(block.get("id"), str)):
-            arguments = redact_amp_json(block.get("input", {}), secrets)
-            items.append(HistoryItem(id=item_id, timestamp=timestamp, role="assistant", kind="tool_call",
-                                     call_id=block["id"], content=ConversationContent(
-                                         name=block["name"], arguments=arguments)))
-        elif (kind == "tool_result" and isinstance(block.get("toolUseID"), str)
-              and isinstance(block.get("run"), dict)):
-            text = redact_amp_json(block["run"].get("result", {}), secrets)
-            items.append(HistoryItem(id=item_id, timestamp=timestamp, role="tool", kind="tool_result",
-                                     call_id=block["toolUseID"], content=ConversationContent(text=text)))
-        else:
-            items.append(masked_message(item_id, timestamp))
+        item = _project_block(
+            block, item_id=item_id, role=role, timestamp=timestamp, automated=automated, secrets=secrets,
+        )
+        if item is not None:
+            items.append((item, item_id))
     return items
+
+
+def _append_record(file: IO[bytes], item: HistoryItem, state: Checkpoint, *, anchor_key: str) -> None:
+    """Fit one record to the JSONL row budget, record its checkpoint anchor, and append it."""
+    fit_history_item(item, MAX_PAGE - 1)  # The stored JSONL row includes a newline.
+    state.remember(anchor_key, item)
+    file.write(item.model_dump_json().encode() + b"\n")
+
+
+class _RepairBuilder:
+    """Rebuild one public Amp transcript from a streamed native export while preserving anchors."""
+
+    def __init__(self, sid: str, state: Checkpoint, candidate: IO[bytes]) -> None:
+        self.sid = sid
+        self.state = state
+        self.candidate = candidate
+        self.replacement = Checkpoint(complete=True)
+        self.ids = RecordIds(sid, state.anchors, resume=False)
+        self.known_tools = {k for k, _ in state.anchors if k.startswith(("c-", "r-"))}
+        self.seen_tools: set[str] = set()
+        self.position = 0
+        self.byte_count = 0
+        self.segment: list[tuple[str, HistoryItem, str | None]] = []
+        self.secrets = credential_values(os.environ)
+
+    def _save_item(
+        self, key: str, item: HistoryItem, native_id: str | None, published: str | None,
+    ) -> None:
+        self.ids.assign(item, key, published or (native_id if not self.state.anchors else None))
+        if protected := self.state.protected.get(item.id):
+            item = HistoryItem.model_validate_json(protected)
+        anchor_key = native_id if native_id and item.call_id is None else key
+        _append_record(self.candidate, item, self.replacement, anchor_key=anchor_key)
+        if self.candidate.tell() > MAX_RECOVERY:
+            raise ConversationFailure("history_limit")
+
+    def flush(self, boundary: str | None) -> None:
+        """Between common tool anchors, earliest and latest ordered matches must agree."""
+        end = self.position
+        while end < len(self.state.anchors) and self.state.anchors[end][0] not in self.known_tools:
+            end += 1
+        expected = self.state.anchors[end][0] if end < len(self.state.anchors) else None
+        if boundary != expected:
+            raise ConversationFailure("history_unreadable")
+        first = align_text(self.state.anchors[self.position:end], self.segment)
+        for i, (key, item, native_id) in enumerate(self.segment):
+            self._save_item(key, item, native_id, first.get(i))
+        self.segment.clear()
+        self.position = end
+
+    def consume_message(self, row: dict[str, Any]) -> None:
+        for item, native_id in _export_items(row, self.sid, self.secrets):
+            key = record_key(item)
+            self.byte_count += len(item.model_dump_json().encode())
+            if self.byte_count > MAX_RECOVERY:
+                raise ConversationFailure("history_limit")
+            if item.call_id is not None:
+                if key in self.seen_tools:
+                    raise ConversationFailure("history_unreadable")
+                self.seen_tools.add(key)
+            if key in self.known_tools:
+                self.flush(key)
+                self._save_item(key, item, native_id, self.state.anchors[self.position][1])
+                self.position += 1
+            elif self.position == len(self.state.anchors):
+                self._save_item(key, item, native_id, None)
+            else:
+                self.segment.append((key, item, native_id))
 
 
 class AmpHistory:
@@ -202,15 +303,19 @@ class AmpHistory:
             raise ConversationFailure("history_unreadable")
         return path
 
-    @staticmethod
-    def load(path: Path) -> Checkpoint:
+    def _read_checkpoint_bytes(self, path: Path) -> bytes | None:
         try:
-            state = Checkpoint(**json.loads(path.with_suffix(".json").read_bytes()))
+            with open_history_file(self.root, path.with_suffix(".json")) as file:
+                return file.read()
         except FileNotFoundError:
-            state = Checkpoint()
-        if not state.complete and path.exists():
+            return None
+
+    def load(self, path: Path) -> Checkpoint:
+        raw = self._read_checkpoint_bytes(path)
+        state = Checkpoint(**json.loads(raw)) if raw is not None else Checkpoint()
+        if not state.complete:
             # A killed process may have exposed whole records beyond its last checkpoint.
-            with path.open("rb") as data:
+            with suppress(FileNotFoundError), open_history_file(self.root, path) as data:
                 data.seek(state.size)
                 while row := data.readline(MAX_PAGE + 1):
                     if not row.endswith(b"\n"):
@@ -254,100 +359,41 @@ class AmpHistory:
                 return HistoryPage(session_id=sid, status="not_found")
             if sid in self.repairing:
                 raise ConversationFailure("query_busy")
+            stamp = self._read_checkpoint_bytes(path)
             self.repairing.add(sid)
-            prior = path.with_suffix(".json")
-            stamp = prior.read_bytes() if prior.exists() else None
         try:
             with (
                 tempfile.TemporaryDirectory(dir=self.root) as directory,
                 tempfile.NamedTemporaryFile(dir=directory, delete=False) as candidate,
             ):
-                replacement = Checkpoint(complete=True)
-                ids = RecordIds(sid, state.anchors, resume=False)
-                known_tools = {k for k, _ in state.anchors if k.startswith(("c-", "r-"))}
-                seen_tools: set[str] = set()
-                position = byte_count = 0
-                segment: list[tuple[str, HistoryItem]] = []
-
-                def save_item(key: str, item: HistoryItem, published: str | None) -> None:
-                    # Without a protocol message ID the projection only has the session
-                    # prefix. Allocate a public ID just as we do for live captures.
-                    native = item.id if item.id != sid else None
-                    ids.assign(item, key, published or (native if not state.anchors else None))
-                    if protected := state.protected.get(item.id):
-                        item = HistoryItem.model_validate_json(protected)
-                    fit_history_item(item, MAX_PAGE - 1)  # The stored JSONL row includes a newline.
-                    replacement.remember(native if native and item.call_id is None else key, item)
-                    candidate.write(item.model_dump_json().encode() + b"\n")
-                    if candidate.tell() > MAX_RECOVERY:
-                        raise ConversationFailure("history_limit")
-
-                def flush(boundary: str | None) -> None:
-                    """Between common tool anchors, earliest and latest ordered matches must agree."""
-                    nonlocal position
-                    end = position
-                    while end < len(state.anchors) and state.anchors[end][0] not in known_tools:
-                        end += 1
-                    expected = state.anchors[end][0] if end < len(state.anchors) else None
-                    if boundary != expected:
-                        raise ConversationFailure("history_unreadable")
-                    first = align_text(state.anchors[position:end], segment)
-                    for i, (key, item) in enumerate(segment):
-                        save_item(key, item, first.get(i))
-                    segment.clear()
-                    position = end
-
-                def message(row: dict) -> None:
-                    nonlocal position, byte_count
-                    for item in _items(row, sid, ()):
-                        key = record_key(item)
-                        byte_count += len(item.model_dump_json().encode())
-                        if byte_count > MAX_RECOVERY:
-                            raise ConversationFailure("history_limit")
-                        if item.call_id is not None:
-                            if key in seen_tools:
-                                raise ConversationFailure("history_unreadable")
-                            seen_tools.add(key)
-                        if key in known_tools:
-                            flush(key)
-                            save_item(key, item, state.anchors[position][1])
-                            position += 1
-                        elif position == len(state.anchors):
-                            save_item(key, item, None)
-                        else:
-                            segment.append((key, item))
-
-                if not read_export(sid, export, message):
+                builder = _RepairBuilder(sid, state, candidate)
+                if not read_export(sid, export, builder.consume_message):
                     if stamp is not None or path.exists():
                         raise ConversationFailure("history_unreadable")
                     if query.cursor:
                         raise ConversationFailure("cursor_invalid")
                     return HistoryPage(session_id=sid, status="not_found")
-                flush(None)
+                builder.flush(None)
                 candidate.flush()
                 os.fsync(candidate.fileno())
                 candidate.close()
                 with self.lock:
-                    if (
-                        sid in self.active
-                        or (prior.read_bytes() if prior.exists() else None) != stamp
-                    ):
+                    if sid in self.active or self._read_checkpoint_bytes(path) != stamp:
                         raise ConversationFailure("query_busy")
                     os.replace(candidate.name, path)
-                    replacement.stamp(path)
-                    self.save(path, replacement)
-                    return self.page(query, path, replacement)
+                    builder.replacement.stamp(path)
+                    self.save(path, builder.replacement)
+                    return self.page(query, path, builder.replacement)
         finally:
             with self.lock:
                 self.repairing.remove(sid)
 
-    @staticmethod
-    def page(query: HistoryQuery, path: Path, state: Checkpoint) -> HistoryPage:
+    def page(self, query: HistoryQuery, path: Path, state: Checkpoint) -> HistoryPage:
         offset, generation = query.position
         if generation is not None and (generation != state.generation or offset > state.size):
             raise ConversationFailure("cursor_invalid")
         page = HistoryPageBuilder(query, MAX_PAGE)
-        with path.open("rb") as data:
+        with open_history_file(self.root, path) as data:
             if offset:
                 data.seek(offset - 1)
                 check_boundary(offset, data.read(1))
@@ -415,9 +461,11 @@ class Capture:
     def __init__(
         self, store: AmpHistory, expected: str | None, prompt: str, secrets: tuple[str, ...]
     ):
-        self.store, self.expected, self.prompt, self.secrets = store, expected, prompt, secrets
+        self.store = store
+        self.resumed = expected is not None
+        self.prompt = prompt
+        self.secrets = (*secrets, *credential_values(os.environ))
         self.sid = ""
-        self.pending = bytearray()
         self.file: BinaryIO | None = None
         self.clean = False
         self.failed = False
@@ -425,18 +473,17 @@ class Capture:
         self.last = ""
         self.ids: RecordIds
 
-    def feed(self, chunk: bytes) -> None:
+    def fail(self) -> None:
+        if not self.failed:
+            self.failed = True
+            logger.warning("Amp history capture interrupted; native repair required")
+
+    def event(self, event: dict[str, Any]) -> None:
+        """Consume one pre-validated stream event, isolating capture errors from execution."""
         if self.failed:
             return
-        # Only scan new bytes; a multi-megabyte tool event may span many pipe reads.
         try:
-            parts = chunk.split(b"\n")
-            for part in parts[:-1]:
-                self.pending.extend(part)
-                if self.pending.strip():
-                    self.event(json.loads(self.pending))
-                self.pending.clear()
-            self.pending.extend(parts[-1])
+            self._consume(event)
         except (
             ValueError,
             TypeError,
@@ -446,28 +493,21 @@ class Capture:
             RecursionError,
             ConversationFailure,
         ):
-            self.failed = True
-            logger.warning("Amp history capture interrupted; native repair required")
+            self.fail()
 
-    def event(self, event: dict) -> None:
+    def _consume(self, event: dict[str, Any]) -> None:
         with self.store.lock:
             kind = event.get("type")
             if not self.sid:
                 sid = event.get("session_id")
-                if (
-                    kind != "system"
-                    or event.get("subtype") != "init"
-                    or not isinstance(sid, str)
-                    or not re.fullmatch(AMP_THREAD_PATTERN, sid)
-                    or self.expected not in (None, sid)
-                ):
+                if not isinstance(sid, str):
                     raise ValueError("invalid capture init")
                 path = self.store.path(sid)
                 if sid in self.store.active:
                     raise ValueError("duplicate active thread")
                 state = self.store.load(path)
                 self.clean = (
-                    (state.complete and state.matches(path)) if self.expected else not path.exists()
+                    (state.complete and state.matches(path)) if self.resumed else not path.exists()
                 )
                 state.complete = False
                 self.store.save(path, state)
@@ -477,7 +517,7 @@ class Capture:
                 self.sid = sid
                 self.store.active[sid] = state
                 self.ids = RecordIds(sid, state.anchors, resume=True)
-                self.write("user", [{"type": "text", "text": self.prompt}])
+                self._write("user", {"type": "text", "text": self.prompt})
             elif kind in ("user", "assistant"):
                 message = event.get("message")
                 blocks = message.get("content") if isinstance(message, dict) else None
@@ -487,7 +527,7 @@ class Capture:
                     blocks = [None]
                 for block in blocks:
                     if not isinstance(block, dict):
-                        self.write(kind, [block])
+                        self._write(kind, block)
                         continue
                     if (
                         kind == "user"
@@ -509,32 +549,25 @@ class Capture:
                             "toolUseID": block.get("tool_use_id"),
                             "run": {"result": content},
                         }
-                    self.write(kind, [block])
+                    self._write(kind, block)
                     if kind == "assistant" and block.get("type") == "text" and isinstance(block.get("text"), str):
                         self.last = block["text"]
             elif kind == "result" and isinstance(answer := event.get("result"), str):
                 if answer != self.last:
-                    self.write("assistant", [{"type": "text", "text": answer}])
+                    self._write("assistant", {"type": "text", "text": answer})
 
-    def write(self, role: str, blocks: list) -> None:
+    def _write(self, role: Literal["user", "assistant"], block: object) -> None:
         assert self.file is not None
         state = self.store.active[self.sid]
-        items = _items(
-            {
-                "role": role,
-                "createdAt": datetime.now(UTC).isoformat(),
-                "protocolMessageID": "stream",  # projection only; stream events have no native message ID
-                "content": blocks,
-            },
-            self.sid,
-            self.secrets,
+        item = _project_block(
+            block, item_id=self.sid, role=role, timestamp=datetime.now(UTC).isoformat(),
+            automated=False, secrets=self.secrets,
         )
-        for item in items:
-            key = record_key(item)
-            self.ids.assign(item, key)
-            fit_history_item(item, MAX_PAGE - 1)
-            state.remember(key, item)
-            self.file.write(item.model_dump_json().encode() + b"\n")
+        if item is None:
+            return
+        key = record_key(item)
+        self.ids.assign(item, key)
+        _append_record(self.file, item, state, anchor_key=key)
         state.size = self.file.tell()
 
     def close(self, success: bool) -> None:

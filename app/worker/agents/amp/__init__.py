@@ -10,7 +10,8 @@ import sys
 import tempfile
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Any, ClassVar, Literal
 
 from loguru import logger
 from pydantic import JsonValue, TypeAdapter, ValidationError
@@ -25,15 +26,12 @@ from app.contracts.conversation import (
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.contracts.turn_content import add_backend_instructions
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
-from app.worker.agents.amp.history import MAX_RECOVERY, AmpHistory
+from app.worker.agents.amp.history import MAX_RECOVERY, AmpHistory, Capture
 from app.worker.agents.base import (
-    AgentPrompt,
     CliCodingAgent,
+    CliRunContext,
     ExecutionAccess,
-    cli_prompt,
-    execution_access,
-    mcp_endpoint,
-    redact_execution_result,
+    write_images,
 )
 from app.worker.agents.cli_process import ProcessResult as AmpProcessResult
 from app.worker.agents.cli_process import run_cli_process
@@ -41,10 +39,6 @@ from app.worker.agents.history_file import AmpAttachmentURL
 from app.worker.agents.model_catalog import read_model_catalog
 from app.worker.permissions import FULL_ACCESS, PermissionProfile
 from app.worker.transfer import WorkerFileService
-from app.worker.workspace.credentials import (
-    agent_environment,
-    write_images,
-)
 from app.worker.workspace.git_identity import disables_amp_coauthor
 
 _SESSION_ID = TypeAdapter(SessionId)
@@ -85,94 +79,189 @@ def amp_environment(
     context: CodingExecutionContext | None = None,
 ) -> dict[str, str]:
     """Inherit native CLI/MCP configuration, then inject only current task capabilities."""
-    return agent_environment(source, context, backend="amp", extra={"AMP_SKIP_UPDATE_CHECK": "1"})
+    return AmpCodingAgent._environment(source, context)
 
 
-def _initialization(event: dict) -> tuple[str, list[str]]:
-    if event.get("type") != "system" or event.get("subtype") != "init":
-        raise ValueError("Amp stream must begin with initialization")
-    thread_id = _SESSION_ID.validate_python(event.get("session_id"), strict=True)
-    tools = event.get("tools")
-    if not isinstance(tools, list) or not all(isinstance(tool, str) for tool in tools):
-        raise ValueError("invalid Amp initialization fields")
-    return thread_id, tools
+class _AmpStream:
+    """Single-pass incremental JSONL parser for one Amp CLI execution."""
 
+    def __init__(
+        self,
+        expected: str | None,
+        *,
+        require_shell: bool = True,
+        capture: Capture | None = None,
+    ) -> None:
+        self._expected = expected
+        self._require_shell = require_shell
+        self._capture = capture
+        self._buffer = bytearray()
+        self._init_seen = False
+        self.initialized = False
+        self.initialized_thread: str | None = None
+        self.session_id: str | None = expected
+        self._final: dict[str, Any] | None = None
+        self._error_detail: str | None = None
+        self._halted = False
 
-def _outcome(
-    process: AmpProcessResult, expected: str | None, timeout: float, *, require_shell: bool = True,
-) -> CodingExecutionResult:
-    """Only an intact matching init/final pair can carry a successful final answer."""
-    session_id = expected
-    try:
-        initialized = False
-        final: dict[str, Any] | None = None
-        for line in process.stdout.split(b"\n"):
-            if not line.strip():
-                continue
+    def feed(self, chunk: bytes) -> None:
+        if not chunk or self._halted:
+            return
+        parts = chunk.split(b"\n")
+        for part in parts[:-1]:
+            self._buffer.extend(part)
+            line = bytes(self._buffer)
+            self._buffer.clear()
+            self._consume_line(line)
+            if self._halted:
+                return
+        self._buffer.extend(parts[-1])
+
+    def finish(self) -> None:
+        if self._buffer:
+            line = bytes(self._buffer)
+            self._buffer.clear()
+            self._consume_line(line)
+
+    def _fail_stream(self, detail: str) -> None:
+        if self._error_detail is None:
+            self._error_detail = detail
+        self._halted = True
+        self._buffer.clear()
+        if self._capture is not None:
+            self._capture.fail()
+
+    def _record_protocol_error(self, detail: str) -> None:
+        if self._error_detail is None:
+            self._error_detail = detail
+        if self._capture is None or self._capture.failed:
+            self._halted = True
+            self._buffer.clear()
+
+    def _consume_line(self, line: bytes) -> None:
+        if not line.strip() or self._halted:
+            return
+        try:
             event = json.loads(line)
-            if not isinstance(event, dict) or final is not None:
-                raise ValueError("invalid Amp event order")
-            kind = event.get("type")
-            if not isinstance(kind, str):
-                raise TypeError("invalid Amp event type")
-            if not initialized:
-                thread_id, tools = _initialization(event)
-                initialized = True
-                if not thread_id.startswith("T-") or (expected and thread_id != expected):
-                    raise ValueError("Amp returned a different thread")
-                session_id = thread_id
-                if require_shell and "shell_command" not in tools:
-                    raise ValueError("Amp thread has no native shell; cannot execute coding tasks")
-            elif kind == "system" and event.get("subtype") == "init":
-                raise ValueError("duplicate Amp initialization")
-            elif kind == "result":
-                _SESSION_ID.validate_python(event.get("session_id"), strict=True)
-                if (not isinstance(event.get("subtype"), str)
-                        or type(event.get("is_error")) is not bool
-                        or (event.get("result") is not None and not isinstance(event["result"], str))
-                        or not isinstance(event.get("error", ""), str)):
-                    raise ValueError("invalid Amp result fields")
-                final = event
-            elif kind not in {"system", "user", "assistant"}:
-                raise ValueError("unknown Amp stream event")
-        if not initialized or final is None or final["session_id"] != session_id:
-            raise ValueError("incomplete or mismatched Amp result")
-        if process.timed_out or process.overflow:
-            raise ValueError("incomplete Amp process")
-        if process.exit_code or final["is_error"] or final["subtype"] != "success":
-            return CodingExecutionResult(
-                session_id=session_id, last_message="", exit_code=process.exit_code or 1,
-                failure_detail=final.get("error") or "Amp execution failed",
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            # Store only the sanitized detail string so malformed multi-MiB lines are released.
+            self._fail_stream("invalid Amp event stream")
+            return
+        if not isinstance(event, dict):
+            self._fail_stream("invalid Amp event order")
+            return
+        if self._error_detail is not None:
+            # Keep capturing valid events on a verified thread so turn-scoped
+            # redactions survive into checkpoint.protected for later repair.
+            if self._capture is not None:
+                self._capture.event(event)
+                if self._capture.failed:
+                    self._halted = True
+                    self._buffer.clear()
+            return
+        if self._final is not None:
+            self._record_protocol_error("invalid Amp event order")
+            if self._capture is not None:
+                self._capture.event(event)
+            return
+        kind = event.get("type")
+        if not isinstance(kind, str):
+            if not self._init_seen:
+                self._fail_stream("invalid Amp event stream")
+            else:
+                self._record_protocol_error("invalid Amp event stream")
+            return
+        if not self._init_seen:
+            self._init_seen = True
+            if kind != "system" or event.get("subtype") != "init":
+                self._fail_stream("Amp stream must begin with initialization")
+                return
+            try:
+                thread_id = _SESSION_ID.validate_python(event.get("session_id"), strict=True)
+            except ValidationError:
+                self._fail_stream("invalid Amp event stream")
+                return
+            raw_tools = event.get("tools")
+            tools = (
+                raw_tools
+                if isinstance(raw_tools, list) and all(isinstance(tool, str) for tool in raw_tools)
+                else None
             )
-        answer = final.get("result")
-        if not isinstance(answer, str):
-            raise TypeError("Amp success has no final answer")
-        return CodingExecutionResult(session_id=session_id, last_message=answer, exit_code=0)
-    except (ValueError, TypeError, ValidationError, UnicodeDecodeError, RecursionError) as error:
+            if not thread_id.startswith("T-") or (self._expected and thread_id != self._expected):
+                if tools is not None:
+                    self.initialized = True
+                    self._fail_stream("Amp returned a different thread")
+                else:
+                    self._fail_stream("invalid Amp initialization fields")
+                return
+            if self._expected is None:
+                self.initialized_thread = thread_id
+            self.session_id = thread_id
+            if self._capture is not None:
+                self._capture.event(event)
+            if tools is None:
+                self._record_protocol_error("invalid Amp initialization fields")
+                return
+            self.initialized = True
+            if self._require_shell and "shell_command" not in tools:
+                self._record_protocol_error("Amp thread has no native shell; cannot execute coding tasks")
+            return
+        if kind == "system" and event.get("subtype") == "init":
+            self._record_protocol_error("duplicate Amp initialization")
+            return
+        if kind == "result":
+            try:
+                _SESSION_ID.validate_python(event.get("session_id"), strict=True)
+            except ValidationError:
+                self._record_protocol_error("invalid Amp event stream")
+                if self._capture is not None:
+                    self._capture.event(event)
+                return
+            if (
+                not isinstance(event.get("subtype"), str)
+                or type(event.get("is_error")) is not bool
+                or (event.get("result") is not None and not isinstance(event["result"], str))
+                or not isinstance(event.get("error", ""), str)
+            ):
+                self._record_protocol_error("invalid Amp result fields")
+            else:
+                self._final = event
+        elif kind not in {"system", "user", "assistant"}:
+            self._record_protocol_error("unknown Amp stream event")
+        if self._capture is not None:
+            self._capture.event(event)
+
+    def outcome(self, process: AmpProcessResult, timeout: float) -> CodingExecutionResult:
+        """Only an intact matching init/final pair can carry a successful final answer."""
+        self.finish()
+        detail = self._error_detail
+        if detail is None:
+            if not self.initialized or self._final is None or self._final["session_id"] != self.session_id:
+                detail = "incomplete or mismatched Amp result"
+            elif process.timed_out or process.overflow:
+                detail = "incomplete Amp process"
+            elif process.exit_code or self._final["is_error"] or self._final["subtype"] != "success":
+                return CodingExecutionResult(
+                    session_id=self.session_id, last_message="", exit_code=process.exit_code or 1,
+                    failure_detail=self._final.get("error") or "Amp execution failed",
+                )
+            else:
+                answer = self._final.get("result")
+                if isinstance(answer, str):
+                    return CodingExecutionResult(session_id=self.session_id, last_message=answer, exit_code=0)
+                detail = "invalid Amp event stream"
         # Do not expose validation inputs or raw JSON: they may contain thinking or credentials.
         if process.timed_out:
-            return CliCodingAgent.idle_timeout("Amp", session_id, timeout)
+            return CliCodingAgent.idle_timeout("Amp", self.session_id, timeout)
         if process.overflow:
-            result = CliCodingAgent.output_limit("Amp", session_id, process.exit_code or 1)
+            result = CliCodingAgent.output_limit("Amp", self.session_id, process.exit_code or 1)
         else:
-            detail = str(error) if type(error) is ValueError else "invalid Amp event stream"
-            result = CodingExecutionResult(session_id, "", process.exit_code or 1, detail)
-        if not initialized and process.stderr.strip():
-            result.failure_detail = f"{result.failure_detail}: {process.stderr.decode(errors='replace').strip()}"
+            result = CodingExecutionResult(self.session_id, "", process.exit_code or 1, detail)
+        if not self.initialized and process.stderr.strip():
+            result.failure_detail = (
+                f"{result.failure_detail}: {process.stderr.decode(errors='replace').strip()}"
+            )
         return result
-
-
-async def _archive_initialized(stdout: bytes | bytearray) -> None:
-    """An interrupted stream may contain only the init event."""
-    try:
-        event = json.loads(stdout.partition(b"\n")[0])
-        if not isinstance(event, dict):
-            return
-        thread, _ = _initialization(event)
-    except (ValueError, RecursionError):
-        return
-    if thread.startswith("T-"):
-        await AmpCodingAgent.archive_thread(thread)
 
 
 class AmpCodingAgent(CliCodingAgent):
@@ -181,6 +270,7 @@ class AmpCodingAgent(CliCodingAgent):
     backend = "amp"
     display_name = "Amp"
     trusted_host_requirement = "Amp trusted-host execution"
+    extra_env: ClassVar[Mapping[str, str]] = MappingProxyType({"AMP_SKIP_UPDATE_CHECK": "1"})
 
     def __init__(self, *, trusted_host: bool = False, timeout: float = 1200.0,
                  max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS,
@@ -271,7 +361,6 @@ class AmpCodingAgent(CliCodingAgent):
         max_stdout: int = 8 * 1024 * 1024,
         timeout_kind: Literal["total", "idle"] = "total",
         max_file_bytes: int | None = None,
-        observe_stdout: Callable[[bytes], None] | None = None,
         stream_stdout: Callable[[bytes], None] | None = None,
     ) -> AmpProcessResult:
         """Supervise coding, read-only exports and downloads with bounded pipes and cleanup.
@@ -293,31 +382,29 @@ class AmpCodingAgent(CliCodingAgent):
         return await run_cli_process(
             command, cwd=cwd, env=env if env is not None else amp_environment(),
             input_data=input_text, timeout=timeout, max_stdout=max_stdout, timeout_kind=timeout_kind,
-            observe_stdout=observe_stdout, stream_stdout=stream_stdout,
+            stream_stdout=stream_stdout,
         )
 
-    async def _run(
-        self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
-        output_schema: Path | None = None, context: CodingExecutionContext | None = None,
-        model: str | None = None, effort: str | None = None, max_output_bytes: int,
+    def _validate_session_id(self, session_id: str) -> CodingExecutionResult | None:
+        # Never select a recent thread or silently migrate another backend's session.
+        try:
+            thread_id = _SESSION_ID.validate_python(session_id, strict=True)
+        except ValidationError:
+            thread_id = ""
+        if not thread_id.startswith("T-"):
+            raise ValueError("resume requires an explicit Amp thread ID")
+        return None
+
+    async def _run_cli(
+        self, prompt: str, cwd: Path, *, session_id: str | None,
+        output_schema: Path | None, context: CodingExecutionContext | None,
+        model: str | None, effort: str | None, run: CliRunContext,
     ) -> CodingExecutionResult:
         """Adapt a native thread while the common lifecycle owns final-answer validation."""
-        access = execution_access(prompt, context)
-        prompt = cli_prompt(prompt)
-        if session_id is not None:
-            # Never select a recent thread or silently migrate another backend's session.
-            try:
-                thread_id = _SESSION_ID.validate_python(session_id, strict=True)
-            except ValidationError:
-                thread_id = ""
-            if not thread_id.startswith("T-"):
-                raise ValueError("resume requires an explicit Amp thread ID")
-        self._require_trusted_host()
-        url, _ = mcp_endpoint(context)
         # Port zero replaces any saved/user flow endpoint without exposing an old
         # broker or its token; it preserves the existing no-broker behavior.
-        mcp = {"flow": ({"url": url, "headers": {"Authorization": "Bearer ${AGENTFLOW_MCP_TOKEN}"}}
-                        if url is not None else {"url": "http://127.0.0.1:0/mcp"})}
+        mcp = {"flow": ({"url": run.mcp_url, "headers": {"Authorization": "Bearer ${AGENTFLOW_MCP_TOKEN}"}}
+                        if run.mcp_url is not None else {"url": "http://127.0.0.1:0/mcp"})}
         persistent = session_id is not None or (context is not None and context.keep_session)
         extra = ""
         if persistent:
@@ -328,65 +415,58 @@ class AmpCodingAgent(CliCodingAgent):
         if output_schema is not None:
             extra += ("\n\nReturn exactly one JSON value matching this JSON Schema as your final answer. "
                        "Do not wrap it in Markdown or add explanatory text.\n" + output_schema.read_text())
-        with tempfile.TemporaryDirectory(prefix="agentflow-amp-") as directory:
-            run_directory = Path(directory)
-            if context and context.images:
-                paths = write_images(context.images, run_directory)
-                extra += "\n\nView the attached task images with view_media:\n" + "\n".join(map(str, paths))
-            prompt = add_backend_instructions(prompt, extra)
-            environment = amp_environment(context=context)
-            secrets = self._prepare_environment(environment, context, run_directory)
-            if context and context.github and await disables_amp_coauthor(cwd):
-                environment["AMP_DISABLE_AMP_COAUTHOR_TRAILER"] = "1"
-            args = (["threads", "continue", session_id] if session_id else []) + [
-                "--mcp-config", json.dumps(mcp), "--executor", "local",
-                "--visibility", "private", "--no-ide", "--no-notifications",
-                "--execute", "--stream-json", "--log-file", os.devnull,
-            ]
-            if access != "write":
-                settings_path = _write_restricted_settings(run_directory, environment, access)
-                args.extend(["--settings-file", str(settings_path)])
-            # Only persistent coding assignments need to keep their native thread open across jobs.
-            if persistent:
-                args.append("--no-archive-after-execute")
-            # Native continuation owns its model; only new threads use current settings.
+        if context and context.images:
+            paths = write_images(context.images, run.run_dir)
+            extra += "\n\nView the attached task images with view_media:\n" + "\n".join(map(str, paths))
+        prompt = add_backend_instructions(prompt, extra)
+        if context and context.github and await disables_amp_coauthor(cwd):
+            run.environment["AMP_DISABLE_AMP_COAUTHOR_TRAILER"] = "1"
+        args = (["threads", "continue", session_id] if session_id else []) + [
+            "--mcp-config", json.dumps(mcp), "--executor", "local",
+            "--visibility", "private", "--no-ide", "--no-notifications",
+            "--execute", "--stream-json", "--log-file", os.devnull,
+        ]
+        if run.access != "write":
+            settings_path = _write_restricted_settings(run.run_dir, run.environment, run.access)
+            args.extend(["--settings-file", str(settings_path)])
+        # Only persistent coding assignments need to keep their native thread open across jobs.
+        if persistent:
+            args.append("--no-archive-after-execute")
+        # Native continuation owns its model; only new threads use current settings.
+        if session_id is None:
+            args.extend(["--model", model] if model is not None else ["--mode", "low"])
+            if effort is not None:
+                args.extend(["--effort", effort])
+        capture = (self._history.capture(session_id, prompt, run.secrets)
+                   if self._history and persistent else None)
+        stream = _AmpStream(session_id, require_shell=run.access == "write", capture=capture)
+        complete = False
+        try:
+            process = await AmpCodingAgent.run_process(
+                args, cwd=cwd, env=run.environment, input_text=prompt,
+                timeout=self.timeout, timeout_kind="idle", stream_stdout=stream.feed,
+            )
+        except asyncio.CancelledError:
             if session_id is None:
-                args.extend(["--model", model] if model is not None else ["--mode", "low"])
-                if effort is not None:
-                    args.extend(["--effort", effort])
-            capture = (self._history.capture(session_id, prompt, secrets)
-                       if self._history and persistent else None)
-            init = bytearray()
-
-            def observe(chunk: bytes) -> None:
-                # Cancellation has no ProcessResult. Keep just the first, possibly split, line.
-                if session_id is None and not init.endswith(b"\n"):
-                    end = chunk.find(b"\n")
-                    init.extend(chunk if end < 0 else chunk[:end + 1])
-                if capture:
-                    capture.feed(chunk)
-
-            complete = False
-            try:
-                process = await AmpCodingAgent.run_process(args, cwd=cwd, env=environment, input_text=prompt,
-                                                           timeout=self.timeout, timeout_kind="idle",
-                                                           observe_stdout=observe)
-            except asyncio.CancelledError:
-                if session_id is None:
-                    await _archive_initialized(init)
-                raise
-            else:
-                # Only the init line is needed for cleanup, even if later events are malformed.
-                if not persistent and (process.timed_out or process.overflow or process.exit_code):
-                    await _archive_initialized(process.stdout)
-                result = _outcome(process, session_id, self.timeout, require_shell=access == "write")
-                if capture:
-                    capture.feed(b"\n")
-                complete = result.exit_code == 0
-            finally:
-                if capture:
-                    capture.close(complete)
-            return redact_execution_result(result, secrets)
+                if stream.initialized_thread is None:
+                    stream.finish()
+                if stream.initialized_thread is not None:
+                    await AmpCodingAgent.archive_thread(stream.initialized_thread)
+            raise
+        else:
+            stream.finish()
+            if (
+                not persistent
+                and (process.timed_out or process.overflow or process.exit_code)
+                and stream.initialized_thread is not None
+            ):
+                await AmpCodingAgent.archive_thread(stream.initialized_thread)
+            result = stream.outcome(process, self.timeout)
+            complete = result.exit_code == 0
+            return result
+        finally:
+            if capture:
+                capture.close(complete)
 
 
 class AmpAttachment(AmpAttachmentURL):

@@ -27,6 +27,15 @@ from app.worker.workspace.filesystem import open_directory
 from app.worker.workspace.workspaces import RepositoryWorkspaces
 
 _FILE_SOURCE = TypeAdapter(dict[str, JsonValue])
+_WORKSPACE_READ_POLICY = RestrictedFileSystem((PathRule("workspace", PurePosixPath("."), "read"),))
+_PRIVATE_ENTRIES = frozenset({
+    "artifacts", "files", "worker.sqlite3", "worker.sqlite3-wal", "worker.sqlite3-shm",
+    "worker.sqlite3-journal", "repos", "inference",
+})
+_CONSOLE_POLICY = RestrictedFileSystem((
+    PathRule("absolute", PurePosixPath("/"), "read"),
+    *(PathRule("workspace", PurePosixPath(name), "deny") for name in sorted(_PRIVATE_ENTRIES)),
+))
 
 
 def resolve_session_file(directory: Path, relative: Path) -> Path:
@@ -95,11 +104,11 @@ def _read_workspace(root: int, path: Path, expected: LocalFile | None = None) ->
         return _read_descriptor(fd, path, expected)
 
 
-def _require_access(directory: Path, path: Path, *, write: bool = False) -> None:
-    rule = PathRule("workspace", PurePosixPath("."), "write" if write else "read")
-    policy = RestrictedFileSystem((rule,))
+def _require_access(directory: Path, path: Path) -> None:
     if (".." in path.parts or not path.is_absolute()
-            or resolve_file_access(policy, PurePosixPath(path), workspace=PurePosixPath(directory)) != rule.access):
+            or resolve_file_access(
+                _WORKSPACE_READ_POLICY, PurePosixPath(path), workspace=PurePosixPath(directory),
+            ) != "read"):
         raise FileFailure("file_not_found")
 
 
@@ -229,7 +238,6 @@ class WorkerFileService:
         directory = self._folder(kind, access.binding, access.attempt_id)
         path = directory / uuid4().hex
         with open_directory(self._root, directory, create=True) as fd:
-            _require_access(directory, path, write=True)
             output = os.open(path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=fd)
             try:
                 with os.fdopen(output, "wb") as stream:
@@ -297,15 +305,11 @@ class WorkerFileService:
         return not path.is_absolute() or "workspaces" in self._worker_entries(path)
 
     def _check_console(self, path: Path) -> None:
-        private = {"artifacts", "files", "worker.sqlite3", "worker.sqlite3-wal", "worker.sqlite3-shm",
-                   "worker.sqlite3-journal", "repos", "inference"}
-        if ".." in path.parts or private.intersection(self._worker_entries(path)):
+        if ".." in path.parts or _PRIVATE_ENTRIES.intersection(self._worker_entries(path)):
             raise FileFailure("file_not_found")
-        policy = RestrictedFileSystem((
-            PathRule("absolute", PurePosixPath("/"), "read"),
-            *(PathRule("workspace", PurePosixPath(name), "deny") for name in private),
-        ))
-        if resolve_file_access(policy, PurePosixPath(path.absolute()), workspace=PurePosixPath(self._root)) == "deny":
+        if resolve_file_access(
+            _CONSOLE_POLICY, PurePosixPath(path.absolute()), workspace=PurePosixPath(self._root),
+        ) == "deny":
             raise FileFailure("file_not_found")
 
     def _read_bound(self, root: int, directory: Path, binding: WorkspaceBinding, path: Path,
@@ -353,8 +357,6 @@ class WorkerFileService:
             if isinstance(source, Path):
                 self._check_console(source)
                 resolved = source.resolve(strict=True)
-                if resolved != source:
-                    self._check_console(resolved)
                 identity, _ = _read(resolved)
                 record = identity.model_dump(mode="json")
             else:
