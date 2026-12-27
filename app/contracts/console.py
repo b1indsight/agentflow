@@ -298,8 +298,8 @@ class InferenceNotice(ConsoleModel):
     batch_id: int = Field(gt=0)
     occurred_at: datetime
     updated_at: datetime
-    attempts: int = Field(strict=True, ge=1, le=3)
-    max_attempts: Literal[3]
+    attempts: int = Field(strict=True, ge=1)
+    max_attempts: Literal[1, 3]
     last_failure_code: FailureCode
     last_worker_id: str | None
     backend: AdapterVersion | None

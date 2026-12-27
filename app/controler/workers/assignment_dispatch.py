@@ -56,17 +56,18 @@ class AssignmentDispatch:
 
     def started(self, job_id: int, token: str) -> None:
         """Commit the start before notifying Workflow and updating local recovery."""
-        entry = self.dispatch.get(job_id, token)
+        entry = self.dispatch.active(job_id, token)
         if entry is None or not entry.awaiting_start or entry.job is None or entry.stop is not None:
             raise ProtocolViolation("unexpected Started")
-        self.completion.validate_active(job_id, token)
+        if entry.journaled:
+            self.completion.validate_active(job_id, token)
         job = entry.job
-        assert job.attempt_id is not None
         if not self.assignments.start_assignment(job_id, job.attempt_id, self.worker_id, token, self.epoch):
             raise ProtocolViolation("assignment is no longer active")
-        self.coordinator.mark_started(job, self.worker_id)
         entry.started()
-        self.recovery.update(RecoveryUpdate(self.epoch, job_id, token, "started"))
+        if entry.journaled:
+            self.coordinator.mark_started(job, self.worker_id)
+            self.recovery.update(RecoveryUpdate(self.epoch, job_id, token, "started"))
 
     async def rejected(self, entry: Execution) -> StopIntent | tuple[str, ...]:
         """Handle a correlated pre-start rejection, returning a stop to begin or routes to forget."""

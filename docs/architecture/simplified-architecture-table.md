@@ -104,9 +104,9 @@ flowchart TD
 | 5. 推进工作区增配 | 支持执行时调用 WorkspaceProvisioning.poll。ServerCallbacks 的 before_wait 回调已触发 JobCoordinator 领取并初始化 Job。[准备来源](../../app/controler/workflow/coordinator.py) |
 | 6. 决定下次最晚何时检查 | 取下一次轮询与会话归档回执期限中的较早者。派发前续租由协调器单独计时。推理槽被占用或有已发出的执行时，Session 还要检查接收期限。 |
 
-[派发选择](../../app/controler/workers/callbacks.py#L342)每轮至多发出一个新的执行。推理和工作区 Job 共用 [Flow 队列](../../app/controler/workers/dispatch_queue.py)，两类队首轮流优先，同一 Flow 内保持先后顺序。两类任务都以 `Execution` 入队，由 [AssignmentDispatch](../../app/controler/workers/assignment_dispatch.py) 在队首调用 [AssignmentStore.authorize_dispatch](../../app/persistence/assignments.py)，核验 Worker、连接、分配令牌和槽位归属，再用授权事务返回的 Job 组装请求。工作区任务复核 Attempt 和租约，等待 Started。推理无需准备仓库，[授权时](../../app/persistence/jobs.py)复核取消状态和截止时间，从推理预算中扣除排队时间。获准发送才计入推理尝试次数。发送前断线会重新排队，已取消或过期的推理直接释放槽位。
+[派发选择](../../app/controler/workers/callbacks.py#L342)每轮至多发出一个新的执行。推理和工作区 Job 共用 [Flow 队列](../../app/controler/workers/dispatch_queue.py)，两类队首轮流优先，同一 Flow 内保持先后顺序。两类任务都以 `Execution` 入队，由 [AssignmentDispatch](../../app/controler/workers/assignment_dispatch.py) 在队首调用 [AssignmentStore.authorize_dispatch](../../app/persistence/assignments.py)，核验 Worker、连接、分配令牌和槽位归属，再用授权事务返回的 Job 组装请求。两类任务在领取时计次，派发时复核有效性，发送后等待 Started。推理无需准备仓库，排队时间不占用模型执行时间。发送前断线会重新排队，已取消或过期的推理直接释放槽位。
 
-[Worker](../../app/worker/transport/state.py) 为两类 Job 统一生成心跳。控制端按 Job ID 和分配令牌查找[当前执行](../../app/controler/workers/dispatch_queue.py)，再核验连接和槽位。工作区执行要先报告 Started，推理心跳只更新活跃时间，不延长截止时间，也不授予工作区访问权限。
+[Worker](../../app/worker/transport/state.py) 为两类 Job 统一生成心跳。控制端按 Job ID 和分配令牌查找[当前执行](../../app/controler/workers/dispatch_queue.py)，再核验连接和槽位。两类任务都先报告 Started，再由心跳续租。推理仍无工作区访问权限。
 
 [WorkerCompletion.receive_result](../../app/controler/workers/completion.py) 校验回执身份，先保存结果，再应用业务变更。推理回执还要匹配本次请求 ID，持久化后可释放推理槽。工作区执行保留队列位置，直到控制端发出结果确认，方便 Worker 在断线后重放本地日志。
 

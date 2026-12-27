@@ -198,6 +198,24 @@ class WorkerCompletion:
     def receive_stop(self, item: StopResult) -> tuple[str, ...]:
         """MissingExecution has no journal and therefore needs no second exchange."""
         receipt = item.result
+        if receipt.flow_id is None:
+            entry = self.dispatch.active(receipt.job_id, receipt.assignment_token)
+            if isinstance(receipt, MissingExecution) and entry is None:
+                # The terminal crossed the stop in flight and already retired this slot.
+                job = self.jobs.get_job(receipt.job_id)
+                if (job is not None and job.assignment_token == receipt.assignment_token
+                        and job.assigned_worker_id == self.worker_id and job.budget is not None
+                        and job.budget.assignment_epoch == self.epoch and job.result_received_at is not None
+                        and item.reply_to == stop_call_id(receipt) and item.message_id == stop_receipt_id(receipt)):
+                    return (item.reply_to,)
+            if (entry is None or entry.local_stop is None or isinstance(receipt, MissingExecution)
+                    or receipt.request_id != entry.local_stop.request_id
+                    or item.reply_to != stop_call_id(entry.local_stop)
+                    or item.message_id != stop_receipt_id(receipt)
+                    or (entry.receipt is not None and entry.receipt != item)):
+                raise ProtocolViolation("invalid local stop proof")
+            entry.receipt = item
+            return ()
         stop = stop_for(self.dispatch, receipt.job_id)
         historical = stop is None
         if stop is None:
@@ -229,22 +247,29 @@ class WorkerCompletion:
     def prepare_stop(self, item: AcceptStop) -> PreparedStop | None:
         """Return None when only a cached communication reply could satisfy the call."""
         args = item.arguments
-        entry = self.dispatch.get(args.job_id, args.assignment_token)
-        if entry is not None and entry.stop is not None and entry.receipt is not None:
-            stop, stopped = entry.stop, entry.receipt
-        else:
-            historical = self._historical.get(args.request_id)
-            if historical is None:
+        if args.flow_id is None:
+            entry = self.dispatch.active(args.job_id, args.assignment_token)
+            if entry is None or entry.local_stop is None or entry.receipt is None:
                 return None
-            stop, stopped = historical
-            entry = None
-        fence = stop.fence()
+            fence, stopped = entry.local_stop, entry.receipt
+        else:
+            entry = self.dispatch.get(args.job_id, args.assignment_token)
+            if entry is not None and entry.stop is not None and entry.receipt is not None:
+                stop, stopped = entry.stop, entry.receipt
+            else:
+                historical = self._historical.get(args.request_id)
+                if historical is None:
+                    return None
+                stop, stopped = historical
+                entry = None
+            fence = stop.fence()
         if (
             args.receipt_id != stopped.message_id
             or item.message_id != accept_stop_id(stopped.message_id)
             or (args.request_id, args.flow_id, args.job_id, args.assignment_token)
             != (fence.request_id, fence.flow_id, fence.job_id, fence.assignment_token)
-            or not self.stops.confirm(self.worker_id, stopped.result, self.epoch)
+            or not (self.jobs.confirm_local_stop(args.job_id, args.assignment_token, self.worker_id, self.epoch)
+                    if fence.flow_id is None else self.stops.confirm(self.worker_id, stopped.result, self.epoch))
         ):
             raise ProtocolViolation("stop acceptance conflicts with persisted facts")
 
@@ -258,6 +283,11 @@ class WorkerCompletion:
         if isinstance(pending, PreparedStop) and pending.entry is None:
             self._historical.pop(pending.reply.result.request_id, None)
             return ()
+        if isinstance(pending, PreparedStop) and pending.reply.result.flow_id is None:
+            entry = self.dispatch.active(job_id, token)
+            if entry is None or entry is not pending.entry or entry.receipt != pending.receipt:
+                return ()
+            return (*self.release_execution(entry), stop_call_id(pending.reply.result))
         entry = self.dispatch.get(job_id, token)
         if entry is not pending.entry:
             return ()

@@ -53,7 +53,7 @@ class AskJobs:
             if summary is None:
                 raise InferenceError(InferenceFailure(code="cancelled"))
             raise InferenceError(
-                InferenceFailure(code=summary.last_failure_code), backend=summary.backend,
+                InferenceFailure(code=summary.last_failure_code), backend=summary.backend, settled=True,
             )
         result = self.jobs.read_answer(job)
         assert isinstance(result, InferenceOutput)

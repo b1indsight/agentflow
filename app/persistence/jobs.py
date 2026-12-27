@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -587,9 +587,8 @@ class JobStore(Repository):
         self, task: InferenceTask, flow: Flow | None, batch_id: int | None, initial_id: int | None,
         validation: Literal["text", "review"],
     ) -> ExecutionBudget | Job:
-        """Reuse the original logical request and deadline across scans and restarts."""
+        """Reuse the original logical request across scans and restarts."""
         tx = self._db
-        now = tx.now()
         flow_id = flow.id if flow else None
         if batch_id is not None and flow_id is None:
             raise ValueError("review inference requires its source Flow")
@@ -621,19 +620,8 @@ class JobStore(Repository):
             if batch.inference_job_id is not None:
                 previous = self.get_job(batch.inference_job_id)
                 assert previous is not None and previous.budget is not None
-                summary = previous.budget.summary
-                repeatable = summary is not None and (
-                    InferenceFailure(code=summary.last_failure_code).recoverable
-                    or summary.last_failure_code == "unavailable"
-                    or (summary.attempts == 0 and summary.stop_reason == "deadline")
-                )
-                same_context = previous.budget.context_digest == (
-                    batch.context.digest if batch.context else None
-                )
-                if same_context and (previous.state is not JobState.FAILED or not previous.failure_consumed
-                        or not repeatable or (previous.budget.cancel_failure is not None
-                                              and previous.budget.cancel_failure.code == "cancelled")
-                        or not BatchReader(tx).current(batch)):
+                # Replaying the same review must never turn a consumed failure into a fresh call.
+                if previous.budget.context_digest == (batch.context.digest if batch.context else None):
                     return previous
             if not BatchReader(tx).current(batch) or batch.decision is not None:
                 raise ValueError("review batch is no longer awaiting inference")
@@ -655,7 +643,6 @@ class JobStore(Repository):
                 return existing
         return ExecutionBudget(
             logical_call_id=uuid4().hex if previous is not None else task.request_id,
-            deadline_at=now + timedelta(seconds=task.timeout_seconds),
             validation=validation, batch_id=batch_id,
             source_attempt_id=attempt_id,
             context_digest=batch.context.digest if batch and batch.context else None,
@@ -730,16 +717,12 @@ class JobStore(Repository):
         return job.state
 
     def prepare_locked_call(self, job: Job, flow: Flow | None, now: datetime) -> ExecutionBudget | None:
-        """Retire cancelled calls or deduct queue time before the assignment is sent."""
+        """Check cancellation before the assignment is sent."""
         failure = self._cancellation(job, now, flow=flow)
         if failure is not None:
             self.settle_locked(job, failure, flow=flow)
             return None
-        call = required(job.budget)
-        task = required(call.current_task).model_copy(update={
-            "timeout_seconds": (call.deadline_at - now).total_seconds(),
-        })
-        return call.model_copy(update={"current_task": task})
+        return required(job.budget)
 
     def poll_claim(
         self, job_id: int, token: str, worker: str, epoch: str,
@@ -760,6 +743,24 @@ class JobStore(Repository):
             if job.budget.cancel_failure or jobs.check_cancellation(job, flow=flow) is not None:
                 return "stop"
             return "keep"
+
+    def confirm_local_stop(self, job_id: int, token: str, worker: str, epoch: str) -> bool:
+        """Settle a cancelled call only after its worker has proved cleanup."""
+        with self._db.transaction() as tx:
+            jobs = JobStore(tx)
+            locked = jobs.lock_assignment(job_id)
+            if locked is None:
+                return False
+            job, flow = locked
+            if (job.state is not JobState.RUNNING or job.assignment_token != token
+                    or job.assigned_worker_id != worker or job.budget is None
+                    or job.budget.assignment_epoch != epoch or job.started_at is None
+                    or job.result_received_at is not None or job.budget.cancel_failure is None
+                    or not tx.exists("SELECT 1 FROM workers WHERE worker_id=%s AND repository IS NULL"
+                                     " AND connection_epoch=%s", (worker, epoch))):
+                return False
+            jobs.settle_locked(job, job.budget.cancel_failure, flow=flow)
+            return True
 
     def cancel_flow_inference(self, flow_id: int, *, flow: Flow | None = None) -> None:
         """Mark the Flow's active calls cancelled under the workflow lock.

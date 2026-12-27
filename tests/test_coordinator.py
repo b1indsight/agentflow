@@ -409,7 +409,7 @@ async def test_ask_modes_share_inbox_and_release_only_their_own_slot(store, pend
         InferenceTask,
     )
 
-    flow, subject, naming = pending_naming
+    _flow, subject, naming = pending_naming
     assert store.workers.worker_ready("worker-a", "epoch", InferenceCapability(adapter_version="test"))
     model = store.jobs.enqueue_ask(AskTask(input=InferenceTask(messages=[InferenceMessage(role="user", content="Summarize")])))
     caller = AskJobs(store.database)
@@ -420,7 +420,7 @@ async def test_ask_modes_share_inbox_and_release_only_their_own_slot(store, pend
         claimed = scheduler.assign_job("worker-a", token, "epoch", blocked_flows=frozenset())
         assert claimed.id == job.id and claimed.kind is JobKind.ASK
         assert store.assignments.authorize_dispatch(job.id, "worker-a", token, "epoch")
-    assert store.assignments.start_assignment(naming.id, flow.required_attempt_id, "worker-a", "workspace", "epoch")
+        assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-a", token, "epoch")
     terminals = [
         execution.Failed(job_id=naming.id, assignment_token="workspace", error="cannot prepare"),
         execution.Failed(

@@ -97,6 +97,8 @@ class StopStore(Repository):
 
     def confirm(self, worker_id: str, receipt: ExecutionStopped | MissingExecution, connection_epoch: str) -> bool:
         """Record writer exit immediately; confirm business completion only after effects settle."""
+        if receipt.flow_id is None:
+            return False
         with self._db.transaction() as tx:
             flow = tx.lock_workflow(receipt.flow_id)
             if flow is None:

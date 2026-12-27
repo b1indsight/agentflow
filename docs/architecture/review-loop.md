@@ -91,7 +91,7 @@ Judge 交回的结构化判定 [`TriageVerdict`](../../app/domain/models.py) 包
 | `wait` 或低置信度 `revise` | 保存判定原因，不消费反馈版本；新反馈到来时接续。 |
 | `ignore` | 消费这一批的精确版本，不写 GitHub，也不消费同一评论后来的编辑。 |
 
-先区分「还需要证据」和「推理服务没有返回」。遇到证据不全、非法输出或不可恢复的配置错误，Judge 可以留下等待决定；遇到可恢复的推理错误或后端不可用，Judge 把错误交回 Job 调度，批次保留待判定。推理存储保存每次调用的派发次数与总期限，重启不会刷新预算。Control 不会把这类运行故障当成答案发给审查者。
+证据不全或推理 Job 失败时，Judge 记录等待决定。后续扫描复用相同评审上下文的结算结果，避免重复调用模型。数据库暂时不可用时，扫描可稍后继续读取。Control 不会把这类运行故障当成答案发给审查者。
 
 谁把「请改成可配置」变成编码任务？[JobCoordinator.triage](../../app/controler/workflow/coordinator.py#L89) 委托给[评审流程](../../app/controler/review/triage.py)，后者 先在 Flow 锁内确认批次仍有效并冻结上下文，再在锁外调用 [ReviewJudge.triage(context)](../../app/controler/review/judge.py)。返回的 `JudgeDecision` 带上下文摘要，只能用于这份快照。若判为 `revise` 且达到阈值，协调器先复读 PR，再次加锁确认批次和基线：基线已变就撤销旧上下文；仍匹配才在**同一事务**记录决定、创建含 `batch_id` 和指令的 CODING Job，并把批次关联到它。推理尚未返回时，[运行时](../../app/controler/runtime.py)先处理其他批次，下轮继续查询。
 
@@ -162,7 +162,7 @@ Control 把核验事实、待发布的说明和处理依据冻结成 `ResultPlan
 | `AGENTFLOW_CONFIDENCE_THRESHOLD` | 0.6。用于 Judge 判 `revise`。 |
 | `AGENTFLOW_MAX_REVISION_CYCLES` | 500。每个 Attempt 单独计数。只有延续已有 PR 的作业才计入。答疑与改代码共用额度，重试作业首次[确认启动](../../app/persistence/assignments.py#L411)时再计一次。 |
 | `AGENTFLOW_JUDGE_MODEL` / `AGENTFLOW_JUDGE_API_KEY` / `AGENTFLOW_JUDGE_API_BASE` | 默认不配置；模型、凭据和可选的 API 地址供 control 托管的 bub 推理 worker 使用。没有合适的 bub 时，可由具备推理能力的普通 worker 在独立会话处理。[推理调度](../../app/domain/inference_policy.py) |
-| `AGENTFLOW_JUDGE_TIMEOUT_SECONDS` | 60 秒。一次推理调用的总预算，含排队、最多三次授权派发、通信和退避。 |
+| `AGENTFLOW_JUDGE_TIMEOUT_SECONDS` | 60 秒。一次模型调用的执行超时，排队时间另计。 |
 | `AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS` / `AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS` | 均为 1,200 秒。编码进程连续无新 stdout/stderr 输出的空闲时限；有进度输出的长任务可超过该时长。 |
 
 **达到上限会怎样？** [最初的设计](../plan/m0.md)用轮数上限防止评审和修订无限循环。默认允许第 500 轮运行；同一 attempt 申请第 501 轮时，[协调器会在派发给 Worker 前阻塞 Flow](../../app/controler/workflow/coordinator.py#L309)。已有部署若显式设置了 `AGENTFLOW_MAX_REVISION_CYCLES=20`，仍按 20 轮执行；改为 `500` 或移除该变量并重启服务后，新上限生效。设为 0 会阻止第一轮修订。

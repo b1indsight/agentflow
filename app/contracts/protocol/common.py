@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, model_valida
 
 from app.domain.models import PushCapability
 
-ProtocolVersion = Literal[74]
+ProtocolVersion = Literal[75]
 PROTOCOL_VERSION: ProtocolVersion = get_args(ProtocolVersion)[0]
 
 
@@ -55,20 +55,13 @@ class ClaimIdentity(ExecutionIdentity):
 
 
 class StopArguments(ClaimIdentity):
-    """All cancellations name the same claim. Durable stops also name an exit proof."""
-    request_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
-    flow_id: int | None = Field(default=None, exclude_if=lambda v: v is None)
+    """Every cancellation requires a proof identity, even without a Flow journal."""
 
-    @model_validator(mode="after")
-    def _proof(self) -> Self:
-        if (self.request_id is None) != (self.flow_id is None):
-            raise ValueError("incomplete stop proof identity")
-        return self
+    request_id: str = Field(min_length=1)
+    flow_id: int | None = None
 
 
-class StopFence(StopArguments):
-    request_id: str = Field(...)
-    flow_id: int = Field(...)
+StopFence = StopArguments
 
 
 class ToolCall(ProtocolModel):

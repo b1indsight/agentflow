@@ -468,7 +468,7 @@ def test_inference_fences_and_stop_calls_are_required_and_directional() -> None:
     arguments: dict[str, JsonValue] = {**IDENTITY, "task": {"kind": "ask", "input": task}}
     request = call("worker.execute", arguments)
     response = result("worker.execute", **IDENTITY, error={"code": "cancelled"})
-    stop = call("worker.stop", IDENTITY)
+    stop = call("worker.stop", {**IDENTITY, "request_id": "stop-1"})
     for parse, item in ((messages.parse_server_message, request), (messages.parse_worker_message, response),
                         (messages.parse_server_message, stop)):
         assert parse(json.dumps(message([item]))).payload[0].method == item["method"]
@@ -479,7 +479,11 @@ def test_inference_fences_and_stop_calls_are_required_and_directional() -> None:
                 parse(json.dumps(message([malformed])))
     with pytest.raises(ValidationError):
         messages.parse_worker_message(json.dumps(message([stop])))
-    for fields in ({"job_id": 0}, {"assignment_token": ""}, {"flow_id": 3}):
+    invalid_stops: list[dict[str, JsonValue]] = [
+        {"request_id": "stop-1", "job_id": 0}, {"request_id": "stop-1", "assignment_token": ""},
+        {}, {"request_id": ""}, {"flow_id": 3},
+    ]
+    for fields in invalid_stops:
         with pytest.raises(ValidationError):
             messages.parse_server_message(json.dumps(message([call("worker.stop", {
                 **IDENTITY, **fields,

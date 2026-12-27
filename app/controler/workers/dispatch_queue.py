@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
 
+from app.contracts.protocol.common import StopFence
 from app.contracts.protocol.execution import StopResult, execution_call_id
 from app.contracts.protocol.workspace import FlowArchived, SyncSkills
 from app.controler.workflow.preparation import ExecutionInputs
@@ -30,7 +31,7 @@ class Execution:
     stop: StopIntent | None = None
     receipt: StopResult | None = None
     sent: bool = False
-    cancelling: bool = False
+    local_stop: StopFence | None = None
 
     @property
     def journaled(self) -> bool:
@@ -45,6 +46,10 @@ class Execution:
         return execution_call_id(self.job_id, self.token)
 
     @property
+    def stop_fence(self) -> StopFence | None:
+        return self.stop.fence() if self.stop is not None else self.local_stop
+
+    @property
     def ready(self) -> bool:
         return self.stop is None and not self.sent and self.inputs is not None
 
@@ -57,7 +62,7 @@ class Execution:
     def dispatched(self) -> None:
         self.inputs = None
         self.sent = True
-        self.awaiting_start = self.journaled
+        self.awaiting_start = True
 
     def started(self) -> None:
         self.awaiting_start = False
@@ -116,7 +121,7 @@ class DispatchQueue:
         return entry
 
     def get(self, job_id: int, token: str) -> Execution | None:
-        """Only workspace executions participate in Started, stop and journal recovery."""
+        """Only workspace executions participate in journal recovery."""
         entry = self._executions.get((job_id, token))
         return None if entry is not None and not entry.journaled else entry
 

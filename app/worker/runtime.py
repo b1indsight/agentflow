@@ -419,7 +419,7 @@ class WorkerRuntime:
         return execution
 
     def missing_stop(self, fence: StopFence) -> MissingExecution:
-        owner = self.executions.get(fence.flow_id)
+        owner = self.executions.get(fence.flow_id) if fence.flow_id is not None else None
         if owner is not None and owner.state.assignment is not None and owner.state.assignment.job_id == fence.job_id:
             raise ExecutionStateError("accepted assignment lost its journal")
         return MissingExecution(**fence.model_dump(), outcome="not_received")

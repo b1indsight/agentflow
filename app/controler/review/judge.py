@@ -62,7 +62,7 @@ class ReviewJudge:
         try:
             output = await self.inference.ask(task)
         except InferenceError as error:
-            if error.failure.recoverable or error.failure.code == "unavailable":
+            if not error.settled and (error.failure.recoverable or error.failure.code == "unavailable"):
                 raise
             return waiting(request, None, error.failure.code,
                            adapter_version=error.backend or "review/v1")

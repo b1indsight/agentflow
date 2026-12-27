@@ -293,7 +293,7 @@ class WorkerStore(Repository):
             )
 
     def recover_abandoned_assignments(self) -> None:
-        """Fence startup: preserve coding recovery and retry unknown inference attempts."""
+        """Fence startup: preserve coding recovery and settle lost inference assignments."""
         now = self._db.now()
         with self._db.transaction() as tx:
             tx.lock_workers()

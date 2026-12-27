@@ -466,24 +466,21 @@ class AssignmentStore(Repository):
         generation: int,
         *,
         flow: Flow | None = None,
-    ) -> Job | None:
-        """Commit the locked claim, returning None only for an expired inference."""
+    ) -> Job:
+        """Commit the locked claim and count the reservation once."""
         if self._db._bound_connection is None:
             raise ValueError("claim requires a locked scheduling transaction")
         now = self._db.now()
         budget = job.budget
-        # Do not reserve an expired call. Dispatch rechecks the deadline at the queue head.
-        if budget is not None and now >= budget.deadline_at:
-            return None
         assigned = self._db.one(
             "UPDATE jobs SET state='running',assigned_worker_id=%s,assignment_token=%s,"
             " workspace=%s,generation=%s,"
-            " started_at=NULL,observed_session_id=NULL,dispatch_authorized_at=NULL,last_error=NULL,attempt=attempt+%s,"
+            " started_at=NULL,observed_session_id=NULL,dispatch_authorized_at=NULL,last_error=NULL,attempt=attempt+1,"
             " heartbeat_at=%s,lease_expires_at=%s,recovery_deadline=NULL,result_payload=NULL,"
             " result_digest=NULL,result_received_at=NULL,result_applied_at=NULL,updated_at=%s,budget=%s"
             " WHERE id=%s AND state='queued' RETURNING *",
-            (worker_id, token, workspace, generation, 0 if budget else 1, now,
-             budget.deadline_at if budget else now + self._db.lease_duration, now,
+            (worker_id, token, workspace, generation, now,
+             now + self._db.lease_duration, now,
              Jsonb(budget.model_dump(mode="json")) if budget else None, job.id),
             model=Job,
         )
@@ -549,24 +546,24 @@ class AssignmentStore(Repository):
             now = tx.now()
             call = None
             lease = job.lease_expires_at
+            if job.budget is None and (lease is None or lease <= now):
+                return None
             if job.budget is not None:
                 if job.dispatch_authorized_at is not None:
                     return None
                 call = JobStore(tx).prepare_locked_call(job, flow, now)
                 if call is None:
                     return None
-            elif not assignments._accepts_assignment(job, flow) or lease is None or lease <= now:
+            elif not assignments._accepts_assignment(job, flow):
                 return None
-            elif job.dispatch_authorized_at is None:
+            if job.dispatch_authorized_at is None:
                 lease = now + tx.lease_duration
 
-            # Workspace attempts count at claim. Inference consumes an attempt
-            # only here, with the same task digest the worker will receive.
             return tx.one(
                 "UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s),"
-                " lease_expires_at=%s, attempt=attempt+%s, budget=%s, updated_at=%s"
+                " lease_expires_at=%s, budget=%s, updated_at=%s"
                 " WHERE id=%s RETURNING *",
-                (now, lease, int(call is not None), Jsonb(call.model_dump(mode="json")) if call else None,
+                (now, lease, Jsonb(call.model_dump(mode="json")) if call else None,
                  now, job_id), model=Job,
             )
 
@@ -599,19 +596,25 @@ class AssignmentStore(Repository):
                 tx.exec("UPDATE jobs SET observed_session_id=%s WHERE id=%s", (session_id, job_id))
 
     def start_assignment(
-        self, job_id: int, attempt_id: int, worker_id: str, token: str, connection_epoch: str = "",
+        self, job_id: int, attempt_id: int | None, worker_id: str, token: str, connection_epoch: str = "",
     ) -> bool:
         now = self._db.now()
-        with self._locked_workspace_job(job_id) as locked:
-            if locked is None:
+        with self._db.transaction() as tx:
+            candidate = JobStore(tx).get_job(job_id)
+            if candidate is None or candidate.attempt_id != attempt_id:
                 return False
-            tx, candidate, _ = locked
+            if candidate.flow_id is None:
+                tx.lock_worker(worker_id)
+            else:
+                tx.lock_workflow(candidate.flow_id)
             job = tx.one(
                 f"SELECT flow_id,kind,workspace,generation FROM jobs WHERE {ACTIVE_ASSIGNMENT_SQL}"
-                f" AND attempt_id=%s AND budget IS NULL AND started_at IS NULL AND {_ASSIGNMENT_FLOW} FOR UPDATE",
-                (job_id, worker_id, token, connection_epoch, attempt_id),
+                f" AND started_at IS NULL AND ((budget IS NULL AND {_ASSIGNMENT_FLOW})"
+                " OR (budget IS NOT NULL AND dispatch_authorized_at IS NOT NULL"
+                " AND budget->>'assignment_epoch'=%s)) FOR UPDATE",
+                (job_id, worker_id, token, connection_epoch, connection_epoch),
             )
-            if job is None or not tx.exists(
+            if job is None or candidate.uses_workspace and not tx.exists(
                 "SELECT 1 FROM flow_executions e WHERE e.flow_id=%s AND e.worker_id=%s"
                 " AND e.released_at IS NULL AND e.workspace=%s AND e.generation=%s",
                 (job["flow_id"], worker_id, job["workspace"], job["generation"]),
@@ -634,15 +637,15 @@ class AssignmentStore(Repository):
     def heartbeat_assignment(
         self, job_id: int, worker_id: str, token: str, connection_epoch: str = "",
     ) -> bool:
-        """Refresh liveness for either slot; inference's absolute budget never renews."""
+        """Renew the lease for either slot."""
         now = self._db.now()
         with self._db.transaction() as tx:
             tx.lock_worker(worker_id)
             updated = tx.exec(
                 "UPDATE jobs SET heartbeat_at=%s,"
-                " lease_expires_at=CASE WHEN budget IS NOT NULL THEN lease_expires_at ELSE %s END,updated_at=%s"
+                " lease_expires_at=%s,updated_at=%s"
                 f" WHERE {ACTIVE_ASSIGNMENT_SQL}"
-                " AND ((budget IS NOT NULL AND dispatch_authorized_at IS NOT NULL AND budget->>'assignment_epoch'=%s) OR"
+                " AND ((budget IS NOT NULL AND started_at IS NOT NULL AND budget->>'assignment_epoch'=%s) OR"
                 " (budget IS NULL AND (started_at IS NOT NULL OR (lease_expires_at>%s AND EXISTS"
                 " (SELECT 1 FROM flows f WHERE f.id=jobs.flow_id AND f.state<>'archived')))))",
                 (now, now + self._db.lease_duration, now, job_id, worker_id, token,
@@ -737,6 +740,12 @@ class AssignmentStore(Repository):
                     row.state is not JobState.RUNNING or row.dispatch_authorized_at is None
                     or row.budget.assignment_epoch != connection_epoch or row.budget.current_task is None):
                 return "rejected"
+            if row.budget is not None:
+                busy = isinstance(terminal, Failed) and isinstance(terminal.error, InferenceFailure) and terminal.error.code == "busy"
+                if source == "worker" and row.started_at is None and not busy:
+                    return "rejected"
+                if source == "control" and row.started_at is not None:
+                    return "rejected"
             if row.result_digest is not None:
                 if row.result_digest != digest:
                     return "conflict"

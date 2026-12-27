@@ -4,11 +4,9 @@ from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
 from app.contracts.protocol.execution import AskTask, execution_call_id
-from app.domain.inference_models import InferenceFailure, InferenceTask
+from app.domain.inference_models import InferenceTask
 from app.domain.inference_policy import (
-    MAX_INFERENCE_ATTEMPTS,
     capability_rank,
-    plan_inference_attempt,
     resolve_inference_backend,
 )
 from app.domain.models import Flow, Job, WorkerRecord
@@ -70,12 +68,9 @@ class JobSchedulingService:
                 )
                 if selected is None:
                     continue
-                claimed = assignments.claim_job(
+                return assignments.claim_job(
                     selected.job, worker_id, token, connection_epoch, selected.workspace, selected.generation, flow=flow,
                 )
-                if claimed is None:
-                    JobStore(tx).settle_locked(job, InferenceFailure(code="execution_timeout"), flow=flow)
-                return claimed
         return None
 
     @staticmethod
@@ -98,17 +93,11 @@ class JobSchedulingService:
                 return None
             return Placement(job, row.workspace, row.generation)
 
-        jobs = JobStore(tx)
         attempts = AttemptStore(tx)
         call = required(job.budget)
         task = AskTask.from_job(job)
         assert isinstance(task.input, InferenceTask)
-        attempt = plan_inference_attempt(call, task.input, request_id=execution_call_id(job.id, token), now=tx.now())
-        if attempt is None:
-            return None
-        if isinstance(attempt, InferenceFailure):
-            jobs.settle_locked(job, attempt, flow=flow)
-            return None
+        attempt = task.input.model_copy(update={"request_id": execution_call_id(job.id, token)})
         source_attempt = (
             attempts.get_attempt(job.attempt_id) if job.attempt_id is not None else None
         )
@@ -123,10 +112,10 @@ class JobSchedulingService:
             ]
         )
         chosen = select_slot(
-            (w, capability_rank(call, attempt, w, preferred_agent=flow_agent)) for w in candidates
+            (w, capability_rank(attempt, w, preferred_agent=flow_agent)) for w in candidates
         )
         if chosen is not None and chosen.worker_id == worker_id:
-            assert job.attempt < MAX_INFERENCE_ATTEMPTS and chosen.inference is not None
+            assert chosen.inference is not None
             agent = resolve_inference_backend(
                 chosen.coding_agent, chosen.allowed_coding_agents, flow_agent
             )
@@ -141,7 +130,6 @@ class JobSchedulingService:
                     "assignment_epoch": connection_epoch,
                     "coding_agent": agent,
                     "backend": backend,
-                    "next_attempt_at": None,
                 }
             )
             return Placement(job.model_copy(update={"budget": prepared}),

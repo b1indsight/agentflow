@@ -1,7 +1,7 @@
 """Pure inference-call decisions over locked facts; stores own locking, fencing and writes."""
 
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict
 
@@ -11,16 +11,9 @@ from app.domain.inference_models import (
     InferenceFailure,
     InferenceSummary,
     InferenceTask,
-    StopReason,
 )
 from app.domain.models import CodingBackend, Flow, Job, JobKind, JobState, WorkerRecord
 from app.domain.review_models import ReviewBatch
-
-# Also frozen into the persisted InferenceSummary.max_attempts literal.
-MAX_INFERENCE_ATTEMPTS = 3
-_BACKOFF_CODES = frozenset({"rate_limited", "backend_unavailable"})
-# The worker may still be executing: never offer it this call again.
-_UNKNOWN_OUTCOME_CODES = frozenset({"busy", "connection_closed", "rpc_timeout"})
 
 
 class JobSettlement(BaseModel):
@@ -37,7 +30,7 @@ class JobSettlement(BaseModel):
 def decide_inference_cancellation(
     job: Job, *, flow: Flow | None, batch: ReviewBatch | None, batch_current: bool, now: datetime,
 ) -> InferenceFailure | None:
-    """Only source currentness and the original deadline can retire an active call.
+    """Only source currentness and the assignment lease can retire an active call.
 
     ``flow`` is the row of ``job.flow_id`` and ``batch`` the row of the call's batch, each
     None when the call has no such source. ``batch_current`` is the review store's
@@ -61,7 +54,7 @@ def decide_inference_cancellation(
             return InferenceFailure(code="cancelled")
     # An on-time durable answer stays valid when application resumes after restart.
     received = job.result_received_at if job.state is JobState.RUNNING and job.result_applied_at is None else None
-    if (received or now) >= call.deadline_at:
+    if job.state is JobState.RUNNING and job.lease_expires_at is not None and (received or now) >= job.lease_expires_at:
         return InferenceFailure(code="execution_timeout")
     return None
 
@@ -71,8 +64,7 @@ def decide_settlement(
 ) -> JobSettlement:
     """Finish, fail or requeue one attempt; cancellation overrides the reported outcome.
 
-    A recoverable failure retries until the attempt budget or the original deadline is
-    spent. Only an authorized dispatch adds to the failure history.
+    Only reservations lost before dispatch may return to the queue.
     """
     call = job.budget
     if call is None:
@@ -89,56 +81,18 @@ def decide_settlement(
         return JobSettlement(state=JobState.QUEUED, budget=call, failure=None)
     if failure is None:
         return JobSettlement(state=JobState.DONE, budget=call, failure=None)
-    delay = failure.retry_after_seconds
-    if delay is None:
-        delay = 0.25 * job.attempt if failure.code in _BACKOFF_CODES else 0
-    # A provider may suggest any finite delay; compare before constructing a
-    # datetime so a huge Retry-After cannot strand the durable inbox forever.
-    next_at = (call.deadline_at if delay >= (call.deadline_at - now).total_seconds()
-               else now + timedelta(seconds=delay))
-    state = JobState.FAILED
-    reason: StopReason = "non_retryable"
-    if failure.recoverable:
-        if cancellation is not None or next_at >= call.deadline_at:
-            reason = "deadline"
-        elif job.attempt >= MAX_INFERENCE_ATTEMPTS:
-            reason = "max_attempts"
-        else:
-            state = JobState.QUEUED
-    worker_ids = frozenset({job.assigned_worker_id}) if dispatched and job.assigned_worker_id else frozenset()
+    summary = InferenceSummary(
+        logical_call_id=call.logical_call_id, attempts=job.attempt,
+        stop_reason="deadline" if failure.code == "execution_timeout" else "non_retryable",
+        last_failure_code=failure.code, last_worker_id=job.assigned_worker_id if dispatched else None,
+        backend=call.backend, finished_at=now,
+        elapsed_ms=max(0, int((now - job.created_at).total_seconds() * 1000)),
+    )
     call = call.model_copy(update={
         "failures": [*call.failures, failure] if dispatched else call.failures,
-        "avoid_workers": call.avoid_workers | worker_ids,
-        "excluded_workers": call.excluded_workers | (
-            worker_ids if failure.code in _UNKNOWN_OUTCOME_CODES else frozenset()),
-        "next_attempt_at": next_at if state is JobState.QUEUED else None,
-        "cancel_failure": cancellation,
+        "cancel_failure": cancellation, "summary": summary,
     })
-    if state is JobState.FAILED:
-        call = call.model_copy(update={"summary": InferenceSummary(
-            logical_call_id=call.logical_call_id, attempts=job.attempt,
-            stop_reason=reason, last_failure_code=failure.code,
-            last_worker_id=job.assigned_worker_id if dispatched else None, backend=call.backend,
-            finished_at=now, elapsed_ms=max(0, int((now - job.created_at).total_seconds() * 1000)),
-        )})
-    return JobSettlement(state=state, budget=call, failure=failure, last_error=failure.code)
-
-
-def plan_inference_attempt(
-    call: ExecutionBudget, task: InferenceTask, *, request_id: str, now: datetime,
-) -> InferenceTask | InferenceFailure | None:
-    """Return this dispatch's task, a timeout once the deadline passed, or None while backing off.
-
-    Each dispatch gets its own request identity and only the budget that remains.
-    """
-    if call.next_attempt_at is not None and call.next_attempt_at > now:
-        return None
-    if call.deadline_at <= now:
-        return InferenceFailure(code="execution_timeout")
-    return task.model_copy(update={
-        "request_id": request_id,
-        "timeout_seconds": (call.deadline_at - now).total_seconds(),
-    })
+    return JobSettlement(state=JobState.FAILED, budget=call, failure=failure, last_error=failure.code)
 
 
 def resolve_inference_backend(
@@ -159,11 +113,11 @@ def resolve_inference_backend(
 
 
 def capability_rank(
-    call: ExecutionBudget, task: InferenceTask, worker: WorkerRecord, *, preferred_agent: CodingBackend | None = None,
-) -> tuple[bool, bool, bool] | None:
+    task: InferenceTask, worker: WorkerRecord, *, preferred_agent: CodingBackend | None = None,
+) -> tuple[bool, bool] | None:
     """A compatible worker's preference within the least-recently-assigned order."""
-    if worker.worker_id in call.excluded_workers or worker.inference is None or not worker.inference.supports(task):
+    if worker.inference is None or not worker.inference.supports(task):
         return None
     allowed = worker.allowed_coding_agents or ([worker.coding_agent] if worker.coding_agent else ())
     misses_agent = preferred_agent is not None and preferred_agent not in allowed
-    return (worker.worker_id in call.avoid_workers, worker.worker_id != LOCAL_BUB_WORKER_ID, misses_agent)
+    return (worker.worker_id != LOCAL_BUB_WORKER_ID, misses_agent)

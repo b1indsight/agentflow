@@ -516,9 +516,9 @@ def accept_result_id(result_id: MessageId) -> MessageId:
 
 def stop_call_id(fence: StopArguments) -> MessageId:
     """C: the same stop invocation across reconnects."""
-    parts: list[str | int] = ["stop_execution"]
-    if fence.request_id is not None and fence.flow_id is not None:
-        parts.extend((fence.request_id, fence.flow_id))
+    parts: list[str | int] = ["stop_execution", fence.request_id]
+    if fence.flow_id is not None:
+        parts.append(fence.flow_id)
     return _stable_id([*parts, fence.job_id, fence.assignment_token])
 
 
@@ -530,7 +530,7 @@ def stop_receipt_id(receipt: ExecutionStopped | MissingExecution) -> MessageId:
         [
             "execution_stopped",
             receipt.request_id,
-            receipt.flow_id,
+            receipt.flow_id if receipt.flow_id is not None else "local",
             receipt.job_id,
             receipt.assignment_token,
             receipt.execution_nonce,

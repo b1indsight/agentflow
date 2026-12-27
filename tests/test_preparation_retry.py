@@ -147,7 +147,7 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     await callbacks.poll()
     inference_request = callbacks._send.await_args.args[0]
     assert isinstance(inference_request.arguments, AssignmentArguments) and inference_request.arguments.job_id == 5
-    assert ready.sent and not ready.awaiting_start
+    assert ready.sent and ready.awaiting_start
     callbacks.assignments.authorize_dispatch.assert_called_with(5, "worker", "token-5", "epoch")
     assert callbacks.dispatch.remove(30, ready)
     # Even a new inference at the front must yield to the waiting workspace.

@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from functools import partial
+from uuid import uuid4
 
 from loguru import logger
 
@@ -14,7 +15,6 @@ from app.communication.server_protocol import ProtocolViolation, ServerProtocol
 from app.communication.session import Session
 from app.contracts.protocol.common import (
     StopArguments,
-    StopFence,
     ToolCall,
     ToolResult,
     ValidationErrorResult,
@@ -55,7 +55,6 @@ from app.controler.workers.dispatch_queue import (
     Execution,
     Resource,
     SessionArchiveCall,
-    stop_for,
 )
 from app.controler.workers.provisioning import WorkspaceProvisioning
 from app.controler.workers.recovery import (
@@ -248,23 +247,24 @@ class ServerCallbacks:
         return self.completion.matches_current(job_id, token)
 
     def is_stopping(self, job_id: int) -> bool:
-        return stop_for(self.dispatch, job_id) is not None
+        return any(entry.job_id == job_id and entry.stop_fence is not None
+                   for entry in self.dispatch.executions(workspace_only=False))
 
     def validate_active(self, job_id: int, token: str) -> None:
         self.completion.validate_active(job_id, token)
 
     def _awaiting_start(self, job_id: int, token: str) -> bool:
-        entry = self.dispatch.get(job_id, token)
+        entry = self.dispatch.active(job_id, token)
         return entry is not None and entry.awaiting_start
 
     async def _begin_stop(self, intent: StopIntent | StopArguments) -> None:
         fence: StopArguments
         if isinstance(intent, StopArguments):
             active = self.dispatch.active(intent.job_id, intent.assignment_token)
-            if active is None or active.journaled or active.cancelling:
+            if active is None or active.journaled or active.local_stop is not None:
                 return
-            active.cancelling = True
             fence = intent
+            active.local_stop = fence
         else:
             if self.is_stopping(intent.job_id):
                 return
@@ -282,9 +282,7 @@ class ServerCallbacks:
                 return
             fence = intent.fence()
         stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
-        if isinstance(fence, StopFence):
-            # Only a workspace writer needs durable exit evidence in addition to its execution result.
-            self.routes.expect_reply(stop, StopResult, self.on_stopped)
+        self.routes.expect_reply(stop, StopResult, self.on_stopped)
         await self._send(stop)
 
     def enqueue_message(self, message: SyncSkills) -> None:
@@ -429,7 +427,7 @@ class ServerCallbacks:
         for entry in self.dispatch.executions(workspace_only=False):
             key = entry.job_id, entry.token
             intent = intents.pop(key, None)
-            if entry.awaiting_start or entry.cancelling or entry.stop is not None:
+            if entry.awaiting_start or entry.stop_fence is not None:
                 continue
             if intent is not None:
                 pending.append(intent)
@@ -439,7 +437,7 @@ class ServerCallbacks:
                     for route in self.completion.release_execution(entry):
                         self.routes.forget_reply(route)
                 elif decision == "stop":
-                    pending.append(StopArguments(job_id=entry.job_id, assignment_token=entry.token))
+                    pending.append(StopArguments(job_id=entry.job_id, assignment_token=entry.token, request_id=uuid4().hex))
         pending.extend(intents.values())  # Durable stops can precede recovery of their claims.
         for request in pending:
             await self._begin_stop(request)
@@ -501,12 +499,13 @@ class ServerCallbacks:
         if message.connection_epoch == self.epoch:
             if error.method == "worker.execute":
                 for entry in self.dispatch.executions(workspace_only=False):
-                    if (entry.awaiting_start or (entry.sent and not entry.journaled)) and error.reply_to == entry.call_id:
+                    if entry.awaiting_start and error.reply_to == entry.call_id:
                         await self._execution_rejected(entry, "message payload failed validation")
                         return
             if self.replies.was_rejected(error) or (
                 error.method == "worker.stop"
-                and any(error.reply_to == stop_call_id(stop.fence()) for e in self.dispatch.executions() if (stop := e.stop) is not None)
+                and any(error.reply_to == stop_call_id(fence) for e in self.dispatch.executions(workspace_only=False)
+                        if (fence := e.stop_fence) is not None)
             ):
                 self._recovery_required = True
                 return

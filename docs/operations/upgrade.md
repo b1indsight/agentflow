@@ -1,12 +1,12 @@
 # 当前版本部署与重启
 
-## 升级到协议 v74
+## 升级到协议 v75
 
 控制端和 Worker 需要一起升级。先停止派发，等运行中的任务结束，备份数据库并停止旧服务。启动新版控制端完成迁移后，再启动新版 Worker。回滚时同时恢复旧版程序和升级前的数据库。
 
-控制端将旧的 `inference` Job 和 v73 独立 Ask 的原始任务迁入 `jobs.payload.ask`。原 Job ID、请求 ID、截止时间、失败消费状态和回执摘要都保留。新任务使用 `jobs.budget` 保存执行预算，旧列 `jobs.inference` 留空。
+控制端将旧的 `inference` Job 和 v73 独立 Ask 的原始任务迁入 `jobs.payload.ask`。原 Job ID、请求 ID、失败消费状态和回执摘要都保留。旧的绝对截止时间和重试策略不再生效。新任务使用 `jobs.budget` 保存调用身份与来源，旧列 `jobs.inference` 留空。
 
-两类 Ask 都用 `worker.execute` 和 `worker.stop`。模型后端由 `arguments.task.coding_agent` 指定。成功回执的输出位于 `terminal.result.output`，失败原因位于 `terminal.error`。旧版 `worker.infer`、`worker.execute` 和 v73 的 `type=ask` 回执仅在读取时校验和转换。
+v75 要求独立推理也发送 `Started` 和停止证明。两类 Ask 都用 `worker.execute` 和 `worker.stop`。模型后端由 `arguments.task.coding_agent` 指定。成功回执的输出位于 `terminal.result.output`，失败原因位于 `terminal.error`。旧版 `worker.infer`、`worker.execute` 和 v73 的 `type=ask` 回执仅在读取时校验和转换。
 
 ## 检查 Worker 执行权限
 

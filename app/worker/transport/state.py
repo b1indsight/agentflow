@@ -18,7 +18,6 @@ from app.contracts.protocol.common import (
     MAX_PAYLOAD_ITEMS,
     ClaimIdentity,
     ExecutionIdentity,
-    StopFence,
     ToolCall,
     ToolResult,
     ValidationErrorResult,
@@ -467,20 +466,20 @@ class WorkerStateCallbacks:
         if arguments.journaled:
             assert self._workspace is not None
             self._workspace.ensure_skills_known()
-            started = Started(
-                **call_header(),
-                method="server.execution_started",
-                arguments=ExecutionIdentity(
-                    job_id=arguments.job_id, assignment_token=arguments.assignment_token
-                ),
-            )
-            job.started = started.method, started.message_id
-            try:
-                if not await self._send_payload(started):
-                    raise WorkerProtocolError("Started was not written")
-            except BaseException:
-                job.started = None
-                raise
+        started = Started(
+            **call_header(),
+            method="server.execution_started",
+            arguments=ExecutionIdentity(
+                job_id=arguments.job_id, assignment_token=arguments.assignment_token
+            ),
+        )
+        job.started = started.method, started.message_id
+        try:
+            if not await self._send_payload(started):
+                raise WorkerProtocolError("Started was not written")
+        except BaseException:
+            job.started = None
+            raise
         job.authorized = True
         job.execution.start()
         self._observe_execution()
@@ -517,22 +516,22 @@ class WorkerStateCallbacks:
         self._clear_accepted(reply)
 
     async def on_stop(self, call: StopExecution, message: ServerMessageUnion) -> None:
-        target = call.arguments
-        if call.message_id != stop_call_id(target):
+        fence = call.arguments
+        if call.message_id != stop_call_id(fence):
             raise WorkerProtocolError("stop invocation identity does not match its fence")
         assert message.connection_epoch is not None
         self._bind_epoch(message.connection_epoch)
-        active = self._jobs.get(target.job_id)
-        if target.request_id is None:
+        active = self._jobs.get(fence.job_id)
+        if fence.flow_id is None:
             if not self.connection.connected:
                 raise WorkerProtocolError("job cancellation requires completed registration")
-            if active is not None and active.execution is not None:
-                active.execution.cancel_local(target.assignment_token)
-            return
-        fence = StopFence.model_validate(target.model_dump())
-        if self._workspace is None:
-            raise WorkerProtocolError("workspace stop requires a workspace worker")
-        execution = self.runtime.lookup_execution(fence.job_id, fence.assignment_token)
+            execution = active.execution if active else None
+            if execution is not None and execution.state.journaled:
+                raise WorkerProtocolError("workspace stop requires a Flow")
+        else:
+            if self._workspace is None:
+                raise WorkerProtocolError("workspace stop requires a workspace worker")
+            execution = self.runtime.lookup_execution(fence.job_id, fence.assignment_token)
         if execution is None:
             receipt = self.runtime.missing_stop(fence)
             await self._send_payload(StopResult(
@@ -577,7 +576,14 @@ class WorkerStateCallbacks:
             or reply.result.model_dump() != expected.arguments.model_dump(exclude={"receipt_id"})
         ):
             raise WorkerProtocolError("stop was not acknowledged")
-        execution, record = self.runtime.execution_for(reply.result.job_id, reply.result.assignment_token)
+        if reply.result.flow_id is None:
+            if job is None or job.execution is None or job.execution.state.journaled:
+                raise WorkerProtocolError("missing local stop")
+            execution = job.execution
+            record = execution.state.load()
+            assert record is not None
+        else:
+            execution, record = self.runtime.execution_for(reply.result.job_id, reply.result.assignment_token)
         execution.on_stop_accepted(reply.result, record)
         self._clear_accepted(reply)
 

@@ -160,7 +160,7 @@ class WorkerExecution:
         ):
             raise WorkerProtocolError("active assignment is missing or already executing")
         record = self.state.record_started()
-        key = process_key(self.state.worker_root, record.execution_nonce) if record.execution_nonce else None
+        key = process_key(self.state.worker_root, record.execution_nonce) if self.state.journaled and record.execution_nonce else None
         token = current_process.set(key)
         try:
             self._launch(assignment)
@@ -411,12 +411,9 @@ class WorkerExecution:
             if not call.future.done():
                 call.future.set_exception(WorkerProtocolError("assignment was cancelled"))
 
-    def cancel_local(self, token: str | None = None) -> asyncio.Task[ExecutionResult] | None:
-        """Keep the lease until the provider has joined, then publish a cancelled outcome."""
-        assignment = self.state.assignment
-        if self.state.journaled or assignment is None or (token is not None and token != assignment.assignment_token):
-            return None
-        if self._run is None:
+    def cancel_local(self) -> asyncio.Task[ExecutionResult] | None:
+        """Join connection-local work on disconnect without publishing a terminal."""
+        if self.state.journaled or self.state.assignment is None:
             return None
         return self._request_cancel()
 
@@ -425,7 +422,7 @@ class WorkerExecution:
         if run is None:
             return None
         if not run.cancel_requested and not run.task.cancelling():
-            run.cancel_requested = self.state.journaled
+            run.cancel_requested = True
             if not run.task.done():
                 run.task.cancel()
         return run.task
@@ -465,6 +462,7 @@ class WorkerExecution:
             if (
                 record.state == "started"
                 and self._run is None
+                and self.state.journaled
                 and not await asyncio.to_thread(agent_exited, self.state.worker_root, nonce)
             ):
                 return None

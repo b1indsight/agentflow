@@ -1430,10 +1430,10 @@ const inferenceNotice: InferenceNotice = {
   stop_reason: "max_attempts",
   elapsed_ms: 1200,
   historical: false,
-  next_condition: "本批次仍待处理，后续扫描可继续尝试。",
+  next_condition: "批次等待处理已保存的推理结果，同一评审上下文不会自动重试。",
 };
 
-test("unified inference jobs show dispatched attempts and queued zero", async ({
+test("unified inference jobs show claim counts and queued zero", async ({
   page,
   ui,
 }) => {
@@ -1461,10 +1461,10 @@ test("unified inference jobs show dispatched attempts and queued zero", async ({
   const jobs = page.locator(".timeline-item");
   await expect(jobs).toHaveCount(4);
   await expect(jobs.locator("strong")).toHaveText([
-    "推理 · 派发次数 0",
-    "推理 · 派发次数 1",
-    "推理 · 派发次数 3",
-    "推理 · 派发次数 1",
+    "推理 · 领取次数 0",
+    "推理 · 领取次数 1",
+    "推理 · 领取次数 3",
+    "推理 · 领取次数 1",
   ]);
   await expect(jobs.locator(".badge")).toHaveText([
     "queued",
@@ -1473,18 +1473,18 @@ test("unified inference jobs show dispatched attempts and queued zero", async ({
     "done",
   ]);
   await expect(
-    page.getByText("尝试次数包含已授权派发但结果未知的任务。", {
+    page.getByText("领取后即计次，派发前断线重新领取会再计一次。", {
       exact: false,
     }),
   ).toBeVisible();
   await expectNoOverflow(ui.detailBody);
 });
 
-test("inference notices keep authorized attempts, history and snapshot paging on mobile", async ({
+test("inference notices keep claim counts, history and snapshot paging on mobile", async ({
   page,
   ui,
 }) => {
-  // Budget exhaustion and a final authentication failure must not imply three retries or Flow failure.
+  // A reclaimed reservation counts twice even when the model ran only once.
   await page.setViewportSize({ width: 390, height: 900 });
   const errors = collectPageErrors(page);
   const requests: URL[] = [];
@@ -1506,6 +1506,7 @@ test("inference notices keep authorized attempts, history and snapshot paging on
           : {
               ...inferenceNotice,
               attempts: 2,
+              max_attempts: 1,
               stop_reason: "deadline",
             },
       ],
@@ -1517,8 +1518,7 @@ test("inference notices keep authorized attempts, history and snapshot paging on
   await page.goto("/#flow/42/jobs");
   const notices = ui.exactRegion("推理通知");
   await expect(notices.getByRole("article")).toHaveCount(1);
-  await expect(notices).toContainText("尝试 2 / 3 次");
-  await expect(notices).toContainText("总预算耗尽");
+  await expect(notices).toContainText("领取 2 次 · 执行超时");
   await expect(notices).toContainText("推理请求超时");
   await expect(notices).toContainText("worker-inference-1");
   await expect(notices).toContainText("codex");

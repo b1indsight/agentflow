@@ -24,7 +24,7 @@ from app.controler.workflow.ask import AskJobs, JobPending
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.preparation import ExecutionInputs
 from app.domain import inference_models
-from app.domain.models import CodingExecutionResult, JobKind, JobState, utcnow
+from app.domain.models import CodingExecutionResult, JobKind, JobState
 from app.github import Batch, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
 from app.persistence.console import ConsoleStore
@@ -32,7 +32,7 @@ from app.persistence.database import required
 from app.worker.agents.bub import BubCodingAgent
 from app.worker.agents.codex import CodexAgent
 from app.worker.config import WorkerSettings
-from app.worker.execution.lifecycle import WorkerProtocolError
+from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from tests import wire, worker_fixtures
 from tests.async_helpers import managed_tasks, wait_signal
@@ -234,7 +234,18 @@ async def test_pending_inference_result_keeps_worker_connected(store, remote_flo
         assert not working.done() and not serving.done()
 
 
-async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, remote_flow, monkeypatch):
+@pytest.mark.parametrize("reason", ["cancelled", "execution_timeout"])
+async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, remote_flow, monkeypatch, reason):
+    accepted = asyncio.Event()
+    original = WorkerExecution.on_stop_accepted
+
+    def observe_acceptance(self, fence, record=None):
+        original(self, fence, record)
+        if fence.flow_id is None:
+            assert infer_closed.is_set() and record.stopped.execution_nonce == record.execution_nonce
+            accepted.set()
+
+    monkeypatch.setattr(WorkerExecution, "on_stop_accepted", observe_acceptance)
     coding_entered, coding_release = asyncio.Event(), asyncio.Event()
     infer_entered, infer_release, infer_closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
     infer_cleaning, cleanup_release = asyncio.Event(), asyncio.Event()
@@ -267,12 +278,18 @@ async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, r
         try:
             await asyncio.wait_for(coding_entered.wait(), 3)
             coding, = [j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING]
-            inference = store.jobs.enqueue_ask(AskTask(input=request()))
+            source = store.flows.create_flow("owner/repo", 887, 42) if reason == "cancelled" else None
+            inference = store.jobs.enqueue_ask(AskTask(input=request()), flow_id=source.id if source else None)
             server.gateway.wake_all()
             await asyncio.wait_for(infer_entered.wait(), 3)
-            clock = utcnow() + timedelta(seconds=20)
-            store.database._clock = lambda: clock
-            monkeypatch.setattr(server.database, "_clock", lambda: clock)
+            await wait_until(lambda: store.jobs.get_job(inference.id).started_at is not None)
+            if source is not None:
+                store.jobs.cancel_flow_inference(source.id)
+            else:
+                sql_exec(store, "UPDATE jobs SET lease_expires_at=%s WHERE id=%s", (store.now(), inference.id))
+                running = store.jobs.get_job(inference.id)
+                assert store.jobs.poll_claim(inference.id, running.assignment_token,
+                                             running.assigned_worker_id, running.budget.assignment_epoch) == "stop"
             server.gateway.wake_all()
             await asyncio.wait_for(infer_cleaning.wait(), 3)
             # Slow provider cleanup must not block coding results on the same session.
@@ -283,6 +300,8 @@ async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, r
             assert not infer_closed.is_set()
             cleanup_release.set()
             await settled(store, inference, JobState.FAILED)
+            await asyncio.wait_for(accepted.wait(), 3)
+            assert store.jobs.get_job(inference.id).last_error == reason
             assert infer_closed.is_set()
             assert store.workers.list_workers()[0].current_inference_job_id != inference.id
             assert not working.done() and not serving.done()
@@ -405,7 +424,7 @@ async def test_retire_before_inference_dispatch_releases_job_without_worker_clea
     await callbacks.routes.prepare()
     entry, = callbacks.dispatch.entries(flow.id)
     assert entry.job.id == queued.id and not entry.sent
-    assert entry.job.dispatch_authorized_at is None and entry.job.attempt == 0
+    assert entry.job.dispatch_authorized_at is None and entry.job.attempt == 1
     assert store.jobs.get_job(queued.id).state is JobState.RUNNING
     callbacks._send.assert_not_awaited()
 
@@ -413,14 +432,14 @@ async def test_retire_before_inference_dispatch_releases_job_without_worker_clea
         store.jobs.cancel_flow_inference(flow.id)
     else:
         sql_exec(
-            store, "UPDATE jobs SET budget=jsonb_set(budget,'{deadline_at}',to_jsonb(%s::text)) WHERE id=%s",
+            store, "UPDATE jobs SET lease_expires_at=%s WHERE id=%s",
             (store.now().isoformat(), queued.id),
         )
     await callbacks.poll()
     callbacks._send.assert_not_awaited()
     assert not callbacks.dispatch.entries(flow.id)
     retired = required(store.jobs.get_job(queued.id))
-    assert retired.state is JobState.FAILED and retired.last_error == reason and retired.attempt == 0
+    assert retired.state is JobState.FAILED and retired.last_error == reason and retired.attempt == 1
 
     following = store.jobs.enqueue_ask(AskTask(input=request()))
     await callbacks.routes.prepare()
@@ -430,9 +449,7 @@ async def test_retire_before_inference_dispatch_releases_job_without_worker_clea
     stored = required(store.jobs.get_job(following.id))
     assert stored.dispatch_authorized_at is not None and stored.attempt == 1
     assert sent.arguments.task.input == stored.budget.current_task
-    assert sent.arguments.task.input.timeout_seconds == (
-        stored.budget.deadline_at - stored.dispatch_authorized_at
-    ).total_seconds()
+    assert sent.arguments.task.input.timeout_seconds == request().timeout_seconds
 
 
 async def test_inference_heartbeat_and_receipt_share_active_assignment_without_workspace_access(store, server_runtime):
@@ -459,9 +476,19 @@ async def test_inference_heartbeat_and_receipt_share_active_assignment_without_w
     assert not callbacks.matches_current(job.id, entry.token)
     with pytest.raises(ProtocolViolation, match="active assignment"):
         callbacks.validate_active(job.id, entry.token)
+    with pytest.raises(ProtocolViolation, match="Started"):
+        callbacks._validate_control(beat)
+    assert not store.assignments.start_assignment(job.id, None, "worker-a", entry.token, "stale")
+    assert not store.assignments.heartbeat_assignment(job.id, "worker-a", entry.token, "epoch")
+    await callbacks.on_started(wire.started_item(job.id, entry.token), beat)
+    assert not store.assignments.start_assignment(job.id, None, "worker-a", entry.token, "epoch")
+    assert not store.assignments.reject_assignment(job.id, "worker-a", entry.token, "epoch")
+    started = store.jobs.get_job(job.id)
+    assert started.started_at is not None and started.attempt == 1
+    store.database._clock = lambda: started.started_at + timedelta(seconds=1)
     async with callbacks.message_scope(beat) as refresh:
         assert refresh
-    assert store.jobs.get_job(job.id).lease_expires_at == job.budget.deadline_at
+    assert store.jobs.get_job(job.id).lease_expires_at > started.lease_expires_at
 
     call = callbacks._send.await_args.args[0]
     assert call.message_id == entry.call_id == execution_call_id(job.id, entry.token)
@@ -612,7 +639,7 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
         first = store.jobs.enqueue_ask(AskTask(input=request()))
         server.gateway.wake_all()
         first_call = await next_call(ExecuteRequest)
-        await outgoing.put(wire.worker_message(answer(first_call), epoch=epoch).model_dump_json())
+        await outgoing.put(wire.worker_message(wire.started_item(first.id, first_call.arguments.assignment_token), answer(first_call), epoch=epoch).model_dump_json())
         await settled(store, first, JobState.DONE)
 
         coding = enqueue_job(store, flow.id, JobKind.INITIAL)
@@ -626,6 +653,10 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
         second = store.jobs.enqueue_ask(AskTask(input=request()))
         server.gateway.wake_all()
         second_call = await next_call(ExecuteRequest)
+        await outgoing.put(wire.worker_message(
+            wire.started_item(second.id, second_call.arguments.assignment_token), epoch=epoch,
+        ).model_dump_json())
+        await wait_until(lambda: store.jobs.get_job(second.id).started_at is not None)
         saved_first = store.jobs.get_job(first.id)
         saved_coding = store.jobs.get_job(coding.id)
         session = server.gateway.get("worker-1").session
@@ -644,7 +675,7 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
         await outgoing.put(heartbeat.model_dump_json())
         if wrong_token:
             await asyncio.wait_for(asyncio.shield(serving), 3)
-            assert store.jobs.get_job(second.id).state is JobState.QUEUED
+            assert store.jobs.get_job(second.id).state is JobState.FAILED
             assert store.workers.list_workers()[0].last_disconnect_reason is not None
         else:
             await settled(store, second, JobState.DONE)
@@ -854,7 +885,7 @@ def test_only_current_assignment_can_authorize_inference_once(store, with_flow):
 
     authorized = required(authorize(queued.id, "worker-a", "token", "epoch"))
     assert authorized.attempt == 1 and authorized.dispatch_authorized_at is not None
-    assert authorized.lease_expires_at == claimed.lease_expires_at
+    assert authorized.lease_expires_at >= claimed.lease_expires_at
     assert authorize(queued.id, "worker-a", "token", "epoch") is None
     assert store.jobs.get_job(queued.id) == authorized
 
@@ -871,9 +902,8 @@ def test_disconnect_before_dispatch_preserves_inference_budget_and_worker_eligib
     store.workers.worker_disconnected("worker-a", connection_epoch="epoch")
     assert store.assignments.authorize_dispatch(claimed.id, "worker-a", "token", "epoch") is None
     restored = required(store.jobs.get_job(queued.id))
-    assert restored.state is JobState.QUEUED and restored.attempt == 0
-    assert not restored.budget.failures and not restored.budget.excluded_workers
-    assert not restored.budget.avoid_workers
+    assert restored.state is JobState.QUEUED and restored.attempt == 1
+    assert not restored.budget.failures
 
 
 def test_assign_inference_locks_once_and_skips_cancelled_candidate(store, monkeypatch):
@@ -913,24 +943,9 @@ def test_assign_inference_locks_once_and_skips_cancelled_candidate(store, monkey
     assert claimed is not None and claimed.id == infer.id and claimed.state is JobState.RUNNING
     assert counts == {"lock_workflow": 1, "lock_job": 1, "get_job": 0, "worker_owner_reads": 0}
 
-    # Release the inference slot, expire a second job, and verify claim settles without occupying the slot.
-    with store.transaction() as tx:
-        locked = required(tx.lock_job(claimed.id))
-        tx.jobs.settle_locked(locked, None)
-    expired = store.jobs.enqueue_ask(AskTask(input=request()), flow_id=flow.id)
-    sql_exec(
-        store,
-        "UPDATE jobs SET budget=jsonb_set(budget,'{deadline_at}',to_jsonb(%s::text)) WHERE id=%s",
-        ((store.now() - timedelta(seconds=1)).isoformat(), expired.id),
-    )
-    assert JobSchedulingService(store.database).assign_job("worker-a", "token-expired", "epoch", execute=False, blocked_flows=frozenset()) is None
-    assert required(store.jobs.get_job(expired.id)).state is JobState.FAILED
-    owner = next(w for w in store.workers.list_workers() if w.worker_id == "worker-a")
-    assert owner.current_inference_job_id is None
-
 
 @pytest.mark.parametrize("late_us", [0, 1])
-def test_inference_deadline_reached_during_dispatch_preparation(store, monkeypatch, late_us):
+def test_queue_delay_does_not_reduce_execution_timeout(store, monkeypatch, late_us):
     from app.persistence.assignments import AssignmentStore
     from tests.workspace_fixtures import register_worker
 
@@ -939,7 +954,7 @@ def test_inference_deadline_reached_during_dispatch_preparation(store, monkeypat
         "worker-a", "epoch", inference_models.InferenceCapability(adapter_version="codex/v1"),
     )
     job = store.jobs.enqueue_ask(AskTask(input=request()))
-    deadline = required(job.budget).deadline_at
+    deadline = store.now() + timedelta(seconds=request().timeout_seconds)
     now = store.now()
     monkeypatch.setattr(store.database, "_clock", lambda: now)
     original = AssignmentStore.claim_job
@@ -951,9 +966,8 @@ def test_inference_deadline_reached_during_dispatch_preparation(store, monkeypat
 
     monkeypatch.setattr(AssignmentStore, "claim_job", delayed_claim)
     scheduler = JobSchedulingService(store.database)
-    assert scheduler.assign_job("worker-a", "late", "epoch", execute=False, blocked_flows=frozenset()) is None
-    expired = required(store.jobs.get_job(job.id))
-    assert expired.state is JobState.FAILED and expired.last_error == "execution_timeout"
-    assert expired.attempt == job.attempt and expired.dispatch_authorized_at is None
-    assert expired.assignment_token is None and expired.lease_expires_at is None
-    assert store.workers.list_workers()[0].current_inference_job_id is None
+    claimed = required(scheduler.assign_job("worker-a", "late", "epoch", execute=False, blocked_flows=frozenset()))
+    assert claimed.attempt == 1 and claimed.lease_expires_at == now + store.database.lease_duration
+    sent = required(store.assignments.authorize_dispatch(job.id, "worker-a", "late", "epoch"))
+    assert sent.attempt == claimed.attempt
+    assert sent.budget.current_task.timeout_seconds == request().timeout_seconds

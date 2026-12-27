@@ -1,9 +1,9 @@
-"""Text-only Ask calls with inference dispatch, retry and failure semantics."""
+"""Text-only Ask calls with inference dispatch and failure semantics."""
 
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.domain.ask import (
     MAX_INPUT_BYTES,
@@ -74,8 +74,8 @@ class InferenceSummary(InferenceModel):
     """Stable end-of-call facts; callers attach their own Flow/batch attribution."""
 
     logical_call_id: RequestId
-    attempts: int = Field(strict=True, ge=0, le=3)
-    max_attempts: Literal[3] = 3
+    attempts: int = Field(strict=True, ge=0)
+    max_attempts: Literal[1, 3] = 1
     stop_reason: StopReason
     last_failure_code: FailureCode
     last_worker_id: str | None = None
@@ -85,31 +85,30 @@ class InferenceSummary(InferenceModel):
 
     @property
     def notify(self) -> bool:
-        return self.last_failure_code != "cancelled" and (self.attempts == self.max_attempts or (
+        return self.last_failure_code != "cancelled" and (self.attempts >= self.max_attempts or (
             self.attempts > 0 and self.stop_reason == "deadline"
         ))
 
 
 class ExecutionBudget(InferenceModel):
-    """One durable logical call; only authorized dispatches consume its three attempts.
+    """Dispatch identity and source facts. Job owns the lease and attempt count."""
 
-    The original input lives in payload.ask. ``current_task`` and its epoch identify one dispatch, even
-    across controller restarts. Excluded workers cannot be reused for unknown outcomes;
-    other failed workers are merely deprioritized after confirmed cleanup.
-    """
+    @model_validator(mode="before")
+    @classmethod
+    def discard_legacy_policy(cls, value: object) -> object:
+        if isinstance(value, dict):
+            obsolete = {"deadline_at", "avoid_workers", "excluded_workers", "next_attempt_at"}
+            return {k: v for k, v in value.items() if k not in obsolete}
+        return value
 
     logical_call_id: RequestId
     current_task: InferenceTask | None = None
-    deadline_at: datetime
     # Retain "flow_naming" solely so persisted historical inference rows still deserialize.
     validation: Literal["text", "review", "flow_naming"] = "text"
     batch_id: int | None = None
     summary: InferenceSummary | None = None
     cancel_failure: InferenceFailure | None = None
-    failures: list[InferenceFailure] = Field(default_factory=list, max_length=3)
-    avoid_workers: frozenset[str] = frozenset()
-    excluded_workers: frozenset[str] = frozenset()
-    next_attempt_at: datetime | None = None
+    failures: list[InferenceFailure] = Field(default_factory=list)
     assignment_epoch: str | None = None
     coding_agent: CodingBackend | None = None
     backend: AdapterVersion | None = None
@@ -120,6 +119,7 @@ class ExecutionBudget(InferenceModel):
 class InferenceError(Exception):
     """A failed inference, without raw provider output or credentials."""
 
-    def __init__(self, failure: InferenceFailure, *, backend: str | None = None) -> None:
+    def __init__(self, failure: InferenceFailure, *, backend: str | None = None, settled: bool = False) -> None:
         super().__init__(failure.code)
         self.failure, self.backend = failure, backend
+        self.settled = settled
