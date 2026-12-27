@@ -21,6 +21,7 @@ from pydantic import (
     model_validator,
 )
 
+from app.contracts.protocol.ask import AskTerminal, StoredInferenceResult
 from app.contracts.protocol.common import ProtocolModel
 from app.contracts.protocol.execution import (
     ExecutionStopped,
@@ -87,7 +88,7 @@ class ResultInbox(ProtocolModel):
 
     version: Annotated[Literal[1, 3], BeforeValidator(_INTEGER.validate_python)] = 1
     source: Literal["worker", "control"]
-    terminal: Annotated[Succeeded | Failed | MergeArchiveNotice, Field(discriminator="type")]
+    terminal: Annotated[Succeeded | Failed | AskTerminal | MergeArchiveNotice, Field(discriminator="type")]
 
     @model_validator(mode="after")
     def _control_outcome(self) -> Self:
@@ -97,6 +98,9 @@ class ResultInbox(ProtocolModel):
             return self
         if self.version != 1:
             raise ValueError("execution outcomes require the v1 inbox")
+        if (self.source == "control" and isinstance(self.terminal, AskTerminal)
+                and self.terminal.failure is not None and self.terminal.failure.code == "invalid_response"):
+            return self
         if self.source == "control" and not isinstance(self.terminal, Failed):
             raise ValueError("control may only persist a failure outcome")
         return self
@@ -117,6 +121,15 @@ def decode_result_inbox(
     """
     if "version" in data:
         inbox = ResultInbox.model_validate(data)
+    elif data.get("method") in ("worker.execute", "worker.infer"):
+        legacy = StoredInferenceResult.model_validate(data)
+        if (legacy.job_id != job_id or legacy.assignment_token != assignment_token
+                or hashlib.sha256(legacy.model_dump_json().encode()).hexdigest() != result_digest):
+            raise ValueError("legacy Ask result does not match its assignment or digest")
+        return ResultInbox(source="worker", terminal=AskTerminal(
+            job_id=legacy.job_id, assignment_token=legacy.assignment_token, reply_to=legacy.reply_to,
+            output=legacy.output, failure=legacy.failure,
+        ))
     else:
         previous = _LEGACY_TERMINAL.validate_python(data)
         inbox = ResultInbox(

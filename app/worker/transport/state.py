@@ -105,44 +105,42 @@ def _accept_result(terminal: TerminalPayload) -> AcceptResultRequest:
 
 
 @dataclass
-class _Job:
-    """Connection-local correlations. A stop can overlap an outstanding result."""
+class _ModelRun:
+    """A connection-owned execution without a workspace journal."""
 
-    execution: WorkerExecution | None = None
-    request: StandaloneArguments | None = None
-    provider: asyncio.Task[InferenceOutput] | None = None
+    request: StandaloneArguments
+    runtime: WorkerRuntime
+    task: asyncio.Task[InferenceOutput] | None = None
     cancelling: bool = False
-    reported_token: str | None = None
-    authorized: bool = False
-    session_reported: bool = False
-    started: tuple[str, str] | None = None
-    terminal: tuple[str, str] | None = None
-    stopped: tuple[str, str] | None = None
-    result_ack: AcceptResultRequest | None = None
-    stop_ack: AcceptStop | None = None
-    stop: tuple[StopExecution, asyncio.Task[ExecutionStopped]] | None = None
+    published: bool = False
 
-    def lease(self) -> ClaimIdentity | None:
-        if not self.authorized or self.stop is not None:
-            return None
-        return self.execution.lease() if self.execution is not None else self.request
+    def start(self) -> None:
+        assert self.task is None
+        args = self.request
+        self.task = asyncio.create_task(self.runtime.asks.ask(
+            args.task.input, coding_agent=args.coding_agent, model=args.model, effort=args.effort,
+        ))
+        self.task.add_done_callback(lambda _: self.runtime.notify())
 
-    def take_terminal(self) -> TerminalPayload | ExecuteResult | None:
-        """Reserve one publication until journal acknowledgement or provider disposal."""
-        if self.result_ack or self.stop is not None:
+    def lease(self) -> StandaloneArguments | None:
+        return self.request if self.task is not None and not self.task.done() else None
+
+    def cancel(self, fence: ClaimIdentity) -> None:
+        if self.request.assignment_token != fence.assignment_token or self.cancelling or self.published:
+            return
+        self.cancelling = True
+        if self.task is not None and not self.task.cancelling():
+            self.task.cancel()
+
+    def result_for_registration(self) -> ExecuteResult | None:
+        if self.task is None or not self.task.done() or self.published:
             return None
-        if self.execution is not None:
-            if self.execution.lease() is not None:
-                return None
-            return self.execution.result_for_registration()
-        if self.provider is None or not self.provider.done() or self.request is None:
-            return None
+        self.published = True
         request = self.request
-        self.request = None  # Reserve publication across concurrent flushes.
         output = None
         failure = None
         try:
-            output = self.provider.result()
+            output = self.task.result()
         except asyncio.CancelledError:
             failure = InferenceFailure(code="cancelled")
         except InferenceError as error:
@@ -158,6 +156,32 @@ class _Job:
             result=StandaloneResult(output=output) if output is not None and failure is None else None,
             error=failure,
         )
+
+@dataclass
+class _Job:
+    """Connection-local correlations. A stop can overlap an outstanding result."""
+
+    execution: WorkerExecution | _ModelRun | None = None
+    reported_token: str | None = None
+    authorized: bool = False
+    session_reported: bool = False
+    started: tuple[str, str] | None = None
+    terminal: tuple[str, str] | None = None
+    stopped: tuple[str, str] | None = None
+    result_ack: AcceptResultRequest | None = None
+    stop_ack: AcceptStop | None = None
+    stop: tuple[StopExecution, asyncio.Task[ExecutionStopped]] | None = None
+
+    def lease(self) -> ClaimIdentity | None:
+        if not self.authorized or self.stop is not None:
+            return None
+        return self.execution.lease() if self.execution is not None else None
+
+    def take_terminal(self) -> TerminalPayload | ExecuteResult | None:
+        """Reserve one publication until journal acknowledgement or provider disposal."""
+        if self.result_ack or self.stop is not None or self.execution is None or self.execution.lease() is not None:
+            return None
+        return self.execution.result_for_registration()
 
     def matches(self, error: ValidationErrorResult) -> bool:
         key = error.method, error.reply_to
@@ -357,7 +381,7 @@ class WorkerStateCallbacks:
     def _authorize_reported_executions(self) -> None:
         # A running execution may have completed while inventory pages were in flight.
         for job_id, job in list(self._jobs.items()):
-            if job.stop or job.authorized or job.reported_token is None or job.execution is None:
+            if job.stop or job.authorized or job.reported_token is None or not isinstance(job.execution, WorkerExecution):
                 continue
             execution = job.execution
             record = execution.state.load()
@@ -410,7 +434,7 @@ class WorkerStateCallbacks:
         for job_id, job in list(self._jobs.items()):
             if not job.authorized or job.stop is not None:
                 continue
-            execution = job.execution
+            execution = job.execution if isinstance(job.execution, WorkerExecution) else None
             assignment = job.lease()
             if execution is not None:
                 current = execution.state.assignment
@@ -434,7 +458,7 @@ class WorkerStateCallbacks:
     def _active_execution_ids(self) -> list[str]:
         observed: list[str] = []
         for job_id, job in self._jobs.items():
-            if not job.authorized or job.execution is None:
+            if not job.authorized or not isinstance(job.execution, WorkerExecution):
                 continue
             lease = job.execution.lease()
             if lease is not None and lease.job_id == job_id:
@@ -470,7 +494,7 @@ class WorkerStateCallbacks:
         if not self.connection.connected:
             raise WorkerProtocolError("assignment requires completed registration")
         if isinstance(arguments, StandaloneArguments):
-            if arguments.job_id in self._jobs or any(j.provider is not None for j in self._jobs.values()):
+            if arguments.job_id in self._jobs or any(isinstance(j.execution, _ModelRun) for j in self._jobs.values()):
                 await self.send_terminal(ExecuteResult(
                     **result_header(call.message_id), method="worker.execute",
                     job_id=arguments.job_id, assignment_token=arguments.assignment_token,
@@ -478,11 +502,7 @@ class WorkerStateCallbacks:
                 ), None)
                 return
             job = self._jobs[arguments.job_id]
-            job.request = arguments
-            job.provider = asyncio.create_task(self.runtime.asks.ask(
-                arguments.task.input, coding_agent=arguments.coding_agent, model=arguments.model, effort=arguments.effort,
-            ))
-            job.provider.add_done_callback(lambda _: self.runtime.notify())
+            job.execution = _ModelRun(arguments, self.runtime)
         else:
             if self._workspace is None or call.message_id != execution_call_id(
                 arguments.job_id, arguments.assignment_token
@@ -515,8 +535,7 @@ class WorkerStateCallbacks:
                 job.started = None
                 raise
         job.authorized = True
-        if job.execution is not None:
-            job.execution.start()
+        job.execution.start()
         self._observe_execution()
 
     async def on_reject(self, call: RecoveryRejected, message: ServerMessageUnion) -> None:
@@ -560,11 +579,8 @@ class WorkerStateCallbacks:
             if not self.connection.connected:
                 raise WorkerProtocolError("job cancellation requires completed registration")
             active = self._jobs.get(fence.job_id)
-            if (active and active.request and active.request.assignment_token == fence.assignment_token
-                    and active.provider is not None and not active.cancelling):
-                active.cancelling = True
-                if not active.provider.cancelling():
-                    active.provider.cancel()
+            if active is not None and isinstance(active.execution, _ModelRun):
+                active.execution.cancel(fence)
             return
         if self._workspace is None:
             raise WorkerProtocolError("workspace stop requires a workspace worker")
@@ -645,8 +661,8 @@ class WorkerStateCallbacks:
         if self._reporter is not None:
             tasks.append(self._reporter)
         for job in self._jobs.values():
-            if job.provider is not None:
-                tasks.append(job.provider)
+            if isinstance(job.execution, _ModelRun) and job.execution.task is not None:
+                tasks.append(job.execution.task)
         for task in tasks:
             if not task.cancelling():
                 task.cancel()

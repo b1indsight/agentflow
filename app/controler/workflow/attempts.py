@@ -25,7 +25,7 @@ from app.github import GitHubApp
 from app.persistence.activity import AgentInputStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
-from app.persistence.jobs import JobStore, WorkspaceAsk
+from app.persistence.jobs import JobStore
 
 
 class AttemptService:
@@ -87,13 +87,6 @@ class AttemptService:
         if content is None:
             raise ValueError("missing task content for workspace preparation")
         issue_content = content if flow.issue_number is not None else None
-        self.enqueue_ask(flow, content, initial=initial, need_naming=delivery is None, issue_content=issue_content)
-
-    def enqueue_ask(
-        self, flow: Flow, task_content: str, *, initial: Job, need_naming: bool,
-        issue_content: str | None = None,
-    ) -> Job:
-        """Freeze the read-only Ask preparation job on the initialized workspace."""
         self.check_execution_binding(flow)
         attempt = self._attempts.get_current_attempt(flow)
         inputs = AgentInputStore(self._database)
@@ -102,8 +95,8 @@ class AttemptService:
             attempt_id=attempt.id,
             repo=flow.repo,
             input=PreparationInput(
-                issue_number=flow.issue_number, task_content=task_content,
-                images=inputs.images_for(flow.id, task_content), need_naming=need_naming,
+                issue_number=flow.issue_number, task_content=content,
+                images=inputs.images_for(flow.id, content), need_naming=delivery is None,
             ),
         )
         details: dict[str, object] = {}
@@ -111,8 +104,8 @@ class AttemptService:
             details["turn"] = initial.payload["turn"]
         if issue_content is not None:
             details["issue_content"] = issue_content
-        return self._jobs.enqueue_ask(
-            WorkspaceAsk(flow, task, details, initial.id, "ask"), flow_id=flow.id,
+        self._jobs.enqueue_ask(
+            task, owner=flow, metadata=details, source_job_id=initial.id, source_key="ask",
         )
 
     def retry_ask(
@@ -142,7 +135,7 @@ class AttemptService:
         if isinstance(saved_issue, str):
             details["issue_content"] = saved_issue
         return self._jobs.enqueue_ask(
-            WorkspaceAsk(flow, task, details, source_job_id, source_key), flow_id=flow.id,
+            task, owner=flow, metadata=details, source_job_id=source_job_id, source_key=source_key,
         )
 
     def load_ask_task(self, job: Job, flow: Flow) -> AskTask:

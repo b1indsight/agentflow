@@ -323,7 +323,7 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
             assert output.adapter_version == f"{backend}/v1"
             assert output.model == (model or "observed-model")
             output.validate_for(task)
-            assert reply.stored().model_dump()["output"] == output.model_dump()
+            assert reply.outcome().model_dump()["output"] == output.model_dump()
             assert vars(agent) == original_fields
         assert calls == [(model_id, "low", {"type": "string"}, 64, 5), (None, None, {"type": "string"}, 64, 5)]
 

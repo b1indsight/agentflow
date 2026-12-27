@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pluggy import PluginManager
 
 from app.communication.server_protocol import ProtocolViolation
-from app.contracts.protocol.ask import StoredInferenceResult
+from app.contracts.protocol.ask import AskTerminal
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.execution import (
     AcceptResultRequest,
@@ -95,12 +95,11 @@ class WorkerCompletion:
             return None
         return entry
 
-    def _workspace_result(self, item: ExecuteResult) -> tuple[Job, TerminalPayload]:
+    def _workspace_result(self, item: ExecuteResult, terminal: TerminalPayload) -> Job:
         """Validate workspace-specific terminal identity and durable replay."""
         stopping = stop_for(self.dispatch, item.job_id) is not None
         if stopping:
             self.validate_active(item.job_id, item.assignment_token)
-        terminal = item.terminal()
         if item.reply_to != execution_call_id(
             item.job_id, item.assignment_token
         ) or item.message_id != terminal_id(terminal):
@@ -119,19 +118,19 @@ class WorkerCompletion:
             )
         ):
             raise ProtocolViolation("result belongs to another assignment")
-        return job, terminal
+        return job
 
     async def receive_result(self, item: ExecuteResult) -> bool:
         """Persist before applying effects. Only inference ends without an acceptance handshake."""
-        terminal: TerminalPayload | StoredInferenceResult
-        owner = None
-        if item.standalone:
-            owner = self.result_owner(item)
-            if owner is None or owner.job is None:
-                return False
-            job, terminal = owner.job, item.stored()
+        owner = self.result_owner(item) if item.standalone else None
+        if item.standalone and owner is None:
+            return False
+        terminal = item.outcome()
+        if isinstance(terminal, AskTerminal):
+            assert owner is not None and owner.job is not None
+            job = owner.job
         else:
-            job, terminal = self._workspace_result(item)
+            job = self._workspace_result(item, terminal)
 
         receipt = self.assignments.record_assignment_result(
             job.id, self.worker_id, item.assignment_token, self.epoch, terminal,

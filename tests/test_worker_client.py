@@ -1146,7 +1146,8 @@ async def test_state_callbacks_flush_authorize_and_duplicate_execute_skip_settle
         assert state_cb._jobs[300].authorized
         assert decode.call_count == 1
 
-        state_cb._jobs[301].request = Mock(job_id=301, assignment_token="tok-301")
+        state_cb._jobs[301].execution = Mock()
+        state_cb._jobs[301].execution.lease.return_value = Mock(job_id=301, assignment_token="tok-301")
         # Both kinds of job require authorization before they can renew an assignment.
         assert [beat.job_id for beat in state_cb.heartbeat()] == [300]
         state_cb._jobs[301].authorized = True

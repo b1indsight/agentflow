@@ -8,9 +8,10 @@ import pytest
 
 from app.contracts.protocol.ask import StandaloneArguments
 from app.contracts.protocol.common import call_header
-from app.contracts.protocol.execution import CodingTask, ExecuteRequest, Failed
+from app.contracts.protocol.execution import CodingTask, ExecuteRequest, Failed, execution_call_id
 from app.contracts.protocol.workspace import SyncSkills
 from app.contracts.receipts import decode_result_inbox
+from app.controler.workers.dispatch_queue import Resource
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
@@ -97,7 +98,7 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     callbacks.assignments.authorize_dispatch = Mock(side_effect=lambda job_id, *_: jobs[job_id])
     callbacks.provisioning.poll = AsyncMock()
     callbacks.jobs.get_job = Mock(side_effect=lambda job_id: jobs[job_id])
-    callbacks.jobs.inference_needs_cancel = Mock(return_value=False)
+    callbacks.jobs.poll_claim = Mock(return_value="keep")
     callbacks.stops.pending_for_worker = Mock(return_value=[])
 
     requests = []
@@ -112,12 +113,15 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     skills = SyncSkills(**call_header(), method="worker.sync_skills", source=None)
     # Both updates must pass the running worker-wide inference in arrival order.
     def enqueue_ask(job_id, flow_id):
-        task = InferenceTask(messages=[InferenceMessage(role="user", content="Summarize")])
+        task = InferenceTask(
+            request_id=execution_call_id(job_id, f"token-{job_id}"),
+            messages=[InferenceMessage(role="user", content="Summarize")],
+        )
         jobs[job_id] = Mock(id=job_id, kind=JobKind.ASK, flow_id=flow_id, assignment_token=f"token-{job_id}",
                             state=JobState.RUNNING, assigned_worker_id="worker", workspace="default", generation=1,
                             inference=Mock(current_task=task, coding_agent=None))
-        callbacks.enqueue_job(jobs[job_id], None)
-        return callbacks.dispatch.inference
+        callbacks.enqueue_job(jobs[job_id], ExecutionInputs(None, None, None, None))
+        return callbacks.dispatch.reserved(Resource.DEFAULT)
 
     running = enqueue_ask(4, None)
     running.dispatched()

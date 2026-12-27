@@ -26,7 +26,8 @@ type FailJob = Callable[[Job, str], Awaitable[None]]
 class ExecutionInputs:
     """Transient inputs kept alongside the claimed Job until its Flow head is sent."""
 
-    task: ExecutionTask
+    # Frozen model input comes from the authorized Job after deducting queue time.
+    task: ExecutionTask | None
     secret: PushCapability | None = field(repr=False)
     model: str | None
     effort: str | None

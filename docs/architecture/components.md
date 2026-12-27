@@ -86,10 +86,12 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 工作区准备和独立推理共用[单轮 Ask 输入输出](../../app/domain/ask.py)。输入包含消息、可选的输出 Schema、字节预算和超时。输出通过请求 ID 和摘要关联输入，`parse_for` 检查字节数并按需严格解析 JSON，字段语义由调用方校验。[独立推理](../../app/domain/inference_models.py)要求有限超时。[工作区准备](../../app/worker/execution/preparation.py)根据本地技能快照组装提示词，使用[带图片和会话标识的扩展协议](../../app/contracts/protocol/ask.py)。两条路径在 Agent Worker 中共用[单轮执行入口](../../app/worker/execution/ask.py)，统一传递模型设置、输出上限和超时，并关联请求与结果。独立推理保留消息角色，不传工作区上下文。工作区准备使用原始提示词、图片和技能目录，临时 Schema 文件写在仓库外。
 
-协议 v70 中，工作区准备和独立推理共用[任务与回执结构](../../app/contracts/protocol/ask.py)。任务用 `kind` 标明业务类型，用 `input` 携带输入。成功回执用同一 `kind` 和 `output` 返回业务结果。失败仍由各自的作业通道传递。控制端与 Worker 需同步升级。
+协议 v73 中，工作区准备和独立推理都通过 [JobStore.enqueue_ask](../../app/persistence/jobs.py) 入队。任务用 `kind=ask` 和 `input` 表示输入。调度器选择槽位后，控制端在派发队列中登记同一种执行记录。两类任务的调用 ID 都由 Job ID 和分配令牌生成。控制端通过 [worker.execute 和 worker.stop](../../app/contracts/protocol/execution.py) 派发和停止任务。
 
-- [工作区任务](../../app/contracts/protocol/execution.py)在外层保留 Flow、Attempt、仓库和后端绑定。[准备业务](../../app/worker/execution/preparation.py)读取 `PreparationInput`，决定是否调用模型，在本地校验并链接技能，返回 `PreparationOutput`。升级前的工作区 Ask 均已结清。[重试](../../app/controler/workflow/attempts.py)复用 v70 冻结的输入，[回执重放](../../app/controler/workflow/results.py)只接受 v70 的嵌套结构。
-- 工作区准备和[独立推理](../../app/contracts/protocol/ask.py)都以 `ask` 入队，通过 [`worker.execute` 和 `worker.stop`](../../app/contracts/protocol/execution.py) 执行和停止。独立推理使用独立槽位，不绑定仓库。[Worker](../../app/worker/transport/state.py) 等待模型调用清理完成后返回执行回执。工作区任务仍须提供写入进程已退出的证据。[控制端](../../app/persistence/jobs.py)在同一事务中更新结果并释放对应槽位。
+- [工作区准备](../../app/worker/execution/preparation.py) 需要 Flow、Attempt、仓库和工作区代次。Worker 写入执行日志并确认启动，停止时提供写入进程已退出的证据。控制端验证 `PreparationOutput` 后推进工作流。
+- 独立推理占用默认槽位。控制端在派发授权时扣除排队时间，心跳只报告存活。Worker 等待模型调用清理完成后发送回执。调用方可以等待结果，也可以在下一轮扫描中按原请求取回结果。
+
+[Worker](../../app/worker/transport/state.py) 通过同一个执行登记表维护心跳和终态发送。[控制端](../../app/contracts/receipts.py) 将业务终态写入 `ResultInbox`，在应用前核对分配身份和摘要。结算与槽位释放在同一事务中完成。断线恢复遇到已收取、尚未应用的回执时，保留回执供结果恢复流程处理。
 
 共享 skill 由工作端后台同步，使用来源仓库单独的只读授权。`INITIAL` 阶段取当前来源最近成功发布的本地快照，固定该槽位的快照引用并立即链接不冲突的常驻项；随后同一工作区执行只读 `ASK` 准备作业（使用当前后端的工具模型设置，无推送凭据与 MCP），在同一回合内原地完成分支命名与可选 skill 选择并在本地建软链（已有分支且无可选 skill 时零模型调用短路）；`CODING` 阶段直接沿用已建好的链接，不再安装 skill 或调用选 skill 模型。同步时依据工作区链接、槽位固定引用和正在进行的安装回收旧版，至少保留一份快照，见[安装与回收逻辑](../../app/worker/workspace/skill.py)。
 

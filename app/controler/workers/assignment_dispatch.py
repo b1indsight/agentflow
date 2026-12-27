@@ -16,7 +16,6 @@ from app.domain.models import JobState
 from app.persistence.assignments import AssignmentStore
 from app.persistence.jobs import JobStore
 from app.persistence.stops import StopIntent, StopStore
-from app.persistence.workers import SettingsStore
 
 
 @dataclass
@@ -28,7 +27,6 @@ class AssignmentDispatch:
     session: Session[WorkerMessageUnion, ServerMessageUnion]
     dispatch: DispatchQueue
     assignments: AssignmentStore
-    settings: SettingsStore
     jobs: JobStore
     stops: StopStore
     coordinator: JobCoordinator
@@ -47,17 +45,10 @@ class AssignmentDispatch:
             return None
 
         inputs = entry.inputs
-        if job.inference is not None:
-            selected = job.inference.coding_agent
-            defaults = self.settings.get().for_backend(selected) if selected is not None else None
-            request = ExecuteRequest.from_job(
-                job, model=defaults.utility_model if defaults else None, effort=defaults.utility_effort if defaults else None,
-            )
-        else:
-            assert inputs is not None
-            request = ExecuteRequest.from_job(
-                job, inputs.task, secret=inputs.secret, model=inputs.model, effort=inputs.effort,
-            )
+        assert inputs is not None
+        request = ExecuteRequest.from_job(
+            job, inputs.task, secret=inputs.secret, model=inputs.model, effort=inputs.effort,
+        )
         entry.job = job
         entry.dispatched()
         self.dispatch.rotate(entry.flow_id, dispatched=True)
@@ -83,13 +74,21 @@ class AssignmentDispatch:
         # A validation error supplies no stop receipt, even if the worker never started.
         if stop_for(self.dispatch, job_id) is not None:
             return ()
-        if not self.assignments.reject_assignment(job_id, self.worker_id, token, self.epoch):
+        if not self.assignments.reject_assignment(job_id, self.worker_id, token, self.epoch, model_call=entry.inference):
+            if entry.inference:
+                return ()  # A late rejection must never release a replacement assignment.
             for intent in self.stops.pending_for_worker(self.worker_id):
                 if intent.job_id == job_id:
                     return intent
             raise ProtocolViolation("assignment rejection fence expired; recovery required")
 
-        await self.results.apply(job_id)
+        try:
+            await self.results.apply(job_id)
+        except ResultPending:
+            if not entry.inference:
+                raise
+            # No journal acceptance is required. Recovery owns the durable inbox.
+            return self.completion.release_execution(entry)
         current = self.jobs.get_job(job_id)
         if current is None or current.result_applied_at is None or current.state is not JobState.FAILED:
             raise ResultPending("assignment rejection application has not committed")

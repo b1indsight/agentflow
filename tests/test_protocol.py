@@ -1,5 +1,6 @@
 """Public wire contracts, independent of connection and application scheduling."""
 
+import hashlib
 import json
 from collections.abc import Sequence
 
@@ -7,10 +8,11 @@ import pytest
 from pydantic import JsonValue, ValidationError
 
 from app.contracts.protocol import execution, messages
-from app.contracts.protocol.ask import StoredInferenceResult
+from app.contracts.protocol.ask import AskTerminal, StoredInferenceResult
 from app.contracts.protocol.common import PROTOCOL_VERSION, call_header, result_header
 from app.contracts.protocol.tools import FlowToolRequest, FlowToolResponse, SendCodingCommand
 from app.contracts.protocol.workspace import FlowArchived
+from app.contracts.receipts import decode_result_inbox
 from app.domain.models import Job, JobKind, JobState
 from tests.wire import server_message, worker_message
 
@@ -442,7 +444,15 @@ def test_batch_static_validation_and_pure_ack_boundaries() -> None:
 
 def test_legacy_inference_receipt_preserves_digest_input_but_is_not_a_wire_result() -> None:
     old = result("worker.infer", **IDENTITY, output=None, failure={"code": "cancelled", "retry_after_seconds": None})
-    assert StoredInferenceResult.model_validate(old).model_dump_json() == json.dumps(old, separators=(",", ":"))
+    encoded = StoredInferenceResult.model_validate(old).model_dump_json()
+    assert encoded == json.dumps(old, separators=(",", ":"))
+    digest = hashlib.sha256(encoded.encode()).hexdigest()
+    terminal = decode_result_inbox(
+        old, job_id=5, assignment_token="assignment-1", result_digest=digest,
+    ).terminal
+    assert isinstance(terminal, AskTerminal) and terminal.failure and terminal.failure.code == "cancelled"
+    with pytest.raises(ValueError, match="digest"):
+        decode_result_inbox(old, job_id=5, assignment_token="assignment-1", result_digest="0" * 64)
     with pytest.raises(ValidationError):
         messages.parse_worker_message(json.dumps(message([old])))
     with pytest.raises(ValidationError):

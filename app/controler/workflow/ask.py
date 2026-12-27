@@ -1,6 +1,7 @@
 """Asynchronous access to the shared Ask queue for callers that need a model answer."""
 
-from app.contracts.protocol.ask import StoredInferenceResult
+import psycopg
+
 from app.controler.tasks import database_work
 from app.domain.inference_models import (
     InferenceError,
@@ -8,7 +9,7 @@ from app.domain.inference_models import (
     InferenceOutput,
     InferenceTask,
 )
-from app.domain.models import JobState
+from app.domain.models import Job, JobState
 from app.persistence.database import Database
 from app.persistence.jobs import JobStore
 
@@ -40,20 +41,29 @@ class AskJobs:
             self.jobs.enqueue_ask, task, flow_id=self.flow_id, batch_id=self.batch_id, initial_id=self.initial_id,
             validation="review" if self.batch_id is not None else "text",
         )
-        if wait and job.state in (JobState.QUEUED, JobState.RUNNING):
-            job = await self.jobs.wait_for_job(job)
+        try:
+            job = await self.resolve(job, wait=wait)
+        except psycopg.Error as exc:
+            raise InferenceError(InferenceFailure(code="connection_closed")) from exc
         state = job.inference
         assert state is not None
-        if job.state in {JobState.QUEUED, JobState.RUNNING}:
-            raise JobPending(job.id)
         if job.state is JobState.FAILED:
             summary = state.summary
             if summary is None:
                 raise InferenceError(InferenceFailure(code="cancelled"))
-            await database_work(self.jobs.consume_failure, job.id)
             raise InferenceError(
                 InferenceFailure(code=summary.last_failure_code), backend=summary.backend,
             )
-        result = StoredInferenceResult.model_validate(job.result_payload)
+        result = self.jobs.read_answer(job)
         assert result.output is not None
         return result.output
+
+    async def resolve(self, job: Job, *, wait: bool) -> Job:
+        """Resolve a queued Ask for a polling caller or a waiting tool."""
+        if wait and job.state in (JobState.QUEUED, JobState.RUNNING):
+            job = await self.jobs.wait_for_job(job)
+        if job.state in (JobState.QUEUED, JobState.RUNNING):
+            raise JobPending(job.id)
+        if job.state is JobState.FAILED and job.inference is not None and job.inference.summary is not None:
+            await database_work(self.jobs.consume_failure, job.id)
+        return job

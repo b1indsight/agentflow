@@ -2,8 +2,8 @@
 
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-from uuid import uuid4
 
+from app.contracts.protocol.execution import execution_call_id
 from app.domain.inference_models import InferenceFailure
 from app.domain.inference_policy import (
     MAX_INFERENCE_ATTEMPTS,
@@ -13,7 +13,7 @@ from app.domain.inference_policy import (
 )
 from app.domain.models import Flow, Job, WorkerRecord
 from app.domain.scheduling.policy import evaluate
-from app.persistence.assignments import AssignmentStore
+from app.persistence.assignments import AssignmentStore, WorkspaceCandidate
 from app.persistence.database import Database, required
 from app.persistence.flows import AttemptStore
 from app.persistence.jobs import JobStore
@@ -65,44 +65,43 @@ class JobSchedulingService:
                 if locked is None:
                     continue
                 flow, job, row = locked
-                if row is None:
-                    selection = self._match_capability(
-                        tx, job, flow, workers, worker_id, connection_epoch, blocked_flows or frozenset(),
-                    )
-                    if selection is None:
-                        continue
-                    job, workspace, generation = selection.job, selection.workspace, selection.generation
-                else:
-                    assert flow is not None
-                    if row.bound_flow is None:
-                        status = evaluate(assignments.scheduling_snapshot([flow.id])).get(flow.id)
-                        if (
-                            status is None
-                            or status.job_id != job.id
-                            or not status.permits(worker_id)
-                        ):
-                            continue
-                    if not assignments.bind_workspace(flow, row, worker_id, now):
-                        continue
-                    workspace, generation = row.workspace, row.generation
-                claimed = assignments.claim_job(job, worker_id, token, connection_epoch, workspace, generation, flow=flow)
+                selected = self._place(
+                    tx, job, flow, row, workers, worker_id, connection_epoch, token, blocked_flows or frozenset(),
+                )
+                if selected is None:
+                    continue
+                claimed = assignments.claim_job(
+                    selected.job, worker_id, token, connection_epoch, selected.workspace, selected.generation, flow=flow,
+                )
                 if claimed is None:
                     JobStore(tx).settle_locked(job, InferenceFailure(code="execution_timeout"), flow=flow)
                 return claimed
         return None
 
     @staticmethod
-    def _match_capability(
-        tx: Database, job: Job, flow: Flow | None, available: list[WorkerRecord], worker_id: str,
-        connection_epoch: str, blocked_flows: AbstractSet[tuple[str, str, int]],
+    def _place(
+        tx: Database, job: Job, flow: Flow | None, row: WorkspaceCandidate | None,
+        available: list[WorkerRecord], worker_id: str, connection_epoch: str, token: str,
+        blocked_flows: AbstractSet[tuple[str, str, int]],
     ) -> Placement | None:
-        """Match a frozen Ask to a backend without reserving a repository."""
+        """Recheck the locked candidate and return its concrete slot and frozen inputs."""
+        if row is not None:
+            assert flow is not None
+            assignments = AssignmentStore(tx)
+            if row.bound_flow is None:
+                status = evaluate(assignments.scheduling_snapshot([flow.id])).get(flow.id)
+                if status is None or status.job_id != job.id or not status.permits(worker_id):
+                    return None
+            if not assignments.bind_workspace(flow, row, worker_id, tx.now()):
+                return None
+            return Placement(job, row.workspace, row.generation)
+
         jobs = JobStore(tx)
         attempts = AttemptStore(tx)
         if jobs.cancel_locked_inference(job, flow=flow) is not None:
             return None
         call = required(job.inference)
-        attempt = plan_inference_attempt(call, request_id=uuid4().hex, now=tx.now())
+        attempt = plan_inference_attempt(call, request_id=execution_call_id(job.id, token), now=tx.now())
         if attempt is None:
             return None
         if isinstance(attempt, InferenceFailure):

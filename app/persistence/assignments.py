@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from loguru import logger
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol.ask import StoredInferenceResult
+from app.contracts.protocol.ask import AskTerminal
 from app.contracts.protocol.execution import (
     CodingResult,
     Failed,
@@ -26,6 +25,7 @@ from app.contracts.protocol.execution import (
 from app.contracts.receipts import ResultInbox
 from app.domain.attempts import SUPERSEDING_DELIVERY_STATES
 from app.domain.flow_policy import FlowEvent
+from app.domain.inference_models import InferenceFailure
 from app.domain.models import (
     CodingBackend,
     Flow,
@@ -707,19 +707,21 @@ class AssignmentStore(Repository):
         worker_id: str,
         token: str,
         connection_epoch: str,
-        terminal: TerminalPayload | StoredInferenceResult,
+        terminal: TerminalPayload | AskTerminal,
     ) -> str:
         """Persist a fenced business outcome before domain-side result application."""
+        return self._record_result(job_id, worker_id, token, connection_epoch, terminal, source="worker")
+
+    def _record_result(
+        self, job_id: int, worker_id: str, token: str, connection_epoch: str,
+        terminal: TerminalPayload | AskTerminal, *, source: Literal["worker", "control"],
+    ) -> str:
         if terminal.job_id != job_id or terminal.assignment_token != token:
-            if isinstance(terminal, StoredInferenceResult):
+            if isinstance(terminal, AskTerminal):
                 return "rejected"
             raise ValueError("terminal does not match its assignment")
-        if isinstance(terminal, StoredInferenceResult):
-            payload = terminal.model_dump(mode="json")
-            digest = hashlib.sha256(terminal.model_dump_json().encode()).hexdigest()
-        else:
-            payload = ResultInbox(source="worker", terminal=terminal).model_dump(mode="json")
-            digest = terminal_digest(terminal)
+        payload = ResultInbox(source=source, terminal=terminal).model_dump(mode="json")
+        digest = terminal_digest(terminal)
         now = self._db.now()
         with self._db.transaction() as tx:
             tx.lock_worker(worker_id)
@@ -731,7 +733,7 @@ class AssignmentStore(Repository):
             )
             if row is None:
                 return "rejected"
-            if isinstance(terminal, StoredInferenceResult):
+            if isinstance(terminal, AskTerminal):
                 if (row.state is not JobState.RUNNING or row.inference is None
                         or row.dispatch_authorized_at is None or row.inference.assignment_epoch != connection_epoch
                         or row.inference.current_task is None
@@ -795,13 +797,21 @@ class AssignmentStore(Repository):
             return None
         return flow, current
 
-    def reject_assignment(self, job_id: int, worker: str, token: str, epoch: str) -> bool:
+    def reject_assignment(
+        self, job_id: int, worker: str, token: str, epoch: str, *, model_call: bool = False,
+    ) -> bool:
         """Persist a control failure only for a current, dispatched but unstarted assignment.
 
         A peer's error supplies correlation, not a terminal result or stop proof. Lock in
         the same worker/workflow/job order as start, cancel, reconnect and result writers.
         Result application alone may commit this outcome and release its slot afterwards.
         """
+        if model_call:
+            terminal = AskTerminal(
+                job_id=job_id, assignment_token=token, reply_to=execution_call_id(job_id, token),
+                failure=InferenceFailure(code="invalid_response"),
+            )
+            return self._record_result(job_id, worker, token, epoch, terminal, source="control") == "pending"
         with self._db.transaction() as tx:
             assignments = AssignmentStore(tx)
             locked = assignments._lock_preparation(job_id, worker, token, epoch)

@@ -12,11 +12,11 @@ from pydantic import Discriminator, Field, Tag, model_validator
 from app.contracts.conversation import CODEX_THREAD_ID
 from app.contracts.input_images import InputImage
 from app.contracts.protocol.ask import (
+    AskTerminal,
     JobArguments,
     Receipt,
     StandaloneArguments,
     StandaloneResult,
-    StoredInferenceResult,
     Task,
 )
 from app.contracts.protocol.common import (
@@ -92,7 +92,7 @@ class PreparationOutput(ProtocolModel):
 
 
 class AskResult(Receipt[PreparationOutput]):
-    kind: Literal["ask"] = "ask"
+    """Typed Ask output for workspace preparation."""
 
 
 class CodingTask(ProtocolModel):
@@ -245,18 +245,18 @@ class MissingExecution(StopFence):
 TerminalPayload = Annotated[Succeeded | Failed, Field(discriminator="type")]
 
 
-def _terminal_content(message: TerminalPayload | Mapping[str, object]) -> bytes:
-    receipt = message.model_dump(mode="json") if isinstance(message, (Succeeded, Failed)) else message
+def _terminal_content(message: TerminalPayload | AskTerminal | Mapping[str, object]) -> bytes:
+    receipt = message.model_dump(mode="json") if isinstance(message, (Succeeded, Failed, AskTerminal)) else message
     content = {k: v for k, v in receipt.items() if k not in {"job_id", "assignment_token"}}
     return json.dumps(content, sort_keys=True, separators=(",", ":")).encode()
 
 
-def terminal_digest(message: TerminalPayload | Mapping[str, object]) -> str:
+def terminal_digest(message: TerminalPayload | AskTerminal | Mapping[str, object]) -> str:
     """Checksum the durable outcome independently of its assignment identity."""
     return hashlib.md5(_terminal_content(message), usedforsecurity=False).hexdigest()
 
 
-def matches_terminal_digest(message: TerminalPayload | Mapping[str, object], stored: str | None) -> bool:
+def matches_terminal_digest(message: TerminalPayload | AskTerminal | Mapping[str, object], stored: str | None) -> bool:
     """Validate persisted receipts, including SHA-256 checksums from older releases."""
     if stored is not None and len(stored) == 64:
         if isinstance(message, Succeeded) and isinstance(message.result, CodingResult):
@@ -329,20 +329,18 @@ class ExecuteRequest(ToolCall):
             frozen = job.inference.current_task
             if frozen is None or task is not None or secret is not None:
                 raise ValueError("standalone Ask requires only its authorized frozen task")
-            return cls(
-                **call_header(frozen.request_id), method="worker.execute",
-                arguments=StandaloneArguments(
-                    job_id=job.id, assignment_token=token, task=Task[InferenceTask](input=frozen),
-                    coding_agent=job.inference.coding_agent, model=model, effort=effort,
-                ),
+            arguments: AssignmentArguments | StandaloneArguments = StandaloneArguments(
+                job_id=job.id, assignment_token=token, task=Task[InferenceTask](input=frozen),
+                coding_agent=job.inference.coding_agent, model=model, effort=effort,
             )
-        if task is None or task.attempt_id != job.attempt_id:
-            raise ValueError("execution task belongs to a different Attempt")
-        arguments = AssignmentArguments(
-            job_id=job.id, flow_id=job.required_flow_id, assignment_token=token,
-            workspace=job.workspace, generation=job.generation, task=task, secret=secret,
-            model=model, effort=effort,
-        )
+        else:
+            if task is None or task.attempt_id != job.attempt_id:
+                raise ValueError("execution task belongs to a different Attempt")
+            arguments = AssignmentArguments(
+                job_id=job.id, flow_id=job.required_flow_id, assignment_token=token,
+                workspace=job.workspace, generation=job.generation, task=task, secret=secret,
+                model=model, effort=effort,
+            )
         return cls(**call_header(execution_call_id(job.id, token)), method="worker.execute", arguments=arguments)
 
 
@@ -433,11 +431,12 @@ class ExecuteResult(ToolResult):
             return None  # Connection-local receipts have no workspace replay authority.
         return self.job_id, self.assignment_token
 
-    def stored(self) -> StoredInferenceResult:
+    def outcome(self) -> TerminalPayload | AskTerminal:
+        """Strip transport metadata before recording either kind of execution."""
         if not self.standalone:
-            raise TypeError("expected inference receipt")
-        return StoredInferenceResult(
-            **self.model_dump(exclude={"result", "error", "agent_usage"}),
+            return self.terminal()
+        return AskTerminal(
+            job_id=self.job_id, assignment_token=self.assignment_token, reply_to=self.reply_to,
             output=self.result.output if isinstance(self.result, StandaloneResult) else None,
             failure=self.error if isinstance(self.error, InferenceFailure) else None,
         )

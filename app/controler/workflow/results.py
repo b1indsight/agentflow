@@ -10,7 +10,6 @@ from datetime import datetime, timedelta
 from loguru import logger
 from pluggy import PluginManager
 
-from app.contracts.protocol.ask import StoredInferenceResult
 from app.contracts.protocol.execution import (
     AskResult,
     CodingResult,
@@ -47,8 +46,6 @@ from app.controler.workflow.preparation import (
 from app.controler.workflow.revisions import revision_plan, verify_revision_result
 from app.domain.branches import is_valid_branch_slug, is_valid_flow_title, reopened_branch
 from app.domain.flow_policy import FlowEvent
-from app.domain.inference_models import InferenceError, InferenceFailure
-from app.domain.json import strict_json
 from app.domain.models import (
     TERMINAL_STATES,
     DeliveryState,
@@ -58,7 +55,6 @@ from app.domain.models import (
     Job,
     JobKind,
     JobState,
-    TriageVerdict,
 )
 from app.domain.review_models import BatchState
 from app.github import GitHubApp, GitHubError, merges
@@ -192,24 +188,6 @@ class ResultApplication:
         deadline = job.result_received_at + timedelta(seconds=self.settings.prepare_retry_window_seconds)
         return self.result_store.defer_verification(job, failure.error, deadline=deadline, prepared=prepared)
 
-    @staticmethod
-    def _validate_answer(job: Job) -> InferenceFailure | None:
-        inference = job.inference
-        if inference is None or inference.current_task is None or job.result_payload is None:
-            raise ValueError("inference application requires a persisted assignment and result")
-        failure = None
-        try:
-            result = StoredInferenceResult.model_validate(job.result_payload)
-            if result.output is not None:
-                result.output.validate_for(inference.current_task)
-                if inference.validation == "review":
-                    TriageVerdict.model_validate(strict_json(result.output.text), context={"judge_response": True})
-        except InferenceError as error:
-            failure = error.failure
-        except ValueError:
-            failure = InferenceFailure(code="invalid_response")
-        return failure
-
     async def recover_pending_results(self, *, concurrency: int = 4, batch_size: int = 64) -> None:
         """Advance bounded pages past uncertain results, with a fixed ceiling and worker pool."""
         async with self._recovery_lock:
@@ -252,15 +230,12 @@ class ResultApplication:
                 return current.state
             if (current.assignment_token, current.result_digest) != (job.assignment_token, job.result_digest):
                 raise ResultPending("assignment or result changed before commit")
-            answer_failure = None
+            state = JobState.DONE
             if effects is not None:
                 if flow is None:
                     raise ValueError("result workflow disappeared before commit")
                 state, plan = self._commit_effects(tx, flow, current, effects)
-            else:
-                answer_failure = self._validate_answer(current)
-                state = JobState.FAILED if answer_failure else JobState.DONE
-            if not jobs.complete_locked_result(current, flow, state, failure=answer_failure):
+            if not jobs.complete_locked_result(current, flow, state):
                 raise ResultPending("result has not reached its atomic completion boundary")
             saved = jobs.get_job(job.id)
             assert saved is not None

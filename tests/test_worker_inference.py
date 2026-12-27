@@ -11,11 +11,12 @@ import pytest
 from app.communication.inprocess import in_process_transport_pair
 from app.contracts.protocol import common, messages
 from app.contracts.protocol.ask import StandaloneResult
-from app.contracts.protocol.execution import ExecuteRequest, ExecuteResult
-from app.controler.workers.dispatch_queue import DispatchQueue
+from app.contracts.protocol.execution import ExecuteRequest, ExecuteResult, execution_call_id
+from app.controler.workers.dispatch_queue import DispatchQueue, Resource
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.ask import AskJobs, JobPending
 from app.controler.workflow.job_scheduling import JobSchedulingService
+from app.controler.workflow.preparation import ExecutionInputs
 from app.domain import inference_models
 from app.domain.models import CodingExecutionResult, JobKind, JobState, utcnow
 from app.github import Batch, GitHubError, GitHubErrorKind
@@ -55,16 +56,17 @@ def test_enqueuing_ask_enforces_capacity_before_mutating_queue(store):
         store.jobs.enqueue_ask(request()).model_copy(update={"assignment_token": token})
         for token in ("one", "two")
     )
-    queue.enqueue_job(first, None)
-    entry = required(queue.inference)
+    inputs = ExecutionInputs(None, None, None, None)
+    queue.enqueue_job(first, inputs)
+    entry = required(queue.reserved(Resource.DEFAULT))
     entry.dispatched()
     with pytest.raises(ValueError, match="duplicate execution"):
-        queue.enqueue_job(second, None)
+        queue.enqueue_job(second, inputs)
     assert queue.entries(None) == (entry,)
     assert queue.active(first.id, "one") is entry
     assert queue.remove(None, entry)
-    queue.enqueue_job(second, None)
-    assert required(queue.inference).job_id == second.id
+    queue.enqueue_job(second, inputs)
+    assert required(queue.reserved(Resource.DEFAULT)).job_id == second.id
 
 
 def test_standalone_ask_retains_console_dispatch_counter(store):
@@ -432,7 +434,7 @@ async def test_inference_heartbeat_and_receipt_share_active_assignment_without_w
     await callbacks.on_opened()
     job = store.jobs.enqueue_ask(request())
     await callbacks.routes.prepare()
-    entry = callbacks.dispatch.inference
+    entry = callbacks.dispatch.reserved(Resource.DEFAULT)
     beat = wire.heartbeat_message("epoch", job.id, entry.token)
     assert not store.assignments.heartbeat_assignment(job.id, "worker-a", entry.token, "epoch")
     with pytest.raises(ProtocolViolation, match="active assignment"):
@@ -447,6 +449,9 @@ async def test_inference_heartbeat_and_receipt_share_active_assignment_without_w
     assert store.jobs.get_job(job.id).lease_expires_at == job.inference.deadline_at
 
     call = callbacks._send.await_args.args[0]
+    assert call.message_id == entry.call_id == execution_call_id(job.id, entry.token)
+    assert store.jobs.poll_claim(job.id, "stale", "worker-a", "epoch") == "retired"
+    assert store.jobs.poll_claim(job.id, entry.token, "worker-a", "epoch") == "keep"
     reply = ExecuteResult(
         **common.result_header(call.message_id), method="worker.execute", job_id=job.id,
         assignment_token=entry.token, error=inference_models.InferenceFailure(code="invalid_response"),
@@ -454,13 +459,17 @@ async def test_inference_heartbeat_and_receipt_share_active_assignment_without_w
     for stale in (reply.model_copy(update={"assignment_token": "old"}), reply.model_copy(update={"reply_to": "old"})):
         assert not callbacks.should_refresh_deadline(wire.worker_message(stale, epoch="epoch"))
         await callbacks.on_result(stale)
-        assert callbacks.dispatch.inference is entry
+        assert callbacks.dispatch.reserved(Resource.DEFAULT) is entry
         assert store.jobs.get_job(job.id).result_received_at is None
 
     await callbacks.on_result(reply)
-    assert callbacks.dispatch.inference is None
+    assert callbacks.dispatch.reserved(Resource.DEFAULT) is None
     stored = required(store.jobs.get_job(job.id))
     assert stored.result_received_at is not None and stored.result_applied_at is not None
+    assert stored.result_payload == {
+        "version": 1, "source": "worker", "terminal": reply.outcome().model_dump(mode="json"),
+    }
+    assert store.jobs.poll_claim(job.id, entry.token, "worker-a", "epoch") == "retired"
     await callbacks.on_result(reply)
     assert store.jobs.get_job(job.id) == stored
 
@@ -487,7 +496,7 @@ async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(sto
     queued = store.jobs.enqueue_ask(request(), flow_id=flow.id)
     await routes.prepare()
     await callbacks.poll()
-    assert callbacks.dispatch.inference is None
+    assert callbacks.dispatch.reserved(Resource.DEFAULT) is None
     assert store.jobs.get_job(queued.id).state is JobState.QUEUED
     assert not callbacks._send.await_args_list
 
@@ -504,19 +513,19 @@ async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(sto
     peer.routes.freeze()
     await peer.routes.prepare()
     await peer.poll()
-    assert peer.dispatch.inference.job_id == queued.id
+    assert peer.dispatch.reserved(Resource.DEFAULT).job_id == queued.id
 
     queued = store.jobs.enqueue_ask(request(), flow_id=flow.id)
     other = store.jobs.enqueue_ask(request())
     await routes.prepare()
     await callbacks.poll()
-    assert callbacks.dispatch.inference.job_id == other.id
+    assert callbacks.dispatch.reserved(Resource.DEFAULT).job_id == other.id
     assert callbacks._send.await_args.args[0].arguments.job_id == other.id
 
     store.jobs.cancel_flow_inference(flow.id)
     await routes.prepare()
     await callbacks.poll()
-    assert callbacks.dispatch.inference.job_id == other.id
+    assert callbacks.dispatch.reserved(Resource.DEFAULT).job_id == other.id
     assert store.jobs.get_job(queued.id).state is JobState.FAILED
     assert callbacks._send.await_count == 1
     assert len(callbacks.dispatch.entries(flow.id)) == 1
@@ -664,6 +673,7 @@ async def test_invalid_inference_exchange_fails_its_slot_and_keeps_the_connectio
             while not (failures := required(store.jobs.get_job(job.id)).inference.failures):
                 await asyncio.sleep(.01)
         assert [failure.code for failure in failures] == ["invalid_response"]
+        assert required(store.jobs.get_job(job.id)).result_payload["source"] == "control"
         assert not serving.done()
 
 
@@ -780,7 +790,7 @@ async def test_utility_model_settings_apply_to_worker_inference_independently_of
     stored_codex = store.jobs.get_job(codex_job.id)
     assert stored_codex is not None
     assert stored_codex.inference.coding_agent == "codex" and stored_codex.inference.backend == "codex/v1"
-    assert stored_codex.result_payload["output"]["model"] == "gpt-6-luna"
+    assert stored_codex.result_payload["terminal"]["output"]["model"] == "gpt-6-luna"
 
     # With both fresh workers ready (worker-a sorts before worker-b by worker_id), codex Flow prefers worker-b.
     seen.clear()

@@ -7,8 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from starlette.testclient import TestClient
 
-from app.contracts.protocol.ask import StoredInferenceResult
-from app.contracts.protocol.common import result_header
+from app.contracts.protocol.ask import AskTerminal
 from app.contracts.protocol.execution import ExecutionStopped
 from app.controler.http.api import create_app
 from app.controler.review.judge import ReviewJudge
@@ -128,8 +127,8 @@ async def finish_inference(store, subject, reply: str | InferenceFailure):
     assert authorized and authorized.inference
     task = authorized.inference.current_task
     assert task is not None
-    response = StoredInferenceResult(
-        **result_header(task.request_id), method="worker.infer",
+    response = AskTerminal(
+        reply_to=task.request_id,
         job_id=job.id, assignment_token=job.assignment_token,
         output=InferenceOutput(request_id=task.request_id, request_digest=task.digest,
             text=reply, adapter_version="codex/v1") if isinstance(reply, str) else None,

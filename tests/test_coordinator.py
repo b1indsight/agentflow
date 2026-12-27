@@ -396,14 +396,65 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, service, pe
     assert store.jobs.get_job(assigned.id).result_applied_at is not None
 
 
+@pytest.mark.parametrize("workspace_first", [True, False])
+async def test_ask_modes_share_inbox_and_release_only_their_own_slot(store, pending_naming, workspace_first):
+    from app.contracts.protocol.ask import AskTerminal
+    from app.contracts.receipts import decode_result_inbox
+    from app.controler.workflow.ask import AskJobs, JobPending
+    from app.domain.inference_models import (
+        InferenceCapability,
+        InferenceFailure,
+        InferenceMessage,
+        InferenceTask,
+    )
+
+    flow, subject, naming = pending_naming
+    assert store.workers.worker_ready("worker-a", "epoch", InferenceCapability(adapter_version="test"))
+    model = store.jobs.enqueue_ask(InferenceTask(messages=[InferenceMessage(role="user", content="Summarize")]))
+    caller = AskJobs(store.database)
+    scheduler = JobSchedulingService(store.database)
+    for job, token in ((naming, "workspace"), (model, "model")):
+        with pytest.raises(JobPending):
+            await caller.resolve(job, wait=False)
+        claimed = scheduler.assign_job("worker-a", token, "epoch", blocked_flows=frozenset())
+        assert claimed.id == job.id and claimed.kind is JobKind.ASK
+        assert store.assignments.authorize_dispatch(job.id, "worker-a", token, "epoch")
+    assert store.assignments.start_assignment(naming.id, flow.required_attempt_id, "worker-a", "workspace", "epoch")
+    terminals = [
+        execution.Failed(job_id=naming.id, assignment_token="workspace", error="cannot prepare"),
+        AskTerminal(
+            job_id=model.id, assignment_token="model", reply_to=execution.execution_call_id(model.id, "model"),
+            failure=InferenceFailure(code="invalid_response"),
+        ),
+    ]
+    if not workspace_first:
+        terminals.reverse()
+    for terminal in terminals:
+        assert store.assignments.record_assignment_result(
+            terminal.job_id, "worker-a", terminal.assignment_token, "epoch", terminal,
+        ) == "pending"
+    for terminal in terminals:
+        for _ in range(2):
+            assert await subject.results.apply(terminal.job_id) is JobState.FAILED
+        saved = await caller.resolve(store.jobs.get_job(terminal.job_id), wait=False)
+        inbox = decode_result_inbox(
+            saved.result_payload, job_id=saved.id, assignment_token=saved.assignment_token, result_digest=saved.result_digest,
+        )
+        assert inbox.source == "worker" and inbox.terminal == terminal
+        assert not store.assignments.assignment_active(saved.id, "worker-a", saved.assignment_token, "epoch")
+        if terminal is terminals[0]:
+            other = terminals[1]
+            assert store.assignments.assignment_active(other.job_id, "worker-a", other.assignment_token, "epoch")
+
+
 async def test_title_enqueue_failure_blocks_coding_without_an_id_fallback(store, service, monkeypatch):
     # A descriptive branch is required before any coding assignment can be sent.
-    from app.controler.workflow.attempts import AttemptService
+    from app.persistence.jobs import JobStore
 
     def unavailable(*args, **kwargs):
         raise ValueError("ask preparation unavailable")
 
-    monkeypatch.setattr(AttemptService, "enqueue_ask", unavailable)
+    monkeypatch.setattr(JobStore, "enqueue_ask", unavailable)
     flow = service.create_flow("owner/repo", None, 42, task_content="\n原文 α\r\n")
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     subject = coordinator(store, RecordingGitHub())

@@ -5,7 +5,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict
 
-from app.domain.models import Job
+from app.domain.models import Job, JobState
 from app.github import GitHubError, retry_delay
 
 RECOVERY_BLOCKED = "Worker recovery timed out before executor status could be confirmed"
@@ -15,33 +15,23 @@ class RecoveryAction(StrEnum):
     KEEP = "keep"
     REQUEUE = "requeue"
     BLOCKED = "blocked"
+    FENCE = "fence"
+    LOST = "lost"
+    CHECK_CANCEL = "check_cancel"
 
 
-class JobRecoveryFacts(BaseModel):
-    """A running job and its related facts read under the sweeper's worker locks."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    id: int
-    flow_id: int
-    lease_expires_at: datetime | None
-    recovery_deadline: datetime | None
-    started_at: datetime | None = None
-    dispatch_authorized_at: datetime | None = None
-    result_received_at: datetime | None = None
-    has_pending_stop: bool = False
-
-
-def decide_job_recovery(job: JobRecoveryFacts, now: datetime) -> RecoveryAction:
-    """Requeue only proven unstarted work; unknown execution retains ownership.
-
-    A closed/merged active Flow keeps its diagnostic even with an outstanding
-    stop. Neither that diagnostic nor timeout authorizes releasing its binding.
-    """
-    if job.result_received_at is not None:
+def decide_job_recovery(
+    job: Job, now: datetime, *, disconnected: bool, has_pending_stop: bool,
+) -> RecoveryAction:
+    """Choose one recovery action under the same receipt and ownership rules."""
+    if job.result_received_at is not None and job.result_applied_at is None:
         return RecoveryAction.KEEP
+    if not job.uses_workspace:
+        return RecoveryAction.LOST if disconnected and job.state is JobState.RUNNING else RecoveryAction.CHECK_CANCEL
     may_have_executed = job.started_at is not None or job.dispatch_authorized_at is not None
-    if (not may_have_executed and not job.has_pending_stop
+    if disconnected:
+        return RecoveryAction.FENCE if may_have_executed else RecoveryAction.KEEP
+    if (not may_have_executed and not has_pending_stop
             and job.lease_expires_at is not None and job.lease_expires_at <= now):
         return RecoveryAction.REQUEUE
     if job.recovery_deadline is None or job.recovery_deadline > now:

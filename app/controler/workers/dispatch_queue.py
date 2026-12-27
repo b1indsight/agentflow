@@ -3,12 +3,18 @@
 from collections import deque
 from collections.abc import Iterator
 from dataclasses import dataclass
+from enum import Enum
 
 from app.contracts.protocol.execution import StopResult, execution_call_id
 from app.contracts.protocol.workspace import FlowArchived, SyncSkills
 from app.controler.workflow.preparation import ExecutionInputs
 from app.domain.models import Job, JobKind
 from app.persistence.stops import StopIntent
+
+
+class Resource(Enum):
+    DEFAULT = "default"
+    WORKSPACE = "workspace"
 
 
 @dataclass(eq=False)
@@ -31,16 +37,16 @@ class Execution:
         return self.job is not None and self.job.kind is JobKind.ASK and self.job.inference is not None
 
     @property
+    def resource(self) -> Resource:
+        return Resource.DEFAULT if self.inference else Resource.WORKSPACE
+
+    @property
     def call_id(self) -> str:
-        if self.job is not None and self.job.inference is not None:
-            task = self.job.inference.current_task
-            assert task is not None
-            return task.request_id
         return execution_call_id(self.job_id, self.token)
 
     @property
     def ready(self) -> bool:
-        return self.stop is None and not self.sent and (self.inputs is not None or self.inference)
+        return self.stop is None and not self.sent and self.inputs is not None
 
     def bind(self, job: Job, inputs: ExecutionInputs | None = None) -> None:
         """Attach prepared or recovered work without losing a concurrent stop."""
@@ -86,18 +92,21 @@ class DispatchQueue:
     """Keep per-Flow FIFO order and an identity index over the same executions."""
 
     def __init__(self) -> None:
-        self._last_workspace = True
+        self._priority = deque(Resource)
         self._flows: dict[int | None, deque[QueueEntry]] = {}
         self._executions: dict[tuple[int, str], Execution] = {}
 
-    @property
-    def inference(self) -> Execution | None:
-        return next((entry for entry in self._executions.values() if entry.inference), None)
+    def reserved(self, resource: Resource) -> Execution | None:
+        return next((entry for entry in self._executions.values() if entry.resource is resource), None)
+
+    @staticmethod
+    def _resource(entry: QueueEntry) -> Resource:
+        return entry.resource if isinstance(entry, Execution) else Resource.WORKSPACE
 
     def active(self, job_id: int, token: str) -> Execution | None:
         """Include sent or recovered assignments, never unsent reservations."""
         entry = self._executions.get((job_id, token))
-        if entry is None or entry.job is None or entry.inputs is not None or (entry.inference and not entry.sent):
+        if entry is None or entry.job is None or entry.inputs is not None:
             return None
         return entry
 
@@ -116,11 +125,7 @@ class DispatchQueue:
         """Re-read each head after any intervening receipt or control message."""
         flows = list(self._flows)
         if fair:
-            def same_resource(key: int | None) -> bool:
-                entry = self._flows[key][0]
-                workspace = not isinstance(entry, Execution) or not entry.inference
-                return workspace == self._last_workspace
-            flows.sort(key=same_resource)
+            flows.sort(key=lambda key: self._priority.index(self._resource(self._flows[key][0])))
         for flow_id in flows:
             if queue := self._flows.get(flow_id):
                 yield flow_id, queue[0]
@@ -130,14 +135,16 @@ class DispatchQueue:
         queue = self._flows.pop(flow_id)
         head = queue[0]
         if dispatched:
-            self._last_workspace = not isinstance(head, Execution) or not head.inference
+            resource = self._resource(head)
+            self._priority.remove(resource)
+            self._priority.append(resource)
         self._flows[flow_id] = queue
 
     def enqueue(self, flow_id: int | None, entry: QueueEntry, *, index: int | None = None) -> None:
         """Append by default. An explicit position allows stable priority insertion."""
         if isinstance(entry, Execution) and (
             flow_id != entry.flow_id or (entry.job_id, entry.token) in self._executions
-            or (entry.inference and self.inference is not None)
+            or (entry.resource is Resource.DEFAULT and self.reserved(entry.resource) is not None)
         ):
             raise ValueError("invalid flow or duplicate execution")
         queue = self._flows.setdefault(flow_id, deque())
@@ -163,9 +170,9 @@ class DispatchQueue:
                 return True
         return False
 
-    def enqueue_job(self, job: Job, inputs: ExecutionInputs | None) -> None:
+    def enqueue_job(self, job: Job, inputs: ExecutionInputs) -> None:
         assert job.assignment_token is not None
-        assert inputs is not None or job.inference is not None
+        assert (inputs.task is None) == (job.inference is not None)
         flow_id = job.flow_id if job.inference is not None else job.required_flow_id
         entry = self._executions.get((job.id, job.assignment_token))
         if entry is None:

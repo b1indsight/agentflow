@@ -20,7 +20,6 @@ from app.contracts.protocol.common import (
     ValidationErrorResult,
     call_header,
     message_header,
-    result_header,
 )
 from app.contracts.protocol.execution import (
     AcceptResultRequest,
@@ -54,6 +53,7 @@ from app.controler.workers.completion import PreparedResult, PreparedStop, Worke
 from app.controler.workers.dispatch_queue import (
     DispatchQueue,
     Execution,
+    Resource,
     SessionArchiveCall,
     stop_for,
 )
@@ -70,14 +70,13 @@ from app.controler.workers.session_archives import SessionArchives
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
 from app.controler.workflow.results import ResultApplication
-from app.domain.inference_models import InferenceFailure
 from app.domain.models import Job, JobState
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
 from app.persistence.jobs import JobStore
 from app.persistence.session_archives import SessionArchiveStore
 from app.persistence.stops import StopIntent, StopStore
-from app.persistence.workers import SettingsStore, WorkerStore
+from app.persistence.workers import WorkerStore
 from app.telemetry.metrics import Metrics
 
 
@@ -130,7 +129,6 @@ class ServerCallbacks:
         self.assignment_dispatch = AssignmentDispatch(
             worker_id=worker_id, epoch=self.epoch, session=session, dispatch=self.dispatch,
             assignments=self.assignments, jobs=self.jobs, stops=self.stops, coordinator=coordinator,
-            settings=SettingsStore(database),
             results=results, recovery=self.recovery, completion=self.completion,
         )
         self.protocol = ServerProtocol(session, worker_id, retryable=ResultPending)
@@ -229,7 +227,7 @@ class ServerCallbacks:
     async def _claim_jobs(self) -> None:
         if not self.registered:
             return
-        infer = self.register.inference is not None and self.dispatch.inference is None
+        infer = self.register.inference is not None and self.dispatch.reserved(Resource.DEFAULT) is None
         try:
             self.coordinator.claim_jobs(
                 self.worker_id, self.epoch, self.heartbeat_interval, self.waiting_jobs, self.enqueue_job,
@@ -243,7 +241,7 @@ class ServerCallbacks:
         """Renew workspace reservations until the execution is dispatched."""
         return tuple(e.job for e in self.dispatch.executions() if e.job is not None and e.inputs is not None)
 
-    def enqueue_job(self, job: Job, inputs: ExecutionInputs | None) -> None:
+    def enqueue_job(self, job: Job, inputs: ExecutionInputs) -> None:
         self.dispatch.enqueue_job(job, inputs)
 
     def matches_current(self, job_id: int, token: str) -> bool:
@@ -260,29 +258,29 @@ class ServerCallbacks:
         return entry is not None and entry.awaiting_start
 
     async def _begin_stop(self, intent: StopIntent | ClaimIdentity) -> None:
+        fence: ClaimIdentity | StopFence
         if isinstance(intent, ClaimIdentity):
             active = self.dispatch.active(intent.job_id, intent.assignment_token)
-            if active is not None and active.inference and not active.cancelling:
-                active.cancelling = True
-                await self._send_stop(intent)
-            return
-        if self.is_stopping(intent.job_id):
-            return
-        for entry in self.dispatch.entries(intent.flow_id):
-            if isinstance(entry, Execution) and entry.inputs is not None:
-                self.dispatch.remove(entry.flow_id, entry)
-                self.assignments.requeue_assignment(entry.job_id, self.worker_id, entry.token, self.epoch)
-        current = self.dispatch.ensure(intent.flow_id, intent.job_id, intent.assignment_token)
-        current.stopping(intent)
-        self.recovery.update(RecoveryUpdate(
-            self.epoch, intent.job_id, intent.assignment_token, "stopping", intent.request_id,
-        ))
-        await self.coordinator.close_claims(self.worker_id, self.epoch, flow_id=intent.flow_id)
-        if self.dispatch.get(intent.job_id, intent.assignment_token) is not current or current.stop is not intent:
-            return
-        await self._send_stop(intent.fence())
-
-    async def _send_stop(self, fence: StopFence | ClaimIdentity) -> None:
+            if active is None or not active.inference or active.cancelling:
+                return
+            active.cancelling = True
+            fence = intent
+        else:
+            if self.is_stopping(intent.job_id):
+                return
+            for entry in self.dispatch.entries(intent.flow_id):
+                if isinstance(entry, Execution) and entry.resource is Resource.WORKSPACE and entry.inputs is not None:
+                    self.dispatch.remove(entry.flow_id, entry)
+                    self.assignments.requeue_assignment(entry.job_id, self.worker_id, entry.token, self.epoch)
+            current = self.dispatch.ensure(intent.flow_id, intent.job_id, intent.assignment_token)
+            current.stopping(intent)
+            self.recovery.update(RecoveryUpdate(
+                self.epoch, intent.job_id, intent.assignment_token, "stopping", intent.request_id,
+            ))
+            await self.coordinator.close_claims(self.worker_id, self.epoch, flow_id=intent.flow_id)
+            if self.dispatch.get(intent.job_id, intent.assignment_token) is not current or current.stop is not intent:
+                return
+            fence = intent.fence()
         stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
         if isinstance(fence, StopFence):
             # Only a workspace writer needs durable exit evidence in addition to its execution result.
@@ -428,15 +426,13 @@ class ServerCallbacks:
     async def _check_stops(self) -> None:
         # Collect durable writer stops and expiring ephemeral claims before sending.
         pending: list[StopIntent | ClaimIdentity] = []
-        for entry in self.dispatch.executions(workspace_only=False):
-            if not entry.sent or not entry.inference:
-                continue
-            stored = self.jobs.get_job(entry.job_id)
-            if (stored is None or stored.state is not JobState.RUNNING
-                    or stored.assignment_token != entry.token):
-                self.routes.forget_reply(entry.call_id)
-                self.dispatch.remove(entry.flow_id, entry)
-            elif not entry.cancelling and self.jobs.inference_needs_cancel(entry.job_id):
+        entry = self.dispatch.reserved(Resource.DEFAULT)
+        if entry is not None and entry.sent:
+            decision = self.jobs.poll_claim(entry.job_id, entry.token, self.worker_id, self.epoch)
+            if decision == "retired":
+                for route in self.completion.release_execution(entry):
+                    self.routes.forget_reply(route)
+            elif decision == "stop" and not entry.cancelling:
                 pending.append(ClaimIdentity(job_id=entry.job_id, assignment_token=entry.token))
         pending.extend(
             stop for stop in self.stops.pending_for_worker(self.worker_id)
@@ -463,13 +459,6 @@ class ServerCallbacks:
             self.routes.forget_reply(item.reply_to)
 
     async def _execution_rejected(self, entry: Execution, reason: str) -> None:
-        if entry.inference:
-            await self.on_result(ExecuteResult(
-                **result_header(entry.call_id), method="worker.execute",
-                job_id=entry.job_id, assignment_token=entry.token,
-                error=InferenceFailure(code="invalid_response"),
-            ))
-            return
         outcome = await self.assignment_dispatch.rejected(entry)
         if isinstance(outcome, StopIntent):
             await self._begin_stop(outcome)
