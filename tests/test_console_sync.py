@@ -798,17 +798,24 @@ async def test_inline_worker_migration_preserves_snapshot_and_legacy_progress(st
     sql_exec(store, "INSERT INTO console_sync(flow_id,source,pending,reason) VALUES(%s,%s,FALSE,'not_found')",
              (flow_id, f"worker:{attempt_id}:0:old"))
     before = reader.page(flow_id)
+    assert all(not item.body and not item.body_length for item in before.items if item.source == "worker")
+    first = next(item for item in before.items if item.key == "worker:first")
     assert migration.legacy_attempts() == [(flow_id, attempt_id)]
     broken = tmp_path / "broken"
     broken.touch()
     with pytest.raises(HistoryWriteError):
         migration.migrate_attempt(broken, flow_id, attempt_id)
     assert reader.page(flow_id) == before
+    with pytest.raises(ConsoleFailure, match="history_unavailable"):
+        reader.content(flow_id, first.key, first.version, 0)
+    assert sql_one(store, "SELECT body FROM console_activity WHERE key='worker:first'") == {"body": "first"}
     runtime = server_runtime(settings={"history_root": tmp_path})
     await runtime._migrate_history()
     await runtime._migrate_history()  # Restart must not duplicate published versions.
     assert not migration.legacy_attempts()
-    assert reader.page(flow_id) == before
+    published = reader.page(flow_id, snapshot=before.snapshot)
+    assert [(i.key, i.version) for i in published.items] == [(i.key, i.version) for i in before.items]
+    assert reader.content(flow_id, first.key, first.version, 0).text == "first"
     records = [conversation.HistoryItem.model_validate_json(line) for line in path.read_bytes().splitlines()]
     assert [record.id for record in records] == ["first", "second", "tool"]
     assert records[-1].truncated and records[-1].content.text == "preview"
@@ -819,7 +826,7 @@ async def test_inline_worker_migration_preserves_snapshot_and_legacy_progress(st
     sql_exec(store, "DELETE FROM console_sync WHERE source LIKE 'worker:%'")
     with pytest.raises(HistoryWriteError):
         migration.migrate_attempt(tmp_path, flow_id, attempt_id)
-    assert reader.page(flow_id).items == before.items
+    assert reader.page(flow_id).items == published.items
 
 
 async def test_unified_archive_reads_latest_slots_without_worker(store, issue_flow, tmp_path, monkeypatch):

@@ -15,7 +15,7 @@ Flow 状态变化、活动绑定的 Worker 重连或手动刷新会触发[后台
 [活动索引](../../app/persistence/activity.py)在 PostgreSQL 的 `console_activity` 中保留 Worker 活动的身份、时间、版本、工具名等元数据。`body` 为空字符串，内部字段 `metadata._history` 记录文件偏移、字节长度和校验摘要。活动列表、正文分页、旧快照和版本对比按索引读取 JSONL。Flow 事件和 GitHub 讨论仍从数据库读取。
 
 - 增量同步和完整重读都只追加新版本。重复读到相同版本时跳过，内容变化时保留旧行，确保旧快照可读。先写文件并执行 `fsync`，再提交活动索引和两个游标。中途退出时，下次同步会截掉未提交的尾部。写盘失败保留原进度，显示 `history_write_failed`，30 秒后重试。
-- 控制面启动时单独运行一次[旧正文迁移](../../app/persistence/history_migration.py)。它和后台同步共用 Flow 发布锁，按 Attempt 将数据库中的旧正文写入 JSONL，只有工具摘要时保留截断标记。文件校验通过后才清空数据库正文。无法确定 Attempt 的旧记录仍从数据库读取，迁移失败的记录在下次启动时重试。
+- 控制面启动时单独运行一次[旧正文迁移](../../app/persistence/history_migration.py)。它和后台同步共用 Flow 发布锁，按 Attempt 将数据库中的旧正文写入 JSONL，只有工具摘要时保留截断标记。文件校验通过后才清空数据库正文。无法确定 Attempt 或迁移失败时保留数据库原文，活动列表只显示元数据，正文请求返回 HTTP 503。下次启动会重试已有 Attempt 归属的记录。
 - 已建立索引的正文没有数据库副本。文件缺失、记录不完整或校验失败时，相关读取返回 HTTP 503（`history_unavailable`）。请停服并从同一次备份恢复数据库和历史目录，单独刷新无法恢复旧版本。
 
 ## 哪些查询会访问 Worker？
@@ -57,7 +57,7 @@ Codex 游标绑定会话和 Attempt，按已返回的记录数续读。旧文件
 | 调用边界 | 传什么，返回什么 |
 |---|---|
 | [后台同步器](../../app/controler/console/sync.py) → [ConversationService.read](../../app/controler/workers/conversation.py) | 传入 `flow_id=42, cursor=None, limit=50`，返回内部使用的 `ConversationPage`，包含本页记录、来源归属和续读位置。 |
-| [HistoryWindows.read](../../app/controler/workers/history.py) → [ConversationBroker.query](../../app/controler/workers/conversation.py) | 窗口用 `session_worker(3)` 找到 `worker-a`，传给 Broker 的是这个 Worker ID 和 `HistoryQuery`。数据库归属查询已结束，等 Worker 回包时不持有 Flow 事务。Broker 返回经过校验的 `HistoryPage`，它只描述这一份源记录。 |
+| [ConversationService.read](../../app/controler/workers/conversation.py) → [ConversationBroker.query](../../app/controler/workers/conversation.py) | 会话服务用 `session_worker(3)` 找到 `worker-a`，传给 Broker 的是这个 Worker ID 和 `HistoryQuery`。数据库归属查询已结束，等 Worker 回包时不持有 Flow 事务。Broker 返回经过校验的 `HistoryPage`，它只描述这一份源记录。 |
 | [WorkerBusinessCallbacks.on_history](../../app/worker/transport/business.py) → [WorkerRuntime.read_history](../../app/worker/runtime.py) | Worker 按会话 ID 选读取器，`T-` 开头交给 Amp，`agy-` 开头交给 agy，裸 UUID 交给 Codex；只在发出的副本上处理文件链接。读到的页或 `ConversationFailure` 错误码由[回包逻辑](../../app/worker/transport/business.py)关联到原调用。control 再给条目标上 Attempt 3，并生成供下次同步使用的外层游标。 |
 
 Worker 查询名额用满时，`on_history` 返回 `query_busy`。[同步器](../../app/controler/console/sync.py) 保留原游标，稍后重试。该重试不会重新派发编码任务。[Worker 名额检查](../../app/worker/transport/business.py)
@@ -130,7 +130,7 @@ Worker 查询返回 `cursor_invalid` 时，同步器清空查询游标并安排�
 
 Worker [按格式脱敏](../../app/worker/workspace/credentials.py)正文中回显的完整临时 MCP 令牌，即使没有 `Bearer` 前缀、签发任务已结束也能识别。读取不会改写原始会话文件。旧版签发的无标记裸令牌无法靠格式识别。
 
-[HistoryWindows](../../app/controler/workers/history.py) 绑定当前 Attempt，首次读取时正向扫描到末尾，保留最近一页。向前翻页会重新读取到上次窗口的起点。增量读取沿用上次的来源和位置。归档追加新消息后可继续取增量。归档未就绪时，续读同样返回 `history_unavailable`。若已发布消息的公开内容发生修订，旧归档游标返回 `cursor_invalid`，需从最新一页重新查询。单次扫描最多 64 页，控制端总时限 35 秒。时间或页数耗尽时分别报 `query_timeout` 或 `history_limit`。正文会按请求条数分配长度预算，截断的条目标记 `truncated`。
+[HistoryCursors.read_history](../../app/controler/workers/history.py) 绑定当前 Attempt，首次读取时正向扫描到末尾，保留最近一页。向前翻页会重新读取到上次窗口的起点。增量读取沿用上次的来源和位置。归档追加新消息后可继续取增量。归档未就绪时，续读同样返回 `history_unavailable`。若已发布消息的公开内容发生修订，旧归档游标返回 `cursor_invalid`，需从最新一页重新查询。单次扫描最多 64 页，控制端总时限 35 秒。时间或页数耗尽时分别报 `query_timeout` 或 `history_limit`。正文会按请求条数分配长度预算，截断的条目标记 `truncated`。
 
 Controller 在内存中保存最多 1024 个随机游标，15 分钟后失效。游标关联调用方 Job、目标执行绑定、Attempt、会话和代次，只保存位置和工具配对信息。服务重启、游标被淘汰、源文件替换或来源变化后，需重新读取最近一页。详见[行为测试](../../tests/test_flow_history.py)。
 

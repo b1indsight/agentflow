@@ -72,37 +72,17 @@ class ActivityCursor(Cursor):
     revision: int = 0
 
 
-# Decode coding-result summaries and hide GitHub transport receipts at the same boundary.
-# Keeping this in PostgreSQL gives previews, paging and diffs one body without unbounded reads.
 def _display_body(alias: str) -> str:
     prefix = f"{alias}." if alias else ""
-    body, source = f"{prefix}body", f"{prefix}source"
-    questions = f"{body}::jsonb->'needs_clarification'"
+    # Only migration may read legacy Worker bodies.
     return (
-        f"CASE WHEN {source}='worker' AND {prefix}kind='message'"
-        f" AND {prefix}author='assistant' AND pg_input_is_valid({body},'jsonb') THEN "
-        # A valid JSONB guard also rejects NUL/invalid surrogates before decoding native text.
-        f"CASE WHEN jsonb_typeof({body}::jsonb->'summary')='string'"
-        f" AND ({body}::jsonb->>'vcs_backend_used' IN ('git','jj') OR "
-        f"(jsonb_typeof({body}::jsonb->'addressed')='array' AND jsonb_typeof({body}::jsonb->'deferred')='array'))"
-        f" THEN ({body}::jsonb->>'summary') || CASE WHEN jsonb_typeof({questions})='array'"
-        " THEN coalesce(E'\\n\\n待澄清：\\n\\n' || (SELECT string_agg('- ' || (q #>> '{}'),"
-        f" E'\\n' ORDER BY n) FROM jsonb_array_elements({questions}) WITH ORDINALITY AS points(q,n)"
-        " WHERE jsonb_typeof(q)='string' AND btrim(q #>> '{}')<>''), '') ELSE '' END"
-        f" || CASE WHEN jsonb_typeof({body}::jsonb->'input_request')='string'"
-        f" THEN E'\\n\\n' || ({body}::jsonb->>'input_request') ELSE '' END"
-        f" ELSE {body} END ELSE "
-        f"CASE WHEN {source}='worker' THEN {body} ELSE "
-        f"regexp_replace({body}, E'\\n\\n<!-- flowtool:effect:[0-9a-f]{{64}} -->$', '') END END"
+        f"CASE WHEN {prefix}source='worker' THEN '' ELSE "
+        f"regexp_replace({prefix}body, E'\\n\\n<!-- flowtool:effect:[0-9a-f]{{64}} -->$', '') END"
     )
 
 
 def _display_identity(alias: str) -> str:
-    # Old inline rows and indexed records must compare equal across the storage transition.
-    return (
-        f"coalesce({alias}.metadata->'_history'->>'display',"
-        f"encode(sha256(convert_to({_display_body(alias)},'UTF8')),'hex'))"
-    )
+    return f"coalesce({alias}.metadata->'_history'->>'display',{_display_body(alias)})"
 
 
 _CURRENT_DISPLAY_BODY = _display_body("current")
@@ -137,7 +117,9 @@ def _digest(content: dict[str, object]) -> str:
 
 
 def _preview(root: Path | None, flow_id: int, row: Row) -> ActivityItem:
-    if (text := read_history_body(root, flow_id, row)) is not None:
+    # Keep unmigrated metadata visible without blocking other activities on this page.
+    if row["source"] == "worker" and "_history" in row["metadata"]:
+        text = read_history_body(root, flow_id, row)
         row.update(body=text[:2000], body_length=len(text))
     # A historical HTML comment can span the preview boundary. Filter before slicing.
     if row["key"].startswith("github:"):
@@ -177,10 +159,10 @@ class ActivityStore(Repository):
 
     def archived_history(
         self, flow_id: int, attempt_id: int, session_id: str, generation: int, previous: int = 0,
-    ) -> ArchivedHistory | None:
+    ) -> ArchivedHistory:
         """Open a published snapshot. Readiness belongs to the publisher."""
         if self.history_root is None:
-            return None
+            raise ConversationFailure("history_unavailable")
         # An append can extend an MCP cursor. Editing a previously visible slot
         # invalidates the counts and pending tool pairs saved with that cursor.
         slots = self._db.all(
@@ -208,10 +190,10 @@ class ActivityStore(Repository):
         if len(slots) > MAX_HISTORY_SLOTS:
             raise ConversationFailure("history_limit")
         if not slots or not all(slot.indexed for slot in slots):
-            return None
-        if any(slot.changed for slot in slots):
-            raise ConversationFailure("cursor_invalid")
+            raise ConversationFailure("history_unavailable")
         version = max(slot.latest for slot in slots)
+        if version < previous or any(slot.changed for slot in slots):
+            raise ConversationFailure("cursor_invalid")
         return ArchivedHistory(self.history_root, flow_id, attempt_id, session_id, version, tuple(slots))
 
     def append_worker(self, flow_id: int, item: Observation, writer: HistoryWriter, record: HistoryItem) -> bool:
@@ -549,7 +531,8 @@ class ActivityStore(Repository):
         )
         if row is None:
             raise ConsoleFailure("content_not_found", 404)
-        if (archived := read_history_body(self.history_root, flow_id, row)) is not None:
+        if row["source"] == "worker":
+            archived = read_history_body(self.history_root, flow_id, row)
             row.update(text=archived[offset:offset + limit], n=len(archived))
         elif key.startswith("github:"):
             text = display_body(row["kind"], row["text"])
@@ -581,8 +564,8 @@ class ActivityStore(Repository):
                 (flow_id, activity_keys(key), previous),
             ))
         for item in (old, current):
-            if (text := read_history_body(self.history_root, flow_id, item)) is not None:
-                item["body"] = text
+            if item["source"] == "worker":
+                item["body"] = read_history_body(self.history_root, flow_id, item)
             if len(item["body"]) > 65536 or len(item["title"]) > 4096:
                 raise ConsoleFailure("diff_too_large", 422)
             if key.startswith("github:"):

@@ -114,12 +114,10 @@ class HistoryWriter:
             raise HistoryWriteError from exc
 
 
-def read_history_body(root: Path | None, flow_id: int, row: dict[str, Any]) -> str | None:
+def read_history_body(root: Path | None, flow_id: int, row: dict[str, Any]) -> str:
     """Read only the selected immutable version. Never expose the internal index in the API."""
-    if row["source"] != "worker" or "_history" not in row["metadata"]:
-        return None
     with open_archive(root, flow_id, row["attempt_id"]) as stream:
-        return display_history(read_record(stream, row["metadata"].pop("_history")))
+        return display_history(read_record(stream, row["metadata"].pop("_history", {})))
 
 
 @contextmanager
