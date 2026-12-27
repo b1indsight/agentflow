@@ -167,7 +167,17 @@ class DispatchQueue:
         assert job.assignment_token is not None
         assert inputs is not None or job.inference is not None
         flow_id = job.flow_id if job.inference is not None else job.required_flow_id
-        self.ensure(flow_id, job.id, job.assignment_token).bind(job, inputs)
+        entry = self._executions.get((job.id, job.assignment_token))
+        if entry is None:
+            # Capacity checks need a fully bound execution before either index changes.
+            entry = Execution(flow_id, job.id, job.assignment_token)
+            entry.bind(job, inputs)
+            self.enqueue(flow_id, entry)
+        elif entry.job is None and job.inference is None:
+            # A workspace stop may have reserved the position during preparation.
+            entry.bind(job, inputs)
+        else:
+            raise ValueError("duplicate execution")
 
     def ensure(self, flow_id: int | None, job_id: int, token: str) -> Execution:
         """Reuse the indexed object and its position, or append an empty entry."""

@@ -1147,6 +1147,9 @@ async def test_state_callbacks_flush_authorize_and_duplicate_execute_skip_settle
         assert decode.call_count == 1
 
         state_cb._jobs[301].request = Mock(job_id=301, assignment_token="tok-301")
+        # Both kinds of job require authorization before they can renew an assignment.
+        assert [beat.job_id for beat in state_cb.heartbeat()] == [300]
+        state_cb._jobs[301].authorized = True
         # The stale reference under 999 must not duplicate the live lease in the combined batch.
         assert [(beat.job_id, beat.assignment_token, beat.connection_epoch) for beat in state_cb.heartbeat()] == [
             (300, "tok-300", "epoch-1"), (301, "tok-301", "epoch-1"),

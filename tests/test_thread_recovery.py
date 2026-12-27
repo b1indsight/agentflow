@@ -256,14 +256,14 @@ async def test_cancel_after_reply_lookup_prevents_any_write(store, service, thre
 
 async def test_commit_failure_keeps_remote_receipts_and_exact_consumption(store, thread_revision, monkeypatch):
     flow, job, github, subject = thread_revision
-    original = JobStore.complete_persisted_result
+    original = JobStore.complete_locked_result
 
-    def fail_commit(self, *args):
-        original(self, *args)
+    def fail_commit(self, *args, **kwargs):
+        assert original(self, *args, **kwargs)
         raise RuntimeError("commit failed")
 
     with monkeypatch.context() as patch:
-        patch.setattr(JobStore, "complete_persisted_result", fail_commit)
+        patch.setattr(JobStore, "complete_locked_result", fail_commit)
         with pytest.raises(RuntimeError, match="commit failed"):
             await subject.results.apply(job.id)
     assert store.jobs.get_job(job.id).result_applied_at is None

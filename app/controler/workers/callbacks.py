@@ -259,7 +259,13 @@ class ServerCallbacks:
         entry = self.dispatch.get(job_id, token)
         return entry is not None and entry.awaiting_start
 
-    async def _begin_stop(self, intent: StopIntent) -> None:
+    async def _begin_stop(self, intent: StopIntent | ClaimIdentity) -> None:
+        if isinstance(intent, ClaimIdentity):
+            active = self.dispatch.active(intent.job_id, intent.assignment_token)
+            if active is not None and active.inference and not active.cancelling:
+                active.cancelling = True
+                await self._send_stop(intent)
+            return
         if self.is_stopping(intent.job_id):
             return
         for entry in self.dispatch.entries(intent.flow_id):
@@ -420,25 +426,24 @@ class ServerCallbacks:
         await self._check_stops()
 
     async def _check_stops(self) -> None:
-        # A standalone task can expire without a durable workspace stop intent.
+        # Collect durable writer stops and expiring ephemeral claims before sending.
+        pending: list[StopIntent | ClaimIdentity] = []
         for entry in self.dispatch.executions(workspace_only=False):
             if not entry.sent or not entry.inference:
                 continue
-            current = entry.job
-            assert current is not None
-            stored = self.jobs.get_job(current.id)
+            stored = self.jobs.get_job(entry.job_id)
             if (stored is None or stored.state is not JobState.RUNNING
-                    or stored.assignment_token != current.assignment_token):
+                    or stored.assignment_token != entry.token):
                 self.routes.forget_reply(entry.call_id)
                 self.dispatch.remove(entry.flow_id, entry)
-            elif not entry.cancelling and self.jobs.inference_needs_cancel(current.id):
-                assert current.assignment_token is not None
-                entry.cancelling = True
-                fence = ClaimIdentity(job_id=current.id, assignment_token=current.assignment_token)
-                await self._send_stop(fence)
-        for stop in self.stops.pending_for_worker(self.worker_id):
-            if not self._awaiting_start(stop.job_id, stop.assignment_token):
-                await self._begin_stop(stop)
+            elif not entry.cancelling and self.jobs.inference_needs_cancel(entry.job_id):
+                pending.append(ClaimIdentity(job_id=entry.job_id, assignment_token=entry.token))
+        pending.extend(
+            stop for stop in self.stops.pending_for_worker(self.worker_id)
+            if not self._awaiting_start(stop.job_id, stop.assignment_token)
+        )
+        for intent in pending:
+            await self._begin_stop(intent)
 
     async def on_session_started(self, item: SessionStarted, message: WorkerMessageUnion) -> None:
         args = item.arguments
@@ -502,16 +507,11 @@ class ServerCallbacks:
     async def on_error(self, error: ValidationErrorResult,
                        message: WorkerMessageUnion | RejectedMessage) -> None:
         if message.connection_epoch == self.epoch:
-            for entry in self.dispatch.executions():
-                job = entry.job
-                if job is None or not entry.awaiting_start:
-                    continue
-                if (
-                    error.reply_to == entry.call_id
-                    and error.method == "worker.execute"
-                ):
-                    await self._execution_rejected(entry, "message payload failed validation")
-                    return
+            if error.method == "worker.execute":
+                for entry in self.dispatch.executions(workspace_only=False):
+                    if (entry.awaiting_start or (entry.sent and entry.inference)) and error.reply_to == entry.call_id:
+                        await self._execution_rejected(entry, "message payload failed validation")
+                        return
             if self.replies.was_rejected(error) or (
                 error.method == "worker.stop"
                 and any(error.reply_to == stop_call_id(stop.fence()) for e in self.dispatch.executions() if (stop := e.stop) is not None)

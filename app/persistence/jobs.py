@@ -449,41 +449,49 @@ class JobStore(Repository):
         self, job_id: int, state: JobState, *, failure: InferenceFailure | None = None,
     ) -> bool:
         """Fence both types of result by the same locked assignment and unapplied inbox."""
-        if state not in (JobState.DONE, JobState.FAILED):
-            raise ValueError("persisted results can only complete terminal jobs")
         with self._db.transaction() as tx:
             jobs = JobStore(tx)
-            locked = jobs._lock_assignment(job_id)
+            locked = jobs.lock_assignment(job_id)
             if locked is None:
                 return False
             job, flow = locked
-            if (job.kind is JobKind.SESSION_ARCHIVE or job.state is not JobState.RUNNING
-                    or job.result_received_at is None or job.result_applied_at is not None):
+            return jobs.complete_locked_result(job, flow, state, failure=failure)
+
+    def complete_locked_result(
+        self, job: Job, flow: Flow | None, state: JobState, *, failure: InferenceFailure | None = None,
+    ) -> bool:
+        """Commit the same locked inbox as the caller's local effects."""
+        if self._db._bound_connection is None:
+            raise ValueError("result completion requires a locked transaction")
+        if state not in (JobState.DONE, JobState.FAILED):
+            raise ValueError("persisted results can only complete terminal jobs")
+        if (job.kind is JobKind.SESSION_ARCHIVE or job.state is not JobState.RUNNING
+                or job.result_received_at is None or job.result_applied_at is not None):
+            return False
+        if not self._db.exists(
+            "SELECT 1 FROM jobs WHERE id=%s AND (" + CURRENT_WORKSPACE_SQL
+            + f" OR ({WRITABLE_JOB_SQL} AND inference IS NULL AND (assigned_worker_id IS NULL OR EXISTS ("
+            " SELECT 1 FROM workers w, execution_stops s WHERE s.job_id=jobs.id"
+            " AND s.assignment_token=jobs.assignment_token AND s.state IN ('stopped','confirmed')"
+            " AND w.worker_id=jobs.assigned_worker_id AND w.workspace=jobs.workspace"
+            " AND w.generation=jobs.generation AND w.current_job_id IS NULL))))",
+            (job.id,),
+        ):
+            return False
+        if job.inference is not None:
+            if job.result_payload is None:
                 return False
-            if not tx.exists(
-                "SELECT 1 FROM jobs WHERE id=%s AND (" + CURRENT_WORKSPACE_SQL
-                + f" OR ({WRITABLE_JOB_SQL} AND inference IS NULL AND (assigned_worker_id IS NULL OR EXISTS ("
-                " SELECT 1 FROM workers w, execution_stops s WHERE s.job_id=jobs.id"
-                " AND s.assignment_token=jobs.assignment_token AND s.state IN ('stopped','confirmed')"
-                " AND w.worker_id=jobs.assigned_worker_id AND w.workspace=jobs.workspace"
-                " AND w.generation=jobs.generation AND w.current_job_id IS NULL))))",
-                (job.id,),
-            ):
-                return False
-            if job.inference is not None:
-                if job.result_payload is None:
-                    return False
-                result = StoredInferenceResult.model_validate(job.result_payload)
-                current_task = job.inference.current_task
-                if (result.job_id != job.id or result.assignment_token != job.assignment_token
-                        or current_task is None or result.reply_to != current_task.request_id
-                        # Same immutable-result hash as record_assignment_result, independent of JSONB key order.
-                        or hashlib.sha256(result.model_dump_json().encode()).hexdigest() != job.result_digest
-                        or (result.output is not None and result.output.adapter_version != job.inference.backend)):
-                    failure = InferenceFailure(code="invalid_response")
-                failure = failure or result.failure
-            jobs.settle_locked(job, failure, state=state, flow=flow)
-            return True
+            result = StoredInferenceResult.model_validate(job.result_payload)
+            current_task = job.inference.current_task
+            if (result.job_id != job.id or result.assignment_token != job.assignment_token
+                    or current_task is None or result.reply_to != current_task.request_id
+                    # Same immutable-result hash as record_assignment_result, independent of JSONB key order.
+                    or hashlib.sha256(result.model_dump_json().encode()).hexdigest() != job.result_digest
+                    or (result.output is not None and result.output.adapter_version != job.inference.backend)):
+                failure = InferenceFailure(code="invalid_response")
+            failure = failure or result.failure
+        self.settle_locked(job, failure, state=state, flow=flow)
+        return True
 
     def record_control_result(self, job: Job, terminal: Failed, reason: str) -> None:
         """Record a control-generated terminal outcome while holding the workflow/job locks."""
@@ -634,7 +642,7 @@ class JobStore(Repository):
             " WHERE id=%s AND inference IS NOT NULL AND state='failed'", (job_id,),
         )
 
-    def _lock_assignment(self, job_id: int) -> tuple[Job, Flow | None] | None:
+    def lock_assignment(self, job_id: int) -> tuple[Job, Flow | None] | None:
         """Use the same worker -> Flow -> job order, with no fabricated generic Flow."""
         job = self.get_job(job_id)
         if job is None:
@@ -703,7 +711,7 @@ class JobStore(Repository):
         """
         with self._db.transaction() as tx:
             inference = JobStore(tx)
-            locked = inference._lock_assignment(job_id)
+            locked = inference.lock_assignment(job_id)
             if locked is None:
                 return False
             job, flow = locked
@@ -735,7 +743,7 @@ class JobStore(Repository):
         disconnected: bool = False, deadline: datetime | None = None,
     ) -> JobState | None:
         """Recover one locked claim. Never overwrite an inbox or free an unconfirmed writer."""
-        if job.result_received_at is not None and job.result_applied_at is None and not job.uses_workspace:
+        if job.result_received_at is not None and job.result_applied_at is None:
             return None
         if job.uses_workspace:
             if disconnected:

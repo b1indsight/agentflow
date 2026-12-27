@@ -406,8 +406,16 @@ class AssignmentStore(Repository):
         )
         return rows, workers
 
-    def lock_candidate(self, worker_id: str, epoch: str, now: datetime, candidate: JobCandidate) -> tuple[Flow, Job, WorkspaceCandidate] | None:
-        """Lock the Flow before the job and verify the slot still matches the queued job."""
+    def lock_candidate(
+        self, worker_id: str, epoch: str, now: datetime, candidate: JobCandidate,
+    ) -> tuple[Flow | None, Job, WorkspaceCandidate | None] | None:
+        """Lock the owning Flow before the job, rechecking any repository binding."""
+        if candidate.workspace is None:
+            flow = self._db.lock_workflow(candidate.flow_id) if candidate.flow_id is not None else None
+            job = self._db.lock_job(candidate.id)
+            if job is None or job.state is not JobState.QUEUED or job.inference is None:
+                return None
+            return flow, job, None
         flow = self._db.one(
             "SELECT * FROM flows WHERE id=%s FOR NO KEY UPDATE SKIP LOCKED",
             (candidate.flow_id,), model=Flow,

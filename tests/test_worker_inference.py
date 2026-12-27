@@ -12,6 +12,7 @@ from app.communication.inprocess import in_process_transport_pair
 from app.contracts.protocol import common, messages
 from app.contracts.protocol.ask import StandaloneResult
 from app.contracts.protocol.execution import ExecuteRequest, ExecuteResult
+from app.controler.workers.dispatch_queue import DispatchQueue
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.ask import AskJobs, JobPending
 from app.controler.workflow.job_scheduling import JobSchedulingService
@@ -46,6 +47,24 @@ def _patch_inference(monkeypatch, worker, fn=None, *, text="Stub answer"):
 def request():
     return inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="Summarize supplied facts")],
                          timeout_seconds=10)
+
+
+def test_enqueuing_ask_enforces_capacity_before_mutating_queue(store):
+    queue = DispatchQueue()
+    first, second = (
+        store.jobs.enqueue_ask(request()).model_copy(update={"assignment_token": token})
+        for token in ("one", "two")
+    )
+    queue.enqueue_job(first, None)
+    entry = required(queue.inference)
+    entry.dispatched()
+    with pytest.raises(ValueError, match="duplicate execution"):
+        queue.enqueue_job(second, None)
+    assert queue.entries(None) == (entry,)
+    assert queue.active(first.id, "one") is entry
+    assert queue.remove(None, entry)
+    queue.enqueue_job(second, None)
+    assert required(queue.inference).job_id == second.id
 
 
 def test_standalone_ask_retains_console_dispatch_counter(store):
@@ -183,8 +202,15 @@ async def test_pending_inference_result_keeps_worker_connected(store, remote_flo
     monkeypatch.setattr(server.results, "apply", defer_once)
     async with connected(server, worker) as (working, serving):
         await wait_signal(deferred, working, serving)
-        assert store.jobs.get_job(infer_job.id).result_received_at is not None
-        assert store.jobs.get_job(infer_job.id).result_applied_at is None
+        pending = required(store.jobs.get_job(infer_job.id))
+        assert pending.result_received_at is not None and pending.result_applied_at is None
+        # An application prepared for another receipt must not settle this claim.
+        with monkeypatch.context() as patch:
+            stale = pending.model_copy(update={"result_digest": "0" * 64})
+            patch.setattr(server.results.jobs, "get_job", lambda _: stale)
+            with pytest.raises(ResultPending, match="changed before commit"):
+                await apply_result(infer_job.id)
+        assert store.jobs.get_job(infer_job.id) == pending
         assert not working.done() and not serving.done()
         await server.results.recover_pending_results()
         assert store.jobs.get_job(infer_job.id).state is JobState.DONE

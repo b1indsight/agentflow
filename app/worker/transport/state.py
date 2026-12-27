@@ -122,6 +122,43 @@ class _Job:
     stop_ack: AcceptStop | None = None
     stop: tuple[StopExecution, asyncio.Task[ExecutionStopped]] | None = None
 
+    def lease(self) -> ClaimIdentity | None:
+        if not self.authorized or self.stop is not None:
+            return None
+        return self.execution.lease() if self.execution is not None else self.request
+
+    def take_terminal(self) -> TerminalPayload | ExecuteResult | None:
+        """Reserve one publication until journal acknowledgement or provider disposal."""
+        if self.result_ack or self.stop is not None:
+            return None
+        if self.execution is not None:
+            if self.execution.lease() is not None:
+                return None
+            return self.execution.result_for_registration()
+        if self.provider is None or not self.provider.done() or self.request is None:
+            return None
+        request = self.request
+        self.request = None  # Reserve publication across concurrent flushes.
+        output = None
+        failure = None
+        try:
+            output = self.provider.result()
+        except asyncio.CancelledError:
+            failure = InferenceFailure(code="cancelled")
+        except InferenceError as error:
+            failure = error.failure
+        except Exception as error:  # noqa: BLE001 — never send provider diagnostics.
+            logger.warning("Ask failed: {}", type(error).__name__)
+            failure = InferenceFailure(code="backend_error")
+        if self.cancelling:
+            failure = InferenceFailure(code="cancelled")
+        return ExecuteResult(
+            **result_header(request.task.input.request_id), method="worker.execute",
+            job_id=request.job_id, assignment_token=request.assignment_token,
+            result=StandaloneResult(output=output) if output is not None and failure is None else None,
+            error=failure,
+        )
+
     def matches(self, error: ValidationErrorResult) -> bool:
         key = error.method, error.reply_to
         return key in (self.started, self.terminal, self.stopped) or any(
@@ -371,52 +408,28 @@ class WorkerStateCallbacks:
                 stopping.stopped = stopped.method, stopped.message_id
                 await self._send_payload(stopped, expected)
         for job_id, job in list(self._jobs.items()):
-            if job.provider is not None and job.provider.done() and job.request is not None:
-                request = job.request
-                job.request = None  # Reserve publication across concurrent flushes.
-                output = None
-                failure = None
-                try:
-                    output = job.provider.result()
-                except asyncio.CancelledError:
-                    failure = InferenceFailure(code="cancelled")
-                except InferenceError as error:
-                    failure = error.failure
-                except Exception as error:  # noqa: BLE001 — never send provider diagnostics.
-                    logger.warning("Ask failed: {}", type(error).__name__)
-                    failure = InferenceFailure(code="backend_error")
-                if job.cancelling:
-                    failure = InferenceFailure(code="cancelled")
-                await self.send_terminal(ExecuteResult(
-                    **result_header(request.task.input.request_id), method="worker.execute",
-                    job_id=job_id, assignment_token=request.assignment_token,
-                    result=StandaloneResult(output=output) if output is not None and failure is None else None,
-                    error=failure,
-                ), None)
-                del self._jobs[job_id]
+            if not job.authorized or job.stop is not None:
                 continue
             execution = job.execution
-            if execution is None or not job.authorized or job.stop is not None:
-                continue
-            current = execution.state.assignment
-            if current is not None and current.job_id != job_id:
-                continue
-            assignment = execution.lease()
-            sid = execution.context.observed_session_id
-            if assignment and assignment.job_id == job_id and sid and not job.session_reported:
-                job.session_reported = True
-                await self._send_payload(SessionStarted(
-                    **call_header(), method="server.session_started",
-                    arguments=SessionIdentity(
-                        job_id=assignment.job_id,
-                        assignment_token=assignment.assignment_token,
-                        session_id=sid,
-                    ),
-                ))
-            if execution.lease() is None and not job.result_ack:
-                terminal = execution.result_for_registration()
-                if terminal is not None and terminal.job_id == job_id:
-                    await self.send_terminal(terminal, execution.context.agent_usage)
+            assignment = job.lease()
+            if execution is not None:
+                current = execution.state.assignment
+                if current is not None and current.job_id != job_id:
+                    continue
+                sid = execution.context.observed_session_id
+                if assignment and assignment.job_id == job_id and sid and not job.session_reported:
+                    job.session_reported = True
+                    await self._send_payload(SessionStarted(
+                        **call_header(), method="server.session_started",
+                        arguments=SessionIdentity(
+                            job_id=assignment.job_id, assignment_token=assignment.assignment_token, session_id=sid,
+                        ),
+                    ))
+            terminal = job.take_terminal()
+            if terminal is not None and terminal.job_id == job_id:
+                await self.send_terminal(terminal, execution.context.agent_usage if execution else None)
+                if execution is None and self._jobs.get(job_id) is job:
+                    del self._jobs[job_id]
 
     def _active_execution_ids(self) -> list[str]:
         observed: list[str] = []
@@ -442,11 +455,7 @@ class WorkerStateCallbacks:
                 if not task.done():
                     yield call.arguments.job_id, call.arguments.assignment_token
         for job_id, job in self._jobs.items():
-            if job.request is not None:
-                yield job_id, job.request.assignment_token
-            if not job.authorized or job.stop is not None or job.execution is None:
-                continue
-            assignment = job.execution.lease()
+            assignment = job.lease()
             if assignment is not None and assignment.job_id == job_id:
                 yield assignment.job_id, assignment.assignment_token
 
@@ -474,40 +483,40 @@ class WorkerStateCallbacks:
                 arguments.task.input, coding_agent=arguments.coding_agent, model=arguments.model, effort=arguments.effort,
             ))
             job.provider.add_done_callback(lambda _: self.runtime.notify())
-            self._observe_execution()
-            return
-        if self._workspace is None or call.message_id != execution_call_id(
-            arguments.job_id, arguments.assignment_token
-        ):
-            raise WorkerProtocolError("assignment has no authorized execution identity")
-        execution, record = self.runtime.receive(arguments)
-        if record.state != "received":
-            if not record.acknowledged:
-                job = self._jobs[arguments.job_id]
-                job.execution = execution
-                job.authorized = True
-                await self.flush_execution()
-            return  # Duplicate delivery never starts a second agent or rewrites the journal.
-        job = self._jobs[arguments.job_id]
-        job.execution = execution
-        assert self._workspace is not None
-        self._workspace.ensure_skills_known()
-        started = Started(
-            **call_header(),
-            method="server.execution_started",
-            arguments=ExecutionIdentity(
-                job_id=arguments.job_id, assignment_token=arguments.assignment_token
-            ),
-        )
-        job.started = started.method, started.message_id
-        try:
-            if not await self._send_payload(started):
-                raise WorkerProtocolError("Started was not written")
-        except BaseException:
-            job.started = None
-            raise
+        else:
+            if self._workspace is None or call.message_id != execution_call_id(
+                arguments.job_id, arguments.assignment_token
+            ):
+                raise WorkerProtocolError("assignment has no authorized execution identity")
+            execution, record = self.runtime.receive(arguments)
+            if record.state != "received":
+                if not record.acknowledged:
+                    job = self._jobs[arguments.job_id]
+                    job.execution = execution
+                    job.authorized = True
+                    await self.flush_execution()
+                return  # Duplicate delivery never starts a second agent or rewrites the journal.
+            job = self._jobs[arguments.job_id]
+            job.execution = execution
+            assert self._workspace is not None
+            self._workspace.ensure_skills_known()
+            started = Started(
+                **call_header(),
+                method="server.execution_started",
+                arguments=ExecutionIdentity(
+                    job_id=arguments.job_id, assignment_token=arguments.assignment_token
+                ),
+            )
+            job.started = started.method, started.message_id
+            try:
+                if not await self._send_payload(started):
+                    raise WorkerProtocolError("Started was not written")
+            except BaseException:
+                job.started = None
+                raise
         job.authorized = True
-        execution.start()
+        if job.execution is not None:
+            job.execution.start()
         self._observe_execution()
 
     async def on_reject(self, call: RecoveryRejected, message: ServerMessageUnion) -> None:

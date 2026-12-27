@@ -11,7 +11,7 @@ from app.domain.inference_policy import (
     plan_inference_attempt,
     resolve_inference_backend,
 )
-from app.domain.models import Flow, Job, JobState, WorkerRecord
+from app.domain.models import Flow, Job, WorkerRecord
 from app.domain.scheduling.policy import evaluate
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database, required
@@ -58,11 +58,14 @@ class JobSchedulingService:
                 if status.permits(worker_id)
             } if unbound else set()
             for candidate in candidates:
-                if candidate.workspace is None:
-                    flow = tx.lock_workflow(candidate.flow_id) if candidate.flow_id is not None else None
-                    job = tx.lock_job(candidate.id)
-                    if job is None or job.state is not JobState.QUEUED:
-                        continue
+                if (candidate.workspace is not None and candidate.bound_flow is None
+                        and candidate.flow_id not in eligible):
+                    continue
+                locked = assignments.lock_candidate(worker_id, connection_epoch, now, candidate)
+                if locked is None:
+                    continue
+                flow, job, row = locked
+                if row is None:
                     selection = self._match_capability(
                         tx, job, flow, workers, worker_id, connection_epoch, blocked_flows or frozenset(),
                     )
@@ -70,12 +73,7 @@ class JobSchedulingService:
                         continue
                     job, workspace, generation = selection.job, selection.workspace, selection.generation
                 else:
-                    if candidate.bound_flow is None and candidate.flow_id not in eligible:
-                        continue
-                    locked = assignments.lock_candidate(worker_id, connection_epoch, now, candidate)
-                    if locked is None:
-                        continue
-                    flow, job, row = locked
+                    assert flow is not None
                     if row.bound_flow is None:
                         status = evaluate(assignments.scheduling_snapshot([flow.id])).get(flow.id)
                         if (
@@ -99,16 +97,16 @@ class JobSchedulingService:
         connection_epoch: str, blocked_flows: AbstractSet[tuple[str, str, int]],
     ) -> Placement | None:
         """Match a frozen Ask to a backend without reserving a repository."""
-        inference = JobStore(tx)
+        jobs = JobStore(tx)
         attempts = AttemptStore(tx)
-        if inference.cancel_locked_inference(job, flow=flow) is not None:
+        if jobs.cancel_locked_inference(job, flow=flow) is not None:
             return None
         call = required(job.inference)
         attempt = plan_inference_attempt(call, request_id=uuid4().hex, now=tx.now())
         if attempt is None:
             return None
         if isinstance(attempt, InferenceFailure):
-            inference.settle_locked(job, attempt, flow=flow)
+            jobs.settle_locked(job, attempt, flow=flow)
             return None
         source_attempt = (
             attempts.get_attempt(job.attempt_id) if job.attempt_id is not None else None
