@@ -25,7 +25,7 @@ from app.github import GitHubApp
 from app.persistence.activity import AgentInputStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
-from app.persistence.jobs import JobStore
+from app.persistence.jobs import JobStore, WorkspaceAsk
 
 
 class AttemptService:
@@ -106,17 +106,14 @@ class AttemptService:
                 images=inputs.images_for(flow.id, task_content), need_naming=need_naming,
             ),
         )
-        details: dict[str, object] = {"ask": task.model_dump(mode="json")}
+        details: dict[str, object] = {}
         if initial.payload and "turn" in initial.payload:
             details["turn"] = initial.payload["turn"]
         if issue_content is not None:
             details["issue_content"] = issue_content
-        ask = self._jobs.enqueue_job(
-            flow, JobKind.ASK, details, source_job_id=initial.id, source_key="ask",
+        return self._jobs.enqueue_ask(
+            WorkspaceAsk(flow, task, details, initial.id, "ask"), flow_id=flow.id,
         )
-        if need_naming:
-            self._flows.set_title_job(flow.id, ask.id)
-        return ask
 
     def retry_ask(
         self, flow: Flow, failed_ask: Job, *, rejected_branch: str | None = None,
@@ -136,7 +133,7 @@ class AttemptService:
         if rejected_branch is not None:
             unavailable = list(dict.fromkeys([*task.input.unavailable_branches, rejected_branch]))[-32:]
             task = task.model_copy(update={"input": task.input.model_copy(update={"unavailable_branches": unavailable})})
-        details: dict[str, object] = {"ask": task.model_dump(mode="json")}
+        details: dict[str, object] = {}
         if branch_conflict_retries:
             details["branch_conflict_retries"] = branch_conflict_retries
         if failed_ask.payload and "turn" in failed_ask.payload:
@@ -144,12 +141,9 @@ class AttemptService:
         saved_issue = (failed_ask.payload or {}).get("issue_content")
         if isinstance(saved_issue, str):
             details["issue_content"] = saved_issue
-        retry = self._jobs.enqueue_job(
-            flow, JobKind.ASK, details, source_job_id=source_job_id, source_key=source_key,
+        return self._jobs.enqueue_ask(
+            WorkspaceAsk(flow, task, details, source_job_id, source_key), flow_id=flow.id,
         )
-        if task.input.need_naming:
-            self._flows.set_title_job(flow.id, retry.id)
-        return retry
 
     def load_ask_task(self, job: Job, flow: Flow) -> AskTask:
         """Load the queued Ask task and verify its identity against the assigned workspace."""

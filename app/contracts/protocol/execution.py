@@ -12,15 +12,15 @@ from pydantic import Discriminator, Field, Tag, model_validator
 from app.contracts.conversation import CODEX_THREAD_ID
 from app.contracts.input_images import InputImage
 from app.contracts.protocol.ask import (
-    InferenceArguments,
-    InferenceDispatch,
-    InferenceReceipt,
-    InferenceStop,
+    JobArguments,
     Receipt,
+    StandaloneArguments,
+    StandaloneResult,
     StoredInferenceResult,
     Task,
 )
 from app.contracts.protocol.common import (
+    ClaimIdentity,
     ExecutionIdentity,
     MessageId,
     ProtocolModel,
@@ -35,6 +35,7 @@ from app.contracts.protocol.common import (
 )
 from app.contracts.turn import NotificationBatch, TurnContext
 from app.domain.delivery_models import DeliveryReceipt
+from app.domain.inference_models import InferenceFailure, InferenceTask
 from app.domain.jobs import CodingPurpose
 from app.domain.models import (
     CodingBackend,
@@ -264,14 +265,11 @@ def matches_terminal_digest(message: TerminalPayload | Mapping[str, object], sto
     return terminal_digest(message) == stored
 
 
-class AssignmentArguments(ExecutionIdentity):
+class AssignmentArguments(JobArguments[ExecutionTask]):
     flow_id: int
     workspace: str = Field(pattern=r"^[0-9a-f]{32}$")
     generation: int = Field(strict=True, gt=0)
-    task: ExecutionTask
     secret: WirePushCapability | None = None
-    model: str | None = None
-    effort: str | None = None
 
     @property
     def binding(self) -> WorkspaceBinding:
@@ -309,11 +307,11 @@ class ExecuteRequest(ToolCall):
     """Wire call to execute a claimed Job."""
 
     method: Literal["worker.execute"]
-    arguments: AssignmentArguments | InferenceArguments
+    arguments: AssignmentArguments | StandaloneArguments
 
     @model_validator(mode="after")
     def _request_identity(self) -> Self:
-        if isinstance(self.arguments, InferenceArguments) and self.message_id != self.arguments.task.input.request_id:
+        if isinstance(self.arguments, StandaloneArguments) and self.message_id != self.arguments.task.input.request_id:
             raise ValueError("inference request identity mismatch")
         return self
 
@@ -333,8 +331,8 @@ class ExecuteRequest(ToolCall):
                 raise ValueError("standalone Ask requires only its authorized frozen task")
             return cls(
                 **call_header(frozen.request_id), method="worker.execute",
-                arguments=InferenceArguments(
-                    job_id=job.id, assignment_token=token, task=InferenceDispatch(input=frozen),
+                arguments=StandaloneArguments(
+                    job_id=job.id, assignment_token=token, task=Task[InferenceTask](input=frozen),
                     coding_agent=job.inference.coding_agent, model=model, effort=effort,
                 ),
             )
@@ -350,7 +348,7 @@ class ExecuteRequest(ToolCall):
 
 class StopExecution(ToolCall):
     method: Literal["worker.stop"]
-    arguments: StopFence | InferenceStop
+    arguments: StopFence | ClaimIdentity
 
 
 class RecoveryRejected(ToolCall):
@@ -417,31 +415,36 @@ class ExecuteResult(ToolResult):
     assignment_token: str = Field(strict=True, min_length=1)
     # Display-only metadata stays outside terminal() and its durable digest.
     agent_usage: AgentUsage | None = Field(default=None, exclude_if=lambda v: v is None)
-    result: ExecutionResult | InferenceReceipt | None = None
-    error: str | None = None
+    result: ExecutionResult | StandaloneResult | None = None
+    error: str | InferenceFailure | None = None
+
+    @property
+    def standalone(self) -> bool:
+        return isinstance(self.result, StandaloneResult) or isinstance(self.error, InferenceFailure)
 
     @model_validator(mode="after")
     def _receipt(self) -> Self:
-        if isinstance(self.result, InferenceReceipt) and self.agent_usage is not None:
+        if self.standalone and self.agent_usage is not None:
             raise ValueError("inference has no workspace usage")
         return self
 
     def execution(self) -> tuple[int, str] | None:
-        if isinstance(self.result, InferenceReceipt):
+        if self.standalone:
             return None  # Connection-local receipts have no workspace replay authority.
         return self.job_id, self.assignment_token
 
     def stored(self) -> StoredInferenceResult:
-        if not isinstance(self.result, InferenceReceipt):
+        if not self.standalone:
             raise TypeError("expected inference receipt")
         return StoredInferenceResult(
             **self.model_dump(exclude={"result", "error", "agent_usage"}),
-            output=self.result.output, failure=self.result.failure,
+            output=self.result.output if isinstance(self.result, StandaloneResult) else None,
+            failure=self.error if isinstance(self.error, InferenceFailure) else None,
         )
 
     def terminal(self) -> TerminalPayload:
         """Project only durable fields; message and invocation metadata never enter the journal."""
-        if isinstance(self.result, InferenceReceipt):
+        if isinstance(self.result, StandaloneResult) or isinstance(self.error, InferenceFailure):
             raise TypeError("inference has no workspace terminal")
         if self.result is not None:
             return Succeeded(
@@ -485,9 +488,9 @@ def accept_result_id(result_id: MessageId) -> MessageId:
     return _stable_id(["server.accept_result", result_id])
 
 
-def stop_call_id(fence: StopFence | InferenceStop) -> MessageId:
+def stop_call_id(fence: StopFence | ClaimIdentity) -> MessageId:
     """C: the same stop invocation across reconnects."""
-    if isinstance(fence, InferenceStop):
+    if isinstance(fence, ClaimIdentity):
         return _stable_id(["stop_inference", fence.job_id, fence.assignment_token])
     return _stable_id(
         ["stop_execution", fence.request_id, fence.flow_id, fence.job_id, fence.assignment_token]

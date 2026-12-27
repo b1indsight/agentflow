@@ -195,7 +195,7 @@ def test_delayed_inference_notice_uses_frozen_job_and_batch_identity(store, serv
     ingest(store, review_flow, feedback(clock))
     batch, = claim(store, clock)
     task = InferenceTask(messages=[InferenceMessage(role="user", content="Review feedback")])
-    job = store.inference.enqueue_inference(task, flow_id=review_flow.id, batch_id=batch.id)
+    job = store.jobs.enqueue_ask(task, flow_id=review_flow.id, batch_id=batch.id)
     resumed = service.resume(archive(store, review_flow), expected_attempt_id=review_flow.required_attempt_id)
     assert resumed.current_attempt_id != review_flow.current_attempt_id
     summary = InferenceSummary(

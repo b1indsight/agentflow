@@ -12,7 +12,7 @@ from app.contracts.protocol.common import result_header
 from app.contracts.protocol.execution import ExecutionStopped
 from app.controler.http.api import create_app
 from app.controler.review.judge import ReviewJudge
-from app.controler.workflow.inference import InferencePending, JobInference
+from app.controler.workflow.ask import AskJobs, JobPending
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain import models
 from app.domain.inference_models import InferenceCapability, InferenceFailure, InferenceOutput
@@ -122,7 +122,7 @@ async def test_slow_judge_keeps_settle_available_without_a_second_execution(tria
 
 
 async def finish_inference(store, subject, reply: str | InferenceFailure):
-    job = JobSchedulingService(store.database).assign_job("plain", "token", "epoch", slot="infer")
+    job = JobSchedulingService(store.database).assign_job("plain", "token", "epoch", execute=False, blocked_flows=frozenset())
     assert job and job.assignment_token and job.inference and job.inference.current_task
     authorized = store.assignments.authorize_dispatch(job.id, "plain", "token", "epoch")
     assert authorized and authorized.inference
@@ -151,13 +151,13 @@ async def test_review_recomputes_after_pr_push_without_replaying_old_answer(
     github.threads = feedback_threads(batch.feedback)
     runtime = server_runtime(github=github, clock=lambda: clock.now)
     subject = runtime.coordinator
-    judge = ReviewJudge(JobInference(
+    judge = ReviewJudge(AskJobs(
         runtime.database, flow_id=review_flow.id, batch_id=batch.id,
     ))
     register_worker(store, "plain", epoch="epoch")
     store.workers.worker_ready("plain", "epoch", InferenceCapability(adapter_version="codex/v1"))
 
-    with pytest.raises(InferencePending) as first:
+    with pytest.raises(JobPending) as first:
         await subject.triage(batch, judge)
     old_context = store.reviews.get_batch(batch.id).context
     await finish_inference(store, subject, '{"verdict":"answer","instruction":"Explain old snapshot"}')
@@ -166,7 +166,7 @@ async def test_review_recomputes_after_pr_push_without_replaying_old_answer(
     assert store.reviews.get_batch(batch.id).context is None
     assert github.comments == []
 
-    with pytest.raises(InferencePending) as replacement:
+    with pytest.raises(JobPending) as replacement:
         await subject.triage(store.reviews.get_batch(batch.id), judge)
     assert replacement.value.job_id != first.value.job_id
     fresh = store.reviews.get_batch(batch.id)

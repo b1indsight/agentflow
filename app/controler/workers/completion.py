@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pluggy import PluginManager
 
 from app.communication.server_protocol import ProtocolViolation
-from app.contracts.protocol.ask import InferenceReceipt, StoredInferenceResult
+from app.contracts.protocol.ask import StoredInferenceResult
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.execution import (
     AcceptResultRequest,
@@ -89,12 +89,11 @@ class WorkerCompletion:
         if heartbeat and entry.awaiting_start:
             raise ProtocolViolation("assignment must be acknowledged with Started")
 
-    def inference_owner(self, item: ExecuteResult) -> Execution | None:
+    def result_owner(self, item: ExecuteResult) -> Execution | None:
         entry = self.dispatch.active(item.job_id, item.assignment_token)
-        if entry is None or entry.job is None or entry.job.inference is None:
+        if entry is None or entry.inference != item.standalone or entry.call_id != item.reply_to:
             return None
-        task = entry.job.inference.current_task
-        return entry if task is not None and task.request_id == item.reply_to else None
+        return entry
 
     def _workspace_result(self, item: ExecuteResult) -> tuple[Job, TerminalPayload]:
         """Validate workspace-specific terminal identity and durable replay."""
@@ -115,7 +114,7 @@ class WorkerCompletion:
             or job.assignment_token != item.assignment_token
             or (
                 not stopping
-                and not self.matches_current(job.id, item.assignment_token)
+                and self.result_owner(item) is None
                 and job.result_payload is None
             )
         ):
@@ -126,8 +125,8 @@ class WorkerCompletion:
         """Persist before applying effects. Only inference ends without an acceptance handshake."""
         terminal: TerminalPayload | StoredInferenceResult
         owner = None
-        if isinstance(item.result, InferenceReceipt):
-            owner = self.inference_owner(item)
+        if item.standalone:
+            owner = self.result_owner(item)
             if owner is None or owner.job is None:
                 return False
             job, terminal = owner.job, item.stored()
@@ -138,10 +137,10 @@ class WorkerCompletion:
             job.id, self.worker_id, item.assignment_token, self.epoch, terminal,
         )
         if receipt in {"conflict", "rejected"}:
-            if owner is not None:
+            if item.standalone:
                 return False  # A stale inference reply cannot release the current slot.
             raise ProtocolViolation("result conflicts with persisted assignment facts")
-        if owner is None:
+        if not item.standalone:
             self.recovery.update(RecoveryUpdate(self.epoch, job.id, item.assignment_token, "result_received"))
             if (receipt != "applied" and job.kind is JobKind.CODING
                     and item.agent_usage and job.result_digest is None):
@@ -152,11 +151,12 @@ class WorkerCompletion:
             try:
                 await self.results.apply(job.id)
             except ResultPending:
-                if owner is None:
+                if not item.standalone:
                     raise
                 # The recovery sweep retries the persisted inference result.
-        if owner is not None:
-            self.dispatch.remove(owner.flow_id, owner)
+        if item.standalone:
+            assert owner is not None
+            self.release_execution(owner)
         return True
 
     def _validate_result_call(self, call: AcceptResultRequest) -> Job:
@@ -274,13 +274,13 @@ class WorkerCompletion:
 
     def release_execution(self, entry: Execution) -> tuple[str, ...]:
         """Release a committed rejection or acknowledged result, preserving a concurrent stop."""
-        if self.dispatch.get(entry.job_id, entry.token) is not entry or entry.inputs is not None:
+        if self.dispatch.active(entry.job_id, entry.token) is not entry or entry.inputs is not None:
             return ()
         if entry.stop is None:
             self.dispatch.remove(entry.flow_id, entry)
         else:
             entry.release_job()
-        return (execution_call_id(entry.job_id, entry.token),)
+        return (entry.call_id,)
 
     def _finish_stop(self, stop: StopIntent) -> tuple[str, ...]:
         job_id, token = stop.job_id, stop.assignment_token

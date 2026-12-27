@@ -578,7 +578,7 @@ async def test_flow_stream_replays_committed_job_ends_after_last_event_id(stream
     assert await streaming_console.results.apply(first.id) is JobState.FAILED
     enqueue_job(store, flow.id, JobKind.INITIAL)
     enqueue_job(store, flow.id, JobKind.CODING)
-    store.inference.enqueue_inference(InferenceTask(messages=[InferenceMessage(role="user", content="name")]),
+    store.jobs.enqueue_ask(InferenceTask(messages=[InferenceMessage(role="user", content="name")]),
                                       flow_id=flow.id)
     await asyncio.to_thread(streaming_console.service.cancel, flow)
     async with asyncio.timeout(5), stream(start) as replay, stream(last_id) as resumed:

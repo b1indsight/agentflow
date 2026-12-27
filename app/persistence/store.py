@@ -14,7 +14,6 @@ from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database, Row
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.github_sync import ReconcileStore
-from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
 from app.persistence.projects import ProjectStore
 from app.persistence.results import ResultStore, ToolCallStore
@@ -51,7 +50,6 @@ class Store:
         self.jobs = JobStore(db)
         self.workers = WorkerStore(db)
         self.assignments = AssignmentStore(db)
-        self.inference = InferenceStore(db)
         self.stops = StopStore(db)
         self.results = ResultStore(db)
         self.reviews = ReviewStore(db)

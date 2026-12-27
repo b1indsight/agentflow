@@ -9,7 +9,7 @@ import pytest
 
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import tools
-from app.contracts.protocol.ask import InferenceArguments, InferenceDispatch
+from app.contracts.protocol.ask import StandaloneArguments, Task
 from app.contracts.protocol.common import ExecutionIdentity, StopFence, call_header, result_header
 from app.contracts.protocol.execution import ExecuteRequest, ExecuteResult, Failed
 from app.contracts.protocol.messages import Register, parse_worker_message
@@ -311,14 +311,14 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
                                  max_output_bytes=64, timeout_seconds=5)
             call = ExecuteRequest(
                 **call_header(task.request_id), method="worker.execute",
-                arguments=InferenceArguments(
-                    job_id=job_id, assignment_token="token", task=InferenceDispatch(input=task), model=model, effort=effort,
+                arguments=StandaloneArguments(
+                    job_id=job_id, assignment_token="token", task=Task[InferenceTask](input=task), model=model, effort=effort,
                 ),
             )
             await conn.incoming.put(server_message(call).model_dump_json())
             _, reply = await _next_payload(conn, ExecuteResult)
             assert reply.reply_to == call.message_id and reply.assignment_token == "token"
-            assert reply.result.kind == "inference"
+            assert reply.result.kind == "ask"
             output = reply.result.output
             assert output.adapter_version == f"{backend}/v1"
             assert output.model == (model or "observed-model")
@@ -356,8 +356,8 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
         task = InferenceTask(messages=[InferenceMessage(role="user", content="Name this task")])
         call = ExecuteRequest(
             **call_header(task.request_id), method="worker.execute",
-            arguments=InferenceArguments(
-                job_id=2, assignment_token="token-2", task=InferenceDispatch(input=task),
+            arguments=StandaloneArguments(
+                job_id=2, assignment_token="token-2", task=Task[InferenceTask](input=task),
                 coding_agent="codex", model="gpt-6-luna", effort="low",
             ),
         )
@@ -371,13 +371,13 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
         unauthorized_task = InferenceTask(messages=[InferenceMessage(role="user", content="Denied")])
         denied = ExecuteRequest(
             **call_header(unauthorized_task.request_id), method="worker.execute",
-            arguments=InferenceArguments(
-                job_id=3, assignment_token="token-3", task=InferenceDispatch(input=unauthorized_task), coding_agent="amp",
+            arguments=StandaloneArguments(
+                job_id=3, assignment_token="token-3", task=Task[InferenceTask](input=unauthorized_task), coding_agent="amp",
             ),
         )
         await conn.incoming.put(server_message(denied).model_dump_json())
         _, result = await _next_payload(conn, ExecuteResult)
-        assert result.result.failure is not None and result.result.failure.code == "configuration"
+        assert result.error is not None and result.error.code == "configuration"
         assert seen == [("codex", "gpt-6-luna", "low")]
 
 
@@ -388,7 +388,7 @@ async def test_disabled_execution_blocks_inference_even_with_legacy_isolation(tm
     assert not hasattr(runtime.settings, "execution_isolation")
     assert runtime.inference_capability() is None
     with pytest.raises(InferenceError) as rejected:
-        await runtime.infer(InferenceTask(messages=[InferenceMessage(role="user", content="Answer")]))
+        await runtime.asks.ask(InferenceTask(messages=[InferenceMessage(role="user", content="Answer")]))
     assert rejected.value.failure.code == "configuration"
 
 
@@ -411,7 +411,7 @@ async def test_runtime_translates_agent_failures_to_external_inference_errors(
 
     monkeypatch.setattr(runtime._agents["codex"], "_run", run)
     with pytest.raises(InferenceError) as failed:
-        await runtime.infer(InferenceTask(messages=[InferenceMessage(role="user", content="Answer")]))
+        await runtime.asks.ask(InferenceTask(messages=[InferenceMessage(role="user", content="Answer")]))
     assert failed.value.failure.code == expected
     assert failed.value.backend == "codex/v1"
     assert "private" not in str(failed.value)

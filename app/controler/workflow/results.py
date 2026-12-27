@@ -65,7 +65,6 @@ from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
-from app.persistence.inference import InferenceStore
 from app.persistence.job_activity import job_key
 from app.persistence.jobs import JobStore
 from app.persistence.notifications import NotificationStore
@@ -171,8 +170,6 @@ class ResultApplication:
             if (job and job.kind in {JobKind.INITIAL, JobKind.ASK}
                     and job.verify_next_at is not None and self.database.now() < job.verify_next_at):
                 raise ResultPending(job.verify_last_error or "GitHub read deferred")
-            if job is not None and job.inference is not None:
-                return await self._apply_inference(job)
             return await self._apply(job_id)
 
     def _defer_read(self, job: Job, failure: PreparationReadFailure, *, prepared: bool = False) -> bool:
@@ -181,8 +178,8 @@ class ResultApplication:
         deadline = job.result_received_at + timedelta(seconds=self.settings.prepare_retry_window_seconds)
         return self.result_store.defer_verification(job, failure.error, deadline=deadline, prepared=prepared)
 
-    async def _apply_inference(self, job: Job) -> JobState:
-        """Validate saved inference results and commit their terminal state."""
+    @staticmethod
+    def _validate_answer(job: Job) -> InferenceFailure | None:
         inference = job.inference
         if inference is None or inference.current_task is None or job.result_payload is None:
             raise ValueError("inference application requires a persisted assignment and result")
@@ -197,13 +194,7 @@ class ResultApplication:
             failure = error.failure
         except ValueError:
             failure = InferenceFailure(code="invalid_response")
-        with self.database.transaction() as tx:
-            applied = InferenceStore(tx).complete_inference_result(job.id, failure=failure)
-            current = JobStore(tx).get_job(job.id)
-            assert current is not None
-        if applied and current.state in (JobState.DONE, JobState.FAILED):
-            emit_hook(self.plugins, "on_job_finished", job=current, state=current.state, flow=None)
-        return current.state
+        return failure
 
     async def recover_pending_results(self, *, concurrency: int = 4, batch_size: int = 64) -> None:
         """Advance bounded pages past uncertain results, with a fixed ceiling and worker pool."""
@@ -233,6 +224,18 @@ class ResultApplication:
         job = self.jobs.get_job(job_id)
         if job is None:
             raise ValueError(f"job {job_id} disappeared")
+        if job.inference is not None:
+            answer_failure = self._validate_answer(job)
+            with self.database.transaction() as tx:
+                jobs = JobStore(tx)
+                applied = jobs.complete_persisted_result(
+                    job_id, JobState.FAILED if answer_failure else JobState.DONE, failure=answer_failure,
+                )
+                saved = jobs.get_job(job_id)
+                assert saved is not None
+            if applied:
+                self._finished(saved, saved.state, None)
+            return saved.state
         revision_error = await verify_revision_result(
             job, github=self.github, database=self.database,
         )
@@ -437,10 +440,14 @@ class ResultApplication:
                 # must confirm stop/reclamation before releasing the binding.
                 flows_tx.try_archive(flow.id)
             flow = flows_tx.get_flow(flow.id) or flow
-        emit_hook(self.plugins, "on_job_finished", job=current, state=state, flow=flow)
+        self._finished(current, state, flow)
         if not retired:
             self._after_commit(flow, current, plan, state)
         return state
+
+    def _finished(self, job: Job, state: JobState, flow: Flow | None) -> None:
+        if state in (JobState.DONE, JobState.FAILED):
+            emit_hook(self.plugins, "on_job_finished", job=job, state=state, flow=flow)
 
     async def _review_destination(self, job: Job, plan: ResultPlan) -> merges.Destination | None:
         # Cancellation may have skipped PR creation while effects ran. Retired results

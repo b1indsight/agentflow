@@ -31,8 +31,6 @@ from app.domain.inference_models import (
     InferenceCapability,
     InferenceError,
     InferenceFailure,
-    InferenceOutput,
-    InferenceTask,
 )
 from app.domain.models import CODING_BACKENDS, CodingBackend, PushCapability
 from app.worker.agents.agy import AgyAgent
@@ -45,7 +43,7 @@ from app.worker.agents.model_catalog import CatalogUnavailable
 from app.worker.async_utils import shield_join
 from app.worker.config import WorkerSettings
 from app.worker.errors import VcsVerificationError, WorkerProtocolError, WorkerStartupError
-from app.worker.execution.ask import AskExecutionError, run_ask
+from app.worker.execution.ask import AskRunner
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.health import HealthFile
@@ -60,7 +58,6 @@ from app.worker.transport.client import (
     WebSocketTransport,  # noqa: F401 -- compatibility re-export
     WorkerTransportClient,
 )
-from app.worker.transport.inference import WorkerInferenceCallbacks
 from app.worker.transport.state import WorkerStateCallbacks
 from app.worker.transport.workspace import WorkerWorkspaceCallbacks
 from app.worker.workspace.credentials import environment_scope
@@ -149,6 +146,7 @@ class WorkerRuntime:
 
     def __init__(self, settings: WorkerSettings, *, agent: CodingAgent | None = None) -> None:
         self.settings = settings
+        self.asks = AskRunner(self._ask_context)
         self._custom_agent = agent is not None
         if agent is not None:
             if agent.trusted_host and not settings.trusted_host_execution:
@@ -279,10 +277,6 @@ class WorkerRuntime:
         cleanup: AsyncExitStack,
     ) -> list[SessionCallbacks[ServerMessageUnion]]:
         connection = self.transport.connection
-        inference = WorkerInferenceCallbacks(
-            session=session, inference=self,
-            send_result=lambda result: state.send_terminal(result, None),
-        )
         workspace = (
             WorkerWorkspaceCallbacks(
                 session=session,
@@ -300,7 +294,6 @@ class WorkerRuntime:
             runtime=self,
             connection=connection,
             inference=self.inference_capability(),
-            inference_callbacks=inference,
             workspace=workspace,
         )
         callbacks: list[SessionCallbacks[ServerMessageUnion]] = [state]
@@ -311,7 +304,6 @@ class WorkerRuntime:
             callbacks.extend((workspace, business))
             cleanup.push_async_callback(business.aclose)
             cleanup.push_async_callback(workspace.aclose)
-        cleanup.push_async_callback(inference.aclose)
         cleanup.push_async_callback(state.aclose)
         return callbacks
 
@@ -379,7 +371,7 @@ class WorkerRuntime:
         return WorkerExecutor(
             self.coding_agent, workspaces=self.workspaces, skills=self.skills,
             allowed_agents={name: self._agents[name] for name in self.settings.allowed_coding_agents},
-            renew=self._renew_push_credential,
+            renew=self._renew_push_credential, asks=self.asks,
         )
 
     def _create_execution(self, flow_id: int) -> WorkerExecution:
@@ -499,11 +491,8 @@ class WorkerRuntime:
             return None
         return InferenceCapability(adapter_version=self.coding_agent.adapter_version)
 
-    async def infer(
-        self, task: InferenceTask, *, coding_agent: CodingBackend | None = None,
-        model: str | None = None, effort: str | None = None,
-    ) -> InferenceOutput:
-        """Adapt the external inference contract to the authorized coding agent's start API."""
+    def _ask_context(self, cleanup: ExitStack, coding_agent: CodingBackend | None) -> tuple[CodingAgent, Path]:
+        """Authorize a repository-free backend and allocate its directory for this invocation."""
         if coding_agent is None or coding_agent == self.registered_coding_agent:
             agent = self.coding_agent
         else:
@@ -515,17 +504,9 @@ class WorkerRuntime:
         if self.inference_capability() is None or agent.trusted_host is False:
             raise InferenceError(InferenceFailure(code="configuration"), backend=adapter_version)
         validate_worker_environment(self.settings)  # Library callers need not have entered run().
-        with ExitStack() as cleanup:
-            cwd = (self.workspaces.inference_path if self.settings.execute else
-                   Path(cleanup.enter_context(TemporaryDirectory(prefix="agentflow-infer-"))))
-            try:
-                return await run_ask(agent, task, cwd, model=model, effort=effort)
-            except AskExecutionError as exc:
-                run = exc.run
-                raise InferenceError(InferenceFailure(
-                    code="execution_timeout" if run.failure_kind == "timeout" else run.failure_kind or "backend_error",
-                    retry_after_seconds=run.retry_after_seconds,
-                ), backend=adapter_version) from None
+        cwd = (self.workspaces.inference_path if self.settings.execute else
+               Path(cleanup.enter_context(TemporaryDirectory(prefix="agentflow-infer-"))))
+        return agent, cwd
 
     async def register_file(
         self, source: Path | str, backend: str | None = None, *, session_id: str | None = None,

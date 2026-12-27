@@ -11,7 +11,7 @@ from app.contracts.protocol.execution import PreparationInput, PreparationOutput
 from app.domain.ask import AskMessage
 from app.domain.inference_models import InferenceTask
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
-from app.worker.execution.ask import run_ask
+from app.worker.execution.ask import AskRunner
 from app.worker.execution.preparation import apply_preparation, preparation_request
 from app.worker.workspace.skill import SkillMetadata, WorkspaceSkills
 from app.worker.workspace.vcs import VcsVerificationError
@@ -41,7 +41,7 @@ async def test_workspace_ask_keeps_schema_outside_checkout_and_cleans_up(tmp_pat
     agent = AsyncMock()
     agent.adapter_version = "test/v1"
     agent.start.side_effect = start
-    call = run_ask(agent, request, tmp_path, model="utility", effort="low", skill_dirs=skills)
+    call = AskRunner().ask(request, agent=agent, cwd=tmp_path, model="utility", effort="low", skill_dirs=skills)
     if cancel:
         with pytest.raises(asyncio.CancelledError):
             await call
@@ -58,7 +58,7 @@ async def test_single_message_inference_keeps_role_and_has_no_workspace_context(
     agent = AsyncMock()
     agent.adapter_version = "test/v1"
     agent.start.return_value = CodingExecutionResult(None, "answer", 0)
-    output = await run_ask(agent, request, tmp_path, model=None, effort=None)
+    output = await AskRunner(lambda *_: (agent, tmp_path)).ask(request, model=None, effort=None)
     output.validate_for(request)
     agent.start.assert_awaited_once_with(
         request.messages, tmp_path, context=None, output_schema=None, model=None, effort=None,

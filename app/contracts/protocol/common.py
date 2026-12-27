@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, model_valida
 
 from app.domain.models import PushCapability
 
-ProtocolVersion = Literal[72]
+ProtocolVersion = Literal[73]
 PROTOCOL_VERSION: ProtocolVersion = get_args(ProtocolVersion)[0]
 
 
@@ -47,6 +47,11 @@ class ExecutionIdentity(ProtocolModel):
 
     job_id: int
     assignment_token: str
+
+
+class ClaimIdentity(ExecutionIdentity):
+    job_id: int = Field(strict=True, gt=0)
+    assignment_token: str = Field(strict=True, min_length=1)
 
 
 class StopFence(ProtocolModel):

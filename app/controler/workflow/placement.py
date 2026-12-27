@@ -8,7 +8,7 @@ from pydantic import ValidationError
 
 from app.controler.config import ServerSettings
 from app.controler.tasks import database_work, drain_bounded, periodic
-from app.controler.workflow.inference import InferencePending, JobInference
+from app.controler.workflow.ask import AskJobs, JobPending
 from app.controler.workflow.preparation import (
     AttemptTaskUnavailable,
     PreparationReadFailure,
@@ -106,14 +106,14 @@ class PlacementService:
                 timeout_seconds=30,
                 max_output_bytes=4096,
             )
-            output = await JobInference(self.database, flow_id=flow_id, initial_id=job_id).infer(
+            output = await AskJobs(self.database, flow_id=flow_id, initial_id=job_id).ask(
                 task
             )
             demand = SchedulingDemand.model_validate_json(output.text)
             degraded = (
                 demand.hard_constraints != HardConstraints() and not demand.evidence
             ) or any(not quote.strip() or quote not in content for quote in demand.evidence)
-        except InferencePending:
+        except JobPending:
             return
         except (InferenceError, ValidationError):
             degraded = True

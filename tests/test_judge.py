@@ -26,7 +26,7 @@ def judge_for():
     def make(*, timeout=60, **configuration):
         settings = WorkerSettings(worker_id="test", serve_ws_url=None, execute=False, trusted_host_execution=False)
         worker = WorkerRuntime(settings, agent=BubCodingAgent(**configuration))
-        return ReviewJudge(worker, timeout=timeout)
+        return ReviewJudge(worker.asks, timeout=timeout)
 
     return make
 

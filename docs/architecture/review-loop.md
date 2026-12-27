@@ -68,7 +68,7 @@ worker 交回结构化结果后，control 仍会核验交付、保存摘要及�
 
 对普通讨论，[上下文构建器](../../app/controler/review/context.py)把已选反馈、PR 标题与正文、来源和目标提交放入快照。只有 inline 反馈会补读关联线程，沿用评论自带的文件路径和 diff 片段；不会把整个仓库 diff、原 Issue 或其他线程全部送给 Judge。每组最多 60 项、每项最多 4,000 字符、快照最多 96,000 个 JSON 字节。相关证据不完整时可停在 `wait`；没有代码片段不妨碍 worker 查仓库回答问题。[上下文边界测试](../../tests/test_review_context.py)
 
-[Judge](../../app/controler/review/judge.py)通过独立的 `INFERENCE` Job 判断下一步，不占用 Flow 的编码会话。批次保存上下文及其摘要、推理任务关联和决定；重启可接着取结果。如果尚未执行时发现 PR 的 head/base 已变化，control 丢弃不再适用的上下文和决定，重新观察。下发的 `CodingTask` 则绑定原 worker、仓库、attempt 和会话；worker 必须交回这些身份对应的结果。[推理持久化](../../app/persistence/inference.py) · [任务准备](../../app/controler/workflow/revisions.py)
+[Judge](../../app/controler/review/judge.py)通过无工作区的 `ASK` Job 判断下一步，不占用 Flow 的编码会话。批次保存上下文及其摘要、推理任务关联和决定；重启可接着取结果。如果尚未执行时发现 PR 的 head/base 已变化，control 丢弃不再适用的上下文和决定，重新观察。下发的 `CodingTask` 则绑定原 worker、仓库、attempt 和会话；worker 必须交回这些身份对应的结果。[推理持久化](../../app/persistence/jobs.py) · [任务准备](../../app/controler/workflow/revisions.py)
 
 Judge 交回的结构化判定 [`TriageVerdict`](../../app/domain/models.py) 包含 `verdict`、`confidence`、`reason` 和 `instruction`。在完整证据上，先处理已同意的修改，再处理可独立回答的问题，都无法处理时才等待；整批无关则忽略。`answer` 和 `revise` 需要非空任务指令，`wait`、`ignore` 不得带指令。Judge 不写最终答案。
 

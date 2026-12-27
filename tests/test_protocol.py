@@ -454,10 +454,10 @@ def test_inference_fences_and_stop_calls_are_required_and_directional() -> None:
         "request_id": "a" * 32,
         "messages": [{"role": "user", "content": "Answer from supplied facts"}],
     }
-    arguments: dict[str, JsonValue] = {**IDENTITY, "task": {"kind": "inference", "input": task}}
+    arguments: dict[str, JsonValue] = {**IDENTITY, "task": {"kind": "ask", "input": task}}
     request = call("worker.execute", arguments)
-    response = result("worker.execute", **IDENTITY, result={"kind": "inference", "failure": {"code": "cancelled"}})
-    stop = call("worker.stop", {**IDENTITY, "kind": "inference"})
+    response = result("worker.execute", **IDENTITY, error={"code": "cancelled"})
+    stop = call("worker.stop", IDENTITY)
     for parse, item in ((messages.parse_server_message, request), (messages.parse_worker_message, response),
                         (messages.parse_server_message, stop)):
         assert parse(json.dumps(message([item]))).payload[0].method == item["method"]
@@ -471,7 +471,7 @@ def test_inference_fences_and_stop_calls_are_required_and_directional() -> None:
     for fields in ({"job_id": 0}, {"assignment_token": ""}, {"flow_id": 3}):
         with pytest.raises(ValidationError):
             messages.parse_server_message(json.dumps(message([call("worker.stop", {
-                **IDENTITY, "kind": "inference", **fields,
+                **IDENTITY, **fields,
             })])))
 
 
@@ -616,7 +616,7 @@ def test_legacy_codex_app_server_wire_messages_normalize_to_codex() -> None:
     infer = execution.ExecuteRequest.model_validate({
         **call_header(task.request_id), "method": "worker.execute", "arguments": {"job_id": 3, "assignment_token": "tok",
         "coding_agent": "codex-app-server",
-        "task": {"kind": "inference", "input": task.model_dump(mode="json")}},
+        "task": {"kind": "ask", "input": task.model_dump(mode="json")}},
     })
     assert not isinstance(infer.arguments, execution.AssignmentArguments)
     assert infer.arguments.coding_agent == "codex"

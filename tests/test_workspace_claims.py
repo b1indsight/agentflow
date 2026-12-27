@@ -536,6 +536,29 @@ def test_missing_or_wrong_workspace_rejects_every_assignment_api(store: Store, c
     ) == "rejected"
 
 
+@pytest.mark.parametrize("workspace_first", [True, False])
+def test_mixed_jobs_use_creation_order_and_independent_capacity(store: Store, workspace_first: bool) -> None:
+    connect(store, "a", execution_limit=1)
+    provision(store, "a")
+    assert store.workers.worker_ready("a", "epoch", inference_models.InferenceCapability(adapter_version="test"))
+    if workspace_first:
+        queued(store)
+    store.jobs.enqueue_ask(inference_models.InferenceTask(
+        messages=[inference_models.InferenceMessage(role="user", content="Summarize")],
+    ))
+    if not workspace_first:
+        queued(store)
+    scheduler = JobSchedulingService(store.database)
+    first, second = (
+        required(scheduler.assign_job("a", token, "epoch", blocked_flows=frozenset()))
+        for token in ("one", "two")
+    )
+    assert first.id < second.id
+    assert first.uses_workspace is workspace_first
+    assert second.uses_workspace is not workspace_first
+    assert first.workspace != second.workspace
+
+
 def test_inference_is_one_default_lane_with_local_preference(store: Store) -> None:
     connect(store, "a", 3, execution_limit=1)
     connect(store, inference_models.LOCAL_BUB_WORKER_ID)
@@ -545,17 +568,17 @@ def test_inference_is_one_default_lane_with_local_preference(store: Store) -> No
         assert store.workers.worker_ready(worker, "epoch", inference_models.InferenceCapability(adapter_version="test"))
     queued(store)
     claim(store)
-    first = store.inference.enqueue_inference(inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="one")]))
-    assert JobSchedulingService(store.database).assign_job("a", "remote", "epoch", slot="infer") is None
-    local = JobSchedulingService(store.database).assign_job(inference_models.LOCAL_BUB_WORKER_ID, "local", "epoch", slot="infer")
+    first = store.jobs.enqueue_ask(inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="one")]))
+    assert JobSchedulingService(store.database).assign_job("a", "remote", "epoch", execute=False, blocked_flows=frozenset()) is None
+    local = JobSchedulingService(store.database).assign_job(inference_models.LOCAL_BUB_WORKER_ID, "local", "epoch", execute=False, blocked_flows=frozenset())
     assert local is not None
     assert local.id == first.id and local.workspace == identity(inference_models.LOCAL_BUB_WORKER_ID + ":default")
-    store.inference.enqueue_inference(inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="two")]))
-    remote = JobSchedulingService(store.database).assign_job("a", "remote", "epoch", slot="infer")
+    store.jobs.enqueue_ask(inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="two")]))
+    remote = JobSchedulingService(store.database).assign_job("a", "remote", "epoch", execute=False, blocked_flows=frozenset())
     assert remote is not None
     assert remote.workspace == identity("a:default")
-    store.inference.enqueue_inference(inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="three")]))
-    assert JobSchedulingService(store.database).assign_job("a", "extra", "epoch", slot="infer") is None
+    store.jobs.enqueue_ask(inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="three")]))
+    assert JobSchedulingService(store.database).assign_job("a", "extra", "epoch", execute=False, blocked_flows=frozenset()) is None
 
 
 def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> None:
@@ -633,7 +656,7 @@ def test_legacy_app_server_rows_migrate_to_codex_and_claim(store: Store) -> None
         " allowed_coding_agents=ARRAY['codex','codex-app-server','amp'] WHERE worker_id='a' AND repository IS NULL",
     )
     sql_exec(store, "UPDATE attempts SET coding_agent='codex-app-server' WHERE flow_id=%s", (flow.id,))
-    infer_job = store.inference.enqueue_inference(
+    infer_job = store.jobs.enqueue_ask(
         inference_models.InferenceTask(
             messages=[inference_models.InferenceMessage(role="user", content="hi")],
         ),

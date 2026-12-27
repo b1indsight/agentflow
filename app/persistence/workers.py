@@ -23,8 +23,7 @@ from app.domain.models import (
 )
 from app.domain.scheduling.resources import ResourceSnapshot
 from app.persistence.database import Database, Repository, Row, required
-from app.persistence.inference import InferenceStore
-from app.persistence.jobs import WORKSPACE_KINDS_SQL, WRITABLE_JOB_SQL
+from app.persistence.jobs import WORKSPACE_KINDS_SQL, WRITABLE_JOB_SQL, JobStore
 from app.persistence.scheduling import WaitStore
 from app.persistence.session_archives import SessionArchiveStore
 
@@ -348,24 +347,16 @@ def _fence_recovery(
     """Fence lost assignments under worker locks. Replacement preserves existing workspace deadlines."""
     SessionArchiveStore(tx).requeue_disconnected(worker_id)
     candidates = tx.all(
-        "SELECT id,flow_id,inference IS NOT NULL AS standalone FROM jobs"
+        "SELECT id,flow_id FROM jobs"
         f" WHERE kind IN {WORKSPACE_KINDS_SQL} AND state='running' AND {WRITABLE_JOB_SQL}"
         " AND (%s::text IS NULL OR assigned_worker_id=%s)"
         " AND ((inference IS NOT NULL AND result_received_at IS NULL)"
         " OR (inference IS NULL AND %s AND (started_at IS NOT NULL OR dispatch_authorized_at IS NOT NULL)))"
         " ORDER BY flow_id,id", (worker_id, worker_id, deadline is not None),
     )
-    workspace_ids = []
+    jobs = JobStore(tx)
     for row in candidates:
-        if not row["standalone"]:
-            workspace_ids.append(row["id"])
-            continue
         flow = tx.lock_workflow(row["flow_id"]) if row["flow_id"] is not None else None
         job = tx.lock_job(row["id"])
-        if job is not None and job.state is JobState.RUNNING and job.result_received_at is None:
-            InferenceStore(tx).recover_locked(job, flow, disconnected=True)
-    if workspace_ids:
-        tx.exec(
-            "UPDATE jobs SET recovery_deadline=COALESCE(recovery_deadline,%s), updated_at=%s"
-            " WHERE id=ANY(%s) AND state='running'", (deadline, now, workspace_ids),
-        )
+        if job is not None and job.state is JobState.RUNNING:
+            jobs.recover_locked(job, flow, now=now, disconnected=True, deadline=deadline)

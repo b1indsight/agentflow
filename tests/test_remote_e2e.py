@@ -46,6 +46,7 @@ from tests.worker_fixtures import (
     call_mcp,
     run_worker,
     serve_socket,
+    stub_standalone_ask,
     worker_settings,
 )
 
@@ -134,7 +135,7 @@ def remote_flow(
     monkeypatch.setattr(agent, "read_history", worker._agents[worker.settings.coding_agent].read_history)
     monkeypatch.setitem(worker._agents, worker.settings.coding_agent, agent)
     inference = StubInference()
-    monkeypatch.setattr(worker, "infer", inference.infer)
+    stub_standalone_ask(monkeypatch, worker, inference.infer)
     monkeypatch.setattr(worker, "inference_capability", inference.inference_capability)
     worker.root_lock.acquire()
     worker.initialize()

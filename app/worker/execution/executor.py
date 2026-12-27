@@ -40,7 +40,7 @@ from app.domain.models import (
     utcnow,
 )
 from app.worker.agents.base import CodingAgent
-from app.worker.execution.ask import AskExecutionError, run_ask
+from app.worker.execution.ask import AskExecutionError, AskRunner
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
 from app.worker.execution.merge_check import JobMergeCheck
 from app.worker.execution.preparation import apply_preparation, preparation_request
@@ -104,10 +104,12 @@ class WorkerExecutor:
         *,
         workspaces: RepositoryWorkspaces,
         skills: SkillService | None = None,
+        asks: AskRunner | None = None,
         allowed_agents: Mapping[str, CodingAgent] | None = None,
         renew: Callable[[AssignmentArguments], Awaitable[PushCapability]] | None = None,
     ) -> None:
         self.code_agent = code_agent
+        self.asks = asks or AskRunner()
         self.allowed_agents = allowed_agents or {}
         self.renew = renew
         self.workspaces = workspaces
@@ -213,8 +215,8 @@ class WorkerExecutor:
             ))
 
         try:
-            response = await run_ask(
-                agent, request, workspace.path, model=assignment.model, effort=assignment.effort,
+            response = await self.asks.ask(
+                request, agent=agent, cwd=workspace.path, model=assignment.model, effort=assignment.effort,
                 skill_dirs=self.skills.directories(workspace), record=record,
             )
         except AskExecutionError as exc:

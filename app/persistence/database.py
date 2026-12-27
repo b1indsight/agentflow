@@ -535,7 +535,7 @@ class ControllerListener:
         self.first_listen = asyncio.Event()
         self._scheduling_change = asyncio.Event()
         self._flow_change = asyncio.Event()
-        self._inference: dict[asyncio.Event, int] = {}
+        self._job_waiters: dict[asyncio.Event, int] = {}
 
     def next_scheduling_change(self) -> asyncio.Event:
         if self._scheduling_change.is_set():
@@ -550,13 +550,13 @@ class ControllerListener:
         return self._flow_change
 
     @contextmanager
-    def inference_finished(self, job_id: int) -> Iterator[asyncio.Event]:
+    def job_finished(self, job_id: int) -> Iterator[asyncio.Event]:
         event = asyncio.Event()
-        self._inference[event] = job_id
+        self._job_waiters[event] = job_id
         try:
             yield event
         finally:
-            del self._inference[event]
+            del self._job_waiters[event]
 
     async def run(self, notify_detail: Callable[[int], None], notify_resync: Callable[[], None],
                   wake_workers: Callable[[], None]) -> None:
@@ -586,7 +586,7 @@ class ControllerListener:
                         await connection.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
                     wake_workers()
                     # First connect and reconnect can both race a completion.
-                    for event in self._inference:
+                    for event in self._job_waiters:
                         event.set()
                     notify_flow()
                     delay = 1
@@ -603,7 +603,7 @@ class ControllerListener:
                         except ValueError:
                             continue
                         if notice.channel == inference:
-                            for event, job_id in self._inference.items():
+                            for event, job_id in self._job_waiters.items():
                                 if job_id == identifier:
                                     event.set()
                         elif identifier > 0:

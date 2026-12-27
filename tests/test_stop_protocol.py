@@ -237,7 +237,7 @@ async def test_result_ack_during_another_jobs_stop_send_preserves_both_routes(tm
         worker_root=runtime.settings.worker_root, connection=connection,
     )
     callbacks = WorkerStateCallbacks(worker_id=runtime.worker_id, runtime=runtime, session=session,
-                                     connection=connection, inference=None, inference_callbacks=Mock(),
+                                     connection=connection, inference=None,
                                      workspace=workspace)
     routes = Dispatcher()
     callbacks.bind(routes)

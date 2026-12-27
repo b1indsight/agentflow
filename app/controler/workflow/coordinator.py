@@ -101,13 +101,7 @@ class JobCoordinator:
         Inference already has frozen inputs and a deadline. Only workspace Jobs
         need asynchronous preparation and reservation renewal.
         """
-        if blocked_inference_flows is not None:
-            job = self.scheduler.assign_job(
-                worker, uuid4().hex, epoch, slot="infer", blocked_flows=blocked_inference_flows,
-            )
-            if job is not None:
-                enqueue(job, None)
-        if not execute:
+        if not execute and blocked_inference_flows is None:
             return
         connection = self.claims.setdefault((worker, epoch), ConnectionClaims())
         if connection.renewal is not None and connection.renewal.done():
@@ -121,9 +115,17 @@ class JobCoordinator:
 
         for _ in range(MAX_PAYLOAD_ITEMS):
             token = uuid4().hex
-            claimed = self.scheduler.assign_job(worker, token, epoch)
+            claimed = self.scheduler.assign_job(
+                worker, token, epoch, execute=execute, blocked_flows=blocked_inference_flows,
+            )
             if claimed is None:
                 break
+            if not claimed.uses_workspace:
+                enqueue(claimed, None)
+                blocked_inference_flows = None
+                if not execute:
+                    break
+                continue
             task = asyncio.create_task(self._initialize_and_enqueue(
                 connection, claimed, worker, token, epoch, enqueue,
             ))

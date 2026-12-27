@@ -310,7 +310,7 @@ async def test_shared_executor_isolates_concurrent_assignments(tmp_path, monkeyp
             worker_root=runtime.settings.worker_root, connection=connection,
         )
         WorkerStateCallbacks(worker_id=runtime.worker_id, runtime=runtime, session=session,
-                             connection=connection, inference=None, inference_callbacks=Mock(),
+                             connection=connection, inference=None,
                              workspace=workspace_callbacks).bind(routes)
         callbacks.bind(routes)
         routes.freeze()

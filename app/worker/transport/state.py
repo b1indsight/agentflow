@@ -14,9 +14,10 @@ from loguru import logger
 from app.communication.dispatch import Dispatcher
 from app.communication.reactions import Ready
 from app.communication.session import Session
-from app.contracts.protocol.ask import InferenceArguments, InferenceStop
+from app.contracts.protocol.ask import StandaloneArguments, StandaloneResult
 from app.contracts.protocol.common import (
     MAX_PAYLOAD_ITEMS,
+    ClaimIdentity,
     ExecutionIdentity,
     ToolCall,
     ToolResult,
@@ -67,8 +68,14 @@ from app.contracts.protocol.messages import (
 )
 from app.contracts.protocol.tools import FlowToolResponse
 from app.contracts.validation import RejectedMessage
-from app.domain.inference_models import InferenceCapability
+from app.domain.inference_models import (
+    InferenceCapability,
+    InferenceError,
+    InferenceFailure,
+    InferenceOutput,
+)
 from app.domain.models import WorkspaceInventory
+from app.worker.async_utils import shield_join
 from app.worker.errors import WorkerProtocolError
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.transport.framing import (
@@ -76,7 +83,6 @@ from app.worker.transport.framing import (
     heartbeat_message,
     worker_payload,
 )
-from app.worker.transport.inference import WorkerInferenceCallbacks
 from app.worker.transport.workspace import WorkerWorkspaceCallbacks
 
 if TYPE_CHECKING:
@@ -103,6 +109,9 @@ class _Job:
     """Connection-local correlations. A stop can overlap an outstanding result."""
 
     execution: WorkerExecution | None = None
+    request: StandaloneArguments | None = None
+    provider: asyncio.Task[InferenceOutput] | None = None
+    cancelling: bool = False
     reported_token: str | None = None
     authorized: bool = False
     session_reported: bool = False
@@ -132,13 +141,11 @@ class WorkerStateCallbacks:
         runtime: WorkerRuntime,
         connection: WorkerConnectionState,
         inference: InferenceCapability | None,
-        inference_callbacks: WorkerInferenceCallbacks,
         workspace: WorkerWorkspaceCallbacks | None = None,
     ) -> None:
         self.worker_id, self.session, self.runtime = worker_id, session, runtime
         self.connection = connection
         self.inference = inference
-        self.inference_callbacks = inference_callbacks
         self._workspace = workspace
         self._reporter: asyncio.Task[None] | None = None
         self.register: Register | None = None
@@ -364,6 +371,30 @@ class WorkerStateCallbacks:
                 stopping.stopped = stopped.method, stopped.message_id
                 await self._send_payload(stopped, expected)
         for job_id, job in list(self._jobs.items()):
+            if job.provider is not None and job.provider.done() and job.request is not None:
+                request = job.request
+                job.request = None  # Reserve publication across concurrent flushes.
+                output = None
+                failure = None
+                try:
+                    output = job.provider.result()
+                except asyncio.CancelledError:
+                    failure = InferenceFailure(code="cancelled")
+                except InferenceError as error:
+                    failure = error.failure
+                except Exception as error:  # noqa: BLE001 — never send provider diagnostics.
+                    logger.warning("Ask failed: {}", type(error).__name__)
+                    failure = InferenceFailure(code="backend_error")
+                if job.cancelling:
+                    failure = InferenceFailure(code="cancelled")
+                await self.send_terminal(ExecuteResult(
+                    **result_header(request.task.input.request_id), method="worker.execute",
+                    job_id=job_id, assignment_token=request.assignment_token,
+                    result=StandaloneResult(output=output) if output is not None and failure is None else None,
+                    error=failure,
+                ), None)
+                del self._jobs[job_id]
+                continue
             execution = job.execution
             if execution is None or not job.authorized or job.stop is not None:
                 continue
@@ -411,14 +442,13 @@ class WorkerStateCallbacks:
                 if not task.done():
                     yield call.arguments.job_id, call.arguments.assignment_token
         for job_id, job in self._jobs.items():
+            if job.request is not None:
+                yield job_id, job.request.assignment_token
             if not job.authorized or job.stop is not None or job.execution is None:
                 continue
             assignment = job.execution.lease()
             if assignment is not None and assignment.job_id == job_id:
                 yield assignment.job_id, assignment.assignment_token
-        inference = self.inference_callbacks.current
-        if inference is not None:
-            yield inference.job_id, inference.assignment_token
 
     def heartbeat(self) -> list[WorkerMessageUnion]:
         return [
@@ -430,8 +460,21 @@ class WorkerStateCallbacks:
         arguments = call.arguments
         if not self.connection.connected:
             raise WorkerProtocolError("assignment requires completed registration")
-        if isinstance(arguments, InferenceArguments):
-            await self.inference_callbacks.start(arguments)
+        if isinstance(arguments, StandaloneArguments):
+            if arguments.job_id in self._jobs or any(j.provider is not None for j in self._jobs.values()):
+                await self.send_terminal(ExecuteResult(
+                    **result_header(call.message_id), method="worker.execute",
+                    job_id=arguments.job_id, assignment_token=arguments.assignment_token,
+                    error=InferenceFailure(code="busy"),
+                ), None)
+                return
+            job = self._jobs[arguments.job_id]
+            job.request = arguments
+            job.provider = asyncio.create_task(self.runtime.asks.ask(
+                arguments.task.input, coding_agent=arguments.coding_agent, model=arguments.model, effort=arguments.effort,
+            ))
+            job.provider.add_done_callback(lambda _: self.runtime.notify())
+            self._observe_execution()
             return
         if self._workspace is None or call.message_id != execution_call_id(
             arguments.job_id, arguments.assignment_token
@@ -504,10 +547,15 @@ class WorkerStateCallbacks:
             raise WorkerProtocolError("stop invocation identity does not match its fence")
         assert message.connection_epoch is not None
         self._bind_epoch(message.connection_epoch)
-        if isinstance(fence, InferenceStop):
+        if isinstance(fence, ClaimIdentity):
             if not self.connection.connected:
                 raise WorkerProtocolError("job cancellation requires completed registration")
-            self.inference_callbacks.cancel_job(fence)
+            active = self._jobs.get(fence.job_id)
+            if (active and active.request and active.request.assignment_token == fence.assignment_token
+                    and active.provider is not None and not active.cancelling):
+                active.cancelling = True
+                if not active.provider.cancelling():
+                    active.provider.cancel()
             return
         if self._workspace is None:
             raise WorkerProtocolError("workspace stop requires a workspace worker")
@@ -587,9 +635,15 @@ class WorkerStateCallbacks:
         tasks: list[asyncio.Task[object]] = [job.stop[1] for job in self._jobs.values() if job.stop]
         if self._reporter is not None:
             tasks.append(self._reporter)
+        for job in self._jobs.values():
+            if job.provider is not None:
+                tasks.append(job.provider)
         for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+            if not task.cancelling():
+                task.cancel()
+        _, cancelled = await shield_join(asyncio.gather(*tasks, return_exceptions=True))
+        if cancelled:
+            raise asyncio.CancelledError
 
     async def send_terminal(self, terminal: TerminalPayload | ExecuteResult, agent_usage: AgentUsage | None) -> None:
         """Publish job results on this session. Only workspace journals require an acceptance call."""

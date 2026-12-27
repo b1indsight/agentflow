@@ -60,7 +60,7 @@ class AssignmentDispatch:
             )
         entry.job = job
         entry.dispatched()
-        self.dispatch.rotate(entry.flow_id)
+        self.dispatch.rotate(entry.flow_id, dispatched=True)
         return request
 
     def started(self, job_id: int, token: str) -> None:

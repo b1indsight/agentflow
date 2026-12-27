@@ -67,7 +67,7 @@ from app.contracts.protocol.workspace import (
     WorkspaceDiffQuery,
     WorkspaceDiffResult,
 )
-from app.domain.inference_models import InferenceCapability
+from app.domain.inference_models import FailureCode, InferenceCapability
 from app.domain.models import CodingBackend, WorkspaceInventory, normalize_coding_backend
 from app.domain.scheduling.resources import ResourceSnapshot
 
@@ -123,7 +123,9 @@ def _result_tag(value: object) -> str | None:
     if isinstance(value, ValidationErrorResult):
         return "validation_error"
     if isinstance(value, dict) and isinstance(value.get("error"), dict):
-        # An error object is never retried as a success/domain-error schema.
+        # Only typed provider failures are business outcomes. Never reinterpret validation errors.
+        if value.get("method") == "worker.execute" and value["error"].get("code") in get_args(FailureCode):
+            return "fixed"
         return "validation_error"
     return _call_tag(value)
 

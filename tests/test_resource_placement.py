@@ -8,7 +8,7 @@ import pytest
 
 from app.contracts.protocol.execution import WorkspaceInitResult
 from app.controler.config import ServerSettings
-from app.controler.workflow.inference import JobInference
+from app.controler.workflow.ask import AskJobs
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.placement import PlacementService
 from app.domain.inference_models import (
@@ -33,7 +33,7 @@ from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414 -- fixture re-export
 from tests.test_workspace_claims import connect, provision
 from tests.test_workspace_dispatch import wait_until
-from tests.worker_fixtures import StubInference
+from tests.worker_fixtures import StubInference, stub_standalone_ask
 from tests.workspace_fixtures import report_settled
 
 
@@ -73,7 +73,7 @@ async def test_first_start_waits_for_inference_and_matching_device(
             '{"os":"linux","arch":"x86_64","gpu_backend":"cuda"}}',
         )
 
-    monkeypatch.setattr(JobInference, "infer", infer)
+    monkeypatch.setattr(AskJobs, "ask", infer)
     await placement.scan()
     assert claim("a", "wrong-platform", "epoch") is None
     assert claim("c", "lower-score", "epoch") is None
@@ -120,7 +120,7 @@ async def test_wire_assessment_before_workspace_binding(store, remote_flow, monk
         await release.wait()
         return await model.infer(*args, **kwargs)
 
-    monkeypatch.setattr(worker, "infer", paused)
+    stub_standalone_ask(monkeypatch, worker, paused)
     placement = PlacementService(server.database, github, server.settings)
     async with remote_connection(server, worker):
         await wait_until(lambda: bool(store.assignments.pending_assessments()))
@@ -195,7 +195,7 @@ async def test_issue_input_frozen_before_inference_reaches_coding(store, service
         )
 
     monkeypatch.setattr(Issue, "refetch", edited)
-    monkeypatch.setattr(JobInference, "infer", infer)
+    monkeypatch.setattr(AskJobs, "ask", infer)
     await placement.scan()
     initial = JobSchedulingService(store.database).assign_job("worker-a", "init-token", "epoch")
     await subject.initialize_execution(initial, "worker-a", "init-token", "epoch")
@@ -275,9 +275,9 @@ def test_placement_cannot_adopt_an_unrelated_inference(store, service):
     initial = store.jobs.latest_initial(flow.required_attempt_id)
     assert store.assignments.freeze_assessment(initial, "build")
     task = InferenceTask(messages=[InferenceMessage(role="user", content="build")])
-    generic = store.inference.enqueue_inference(task, flow_id=flow.id)
+    generic = store.jobs.enqueue_ask(task, flow_id=flow.id)
     with pytest.raises(ValueError, match="another source"):
-        store.inference.enqueue_inference(task, flow_id=flow.id, initial_id=initial.id)
+        store.jobs.enqueue_ask(task, flow_id=flow.id, initial_id=initial.id)
     assert store.jobs.get_job(generic.id).source_job_id is None
 
 
@@ -399,7 +399,7 @@ async def test_retry_unbound_flow_reassesses_once(store, service, monkeypatch):
             text='{"tier":"small","evidence":["CUDA"],"hard_constraints":{"gpu_backend":"' + gpu + '"}}',
         )
 
-    monkeypatch.setattr(JobInference, "infer", infer)
+    monkeypatch.setattr(AskJobs, "ask", infer)
     await placement.scan()
     assert JobSchedulingService(store.database).assign_job("a", "early", "epoch") is None
     assert evaluate(store.assignments.scheduling_snapshot([flow.id]))[flow.id].summary.can_reassess

@@ -35,11 +35,7 @@ from app.domain.models import (
     WorkerRecord,
 )
 from app.domain.recovery_policy import (
-    RECOVERY_BLOCKED,
-    JobRecoveryFacts,
     PreparationRetry,
-    RecoveryAction,
-    decide_job_recovery,
     decide_preparation_retry,
 )
 from app.domain.scheduling.models import (
@@ -62,7 +58,6 @@ from app.persistence.database import (
     required,
 )
 from app.persistence.flows import AttemptStore, FlowStore
-from app.persistence.inference import InferenceStore
 from app.persistence.jobs import (
     ACTIVE_ASSIGNMENT_SQL,
     CLEAR_BOUND_WORKER_SLOT_SQL,
@@ -229,9 +224,11 @@ class WorkspaceCandidate:
 
 
 @dataclass(frozen=True)
-class InferenceCandidate:
+class JobCandidate:
     id: int
     flow_id: int | None
+    workspace: str | None
+    bound_flow: int | None
 
 
 class AssignmentStore(Repository):
@@ -389,28 +386,27 @@ class AssignmentStore(Repository):
             + _ELIGIBLE_JOB + " ORDER BY f.repo", (worker_id, epoch, self._db.now()),
         )}
 
-    def inference_workers(self) -> list[WorkerRecord]:
-        return self._db.all(
+    def candidates(
+        self, worker_id: str, epoch: str, now: datetime, *, execute: bool, standalone: bool,
+    ) -> tuple[list[JobCandidate], list[WorkerRecord]]:
+        """One ordered queue across eligible resources. Recheck ownership under locks before binding."""
+        workers = self._db.all(
             "SELECT * FROM workers WHERE repository IS NULL AND status IN ('online','busy') AND NOT draining"
-            " AND inventory_epoch=connection_epoch"
-            " AND inference IS NOT NULL AND current_inference_job_id IS NULL"
-            " ORDER BY last_inference_assigned_at NULLS FIRST,worker_id",
-            model=WorkerRecord,
+            " AND inventory_epoch=connection_epoch AND inference IS NOT NULL AND current_inference_job_id IS NULL"
+            " ORDER BY last_inference_assigned_at NULLS FIRST,worker_id", model=WorkerRecord,
+        ) if standalone else []
+        available = any(w.worker_id == worker_id and w.connection_epoch == epoch for w in workers)
+        rows = self._db.all(
+            "SELECT q.id,q.flow_id,q.workspace,q.bound_flow FROM ("
+            " SELECT id,flow_id,workspace,bound_flow FROM (" + _CODING_SQL + ") slots WHERE %s"
+            " UNION ALL SELECT id,flow_id,NULL,NULL FROM jobs WHERE %s AND state='queued'"
+            f" AND inference IS NOT NULL AND {WRITABLE_JOB_SQL}"
+            ") q JOIN jobs j ON j.id=q.id ORDER BY j.created_at,q.id,q.workspace",
+            (worker_id, epoch, now, execute, available), row_factory=class_row(JobCandidate),
         )
+        return rows, workers
 
-    def pending_inference(self) -> list[InferenceCandidate]:
-        return self._db.all(
-            f"SELECT id,flow_id FROM jobs WHERE state='queued' AND inference IS NOT NULL AND {WRITABLE_JOB_SQL} ORDER BY created_at,id",
-            row_factory=class_row(InferenceCandidate),
-        )
-
-    def coding_candidates(self, worker_id: str, epoch: str, now: datetime) -> list[WorkspaceCandidate]:
-        return self._db.all(
-            _CODING_SQL + " ORDER BY j.created_at,j.id,slot.workspace", (worker_id, epoch, now),
-            row_factory=class_row(WorkspaceCandidate),
-        )
-
-    def lock_candidate(self, worker_id: str, epoch: str, now: datetime, candidate: WorkspaceCandidate) -> tuple[Flow, Job, WorkspaceCandidate] | None:
+    def lock_candidate(self, worker_id: str, epoch: str, now: datetime, candidate: JobCandidate) -> tuple[Flow, Job, WorkspaceCandidate] | None:
         """Lock the Flow before the job and verify the slot still matches the queued job."""
         flow = self._db.one(
             "SELECT * FROM flows WHERE id=%s FOR NO KEY UPDATE SKIP LOCKED",
@@ -548,7 +544,7 @@ class AssignmentStore(Repository):
             if job.inference is not None:
                 if job.dispatch_authorized_at is not None:
                     return None
-                call = InferenceStore(tx).prepare_locked_call(job, flow, now)
+                call = JobStore(tx).prepare_locked_call(job, flow, now)
                 if call is None:
                     return None
             elif not assignments._accepts_assignment(job, flow) or lease is None or lease <= now:
@@ -907,7 +903,7 @@ class AssignmentStore(Repository):
                 (JobState.FAILED, reason, self._db.now(), flow_id, keep_pending_turns, JobState.QUEUED),
             )
             if flow is not None:
-                InferenceStore(tx).cancel_flow_inference(flow_id, flow=flow)
+                JobStore(tx).cancel_flow_inference(flow_id, flow=flow)
 
     def sweep_expired_assignments(self) -> tuple[int, int]:
         """Apply pure recovery decisions under the existing worker-first transaction fence."""
@@ -923,8 +919,8 @@ class AssignmentStore(Repository):
                     model=Flow,
                 )
             }
-            inference = InferenceStore(tx)
-            inference_requeued = inference_failed = 0
+            jobs = JobStore(tx)
+            requeued = failed = 0
             # Assignment/result/stop writers acquire these worker locks too. Keep
             # facts and updates in this transaction, and lock selected jobs before
             # deciding so a received result cannot be overwritten by a stale read.
@@ -937,37 +933,23 @@ class AssignmentStore(Repository):
                 " ORDER BY id FOR UPDATE",
                 (now, now),
             )
-            actions: dict[RecoveryAction, list[int]] = {action: [] for action in RecoveryAction}
-            flow_actions: dict[RecoveryAction, set[int]] = {action: set() for action in RecoveryAction}
+            resumed: set[int] = set()
+            blocked: set[int] = set()
             for row in candidates:
-                if row["inference"] is not None:
-                    job = Job.model_validate(row)
-                    flow = flows.get(job.flow_id) if job.flow_id is not None else None
-                    state = inference.recover_locked(job, flow)
-                    inference_failed += state is JobState.FAILED
-                    inference_requeued += state is JobState.QUEUED and job.state is JobState.RUNNING
-                    continue
-                candidate = JobRecoveryFacts(**{key: row[key] for key in JobRecoveryFacts.model_fields})
-                action = decide_job_recovery(candidate, now)
-                actions[action].append(candidate.id)
-                flow_actions[action].add(candidate.flow_id)
-            requeued_ids = [row["id"] for row in tx.all(
-                "UPDATE jobs SET state=%s, assigned_worker_id=NULL, assignment_token=NULL,"
-                " workspace=NULL,generation=NULL, heartbeat_at=NULL, lease_expires_at=NULL, updated_at=%s"
-                " WHERE id=ANY(%s) AND state=%s AND result_received_at IS NULL RETURNING id",
-                (JobState.QUEUED, now, actions[RecoveryAction.REQUEUE], JobState.RUNNING),
-            )]
-            for flow_id in sorted(flow_actions[RecoveryAction.REQUEUE]):
+                job = Job.model_validate(row)
+                flow = flows.get(job.flow_id) if job.flow_id is not None else None
+                state = jobs.recover_locked(job, flow, now=now, has_pending_stop=row["has_pending_stop"])
+                if state is JobState.QUEUED and job.state is JobState.RUNNING:
+                    requeued += 1
+                    if job.uses_workspace:
+                        resumed.add(job.required_flow_id)
+                elif state is JobState.FAILED:
+                    failed += 1
+                    if job.uses_workspace:
+                        blocked.add(job.required_flow_id)
+            for flow_id in sorted(resumed):
                 FlowStore(tx).transition(flows[flow_id], FlowEvent.ASSIGNMENT_REQUEUED, now=now)
-            failed = tx.exec(
-                "UPDATE jobs SET state='failed',last_error=%s,updated_at=%s"
-                " WHERE id=ANY(%s) AND state='running' AND result_received_at IS NULL",
-                (RECOVERY_BLOCKED, now, actions[RecoveryAction.BLOCKED]),
-            )
-            for flow_id in sorted(flow_actions[RecoveryAction.BLOCKED]):
+            for flow_id in sorted(blocked):
                 FlowStore(tx).transition(flows[flow_id], FlowEvent.EXECUTION_UNCERTAIN, now=now)
-                # Failing the job does not prove that its writer has stopped.
                 StopStore(tx).request(flow_id)
-            if requeued_ids:
-                tx.exec("UPDATE workers SET current_job_id=NULL WHERE current_job_id=ANY(%s)", (requeued_ids,))
-        return len(requeued_ids) + inference_requeued, failed + inference_failed
+        return requeued, failed
