@@ -5,7 +5,6 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 
 from app.contracts.protocol.execution import StopResult
-from app.contracts.protocol.inference import InferenceRequest
 from app.contracts.protocol.workspace import FlowArchived, SyncSkills
 from app.controler.workflow.preparation import ExecutionInputs
 from app.domain.models import Job
@@ -55,12 +54,19 @@ class Execution:
 
 
 @dataclass(eq=False)
+class InferenceExecution:
+    job: Job
+    dispatched: bool = False
+    cancelling: bool = False
+
+
+@dataclass(eq=False)
 class SessionArchiveCall:
     job: Job
     request: FlowArchived
 
 
-QueueEntry = Execution | SessionArchiveCall | InferenceRequest | SyncSkills
+QueueEntry = Execution | SessionArchiveCall | InferenceExecution | SyncSkills
 
 
 class DispatchQueue:
@@ -79,9 +85,13 @@ class DispatchQueue:
     def entries(self, flow_id: int | None) -> tuple[QueueEntry, ...]:
         return tuple(self._flows.get(flow_id, ()))
 
-    def heads(self) -> Iterator[tuple[int | None, QueueEntry]]:
+    def heads(self, *, inference_first: bool | None = None) -> Iterator[tuple[int | None, QueueEntry]]:
         """Re-read each head after any intervening receipt or control message."""
-        for flow_id in list(self._flows):
+        flows = list(self._flows)
+        if inference_first is not None:
+            # Alternate lanes without reordering jobs within a Flow.
+            flows.sort(key=lambda key: isinstance(self._flows[key][0], InferenceExecution) != inference_first)
+        for flow_id in flows:
             if queue := self._flows.get(flow_id):
                 yield flow_id, queue[0]
 

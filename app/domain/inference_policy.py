@@ -71,11 +71,15 @@ def decide_inference_settlement(
     """Finish, fail or requeue one attempt; cancellation overrides the reported outcome.
 
     A recoverable failure retries until the attempt budget or the original deadline is
-    spent. Only a running attempt adds to the failure history.
+    spent. Only an authorized dispatch adds to the failure history.
     """
     call = job.inference
     assert call is not None
+    dispatched = job.state is JobState.RUNNING and job.dispatch_authorized_at is not None
     failure = cancellation or failure
+    if not dispatched and failure is not None and failure.code == "connection_closed":
+        # The worker never saw the reservation and remains eligible after reconnect.
+        return InferenceSettlement(state=JobState.QUEUED, call=call, failure=None)
     if failure is None:
         return InferenceSettlement(state=JobState.DONE, call=call, failure=None)
     delay = failure.retry_after_seconds
@@ -94,9 +98,9 @@ def decide_inference_settlement(
             reason = "max_attempts"
         else:
             state = JobState.QUEUED
-    worker_ids = frozenset({job.assigned_worker_id}) if job.assigned_worker_id else frozenset()
+    worker_ids = frozenset({job.assigned_worker_id}) if dispatched and job.assigned_worker_id else frozenset()
     call = call.model_copy(update={
-        "failures": [*call.failures, failure] if job.state is JobState.RUNNING else call.failures,
+        "failures": [*call.failures, failure] if dispatched else call.failures,
         "avoid_workers": call.avoid_workers | worker_ids,
         "excluded_workers": call.excluded_workers | (
             worker_ids if failure.code in _UNKNOWN_OUTCOME_CODES else frozenset()),
@@ -107,7 +111,7 @@ def decide_inference_settlement(
         call = call.model_copy(update={"summary": InferenceSummary(
             logical_call_id=call.task.request_id, attempts=job.attempt,
             stop_reason=reason, last_failure_code=failure.code,
-            last_worker_id=job.assigned_worker_id, backend=call.backend,
+            last_worker_id=job.assigned_worker_id if dispatched else None, backend=call.backend,
             finished_at=now, elapsed_ms=max(0, int((now - job.created_at).total_seconds() * 1000)),
         )})
     return InferenceSettlement(state=state, call=call, failure=failure)

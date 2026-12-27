@@ -317,6 +317,54 @@ async def test_inference_only_does_not_grant_full_host_access(monkeypatch):
         await worker.infer(request())
 
 
+@pytest.mark.parametrize("reason", ["cancelled", "execution_timeout"])
+async def test_retire_before_inference_dispatch_releases_job_without_worker_cleanup(store, server_runtime, reason):
+    from app.communication.dispatch import Dispatcher
+
+    callbacks = worker_fixtures.server_callbacks(server_runtime(), "worker-a", "epoch")
+    callbacks.register.inference = inference_models.InferenceCapability(adapter_version="codex/v1")
+    callbacks.session.send = AsyncMock(return_value=True)
+    callbacks._send = AsyncMock(return_value=True)
+    callbacks.bind(Dispatcher())
+    callbacks.routes.freeze()
+    callbacks.on_published()
+    await callbacks.on_opened()
+
+    flow = store.flows.create_flow("owner/repo", 8, 42)
+    queued = store.inference.enqueue_inference(request(), flow_id=flow.id)
+    await callbacks.routes.prepare()
+    entry, = callbacks.dispatch.entries(flow.id)
+    assert entry.job.id == queued.id and not entry.dispatched
+    assert entry.job.dispatch_authorized_at is None and entry.job.attempt == 0
+    assert store.jobs.get_job(queued.id).state is JobState.RUNNING
+    callbacks._send.assert_not_awaited()
+
+    if reason == "cancelled":
+        store.inference.cancel_flow_inference(flow.id)
+    else:
+        sql_exec(
+            store, "UPDATE jobs SET inference=jsonb_set(inference,'{deadline_at}',to_jsonb(%s::text)) WHERE id=%s",
+            (store.now().isoformat(), queued.id),
+        )
+    await callbacks.poll()
+    callbacks._send.assert_not_awaited()
+    assert not callbacks.dispatch.entries(flow.id)
+    retired = required(store.jobs.get_job(queued.id))
+    assert retired.state is JobState.FAILED and retired.last_error == reason and retired.attempt == 0
+
+    following = store.inference.enqueue_inference(request())
+    await callbacks.routes.prepare()
+    await callbacks.poll()
+    sent = callbacks._send.await_args.args[0]
+    assert sent.job_id == following.id
+    stored = required(store.jobs.get_job(following.id))
+    assert stored.dispatch_authorized_at is not None and stored.attempt == 1
+    assert sent.arguments.input == stored.inference.current_task
+    assert sent.arguments.input.timeout_seconds == (
+        stored.inference.deadline_at - stored.dispatch_authorized_at
+    ).total_seconds()
+
+
 async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(store, server_runtime):
     from app.communication.dispatch import Dispatcher
     from tests.worker_fixtures import bind_recovered_job, server_callbacks
@@ -353,6 +401,8 @@ async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(sto
     peer.bind(Dispatcher())
     peer.on_published()
     await peer.on_opened()
+    peer.routes.freeze()
+    await peer.routes.prepare()
     await peer.poll()
     assert peer.inference_slot.current.id == queued.id
 
@@ -655,6 +705,23 @@ async def test_utility_model_settings_apply_to_worker_inference_independently_of
         server.gateway.wake_all()
         await settled(store, fallback_job, JobState.DONE)
     assert seen == [("worker-a", "agy", "gemini-flash", None)]
+
+
+def test_disconnect_before_dispatch_preserves_inference_budget_and_worker_eligibility(store):
+    from tests.workspace_fixtures import register_worker
+
+    register_worker(store, "worker-a", epoch="epoch")
+    assert store.workers.worker_ready(
+        "worker-a", "epoch", inference_models.InferenceCapability(adapter_version="codex/v1"),
+    )
+    queued = store.inference.enqueue_inference(request())
+    claimed = required(JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch", slot="infer"))
+    store.workers.worker_disconnected("worker-a", connection_epoch="epoch")
+    assert store.inference.authorize_dispatch(claimed, "epoch") is None
+    restored = required(store.jobs.get_job(queued.id))
+    assert restored.state is JobState.QUEUED and restored.attempt == 0
+    assert not restored.inference.failures and not restored.inference.excluded_workers
+    assert not restored.inference.avoid_workers
 
 
 def test_assign_inference_locks_once_and_skips_cancelled_candidate(store, monkeypatch):

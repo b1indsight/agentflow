@@ -8,9 +8,9 @@ import pytest
 
 from app.contracts.protocol.common import call_header
 from app.contracts.protocol.execution import CodingTask, ExecuteRequest, Failed
-from app.contracts.protocol.inference import InferenceRequest
 from app.contracts.protocol.workspace import SyncSkills
 from app.contracts.receipts import decode_result_inbox
+from app.controler.workers.dispatch_queue import InferenceExecution
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
@@ -40,7 +40,7 @@ async def test_initialization_does_not_block_other_flows(server_runtime):
 
     coordinator.initialize_execution = initialize
     enqueue = Mock()
-    coordinator.claim_executions("worker", "epoch", 15, lambda: (), enqueue, Mock())
+    coordinator.claim_jobs("worker", "epoch", 15, lambda: (), enqueue, Mock())
     pending = coordinator.claims["worker", "epoch"].pending
     first, second = (task for _, task in pending.values())
     await second
@@ -72,7 +72,7 @@ async def test_reservations_renew_during_initialization_and_queue_wait_without_a
 
     coordinator.assignments.heartbeat_assignment = heartbeat
     coordinator.initialize_execution = initialize
-    coordinator.claim_executions("worker", "epoch", 0.01, lambda: tuple(waiting), enqueue, Mock())
+    coordinator.claim_jobs("worker", "epoch", 0.01, lambda: tuple(waiting), enqueue, Mock())
     try:
         await asyncio.wait_for(renewed.wait(), 2)
         release.set()
@@ -106,7 +106,7 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
         requests.append(ExecuteRequest.from_job(job, args.task, secret=args.secret, model=args.model, effort=args.effort))
     skills = SyncSkills(**call_header(), method="worker.sync_skills", source=None)
     # Both updates must pass the running worker-wide inference in arrival order.
-    running = Mock(spec=InferenceRequest)
+    running = InferenceExecution(Mock(), dispatched=True)
     callbacks.dispatch.enqueue(None, running)
     following = SyncSkills(**call_header(), method="worker.sync_skills", source=None)
     callbacks.enqueue_message(skills)
@@ -118,17 +118,34 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     assert [c.args[0] for c in callbacks._send.await_args_list] == [skills, following, requests[0]]
     assert [flow for flow, _ in callbacks.dispatch.heads()] == [20, None, 10]
     # A newly ready inference gets one turn before the next runnable workspace.
-    callbacks.inference_slot.try_dispatch = AsyncMock(return_value=True)
+    assert callbacks.dispatch.remove(None, running)
+    ready = InferenceExecution(Mock(flow_id=30))
+    callbacks.dispatch.enqueue(30, ready)
+    inference_request = Mock()
+
+    def prepare(entry):
+        assert entry is ready
+        entry.dispatched = True
+        return inference_request
+
+    callbacks.inference_slot.prepare_dispatch = prepare
     await callbacks.poll()
-    assert callbacks._send.await_count == 3
+    assert callbacks._send.await_args.args == (inference_request,)
+    assert callbacks.dispatch.remove(30, ready)
+    # Even a new inference at the front must yield to the waiting workspace.
+    next_call = InferenceExecution(Mock(flow_id=None))
+    callbacks.dispatch.enqueue(None, next_call)
+    callbacks.dispatch.rotate(20)
+    callbacks.dispatch.rotate(10)
     await callbacks.poll()
-    callbacks.inference_slot.try_dispatch.assert_awaited_once()
-    callbacks.inference_slot.try_dispatch.return_value = False
-    assert [c.args[0] for c in callbacks._send.await_args_list] == [skills, following, requests[0], requests[2]]
+    assert [c.args[0] for c in callbacks._send.await_args_list] == [
+        skills, following, requests[0], inference_request, requests[2],
+    ]
     entry = callbacks.dispatch.get(1, "assignment-1")
     assert entry is not None
     assert callbacks.dispatch.remove(entry.flow_id, entry)
-    assert callbacks.dispatch.entries(None) == (running,)
+    assert not next_call.dispatched
+    assert callbacks.dispatch.remove(None, next_call)
     await callbacks.poll()
     assert callbacks._send.await_args.args == (requests[1],)
 
@@ -207,7 +224,7 @@ async def test_cancelling_preparation_joins_capability_io(store, pending_revisio
     signer = Installation.create_push_capability
     monkeypatch.setattr(Installation, "create_push_capability", blocked)
     assert store.assignments.requeue_assignment(job.id, "worker-a", "token", "epoch")
-    coordinator.claim_executions("worker-a", "epoch", 0.01, lambda: (), Mock(), Mock())
+    coordinator.claim_jobs("worker-a", "epoch", 0.01, lambda: (), Mock(), Mock())
     closing = None
     try:
         await asyncio.wait_for(entered.wait(), 2)
@@ -216,12 +233,12 @@ async def test_cancelling_preparation_joins_capability_io(store, pending_revisio
             assert store.assignments.requeue_assignment(job.id, "worker-a", claimed.assignment_token, "epoch")
             enqueued = asyncio.Event()
             monkeypatch.setattr(Installation, "create_push_capability", signer)
-            coordinator.claim_executions("worker-a", "epoch", 0.01, lambda: (), lambda *_: enqueued.set(), Mock())
+            coordinator.claim_jobs("worker-a", "epoch", 0.01, lambda: (), lambda *_: enqueued.set(), Mock())
             await asyncio.wait_for(enqueued.wait(), 2)
             await asyncio.wait_for(cleaning.wait(), 2)
             release.set()
             await asyncio.wait_for(ended.wait(), 2)
-            coordinator.claim_executions("worker-a", "epoch", 0.01, lambda: (), Mock(), Mock())
+            coordinator.claim_jobs("worker-a", "epoch", 0.01, lambda: (), Mock(), Mock())
         else:
             closing = asyncio.create_task(coordinator.close_claims("worker-a", "epoch"))
             await asyncio.wait_for(cleaning.wait(), 2)

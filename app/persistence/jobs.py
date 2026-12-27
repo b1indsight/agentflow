@@ -40,6 +40,12 @@ CURRENT_WORKSPACE_SQL = (
 )
 
 
+ACTIVE_ASSIGNMENT_SQL = (
+    "jobs.id=%s AND jobs.state='running' AND jobs.assigned_worker_id=%s AND jobs.assignment_token=%s"
+    " AND EXISTS (SELECT 1 FROM workers WHERE repository IS NULL"
+    " AND worker_id=jobs.assigned_worker_id AND connection_epoch=%s) AND " + CURRENT_WORKSPACE_SQL
+)
+
 CLEAR_WORKER_SLOT_SQL = (
     "UPDATE workers w SET current_job_id=NULL FROM jobs j WHERE j.id=%s"
     " AND w.worker_id=j.assigned_worker_id AND w.workspace=j.workspace"

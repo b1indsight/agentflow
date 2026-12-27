@@ -64,9 +64,9 @@ from app.persistence.database import (
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import (
+    ACTIVE_ASSIGNMENT_SQL,
     CLEAR_BOUND_WORKER_SLOT_SQL,
     CLEAR_WORKER_SLOT_SQL,
-    CURRENT_WORKSPACE_SQL,
     WORKSPACE_KINDS_SQL,
     WRITABLE_JOB_SQL,
     JobStore,
@@ -85,12 +85,6 @@ _ASSIGNMENT_FLOW = (
     " EXISTS (SELECT 1 FROM flows current_flow WHERE current_flow.id=jobs.flow_id"
     " AND current_flow.current_attempt_id=jobs.attempt_id"
     " AND current_flow.state<>'archived')"
-)
-
-_ACTIVE_ASSIGNMENT = (
-    "jobs.id=%s AND jobs.state='running' AND jobs.assigned_worker_id=%s AND jobs.assignment_token=%s"
-    " AND EXISTS (SELECT 1 FROM workers WHERE repository IS NULL"
-    " AND worker_id=jobs.assigned_worker_id AND connection_epoch=%s) AND " + CURRENT_WORKSPACE_SQL
 )
 
 # Shared by demand and claims: demand publishes repositories, never job ownership.
@@ -475,17 +469,17 @@ class AssignmentStore(Repository):
             raise ValueError("claim requires a locked scheduling transaction")
         now = self._db.now()
         inference = job.inference
-        # Check the exact timestamp persisted as dispatch_authorized_at.
+        # Do not reserve an expired call. Dispatch rechecks the deadline at the queue head.
         if inference is not None and now >= inference.deadline_at:
             return None
         assigned = self._db.one(
             "UPDATE jobs SET state='running',assigned_worker_id=%s,assignment_token=%s,"
             " workspace=%s,generation=%s,"
-            " started_at=NULL,observed_session_id=NULL,dispatch_authorized_at=%s,last_error=NULL,attempt=attempt+1,"
+            " started_at=NULL,observed_session_id=NULL,dispatch_authorized_at=NULL,last_error=NULL,attempt=attempt+%s,"
             " heartbeat_at=%s,lease_expires_at=%s,recovery_deadline=NULL,result_payload=NULL,"
             " result_digest=NULL,result_received_at=NULL,result_applied_at=NULL,updated_at=%s,inference=%s"
             " WHERE id=%s AND state='queued' RETURNING *",
-            (worker_id, token, workspace, generation, now if inference else None, now,
+            (worker_id, token, workspace, generation, 0 if inference else 1, now,
              inference.deadline_at if inference else now + self._db.lease_duration, now,
              Jsonb(inference.model_dump(mode="json")) if inference else None, job.id),
             model=Job,
@@ -559,7 +553,7 @@ class AssignmentStore(Repository):
                 return
             tx, _, flow = locked
             job = tx.one(
-                f"SELECT * FROM jobs WHERE {_ACTIVE_ASSIGNMENT} AND {_ASSIGNMENT_FLOW}"
+                f"SELECT * FROM jobs WHERE {ACTIVE_ASSIGNMENT_SQL} AND {_ASSIGNMENT_FLOW}"
                 " AND kind='coding' AND started_at IS NOT NULL AND result_received_at IS NULL"
                 " AND lease_expires_at>%s AND recovery_deadline IS NULL FOR UPDATE",
                 (job_id, worker_id, token, epoch, tx.now()), model=Job,
@@ -589,7 +583,7 @@ class AssignmentStore(Repository):
                 return False
             tx, candidate, _ = locked
             job = tx.one(
-                f"SELECT flow_id,kind,workspace,generation FROM jobs WHERE {_ACTIVE_ASSIGNMENT}"
+                f"SELECT flow_id,kind,workspace,generation FROM jobs WHERE {ACTIVE_ASSIGNMENT_SQL}"
                 f" AND attempt_id=%s AND kind<>'inference' AND started_at IS NULL AND {_ASSIGNMENT_FLOW} FOR UPDATE",
                 (job_id, worker_id, token, connection_epoch, attempt_id),
             )
@@ -623,7 +617,7 @@ class AssignmentStore(Repository):
             updated = tx.exec(
                 "UPDATE jobs SET heartbeat_at=%s,"
                 " lease_expires_at=CASE WHEN kind='inference' THEN lease_expires_at ELSE %s END,updated_at=%s"
-                f" WHERE {_ACTIVE_ASSIGNMENT}"
+                f" WHERE {ACTIVE_ASSIGNMENT_SQL}"
                 " AND ((kind='inference' AND inference->>'assignment_epoch'=%s) OR"
                 " (kind<>'inference' AND (started_at IS NOT NULL OR (lease_expires_at>%s AND EXISTS"
                 " (SELECT 1 FROM flows f WHERE f.id=jobs.flow_id AND f.state<>'archived')))))",
@@ -646,7 +640,7 @@ class AssignmentStore(Repository):
             resumed = tx.exec(
                 "UPDATE jobs SET recovery_deadline=NULL, heartbeat_at=%s,"
                 " lease_expires_at=%s, updated_at=%s"
-                f" WHERE {_ACTIVE_ASSIGNMENT} AND kind<>'inference' AND {_ASSIGNMENT_FLOW}"
+                f" WHERE {ACTIVE_ASSIGNMENT_SQL} AND kind<>'inference' AND {_ASSIGNMENT_FLOW}"
                 " AND started_at IS NOT NULL"
                 " AND (recovery_deadline IS NULL OR recovery_deadline>%s OR EXISTS"
                 " (SELECT 1 FROM flows f JOIN flow_executions e ON e.flow_id=f.id"
@@ -663,7 +657,7 @@ class AssignmentStore(Repository):
         self, job_id: int, worker_id: str, token: str, connection_epoch: str = "",
     ) -> bool:
         return self._db.exists(
-            f"SELECT 1 FROM jobs WHERE {_ACTIVE_ASSIGNMENT}"
+            f"SELECT 1 FROM jobs WHERE {ACTIVE_ASSIGNMENT_SQL}"
             " AND (kind<>'inference' OR inference->>'assignment_epoch'=%s)",
             (job_id, worker_id, token, connection_epoch, connection_epoch),
         )
@@ -675,7 +669,7 @@ class AssignmentStore(Repository):
         return self._db.one(
             "SELECT f.installation_id,f.repo,jobs.workspace,jobs.generation FROM jobs"
             " JOIN flows f ON f.id=jobs.flow_id AND f.current_attempt_id=jobs.attempt_id"
-            f" WHERE {_ACTIVE_ASSIGNMENT} AND f.installation_id IS NOT NULL"
+            f" WHERE {ACTIVE_ASSIGNMENT_SQL} AND f.installation_id IS NOT NULL"
             " AND jobs.kind IN ('initial','coding') AND jobs.started_at IS NOT NULL"
             " AND jobs.result_received_at IS NULL AND jobs.lease_expires_at>%s"
             " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=f.id"
@@ -716,7 +710,7 @@ class AssignmentStore(Repository):
                 return "rejected"
             if isinstance(terminal, InferenceResult):
                 if (row.state is not JobState.RUNNING or row.inference is None
-                        or row.inference.assignment_epoch != connection_epoch
+                        or row.dispatch_authorized_at is None or row.inference.assignment_epoch != connection_epoch
                         or row.inference.current_task is None
                         or terminal.reply_to != row.inference.current_task.request_id):
                     return "rejected"
@@ -759,7 +753,7 @@ class AssignmentStore(Repository):
             tx.lock_worker(worker_id)
             finished = tx.exec(
                 "UPDATE jobs SET state=%s, result_applied_at=COALESCE(result_applied_at,%s), updated_at=%s"
-                f" WHERE {_ACTIVE_ASSIGNMENT} AND kind<>'inference'",
+                f" WHERE {ACTIVE_ASSIGNMENT_SQL} AND kind<>'inference'",
                 (state, now, now, job_id, worker_id, token, connection_epoch),
             )
             if finished == 1:
@@ -862,7 +856,7 @@ class AssignmentStore(Repository):
             requeued = tx.exec(
                 "UPDATE jobs SET state=%s, assigned_worker_id=NULL, assignment_token=NULL,"
                 " workspace=NULL,generation=NULL, heartbeat_at=NULL, updated_at=%s"
-                f" WHERE {_ACTIVE_ASSIGNMENT} AND started_at IS NULL"
+                f" WHERE {ACTIVE_ASSIGNMENT_SQL} AND started_at IS NULL"
                 " AND result_received_at IS NULL AND dispatch_authorized_at IS NULL"
                 " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.job_id=jobs.id AND s.state!='confirmed')",
                 (JobState.QUEUED, self._db.now(), candidate.id, worker_id, token, connection_epoch),

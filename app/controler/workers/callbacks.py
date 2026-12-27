@@ -31,7 +31,7 @@ from app.contracts.protocol.execution import (
     execution_call_id,
     stop_call_id,
 )
-from app.contracts.protocol.inference import InferenceRequest, InferenceResult
+from app.contracts.protocol.inference import InferenceResult
 from app.contracts.protocol.messages import (
     Heartbeat,
     Inventory,
@@ -51,6 +51,7 @@ from app.controler.workers.completion import PreparedResult, PreparedStop, Worke
 from app.controler.workers.dispatch_queue import (
     DispatchQueue,
     Execution,
+    InferenceExecution,
     SessionArchiveCall,
     stop_for,
 )
@@ -68,7 +69,7 @@ from app.controler.workers.session_archives import SessionArchives
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
 from app.controler.workflow.results import ResultApplication
-from app.domain.models import Job, JobState
+from app.domain.models import Job, JobKind, JobState
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
 from app.persistence.jobs import JobStore
@@ -149,19 +150,17 @@ class ServerCallbacks:
         self.routes = routes
         routes.register("server.session_started", SessionStarted, self.on_session_started)
         routes.register("server.execution_started", Started, self.on_started)
-        routes.before_wait(self._claim_executions)
+        routes.before_wait(self._claim_jobs)
         self.provisioning = WorkspaceProvisioning(
             self.worker_id, self.epoch, self.assignments, routes, self._send, self.session.wake, self.heartbeat_timeout,
         )
         self.inference_slot = WorkerInferenceSlot(
-            self.register, self.epoch, self.database, self.results, self.dispatch, routes, self._send,
-            self.session.send, self.blocked_inference_flows,
+            self.register, self.epoch, self.database, self.results, self.dispatch, routes, self.session.send,
         )
         self.session_archives = SessionArchives(
             SessionArchiveStore(self.database), self.worker_id, self.epoch, self.dispatch, routes,
             lambda: self.registered and self.register.execute, self._send,
         )
-        self.inference_slot.bind(lambda: self.registered)
         routes.register("server.accept_result", AcceptResultRequest, self.on_accept_result)
         routes.register("server.accept_stop", AcceptStop, self.on_accept_stop)
         routes.configure(
@@ -228,22 +227,30 @@ class ServerCallbacks:
             recoveries=[], ready=self.registered, heartbeat_interval=self.heartbeat_interval,
         ))
 
-    async def _claim_executions(self) -> None:
-        if self.registered and self.register.execute:
-            try:
-                self.coordinator.claim_executions(
-                    self.worker_id, self.epoch, self.heartbeat_interval, self.waiting_jobs, self.enqueue_job,
-                    self.session.wake,
-                )
-            except PreparationStale as error:
-                raise ProtocolViolation(str(error)) from error
+    async def _claim_jobs(self) -> None:
+        if not self.registered:
+            return
+        await self.inference_slot.poll()
+        infer = self.register.inference is not None and self.inference_slot.current is None
+        try:
+            self.coordinator.claim_jobs(
+                self.worker_id, self.epoch, self.heartbeat_interval, self.waiting_jobs, self.enqueue_job,
+                self.session.wake, execute=self.register.execute,
+                blocked_inference_flows=self.blocked_inference_flows() if infer else None,
+            )
+        except PreparationStale as error:
+            raise ProtocolViolation(str(error)) from error
 
     def waiting_jobs(self) -> tuple[Job, ...]:
         """Renew workspace reservations until the execution is dispatched."""
         return tuple(e.job for e in self.dispatch.executions() if e.job is not None and e.inputs is not None)
 
-    def enqueue_job(self, job: Job, inputs: ExecutionInputs) -> None:
+    def enqueue_job(self, job: Job, inputs: ExecutionInputs | None) -> None:
         assert job.assignment_token is not None
+        if job.kind is JobKind.INFERENCE:
+            self.inference_slot.enqueue(job)
+            return
+        assert inputs is not None
         entry = self.dispatch.ensure(job.required_flow_id, job.id, job.assignment_token)
         entry.bind(job, inputs)
 
@@ -316,29 +323,32 @@ class ServerCallbacks:
         return until
 
     async def _dispatch_one(self) -> bool:
-        if not self._last_dispatch_was_inference and await self.inference_slot.try_dispatch():
-            self._last_dispatch_was_inference = True
-            return True
-        for _, head in self.dispatch.heads():
+        for _, head in self.dispatch.heads(inference_first=not self._last_dispatch_was_inference):
+            if isinstance(head, SyncSkills):
+                continue
             if isinstance(head, SessionArchiveCall):
                 if await self.session_archives.dispatch(head):
                     self._last_dispatch_was_inference = False
                     return True
                 continue
-            if isinstance(head, (InferenceRequest, SyncSkills)):
-                continue  # These have separate send paths.
-            if head.inputs is None or head.stop is not None:
-                continue
-            request = self.assignment_dispatch.prepare_dispatch(head)
+            if isinstance(head, InferenceExecution):
+                if head.dispatched:
+                    continue
+                request: ServerPayload | None = self.inference_slot.prepare_dispatch(head)
+            else:
+                if head.inputs is None or head.stop is not None:
+                    continue
+                execution = self.assignment_dispatch.prepare_dispatch(head)
+                if execution is not None:
+                    self.routes.expect_reply(execution, ExecuteResult, self.on_result)
+                request = execution
             if request is None:
                 self.session.wake()
                 continue
-            self.routes.expect_reply(request, ExecuteResult, self.on_result)
             await self._send(request)
-            self._last_dispatch_was_inference = False
+            self._last_dispatch_was_inference = isinstance(head, InferenceExecution)
             return True
-
-        return self._last_dispatch_was_inference and await self.inference_slot.try_dispatch()
+        return False
 
     async def aclose(self) -> None:
         await self.coordinator.close_claims(self.worker_id, self.epoch)

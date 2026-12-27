@@ -576,7 +576,6 @@ async def test_expired_dispatch_only_discards_retired_claim(server, retired):
     server.enqueue_job(JOB, ExecutionInputs(args.task, args.secret, args.model, args.effort))
     server.assignments.authorize_dispatch = Mock(return_value=False)
     server.coordinator.claim_retired.return_value = retired
-    server.inference_slot.try_dispatch = AsyncMock(return_value=False)
     if retired:
         assert not await server._dispatch_one()
         server.session.wake.assert_called_once()

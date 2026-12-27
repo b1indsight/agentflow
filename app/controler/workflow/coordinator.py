@@ -91,11 +91,24 @@ class JobCoordinator:
         await triage_review(batch, judge, database=self.database, github=self.github,
                             confidence_threshold=self.settings.confidence_threshold, plugins=self.plugins)
 
-    def claim_executions(
+    def claim_jobs(
         self, worker: str, epoch: str, heartbeat_interval: float, queued: Callable[[], tuple[Job, ...]],
-        enqueue: Callable[[Job, ExecutionInputs], object], wake: Callable[[], None],
+        enqueue: Callable[[Job, ExecutionInputs | None], object], wake: Callable[[], None],
+        *, execute: bool = True, blocked_inference_flows: set[tuple[str, str, int]] | None = None,
     ) -> None:
-        """Start initialization outside the connection driver; renew reservations through dispatch."""
+        """Claim available slots and queue each Job as soon as its inputs are ready.
+
+        Inference already has frozen inputs and a deadline. Only workspace Jobs
+        need asynchronous preparation and reservation renewal.
+        """
+        if blocked_inference_flows is not None:
+            job = self.scheduler.assign_job(
+                worker, uuid4().hex, epoch, slot="infer", blocked_flows=blocked_inference_flows,
+            )
+            if job is not None:
+                enqueue(job, None)
+        if not execute:
+            return
         connection = self.claims.setdefault((worker, epoch), ConnectionClaims())
         if connection.renewal is not None and connection.renewal.done():
             connection.renewal.result()

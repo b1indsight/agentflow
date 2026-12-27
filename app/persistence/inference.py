@@ -24,7 +24,12 @@ from app.domain.models import Flow, Job, JobKind, JobState
 from app.persistence.activity import InferenceNoticeStore
 from app.persistence.database import Repository, required
 from app.persistence.flows import FlowStore
-from app.persistence.jobs import CURRENT_WORKSPACE_SQL, WRITABLE_JOB_SQL, JobStore
+from app.persistence.jobs import (
+    ACTIVE_ASSIGNMENT_SQL,
+    CURRENT_WORKSPACE_SQL,
+    WRITABLE_JOB_SQL,
+    JobStore,
+)
 from app.persistence.reviews import ReviewStore
 
 
@@ -206,6 +211,40 @@ class InferenceStore(Repository):
             (Jsonb(job.inference.model_dump(mode="json")), job.id),
         )
         return job.state
+
+    def authorize_dispatch(self, claimed: Job, epoch: str) -> InferenceTask | None:
+        """Recheck a queued assignment before sending. No worker cleanup is needed yet."""
+        with self._db.transaction() as tx:
+            inference = InferenceStore(tx)
+            locked = inference._lock_inference(claimed.id)
+            if locked is None:
+                return None
+            job, flow = locked
+            if (job.result_received_at is not None or job.dispatch_authorized_at is not None
+                    or job.inference is None or job.inference.assignment_epoch != epoch):
+                return None
+            if not tx.exists(
+                "SELECT 1 FROM jobs WHERE " + ACTIVE_ASSIGNMENT_SQL,
+                (job.id, claimed.assigned_worker_id, claimed.assignment_token, epoch),
+            ):
+                return None
+            now = tx.now()
+            failure = inference._cancellation(job, now, flow=flow)
+            if failure is not None:
+                inference.settle_inference(job, failure, flow=flow)
+                return None
+            # Queue time consumes the original budget. Persist the exact task
+            # sent to the worker so receipt validation uses the same digest.
+            call = job.inference
+            task = required(call.current_task).model_copy(update={
+                "timeout_seconds": (call.deadline_at - now).total_seconds(),
+            })
+            authorized = call.model_copy(update={"current_task": task})
+            tx.exec(
+                "UPDATE jobs SET dispatch_authorized_at=%s,attempt=attempt+1,updated_at=%s,inference=%s WHERE id=%s",
+                (now, now, Jsonb(authorized.model_dump(mode="json")), job.id),
+            )
+            return task
 
     def inference_needs_cancel(self, job_id: int) -> bool:
         """Retire expired queued work, or persist a running cancellation until cleanup.
