@@ -895,61 +895,18 @@ async def test_unified_archive_reads_latest_slots_without_worker(store, issue_fl
     await publish([record(6, "new")])
     delta = await read(tail.next_cursor)
     assert [item.text for item in delta.items] == ["new"]
-    await publish([record(1, "edited")])
-    service.sync_history = AsyncMock(side_effect=AssertionError("stale cursor must not start a new sync"))
-    with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
-        await read(tail.next_cursor)
-    service.sync_history = None
-    (tmp_path / str(flow_id) / f"{attempt.id}.jsonl").unlink()
-    assert (await read()).status == "history_unavailable"
-    broker.query.assert_not_awaited()
+    # A pending publication makes even a valid file temporarily unavailable.
     only_worker(store.database)
-    broker.query.side_effect = conversation.ConversationFailure("worker_unavailable")
+    queue = sql_all(store, "SELECT * FROM console_sync ORDER BY source")
     assert (await read()).status == "history_unavailable"
-    broker.query.assert_not_awaited()
-
-
-async def test_mcp_and_fork_require_committed_history_after_demand_sync(store, issue_flow, tmp_path):
-    from app.contracts.protocol.tools import FlowHistoryQuery
-    from app.controler.workers.history import AttemptIdentity, HistorySource
-    from app.domain.models import FlowExecution
-
-    session = session_history(issue_flow)
-    attempt = store.attempts.get_current_attempt(issue_flow)
-    attempt.codex_session_id = session.session_id
-    store.attempts.update_attempt(attempt)
-    flow_id = issue_flow.id
-    source = HistorySource(
-        1, FlowExecution(flow_id=flow_id, worker_id="worker", workspace="x", generation=1),
-        AttemptIdentity(attempt.id, session.session_id, 0),
-    )
-    root = tmp_path / "history"
-    root.touch()  # Worker returned a page, but the synchronizer cannot commit it.
-    broker = AsyncMock()
-    service = ConversationService(broker, database=store.database, history_root=root)
-    ingestion = Mock()
-    ingestion.read = AsyncMock(return_value=conversation.ConversationPage(
-        flow_id=flow_id, sessions=[session], next_cursor="tail",
-        items=[conversation.HistoryItem(
-            id=f"{session.session_id}:recorded:1", role="assistant", kind="message",
-            content=conversation.ConversationContent(text="committed only"),
-        )],
-    ))
-    sync = ConsoleSynchronizer(Mock(), ingestion, database=store.database, history_root=root)
-    service.sync_history = sync.sync_history
-
-    async def read():
-        return await service.read_flow_history(FlowHistoryQuery(flow_id=flow_id), lambda: source)
-
-    assert (await read()).status == "history_unavailable"
+    assert (await read(delta.next_cursor)).status == "history_unavailable"
     with pytest.raises(conversation.ConversationFailure, match="history_unavailable"):
         await anext(service.iter_items(attempt.id))
-    assert service.activity.page(flow_id).total == 0
-    assert ingestion.read.await_count == 2
-
-    root.unlink()
-    assert (await read()).items[0].text == "committed only"
-    assert (await anext(service.iter_items(attempt.id))).content.text == "committed only"
-    assert service.activity.page(flow_id).items[0].body == "committed only"
-    assert ingestion.read.await_count == 3
+    assert sql_all(store, "SELECT * FROM console_sync ORDER BY source") == queue
+    broker.query.assert_not_awaited()
+    await publish([record(1, "edited")])
+    with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
+        await read(tail.next_cursor)
+    (tmp_path / str(flow_id) / f"{attempt.id}.jsonl").unlink()
+    assert (await read()).status == "history_unavailable"
     broker.query.assert_not_awaited()

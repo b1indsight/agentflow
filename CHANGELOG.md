@@ -8,7 +8,7 @@
 
 ## Unreleased
 
-- 网页、MCP 和 Fork 共用控制面历史查询服务。MCP 和 Fork 只读已提交的 JSONL 快照，运行中的会话先由同步服务更新归档，已同步的空闲 Attempt 可离线读取。
+- 网页、MCP 和 Fork 共用控制面历史查询服务。MCP 和 Fork 只读已提交的 JSONL 快照，归档未就绪时立即报告 `history_unavailable`。同步任务仅由后台循环领取。
 
 - Worker 消息和工具正文改由每个 Attempt 的 JSONL 文件提供，`console_activity` 只保存这些活动的元数据和索引。升级后后台迁移旧正文，备份和恢复时需同时保留 PostgreSQL 和历史目录。
 

@@ -101,7 +101,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [分配存储](../../app/persistence/assignments.py) 核验当前连接、分配和 Attempt 后，只把 ID 写入 `jobs.observed_session_id`。这个字段供只读查询定位正在写入的会话，恢复、重试、控制台和 fork 都不读取它。[终态处理](../../app/controler/workflow/results.py) 在交付前核对 ID，缺少早报时仍用结果登记正式会话。
 
-[Flow 工具服务](../../app/controler/workers/flow/service.py) 对 `read_flow_history` 复用 fork 的授权条件，在每次读取后复核来源。[会话服务](../../app/controler/workers/conversation.py) 管理跨 Attempt 的后台同步分页和短期 MCP 游标。[HistoryWindows](../../app/controler/workers/history.py) 只按控制面已发布的 Attempt 快照取页和续读。仅同步服务向 Worker 请求历史。MCP 可触发当前执行的观测会话同步，Fork 只读正式会话。查询不派发编码或推理任务。见[使用示例](../feature-walkthroughs/conversation.md#五在另一个-flow-编码期间查看进度)。
+[Flow 工具服务](../../app/controler/workers/flow/service.py) 对 `read_flow_history` 复用 fork 的授权条件，在每次读取后复核来源。[会话服务](../../app/controler/workers/conversation.py) 管理跨 Attempt 的后台同步分页和短期 MCP 游标。[HistoryWindows](../../app/controler/workers/history.py) 只按控制面已发布的 Attempt 快照取页和续读。仅同步服务向 Worker 请求历史。MCP 和 Fork 在归档未就绪时立即报告不可用。查询不派发编码或推理任务。见[使用示例](../feature-walkthroughs/conversation.md#五在另一个-flow-编码期间查看进度)。
 
 ### 有 ID 的任务为什么还没有初始化作业？
 

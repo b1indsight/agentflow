@@ -79,3 +79,12 @@ def publish_activity(activity: ActivityStore, flow: Flow, item: Observation) -> 
     added = activity.append_worker(flow.id, item.model_copy(update={"attempt_id": attempt_id}), writer, record)
     writer.flush()
     return added
+
+
+async def publish_history_page(store, runtime, flow_id):
+    """Run a background page separately from any MCP or Fork request."""
+    sql_exec(store, "UPDATE console_sync SET pending=TRUE,dirty=FALSE,next_at='-infinity'"
+             " WHERE flow_id=%s AND source='worker'", (flow_id,))
+    claim = runtime.console.store.claim()
+    assert claim and claim.flow_id == flow_id and claim.source == "worker"
+    await runtime.console.handle(claim)

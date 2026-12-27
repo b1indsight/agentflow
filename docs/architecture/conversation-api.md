@@ -26,10 +26,8 @@ Flow 状态变化、活动绑定的 Worker 重连或手动刷新会触发[后台
 | 入口 | 读取方式 |
 | --- | --- |
 | 网页活动列表、正文和版本 | 读取控制面已发布的快照。刷新会另行安排同步。 |
-| MCP `read_flow_history`、Fork | 只读控制面已提交的 JSONL 快照。当前轮仍在运行或没有就绪的索引时，先等待同步服务提交，再按索引读取。 |
-| 同步服务 | 唯一发起 `worker.history` 的入口。后台任务和按需同步共用同一条 Flow 同步记录、领取锁和增量游标。 |
-
-[按需同步](../../app/controler/console/sync.py)只处理目标 Flow 的 Worker 来源，最多同步 64 页，等待上限为 32 秒。同步服务只报告完成或失败。即使 Worker 已返回消息，文件写入或索引提交失败时，MCP 和 Fork 也无法使用这批内容。
+| MCP `read_flow_history`、Fork | 只读控制面已提交的 JSONL 快照。归档未就绪时立即报告 `history_unavailable`。 |
+| 同步服务 | 只有后台循环领取同步任务，向 Worker 请求历史并发布新版本。 |
 
 [归档查询](../../app/persistence/history_archive.py)按消息首次发布的顺序逐条取快照内最新版本。跨 Flow 只保留公开消息文本，遮蔽附件链接，并用匿名标识匹配工具调用和结果。Fork 沿用原消息 ID 定位截取边界。已选定的归档缺失或校验失败时返回 `history_unavailable`，避免在一次查询中混合两个来源。
 
@@ -121,21 +119,21 @@ Worker 查询返回 `cursor_invalid` 时，同步器清空查询游标并安排�
 
 ## 跨 Flow 的单轮只读查询
 
-[read_flow_history](../../app/controler/workers/flow/service.py) 只接受仍在编码的调用方，目标必须属于同一安装和仓库、有未释放的执行绑定，且未归档、未停止、非历史导入。读取当前 Attempt 时优先选正式会话，首次编码期间可以使用当前 Job 的观测值。
+[read_flow_history](../../app/controler/workers/flow/service.py) 只接受仍在编码的调用方，目标必须属于同一安装和仓库、有未释放的执行绑定，且未归档、未停止、非历史导入。读取当前 Attempt 已发布的正式会话归档。
 
-首次授权得到[来源快照](../../app/controler/workers/history.py)，记录调用方 Job、目标执行绑定、Attempt、会话和代次。一次查询最多创建一个读取窗口。每次返回页面或不可用状态前，控制端重新鉴权并将新快照与首次快照比较。来源变化时丢弃在途结果，返回 `cursor_invalid`。同一轮的观测会话经终态确认后，原游标仍然有效。
+首次授权得到[来源快照](../../app/controler/workers/history.py)，记录调用方 Job、目标执行绑定、Attempt、会话和代次。一次查询最多创建一个读取窗口。每次返回页面或不可用状态前，控制端重新鉴权并将新快照与首次快照比较。来源变化时丢弃在途结果，返回 `cursor_invalid`。
 
-首轮尚未确认会话时，按需同步会在当前任务的有效绑定上使用 `worker.history(read_only=true)`。Worker 禁止文件登记、截图落盘和 Amp 导出回填，移除工具载荷并匿名化配对 ID。控制面把这份只读结果写入同一个 Attempt 的 JSONL。正式会话确认后，同步器重新读取完整记录。若对外可见内容未变化，MCP 可以继续沿用原游标。Fork 要求正式会话。
+仅有临时会话 ID 时，MCP 返回 `history_unavailable`，Fork 仍要求正式会话。正式会话确认后也需等待后台发布归档。查询不会入队、等待同步或访问 Worker。
 
 跨 Flow 读取只取 [HistoryItem.public_role](../../app/contracts/conversation.py) 允许的 user 和 assistant 消息，遮蔽附件链接并通过匿名标识匹配工具状态。不会把网页中可见的工具参数或结果正文传给调用方。
 
 Worker [按格式脱敏](../../app/worker/workspace/credentials.py)正文中回显的完整临时 MCP 令牌，即使没有 `Bearer` 前缀、签发任务已结束也能识别。读取不会改写原始会话文件。旧版签发的无标记裸令牌无法靠格式识别。
 
-[HistoryWindows](../../app/controler/workers/history.py) 绑定当前 Attempt，首次读取时正向扫描到末尾，保留最近一页。向前翻页会重新读取到上次窗口的起点。增量读取沿用上次的来源和位置。归档追加新消息后可继续取增量。若已发布消息的公开内容发生修订或同步后仍无法打开相应快照，旧归档游标返回 `cursor_invalid`，需从最新一页重新查询。单次扫描最多 64 页，控制端总时限 35 秒。时间或页数耗尽时分别报 `query_timeout` 或 `history_limit`。正文会按请求条数分配长度预算，截断的条目标记 `truncated`。
+[HistoryWindows](../../app/controler/workers/history.py) 绑定当前 Attempt，首次读取时正向扫描到末尾，保留最近一页。向前翻页会重新读取到上次窗口的起点。增量读取沿用上次的来源和位置。归档追加新消息后可继续取增量。归档未就绪时，续读同样返回 `history_unavailable`。若已发布消息的公开内容发生修订，旧归档游标返回 `cursor_invalid`，需从最新一页重新查询。单次扫描最多 64 页，控制端总时限 35 秒。时间或页数耗尽时分别报 `query_timeout` 或 `history_limit`。正文会按请求条数分配长度预算，截断的条目标记 `truncated`。
 
 Controller 在内存中保存最多 1024 个随机游标，15 分钟后失效。游标关联调用方 Job、目标执行绑定、Attempt、会话和代次，只保存位置和工具配对信息。服务重启、游标被淘汰、源文件替换或来源变化后，需重新读取最近一页。详见[行为测试](../../tests/test_flow_history.py)。
 
-[早期会话读取示例](../plan/early-session-and-cross-flow-history.md)展示了如何在首轮退出前取页。后台同步和跨 Flow 工具使用各自的游标，不能互换。
+[早期会话读取示例](../plan/early-session-and-cross-flow-history.md)说明了会话确认和归档发布前后的可见范围。后台同步和跨 Flow 工具使用各自的游标，不能互换。
 
 ## 如何验证
 

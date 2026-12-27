@@ -184,16 +184,9 @@ class ConsoleSyncStore(Repository):
                 " AND source<>'worker' AND source NOT LIKE 'worker:%%'", (flow_id,),
             )
 
-    def claim(self, worker_flow: int | None = None) -> SyncClaim | None:
-        """On-demand sync shares the background publication lease and incremental cursor."""
+    def claim(self) -> SyncClaim | None:
         with self._db.transaction() as tx:
             now = tx.now()
-            if worker_flow is not None:
-                tx.exec(
-                    "UPDATE console_sync SET pending=TRUE,next_at=%s,dirty=FALSE"
-                    " WHERE flow_id=%s AND source='worker'"
-                    " AND (claim_until IS NULL OR claim_until<%s)", (now, worker_flow, now),
-                )
             row = tx.one(
                 "SELECT s.flow_id,s.source,CASE WHEN s.source='worker' AND s.limitations ?| %s"
                 " THEN NULL ELSE s.cursor END AS cursor,s.failures,f.repo,f.issue_number,"
@@ -201,12 +194,11 @@ class ConsoleSyncStore(Repository):
                 " FROM console_sync s JOIN flows f ON f.id=s.flow_id JOIN console_flows c ON c.flow_id=f.id"
                 " JOIN attempts a ON a.id=f.current_attempt_id"
                 " WHERE NOT f.history_only AND s.pending AND s.next_at<=%s"
-                " AND (%s::bigint IS NULL OR (s.flow_id=%s AND s.source='worker'))"
                 " AND (s.source='worker' OR NOT EXISTS (SELECT 1 FROM console_installation_backoff b"
                 " WHERE b.installation_id=f.installation_id AND b.until_at>%s))"
                 " AND (s.claim_until IS NULL OR s.claim_until<%s) ORDER BY s.next_at,s.flow_id,s.source"
                 " LIMIT 1 FOR UPDATE OF s SKIP LOCKED",
-                (list(_WORKER_AVAILABILITY), now, worker_flow, worker_flow, now, now),
+                (list(_WORKER_AVAILABILITY), now, now, now),
             )
             if row is None:
                 return None
@@ -217,11 +209,6 @@ class ConsoleSyncStore(Repository):
                 (token, now + timedelta(seconds=60), row["flow_id"], row["source"]),
             )
         return SyncClaim(**row, claim_token=token)
-
-    def sync_status(self, flow_id: int) -> Row | None:
-        return self._db.one(
-            "SELECT pending,reason,status FROM console_sync WHERE flow_id=%s AND source='worker'", (flow_id,),
-        )
 
     def remote_read_allowed(self, claim: SyncClaim) -> bool:
         """A queued page can lose its claim or PR while waiting for an I/O slot."""

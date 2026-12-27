@@ -21,6 +21,7 @@ from app.domain.models import JobState
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.worker.workspace.vcs_cmd import vcs_stdout
+from tests.flow_fixtures import publish_history_page
 from tests.test_conversation_e2e import OTHER_SESSION, resume_with_history
 from tests.test_conversation_history import SESSION, import_attempt, message, rollout
 from tests.test_coordinator import claim_coding
@@ -88,6 +89,10 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         attempt.codex_session_id = SESSION
         store.attempts.update_attempt(attempt)
 
+        await fork(error="history_unavailable")
+        # Publish both the previous Attempt and the current one.
+        await publish_history_page(store, server, source.id)
+        await publish_history_page(store, server, source.id)
         store.flows.set_quota(1)
         matches = await fork(through="CSV")
         await fork(through="UTF-8 CSV", error="flow_quota_exceeded")

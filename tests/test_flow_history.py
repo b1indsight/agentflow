@@ -15,6 +15,7 @@ from app.worker.agents.codex import CodexAgent
 from app.worker.runtime import WorkerRuntime
 from tests.async_helpers import managed_tasks
 from tests.fakes import queue_pair
+from tests.flow_fixtures import publish_history_page
 from tests.test_conversation_history import SESSION, import_attempt, message, response_item, rollout
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
@@ -23,7 +24,7 @@ from tests.worker_fixtures import call_mcp, run_worker, serve_socket, worker_set
 
 
 @pytest.mark.parametrize("separate", [True, False], ids=["two-workers", "same-worker"])
-async def test_read_first_turn_before_exit(store, remote_flow, tmp_path, coding_seed, monkeypatch, separate):
+async def test_first_turn_requires_published_history(store, remote_flow, tmp_path, coding_seed, monkeypatch, separate):
     target, server, _, worker, agent = remote_flow
     cli = tmp_path / "test-codex"
     cli.write_text(f"""#!{sys.executable}
@@ -129,11 +130,19 @@ assert not sys.stdin.read()
             response_item("function_call", name="secret", arguments="secret", call_id="secret"),
         ])
         await import_attempt(worker, path, target.required_attempt_id, flow_id=target.id)
-        first = await read(limit=2)
-        # Only the authorized live read may use an unconfirmed observation.
-        assert (await server.conversations.read(target.id, None, 1)).unavailable_reason == "no_session"
+        assert (await read(limit=2))["status"] == "history_unavailable"
         with pytest.raises(ConversationFailure, match="no_session"):
             await anext(server.conversations.iter_items(target.required_attempt_id))
+        assert activity() == before
+        assert store.attempts.get_current_attempt(target).codex_session_id is None
+        assert store.jobs.get_job(job.id).state == JobState.RUNNING
+        (tmp_path / "release").write_text(f"flow:{other.id}")
+        await wait_until(lambda: store.jobs.get_job(job.id).result_applied_at is not None)
+        assert store.jobs.get_job(job.id).state == JobState.DONE
+        assert store.attempts.get_current_attempt(target).codex_session_id == SESSION
+        assert (await read())["status"] == "history_unavailable"
+        await publish_history_page(store, server, target.id)
+        first = await read(limit=2)
         text, tool = first["items"]
         assert text == {
             "kind": "message", "role": "assistant", "text": "正在检查令牌[REDACTED]的请求头", "truncated": False,
@@ -149,15 +158,10 @@ assert not sys.stdin.read()
                 assert idle["status"] == "no_updates" and not idle["items"] and idle["next_cursor"] == cursor
                 file.write("\n" + json.dumps(message("assistant", "Checked")) + "\n")
             await import_attempt(worker, path, target.required_attempt_id, flow_id=target.id)
+            assert (await read(cursor=cursor))["status"] == "no_updates"
+            await publish_history_page(store, server, target.id)
             delta = await read(cursor=cursor, limit=1)
             assert delta["items"] == [{**tool, "status": "completed"}] and delta["has_more"]
-        assert activity() == before
-        assert store.attempts.get_current_attempt(target).codex_session_id is None
-        assert store.jobs.get_job(job.id).state == JobState.RUNNING
-        (tmp_path / "release").write_text(f"flow:{other.id}")
-        await wait_until(lambda: store.jobs.get_job(job.id).result_applied_at is not None)
-        assert store.jobs.get_job(job.id).state == JobState.DONE
-        assert store.attempts.get_current_attempt(target).codex_session_id == SESSION
         # Reread after the target has discarded all per-execution credentials.
         assert text in (await read())["items"]
         if echoed not in path.read_text():
@@ -265,9 +269,9 @@ async def test_history_revoked_while_waiting_to_send(store, prepared_initial, se
 
 
 async def test_history_requires_live_caller_and_pinned_target(store, prepared_initial, server_runtime, monkeypatch):
-    from unittest.mock import AsyncMock
+    from unittest.mock import AsyncMock, Mock
 
-    from app.contracts.conversation import HistoryPage, HistoryQuery
+    from app.contracts.conversation import HistoryPage
     from app.contracts.protocol.common import ExecutionIdentity, call_header
     from app.contracts.protocol.tools import FlowHistoryCall, FlowHistoryQuery
     from app.controler.workers.flow.service import FlowToolRejected
@@ -287,11 +291,13 @@ async def test_history_requires_live_caller_and_pinned_target(store, prepared_in
     attempt = store.attempts.get_current_attempt(flow)
     attempt.codex_session_id = SESSION
     store.attempts.update_attempt(attempt)
-    assert (await read(flow.id)).status == "worker_unavailable"
-    query = HistoryQuery(session_id=SESSION, read_only=True)
-    page = HistoryPage(session_id=SESSION, next_cursor=query.cursor_at(1, "key"))
-    broker = AsyncMock(return_value=page)
+    broker = AsyncMock(side_effect=AssertionError("unexpected Worker query"))
     monkeypatch.setattr(service.broker, "query", broker)
+    assert (await read(flow.id)).status == "history_unavailable"
+    page = HistoryPage(session_id=SESSION, next_cursor="1")
+    archive = Mock(version=1, attempt_id=attempt.id)
+    archive.page.return_value = page
+    monkeypatch.setattr(service.activity, "archived_history", Mock(return_value=archive))
     for target in [store.flows.create_flow("other/repo", 9, 42), store.flows.create_flow(flow.repo, 10, 99)]:
         with pytest.raises(FlowToolRejected, match="source_unavailable"):
             await read(target.id)
@@ -305,27 +311,28 @@ async def test_history_requires_live_caller_and_pinned_target(store, prepared_in
     store.attempts.update_attempt(attempt)
     with pytest.raises(ConversationFailure, match="cursor_invalid"):
         await read(flow.id, cursor=cursor)
-    broker.assert_awaited_once()
+    archive.page.assert_called_once()
+    broker.assert_not_awaited()
 
-    # A changed source invalidates both an in-flight page and an offline reply.
+    # A changed source invalidates both an in-flight page and a failed archive read.
     for offline in (False, True):
-        async def change_source(*_, offline=offline):
+        def change_source(*_, offline=offline):
             attempt.session_generation += 1
             store.attempts.update_attempt(attempt)
             if offline:
-                raise ConversationFailure("worker_unavailable")
+                raise ConversationFailure("history_unavailable")
             return page
 
-        broker.side_effect = change_source
+        archive.page.side_effect = change_source
         with pytest.raises(ConversationFailure, match="cursor_invalid"):
             await read(flow.id)
 
-    async def stop_during_read(*_):
+    def stop_during_read(*_):
         with store.transaction() as tx:
             tx.lock_workflow(flow.id)
             tx.stops.request(flow.id)
         return page
 
-    broker.side_effect = stop_during_read
+    archive.page.side_effect = stop_during_read
     with pytest.raises(FlowToolRejected, match="inactive"):
         await read(flow.id)

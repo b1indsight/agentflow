@@ -131,19 +131,19 @@ class HistoryWindows:
     @classmethod
     async def open(
         cls, service: ConversationService, flow_id: int, identity: AttemptIdentity, position: Position | None = None,
-        recheck: Callable[[], Awaitable[None]] | None = None,
     ) -> Self:
         session_id = identity.session_id
         if not session_id:
             raise ConversationFailure("no_session")
         previous = position.archive_version if position else 0
-        args = (flow_id, identity.attempt_id, session_id, identity.session_generation, previous)
-        archive = await asyncio.to_thread(service.activity.archived_history, *args)
-        if archive is None and service.sync_history is not None:
-            await service.sync_history(flow_id, recheck)
-            archive = await asyncio.to_thread(service.activity.archived_history, *args, synced=True)
-        if archive is None or archive.version < previous:
-            raise ConversationFailure("cursor_invalid" if position else "history_unavailable")
+        archive = await asyncio.to_thread(
+            service.activity.archived_history, flow_id, identity.attempt_id, session_id,
+            identity.session_generation, previous,
+        )
+        if archive is None:
+            raise ConversationFailure("history_unavailable")
+        if archive.version < previous:
+            raise ConversationFailure("cursor_invalid")
         return cls(archive)
 
     async def iter_items(self) -> AsyncIterator[HistoryItem]:
@@ -171,10 +171,10 @@ class HistoryWindows:
                 raise ConversationFailure("cursor_invalid")
 
         try:
-            window = await cls.open(service, source.execution.flow_id, source.identity, position, recheck)
+            window = await cls.open(service, source.execution.flow_id, source.identity, position)
             return await window._scan(query, cursors, source, position, recheck)
         except ConversationFailure as exc:
-            if exc.code not in ("worker_unavailable", "history_unavailable"):
+            if exc.code != "history_unavailable":
                 raise
             await recheck()
             return FlowHistoryPage(status=exc.code, attempt_id=source.identity.attempt_id)
