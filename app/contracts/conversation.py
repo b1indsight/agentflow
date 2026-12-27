@@ -10,14 +10,9 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
-    GetJsonSchemaHandler,
     PrivateAttr,
-    SerializerFunctionWrapHandler,
-    field_serializer,
     model_validator,
 )
-from pydantic.json_schema import JsonSchemaValue
-from pydantic_core import CoreSchema
 
 MAX_HISTORY_CONTENT = 8 * 1024 * 1024
 MAX_HISTORY_TIMESTAMP = 64
@@ -148,9 +143,6 @@ class HistoryPage(ConversationModel):
     has_more: bool = False
 
 
-_ATTRIBUTION = ("attempt_id", "session_id", "session_generation")
-
-
 class ConversationPage(ConversationModel):
     flow_id: int = Field(gt=0)
     items: list[HistoryItem] = Field(default_factory=list, max_length=500)
@@ -164,30 +156,6 @@ class ConversationPage(ConversationModel):
         if self.items and len(self.sessions) != 1:
             raise ValueError("Records must belong to a single session")
         return self
-
-    @field_serializer("items", mode="wrap", when_used="json")
-    def _serialize_items(self, items: list[HistoryItem], handler: SerializerFunctionWrapHandler):
-        """Keep attribution on each HTTP record without copying it into worker history."""
-        if not items:
-            return []
-        attribution = self.sessions[0].model_dump(include=set(_ATTRIBUTION))
-        return [row | attribution for row in handler(items)]
-
-    @classmethod
-    def __get_pydantic_json_schema__(cls, schema: CoreSchema, handler: GetJsonSchemaHandler) -> JsonSchemaValue:
-        """Describe the extra HTTP fields without changing the worker's HistoryItem schema."""
-        page = handler(schema)
-        if handler.mode == "serialization":
-            fields = page["properties"]
-            item = handler.resolve_ref_schema(fields["items"]["items"])
-            session = handler.resolve_ref_schema(fields["sessions"]["items"])
-            attribution = {key: session["properties"][key] for key in _ATTRIBUTION}
-            fields["items"]["items"] = {
-                **item, "properties": item["properties"] | attribution,
-                "required": [*item["required"], *_ATTRIBUTION],
-            }
-        return page
-
 
 ConversationError = Literal[
     "flow_not_found", "worker_unavailable", "query_timeout", "query_busy", "cursor_invalid",

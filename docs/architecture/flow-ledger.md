@@ -20,7 +20,7 @@
 | 任务现在能不能继续？当前执行是哪一轮？ | `flows.state` 和 `flows.current_attempt_id`。工作流在事务里锁住当前行后作决定。 |
 | 哪个业务事件改变了任务状态？ | `console_activity` 中 `source='flow'` 的事实行，排除 `state`、`baseline`（展示快照）和 `inference_exhausted`（推理通知）。 |
 | 哪个 PR 属于这轮执行？作业失败的原始结果是什么？ | 交付字段归 `attempts`，派发和终态结果归 `jobs`。心跳、租约、同步游标用于协调工作，不参与 Flow 重放。 |
-| 用户和 Agent 说了什么？ | 控制台读已采集的活动正文，实时编码记录从 [Worker 会话 API](conversation-api.md) 读取。待交付的追加任务也保存在活动表中，但由[追加任务存储](../../app/persistence/agent_inputs.py)负责交付。 |
+| 用户和 Agent 说了什么？ | 控制台读已采集的活动正文，编码记录由[后台同步器](conversation-api.md)从 Worker 拉取。待交付的追加任务也保存在活动表中，但由[追加任务存储](../../app/persistence/agent_inputs.py)负责交付。 |
 
 表名中的 `console_` 容易让人误以为整张表都能重建。实际上，`console_flows` 是看板投影；`console_activity` 混存不可变事实、展示快照和从外部采集的记录。应按 `source` 和 `kind` 判断一行的用途。[事实筛选与历史读取](../../app/persistence/activity.py#L150-L186) · [数据库约束](../../app/persistence/console_schema.py#L178-L242)
 

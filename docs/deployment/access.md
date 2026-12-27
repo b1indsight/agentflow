@@ -1,7 +1,7 @@
 # 单账号登录：Cloudflare Access
 
 用户 HTTP API 使用 Cloudflare Access 的签名身份凭证，并且只允许部署配置中的一个 owner
-邮箱。控制台页面、静态资源、任务创建与[会话查询 API](../architecture/conversation-api.md) 都使用这一身份。
+邮箱。控制台页面、静态资源、任务创建与[活动查询 API](../architecture/conversation-api.md) 都使用这一身份。
 后端认证已提供；真实域名、GitHub 登录和 MFA 必须在部署环境完成下面的配置和验收。
 
 ## 1. 创建登录与访问策略

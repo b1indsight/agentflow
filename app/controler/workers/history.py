@@ -1,4 +1,4 @@
-"""Read one Attempt at a time for HTTP, fork snapshots and live Flow history."""
+"""Read one Attempt at a time for console sync, fork snapshots and live Flow history."""
 
 from __future__ import annotations
 
@@ -48,7 +48,7 @@ class PendingTools[T](defaultdict[str, deque[T]]):
 
 
 class AttemptIdentity(NamedTuple):
-    """The field order is part of the existing HTTP checkpoint fingerprint."""
+    """The field order is part of the existing console checkpoint fingerprint."""
 
     attempt_id: int
     session_id: str | None

@@ -9,7 +9,6 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from starlette.testclient import TestClient
 
-from app.contracts.conversation import ConversationFailure, ConversationPage
 from app.controler import access
 from app.controler.http.api import create_app
 from app.telemetry.metrics import Metrics
@@ -22,31 +21,36 @@ def runtime():
     return SimpleNamespace(
         settings=issuer.settings, access=issuer.auth, issuer=issuer,
         metrics=Metrics(), startup=lambda: None, shutdown=issuer.auth.close,
-        conversations=SimpleNamespace(read=AsyncMock(return_value=ConversationPage(flow_id=42))),
+        files=SimpleNamespace(read=AsyncMock(return_value=b"file")),
     )
 
 
-def test_conversation_openapi_includes_session_attribution(runtime):
-    schemas = create_app(runtime).openapi()["components"]["schemas"]
-    item = schemas["ConversationPage"]["properties"]["items"]["items"]
-    assert {"attempt_id", "session_id", "session_generation", "id", "content"} <= set(item["required"])
+def test_conversation_route_removed(runtime):
+    app = create_app(runtime)
+    schema = app.openapi()
+    assert "/api/flows/{flow_id}/conversation" not in schema["paths"]
+    assert "ConversationPage" not in schema["components"]["schemas"]
+    assert "/api/flows/{flow_id}/activity" in schema["paths"]
+    with TestClient(app) as client:
+        assert client.get("/api/flows/42/conversation", headers=runtime.issuer.headers()).status_code == 404
 
 
-def test_conversation_authentication_parameters_and_response(runtime) -> None:
+FILE_PATH = "/api/files/" + "a" * 32
+
+
+def test_file_authentication_and_response(runtime) -> None:
     with TestClient(create_app(runtime)) as client:
-        path = "/api/flows/42/conversation"
-        assert client.get(path).status_code == 401
-        assert client.get(path, headers={"Authorization": "Bearer wrong"}).status_code == 401
-        assert runtime.conversations.read.await_count == 0
+        assert client.get(FILE_PATH).status_code == 401
+        assert client.get(FILE_PATH, headers={"Authorization": "Bearer wrong"}).status_code == 401
+        runtime.files.read.assert_not_awaited()
         headers = runtime.issuer.headers()
-        response = client.get(path, params={"limit": 2}, headers=headers)
+        response = client.get(FILE_PATH, headers=headers)
         assert response.status_code == 200
-        assert response.json()["flow_id"] == 42
-        runtime.conversations.read.assert_awaited_once_with(42, None, 2)
+        assert response.content == b"file"
+        runtime.files.read.assert_awaited_once_with("a" * 32)
         assert response.headers["cache-control"] == "no-store"
-        assert client.get(path, params={"limit": 501}, headers=headers).status_code == 422
         runtime.settings.access_owner_email = None
-        assert client.get(path, headers=headers).status_code == 503
+        assert client.get(FILE_PATH, headers=headers).status_code == 503
 
 
 @pytest.mark.parametrize("claims,status", [
@@ -63,10 +67,10 @@ def test_conversation_authentication_parameters_and_response(runtime) -> None:
 ])
 def test_owner_access_rejects_invalid_identity_before_read(runtime, claims, status) -> None:
     with TestClient(create_app(runtime)) as client:
-        response = client.get("/api/flows/42/conversation", headers=runtime.issuer.headers(**claims))
+        response = client.get(FILE_PATH, headers=runtime.issuer.headers(**claims))
         assert response.status_code == status
         assert response.headers["cache-control"] == "no-store"
-        runtime.conversations.read.assert_not_awaited()
+        runtime.files.read.assert_not_awaited()
 
 
 @pytest.mark.parametrize("kind", ["email-header", "cookie", "hs256", "bad-signature", "large", "duplicate"])
@@ -86,8 +90,8 @@ def test_owner_access_cannot_be_spoofed(runtime, kind) -> None:
     elif kind == "duplicate":
         headers = list(runtime.issuer.headers().items()) * 2
     with TestClient(create_app(runtime)) as client:
-        assert client.get("/api/flows/42/conversation", headers=headers).status_code == 401
-        runtime.conversations.read.assert_not_awaited()
+        assert client.get(FILE_PATH, headers=headers).status_code == 401
+        runtime.files.read.assert_not_awaited()
 
 
 async def test_access_key_rotation_and_unknown_kid_requests_are_bounded(runtime, monkeypatch) -> None:
@@ -116,7 +120,7 @@ async def test_access_key_rotation_and_unknown_kid_requests_are_bounded(runtime,
     app = create_app(runtime)
     app.state.runtime = runtime
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
-        path = "/api/flows/42/conversation"
+        path = FILE_PATH
 
         async def concurrent_queries(headers, expected_fetches):
             nonlocal started
@@ -156,15 +160,15 @@ async def test_expired_key_cache_fails_closed_during_outage(runtime, monkeypatch
     app = create_app(runtime)
     app.state.runtime = runtime
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://test") as client:
-        path, headers = "/api/flows/42/conversation", runtime.issuer.headers()
+        path, headers = FILE_PATH, runtime.issuer.headers()
         assert (await client.get(path, headers=headers)).status_code == 200
         runtime.issuer.status = 500
         clock[0] += 3601
-        runtime.conversations.read.reset_mock()
+        runtime.files.read.reset_mock()
         for _ in range(5):
             assert (await client.get(path, headers=headers)).status_code == 503
         assert runtime.issuer.requests == 2
-        runtime.conversations.read.assert_not_awaited()
+        runtime.files.read.assert_not_awaited()
         runtime.issuer.status = 200
         clock[0] += 61
         assert (await client.get(path, headers=headers)).status_code == 200
@@ -179,26 +183,14 @@ async def test_expired_key_cache_fails_closed_during_outage(runtime, monkeypatch
 def test_unavailable_or_malformed_access_keys_do_not_allow_queries(runtime, status, body) -> None:
     runtime.issuer.status, runtime.issuer.body = status, body
     with TestClient(create_app(runtime)) as client:
-        response = client.get("/api/flows/42/conversation", headers=runtime.issuer.headers())
+        response = client.get(FILE_PATH, headers=runtime.issuer.headers())
         assert response.status_code == 503
         assert response.headers["cache-control"] == "no-store"
-        runtime.conversations.read.assert_not_awaited()
+        runtime.files.read.assert_not_awaited()
 
 
-@pytest.mark.parametrize(("code", "status"), [
-    ("flow_not_found", 404), ("worker_unavailable", 503), ("query_timeout", 504),
-    ("cursor_invalid", 409), ("history_unreadable", 502), ("query_busy", 503),
-])
-def test_conversation_expected_errors(runtime, code, status) -> None:
-    runtime.conversations.read.side_effect = ConversationFailure(code)
-    with TestClient(create_app(runtime)) as client:
-        response = client.get("/api/flows/42/conversation", headers=runtime.issuer.headers())
-        assert response.status_code == status
-        assert response.json() == {"detail": code}
-
-
-@pytest.mark.parametrize("path", ["/api/flows/42/conversation", "/api/files/" + "a" * 32])
-async def test_http_disconnect_cancels_pending_query(runtime, path) -> None:
+async def test_http_disconnect_cancels_pending_query(runtime) -> None:
+    path = FILE_PATH
     started, cancelled = asyncio.Event(), asyncio.Event()
 
     async def read(*args):
@@ -208,7 +200,6 @@ async def test_http_disconnect_cancels_pending_query(runtime, path) -> None:
         finally:
             cancelled.set()
 
-    runtime.conversations.read = read
     runtime.files = SimpleNamespace(read=read)
     app = create_app(runtime)
     app.state.runtime = runtime

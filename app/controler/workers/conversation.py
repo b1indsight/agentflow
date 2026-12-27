@@ -1,4 +1,4 @@
-"""Route HTTP conversation reads to the owning worker's live connection."""
+"""Route conversation reads to the owning worker's live connection."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ from app.persistence.flows import AttemptStore, FlowStore
 
 
 class ConversationBroker(BoundedQueryBroker[ConversationFailure]):
-    """Own bounded HTTP query waiters; Dispatcher correlates replies on their originating connection."""
+    """Own bounded history query waiters; Dispatcher correlates replies on their originating connection."""
 
     def __init__(self, peers: Gateway[WorkerMessageUnion, ServerMessageUnion]) -> None:
         # Amp export allows 20s, followed by up to 9s of descendant/process cleanup.
@@ -115,7 +115,7 @@ class ConversationService:
             yield item
 
     async def read(self, flow_id: int, cursor: str | None, limit: int) -> ConversationPage:
-        """Read one session per HTTP page; control owns cross-session continuation."""
+        """Read one session per sync page; control owns cross-session continuation."""
         worker_id, attempts = await asyncio.to_thread(self._resolve, flow_id)
         if worker_id is None or not attempts:
             if cursor:

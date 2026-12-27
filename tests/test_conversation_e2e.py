@@ -1,15 +1,12 @@
 import asyncio
 import json
 
-import httpx
 import pytest
 
 from app.contracts.protocol.common import PROTOCOL_VERSION
-from app.controler.http.api import create_app
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.persistence.database import required
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
-from tests.access import AccessIssuer
 from tests.flow_fixtures import sql_exec
 from tests.test_conversation_history import SESSION, import_attempt, message, rollout
 from tests.test_remote_e2e import remote_connection
@@ -41,7 +38,7 @@ async def resume_with_history(store, service, worker, flow, session, backend):
     ("codex", "preparation"), ("codex", "tool"), ("codex", "result"),
     ("amp", "slow_export"), ("agy", "worker"),
 ])
-async def test_http_history_finishes_while_execution_is_paused(
+async def test_worker_history_finishes_while_execution_is_paused(
     store, service, remote_flow, tmp_path, phase, monkeypatch, backend,
 ) -> None:
     flow, runtime, _github, worker, agent = remote_flow
@@ -132,19 +129,11 @@ async def test_http_history_finishes_while_execution_is_paused(
         monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
     broker = runtime.conversations.broker
     broker.timeout = broker.timeout / 50 if phase == "slow_export" else 1
-    issuer = AccessIssuer()
-    await runtime.access.close()
-    monkeypatch.setattr(runtime, "access", issuer.auth)
-    app = create_app(runtime)
-    app.state.runtime = runtime
-    endpoint = f"/api/flows/{flow.id}/conversation"
     try:
-        async with remote_connection(runtime, worker), httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test", headers=issuer.headers(),
-        ) as http:
+        async with remote_connection(runtime, worker):
             await asyncio.wait_for(started.wait(), 10)
             if phase == "tool":
-                # Before any HTTP read, the controller pulls both Attempts on the busy connection.
+                # The controller pulls both Attempts on the busy connection.
                 sql_exec(store, "UPDATE console_sync SET pending=(source='worker')")
                 for attempt_id, text in [(first_attempt, "Fixed"), (continuation.id, "Follow-up")]:
                     sql_exec(store, "UPDATE console_sync SET next_at=now() WHERE source='worker'")
@@ -156,36 +145,29 @@ async def test_http_history_finishes_while_execution_is_paused(
                     data = archive.read_text()
                     assert SESSION not in data and OTHER_SESSION not in data
                     assert json.loads(data.splitlines()[-1])["content"]["text"] == text
-            first = await http.get(endpoint, params={"limit": 1})
-            assert first.status_code == 200, first.text
+            first = await runtime.conversations.read(flow.id, None, 1)
             assert not release.is_set()
-            assert first.json()["items"][0]["role"] == "user"
+            assert first.items[0].role == "user"
             if backend == "codex":
-                assert "[PR feedback](/api/files/" in first.json()["items"][0]["content"]["text"]
-            assert first.json()["sessions"][0]["starts_at_beginning"]
-            assert not first.json()["sessions"][0]["reached_end"]
+                assert "[PR feedback](/api/files/" in first.items[0].content.text
+            assert first.sessions[0].starts_at_beginning
+            assert not first.sessions[0].reached_end
             release.set()
             await wait_until(lambda: store.flows.get_flow(flow.id).state.value == "review")
-            second = await http.get(endpoint, params={"cursor": first.json()["next_cursor"]})
-            assert second.status_code == 200, second.text
-            assert second.json()["items"][0]["content"]["text"] == "Fixed"
-            assert second.json()["has_more"]
-            # Flow continuation points to another session; this session is complete.
-            assert not second.json()["sessions"][0]["starts_at_beginning"]
-            assert second.json()["sessions"][0]["reached_end"]
-            third = await http.get(endpoint, params={"cursor": second.json()["next_cursor"]})
-            assert third.status_code == 200, third.text
-            item = third.json()["items"][0]
-            assert (item["attempt_id"], item["session_id"], item["session_generation"]) == (
+            second = await runtime.conversations.read(flow.id, first.next_cursor, 100)
+            assert second.items[0].content.text == "Fixed"
+            assert second.has_more
+            assert not second.sessions[0].starts_at_beginning
+            assert second.sessions[0].reached_end
+            third = await runtime.conversations.read(flow.id, second.next_cursor, 100)
+            source, = third.sessions
+            assert (source.attempt_id, source.session_id, source.session_generation) == (
                 continuation.id, other_session, 1,
             )
-            assert item["content"]["text"] == "Follow-up"
-            assert not third.json()["has_more"]
-            assert third.json()["sessions"][0]["starts_at_beginning"]
-            assert third.json()["sessions"][0]["reached_end"]
-            assert (await http.get(f"/api/flows/{flow.id + 1}/conversation")).status_code == 404
+            assert third.items[0].content.text == "Follow-up"
+            assert not third.has_more
+            assert source.starts_at_beginning and source.reached_end
             assert not broker._inflight
             assert worker.executions[flow.id].state.load().terminal.result.session_id == other_session
     finally:
         release.set()
-        await issuer.auth.close()
