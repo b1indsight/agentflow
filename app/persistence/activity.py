@@ -5,6 +5,7 @@ import json
 import re
 from datetime import datetime
 from difflib import unified_diff
+from pathlib import Path
 from typing import Literal
 
 from psycopg.types.json import Jsonb
@@ -18,6 +19,7 @@ from app.contracts.console import (
     InferenceNotice,
     InferenceNoticePage,
 )
+from app.contracts.conversation import HistoryItem
 from app.contracts.input_images import image_ref
 from app.contracts.turn import TurnContext
 from app.domain.flow_policy import ORIGIN_KINDS, FlowFact
@@ -26,7 +28,8 @@ from app.domain.models import Flow
 from app.github.console import Observation, display_body
 from app.github.text import visible_text
 from app.persistence.console_page import Cursor, resolve_snapshot, slice_page, source_statuses
-from app.persistence.database import LIVE_FLOW_SQL, Repository, Row, required
+from app.persistence.database import LIVE_FLOW_SQL, Database, Repository, Row, required
+from app.persistence.history_archive import HistoryWriter, read_history_body
 from app.persistence.job_activity import activity_alias, activity_keys, object_key_sql
 
 _FLOW_FACT_TITLES = {
@@ -88,8 +91,15 @@ def _display_body(alias: str) -> str:
     )
 
 
+def _display_identity(alias: str) -> str:
+    # Old inline rows and indexed records must compare equal across the storage transition.
+    return (
+        f"coalesce({alias}.metadata->'_history'->>'display',"
+        f"encode(sha256(convert_to({_display_body(alias)},'UTF8')),'hex'))"
+    )
+
+
 _CURRENT_DISPLAY_BODY = _display_body("current")
-_PREVIOUS_DISPLAY_BODY = _display_body("p")
 # A worker slot's message time orders the timeline, not successive observations of that slot.
 _OBJECT_KEY = f"CASE WHEN source='workflow_result' THEN {object_key_sql('key')} ELSE key END"
 _LATEST_ORDER = "ORDER BY object_key,deleted DESC,CASE WHEN source!='worker' THEN updated_at END DESC,version DESC"
@@ -103,8 +113,8 @@ _PREVIOUS = (
     " AND p.key IN (current.key, CASE WHEN current.source='workflow_result' THEN "
     f"{object_key_sql('current.key', alternate=True)} ELSE current.key END)"
     " AND (current.source='worker' OR p.updated_at<=current.updated_at) AND NOT p.deleted"
-    f" AND (p.title,{_PREVIOUS_DISPLAY_BODY}) IS DISTINCT FROM "
-    f"(current.title,{_CURRENT_DISPLAY_BODY})"
+    f" AND (p.title,{_display_identity('p')}) IS DISTINCT FROM "
+    f"(current.title,{_display_identity('current')})"
     " ORDER BY CASE WHEN p.source!='worker' THEN p.updated_at END DESC,p.version DESC LIMIT 1) END AS previous_version"
 )
 _SELECT = (
@@ -120,7 +130,9 @@ def _digest(content: dict[str, object]) -> str:
     return hashlib.sha256(json.dumps(content, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _preview(row: Row) -> ActivityItem:
+def _preview(root: Path | None, flow_id: int, row: Row) -> ActivityItem:
+    if (text := read_history_body(root, flow_id, row)) is not None:
+        row.update(body=text[:2000], body_length=len(text))
     # A historical HTML comment can span the preview boundary. Filter before slicing.
     if row["key"].startswith("github:"):
         body = display_body(row["kind"], row["body"])
@@ -153,8 +165,19 @@ def _escape_nul(item: Observation) -> Observation:
 class ActivityStore(Repository):
     """Serialize publication with its archive rows, without sequence/commit visibility gaps."""
 
+    def __init__(self, db: Database, history_root: Path | None = None) -> None:
+        super().__init__(db)
+        self.history_root = history_root
+
+    def append_worker(self, flow_id: int, item: Observation, writer: HistoryWriter, record: HistoryItem) -> bool:
+        if item.source != "worker" or not item.attempt_id or item.key.startswith("flow:"):
+            raise ValueError("missing worker history identity")
+        return self._append(flow_id, item, writer, record)
+
     def append(self, flow_id: int, item: Observation) -> bool:
         """Collect external versions without allowing them to impersonate workflow evidence."""
+        if item.source == "worker":
+            raise ValueError("Worker activity requires an indexed history record")
         if item.source == "flow" or item.key.startswith("flow:"):
             raise ValueError("Flow evidence requires the internal activity writer")
         return self._append(flow_id, item)
@@ -238,10 +261,14 @@ class ActivityStore(Repository):
             model=ActivityItem,
         )
 
-    def _append(self, flow_id: int, item: Observation) -> bool:
+    def _append(
+        self, flow_id: int, item: Observation, writer: HistoryWriter | None = None, record: HistoryItem | None = None,
+    ) -> bool:
         # PostgreSQL TEXT/JSONB cannot store NUL. Keep its visible escape and disclose
         # the encoding; hash the original so a literal escape is a different version.
         content = item.model_dump(mode="json", exclude={"source"})
+        if record is not None and item.kind != "message":
+            content["history"] = record.model_dump(mode="json")
         alias = activity_alias(item.key) if item.source == "workflow_result" else None
         item = _escape_nul(item)
         stored_alias = alias.replace("\0", "\\u0000") if alias else None
@@ -290,14 +317,17 @@ class ActivityStore(Repository):
                 )
             if duplicate:
                 return False
+            metadata: dict[str, object] = dict(item.metadata)
+            if writer is not None and record is not None:
+                metadata["_history"] = writer.add(record)
             version = row["activity_version"] + 1
             tx.exec(
                 "INSERT INTO console_activity(flow_id,version,attempt_id,key,source,kind,occurred_at,updated_at,"
                 "author,title,body,url,parent_key,deleted,metadata,digest)"
                 " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                 (flow_id, version, item.attempt_id, item.key, item.source, item.kind,
-                 item.occurred_at, item.updated_at, item.author, item.title, item.body,
-                 item.url, item.parent_key, item.deleted, Jsonb(item.metadata), digest),
+                 item.occurred_at, item.updated_at, item.author, item.title, "" if record is not None else item.body,
+                 item.url, item.parent_key, item.deleted, Jsonb(metadata), digest),
             )
             tx.exec("UPDATE console_flows SET activity_version=%s WHERE flow_id=%s", (version, flow_id))
             if item.source == "issue.description" and not item.deleted:
@@ -380,7 +410,7 @@ class ActivityStore(Repository):
             next_cursor = encode(rows[-1])
         return ActivityPage(
             previous_cursor=previous,
-            items=[_preview(row) for row in rows],
+            items=[_preview(self.history_root, flow_id, row) for row in rows],
             snapshot=snapshot,
             total=total,
             has_more=more,
@@ -401,9 +431,9 @@ class ActivityStore(Repository):
             " SELECT CASE WHEN n.deleted THEN 'deleted' WHEN o.object_key IS NOT NULL THEN 'edited'"
             " WHEN n.occurred_at<(SELECT max(occurred_at) FROM old) THEN 'backfilled' ELSE 'new' END AS kind,"
             " count(*) AS n FROM new n LEFT JOIN old o USING(object_key)"
-            f" WHERE n.version IS DISTINCT FROM o.version AND (o.object_key IS NULL OR (n.title,{_display_body('n')},"
-            f"n.deleted,n.metadata,n.author,n.url,n.parent_key) IS DISTINCT FROM (o.title,{_display_body('o')},"
-            "o.deleted,o.metadata,o.author,o.url,o.parent_key)) GROUP BY 1",
+            f" WHERE n.version IS DISTINCT FROM o.version AND (o.object_key IS NULL OR (n.title,{_display_identity('n')},"
+            f"n.deleted,n.metadata-'_history',n.author,n.url,n.parent_key) IS DISTINCT FROM (o.title,{_display_identity('o')},"
+            "o.deleted,o.metadata-'_history',o.author,o.url,o.parent_key)) GROUP BY 1",
             (flow_id, before, flow_id, after),
         )
         return {row["kind"]: row["n"] for row in rows}
@@ -435,7 +465,7 @@ class ActivityStore(Repository):
             )
         page, more = slice_page(rows, limit)
         return ActivityPage(
-            items=[_preview(row) for row in page],
+            items=[_preview(self.history_root, flow_id, row) for row in page],
             snapshot=snapshot,
             total=total,
             has_more=more,
@@ -467,14 +497,16 @@ class ActivityStore(Repository):
             )
         body = _display_body("")
         row = self._db.one(
-            f"SELECT kind,CASE WHEN key LIKE 'github:%%' THEN {body} ELSE substring({body} FROM %s FOR %s) END AS text,"
+            f"SELECT kind,source,attempt_id,metadata,CASE WHEN key LIKE 'github:%%' THEN {body} ELSE substring({body} FROM %s FOR %s) END AS text,"
             f"length({body}) AS n"
             " FROM console_activity WHERE flow_id=%s AND key=ANY(%s) AND version=%s",
             (offset + 1, limit, flow_id, activity_keys(key), version),
         )
         if row is None:
             raise ConsoleFailure("content_not_found", 404)
-        if key.startswith("github:"):
+        if (archived := read_history_body(self.history_root, flow_id, row)) is not None:
+            row.update(text=archived[offset:offset + limit], n=len(archived))
+        elif key.startswith("github:"):
             text = display_body(row["kind"], row["text"])
             row.update(text=text[offset:offset + limit], n=len(text))
         if offset > row["n"]:
@@ -489,7 +521,7 @@ class ActivityStore(Repository):
         """Compare complete immutable text, with explicit CPU/input budgets, never a clipped diff."""
         with self._db.read_snapshot() as tx:
             current = tx.one(
-                f"SELECT kind,left({_CURRENT_DISPLAY_BODY},65537) AS body,left(title,4097) AS title,{_PREVIOUS}"
+                f"SELECT kind,source,attempt_id,metadata,left({_CURRENT_DISPLAY_BODY},65537) AS body,left(title,4097) AS title,{_PREVIOUS}"
                 " FROM console_activity current WHERE flow_id=%s AND key=ANY(%s) AND version=%s",
                 (flow_id, activity_keys(key), version),
             )
@@ -499,11 +531,13 @@ class ActivityStore(Repository):
             if previous is None:
                 raise ConsoleFailure("previous_version_not_found", 404)
             old = required(tx.one(
-                f"SELECT kind,left({_display_body('')},65537) AS body,left(title,4097) AS title"
+                f"SELECT kind,source,attempt_id,metadata,left({_display_body('')},65537) AS body,left(title,4097) AS title"
                 " FROM console_activity WHERE flow_id=%s AND key=ANY(%s) AND version=%s",
                 (flow_id, activity_keys(key), previous),
             ))
         for item in (old, current):
+            if (text := read_history_body(self.history_root, flow_id, item)) is not None:
+                item["body"] = text
             if len(item["body"]) > 65536 or len(item["title"]) > 4096:
                 raise ConsoleFailure("diff_too_large", 422)
             if key.startswith("github:"):

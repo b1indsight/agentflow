@@ -17,7 +17,7 @@ from app.github import GitHubApp, GitHubError, Repository, retry_delay
 from app.github.console import Observation, read_source, sources
 from app.persistence.console_sync import ConsoleSyncStore, SyncClaim
 from app.persistence.database import Database
-from app.persistence.history_archive import HistoryWriteError, save_history
+from app.persistence.history_archive import HistoryWriteError
 
 _HISTORY_CURSOR = "jsonl-v1:"
 
@@ -61,8 +61,20 @@ class ConsoleSynchronizer:
             return await _drain(task)
 
     async def run(self) -> None:
+        # Move at most one old Attempt between batches. Existing snapshots remain readable meanwhile.
+        legacy: list[tuple[int, int]] | None = None
         while True:
             try:
+                if self.history_root is not None:
+                    if legacy is None:
+                        legacy = await self.db(self.store.legacy_attempts)
+                    if legacy:
+                        flow_id, attempt_id = legacy[-1]
+                        try:
+                            await self.db(partial(self.store.migrate_attempt, self.history_root, flow_id, attempt_id))
+                        except (HistoryWriteError, ValueError):
+                            logger.warning("Retaining inline history for Flow {} Attempt {}", flow_id, attempt_id)
+                        legacy.pop()
                 claims = []
                 for _ in range(4):
                     claim = await self.db(self.store.claim)
@@ -80,6 +92,8 @@ class ConsoleSynchronizer:
                             if not task.done() and not task.cancelling():
                                 task.cancel()
                         await _drain(asyncio.gather(*tasks, return_exceptions=True))
+                    continue
+                if legacy:
                     continue
             except (DatabaseError, PoolTimeout):
                 logger.warning(
@@ -114,12 +128,8 @@ class ConsoleSynchronizer:
                     if page.flow_id != claim.flow_id:
                         raise ConversationFailure("invalid_response")
                     checkpoint = page.next_cursor
-                    save_records = None
-                    if self.history_root is not None:
-                        if page.sessions:
-                            save_records = partial(save_history, self.history_root, page)
-                        if checkpoint:
-                            checkpoint = _HISTORY_CURSOR + checkpoint
+                    if self.history_root is not None and checkpoint:
+                        checkpoint = _HISTORY_CURSOR + checkpoint
                     limitations: list[str] = []
                     items = [self._worker(item, page.sessions[0], claim) for item in page.items]
                     if any(item.truncated for item in page.items):
@@ -129,7 +139,7 @@ class ConsoleSynchronizer:
                             claim,
                             items,
                             cursor=checkpoint,
-                            save_records=save_records,
+                            history_root=self.history_root, records=page.items,
                             more=page.has_more,
                             limitations=limitations,
                             unavailable_reason=page.unavailable_reason,
@@ -218,12 +228,10 @@ class ConsoleSynchronizer:
         if item.kind != "message":
             body = body or item.content.arguments or ""
             original_size = len(body)
-            body = body[:2000]
             metadata.update(
                 summary=True,
                 displayed_characters=original_size,
-                summary_truncated=original_size > len(body),
-                query="conversation",
+                summary_truncated=False,
                 arguments_available=item.content.arguments is not None,
             )
         return Observation(

@@ -14,6 +14,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from app.contracts import conversation
+from app.contracts.console import ConsoleFailure
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.workers.conversation import ConversationService
 from app.controler.workflow.job_scheduling import JobSchedulingService
@@ -23,9 +24,9 @@ from app.github import GitHubApp
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.persistence.console_sync import ConsoleSyncStore, SyncClaim
-from app.persistence.history_archive import save_history
+from app.persistence.history_archive import HistoryWriteError, HistoryWriter
 from app.persistence.store import Store
-from tests.flow_fixtures import enqueue_job, sql_all, sql_exec, sql_one
+from tests.flow_fixtures import activity_record, enqueue_job, sql_all, sql_exec, sql_one
 from tests.workspace_fixtures import register_worker
 
 
@@ -178,6 +179,7 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
         assert issue_flow.current_attempt_id != attempt.id
     await sync.handle(claim)
     conversations.read.assert_awaited_once_with(issue_flow.id, None, 50)
+    activity = ActivityStore(store.database, tmp_path)
     first = activity.page(issue_flow.id)
     message = next(i for i in first.items if i.source == "worker" and i.kind == "message")
     assert message.key == f"worker:{attempt.id}:0:record-1"
@@ -188,7 +190,12 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     summary = next(i for i in first.items if i.kind == "tool_call")
     assert summary.title == "shell\\u0000"
     assert summary.body == "x" * 2000
-    assert summary.metadata["summary_truncated"] and summary.metadata["query"] == "conversation"
+    assert summary.body_length == 3000
+    assert activity.content(issue_flow.id, summary.key, summary.version, 2000).text == "x" * 1000
+    assert "_history" not in summary.metadata
+    rows = sql_all(store, "SELECT body,metadata FROM console_activity WHERE source='worker'")
+    assert len(rows) == 3 and all(row["body"] == "" and "_history" in row["metadata"] for row in rows)
+    assert all("worker display body" not in str(row) and "x" * 100 not in str(row) for row in rows)
     ConsoleStore(store._db).request_sync(issue_flow.id)
     only_worker(store._db)
     if resume_during_read:
@@ -700,29 +707,121 @@ async def test_history_write_failure_preserves_checkpoint_and_replays_old_summar
 
 
 def test_attempt_archive_requires_complete_local_prefix_for_continuation(tmp_path):
-    session = conversation.SessionHistory(
-        attempt_id=7, session_id="12345678-1234-1234-1234-123456789abc",
-        session_generation=1, status="available", starts_at_beginning=True, reached_end=True,
-    )
-    page = conversation.ConversationPage(flow_id=3, sessions=[session])
+    writer = HistoryWriter(tmp_path, 3, 7, None)
+    assert writer.flush() == "0"
     path = tmp_path / "3" / "7.jsonl"
-    assert save_history(tmp_path, page, None) == "0"
     assert path.read_bytes() == b""
-    session.starts_at_beginning = False
-    page.items = [conversation.HistoryItem(
-        id=f"{session.session_id}:recorded:1", role="assistant", kind="message",
+    record = conversation.HistoryItem(
+        id="recorded:1", role="assistant", kind="message",
         content=conversation.ConversationContent(text="第一行\n第二行"),
-    )]
-    end = save_history(tmp_path, page, "0")
+    )
+    writer.add(record)
+    end = writer.flush()
     assert end == str(path.stat().st_size)
     assert len(path.read_bytes().splitlines()) == 1
     assert conversation.HistoryItem.model_validate_json(path.read_bytes()).id == "recorded:1"
     path.write_bytes(b"short")
-    for checkpoint in (end, None):
-        with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
-            save_history(tmp_path, page, checkpoint)
-        assert path.read_bytes() == b"short"
+    with pytest.raises(HistoryWriteError):
+        HistoryWriter(tmp_path, 3, 7, end).flush()
+    assert path.read_bytes() == b"short"
     path.unlink()
-    with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
-        save_history(tmp_path, page, end)
+    with pytest.raises(HistoryWriteError):
+        HistoryWriter(tmp_path, 3, 7, end).flush()
     assert not path.exists()
+
+
+async def test_worker_body_versions_use_immutable_jsonl_ranges(store, issue_flow, tmp_path):
+    flow_id = issue_flow.id
+    session = session_history(issue_flow)
+    conversations = Mock(spec=ConversationService)
+    sync = ConsoleSynchronizer(Mock(), conversations, database=store.database, history_root=tmp_path)
+    reader = ActivityStore(store.database, tmp_path)
+
+    async def publish(text):
+        only_worker(store.database)
+        sql_exec(store, "UPDATE console_sync SET next_at=now(),cursor=NULL WHERE source='worker'")
+        claim = sync.store.claim()
+        assert claim and claim.source == "worker"
+        record = conversation.HistoryItem(
+            id=f"{session.session_id}:recorded:1", role="assistant", kind="message",
+            content=conversation.ConversationContent(text=text),
+        )
+        conversations.read = AsyncMock(return_value=conversation.ConversationPage(
+            flow_id=flow_id, sessions=[session], items=[record], next_cursor="tail",
+        ))
+        await sync.handle(claim)
+
+    original = "甲🙂" * 1100
+    await publish(original)
+    first = reader.page(flow_id)
+    old = first.items[0]
+    assert old.body == original[:2000] and old.body_length == 2200
+    await publish("修正")
+    changed = reader.page(flow_id, since=first.snapshot)
+    assert changed.changes == {"edited": 1}
+    current = changed.items[0]
+    assert current.previous_version == old.version
+    assert reader.versions(flow_id, old.key).items == [old, current]
+    assert reader.page(flow_id, snapshot=first.snapshot).items == first.items
+    assert reader.content(flow_id, old.key, old.version, 1999, 10).text == original[1999:2009]
+    patch = reader.content(flow_id, old.key, current.version, 0, compare=True)
+    assert f"-{original}" in patch.text and "+修正" in patch.text
+    await publish("修正")
+    path = tmp_path / str(flow_id) / f"{session.attempt_id}.jsonl"
+    assert len(path.read_bytes().splitlines()) == 2
+    data = path.read_bytes()
+    path.write_bytes(data.replace("修正".encode(), "错误".encode()))
+    with pytest.raises(ConsoleFailure, match="history_unavailable"):
+        reader.content(flow_id, old.key, current.version, 0)
+    assert reader.page(flow_id, snapshot=first.snapshot).items == first.items
+    path.unlink()
+    with pytest.raises(ConsoleFailure, match="history_unavailable"):
+        reader.page(flow_id)
+
+
+def test_inline_worker_migration_preserves_snapshot_and_reuses_existing_lines(store, issue_flow, tmp_path):
+    flow_id, attempt_id = issue_flow.id, issue_flow.required_attempt_id
+    reader = ActivityStore(store.database, tmp_path)
+    sync = ConsoleSyncStore(store.database)
+    for key in ("first", "second"):
+        # Model an existing pre-index row, bypassing the new public write guard.
+        reader._append(flow_id, activity_record(
+            issue_flow, f"worker:{key}", "worker", "message", "assistant",
+            body=key, attempt_id=attempt_id, metadata={"record_id": key, "session_generation": 0, "session_id": "old"},
+        ))
+    before = reader.page(flow_id)
+    writer = HistoryWriter(tmp_path, flow_id, attempt_id, None)
+    writer.add(conversation.HistoryItem(
+        id="first", role="assistant", kind="message", content=conversation.ConversationContent(text="first"),
+    ))
+    sql_exec(store, "INSERT INTO console_sync(flow_id,source,cursor,pending) VALUES(%s,%s,%s,FALSE)",
+             (flow_id, f"worker:{attempt_id}:0:old", writer.flush()))
+    assert sync.legacy_attempts() == [(flow_id, attempt_id)]
+    broken = tmp_path / "broken"
+    broken.touch()
+    with pytest.raises(HistoryWriteError):
+        sync.migrate_attempt(broken, flow_id, attempt_id)
+    assert reader.page(flow_id) == before
+    sync.migrate_attempt(tmp_path, flow_id, attempt_id)
+    assert not sync.legacy_attempts()
+    assert reader.page(flow_id) == before
+    assert len(writer.path.read_bytes().splitlines()) == 2
+    assert not sql_one(store, "SELECT 1 FROM console_activity WHERE source='worker' AND body<>''")
+    assert sql_all(store, "SELECT source FROM console_sync WHERE source LIKE 'worker:%'") == [
+        {"source": f"worker:{attempt_id}"},
+    ]
+    sql_exec(store, "DELETE FROM console_sync WHERE source LIKE 'worker:%'")
+    with pytest.raises(HistoryWriteError):
+        sync.migrate_attempt(tmp_path, flow_id, attempt_id)
+    assert reader.page(flow_id) == before
+
+
+def test_migration_does_not_guess_between_tool_versions_with_same_preview(tmp_path):
+    writer = HistoryWriter(tmp_path, 3, 7, None)
+    preview = "x" * 2000
+    for suffix in ("first", "second"):
+        writer.add(conversation.HistoryItem(
+            id="tool", role="tool", kind="tool_result",
+            content=conversation.ConversationContent(text=preview + suffix),
+        ))
+    assert HistoryWriter(tmp_path, 3, 7, writer.flush()).existing() == {}

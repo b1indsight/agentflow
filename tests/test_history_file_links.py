@@ -482,7 +482,7 @@ async def test_uploaded_history_and_refresh_use_real_registered_files(
         publish = worker.publish_files
         jobs_before = store.jobs.list_jobs(flow.id)
         console = ConsoleStore(store.database)
-        archive = ActivityStore(store.database)
+        archive = ActivityStore(store.database, runtime.settings.history_root)
         for available in (False, True):
             monkeypatch.setattr(worker, "publish_files", publish if available else AsyncMock(side_effect=FileFailure("query_timeout")))
             console.request_sync(flow.id, active_only=False)
@@ -499,8 +499,10 @@ async def test_uploaded_history_and_refresh_use_real_registered_files(
             assert current.total == 53
             assert not runtime.console.store.claim()
             if not available:
+                before = current
                 assert current.items[0].body == text.replace(destination, "*" * len(f"{LINK}#name=report.md"))
                 continue
+            assert archive.page(flow.id, snapshot=before.snapshot, limit=50).items == before.items
             rewritten = current.items[0].body
             assert rewritten.startswith("[报告](</api/files/")
             link_id = rewritten.removeprefix("[报告](</api/files/").removesuffix(">)").split("#")[0]

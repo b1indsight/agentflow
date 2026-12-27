@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- Worker 消息和工具正文改由每个 Attempt 的 JSONL 文件提供，`console_activity` 只保存这些活动的元数据和索引。升级后后台迁移旧正文，备份和恢复时需同时保留 PostgreSQL 和历史目录。
+
 - 移除 `GET /api/flows/{flow_id}/conversation`。网页会话页继续使用 `GET /api/flows/{flow_id}/activity` 读取已同步的活动，追加 `refresh=true` 可请求后台同步。
 
 - 控制面后台同步按 Flow 分目录，每个 Attempt 保存一个 JSONL 文件。归档记录 ID 去掉会话前缀，PostgreSQL 保存已提交的字节进度，写入失败保留原游标并重试。[目录与恢复](docs/architecture/conversation-api.md#控制面如何保存历史)

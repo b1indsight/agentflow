@@ -254,8 +254,8 @@ def issue_flow(store):
 
 
 @pytest.fixture
-def activity(store):
-    return ActivityStore(store.database)
+def activity(store, tmp_path):
+    return ActivityStore(store.database, tmp_path)
 
 
 @pytest.fixture

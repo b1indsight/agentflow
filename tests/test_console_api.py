@@ -56,6 +56,7 @@ from tests.flow_fixtures import (
     apply_flow_event,
     enqueue_job,
     later,
+    publish_activity,
     sql_all,
     sql_exec,
     sql_one,
@@ -71,7 +72,7 @@ from tests.workspace_fixtures import register_worker, report_settled
 
 
 @pytest.fixture
-def console_runtime(store):
+def console_runtime(store, tmp_path):
     issuer = AccessIssuer()
     return SimpleNamespace(
         database=store._db,
@@ -83,7 +84,7 @@ def console_runtime(store):
         startup=lambda: None,
         shutdown=issuer.auth.close,
         console_store=ConsoleStore(store._db),
-        console=ConsoleSynchronizer(SimpleNamespace(), SimpleNamespace(), database=store._db),
+        console=ConsoleSynchronizer(SimpleNamespace(), SimpleNamespace(), database=store._db, history_root=tmp_path),
         conversations=SimpleNamespace(read=AsyncMock()),
         worker_sessions=set(),
         request_skill_sync=Mock(),
@@ -1609,7 +1610,7 @@ def test_conversation_excludes_flow_audit_from_items_pagination_and_changes(clie
     assert initial["items"] == [] and initial["total"] == 0
     assert not initial["has_more"] and initial["next_cursor"] is None
     for source in ("issue.comments", "worker"):
-        activity.append(issue_flow.id, activity_record(issue_flow, source, source, "message", "owner", body="保留的会话正文"))
+        publish_activity(activity, issue_flow, activity_record(issue_flow, source, source, "message", "user", body="保留的会话正文"))
     first = client.get(
         path, headers=headers, params={"limit": 1, "since": initial["snapshot"]}
     ).json()
@@ -1827,8 +1828,8 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     await sync.handle(refresh)
     assert archive.read_bytes() == complete
     partial = archive.with_suffix(".partial")
-    assert partial.is_file()
-    with partial.open("ab") as stream:
+    assert not partial.exists()
+    with archive.open("ab") as stream:
         stream.write(b"interrupted")
     sync = ConsoleSynchronizer(Mock(), conversations, database=store._db, history_root=root)
     only_worker_due()
@@ -1837,6 +1838,7 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     await sync.handle(continuation)
     assert not partial.exists()
     assert archive.read_bytes() == complete
+    console_runtime.console = sync
 
     with TestClient(create_app(console_runtime)) as client:
         api_path = f"/api/flows/{issue_flow.id}/activity"

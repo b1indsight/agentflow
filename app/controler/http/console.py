@@ -529,7 +529,7 @@ async def activity(
     if refresh:
         await runtime.console.db(partial(runtime.console_store.request_sync, flow_id, active_only=False))
     page = await runtime.console.db(partial(
-        ActivityStore(runtime.database).page, flow_id,
+        ActivityStore(runtime.database, runtime.console.history_root).page, flow_id,
         backward=backward, cursor=cursor, snapshot=snapshot, since=since, parent=parent, limit=limit,
     ))
     for item in page.items:
@@ -548,7 +548,7 @@ async def versions(
     limit: int = Query(default=20, ge=1, le=50),
 ) -> ActivityPage:
     return await runtime.console.db(partial(
-        ActivityStore(runtime.database).versions, flow_id, key, cursor=cursor, snapshot=snapshot, limit=limit,
+        ActivityStore(runtime.database, runtime.console.history_root).versions, flow_id, key, cursor=cursor, snapshot=snapshot, limit=limit,
     ))
 
 
@@ -564,5 +564,5 @@ async def content(
 ) -> ContentPage:
     """Page archived body text, or return a complete patch with compare=true (offset must be zero)."""
     return await runtime.console.db(partial(
-        ActivityStore(runtime.database).content, flow_id, key, version, offset, limit, compare=compare,
+        ActivityStore(runtime.database, runtime.console.history_root).content, flow_id, key, version, offset, limit, compare=compare,
     ))

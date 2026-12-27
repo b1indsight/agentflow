@@ -4,16 +4,19 @@
 
 ## 控制面如何保存历史？
 
-Flow 状态变化、活动绑定的 Worker 重连或手动刷新会触发[后台同步](../../app/controler/console/sync.py)。控制面主动查询 Worker，每页最多 50 条，无需打开网页。升级后每个 Flow 首次同步从头补读，之后沿用 PostgreSQL 中的游标。已离线或已丢失的源记录无法凭活动摘要恢复。跨 Flow 的 MCP 查询仍直接访问 Worker。
+Flow 状态变化、活动绑定的 Worker 重连或手动刷新会触发[后台同步](../../app/controler/console/sync.py)。控制面主动查询 Worker，每页最多 50 条，无需打开网页。已有 JSONL 查询游标的 Flow 继续增量同步，旧版摘要游标从头补读。已离线或已丢失的源记录无法凭活动摘要恢复。跨 Flow 的 MCP 查询仍直接访问 Worker。
 
 [本地归档](../../app/persistence/history_archive.py)写入 `$AGENTFLOW_HISTORY_ROOT/<flow_id>/<attempt_id>.jsonl`。默认根目录为 `~/.local/share/agentflow/history`。Docker Compose 的 `serve_data` 和 Kubernetes 的 `agentflow-serve-history` 将数据持久化到容器内的 `/var/lib/agentflow/history`。每套数据库使用独立的私有目录，备份时停服并一起备份 PostgreSQL 和该目录。迁移时保留原文件，单独清空目录不会重置数据库游标。
 
-每个 Attempt 对应一个后端会话和一个 JSONL 文件。每行是一条 UTF-8 编码的 `HistoryItem`，按 Worker 返回顺序保存。文件路径和记录只使用 Attempt 范围内的身份，写入时去掉记录 `id` 的会话前缀。例如 `<session_id>:recorded:42` 保存为 `recorded:42`。工具参数和来源截断标记原样保留，附件只保存返回的引用。归档不会改写消息正文。文件可能含敏感对话，请限制访问并监控磁盘用量，目前不会自动清理。
+每个 Attempt 对应一个后端会话和一个 JSONL 文件。每行是一条 UTF-8 编码的 `HistoryItem`，按活动版本发布顺序追加。文件路径和记录只使用 Attempt 范围内的身份，写入时去掉记录 `id` 的会话前缀。例如 `<session_id>:recorded:42` 保存为 `recorded:42`。工具参数和来源截断标记原样保留，附件只保存返回的引用。归档不会改写消息正文。文件可能含敏感对话，请限制访问并监控磁盘用量，目前不会自动清理。
 
 [同步进度](../../app/persistence/console_sync.py)保存在 PostgreSQL 的 `console_sync` 表。每个 Flow 的 `worker` 行保存下一次查询用的游标，`worker:<attempt_id>` 行保存本地已提交的字节数。Worker 查询、任务续跑和控制台活动仍沿用原来的会话信息。
 
-- 增量同步先将新行写入文件并执行 `fsync`，再一起提交活动和两个游标。中途退出时，下次同步会截掉未提交的尾部。写盘失败保留原进度，显示 `history_write_failed`，30 秒后重试。
-- 完整重读已有归档时，先写同目录的 `.partial` 临时文件，字节进度带 `rebuild:` 前缀。读到末页再原子替换 JSONL。缺失或短于已提交长度的文件会触发从头重读。
+[活动索引](../../app/persistence/activity.py)在 PostgreSQL 的 `console_activity` 中保留 Worker 活动的身份、时间、版本、工具名等元数据。`body` 为空字符串，内部字段 `metadata._history` 记录文件偏移、字节长度和校验摘要。活动列表、正文分页、旧快照和版本对比按索引读取 JSONL。Flow 事件和 GitHub 讨论仍从数据库读取。
+
+- 增量同步和完整重读都只追加新版本。重复读到相同版本时跳过，内容变化时保留旧行，确保旧快照可读。先写文件并执行 `fsync`，再提交活动索引和两个游标。中途退出时，下次同步会截掉未提交的尾部。写盘失败保留原进度，显示 `history_write_failed`，30 秒后重试。
+- 控制面启动后，后台按 Attempt 迁移旧版 Worker 活动。优先复用匹配的 JSONL 行，缺失时写入数据库已有的正文，只有工具摘要时保留截断标记。文件校验通过后才清空数据库正文。无法确定 Attempt 的旧记录仍从数据库读取，迁移失败的记录在下次启动时重试。
+- 已建立索引的正文没有数据库副本。文件缺失、记录不完整或校验失败时，相关读取返回 HTTP 503（`history_unavailable`）。请停服并从同一次备份恢复数据库和历史目录，单独刷新无法恢复旧版本。
 - 旧版控制面 SQLite 文件保留在原处。新版本会在下次同步时从 Worker 补读生成 JSONL，不直接转换 SQLite。当前只保存本地文件，尚未上传到对象存储。
 
 ## 请求经过哪些模块？
