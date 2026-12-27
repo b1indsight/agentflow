@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 
 from pydantic import ValidationError
 
@@ -26,6 +27,7 @@ from app.contracts.protocol.queries import ConversationQuery, ConversationResult
 from app.contracts.protocol.tools import FlowHistoryPage, FlowHistoryQuery
 from app.controler.workers.history import HistoryCursors, HistorySource, HistoryWindows
 from app.controler.workflow.service import FlowReadOnly
+from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 
@@ -75,9 +77,10 @@ class ConversationBroker(BoundedQueryBroker[ConversationFailure]):
 
 
 class ConversationService:
-    """Resolve trusted flow/session metadata before sending a worker query."""
+    """Serve published activity, authorized Attempt reads and live Worker ingestion."""
 
-    def __init__(self, broker: ConversationBroker, *, database: Database) -> None:
+    def __init__(self, broker: ConversationBroker, *, database: Database, history_root: Path | None = None) -> None:
+        self.activity = ActivityStore(database, history_root)
         self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.broker = broker
@@ -111,7 +114,9 @@ class ConversationService:
         attempt = await asyncio.to_thread(self.attempts.get_attempt, attempt_id)
         if not attempt:
             raise ConversationFailure("no_session")
-        async for item in HistoryWindows(self, attempt).iter_items():
+        window = HistoryWindows(self, attempt)
+        await window.select_history(attempt.flow_id)
+        async for item in window.iter_items():
             yield item
 
     async def read(self, flow_id: int, cursor: str | None, limit: int) -> ConversationPage:

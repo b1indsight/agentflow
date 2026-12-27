@@ -22,6 +22,7 @@ from app.contracts.protocol.tools import (
 from app.domain.models import Attempt, FlowExecution
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore
+from app.persistence.history_archive import ArchivedHistory
 from app.persistence.jobs import JobStore
 
 if TYPE_CHECKING:
@@ -85,6 +86,7 @@ class Position:
     count: int
     pending: tuple[tuple[str, str], ...] = ()
     older: bool = False
+    archive_version: int | None = None
 
 
 def visible_item(
@@ -127,6 +129,7 @@ class HistoryWindows:
 
     def __init__(self, service: ConversationService, target: Attempt | HistorySource) -> None:
         self._service = service
+        self._archive: ArchivedHistory | None = None
         if isinstance(target, HistorySource):
             self.identity = target.identity
             self._worker_id: str | None = target.execution.worker_id
@@ -135,6 +138,18 @@ class HistoryWindows:
             self.identity = AttemptIdentity(target.id, target.codex_session_id, target.session_generation)
             self._worker_id = None
             self._read_only = False
+
+    async def select_history(self, flow_id: int, position: Position | None = None) -> None:
+        # Background ingestion never calls this method. A continuation cannot change sources.
+        if not self.identity.session_id or (position and position.archive_version is None):
+            return
+        previous = position.archive_version if position else None
+        self._archive = await asyncio.to_thread(
+            self._service.activity.archived_history, flow_id, self.identity.attempt_id,
+            self.identity.session_id, self.identity.session_generation, previous or 0,
+        )
+        if previous is not None and (not self._archive or self._archive.version < previous):
+            raise ConversationFailure("cursor_invalid")
 
     @property
     def archive_key(self) -> str | None:
@@ -158,7 +173,9 @@ class HistoryWindows:
             raise ConversationFailure("cursor_invalid" if cursor is not None else "history_unreadable") from exc
 
     async def read(self, cursor: str | None = None, limit: int = 100) -> HistoryPage:
-        """Read a worker page. Only the live MCP binding permits provisional history."""
+        """Read from the pinned snapshot or the original Worker."""
+        if self._archive is not None:
+            return await asyncio.to_thread(self._archive.page, cursor, limit)
         query = self._query(cursor, limit)
         if self._worker_id is None:
             self._worker_id = await asyncio.to_thread(self._service.attempts.session_worker, self.identity.attempt_id)
@@ -198,6 +215,7 @@ class HistoryWindows:
                 raise ConversationFailure("cursor_invalid")
 
         window = cls(service, source)
+        await window.select_history(source.execution.flow_id, position)
         try:
             return await window._scan(query, cursors, source, position, recheck)
         except ConversationFailure as exc:
@@ -256,13 +274,14 @@ class HistoryWindows:
         result = FlowHistoryPage(
             attempt_id=self.identity.attempt_id, items=list(items), status="ok" if items else "no_updates",
         )
+        version = self._archive.version if self._archive else None
         if not position and count > len(items):
-            result.older_cursor = cursors.save(source, Position(native, count - len(items), older=True))
+            result.older_cursor = cursors.save(source, Position(native, count - len(items), older=True, archive_version=version))
         if before is None:
             result.has_more = page.has_more
             if position and native == position.native:
                 result.next_cursor = query.cursor
             else:
                 pairs = tuple((key, ref) for key, refs in pending.items() for ref in refs)
-                result.next_cursor = cursors.save(source, Position(native, count, pairs))
+                result.next_cursor = cursors.save(source, Position(native, count, pairs, archive_version=version))
         return result

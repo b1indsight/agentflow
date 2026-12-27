@@ -137,6 +137,8 @@ Content-Type: application/json
 4. `no_session` 表示尚未登记会话，`worker_unavailable` 表示原机器不可用，`history_unavailable` 表示已知会话但本地记录尚不可读或后端不支持。等待后重读即可。目标不存在、已归档或不在权限范围内时统一返回 `source_unavailable`。
 5. 如果 A 的编码任务在历史页等待发送时停止或失去分配，Controller 会扣留历史页，只返回 `inactive coding assignment`。原有查询错误仍按原样返回。见[发送前撤权测试](../../tests/test_flow_history.py#L199)。
 
+当前轮已同步且空闲时，MCP 和 Fork 可以从控制面归档读取，即使原 Worker 已离线。运行中或同步尚未完成时，首次查询会联系原 Worker。见[离线读取和增量续读测试](../../tests/test_console_sync.py)。
+
 在同一个 Flow 上对照三个入口。首轮未退出时，后台同步和 fork 仍看不到观测会话。重新开工后，后台同步可回看旧轮次，fork 和 MCP 都只读当前轮。将后台同步游标传给 MCP 或反向使用，查询应当被拒绝。见[多轮查询和游标隔离测试](../../tests/test_lossy_flow_fork.py)和[旧同步游标兼容测试](../../tests/test_conversation_proxy.py)。
 
 [首轮跨 Worker 验收](../../tests/test_flow_history.py#L25)让子进程在写出会话 ID 后保持运行，分别检查追加工具结果前后的响应，再让原 Job 正常结束并沿用游标。

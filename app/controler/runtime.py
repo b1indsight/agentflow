@@ -104,7 +104,7 @@ class ServerRuntime:
             database=database,
         )
         self.tools = FlowToolService(github, database=database, console=self.console_store, control=self.service)
-        self.conversations = ConversationService(conversations, database=database)
+        self.conversations = ConversationService(conversations, database=database, history_root=settings.history_root)
         self.files = FileService(self.gateway, database=database, rules=settings.file_share_rules)
         self.console = ConsoleSynchronizer(
             github, self.conversations, database=database, history_root=settings.history_root,

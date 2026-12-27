@@ -825,3 +825,83 @@ def test_migration_does_not_guess_between_tool_versions_with_same_preview(tmp_pa
             content=conversation.ConversationContent(text=preview + suffix),
         ))
     assert HistoryWriter(tmp_path, 3, 7, writer.flush()).existing() == {}
+
+
+async def test_unified_archive_reads_latest_slots_without_worker(store, issue_flow, tmp_path):
+    from app.contracts.protocol.tools import FlowHistoryQuery, ForkFlow
+    from app.controler.workers.flow.fork_history import select_history
+    from app.controler.workers.history import AttemptIdentity, HistorySource
+    from app.domain.models import FlowExecution
+
+    flow_id = issue_flow.id
+    session = session_history(issue_flow)
+    attempt = store.attempts.get_current_attempt(issue_flow)
+    attempt.codex_session_id = session.session_id
+    store.attempts.update_attempt(attempt)
+    broker = AsyncMock()
+    service = ConversationService(broker, database=store.database, history_root=tmp_path)
+    source = HistorySource(
+        1, FlowExecution(flow_id=flow_id, worker_id="offline", workspace="x", generation=1),
+        AttemptIdentity(attempt.id, session.session_id, 0),
+    )
+    link = "/api/files/" + "a" * 32
+
+    def record(index, text, kind="message", role="assistant"):
+        return conversation.HistoryItem(
+            id=f"{session.session_id}:recorded:{index}", role=role, kind=kind,
+            call_id="private" if kind != "message" else None,
+            content=conversation.ConversationContent(text=text),
+        )
+
+    async def publish(items):
+        only_worker(store.database)
+        sql_exec(store, "UPDATE console_sync SET next_at=now(),dirty=FALSE WHERE source='worker'")
+        responses = Mock()
+        responses.read = AsyncMock(return_value=conversation.ConversationPage(
+            flow_id=flow_id, sessions=[session], items=items, next_cursor="tail",
+        ))
+        sync = ConsoleSynchronizer(Mock(), responses, database=store.database, history_root=tmp_path)
+        claim = sync.store.claim()
+        assert claim
+        await sync.handle(claim)
+
+    await publish([
+        record(1, "old"), record(2, "secret", "tool_call"), record(3, "secret", "tool_result", "tool"),
+        record(4, "hidden", role="system"), record(5, "last"),
+    ])
+    await publish([record(1, "updated " + link)])
+    assert service.activity.page(flow_id).total == 5
+
+    async def read(cursor=None):
+        return await service.read_flow_history(FlowHistoryQuery(flow_id=flow_id, limit=2, cursor=cursor), lambda: source)
+
+    tail = await read()
+    assert tail.older_cursor and tail.next_cursor
+    assert tail.items[0].status == "completed" and tail.items[1].text == "last"
+    older = await read(tail.older_cursor)
+    assert older.items[0].text == "updated " + "*" * len(link)
+    assert older.items[1].ref == tail.items[0].ref
+    assert (await read(tail.next_cursor)).status == "no_updates"
+    prefix = await select_history(service, ForkFlow(flow_id=flow_id, through_item_id=record(5, "").id), attempt.id)
+    assert isinstance(prefix, str) and "updated" in prefix and "last" in prefix
+    assert all(value not in prefix for value in ("old", "private", "secret", "hidden", link))
+    broker.query.assert_not_awaited()
+
+    # Re-check the caller after archive I/O just as for live responses.
+    revoked = Mock(side_effect=[source, conversation.ConversationFailure("cursor_invalid")])
+    with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
+        await service.read_flow_history(FlowHistoryQuery(flow_id=flow_id), revoked)
+    assert revoked.call_count == 2
+    await publish([record(6, "new")])
+    delta = await read(tail.next_cursor)
+    assert [item.text for item in delta.items] == ["new"]
+    await publish([record(1, "edited")])
+    with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
+        await read(tail.next_cursor)
+    (tmp_path / str(flow_id) / f"{attempt.id}.jsonl").unlink()
+    assert (await read()).status == "history_unavailable"
+    broker.query.assert_not_awaited()
+    only_worker(store.database)
+    broker.query.side_effect = conversation.ConversationFailure("worker_unavailable")
+    assert (await read()).status == "worker_unavailable"
+    assert broker.query.await_args.args[1].read_only

@@ -8,6 +8,8 @@
 
 ## Unreleased
 
+- 网页、MCP 和 Fork 共用控制面历史查询服务。MCP 和 Fork 可离线读取已同步的空闲 Attempt，运行中的会话仍由 Worker 提供实时历史。
+
 - Worker 消息和工具正文改由每个 Attempt 的 JSONL 文件提供，`console_activity` 只保存这些活动的元数据和索引。升级后后台迁移旧正文，备份和恢复时需同时保留 PostgreSQL 和历史目录。
 
 - 移除 `GET /api/flows/{flow_id}/conversation`。网页会话页继续使用 `GET /api/flows/{flow_id}/activity` 读取已同步的活动，追加 `refresh=true` 可请求后台同步。

@@ -85,7 +85,7 @@ def console_runtime(store, tmp_path):
         shutdown=issuer.auth.close,
         console_store=ConsoleStore(store._db),
         console=ConsoleSynchronizer(SimpleNamespace(), SimpleNamespace(), database=store._db, history_root=tmp_path),
-        conversations=SimpleNamespace(read=AsyncMock()),
+        conversations=ConversationService(Mock(), database=store._db, history_root=tmp_path),
         worker_sessions=set(),
         request_skill_sync=Mock(),
     )
@@ -1758,8 +1758,8 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
         seen_cursors.append(request.cursor)
         return reader.read_history(request)
 
-    conversations = ConversationService(SimpleNamespace(query=query), database=store._db)
     root = tmp_path / "controller"
+    conversations = ConversationService(SimpleNamespace(query=query), database=store._db, history_root=root)
     sync = ConsoleSynchronizer(Mock(), conversations, database=store._db, history_root=root)
 
     def only_worker_due(*, clear_dirty: bool = False) -> None:
@@ -1839,6 +1839,7 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     assert not partial.exists()
     assert archive.read_bytes() == complete
     console_runtime.console = sync
+    console_runtime.conversations = conversations
 
     with TestClient(create_app(console_runtime)) as client:
         api_path = f"/api/flows/{issue_flow.id}/activity"

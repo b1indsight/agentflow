@@ -64,7 +64,7 @@ from app.domain.models import (
 )
 from app.github import GitHubError, GitHubErrorKind, Issue, Repository
 from app.github import repositories as repo_api
-from app.persistence.activity import ActivityStore, AgentInputStore, InferenceNoticeStore
+from app.persistence.activity import AgentInputStore, InferenceNoticeStore
 from app.persistence.flows import FlowStore
 from app.persistence.workers import SettingsConflict, SettingsStore, TextSetting, WorkerStore
 
@@ -529,7 +529,7 @@ async def activity(
     if refresh:
         await runtime.console.db(partial(runtime.console_store.request_sync, flow_id, active_only=False))
     page = await runtime.console.db(partial(
-        ActivityStore(runtime.database, runtime.console.history_root).page, flow_id,
+        runtime.conversations.activity.page, flow_id,
         backward=backward, cursor=cursor, snapshot=snapshot, since=since, parent=parent, limit=limit,
     ))
     for item in page.items:
@@ -548,7 +548,7 @@ async def versions(
     limit: int = Query(default=20, ge=1, le=50),
 ) -> ActivityPage:
     return await runtime.console.db(partial(
-        ActivityStore(runtime.database, runtime.console.history_root).versions, flow_id, key, cursor=cursor, snapshot=snapshot, limit=limit,
+        runtime.conversations.activity.versions, flow_id, key, cursor=cursor, snapshot=snapshot, limit=limit,
     ))
 
 
@@ -564,5 +564,5 @@ async def content(
 ) -> ContentPage:
     """Page archived body text, or return a complete patch with compare=true (offset must be zero)."""
     return await runtime.console.db(partial(
-        ActivityStore(runtime.database, runtime.console.history_root).content, flow_id, key, version, offset, limit, compare=compare,
+        runtime.conversations.activity.content, flow_id, key, version, offset, limit, compare=compare,
     ))

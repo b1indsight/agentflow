@@ -29,7 +29,7 @@ from app.github.console import Observation, display_body
 from app.github.text import visible_text
 from app.persistence.console_page import Cursor, resolve_snapshot, slice_page, source_statuses
 from app.persistence.database import LIVE_FLOW_SQL, Database, Repository, Row, required
-from app.persistence.history_archive import HistoryWriter, read_history_body
+from app.persistence.history_archive import ArchivedHistory, HistoryWriter, read_history_body
 from app.persistence.job_activity import activity_alias, activity_keys, object_key_sql
 
 _FLOW_FACT_TITLES = {
@@ -168,6 +168,35 @@ class ActivityStore(Repository):
     def __init__(self, db: Database, history_root: Path | None = None) -> None:
         super().__init__(db)
         self.history_root = history_root
+
+    def archived_history(
+        self, flow_id: int, attempt_id: int, session_id: str, generation: int, previous: int = 0,
+    ) -> ArchivedHistory | None:
+        """Prefer a fully published idle Attempt. Active and provisional sessions need live reads."""
+        if self.history_root is None:
+            return None
+        # An append can extend an MCP cursor. Editing a previously visible slot
+        # invalidates the counts and pending tool pairs saved with that cursor.
+        version = self._db.scalar(
+            "WITH slots AS (SELECT min(a.version) AS first,max(a.version) AS latest,"
+            " bool_and(a.metadata ? '_history') AS indexed FROM console_activity a"
+            " JOIN attempts t ON t.id=a.attempt_id AND t.flow_id=a.flow_id"
+            " AND t.codex_session_id=a.metadata->>'session_id'"
+            " AND t.session_generation::text=a.metadata->>'session_generation'"
+            " JOIN console_sync s ON s.flow_id=a.flow_id AND s.source='worker'"
+            " JOIN console_sync c ON c.flow_id=a.flow_id AND c.source=%s"
+            " WHERE a.flow_id=%s AND a.attempt_id=%s AND a.source='worker'"
+            " AND a.metadata->>'session_id'=%s AND a.metadata->>'session_generation'=%s"
+            " AND NOT s.pending AND s.status IN ('available','partial')"
+            " AND c.status='available' AND c.last_success_at IS NOT NULL AND NOT c.worker_scan_clean"
+            " AND NOT EXISTS (SELECT FROM jobs j WHERE j.attempt_id=a.attempt_id AND j.state='running')"
+            " GROUP BY a.key) SELECT max(latest) FROM slots"
+            " HAVING bool_and(indexed) AND NOT bool_or(first<=%s AND latest>%s)",
+            (f"worker:{attempt_id}", flow_id, attempt_id, session_id, str(generation), previous, previous),
+        )
+        if version is None:
+            return None
+        return ArchivedHistory(self._db, self.history_root, flow_id, attempt_id, session_id, generation, version)
 
     def append_worker(self, flow_id: int, item: Observation, writer: HistoryWriter, record: HistoryItem) -> bool:
         if item.source != "worker" or not item.attempt_id or item.key.startswith("flow:"):
