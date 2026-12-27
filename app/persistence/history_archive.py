@@ -1,37 +1,61 @@
-"""Controller-local copies of worker records, partitioned by Flow and Attempt."""
+"""One controller-local JSONL stream per Flow Attempt."""
 
-import sqlite3
-from contextlib import closing
+import os
 from pathlib import Path
 
-from app.contracts.conversation import ConversationPage
+from app.contracts.conversation import ConversationFailure, ConversationPage
 
 
 class HistoryWriteError(Exception):
     """Leave the durable source checkpoint in place for retry."""
 
 
-def save_history(root: Path, page: ConversationPage) -> None:
-    """Replay safely if the process stops between SQLite commit and PostgreSQL commit."""
-    if not page.items:
-        return
-    session, = page.sessions
-    directory = root / str(page.flow_id)
+_REBUILD = "rebuild:"
+
+
+def save_history(root: Path, page: ConversationPage, checkpoint: str | None) -> str | None:
+    """Return the byte checkpoint for the same transaction as the Worker cursor."""
+    (session,) = page.sessions
+    if session.status != "available":
+        return checkpoint
+    path = root / str(page.flow_id) / f"{session.attempt_id}.jsonl"
+    # Record IDs are scoped to a backend session. The Attempt already supplies that scope.
+    prefix = session.session_id + ":"
+    data = b"".join(
+        item.model_copy(update={"id": item.id.removeprefix(prefix)}).model_dump_json().encode() + b"\n"
+        for item in page.items
+    )
     try:
-        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-        path = directory / f"{session.attempt_id}.sqlite3"
-        with closing(sqlite3.connect(path, timeout=1)) as db, db:
-            db.execute(
-                "CREATE TABLE IF NOT EXISTS history (seq INTEGER PRIMARY KEY, session_id TEXT NOT NULL,"
-                " session_generation INTEGER NOT NULL, record_id TEXT NOT NULL, item TEXT NOT NULL,"
-                " UNIQUE(session_id, session_generation, record_id))"
-            )
-            db.executemany(
-                "INSERT INTO history(session_id, session_generation, record_id, item) VALUES (?,?,?,?)"
-                " ON CONFLICT(session_id, session_generation, record_id) DO UPDATE SET item=excluded.item"
-                " WHERE history.item<>excluded.item",
-                ((session.session_id, session.session_generation, item.id, item.model_dump_json())
-                 for item in page.items),
-            )
-    except (OSError, sqlite3.Error) as exc:
+        if session.starts_at_beginning:
+            # A refresh can span pages. Keep the last copy until the entire replacement is ready.
+            rebuilding = path.exists()
+            offset = 0
+        else:
+            if checkpoint is None:
+                raise ConversationFailure("cursor_invalid")
+            rebuilding = checkpoint.startswith(_REBUILD)
+            offset = int(checkpoint.removeprefix(_REBUILD))
+        target = path.with_suffix(".partial") if rebuilding else path
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if offset and not target.exists():
+            raise ConversationFailure("cursor_invalid")
+        with target.open("r+b" if offset else "wb") as stream:
+            size = stream.seek(0, os.SEEK_END)
+            if size < offset:
+                raise ConversationFailure("cursor_invalid")
+            if size != offset:
+                # A crash after fsync but before PostgreSQL commit left an uncommitted suffix.
+                stream.truncate(offset)
+                stream.seek(offset)
+            if data or size != offset or not offset:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            end = stream.tell()
+        if rebuilding:
+            if not session.reached_end:
+                return f"{_REBUILD}{end}"
+            target.replace(path)
+        return str(end)
+    except OSError as exc:
         raise HistoryWriteError from exc

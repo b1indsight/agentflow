@@ -6,11 +6,15 @@
 
 Flow 状态变化、活动绑定的 Worker 重连或手动刷新会触发[后台同步](../../app/controler/console/sync.py)。控制面主动查询 Worker，每页最多 50 条，无需打开网页。升级后每个 Flow 首次同步从头补读，之后沿用 PostgreSQL 中的游标。已离线或已丢失的源记录无法凭活动摘要恢复。HTTP 和 MCP 的直接读取仍访问 Worker。
 
-[本地归档](../../app/persistence/history_archive.py)写入 `$AGENTFLOW_HISTORY_ROOT/<flow_id>/<attempt_id>.sqlite3`。默认根目录为 `~/.local/share/agentflow/history`。Docker Compose 的 `serve_data` 和 Kubernetes 的 `agentflow-serve-history` 将数据持久化到容器内的 `/var/lib/agentflow/history`。每套数据库使用独立的私有目录，备份时停服并一起备份 PostgreSQL 和该目录。迁移时保留原文件，单独清空目录不会重置数据库游标。
+[本地归档](../../app/persistence/history_archive.py)写入 `$AGENTFLOW_HISTORY_ROOT/<flow_id>/<attempt_id>.jsonl`。默认根目录为 `~/.local/share/agentflow/history`。Docker Compose 的 `serve_data` 和 Kubernetes 的 `agentflow-serve-history` 将数据持久化到容器内的 `/var/lib/agentflow/history`。每套数据库使用独立的私有目录，备份时停服并一起备份 PostgreSQL 和该目录。迁移时保留原文件，单独清空目录不会重置数据库游标。
 
-按首次写入顺序查看记录可执行 `SELECT seq, session_id, session_generation, item FROM history ORDER BY seq`。每条 `item` 是 Worker 返回的 HistoryItem JSON，保留工具参数和来源截断标记。附件只保存返回的引用。文件可能含敏感对话，请限制访问并监控磁盘用量，目前不会自动清理。
+每个 Attempt 对应一个后端会话和一个 JSONL 文件。每行是一条 UTF-8 编码的 `HistoryItem`，按 Worker 返回顺序保存。文件路径和记录只使用 Attempt 范围内的身份，写入时去掉记录 `id` 的会话前缀。例如 `<session_id>:recorded:42` 保存为 `recorded:42`。工具参数和来源截断标记原样保留，附件只保存返回的引用。归档不会改写消息正文。文件可能含敏感对话，请限制访问并监控磁盘用量，目前不会自动清理。
 
-控制面在校验同步任务和 Attempt 归属后先提交本地文件，再提交活动和游标。若两次提交之间中断，重读按会话、代次和记录 ID 更新同一条记录。写盘失败时同步源显示 `history_write_failed`，30 秒后重试。
+[同步进度](../../app/persistence/console_sync.py)保存在 PostgreSQL 的 `console_sync` 表。每个 Flow 的 `worker` 行保存下一次查询用的游标，`worker:<attempt_id>` 行保存本地已提交的字节数。Worker 查询、任务续跑和控制台活动仍沿用原来的会话信息。
+
+- 增量同步先将新行写入文件并执行 `fsync`，再一起提交活动和两个游标。中途退出时，下次同步会截掉未提交的尾部。写盘失败保留原进度，显示 `history_write_failed`，30 秒后重试。
+- 完整重读已有归档时，先写同目录的 `.partial` 临时文件，字节进度带 `rebuild:` 前缀。读到末页再原子替换 JSONL。缺失或短于已提交长度的文件会触发从头重读。
+- 旧版控制面 SQLite 文件保留在原处。新版本会在下次同步时从 Worker 补读生成 JSONL，不直接转换 SQLite。当前只保存本地文件，尚未上传到对象存储。
 
 ## 请求经过哪些模块？
 

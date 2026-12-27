@@ -160,7 +160,7 @@ class ConsoleSyncStore(Repository):
         limitations: list[str],
         unavailable_reason: str | None = None,
         sessions: Sequence[SessionHistory] = (),
-        save_records: Callable[[], None] | None = None,
+        save_records: Callable[[str | None], str | None] | None = None,
         children: tuple[str, ...] | list[str] = (),
     ) -> bool:
         """Publish a claimed page atomically, rejecting retired remote ownership before any writes."""
@@ -188,9 +188,6 @@ class ConsoleSyncStore(Repository):
                 }
                 if attempt_ids != owned:
                     raise ValueError("worker Attempt does not belong to Flow")
-                # Fence local writes with the same claim and historical Attempt checks as activity.
-                if save_records is not None:
-                    save_records()
                 archive = ActivityStore(tx)
                 for item in items:
                     archive.append(claim.flow_id, item)
@@ -199,17 +196,24 @@ class ConsoleSyncStore(Repository):
                     claim.flow_id, claim.attempt_id, claim.pr_number, claim.activity_version, items,
                 )
             now = tx.now()
-            # These child rows are current per-session coverage, never queued work.
-            # Only a complete clean scan from that session's beginning repairs a gap.
+            # Each non-queued Attempt row tracks coverage and its local byte cursor.
             for session in sessions:
-                child_source = (
-                    f"worker:{session.attempt_id}:{session.session_generation}:{session.session_id}"
-                )
+                child_source = f"worker:{session.attempt_id}"
                 previous = tx.one(
-                    "SELECT reason,worker_scan_clean FROM console_sync"
+                    "SELECT reason,worker_scan_clean,cursor FROM console_sync"
                     " WHERE flow_id=%s AND source=%s FOR UPDATE",
                     (claim.flow_id, child_source),
                 )
+                if previous is None:
+                    # Carry forward any gap recorded under the former per-session key.
+                    previous = tx.one(
+                        "UPDATE console_sync SET source=%s WHERE flow_id=%s AND source=%s"
+                        " RETURNING reason,worker_scan_clean,cursor",
+                        (child_source, claim.flow_id, f"{child_source}:{session.session_generation}:{session.session_id}"),
+                    )
+                local_cursor = previous["cursor"] if previous else None
+                if save_records is not None:
+                    local_cursor = save_records(local_cursor)
                 scan_clean = session.status == "available" and (
                     session.starts_at_beginning
                     or (previous is not None and previous["worker_scan_clean"])
@@ -221,13 +225,13 @@ class ConsoleSyncStore(Repository):
                     reason = None
                 available = reason is None
                 tx.exec(
-                    "INSERT INTO console_sync(flow_id,source,pending,status,reason,last_success_at,worker_scan_clean)"
-                    " VALUES(%s,%s,FALSE,%s,%s,%s,%s) ON CONFLICT(flow_id,source) DO UPDATE"
+                    "INSERT INTO console_sync(flow_id,source,pending,status,reason,last_success_at,worker_scan_clean,cursor)"
+                    " VALUES(%s,%s,FALSE,%s,%s,%s,%s,%s) ON CONFLICT(flow_id,source) DO UPDATE"
                     " SET status=excluded.status,reason=excluded.reason,"
-                    " worker_scan_clean=excluded.worker_scan_clean,"
+                    " worker_scan_clean=excluded.worker_scan_clean,cursor=excluded.cursor,"
                     " last_success_at=coalesce(excluded.last_success_at,console_sync.last_success_at)",
                     (claim.flow_id, child_source, "available" if available else "partial",
-                     reason, now if available else None, scan_clean and not session.reached_end),
+                     reason, now if available else None, scan_clean and not session.reached_end, local_cursor),
                 )
             _enqueue_sources(tx, claim.flow_id, children, now)
             repeat = not more and source["dirty"]

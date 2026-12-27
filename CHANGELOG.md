@@ -8,7 +8,7 @@
 
 ## Unreleased
 
-- 控制面后台同步按 Flow 和 Attempt 将 Worker 返回的会话记录保存到本地 SQLite。写入失败保留原游标并重试。[目录与恢复](docs/architecture/conversation-api.md#控制面如何保存历史)
+- 控制面后台同步按 Flow 分目录，每个 Attempt 保存一个 JSONL 文件。归档记录 ID 去掉会话前缀，PostgreSQL 保存已提交的字节进度，写入失败保留原游标并重试。[目录与恢复](docs/architecture/conversation-api.md#控制面如何保存历史)
 
 - Worker 精简 Agent 驱动与历史子系统：Amp 改用单遍增量流解析器 `_AmpStream` 接入 `stream_stdout` 并移除 `observe_stdout` 与 8 MiB stdout 全量缓冲，`amp/history.py` 拆平 `_RepairBuilder`、共用块投影与 `open_history_file` 安全打开；`cli_process.py` 与 `history_store.py` 统一复用 `async_utils.shield_join`（支持 `on_cancel` 即时中止）；`CliCodingAgent` 上提共享执行信封、脱敏前原始长度校验与环境拼装并清理 Codex/Agy/Bub 冗余代码（同时统一 `parse_agy_session_id` 修复 `agy/usage.py` 非法 UUID 未捕获 `ValueError`）；`codex/converter.py` 拆离实时与回放转换，`history_redaction.py` 统一 `redact_history_item`/`tool_summary`，Codex 分页与初始模型设置迁入 `codex/history.py`（消费调用方传入的惰性行流，保持单向无存储依赖）；`history_links.py` 收窄 `_spans` 至文本目标并在 `_prepare` 合并内联媒体、短路纯文本 `link_record`；对外功能、协议、历史格式、权限控制与包边界保持不变。
 

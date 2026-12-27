@@ -1,9 +1,7 @@
 """Durable source recovery and active Worker history ingestion on real PostgreSQL."""
 
 import asyncio
-import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 from datetime import timedelta
 from queue import Queue
 from threading import Event
@@ -25,6 +23,7 @@ from app.github import GitHubApp
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.persistence.console_sync import ConsoleSyncStore, SyncClaim
+from app.persistence.history_archive import save_history
 from app.persistence.store import Store
 from tests.flow_fixtures import enqueue_job, sql_all, sql_exec, sql_one
 from tests.workspace_fixtures import register_worker
@@ -197,16 +196,15 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
         due = store.now() + timedelta(milliseconds=100)
         monkeypatch.setattr(store.database, "_clock", lambda: due)
     again = sync.store.claim()
-    assert again and again.cursor == "local-v1:eof-checkpoint"
+    assert again and again.cursor == "jsonl-v1:eof-checkpoint"
     assert again.attempt_id == issue_flow.current_attempt_id
     await sync.handle(again)
     conversations.read.assert_awaited_with(issue_flow.id, "eof-checkpoint", 50)
     directory = tmp_path / str(issue_flow.id)
-    path = directory / f"{attempt.id}.sqlite3"
+    path = directory / f"{attempt.id}.jsonl"
     assert list(directory.iterdir()) == [path]
-    with closing(sqlite3.connect(path)) as db:
-        records = db.execute("SELECT item FROM history ORDER BY seq").fetchall()
-    assert [conversation.HistoryItem.model_validate_json(row) for row, in records] == [item, tool, result]
+    records = path.read_bytes().splitlines()
+    assert [conversation.HistoryItem.model_validate_json(row) for row in records] == [item, tool, result]
     assert activity.page(issue_flow.id).snapshot == first.snapshot
     [answer] = [i for i in first.items if i.key == f"worker:{attempt.id}:0:record-3"]
     assert (answer.source, answer.author) == ("worker", "assistant")
@@ -670,6 +668,9 @@ async def test_history_write_failure_preserves_checkpoint_and_replays_old_summar
     )
     conversations = Mock(spec=ConversationService)
     conversations.read = AsyncMock(return_value=page)
+    legacy = f"worker:{session.attempt_id}:0:{session.session_id}"
+    sql_exec(store, "INSERT INTO console_sync(flow_id,source,pending,status) VALUES(%s,%s,FALSE,'available')",
+             (issue_flow.id, legacy))
     root = tmp_path / "history"
     root.touch()
     sync = ConsoleSynchronizer(Mock(), conversations, database=store.database, history_root=root)
@@ -681,6 +682,7 @@ async def test_history_write_failure_preserves_checkpoint_and_replays_old_summar
         "pending": True, "cursor": "old-summary", "reason": "history_write_failed",
     }
 
+    assert sql_one(store, "SELECT source FROM console_sync WHERE source=%s", (legacy,))
     root.unlink()
     sql_exec(store, "UPDATE console_sync SET next_at=now()")
     retry = sync.store.claim()
@@ -688,7 +690,39 @@ async def test_history_write_failure_preserves_checkpoint_and_replays_old_summar
     await sync.handle(claim)  # The old owner must not create a file.
     assert not root.exists()
     await sync.handle(retry)
-    assert (root / str(issue_flow.id) / f"{session.attempt_id}.sqlite3").is_file()
+    path = root / str(issue_flow.id) / f"{session.attempt_id}.jsonl"
+    assert sql_all(store, "SELECT source,cursor FROM console_sync WHERE source LIKE 'worker:%'") == [
+        {"source": f"worker:{session.attempt_id}", "cursor": str(path.stat().st_size)},
+    ]
     assert sql_one(store, "SELECT pending,cursor FROM console_sync WHERE source='worker'") == {
-        "pending": False, "cursor": "local-v1:end",
+        "pending": False, "cursor": "jsonl-v1:end",
     }
+
+
+def test_attempt_archive_requires_complete_local_prefix_for_continuation(tmp_path):
+    session = conversation.SessionHistory(
+        attempt_id=7, session_id="12345678-1234-1234-1234-123456789abc",
+        session_generation=1, status="available", starts_at_beginning=True, reached_end=True,
+    )
+    page = conversation.ConversationPage(flow_id=3, sessions=[session])
+    path = tmp_path / "3" / "7.jsonl"
+    assert save_history(tmp_path, page, None) == "0"
+    assert path.read_bytes() == b""
+    session.starts_at_beginning = False
+    page.items = [conversation.HistoryItem(
+        id=f"{session.session_id}:recorded:1", role="assistant", kind="message",
+        content=conversation.ConversationContent(text="第一行\n第二行"),
+    )]
+    end = save_history(tmp_path, page, "0")
+    assert end == str(path.stat().st_size)
+    assert len(path.read_bytes().splitlines()) == 1
+    assert conversation.HistoryItem.model_validate_json(path.read_bytes()).id == "recorded:1"
+    path.write_bytes(b"short")
+    for checkpoint in (end, None):
+        with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
+            save_history(tmp_path, page, checkpoint)
+        assert path.read_bytes() == b"short"
+    path.unlink()
+    with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
+        save_history(tmp_path, page, end)
+    assert not path.exists()

@@ -3,7 +3,6 @@
 import asyncio
 import base64
 import json
-import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, closing
@@ -1791,6 +1790,15 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     assert checkpoint is not None and checkpoint["cursor"] is not None
     eof_cursor = checkpoint["cursor"]
 
+    archive = root / str(issue_flow.id) / f"{attempt.id}.jsonl"
+    committed = archive.read_bytes()
+    assert SESSION.encode() not in committed
+    assert sql_one(store, "SELECT cursor FROM console_sync WHERE source=%s", (f"worker:{attempt.id}",)) == {
+        "cursor": str(len(committed)),
+    }
+    # Simulate a crash before the database transaction commits.
+    with archive.open("ab") as stream:
+        stream.write(b'{"uncommitted": true}\n{"part')
     # Append a new assistant reply after EOF and enqueue the next incremental sync.
     with path.open("a") as file:
         file.write(json.dumps(stamped("assistant", "Final appended assistant reply", 100)) + "\n")
@@ -1804,11 +1812,31 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     sync = ConsoleSynchronizer(Mock(), conversations, database=store._db, history_root=root)
     await sync.handle(third_claim)
     assert len(seen_cursors) == 3 and seen_cursors[2] is not None
-    with closing(sqlite3.connect(root / str(issue_flow.id) / f"{attempt.id}.sqlite3")) as db:
-        saved = [json.loads(row[0]) for row in db.execute("SELECT item FROM history ORDER BY seq")]
+    assert archive.read_bytes().startswith(committed)
+    saved = [json.loads(line) for line in archive.read_bytes().splitlines()]
     assert len(saved) > 50
     assert saved[-1]["content"]["text"] == "Final appended assistant reply"
     assert len({row["id"] for row in saved}) == len(saved)
+
+    # A full refresh keeps the complete snapshot readable between pages, even after restart.
+    complete = archive.read_bytes()
+    ConsoleStore(store._db).request_sync(issue_flow.id, active_only=False)
+    only_worker_due(clear_dirty=True)
+    refresh = sync.store.claim()
+    assert refresh and refresh.cursor is None
+    await sync.handle(refresh)
+    assert archive.read_bytes() == complete
+    partial = archive.with_suffix(".partial")
+    assert partial.is_file()
+    with partial.open("ab") as stream:
+        stream.write(b"interrupted")
+    sync = ConsoleSynchronizer(Mock(), conversations, database=store._db, history_root=root)
+    only_worker_due()
+    continuation = sync.store.claim()
+    assert continuation and continuation.cursor
+    await sync.handle(continuation)
+    assert not partial.exists()
+    assert archive.read_bytes() == complete
 
     with TestClient(create_app(console_runtime)) as client:
         api_path = f"/api/flows/{issue_flow.id}/activity"

@@ -1,7 +1,5 @@
 import asyncio
 import json
-import sqlite3
-from contextlib import closing
 
 import httpx
 import pytest
@@ -153,11 +151,11 @@ async def test_http_history_finishes_while_execution_is_paused(
                     claim = runtime.console.store.claim()
                     assert claim and claim.source == "worker"
                     await runtime.console.handle(claim)
-                    archive = runtime.settings.history_root / str(flow.id) / f"{attempt_id}.sqlite3"
+                    archive = runtime.settings.history_root / str(flow.id) / f"{attempt_id}.jsonl"
                     assert archive.is_file()
-                    with closing(sqlite3.connect(archive)) as db:
-                        row = db.execute("SELECT item FROM history ORDER BY seq DESC LIMIT 1").fetchone()
-                    assert json.loads(row[0])["content"]["text"] == text
+                    data = archive.read_text()
+                    assert SESSION not in data and OTHER_SESSION not in data
+                    assert json.loads(data.splitlines()[-1])["content"]["text"] == text
             first = await http.get(endpoint, params={"limit": 1})
             assert first.status_code == 200, first.text
             assert not release.is_set()

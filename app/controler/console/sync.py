@@ -19,7 +19,7 @@ from app.persistence.console_sync import ConsoleSyncStore, SyncClaim
 from app.persistence.database import Database
 from app.persistence.history_archive import HistoryWriteError, save_history
 
-_HISTORY_CURSOR = "local-v1:"
+_HISTORY_CURSOR = "jsonl-v1:"
 
 
 async def _drain[T](future: asyncio.Future[T]) -> T:
@@ -108,7 +108,7 @@ class ConsoleSynchronizer:
                 elif claim.source == "worker":
                     cursor = claim.cursor
                     if self.history_root is not None and cursor:
-                        # Old checkpoints cover only activity summaries. Replay from the first page once.
+                        # Old checkpoints do not cover JSONL files. Replay from the first page once.
                         cursor = cursor.removeprefix(_HISTORY_CURSOR) if cursor.startswith(_HISTORY_CURSOR) else None
                     page = await self.conversations.read(claim.flow_id, cursor, 50)
                     if page.flow_id != claim.flow_id:
@@ -116,7 +116,8 @@ class ConsoleSynchronizer:
                     checkpoint = page.next_cursor
                     save_records = None
                     if self.history_root is not None:
-                        save_records = partial(save_history, self.history_root, page)
+                        if page.sessions:
+                            save_records = partial(save_history, self.history_root, page)
                         if checkpoint:
                             checkpoint = _HISTORY_CURSOR + checkpoint
                     limitations: list[str] = []
