@@ -31,7 +31,7 @@ from app.contracts.protocol.execution import (
     execution_call_id,
     stop_call_id,
 )
-from app.contracts.protocol.inference import InferenceResult
+from app.contracts.protocol.inference import InferenceRequest, InferenceResult
 from app.contracts.protocol.messages import (
     Heartbeat,
     Inventory,
@@ -51,7 +51,6 @@ from app.controler.workers.completion import PreparedResult, PreparedStop, Worke
 from app.controler.workers.dispatch_queue import (
     DispatchQueue,
     Execution,
-    InferenceExecution,
     SessionArchiveCall,
     stop_for,
 )
@@ -69,13 +68,13 @@ from app.controler.workers.session_archives import SessionArchives
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
 from app.controler.workflow.results import ResultApplication
-from app.domain.models import Job, JobKind, JobState
+from app.domain.models import Job, JobState
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
 from app.persistence.jobs import JobStore
 from app.persistence.session_archives import SessionArchiveStore
 from app.persistence.stops import StopIntent, StopStore
-from app.persistence.workers import WorkerStore
+from app.persistence.workers import SettingsStore, WorkerStore
 from app.telemetry.metrics import Metrics
 
 
@@ -129,6 +128,7 @@ class ServerCallbacks:
         self.assignment_dispatch = AssignmentDispatch(
             worker_id=worker_id, epoch=self.epoch, session=session, dispatch=self.dispatch,
             assignments=self.assignments, jobs=self.jobs, stops=self.stops, coordinator=coordinator,
+            settings=SettingsStore(database),
             results=results, recovery=self.recovery, completion=self.completion,
         )
         self.protocol = ServerProtocol(session, worker_id, retryable=ResultPending)
@@ -246,13 +246,7 @@ class ServerCallbacks:
         return tuple(e.job for e in self.dispatch.executions() if e.job is not None and e.inputs is not None)
 
     def enqueue_job(self, job: Job, inputs: ExecutionInputs | None) -> None:
-        assert job.assignment_token is not None
-        if job.kind is JobKind.INFERENCE:
-            self.inference_slot.enqueue(job)
-            return
-        assert inputs is not None
-        entry = self.dispatch.ensure(job.required_flow_id, job.id, job.assignment_token)
-        entry.bind(job, inputs)
+        self.dispatch.enqueue_job(job, inputs)
 
     def matches_current(self, job_id: int, token: str) -> bool:
         return self.completion.matches_current(job_id, token)
@@ -331,22 +325,18 @@ class ServerCallbacks:
                     self._last_dispatch_was_inference = False
                     return True
                 continue
-            if isinstance(head, InferenceExecution):
-                if head.dispatched:
-                    continue
-                request: ServerPayload | None = self.inference_slot.prepare_dispatch(head)
-            else:
-                if head.inputs is None or head.stop is not None:
-                    continue
-                execution = self.assignment_dispatch.prepare_dispatch(head)
-                if execution is not None:
-                    self.routes.expect_reply(execution, ExecuteResult, self.on_result)
-                request = execution
+            if not head.ready:
+                continue
+            request = self.assignment_dispatch.prepare_dispatch(head)
             if request is None:
                 self.session.wake()
                 continue
+            if isinstance(request, InferenceRequest):
+                self.inference_slot.expect_reply(request)
+            else:
+                self.routes.expect_reply(request, ExecuteResult, self.on_result)
             await self._send(request)
-            self._last_dispatch_was_inference = isinstance(head, InferenceExecution)
+            self._last_dispatch_was_inference = head.inference
             return True
         return False
 

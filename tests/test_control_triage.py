@@ -124,7 +124,9 @@ async def test_slow_judge_keeps_settle_available_without_a_second_execution(tria
 async def finish_inference(store, subject, reply: str | InferenceFailure):
     job = JobSchedulingService(store.database).assign_job("plain", "token", "epoch", slot="infer")
     assert job and job.assignment_token and job.inference and job.inference.current_task
-    task = store.inference.authorize_dispatch(job, "epoch")
+    authorized = store.assignments.authorize_dispatch(job.id, "plain", "token", "epoch")
+    assert authorized and authorized.inference
+    task = authorized.inference.current_task
     assert task is not None
     response = InferenceResult(
         **result_header(task.request_id), method="worker.infer",

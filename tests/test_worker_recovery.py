@@ -574,7 +574,7 @@ async def test_expired_dispatch_only_discards_retired_claim(server, retired):
     # Authorization can expire while prepared inputs wait behind another Flow head.
     args = wire.assignment_args(job_id=7, flow_id=1, attempt_id=1, assignment_token="t7")
     server.enqueue_job(JOB, ExecutionInputs(args.task, args.secret, args.model, args.effort))
-    server.assignments.authorize_dispatch = Mock(return_value=False)
+    server.assignments.authorize_dispatch = Mock(return_value=None)
     server.coordinator.claim_retired.return_value = retired
     if retired:
         assert not await server._dispatch_one()

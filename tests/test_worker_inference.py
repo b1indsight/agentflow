@@ -334,7 +334,7 @@ async def test_retire_before_inference_dispatch_releases_job_without_worker_clea
     queued = store.inference.enqueue_inference(request(), flow_id=flow.id)
     await callbacks.routes.prepare()
     entry, = callbacks.dispatch.entries(flow.id)
-    assert entry.job.id == queued.id and not entry.dispatched
+    assert entry.job.id == queued.id and not entry.sent
     assert entry.job.dispatch_authorized_at is None and entry.job.attempt == 0
     assert store.jobs.get_job(queued.id).state is JobState.RUNNING
     callbacks._send.assert_not_awaited()
@@ -707,6 +707,30 @@ async def test_utility_model_settings_apply_to_worker_inference_independently_of
     assert seen == [("worker-a", "agy", "gemini-flash", None)]
 
 
+@pytest.mark.parametrize("with_flow", [True, False])
+def test_only_current_assignment_can_authorize_inference_once(store, with_flow):
+    from tests.workspace_fixtures import register_worker
+
+    register_worker(store, "worker-a", epoch="epoch")
+    assert store.workers.worker_ready(
+        "worker-a", "epoch", inference_models.InferenceCapability(adapter_version="codex/v1"),
+    )
+    flow_id = store.flows.create_flow("owner/repo", 77, 42).id if with_flow else None
+    queued = store.inference.enqueue_inference(request(), flow_id=flow_id)
+    claimed = required(JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch", slot="infer"))
+    authorize = store.assignments.authorize_dispatch
+    assert authorize(queued.id, "worker-b", "token", "epoch") is None
+    assert authorize(queued.id, "worker-a", "other", "epoch") is None
+    assert authorize(queued.id, "worker-a", "token", "old") is None
+    assert store.jobs.get_job(queued.id) == claimed
+
+    authorized = required(authorize(queued.id, "worker-a", "token", "epoch"))
+    assert authorized.attempt == 1 and authorized.dispatch_authorized_at is not None
+    assert authorized.lease_expires_at == claimed.lease_expires_at
+    assert authorize(queued.id, "worker-a", "token", "epoch") is None
+    assert store.jobs.get_job(queued.id) == authorized
+
+
 def test_disconnect_before_dispatch_preserves_inference_budget_and_worker_eligibility(store):
     from tests.workspace_fixtures import register_worker
 
@@ -717,7 +741,7 @@ def test_disconnect_before_dispatch_preserves_inference_budget_and_worker_eligib
     queued = store.inference.enqueue_inference(request())
     claimed = required(JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch", slot="infer"))
     store.workers.worker_disconnected("worker-a", connection_epoch="epoch")
-    assert store.inference.authorize_dispatch(claimed, "epoch") is None
+    assert store.assignments.authorize_dispatch(claimed.id, "worker-a", "token", "epoch") is None
     restored = required(store.jobs.get_job(queued.id))
     assert restored.state is JobState.QUEUED and restored.attempt == 0
     assert not restored.inference.failures and not restored.inference.excluded_workers

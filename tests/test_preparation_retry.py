@@ -8,12 +8,13 @@ import pytest
 
 from app.contracts.protocol.common import call_header
 from app.contracts.protocol.execution import CodingTask, ExecuteRequest, Failed
+from app.contracts.protocol.inference import InferenceRequest
 from app.contracts.protocol.workspace import SyncSkills
 from app.contracts.receipts import decode_result_inbox
-from app.controler.workers.dispatch_queue import InferenceExecution
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
+from app.domain.inference_models import InferenceMessage, InferenceTask
 from app.domain.models import JobKind, JobState
 from app.github import GitHubError, GitHubErrorKind, Installation, PullRequest
 from app.persistence.assignments import AssignmentStore
@@ -92,7 +93,8 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     callbacks.bind(Dispatcher())
     callbacks.registration.ready = True
     callbacks._send = AsyncMock(return_value=True)
-    callbacks.assignments.authorize_dispatch = Mock(return_value=True)
+    jobs = {}
+    callbacks.assignments.authorize_dispatch = Mock(side_effect=lambda job_id, *_: jobs[job_id])
     callbacks.provisioning.poll = callbacks.inference_slot.poll = AsyncMock()
     callbacks.stops.pending_for_worker = Mock(return_value=[])
 
@@ -102,12 +104,20 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
         job = Mock(id=job_id, required_flow_id=flow_id, assignment_token=args.assignment_token,
                    state=JobState.RUNNING, assigned_worker_id="worker", workspace=args.workspace,
                    generation=args.generation, attempt_id=args.task.attempt_id)
+        jobs[job_id] = job
         callbacks.enqueue_job(job, ExecutionInputs(args.task, args.secret, args.model, args.effort))
         requests.append(ExecuteRequest.from_job(job, args.task, secret=args.secret, model=args.model, effort=args.effort))
     skills = SyncSkills(**call_header(), method="worker.sync_skills", source=None)
     # Both updates must pass the running worker-wide inference in arrival order.
-    running = InferenceExecution(Mock(), dispatched=True)
-    callbacks.dispatch.enqueue(None, running)
+    def enqueue_inference(job_id, flow_id):
+        task = InferenceTask(messages=[InferenceMessage(role="user", content="Summarize")])
+        jobs[job_id] = Mock(id=job_id, kind=JobKind.INFERENCE, flow_id=flow_id, assignment_token=f"token-{job_id}",
+                            inference=Mock(current_task=task, coding_agent=None))
+        callbacks.enqueue_job(jobs[job_id], None)
+        return callbacks.dispatch.inference
+
+    running = enqueue_inference(4, None)
+    running.dispatched()
     following = SyncSkills(**call_header(), method="worker.sync_skills", source=None)
     callbacks.enqueue_message(skills)
     callbacks.enqueue_message(following)
@@ -119,22 +129,15 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     assert [flow for flow, _ in callbacks.dispatch.heads()] == [20, None, 10]
     # A newly ready inference gets one turn before the next runnable workspace.
     assert callbacks.dispatch.remove(None, running)
-    ready = InferenceExecution(Mock(flow_id=30))
-    callbacks.dispatch.enqueue(30, ready)
-    inference_request = Mock()
-
-    def prepare(entry):
-        assert entry is ready
-        entry.dispatched = True
-        return inference_request
-
-    callbacks.inference_slot.prepare_dispatch = prepare
+    ready = enqueue_inference(5, 30)
     await callbacks.poll()
-    assert callbacks._send.await_args.args == (inference_request,)
+    inference_request = callbacks._send.await_args.args[0]
+    assert isinstance(inference_request, InferenceRequest) and inference_request.job_id == 5
+    assert ready.sent and not ready.awaiting_start
+    callbacks.assignments.authorize_dispatch.assert_called_with(5, "worker", "token-5", "epoch")
     assert callbacks.dispatch.remove(30, ready)
     # Even a new inference at the front must yield to the waiting workspace.
-    next_call = InferenceExecution(Mock(flow_id=None))
-    callbacks.dispatch.enqueue(None, next_call)
+    next_call = enqueue_inference(6, None)
     callbacks.dispatch.rotate(20)
     callbacks.dispatch.rotate(10)
     await callbacks.poll()
@@ -144,7 +147,7 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     entry = callbacks.dispatch.get(1, "assignment-1")
     assert entry is not None
     assert callbacks.dispatch.remove(entry.flow_id, entry)
-    assert not next_call.dispatched
+    assert not next_call.sent
     assert callbacks.dispatch.remove(None, next_call)
     await callbacks.poll()
     assert callbacks._send.await_args.args == (requests[1],)

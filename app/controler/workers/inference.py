@@ -5,12 +5,12 @@ from contextlib import suppress
 from functools import partial
 
 from app.communication.dispatch import Dispatcher
-from app.contracts.protocol.common import call_header, message_header, result_header
-from app.contracts.protocol.inference import InferenceDispatch, InferenceRequest, InferenceResult
+from app.contracts.protocol.common import message_header, result_header
+from app.contracts.protocol.inference import InferenceRequest, InferenceResult
 from app.contracts.protocol.messages import CancelJob, Heartbeat, Register, WorkerMessageUnion
 from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
-from app.controler.workers.dispatch_queue import DispatchQueue, InferenceExecution
+from app.controler.workers.dispatch_queue import DispatchQueue
 from app.controler.workflow.results import ResultApplication
 from app.domain.inference_models import InferenceFailure
 from app.domain.models import Job, JobState
@@ -18,7 +18,6 @@ from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database
 from app.persistence.inference import InferenceStore
 from app.persistence.jobs import JobStore
-from app.persistence.workers import SettingsStore
 
 
 class WorkerInferenceSlot:
@@ -31,27 +30,28 @@ class WorkerInferenceSlot:
     ) -> None:
         self.register, self.epoch = register, epoch
         self.jobs, self.assignments = JobStore(database), AssignmentStore(database)
-        self.inference, self.settings = InferenceStore(database), SettingsStore(database)
+        self.inference = InferenceStore(database)
         self.results, self.routes = results, routes
         self.send_cancel = send_cancel
         self.dispatch = dispatch
-        self.entry: InferenceExecution | None = None
 
     @property
     def current(self) -> Job | None:
-        return self.entry.job if self.entry is not None else None
+        entry = self.dispatch.inference
+        return entry.job if entry is not None else None
 
-    def enqueue(self, job: Job) -> None:
-        assert self.entry is None
-        self.entry = InferenceExecution(job)
-        self.dispatch.enqueue(job.flow_id, self.entry)
+    @property
+    def sent(self) -> Job | None:
+        entry = self.dispatch.inference
+        return entry.job if entry is not None and entry.sent else None
 
     async def poll(self) -> None:
         """Only sent Jobs need worker cleanup on cancellation."""
-        entry = self.entry
-        if entry is None or not entry.dispatched:
+        entry = self.dispatch.inference
+        if entry is None or not entry.sent:
             return
         current = entry.job
+        assert current is not None
         stored = self.jobs.get_job(current.id)
         if (stored is None or stored.state is not JobState.RUNNING
                 or stored.assignment_token != current.assignment_token):
@@ -66,48 +66,25 @@ class WorkerInferenceSlot:
                 job_id=current.id, assignment_token=current.assignment_token,
             ))
 
-    def prepare_dispatch(self, entry: InferenceExecution) -> InferenceRequest | None:
-        assert entry is self.entry and not entry.dispatched
-        job = entry.job
-        token = job.assignment_token
-        assert token is not None
-        task = self.inference.authorize_dispatch(job, self.epoch)
-        if task is None:
-            self._finish(job)
-            return None
-        assert job.inference is not None
-        selected_agent = job.inference.coding_agent
-        model, effort = None, None
-        if selected_agent is not None:
-            defaults = self.settings.get().for_backend(selected_agent)
-            if defaults is not None:
-                model, effort = defaults.utility_model, defaults.utility_effort
-        request = InferenceRequest(
-            **call_header(task.request_id), method="worker.infer", arguments=InferenceDispatch(input=task),
-            job_id=job.id, assignment_token=token, coding_agent=selected_agent,
-            model=model, effort=effort,
-        )
-        entry.dispatched = True
-        self.dispatch.rotate(job.flow_id)
+    def expect_reply(self, request: InferenceRequest) -> None:
         self.routes.expect_reply(
             request, InferenceResult, self.on_inference_result,
             on_rejected=partial(self._inference_rejected, request),
         )
-        return request
 
     def _finish(self, job: Job) -> None:
-        assert self.entry is not None and self.entry.job is job
-        self.dispatch.remove(job.flow_id, self.entry)
-        self.entry = None
+        entry = self.dispatch.inference
+        assert entry is not None and entry.job is job
+        self.dispatch.remove(job.flow_id, entry)
 
     def matches_heartbeat(self, message: WorkerMessageUnion | RejectedMessage) -> bool:
-        current = self.current if self.entry and self.entry.dispatched else None
+        current = self.sent
         return (isinstance(message, (Heartbeat, HeartbeatHeaders)) and current is not None
                 and message.job_id == current.id
                 and message.assignment_token == current.assignment_token)
 
     def matches_result(self, item: InferenceResult) -> bool:
-        current = self.current if self.entry and self.entry.dispatched else None
+        current = self.sent
         return (current is not None and current.id == item.job_id
                 and current.assignment_token == item.assignment_token
                 and current.inference is not None and current.inference.current_task is not None

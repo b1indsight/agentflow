@@ -527,24 +527,47 @@ class AssignmentStore(Repository):
         delivery = AttemptStore(self._db).get_delivery(job.required_flow_id)
         return delivery is None or not delivery.supersedes(job.kind)
 
-    def authorize_dispatch(self, job_id: int, worker_id: str, token: str, epoch: str) -> bool:
-        """Persist the point after which a lost Started ACK cannot mean 'never sent'."""
-        with self._locked_workspace_job(job_id) as locked:
-            if locked is None:
-                return False
-            tx, job, flow = locked
+    def authorize_dispatch(self, job_id: int, worker_id: str, token: str, epoch: str) -> Job | None:
+        """Fence the queue head and return the exact Job authorized for the wire."""
+        candidate = JobStore(self._db).get_job(job_id)
+        if candidate is None or not (candidate.uses_workspace or candidate.kind is JobKind.INFERENCE):
+            return None
+        with self._db.transaction() as tx:
+            # Worker → Flow → Job. A standalone inference has no Flow to lock.
+            flow = None
+            if candidate.flow_id is None:
+                tx.lock_worker(worker_id)
+            else:
+                flow = tx.lock_workflow(candidate.flow_id)
             assignments = AssignmentStore(tx)
-            if not assignments._accepts_assignment(job, flow):
-                return False
-            if not assignments.assignment_active(job_id, worker_id, token, epoch):
-                return False
+            job = tx.lock_job(job_id)
+            if job is None or not assignments.assignment_active(job_id, worker_id, token, epoch):
+                return None
+            if job.result_received_at is not None:
+                return None
             now = tx.now()
-            return tx.exec(
+            call = None
+            lease = job.lease_expires_at
+            if job.kind is JobKind.INFERENCE:
+                if job.dispatch_authorized_at is not None:
+                    return None
+                call = InferenceStore(tx).prepare_locked_call(job, flow, now)
+                if call is None:
+                    return None
+            elif not assignments._accepts_assignment(job, flow) or lease is None or lease <= now:
+                return None
+            elif job.dispatch_authorized_at is None:
+                lease = now + tx.lease_duration
+
+            # Workspace attempts count at claim. Inference consumes an attempt
+            # only here, with the same task digest the worker will receive.
+            return tx.one(
                 "UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s),"
-                " lease_expires_at=CASE WHEN dispatch_authorized_at IS NULL THEN %s ELSE lease_expires_at END"
-                " WHERE id=%s AND assignment_token=%s AND lease_expires_at>%s",
-                (now, now + tx.lease_duration, job_id, token, now),
-            ) == 1
+                " lease_expires_at=%s, attempt=attempt+%s, inference=%s, updated_at=%s"
+                " WHERE id=%s RETURNING *",
+                (now, lease, int(call is not None), Jsonb(call.model_dump(mode="json")) if call else None,
+                 now, job_id), model=Job,
+            )
 
     def observe_session(self, job_id: int, worker_id: str, token: str, epoch: str, session_id: str) -> None:
         """Keep a read hint only. Never start, renew or resume an assignment here."""

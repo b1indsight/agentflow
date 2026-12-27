@@ -283,7 +283,8 @@ def test_dispatch_starts_an_execution_lease_only_for_a_live_reservation(store: S
     assert job.lease_expires_at is not None
     now = job.lease_expires_at if expired else job.lease_expires_at - timedelta(seconds=1)
     monkeypatch.setattr(store.database, "_clock", lambda: now)
-    assert store.assignments.authorize_dispatch(job.id, "a", "token", "epoch") is not expired
+    authorized = store.assignments.authorize_dispatch(job.id, "a", "token", "epoch")
+    assert (authorized is None) == expired
     updated = required(store.jobs.get_job(job.id))
     assert updated.dispatch_authorized_at == (None if expired else now)
     assert updated.lease_expires_at == (job.lease_expires_at if expired else now + store.database.lease_duration)

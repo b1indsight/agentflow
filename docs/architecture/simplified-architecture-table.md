@@ -100,11 +100,11 @@ flowchart TD
 | 1. 等待本次连接完成库存和恢复信息上报 | poll 通过只读属性 `registered` 检查 WorkerRegistration.ready。还有分页时，poll 返回，Session 在连接接收期限内等待下一页。[入口](../../app/controler/workers/callbacks.py) |
 | 2. 发送当前连接的待发消息 | 连接就绪后，按入队顺序发出准备好的消息，再继续派工。以 skills 为例，连接建立、控制台设置更新和仓库推送都会触发刷新。WorkerSkillSync 在自己的 before_wait 回调中读取配置、获取凭据并将成品消息放入连接的发件队列。[消息入队和发送](../../app/controler/workers/callbacks.py) · [skills 消息](../../app/controler/workers/skills.py) |
 | 3. 处理停止 | 枚举该 worker 的待停止 Job。仍在等待 Started 的本轮跳过；其余交给 `_begin_stop`，已在停止中的直接返回。新停止请求会取消同一 Flow 的后台准备、尝试重新排队，并发出 `worker.stop`。会话归档 Job 和其他 Job 一起在下一步按 Flow 取队首。[停止处理](../../app/controler/workers/callbacks.py#L257) · [本轮顺序](../../app/controler/workers/callbacks.py#L276) |
-| 4. 发送一个就绪执行 | 逐个查看 Flow 队首，跳过已发且仍在等回执的执行。对可发送的队首核验授权，登记启动状态与预期回复，发送后唤醒下一轮。[队首调度](../../app/controler/workers/callbacks.py#L325) |
+| 4. 发送一个就绪执行 | 逐个查看 Flow 队首，跳过已发且仍在等回执的执行。对可发送的队首核验授权，登记启动状态与预期回复，发送后唤醒下一轮。[队首调度](../../app/controler/workers/callbacks.py#L319) |
 | 5. 推进工作区增配 | 支持执行时调用 WorkspaceProvisioning.poll。ServerCallbacks 的 before_wait 回调已触发 JobCoordinator 领取并初始化 Job。[准备来源](../../app/controler/workflow/coordinator.py) |
 | 6. 决定下次最晚何时检查 | 取下一次轮询与会话归档回执期限中的较早者。派发前续租由协调器单独计时。推理槽被占用或有已发出的执行时，Session 还要检查接收期限。 |
 
-[派发选择](../../app/controler/workers/callbacks.py#L325)每轮至多发出一个新的执行。推理和工作区 Job 共用 [Flow 队列](../../app/controler/workers/dispatch_queue.py)，两类队首轮流优先，同一 Flow 内保持先后顺序。推理无需准备仓库，领取后直接入队。[发送前](../../app/persistence/inference.py)复核分配、取消状态和截止时间，记录授权时间并从推理预算中扣除排队时间。获准发送才计入推理尝试次数。发送前断线会重新排队，已取消或过期的推理直接释放槽位。
+[派发选择](../../app/controler/workers/callbacks.py#L319)每轮至多发出一个新的执行。推理和工作区 Job 共用 [Flow 队列](../../app/controler/workers/dispatch_queue.py)，两类队首轮流优先，同一 Flow 内保持先后顺序。两类任务都以 `Execution` 入队，由 [AssignmentDispatch](../../app/controler/workers/assignment_dispatch.py) 在队首调用 [AssignmentStore.authorize_dispatch](../../app/persistence/assignments.py)，核验 Worker、连接、分配令牌和槽位归属，再用授权事务返回的 Job 组装请求。工作区任务复核 Attempt 和租约，等待 Started。推理无需准备仓库，[授权时](../../app/persistence/inference.py)复核取消状态和截止时间，从推理预算中扣除排队时间。获准发送才计入推理尝试次数。发送前断线会重新排队，已取消或过期的推理直接释放槽位。
 
 以 Job 42 为例，协调器在 `before_wait` 阶段领取并启动准备。准备完成后，在后续一轮交给 42 所属的 Flow 队列。旧执行仍在等待回执时，42 保留在它后面，其他 Flow 可独立派发。
 

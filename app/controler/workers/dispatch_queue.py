@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from app.contracts.protocol.execution import StopResult
 from app.contracts.protocol.workspace import FlowArchived, SyncSkills
 from app.controler.workflow.preparation import ExecutionInputs
-from app.domain.models import Job
+from app.domain.models import Job, JobKind
 from app.persistence.stops import StopIntent
 
 
@@ -15,7 +15,7 @@ from app.persistence.stops import StopIntent
 class Execution:
     """One assignment and any stop that must retain its queue position."""
 
-    flow_id: int
+    flow_id: int | None
     job_id: int
     token: str
     job: Job | None = None  # Stop recovery can precede recovery of the execution itself.
@@ -23,6 +23,16 @@ class Execution:
     awaiting_start: bool = False
     stop: StopIntent | None = None
     receipt: StopResult | None = None
+    sent: bool = False
+    cancelling: bool = False
+
+    @property
+    def inference(self) -> bool:
+        return self.job is not None and self.job.kind is JobKind.INFERENCE
+
+    @property
+    def ready(self) -> bool:
+        return self.stop is None and not self.sent and (self.inputs is not None or self.inference)
 
     def bind(self, job: Job, inputs: ExecutionInputs | None = None) -> None:
         """Attach prepared or recovered work without losing a concurrent stop."""
@@ -31,7 +41,8 @@ class Execution:
 
     def dispatched(self) -> None:
         self.inputs = None
-        self.awaiting_start = True
+        self.sent = True
+        self.awaiting_start = not self.inference
 
     def started(self) -> None:
         self.awaiting_start = False
@@ -54,19 +65,12 @@ class Execution:
 
 
 @dataclass(eq=False)
-class InferenceExecution:
-    job: Job
-    dispatched: bool = False
-    cancelling: bool = False
-
-
-@dataclass(eq=False)
 class SessionArchiveCall:
     job: Job
     request: FlowArchived
 
 
-QueueEntry = Execution | SessionArchiveCall | InferenceExecution | SyncSkills
+QueueEntry = Execution | SessionArchiveCall | SyncSkills
 
 
 class DispatchQueue:
@@ -74,13 +78,16 @@ class DispatchQueue:
 
     def __init__(self) -> None:
         self._flows: dict[int | None, deque[QueueEntry]] = {}
+        self.inference: Execution | None = None
         self._executions: dict[tuple[int, str], Execution] = {}
 
     def get(self, job_id: int, token: str) -> Execution | None:
-        return self._executions.get((job_id, token))
+        """Only workspace executions participate in Started, stop and journal recovery."""
+        entry = self._executions.get((job_id, token))
+        return None if entry is self.inference else entry
 
     def executions(self) -> tuple[Execution, ...]:
-        return tuple(self._executions.values())
+        return tuple(entry for entry in self._executions.values() if entry is not self.inference)
 
     def entries(self, flow_id: int | None) -> tuple[QueueEntry, ...]:
         return tuple(self._flows.get(flow_id, ()))
@@ -88,9 +95,9 @@ class DispatchQueue:
     def heads(self, *, inference_first: bool | None = None) -> Iterator[tuple[int | None, QueueEntry]]:
         """Re-read each head after any intervening receipt or control message."""
         flows = list(self._flows)
-        if inference_first is not None:
+        if inference_first is not None and self.inference is not None:
             # Alternate lanes without reordering jobs within a Flow.
-            flows.sort(key=lambda key: isinstance(self._flows[key][0], InferenceExecution) != inference_first)
+            flows.sort(key=lambda key: (self._flows[key][0] is self.inference) != inference_first)
         for flow_id in flows:
             if queue := self._flows.get(flow_id):
                 yield flow_id, queue[0]
@@ -102,7 +109,8 @@ class DispatchQueue:
     def enqueue(self, flow_id: int | None, entry: QueueEntry, *, index: int | None = None) -> None:
         """Append by default. An explicit position allows stable priority insertion."""
         if isinstance(entry, Execution) and (
-            flow_id != entry.flow_id or self.get(entry.job_id, entry.token) is not None
+            flow_id != entry.flow_id or (entry.job_id, entry.token) in self._executions
+            or (entry.inference and self.inference is not None)
         ):
             raise ValueError("invalid flow or duplicate execution")
         queue = self._flows.setdefault(flow_id, deque())
@@ -112,23 +120,33 @@ class DispatchQueue:
             queue.insert(index, entry)
         if isinstance(entry, Execution):
             self._executions[entry.job_id, entry.token] = entry
+            if entry.inference:
+                self.inference = entry
 
     def remove(self, flow_id: int | None, entry: QueueEntry) -> bool:
         """Discard only the original object, even for equal protocol messages."""
         queue = self._flows.get(flow_id)
         if not queue:
             return False
-        if isinstance(entry, Execution) and self.get(entry.job_id, entry.token) is not entry:
-            return False
         for index, current in enumerate(queue):
             if current is entry:
                 del queue[index]
+                if entry is self.inference:
+                    self.inference = None
                 if isinstance(entry, Execution):
                     del self._executions[entry.job_id, entry.token]
                 if not queue:
                     del self._flows[flow_id]
                 return True
         return False
+
+    def enqueue_job(self, job: Job, inputs: ExecutionInputs | None) -> None:
+        assert job.assignment_token is not None
+        if job.kind is JobKind.INFERENCE:
+            self.enqueue(job.flow_id, Execution(job.flow_id, job.id, job.assignment_token, job))
+        else:
+            assert inputs is not None
+            self.ensure(job.required_flow_id, job.id, job.assignment_token).bind(job, inputs)
 
     def ensure(self, flow_id: int, job_id: int, token: str) -> Execution:
         """Reuse the indexed object and its position, or append an empty entry."""
