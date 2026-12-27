@@ -2,6 +2,16 @@
 
 网页还能看到旧消息，直接查询却返回 Worker 离线，两者可以同时成立。`/activity` 读取控制端已经发布的活动。`GET /api/flows/{flow_id}/conversation` 通过原 Worker 读取源记录。后台[同步器](../../app/controler/console/sync.py)可以把公开记录发布到活动页，单次 GET 只读取数据。
 
+## 控制面如何保存历史？
+
+Flow 状态变化、活动绑定的 Worker 重连或手动刷新会触发[后台同步](../../app/controler/console/sync.py)。控制面主动查询 Worker，每页最多 50 条，无需打开网页。升级后每个 Flow 首次同步从头补读，之后沿用 PostgreSQL 中的游标。已离线或已丢失的源记录无法凭活动摘要恢复。HTTP 和 MCP 的直接读取仍访问 Worker。
+
+[本地归档](../../app/persistence/history_archive.py)写入 `$AGENTFLOW_HISTORY_ROOT/<flow_id>/<attempt_id>.sqlite3`。默认根目录为 `~/.local/share/agentflow/history`。Docker Compose 的 `serve_data` 和 Kubernetes 的 `agentflow-serve-history` 将数据持久化到容器内的 `/var/lib/agentflow/history`。每套数据库使用独立的私有目录，备份时停服并一起备份 PostgreSQL 和该目录。迁移时保留原文件，单独清空目录不会重置数据库游标。
+
+按首次写入顺序查看记录可执行 `SELECT seq, session_id, session_generation, item FROM history ORDER BY seq`。每条 `item` 是 Worker 返回的 HistoryItem JSON，保留工具参数和来源截断标记。附件只保存返回的引用。文件可能含敏感对话，请限制访问并监控磁盘用量，目前不会自动清理。
+
+控制面在校验同步任务和 Attempt 归属后先提交本地文件，再提交活动和游标。若两次提交之间中断，重读按会话、代次和记录 ID 更新同一条记录。写盘失败时同步源显示 `history_write_failed`，30 秒后重试。
+
 ## 请求经过哪些模块？
 
 用 Flow 查会话，要回答三个问题：谁有权读、该去哪里读、哪些记录属于这次查询。下面按请求经过的顺序列出各模块的职责；排查错误时也可以据此判断应该看 control 还是 Worker。

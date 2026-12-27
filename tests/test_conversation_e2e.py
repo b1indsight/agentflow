@@ -1,5 +1,7 @@
 import asyncio
 import json
+import sqlite3
+from contextlib import closing
 
 import httpx
 import pytest
@@ -10,6 +12,7 @@ from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.persistence.database import required
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
 from tests.access import AccessIssuer
+from tests.flow_fixtures import sql_exec
 from tests.test_conversation_history import SESSION, import_attempt, message, rollout
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414 -- fixture re-export
@@ -142,6 +145,19 @@ async def test_http_history_finishes_while_execution_is_paused(
             transport=httpx.ASGITransport(app=app), base_url="http://test", headers=issuer.headers(),
         ) as http:
             await asyncio.wait_for(started.wait(), 10)
+            if phase == "tool":
+                # Before any HTTP read, the controller pulls both Attempts on the busy connection.
+                sql_exec(store, "UPDATE console_sync SET pending=(source='worker')")
+                for attempt_id, text in [(first_attempt, "Fixed"), (continuation.id, "Follow-up")]:
+                    sql_exec(store, "UPDATE console_sync SET next_at=now() WHERE source='worker'")
+                    claim = runtime.console.store.claim()
+                    assert claim and claim.source == "worker"
+                    await runtime.console.handle(claim)
+                    archive = runtime.settings.history_root / str(flow.id) / f"{attempt_id}.sqlite3"
+                    assert archive.is_file()
+                    with closing(sqlite3.connect(archive)) as db:
+                        row = db.execute("SELECT item FROM history ORDER BY seq DESC LIMIT 1").fetchone()
+                    assert json.loads(row[0])["content"]["text"] == text
             first = await http.get(endpoint, params={"limit": 1})
             assert first.status_code == 200, first.text
             assert not release.is_set()

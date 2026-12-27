@@ -1,7 +1,9 @@
 """Durable source recovery and active Worker history ingestion on real PostgreSQL."""
 
 import asyncio
+import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from datetime import timedelta
 from queue import Queue
 from threading import Event
@@ -136,7 +138,7 @@ async def test_queued_historical_ci_is_retired_without_github_reads(store, issue
 
 @pytest.mark.parametrize("resume_during_read", [False, True])
 async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
-    store, activity, issue_flow, service, resume_during_read, monkeypatch
+    store, activity, issue_flow, service, resume_during_read, monkeypatch, tmp_path
 ):
     attempt = store.attempts.get_current_attempt(issue_flow)
     assert attempt is not None
@@ -166,7 +168,7 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
             next_cursor="eof-checkpoint"
         )
     )
-    sync = ConsoleSynchronizer(Mock(spec=GitHubApp), conversations, database=store._db)
+    sync = ConsoleSynchronizer(Mock(spec=GitHubApp), conversations, database=store._db, history_root=tmp_path)
     claim = sync.store.claim()
     assert claim and claim.source == "worker" and claim.attempt_id == attempt.id
     if resume_during_read:
@@ -195,9 +197,16 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
         due = store.now() + timedelta(milliseconds=100)
         monkeypatch.setattr(store.database, "_clock", lambda: due)
     again = sync.store.claim()
-    assert again and again.cursor == "eof-checkpoint"
+    assert again and again.cursor == "local-v1:eof-checkpoint"
     assert again.attempt_id == issue_flow.current_attempt_id
     await sync.handle(again)
+    conversations.read.assert_awaited_with(issue_flow.id, "eof-checkpoint", 50)
+    directory = tmp_path / str(issue_flow.id)
+    path = directory / f"{attempt.id}.sqlite3"
+    assert list(directory.iterdir()) == [path]
+    with closing(sqlite3.connect(path)) as db:
+        records = db.execute("SELECT item FROM history ORDER BY seq").fetchall()
+    assert [conversation.HistoryItem.model_validate_json(row) for row, in records] == [item, tool, result]
     assert activity.page(issue_flow.id).snapshot == first.snapshot
     [answer] = [i for i in first.items if i.key == f"worker:{attempt.id}:0:record-3"]
     assert (answer.source, answer.author) == ("worker", "assistant")
@@ -647,3 +656,39 @@ def test_uncommitted_publication_is_not_a_reading_snapshot(store, activity, issu
         assert during.snapshot == before.snapshot
     assert activity.page(issue_flow.id, snapshot=during.snapshot).total == before.total
     assert activity.page(issue_flow.id).total == before.total + 1
+
+
+async def test_history_write_failure_preserves_checkpoint_and_replays_old_summary(store, issue_flow, tmp_path):
+    only_worker(store.database)
+    sql_exec(store, "UPDATE console_sync SET cursor='old-summary' WHERE source='worker'")
+    session = session_history(issue_flow)
+    page = conversation.ConversationPage(
+        flow_id=issue_flow.id, sessions=[session], next_cursor="end",
+        items=[conversation.HistoryItem(
+            id="first", role="assistant", kind="message", content=conversation.ConversationContent(text="saved"),
+        )],
+    )
+    conversations = Mock(spec=ConversationService)
+    conversations.read = AsyncMock(return_value=page)
+    root = tmp_path / "history"
+    root.touch()
+    sync = ConsoleSynchronizer(Mock(), conversations, database=store.database, history_root=root)
+    claim = sync.store.claim()
+    assert claim and claim.cursor == "old-summary"
+    await sync.handle(claim)
+    conversations.read.assert_awaited_once_with(issue_flow.id, None, 50)
+    assert sql_one(store, "SELECT pending,cursor,reason FROM console_sync WHERE source='worker'") == {
+        "pending": True, "cursor": "old-summary", "reason": "history_write_failed",
+    }
+
+    root.unlink()
+    sql_exec(store, "UPDATE console_sync SET next_at=now()")
+    retry = sync.store.claim()
+    assert retry and retry.claim_token != claim.claim_token
+    await sync.handle(claim)  # The old owner must not create a file.
+    assert not root.exists()
+    await sync.handle(retry)
+    assert (root / str(issue_flow.id) / f"{session.attempt_id}.sqlite3").is_file()
+    assert sql_one(store, "SELECT pending,cursor FROM console_sync WHERE source='worker'") == {
+        "pending": False, "cursor": "local-v1:end",
+    }

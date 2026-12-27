@@ -3,6 +3,7 @@
 import asyncio
 import base64
 import json
+import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import aclosing, closing
@@ -1758,7 +1759,8 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
         return reader.read_history(request)
 
     conversations = ConversationService(SimpleNamespace(query=query), database=store._db)
-    sync = ConsoleSynchronizer(Mock(), conversations, database=store._db)
+    root = tmp_path / "controller"
+    sync = ConsoleSynchronizer(Mock(), conversations, database=store._db, history_root=root)
 
     def only_worker_due(*, clear_dirty: bool = False) -> None:
         with store.connection() as connection:
@@ -1799,8 +1801,14 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     third_claim = sync.store.claim()
     assert third_claim is not None and third_claim.source == "worker"
     assert third_claim.cursor == eof_cursor
+    sync = ConsoleSynchronizer(Mock(), conversations, database=store._db, history_root=root)
     await sync.handle(third_claim)
     assert len(seen_cursors) == 3 and seen_cursors[2] is not None
+    with closing(sqlite3.connect(root / str(issue_flow.id) / f"{attempt.id}.sqlite3")) as db:
+        saved = [json.loads(row[0]) for row in db.execute("SELECT item FROM history ORDER BY seq")]
+    assert len(saved) > 50
+    assert saved[-1]["content"]["text"] == "Final appended assistant reply"
+    assert len({row["id"] for row in saved}) == len(saved)
 
     with TestClient(create_app(console_runtime)) as client:
         api_path = f"/api/flows/{issue_flow.id}/activity"

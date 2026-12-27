@@ -1,6 +1,6 @@
 """Durable bounded source claims, retries and checkpoints for the console archive."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from uuid import uuid4
 
@@ -160,6 +160,7 @@ class ConsoleSyncStore(Repository):
         limitations: list[str],
         unavailable_reason: str | None = None,
         sessions: Sequence[SessionHistory] = (),
+        save_records: Callable[[], None] | None = None,
         children: tuple[str, ...] | list[str] = (),
     ) -> bool:
         """Publish a claimed page atomically, rejecting retired remote ownership before any writes."""
@@ -187,6 +188,9 @@ class ConsoleSyncStore(Repository):
                 }
                 if attempt_ids != owned:
                     raise ValueError("worker Attempt does not belong to Flow")
+                # Fence local writes with the same claim and historical Attempt checks as activity.
+                if save_records is not None:
+                    save_records()
                 archive = ActivityStore(tx)
                 for item in items:
                     archive.append(claim.flow_id, item)

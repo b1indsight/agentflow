@@ -9,6 +9,9 @@ services:
     environment:
       AGENTFLOW_HOST: 0.0.0.0
       AGENTFLOW_GITHUB_PRIVATE_KEY_PATH: /run/secrets/app_key
+      AGENTFLOW_HISTORY_ROOT: /var/lib/agentflow/history
+    volumes:
+      - serve_data:/var/lib/agentflow
     secrets: [app_key]
     networks: [control]
     restart: unless-stopped
@@ -87,6 +90,7 @@ secrets:
   db_password: {file: "${AGENTFLOW_DEPLOY_DIR}/secrets/db-password"}
   tunnel_credentials: {file: "${AGENTFLOW_DEPLOY_DIR}/secrets/tunnel.json"}
 volumes:
+  serve_data:
   worker_root:
   worker_home:
   postgres_data:

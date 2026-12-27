@@ -12,7 +12,7 @@ IPv4 Pod/Service 网络和支持 RWOP 的 CSI。Kubernetes 1.29+ 已将 RWOP 设
 但仍须验证驱动支持；RWO 不能替代 RWOP。
 
 复制 base 到部署者自己的受控配置目录，修改 kustomization.yaml 的两个镜像 digest、worker
-volumeClaimTemplates 的 storageClassName，以及 NetworkPolicy 中外部 PostgreSQL 的 /32 地址。
+volumeClaimTemplates 和 serve 的 [历史卷](../../deploy/k8s/base/history.yaml) 的 storageClassName，以及 NetworkPolicy 中外部 PostgreSQL 的 /32 地址。
 TLS 证书 SAN 应包含 `agentflow-serve.agentflow.svc`；若修改 namespace/集群 DNS，同步调整
 worker 的 WSS URL、证书、Secret 引用及可选 Cloudflare origin。默认 namespace 为 agentflow。
 CA bundle 应包含公共根证书和内部 CA，准备方法见 Docker 文档。
@@ -98,8 +98,8 @@ agentflow-tunnel-credentials Secret（credentials.json）。按已准备的 base
 当前仅支持完整 schema、协议 v10 / journal v3，不提供历史数据迁移。首次部署使用新数据库和 PVC；
 下述流程适用于当前版本恢复与部署操作，不承诺跨版本升级或降级数据兼容。
 
-更新前执行 [drain/停止确认](../operations/cancel-drain.md)，等所有 binding 收敛；保留数据库和
-worker root/HOME 的一致备份。两个 StatefulSet 使用 OnDelete，避免修改镜像就自动替换执行者。
+更新前执行 [drain/停止确认](../operations/cancel-drain.md)，等所有 binding 收敛；保留数据库、
+`agentflow-serve-history` 和 worker root/HOME 的一致备份。两个 StatefulSet 使用 OnDelete，避免修改镜像就自动替换执行者。
 先把 worker、serve replicas 降到 0，等待正常删除完成，再运行同版本 schema Job。上一轮 Job
 完成后才删除其对象以创建下一轮；schema 失败不启动新版本，不假定回滚镜像能降级 schema。
 更新 digest 并依次启动 serve 和各 worker，检查 journal/身份、结果恢复，再 undrain。

@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: agentflow-serve-history
+spec:
+  accessModes:
+  - ReadWriteOncePod
+  storageClassName: replace-with-rwop-csi
+  resources:
+    requests:
+      storage: 10Gi

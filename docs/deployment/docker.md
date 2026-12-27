@@ -134,8 +134,8 @@ Amp 历史读取使用 CLI 原生完整 thread 快照，因此可能比正在运
 ## 数据与升级限制
 
 `worker_root` 保存 checkout/journal；`worker_home` 保存 Codex session 及可选 Amp 原生登录状态；
-`postgres_data` 保存控制面。
-备份需同时协调数据库和 worker 文件。不要用 `down --volumes` 操作正式部署。
+`postgres_data` 保存控制面数据库，`serve_data` 保存[分轮会话历史](../architecture/conversation-api.md#控制面如何保存历史)。
+备份需同时协调数据库、控制面历史卷和 worker 文件。不要用 `down --volumes` 操作正式部署。
 当前升级先停止新触发，等待现有 Flow 收尾，再停止 worker，保留卷并换镜像。持久 drain 由 F6 补齐。
 
 容器重建或卷迁移后，相同 worker ID 可以读取完整副本，允许路径、设备号和 inode 变化。

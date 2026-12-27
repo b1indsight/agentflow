@@ -217,7 +217,7 @@ def store(postgresql_url: str, request: pytest.FixtureRequest) -> Iterator[Store
 
 
 @pytest.fixture
-async def server_runtime(store: Store, monkeypatch: pytest.MonkeyPatch):
+async def server_runtime(store: Store, monkeypatch: pytest.MonkeyPatch, tmp_path):
     """Construct owned control planes on the test schema, replacing only GitHub I/O."""
     runtimes: list[ServerRuntime] = []
 
@@ -230,6 +230,7 @@ async def server_runtime(store: Store, monkeypatch: pytest.MonkeyPatch):
         values = {
             "_env_file": None,
             "database_url": store.database.database_url,
+            "history_root": tmp_path / "controller-history",
             "worker_poll_interval": 0.01,
             **(settings or {}),
         }

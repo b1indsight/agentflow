@@ -40,6 +40,12 @@ def validate(path: Path, placeholders: bool) -> None:
         elif role == 'serve':
             assert secrets == {'agentflow-serve-env', 'agentflow-app-key', 'agentflow-worker-tls'}
             serve = next(c for c in pod['containers'] if c['name'] == 'serve')
+            history = next(v for v in pod['volumes'] if v['name'] == 'history')
+            name = history['persistentVolumeClaim']['claimName']
+            claim = next(o for o in objects if o['kind'] == 'PersistentVolumeClaim' and o['metadata']['name'] == name)
+            assert claim['spec']['accessModes'] == ['ReadWriteOncePod']
+            assert placeholders or not claim['spec']['storageClassName'].startswith('replace-')
+            assert {'name': 'history', 'mountPath': '/var/lib/agentflow'} in serve['volumeMounts']
             assert 'livenessProbe' not in serve and 'startupProbe' not in serve, 'DB stalls must not restart serve'
             assert serve['readinessProbe']['httpGet']['path'] == '/readyz'
         elif role == 'cloudflare':
