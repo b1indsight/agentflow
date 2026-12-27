@@ -175,7 +175,8 @@ assert not sys.stdin.read()
             assert (await read(cursor=delta["next_cursor"]))["items"][0]["text"] == "Checked"
             shortened = rollout(tmp_path / "codex", [message("assistant", "shorter")])
             await import_attempt(worker, shortened, target.required_attempt_id, flow_id=target.id)
-            await read(cursor=cursor, error="cursor_invalid")
+            # Changing the Worker file alone cannot invalidate the committed archive.
+            assert (await read(cursor=delta["next_cursor"]))["items"][0]["text"] == "Checked"
 
 
 def test_session_observation_is_fenced_and_idempotent(store, prepared_initial):

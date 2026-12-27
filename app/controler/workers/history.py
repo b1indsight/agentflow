@@ -1,4 +1,4 @@
-"""Read one Attempt at a time for console sync, fork snapshots and live Flow history."""
+"""Read committed Attempt snapshots for MCP and Fork."""
 
 from __future__ import annotations
 
@@ -10,16 +10,14 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple, Self
 
-from pydantic import ValidationError
-
-from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
+from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage
 from app.contracts.protocol.tools import (
     FlowHistoryPage,
     FlowHistoryQuery,
     HistoryMessage,
     ToolStatus,
 )
-from app.domain.models import Attempt, FlowExecution
+from app.domain.models import FlowExecution
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore
 from app.persistence.history_archive import ArchivedHistory
@@ -82,11 +80,11 @@ class HistorySource:
 
 @dataclass
 class Position:
-    native: str
+    archive_cursor: str
     count: int
     pending: tuple[tuple[str, str], ...] = ()
     older: bool = False
-    archive_version: int | None = None
+    archive_version: int = 0
 
 
 def visible_item(
@@ -125,75 +123,33 @@ class HistoryCursors:
 
 
 class HistoryWindows:
-    """Pin all pages to the same Attempt and original worker for the duration of a read."""
+    """MCP and Fork only consume committed controller snapshots."""
 
-    def __init__(self, service: ConversationService, target: Attempt | HistorySource) -> None:
-        self._service = service
-        self._archive: ArchivedHistory | None = None
-        if isinstance(target, HistorySource):
-            self.identity = target.identity
-            self._worker_id: str | None = target.execution.worker_id
-            self._read_only = True
-        else:
-            self.identity = AttemptIdentity(target.id, target.codex_session_id, target.session_generation)
-            self._worker_id = None
-            self._read_only = False
+    def __init__(self, archive: ArchivedHistory) -> None:
+        self.archive = archive
 
-    async def select_history(self, flow_id: int, position: Position | None = None) -> None:
-        # Background ingestion never calls this method. A continuation cannot change sources.
-        if not self.identity.session_id or (position and position.archive_version is None):
-            return
-        previous = position.archive_version if position else None
-        self._archive = await asyncio.to_thread(
-            self._service.activity.archived_history, flow_id, self.identity.attempt_id,
-            self.identity.session_id, self.identity.session_generation, previous or 0,
-        )
-        if previous is not None and (not self._archive or self._archive.version < previous):
-            raise ConversationFailure("cursor_invalid")
-
-    @property
-    def archive_key(self) -> str | None:
-        """Codex stores each attempt independently. Native backends share session files."""
-        if not self.identity.session_id:
-            return None
-        query = self._query()
-        if query.session_id.startswith(("T-", "agy-")):
-            return query.session_id
-        return f"attempt:{query.attempt_id}"
-
-    def _query(self, cursor: str | None = None, limit: int = 100) -> HistoryQuery:
-        if not self.identity.session_id:
+    @classmethod
+    async def open(
+        cls, service: ConversationService, flow_id: int, identity: AttemptIdentity, position: Position | None = None,
+        recheck: Callable[[], Awaitable[None]] | None = None,
+    ) -> Self:
+        session_id = identity.session_id
+        if not session_id:
             raise ConversationFailure("no_session")
-        try:
-            return HistoryQuery(
-                session_id=self.identity.session_id, attempt_id=self.identity.attempt_id,
-                cursor=cursor, limit=limit, read_only=self._read_only,
-            )
-        except ValidationError as exc:
-            raise ConversationFailure("cursor_invalid" if cursor is not None else "history_unreadable") from exc
-
-    async def read(self, cursor: str | None = None, limit: int = 100) -> HistoryPage:
-        """Read from the pinned snapshot or the original Worker."""
-        if self._archive is not None:
-            return await asyncio.to_thread(self._archive.page, cursor, limit)
-        query = self._query(cursor, limit)
-        if self._worker_id is None:
-            self._worker_id = await asyncio.to_thread(self._service.attempts.session_worker, self.identity.attempt_id)
-            if self._worker_id is None:
-                raise ConversationFailure("worker_unavailable")
-        page = await self._service.broker.query(self._worker_id, query)
-        if page.has_more and (not page.next_cursor or page.next_cursor == cursor):
-            raise ConversationFailure("cursor_invalid")
-        return page
+        previous = position.archive_version if position else 0
+        args = (flow_id, identity.attempt_id, session_id, identity.session_generation, previous)
+        archive = await asyncio.to_thread(service.activity.archived_history, *args)
+        if archive is None and service.sync_history is not None:
+            await service.sync_history(flow_id, recheck)
+            archive = await asyncio.to_thread(service.activity.archived_history, *args, synced=True)
+        if archive is None or archive.version < previous:
+            raise ConversationFailure("cursor_invalid" if position else "history_unavailable")
+        return cls(archive)
 
     async def iter_items(self) -> AsyncIterator[HistoryItem]:
         cursor = None
         while True:
-            page = await self.read(cursor)
-            # Old Amp checkpoints can retain unsupported=True after a Worker upgrade.
-            # Forks can still use the saved items. An empty unsupported page must fail.
-            if page.status != "available" and not (page.status == "unsupported" and page.items):
-                raise ConversationFailure("history_unavailable")
+            page = await asyncio.to_thread(self.archive.page, cursor, 100)
             for item in page.items:
                 yield item
             if not page.has_more:
@@ -214,9 +170,8 @@ class HistoryWindows:
             if await asyncio.to_thread(resolve) != source:
                 raise ConversationFailure("cursor_invalid")
 
-        window = cls(service, source)
-        await window.select_history(source.execution.flow_id, position)
         try:
+            window = await cls.open(service, source.execution.flow_id, source.identity, position, recheck)
             return await window._scan(query, cursors, source, position, recheck)
         except ConversationFailure as exc:
             if exc.code not in ("worker_unavailable", "history_unavailable"):
@@ -229,7 +184,7 @@ class HistoryWindows:
         position: Position | None, recheck: Callable[[], Awaitable[None]],
     ) -> FlowHistoryPage:
         async def read_page(cursor: str | None, limit: int) -> HistoryPage:
-            page = await self.read(cursor, limit)
+            page = await asyncio.to_thread(self.archive.page, cursor, limit)
             if page.status != "available":
                 raise ConversationFailure("history_unavailable")
             await recheck()
@@ -237,14 +192,12 @@ class HistoryWindows:
                 raise ConversationFailure("invalid_response")
             return page
 
-        # Backward reads rescan to an exclusive visible boundary. Validate the original
-        # file first, even if an unrelated replacement has the same number of records.
+        # Backward reads rescan this snapshot to an exclusive visible boundary.
         before = position.count if position and position.older else None
         if position and position.older:
-            await read_page(position.native, 1)
             position = None
         count = position.count if position else 0
-        native = position.native if position else None
+        archive_cursor = position.archive_cursor if position else None
         pending = PendingTools[str]()
         if position:
             for key, ref in position.pending:
@@ -254,9 +207,9 @@ class HistoryWindows:
         text_limit = min(16000, 110000 // (6 * query.limit))
         for _ in range(64):
             limit = query.limit - len(items) if position else 500
-            page = await read_page(native, limit)
-            native = page.next_cursor
-            assert native is not None
+            page = await read_page(archive_cursor, limit)
+            archive_cursor = page.next_cursor
+            assert archive_cursor is not None
             for item in page.items:
                 if visible := visible_item(item, pending, count + 1, text_limit):
                     items.append(visible)
@@ -272,16 +225,16 @@ class HistoryWindows:
         if sum(map(len, pending.values())) > 512:
             raise ConversationFailure("history_limit")
         result = FlowHistoryPage(
-            attempt_id=self.identity.attempt_id, items=list(items), status="ok" if items else "no_updates",
+            attempt_id=self.archive.attempt_id, items=list(items), status="ok" if items else "no_updates",
         )
-        version = self._archive.version if self._archive else None
+        version = self.archive.version
         if not position and count > len(items):
-            result.older_cursor = cursors.save(source, Position(native, count - len(items), older=True, archive_version=version))
+            result.older_cursor = cursors.save(source, Position(archive_cursor, count - len(items), older=True, archive_version=version))
         if before is None:
             result.has_more = page.has_more
-            if position and native == position.native:
+            if position and archive_cursor == position.archive_cursor:
                 result.next_cursor = query.cursor
             else:
                 pairs = tuple((key, ref) for key, refs in pending.items() for ref in refs)
-                result.next_cursor = cursors.save(source, Position(native, count, pairs, archive_version=version))
+                result.next_cursor = cursors.save(source, Position(archive_cursor, count, pairs, archive_version=version))
         return result

@@ -1,7 +1,7 @@
 """Process durable source work, actively querying bounded Worker history pages."""
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -101,7 +101,37 @@ class ConsoleSynchronizer:
                 )
             await asyncio.sleep(1)
 
-    async def handle(self, claim: SyncClaim) -> None:
+    async def sync_history(
+        self, flow_id: int, recheck: Callable[[], Awaitable[None]] | None,
+    ) -> None:
+        """Drain only this Flow's Worker pages. No transcript crosses this boundary."""
+        async with asyncio.timeout(32):
+            pages = 0
+            while pages < 64:
+                claim = await self.db(lambda: self.store.claim(flow_id))
+                if claim is None:
+                    state = await self.db(lambda: self.store.sync_status(flow_id))
+                    if not state:
+                        raise ConversationFailure("history_unavailable")
+                    if not state["pending"]:
+                        return
+                    await asyncio.sleep(0.05)
+                    continue
+                pages += 1
+                await self.handle(claim, demand=True)
+                if recheck is not None:
+                    await recheck()
+                state = await self.db(lambda: self.store.sync_status(flow_id))
+                if not state or state["status"] == "unavailable":
+                    reason = state["reason"] if state else None
+                    if reason in ("cursor_invalid", "worker_unavailable", "query_busy", "query_timeout"):
+                        raise ConversationFailure(reason)
+                    raise ConversationFailure("history_unavailable")
+                if not state["pending"]:
+                    return
+            raise ConversationFailure("history_limit")
+
+    async def handle(self, claim: SyncClaim, *, demand: bool = False) -> None:
         """A source failure never discards other sources or already archived contents."""
         try:
             async with asyncio.timeout(30):
@@ -124,7 +154,10 @@ class ConsoleSynchronizer:
                     if self.history_root is not None and cursor:
                         # Old checkpoints do not cover JSONL files. Replay from the first page once.
                         cursor = cursor.removeprefix(_HISTORY_CURSOR) if cursor.startswith(_HISTORY_CURSOR) else None
-                    page = await self.conversations.read(claim.flow_id, cursor, 50)
+                    if demand:
+                        page = await self.conversations.read(claim.flow_id, cursor, 50, include_observed=True)
+                    else:
+                        page = await self.conversations.read(claim.flow_id, cursor, 50)
                     if page.flow_id != claim.flow_id:
                         raise ConversationFailure("invalid_response")
                     checkpoint = page.next_cursor

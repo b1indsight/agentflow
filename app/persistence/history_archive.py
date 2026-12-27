@@ -76,7 +76,10 @@ class HistoryWriter:
 
     @staticmethod
     def _reference(offset: int, line: bytes, record: HistoryItem) -> Reference:
+        visible = _public_item(record, record.id, record.anonymous_id)
         return {
+            "public": hashlib.sha256(visible.model_dump_json().encode()).hexdigest(),
+            "pair": record.anonymous_id or "",
             "offset": offset, "size": len(line), "sha256": hashlib.sha256(line).hexdigest(),
             "display": hashlib.sha256(display_history(record).encode()).hexdigest(),
         }
@@ -182,6 +185,15 @@ def _record(stream: BinaryIO, ref: dict[str, Any]) -> HistoryItem:
 _FILE_LINK = re.compile(r"/api/files/[0-9a-f]{32}(?:#name=[A-Za-z0-9%_.~-]*)?")
 
 
+def _public_item(record: HistoryItem, record_id: str, pairing: str | None) -> HistoryItem:
+    text = record.content.text if record.public_role else ""
+    text = _FILE_LINK.sub(lambda match: "*" * len(match.group()), text)
+    return HistoryItem(
+        id=record_id, kind=record.kind, role=record.role, call_id=pairing or None,
+        content=ConversationContent(text=text), truncated=record.truncated, timestamp=record.timestamp,
+    )
+
+
 @dataclass(frozen=True)
 class ArchivedHistory:
     """One committed Attempt snapshot. Never interpret a Worker cursor as an archive position."""
@@ -213,12 +225,8 @@ class ArchivedHistory:
             with _open_archive(self.root, self.flow_id, self.attempt_id) as stream:
                 for row in rows[:limit]:
                     record = _record(stream, row["ref"])
-                    # Cross-Flow consumers need only public text and anonymous tool pairings.
-                    text = record.content.text if record.public_role else ""
-                    text = _FILE_LINK.sub(lambda match: "*" * len(match.group()), text)
-                    items.append(HistoryItem(
-                        id=row["record_id"] or record.id, kind=record.kind, role=record.role, call_id=record.anonymous_id,
-                        content=ConversationContent(text=text), truncated=record.truncated, timestamp=record.timestamp,
+                    items.append(_public_item(
+                        record, row["record_id"] or record.id, row["ref"].get("pair", record.anonymous_id),
                     ))
                     after = row["first"]
                     size += row["ref"]["size"]

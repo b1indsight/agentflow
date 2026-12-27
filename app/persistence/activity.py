@@ -19,7 +19,7 @@ from app.contracts.console import (
     InferenceNotice,
     InferenceNoticePage,
 )
-from app.contracts.conversation import HistoryItem
+from app.contracts.conversation import ConversationFailure, HistoryItem
 from app.contracts.input_images import image_ref
 from app.contracts.turn import TurnContext
 from app.domain.flow_policy import ORIGIN_KINDS, FlowFact
@@ -170,18 +170,20 @@ class ActivityStore(Repository):
         self.history_root = history_root
 
     def archived_history(
-        self, flow_id: int, attempt_id: int, session_id: str, generation: int, previous: int = 0,
+        self, flow_id: int, attempt_id: int, session_id: str, generation: int, previous: int = 0, *, synced: bool = False,
     ) -> ArchivedHistory | None:
-        """Prefer a fully published idle Attempt. Active and provisional sessions need live reads."""
+        """Open a published snapshot. Active and provisional sessions require a fresh sync."""
         if self.history_root is None:
             return None
         # An append can extend an MCP cursor. Editing a previously visible slot
         # invalidates the counts and pending tool pairs saved with that cursor.
-        version = self._db.scalar(
+        snapshot = self._db.one(
             "WITH slots AS (SELECT min(a.version) AS first,max(a.version) AS latest,"
-            " bool_and(a.metadata ? '_history') AS indexed FROM console_activity a"
+            " bool_and(a.metadata ? '_history') AS indexed,"
+            " count(DISTINCT coalesce(a.metadata->'_history'->>'public',a.version::text)) AS projections"
+            " FROM console_activity a"
             " JOIN attempts t ON t.id=a.attempt_id AND t.flow_id=a.flow_id"
-            " AND t.codex_session_id=a.metadata->>'session_id'"
+            " AND (t.codex_session_id=a.metadata->>'session_id' OR (t.codex_session_id IS NULL AND %s))"
             " AND t.session_generation::text=a.metadata->>'session_generation'"
             " JOIN console_sync s ON s.flow_id=a.flow_id AND s.source='worker'"
             " JOIN console_sync c ON c.flow_id=a.flow_id AND c.source=%s"
@@ -189,13 +191,23 @@ class ActivityStore(Repository):
             " AND a.metadata->>'session_id'=%s AND a.metadata->>'session_generation'=%s"
             " AND NOT s.pending AND s.status IN ('available','partial')"
             " AND c.status='available' AND c.last_success_at IS NOT NULL AND NOT c.worker_scan_clean"
-            " AND NOT EXISTS (SELECT FROM jobs j WHERE j.attempt_id=a.attempt_id AND j.state='running')"
-            " GROUP BY a.key) SELECT max(latest) FROM slots"
-            " HAVING bool_and(indexed) AND NOT bool_or(first<=%s AND latest>%s)",
-            (f"worker:{attempt_id}", flow_id, attempt_id, session_id, str(generation), previous, previous),
+            " AND (%s OR NOT EXISTS (SELECT FROM jobs j WHERE j.attempt_id=a.attempt_id AND j.state='running'))"
+            " GROUP BY a.key) SELECT max(latest) AS version,"
+            " bool_or(first<=%s AND latest>%s AND projections>1) AS changed FROM slots HAVING bool_and(indexed)",
+            (synced, f"worker:{attempt_id}", flow_id, attempt_id, session_id, str(generation), synced, previous, previous),
         )
-        if version is None:
-            return None
+        if snapshot and snapshot["changed"]:
+            raise ConversationFailure("cursor_invalid")
+        if snapshot:
+            version = snapshot["version"]
+        else:
+            if not synced or previous or not self._db.exists(
+                "SELECT FROM console_sync WHERE flow_id=%s AND source=%s AND cursor='0'"
+                " AND status='available' AND last_success_at IS NOT NULL AND NOT worker_scan_clean",
+                (flow_id, f"worker:{attempt_id}"),
+            ):
+                return None
+            version = 0
         return ArchivedHistory(self._db, self.history_root, flow_id, attempt_id, session_id, generation, version)
 
     def append_worker(self, flow_id: int, item: Observation, writer: HistoryWriter, record: HistoryItem) -> bool:

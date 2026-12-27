@@ -109,6 +109,7 @@ class ServerRuntime:
         self.console = ConsoleSynchronizer(
             github, self.conversations, database=database, history_root=settings.history_root,
         )
+        self.conversations.sync_history = self.console.sync_history
         pulls = PullRequestService(
             github, self.service, batch_size=settings.reconcile_batch_size, database=database,
         )
