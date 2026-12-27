@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Literal
 from uuid import uuid4
@@ -12,7 +11,7 @@ from uuid import uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
-from app.contracts.protocol.inference import StoredInferenceResult
+from app.contracts.protocol.ask import StoredInferenceResult
 from app.domain.inference_models import (
     InferenceError,
     InferenceFailure,
@@ -26,7 +25,6 @@ from app.persistence.database import Repository, required
 from app.persistence.flows import FlowStore
 from app.persistence.jobs import (
     CURRENT_WORKSPACE_SQL,
-    WRITABLE_JOB_SQL,
     JobStore,
 )
 from app.persistence.reviews import ReviewStore
@@ -35,7 +33,7 @@ from app.persistence.reviews import ReviewStore
 class InferenceStore(Repository):
     """One logical inference call from enqueue to settlement.
 
-    Calls are jobs of kind ``inference``. Claiming one is the assignment store's job;
+    Standalone Ask jobs carry frozen inference inputs. The assignment store claims them;
     everything after the claim, and every way a call ends, is decided here with
     ``app.domain.inference_policy``.
     """
@@ -71,7 +69,7 @@ class InferenceStore(Repository):
                 if (initial is None or initial.flow_id != flow_id or initial.attempt_id != attempt_id
                         or initial.kind is not JobKind.INITIAL or initial.state is not JobState.QUEUED
                         or initial.placement_content is None
-                        or not flow.accepts(JobKind.INFERENCE)):
+                        or not flow.accepts(JobKind.ASK)):
                     raise InferenceError(InferenceFailure(code="cancelled"))
                 linked = tx.one(
                     "SELECT * FROM jobs WHERE source_job_id=%s AND source_key='placement'",
@@ -109,7 +107,7 @@ class InferenceStore(Repository):
             if batch is None:
                 tx.exec("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (f"inference:{task.request_id}",))
                 existing = tx.one(
-                    "SELECT * FROM jobs WHERE kind='inference' AND inference->'task'->>'request_id'=%s",
+                    "SELECT * FROM jobs WHERE inference IS NOT NULL AND inference->'task'->>'request_id'=%s",
                     (task.request_id,), model=Job,
                 )
                 if existing is not None:
@@ -130,13 +128,10 @@ class InferenceStore(Repository):
                 source_attempt_id=attempt_id,
                 context_digest=batch.context.digest if batch and batch.context else None,
             )
-            job = required(tx.one(
-                "INSERT INTO jobs(flow_id,attempt_id,kind,state,inference,created_at,updated_at,source_job_id,source_key)"
-                " VALUES (%s,%s,'inference','queued',%s,%s,%s,%s,%s) RETURNING *",
-                (flow_id, attempt_id, Jsonb(inference.model_dump(mode="json")), now, now,
-                 initial_id, "placement" if initial_id is not None else None),
-                model=Job,
-            ))
+            job = JobStore(tx).enqueue_job(
+                flow, JobKind.ASK, inference=inference, source_job_id=initial_id,
+                source_key="placement" if initial_id is not None else None,
+            )
             if batch is not None:
                 tx.exec("UPDATE review_batches SET inference_job_id=%s WHERE id=%s", (job.id, batch.id))
             return job
@@ -159,13 +154,13 @@ class InferenceStore(Repository):
         """Record that a caller observed a failed call, without creating another job."""
         self._db.exec(
             "UPDATE jobs SET inference=jsonb_set(inference,'{consumed}','true'::jsonb)"
-            " WHERE id=%s AND kind='inference' AND state='failed'", (job_id,),
+            " WHERE id=%s AND inference IS NOT NULL AND state='failed'", (job_id,),
         )
 
     def _lock_inference(self, job_id: int) -> tuple[Job, Flow | None] | None:
         """Use the same worker -> Flow -> job order, with no fabricated generic Flow."""
         job = JobStore(self._db).get_job(job_id)
-        if job is None or job.kind is not JobKind.INFERENCE:
+        if job is None or job.inference is None:
             return None
         flow: Flow | None = None
         if job.flow_id is not None:
@@ -247,7 +242,7 @@ class InferenceStore(Repository):
             locked_flow = flow if flow is not None else tx.lock_workflow(flow_id)
             inference = InferenceStore(tx)
             cancelled = tx.all(
-                "WITH target AS (SELECT id FROM jobs WHERE flow_id=%s AND kind='inference'"
+                "WITH target AS (SELECT id FROM jobs WHERE flow_id=%s AND inference IS NOT NULL"
                 " AND state IN ('queued','running') ORDER BY id FOR UPDATE)"
                 " UPDATE jobs SET inference=jsonb_set(inference,'{cancel_failure}',%s)"
                 " FROM target WHERE jobs.id=target.id RETURNING jobs.*",
@@ -300,21 +295,11 @@ class InferenceStore(Repository):
         settled = decide_inference_settlement(
             job, failure, cancellation=self._cancellation(job, now, flow=flow), now=now)
         state, call, failure = settled.state, settled.call, settled.failure
-        with self._db.connection() as connection:
-            connection.execute(
-                "UPDATE jobs SET state=%s,inference=%s,last_error=%s,updated_at=%s,"
-                " lease_expires_at=NULL,recovery_deadline=NULL,"
-                " verify_failures=0,verify_next_at=NULL,verify_last_error=NULL,"
-                " result_applied_at=CASE WHEN result_received_at IS NOT NULL THEN %s ELSE NULL END WHERE id=%s",
-                (state, Jsonb(call.model_dump(mode="json")), failure.code if failure else None, now, now, job.id),
-            )
-            connection.execute(
-                "UPDATE workers SET current_inference_job_id=NULL WHERE worker_id=%s"
-                " AND repository IS NULL AND workspace=%s AND generation=%s AND current_inference_job_id=%s",
-                (job.assigned_worker_id, job.workspace, job.generation, job.id),
-            )
-            if state in (JobState.DONE, JobState.FAILED):
-                connection.execute("SELECT pg_notify('inference_' || md5(current_schema()), %s)", (str(job.id),))
+        JobStore(self._db).settle_locked(
+            job, state, now=now, last_error=failure.code if failure else None, inference=call,
+        )
+        if state in (JobState.DONE, JobState.FAILED):
+            self._db.exec("SELECT pg_notify('inference_' || md5(current_schema()), %s)", (str(job.id),))
         if call.summary is not None and call.batch_id is not None and job.flow_id is not None:
             InferenceNoticeStore(self._db).append(job.flow_id, call.batch_id, call.summary)
         if job.flow_id is not None:
@@ -323,52 +308,15 @@ class InferenceStore(Repository):
                 FlowStore(self._db).try_archive(job.flow_id)
         return state
 
-    def recover_inference(self, worker_id: str | None = None) -> None:
-        """Classify unknown authorized attempts; a durable inbox always wins over recovery.
-
-        Callers already hold the ordered worker locks (startup, disconnect or replacement).
-        No execution is resumed: each later claim gets a new request and retains its budget.
-        """
-        rows = self._db.all(
-            "SELECT id FROM jobs WHERE kind='inference' AND state='running' AND result_received_at IS NULL"
-            f" AND {WRITABLE_JOB_SQL}"
-            " AND (%s::text IS NULL OR assigned_worker_id=%s) ORDER BY id", (worker_id, worker_id),
-        )
-        for row in rows:
-            job, flow = required(self._lock_inference(row["id"]))
-            self.settle_inference(job, InferenceFailure(code="connection_closed"), flow=flow)
-
-    def sweep_inference(self, flows: Mapping[int, Flow]) -> tuple[int, int]:
-        """Settle attempts whose session is gone and retire calls that must stop.
-
-        Returns (requeued, failed). The caller holds every worker lock and the related
-        Flow locks; a durable unapplied answer is left to result application.
-        """
-        requeued = failed = 0
-        pending = self._db.all(
-            f"SELECT id,flow_id FROM jobs WHERE kind='inference' AND state IN ('queued','running') AND {WRITABLE_JOB_SQL} ORDER BY id",
-        )
-        for item in pending:
-            flow_id = item["flow_id"]
-            flow = flows.get(flow_id) if flow_id is not None else None
-            if flow_id is not None and flow is None:
-                flow = self._db.lock_workflow(flow_id)
-            job = self._db.lock_job(item["id"])
-            if job is None or job.state not in {JobState.QUEUED, JobState.RUNNING}:
-                continue
-            assert job.inference is not None
-            if job.result_received_at is not None and job.result_applied_at is None:
-                continue
-            if job.state is JobState.RUNNING and not self._db.exists(
-                "SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s AND connection_epoch=%s"
-                " AND status IN ('online','busy')",
-                (job.assigned_worker_id, job.inference.assignment_epoch),
-            ):
-                settled_state: JobState | None = self.settle_inference(
-                    job, InferenceFailure(code="connection_closed"), flow=flow,
-                )
-            else:
-                settled_state = self.cancel_locked_inference(job, flow=flow)
-            failed += settled_state is JobState.FAILED
-            requeued += settled_state is JobState.QUEUED and job.state is JobState.RUNNING
-        return requeued, failed
+    def recover_locked(self, job: Job, flow: Flow | None, *, disconnected: bool = False) -> JobState | None:
+        """A durable inbox wins over connection loss. Only an active provider needs cancellation."""
+        assert job.inference is not None
+        if job.result_received_at is not None and job.result_applied_at is None:
+            return None
+        if job.state is JobState.RUNNING and (disconnected or not self._db.exists(
+            "SELECT 1 FROM workers WHERE repository IS NULL AND worker_id=%s AND connection_epoch=%s"
+            " AND status IN ('online','busy')",
+            (job.assigned_worker_id, job.inference.assignment_epoch),
+        )):
+            return self.settle_inference(job, InferenceFailure(code="connection_closed"), flow=flow)
+        return self.cancel_locked_inference(job, flow=flow)

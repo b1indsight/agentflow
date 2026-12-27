@@ -10,8 +10,8 @@ import pytest
 
 from app.communication.inprocess import in_process_transport_pair
 from app.contracts.protocol import common, messages
-from app.contracts.protocol.execution import ExecuteRequest
-from app.contracts.protocol.inference import InferenceReceipt, InferenceRequest, InferenceResult
+from app.contracts.protocol.ask import InferenceReceipt
+from app.contracts.protocol.execution import ExecuteRequest, ExecuteResult
 from app.controler.workers.transport import serve_worker
 from app.controler.workflow.inference import InferencePending, JobInference
 from app.controler.workflow.job_scheduling import JobSchedulingService
@@ -19,6 +19,7 @@ from app.domain import inference_models
 from app.domain.models import CodingExecutionResult, JobKind, JobState, utcnow
 from app.github import Batch, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
+from app.persistence.console import ConsoleStore
 from app.persistence.database import required
 from app.worker.agents.bub import BubCodingAgent
 from app.worker.agents.codex import CodexAgent
@@ -44,6 +45,31 @@ def _patch_inference(monkeypatch, worker, fn=None, *, text="Stub answer"):
 def request():
     return inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="Summarize supplied facts")],
                          timeout_seconds=10)
+
+
+def test_standalone_ask_retains_console_dispatch_counter(store):
+    flow = store.flows.create_flow("owner/repo", 8, 42)
+    job = store.inference.enqueue_inference(request(), flow_id=flow.id)
+    summary = next(item for item in ConsoleStore(store.database).jobs(flow.id).items if item.id == job.id)
+    assert job.kind is JobKind.ASK and summary.kind == "inference" and summary.attempt == 0
+
+
+def test_upgrade_standalone_ask_preserves_identity_and_deduplication(store):
+    task = request()
+    job = store.inference.enqueue_inference(task)
+    with store.connection() as connection:
+        connection.execute("ALTER TABLE jobs DROP CONSTRAINT ck_jobs_kind_fields")
+        connection.execute("DROP INDEX ux_jobs_ask_request")
+        connection.execute(
+            "CREATE UNIQUE INDEX ux_jobs_inference_request ON jobs ((inference->'task'->>'request_id'))"
+            " WHERE kind='inference'"
+        )
+        connection.execute("UPDATE jobs SET kind='inference' WHERE id=%s", (job.id,))
+    store.database.init_db()
+    store.database.init_db()
+    restored = required(store.jobs.get_job(job.id))
+    assert restored == job and restored.kind is JobKind.ASK and not restored.uses_workspace
+    assert store.inference.enqueue_inference(task).id == job.id
 
 
 async def settled(store, job, state):
@@ -291,7 +317,7 @@ async def test_infer_only_worker_advertises_its_agent_and_refuses_coding(tmp_pat
     worker = WorkerRuntime(settings, agent=agent)
     async with asyncio.timeout(3), asyncio.TaskGroup() as tasks:
         async def serve():
-            with pytest.raises(WorkerProtocolError, match="unregistered message route"):
+            with pytest.raises(WorkerProtocolError, match="no authorized execution identity"):
                 await worker.run(peer)
 
         tasks.create_task(serve())
@@ -356,11 +382,11 @@ async def test_retire_before_inference_dispatch_releases_job_without_worker_clea
     await callbacks.routes.prepare()
     await callbacks.poll()
     sent = callbacks._send.await_args.args[0]
-    assert sent.job_id == following.id
+    assert sent.arguments.job_id == following.id
     stored = required(store.jobs.get_job(following.id))
     assert stored.dispatch_authorized_at is not None and stored.attempt == 1
-    assert sent.arguments.input == stored.inference.current_task
-    assert sent.arguments.input.timeout_seconds == (
+    assert sent.arguments.task.input == stored.inference.current_task
+    assert sent.arguments.task.input.timeout_seconds == (
         stored.inference.deadline_at - stored.dispatch_authorized_at
     ).total_seconds()
 
@@ -394,9 +420,9 @@ async def test_inference_heartbeat_and_receipt_share_active_assignment_without_w
     assert store.jobs.get_job(job.id).lease_expires_at == job.inference.deadline_at
 
     call = callbacks._send.await_args.args[0]
-    reply = InferenceResult(
-        **common.result_header(call.message_id), method="worker.infer", job_id=job.id,
-        assignment_token=entry.token, failure=inference_models.InferenceFailure(code="invalid_response"),
+    reply = ExecuteResult(
+        **common.result_header(call.message_id), method="worker.execute", job_id=job.id,
+        assignment_token=entry.token, result=InferenceReceipt(failure=inference_models.InferenceFailure(code="invalid_response")),
     )
     for stale in (reply.model_copy(update={"assignment_token": "old"}), reply.model_copy(update={"reply_to": "old"})):
         assert not callbacks.should_refresh_deadline(wire.worker_message(stale, epoch="epoch"))
@@ -458,7 +484,7 @@ async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(sto
     await routes.prepare()
     await callbacks.poll()
     assert callbacks.dispatch.inference.job_id == other.id
-    assert callbacks._send.await_args.args[0].job_id == other.id
+    assert callbacks._send.await_args.args[0].arguments.job_id == other.id
 
     store.inference.cancel_flow_inference(flow.id)
     await routes.prepare()
@@ -508,15 +534,15 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
     server = server_runtime(github=github)
 
     def answer(call):
-        task = call.arguments.input
+        task = call.arguments.task.input
         output = inference_models.InferenceOutput(
             request_id=task.request_id, request_digest=task.digest, adapter_version="codex/v1",
             text='{"title":"Implement task","branch_slug":"feat/implement-task"}'
                 if task.output_schema is not None else "Answer",
         )
-        return InferenceResult(
-            **common.result_header(call.message_id), method="worker.infer",
-            job_id=call.job_id, assignment_token=call.assignment_token, output=InferenceReceipt(output=output),
+        return ExecuteResult(
+            **common.result_header(call.message_id), method="worker.execute",
+            job_id=call.arguments.job_id, assignment_token=call.arguments.assignment_token, result=InferenceReceipt(output=output),
         )
 
     async with raw_inference_worker(server) as (outgoing, incoming, epoch, serving):
@@ -531,7 +557,7 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
 
         first = store.inference.enqueue_inference(request())
         server.gateway.wake_all()
-        first_call = await next_call(InferenceRequest)
+        first_call = await next_call(ExecuteRequest)
         await outgoing.put(wire.worker_message(answer(first_call), epoch=epoch).model_dump_json())
         await settled(store, first, JobState.DONE)
 
@@ -545,20 +571,20 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
 
         second = store.inference.enqueue_inference(request())
         server.gateway.wake_all()
-        second_call = await next_call(InferenceRequest)
+        second_call = await next_call(ExecuteRequest)
         saved_first = store.jobs.get_job(first.id)
         saved_coding = store.jobs.get_job(coding.id)
         session = server.gateway.get("worker-1").session
         deadline = session.receive_deadline
         saved_inference = store.jobs.get_job(second.id)
-        await outgoing.put(wire.heartbeat_message(epoch, second.id, second_call.assignment_token).model_dump_json())
+        await outgoing.put(wire.heartbeat_message(epoch, second.id, second_call.arguments.assignment_token).model_dump_json())
         await wait_until(lambda: session.receive_deadline != deadline)
         assert session.receive_deadline > deadline
         assert store.jobs.get_job(second.id).heartbeat_at > saved_inference.heartbeat_at
         assert store.jobs.get_job(coding.id) == saved_coding
 
         heartbeat = wire.heartbeat_message(
-            epoch, first.id, "wrong-token" if wrong_token else first_call.assignment_token,
+            epoch, first.id, "wrong-token" if wrong_token else first_call.arguments.assignment_token,
             answer(second_call),
         )
         await outgoing.put(heartbeat.model_dump_json())
@@ -577,7 +603,7 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
 async def test_invalid_inference_exchange_fails_its_slot_and_keeps_the_connection(
     store, defect, server_runtime,
 ):
-    # The InferenceRequest's own reply receiver records the failure; without it a malformed
+    # The ExecuteRequest's own reply receiver records the failure; without it a malformed
     # answer or a worker rejection would wait for the provider deadline instead.
     server = server_runtime()
     async with raw_inference_worker(server) as (outgoing, incoming, epoch, serving):
@@ -586,19 +612,19 @@ async def test_invalid_inference_exchange_fails_its_slot_and_keeps_the_connectio
             server.gateway.wake_all()
             while not isinstance(
                 call := next(iter(messages.parse_server_message(await incoming.get()).payload), None),
-                InferenceRequest,
+                ExecuteRequest,
             ):
                 pass
         output = inference_models.InferenceOutput(
-            request_id=call.arguments.input.request_id, request_digest=call.arguments.input.digest,
+            request_id=call.arguments.task.input.request_id, request_digest=call.arguments.task.input.digest,
             text="Answer", adapter_version="codex/v1",
         )
-        item = InferenceResult(
-            **common.result_header(call.message_id), method="worker.infer",
-            job_id=call.job_id, assignment_token=call.assignment_token, output=InferenceReceipt(output=output),
+        item = ExecuteResult(
+            **common.result_header(call.message_id), method="worker.execute",
+            job_id=call.arguments.job_id, assignment_token=call.arguments.assignment_token, result=InferenceReceipt(output=output),
         ).model_dump(mode="json")
         if defect == "malformed_reply":
-            item["output"] = {"text": "missing identity"}
+            item["result"] = {"text": "missing identity"}
         else:
             item = common.ValidationErrorResult(**common.result_header(call.message_id), method=call.method,
                 error=common.PayloadValidationError(code="validation_error",

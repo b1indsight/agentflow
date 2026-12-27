@@ -45,7 +45,7 @@ from app.worker.agents.model_catalog import CatalogUnavailable
 from app.worker.async_utils import shield_join
 from app.worker.config import WorkerSettings
 from app.worker.errors import VcsVerificationError, WorkerProtocolError, WorkerStartupError
-from app.worker.execution.ask import ask_output_fields, run_ask
+from app.worker.execution.ask import AskExecutionError, run_ask
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.health import HealthFile
@@ -280,7 +280,7 @@ class WorkerRuntime:
     ) -> list[SessionCallbacks[ServerMessageUnion]]:
         connection = self.transport.connection
         inference = WorkerInferenceCallbacks(
-            session=session, inference=self, connection=connection,
+            session=session, inference=self,
             send_result=lambda result: state.send_terminal(result, None),
         )
         workspace = (
@@ -303,7 +303,7 @@ class WorkerRuntime:
             inference_callbacks=inference,
             workspace=workspace,
         )
-        callbacks: list[SessionCallbacks[ServerMessageUnion]] = [state, inference]
+        callbacks: list[SessionCallbacks[ServerMessageUnion]] = [state]
         if workspace is not None:
             business = WorkerBusinessCallbacks(
                 session=session, runtime=self, connection=connection,
@@ -518,14 +518,14 @@ class WorkerRuntime:
         with ExitStack() as cleanup:
             cwd = (self.workspaces.inference_path if self.settings.execute else
                    Path(cleanup.enter_context(TemporaryDirectory(prefix="agentflow-infer-"))))
-            result = await run_ask(agent, task, cwd, model=model, effort=effort)
-        if result.exit_code != 0 or result.failure_kind is not None:
-            raise InferenceError(InferenceFailure(
-                code="execution_timeout" if result.failure_kind == "timeout"
-                else result.failure_kind or "backend_error",
-                retry_after_seconds=result.retry_after_seconds,
-            ), backend=adapter_version)
-        return InferenceOutput(**ask_output_fields(task, result, adapter_version))
+            try:
+                return await run_ask(agent, task, cwd, model=model, effort=effort)
+            except AskExecutionError as exc:
+                run = exc.run
+                raise InferenceError(InferenceFailure(
+                    code="execution_timeout" if run.failure_kind == "timeout" else run.failure_kind or "backend_error",
+                    retry_after_seconds=run.retry_after_seconds,
+                ), backend=adapter_version) from None
 
     async def register_file(
         self, source: Path | str, backend: str | None = None, *, session_id: str | None = None,

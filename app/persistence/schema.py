@@ -589,6 +589,21 @@ CREATE TABLE IF NOT EXISTS task_schedules (
 );
 """
 
+# Preserve assignment identities, deadlines, and serialized receipt digests on upgrade.
+ASK_JOB_UPGRADE = """
+ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_kind_fields;
+UPDATE jobs SET kind='ask' WHERE kind='inference';
+ALTER TABLE jobs ADD CONSTRAINT ck_jobs_kind_fields CHECK (
+    (kind='session_archive' AND target_worker_id IS NOT NULL AND flow_id IS NULL
+        AND inference IS NULL AND payload IS NOT NULL)
+    OR (target_worker_id IS NULL AND (
+        (kind='ask' AND inference IS NOT NULL AND payload IS NULL)
+        OR (kind NOT IN ('inference','session_archive') AND flow_id IS NOT NULL AND inference IS NULL))));
+CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_ask_request
+    ON jobs ((inference->'task'->>'request_id')) WHERE inference IS NOT NULL;
+DROP INDEX IF EXISTS ux_jobs_inference_request;
+"""
+
 SCHEMAS = (
     SCHEMA,
     TASK_SCHEDULES,
@@ -597,6 +612,7 @@ SCHEMAS = (
     MERGE_SCHEMA,
     WORKER_IDENTITIES,
     *COLUMN_ADDITIONS.values(),
+    ASK_JOB_UPGRADE,
     SCHEDULING_SCHEMA,
     JOB_FLOW_KIND_INDEX,
     STOP_SCHEMA,

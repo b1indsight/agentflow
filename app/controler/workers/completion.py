@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 from pluggy import PluginManager
 
 from app.communication.server_protocol import ProtocolViolation
+from app.contracts.protocol.ask import InferenceReceipt, StoredInferenceResult
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.execution import (
     AcceptResultRequest,
@@ -25,7 +26,6 @@ from app.contracts.protocol.execution import (
     terminal_digest,
     terminal_id,
 )
-from app.contracts.protocol.inference import InferenceResult
 from app.contracts.result_models import ResultPending
 from app.controler.workers.dispatch_queue import DispatchQueue, Execution, stop_for
 from app.controler.workers.recovery import RecoveryUpdate, WorkerRecovery
@@ -89,7 +89,7 @@ class WorkerCompletion:
         if heartbeat and entry.awaiting_start:
             raise ProtocolViolation("assignment must be acknowledged with Started")
 
-    def inference_owner(self, item: InferenceResult) -> Execution | None:
+    def inference_owner(self, item: ExecuteResult) -> Execution | None:
         entry = self.dispatch.active(item.job_id, item.assignment_token)
         if entry is None or entry.job is None or entry.job.inference is None:
             return None
@@ -122,15 +122,15 @@ class WorkerCompletion:
             raise ProtocolViolation("result belongs to another assignment")
         return job, terminal
 
-    async def receive_result(self, item: ExecuteResult | InferenceResult) -> bool:
+    async def receive_result(self, item: ExecuteResult) -> bool:
         """Persist before applying effects. Only inference ends without an acceptance handshake."""
-        terminal: TerminalPayload | InferenceResult
+        terminal: TerminalPayload | StoredInferenceResult
         owner = None
-        if isinstance(item, InferenceResult):
+        if isinstance(item.result, InferenceReceipt):
             owner = self.inference_owner(item)
             if owner is None or owner.job is None:
                 return False
-            job, terminal = owner.job, item
+            job, terminal = owner.job, item.stored()
         else:
             job, terminal = self._workspace_result(item)
 
@@ -141,7 +141,7 @@ class WorkerCompletion:
             if owner is not None:
                 return False  # A stale inference reply cannot release the current slot.
             raise ProtocolViolation("result conflicts with persisted assignment facts")
-        if isinstance(item, ExecuteResult):
+        if owner is None:
             self.recovery.update(RecoveryUpdate(self.epoch, job.id, item.assignment_token, "result_received"))
             if (receipt != "applied" and job.kind is JobKind.CODING
                     and item.agent_usage and job.result_digest is None):

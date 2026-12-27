@@ -267,10 +267,10 @@ class Job(BaseModel):
         if self.kind is JobKind.SESSION_ARCHIVE:
             if self.target_worker_id is None or self.flow_id is not None or self.inference is not None:
                 raise ValueError("session archive jobs require a target worker and independent lifecycle")
-        elif self.kind is JobKind.INFERENCE:
-            if self.inference is None:
-                raise ValueError("inference jobs require a frozen inference call")
-        elif self.flow_id is None or self.inference is not None:
+        elif self.inference is not None:
+            if self.kind is not JobKind.ASK or self.payload is not None or self.target_worker_id is not None:
+                raise ValueError("a frozen inference call requires a standalone Ask payload")
+        elif self.flow_id is None:
             raise ValueError("coding jobs require a Flow and cannot contain inference")
         return self
 
@@ -302,12 +302,12 @@ class Job(BaseModel):
 
     @property
     def uses_workspace(self) -> bool:
-        return self.kind in WORKSPACE_KINDS
+        return self.inference is None and self.kind in WORKSPACE_KINDS
 
     @property
     def required_flow_id(self) -> int:
         """Workspace jobs and local merge notices belong to a Flow."""
-        if self.kind in (JobKind.INFERENCE, JobKind.SESSION_ARCHIVE) or self.flow_id is None:
+        if self.inference is not None or self.kind is JobKind.SESSION_ARCHIVE or self.flow_id is None:
             raise ValueError(f"{self.kind.value} jobs have no coding Flow authority")
         return self.flow_id
 

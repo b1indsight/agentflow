@@ -528,7 +528,7 @@ class FlowStore(Repository):
                 " AND s.binding_at=flow_executions.bound_at AND s.state!='confirmed')"
                 " AND NOT EXISTS (SELECT 1 FROM jobs j JOIN flows f ON f.id=j.flow_id"
                 " WHERE j.flow_id=flow_executions.flow_id"
-                f" AND j.attempt_id=f.current_attempt_id AND j.kind<>'inference' AND {RESOURCE_JOB_SQL}"
+                f" AND j.attempt_id=f.current_attempt_id AND j.inference IS NULL AND {RESOURCE_JOB_SQL}"
                 " AND (j.state='running'"
                 " OR (j.result_received_at IS NOT NULL AND j.result_applied_at IS NULL)"
                 " OR ((j.started_at IS NOT NULL OR j.dispatch_authorized_at IS NOT NULL)"

@@ -94,7 +94,7 @@ def contains_forbidden(modules: set[str], prefixes: set[str]) -> bool:
 
 _SERVER_ENTRYPOINTS = {"app.controler.http", "app.controler.runtime"}
 _THREAD_MODULES = {"app.github.models.threads"}
-_PROTOCOL_SUBS = {"execution", "tools", "inference", "workspace", "queries"}
+_PROTOCOL_SUBS = {"execution", "tools", "workspace", "queries"}
 _CODING_BACKENDS = {f"app.worker.agents.{name}" for name in ("agy", "amp", "bub", "codex")}
 _SERVER_ONLY = {"app.controler", "app.worker", "app.persistence", "app.telemetry",
                 "psycopg", "githubkit", "fastapi"}
@@ -107,7 +107,7 @@ _SERVER_ONLY = {"app.controler", "app.worker", "app.persistence", "app.telemetry
     ("contracts/protocol/__init__.py", {"app"}),
     *((f"contracts/protocol/{name}.py",
        {f"app.contracts.protocol.{other}" for other in _PROTOCOL_SUBS | {"messages"} if other != name})
-      for name in sorted(_PROTOCOL_SUBS | {"common"})),
+      for name in sorted(_PROTOCOL_SUBS | {"common", "ask"})),
     ("persistence", {"app.controler", "app.worker", "githubkit"}),
     ("github", {"app.domain", "app.contracts", "app.communication", "app.controler",
                 "app.worker", "app.persistence", "app.plugins", "app.telemetry", "psycopg"}),

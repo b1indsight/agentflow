@@ -28,7 +28,7 @@ class Execution:
 
     @property
     def inference(self) -> bool:
-        return self.job is not None and self.job.kind is JobKind.INFERENCE
+        return self.job is not None and self.job.kind is JobKind.ASK and self.job.inference is not None
 
     @property
     def ready(self) -> bool:
@@ -149,7 +149,7 @@ class DispatchQueue:
 
     def enqueue_job(self, job: Job, inputs: ExecutionInputs | None) -> None:
         assert job.assignment_token is not None
-        if job.kind is JobKind.INFERENCE:
+        if job.kind is JobKind.ASK and job.inference is not None:
             self.enqueue(job.flow_id, Execution(job.flow_id, job.id, job.assignment_token, job))
         else:
             assert inputs is not None

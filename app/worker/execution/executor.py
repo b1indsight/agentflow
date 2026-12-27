@@ -15,7 +15,6 @@ from loguru import logger
 from pydantic import ValidationError
 
 from app.contracts.conversation import ConversationFailure
-from app.contracts.protocol.ask import WorkspaceAskOutput
 from app.contracts.protocol.execution import (
     AgentUsage,
     AskResult,
@@ -41,7 +40,7 @@ from app.domain.models import (
     utcnow,
 )
 from app.worker.agents.base import CodingAgent
-from app.worker.execution.ask import ask_output_fields, run_ask
+from app.worker.execution.ask import AskExecutionError, run_ask
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
 from app.worker.execution.merge_check import JobMergeCheck
 from app.worker.execution.preparation import apply_preparation, preparation_request
@@ -207,15 +206,21 @@ class WorkerExecutor:
         except ValidationError as exc:
             raise VcsVerificationError("ask", "invalid ask preparation input") from exc
         head_before, jj_before = await head_snapshot(workspace.path)
-        run = await run_ask(
-            agent, request, workspace.path, model=assignment.model, effort=assignment.effort,
-            skill_dirs=self.skills.directories(workspace),
-        )
-        state.record_invocation(AgentInvocationRecord(
-            mode="start", session_id=run.session_id, exit_code=run.exit_code, failure=run.failure_kind,
-        ))
-        if run.exit_code or run.failure_kind:
-            raise VcsVerificationError("ask", run.failure_detail or "ask preparation failed")
+
+        def record(run: CodingExecutionResult) -> None:
+            state.record_invocation(AgentInvocationRecord(
+                mode="start", session_id=run.session_id, exit_code=run.exit_code, failure=run.failure_kind,
+            ))
+
+        try:
+            response = await run_ask(
+                agent, request, workspace.path, model=assignment.model, effort=assignment.effort,
+                skill_dirs=self.skills.directories(workspace), record=record,
+            )
+        except AskExecutionError as exc:
+            raise VcsVerificationError("ask", exc.run.failure_detail or "ask preparation failed") from exc
+        except ValidationError as exc:
+            raise VcsVerificationError("ask", "invalid ask response JSON") from exc
         await require_idle_repository(workspace.path)
         head_after, jj_after = await head_snapshot(
             workspace.path, check_git=head_before is not None, check_jj=jj_before is not None,
@@ -226,9 +231,6 @@ class WorkerExecutor:
             raise VcsVerificationError("ask", "ask preparation moved jj working copy")
 
         try:
-            response = WorkspaceAskOutput(
-                **ask_output_fields(request, run, agent.adapter_version), session_id=run.session_id,
-            )
             output = response.parse_for(request)
         except (AskResponseError, ValidationError) as exc:
             raise VcsVerificationError("ask", "invalid ask response JSON") from exc

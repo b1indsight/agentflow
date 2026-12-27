@@ -20,7 +20,7 @@ def call(**changes) -> inference_models.InferenceJob:
 def job(*, state=models.JobState.RUNNING, attempt=1, worker="w1", flow_id=None, **changes) -> models.Job:
     inference = changes.pop("inference", None) or call()
     return models.Job(
-        id=7, flow_id=flow_id, attempt_id=inference.source_attempt_id, kind=models.JobKind.INFERENCE, state=state, attempt=attempt,
+        id=7, flow_id=flow_id, attempt_id=inference.source_attempt_id, kind=models.JobKind.ASK, state=state, attempt=attempt,
         dispatch_authorized_at=NOW if state is models.JobState.RUNNING else None,
         assigned_worker_id=worker if state is models.JobState.RUNNING else None, inference=inference,
         created_at=NOW - timedelta(seconds=2), **changes,

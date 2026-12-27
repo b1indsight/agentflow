@@ -8,12 +8,11 @@ from typing import Protocol
 
 from loguru import logger
 
-from app.communication.dispatch import Dispatcher
 from app.communication.session import Session
+from app.contracts.protocol.ask import InferenceArguments, InferenceReceipt, InferenceStop
 from app.contracts.protocol.common import result_header
-from app.contracts.protocol.inference import InferenceReceipt, InferenceRequest, InferenceResult
+from app.contracts.protocol.execution import ExecuteResult
 from app.contracts.protocol.messages import (
-    CancelJob,
     ServerMessageUnion,
     WorkerMessageUnion,
 )
@@ -25,8 +24,6 @@ from app.domain.inference_models import (
 )
 from app.domain.models import CodingBackend
 from app.worker.async_utils import shield_join
-from app.worker.errors import WorkerProtocolError
-from app.worker.transport.framing import WorkerConnectionState
 
 
 class WorkerInference(Protocol):
@@ -50,36 +47,32 @@ class WorkerInferenceCallbacks:
         *,
         session: Session[ServerMessageUnion, WorkerMessageUnion],
         inference: WorkerInference,
-        connection: WorkerConnectionState,
-        send_result: Callable[[InferenceResult], Awaitable[None]],
+        send_result: Callable[[ExecuteResult], Awaitable[None]],
     ) -> None:
         self.session = session
         self.inference = inference
-        self.connection = connection
         self.send_result = send_result
-        self._call: InferenceRequest | None = None
-        self._task: asyncio.Task[InferenceResult] | None = None
+        self._call: InferenceArguments | None = None
+        self._task: asyncio.Task[ExecuteResult] | None = None
         self._cancel_requested = False
 
-    def bind(self, routes: Dispatcher[ServerMessageUnion]) -> None:
-        routes.register("worker.infer", InferenceRequest, self.on_infer)
+    @staticmethod
+    def _reply(call: InferenceArguments, receipt: InferenceReceipt) -> ExecuteResult:
+        return ExecuteResult(
+            **result_header(call.task.input.request_id), method="worker.execute",
+            job_id=call.job_id, assignment_token=call.assignment_token, result=receipt,
+        )
 
-    async def on_infer(self, call: InferenceRequest, message: ServerMessageUnion) -> None:
-        if not self.connection.connected:
-            raise WorkerProtocolError("inference requires completed registration")
+    async def start(self, call: InferenceArguments) -> None:
         if self._task is not None:
-            await self.send_result(InferenceResult(
-                **result_header(call.message_id), method="worker.infer",
-                job_id=call.job_id, assignment_token=call.assignment_token,
-                failure=InferenceFailure(code="busy"),
-            ))
+            await self.send_result(self._reply(call, InferenceReceipt(failure=InferenceFailure(code="busy"))))
             return
         self._call = call
         self._cancel_requested = False
         self._task = asyncio.create_task(self._run(call))
         self.session.watch("inference", self._outcome, self._finished)
 
-    def cancel_job(self, message: CancelJob) -> None:
+    def cancel_job(self, message: InferenceStop) -> None:
         """Signal only the matching slot; its observer replies after provider cleanup joins.
 
         Keep the driver available for coding messages while cancellation drains child IO.
@@ -95,37 +88,27 @@ class WorkerInferenceCallbacks:
             task.cancel()
 
     @property
-    def current(self) -> InferenceRequest | None:
+    def current(self) -> InferenceArguments | None:
         return self._call
 
-    async def _run(self, call: InferenceRequest) -> InferenceResult:
+    async def _run(self, call: InferenceArguments) -> ExecuteResult:
         try:
             output = await self.inference.infer(
-                call.arguments.input, coding_agent=call.coding_agent, model=call.model, effort=call.effort,
+                call.task.input, coding_agent=call.coding_agent, model=call.model, effort=call.effort,
             )
-            return InferenceResult(
-                **result_header(call.message_id), method="worker.infer", output=InferenceReceipt(output=output),
-                job_id=call.job_id, assignment_token=call.assignment_token,
-            )
+            return self._reply(call, InferenceReceipt(output=output))
         except InferenceError as error:
             failure = error.failure
         except Exception as error:  # noqa: BLE001 — keep native diagnostics off the wire.
             logger.warning("native inference failed: {}", type(error).__name__)
             failure = InferenceFailure(code="backend_error")
-        return InferenceResult(
-            **result_header(call.message_id), method="worker.infer", failure=failure,
-            job_id=call.job_id, assignment_token=call.assignment_token,
-        )
+        return self._reply(call, InferenceReceipt(failure=failure))
 
-    def _cancelled_result(self) -> InferenceResult:
+    def _cancelled_result(self) -> ExecuteResult:
         assert self._call is not None
-        return InferenceResult(
-            **result_header(self._call.message_id), method="worker.infer",
-            job_id=self._call.job_id, assignment_token=self._call.assignment_token,
-            failure=InferenceFailure(code="cancelled"),
-        )
+        return self._reply(self._call, InferenceReceipt(failure=InferenceFailure(code="cancelled")))
 
-    async def _outcome(self) -> InferenceResult:
+    async def _outcome(self) -> ExecuteResult:
         assert self._task is not None
         try:
             return await asyncio.shield(self._task)
@@ -134,7 +117,7 @@ class WorkerInferenceCallbacks:
                 raise  # Cancelling an observer never owns the provider's lifetime.
             return self._cancelled_result()
 
-    async def _finished(self, result: InferenceResult) -> None:
+    async def _finished(self, result: ExecuteResult) -> None:
         await self.send_result(self._cancelled_result() if self._cancel_requested else result)
         self._call = None
         self._task = None

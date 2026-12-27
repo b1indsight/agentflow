@@ -39,7 +39,6 @@ from app.contracts.protocol.execution import (
     StopExecution,
     StopResult,
 )
-from app.contracts.protocol.inference import InferenceRequest, InferenceResult
 from app.contracts.protocol.queries import (
     CatalogQuery,
     CatalogResult,
@@ -75,13 +74,13 @@ from app.domain.scheduling.resources import ResourceSnapshot
 # The two fixed packages, grouped by receiving endpoint. Each alias is
 # the only list of its members; directional parsing and _FIXED_METHODS derive from them.
 type WorkerCalls = (
-    ExecuteRequest | StopExecution | ConversationQuery | WorkspaceDiffQuery | FileQuery | InferenceRequest
+    ExecuteRequest | StopExecution | ConversationQuery | WorkspaceDiffQuery | FileQuery
     | RecoveryRejected | RepositoryDemand | CatalogQuery | SyncSkills | FlowArchived
 )
 
 
 type WorkerResults = (
-    ExecuteResult | StopResult | ConversationResult | WorkspaceDiffResult | FileResult | InferenceResult | ProvisionResult
+    ExecuteResult | StopResult | ConversationResult | WorkspaceDiffResult | FileResult | ProvisionResult
     | CatalogResult | SessionArchiveResult
 )
 
@@ -162,7 +161,7 @@ def reaction_job(item: ToolCall | ToolResult) -> int | None:
         return identity[0]
     if isinstance(item, (ExecuteRequest, StopExecution, RecoveryRejected)):
         return item.arguments.job_id
-    if isinstance(item, (InferenceRequest, InferenceResult)):
+    if isinstance(item, ExecuteResult):
         return item.job_id
     return None
 
@@ -181,7 +180,7 @@ class Message[Payload: ToolCall | ToolResult](ProtocolModel):
     connection_epoch: ConnectionEpoch | None
     ack: StrictBool
     ack_id: MessageId | None
-    control: Literal["register", "registered", "inventory", "heartbeat", "cancel_job", "error"] | None
+    control: Literal["register", "registered", "inventory", "heartbeat", "error"] | None
     payload: list[Payload] = Field(max_length=MAX_PAYLOAD_ITEMS)
 
     @field_validator("protocol_version", mode="before")
@@ -299,16 +298,6 @@ class Heartbeat(Message[WorkerPayload]):
         return self
 
 
-class CancelJob(Message[ServerPayload]):
-    """Cancel only the inference assignment identified by this connection and token."""
-
-    _no_payload_error = "CancelJob cannot carry business payload"
-
-    control: Literal["cancel_job"]
-    job_id: int = Field(strict=True, gt=0)
-    assignment_token: str = Field(strict=True, min_length=1)
-
-
 class ProtocolError(Message[ServerPayload]):
     _no_payload_error = "ProtocolError cannot carry business payload"
 
@@ -321,7 +310,7 @@ WorkerMessageUnion = Annotated[Register | Inventory | Heartbeat | WorkerMessage,
 
 
 ServerMessageUnion = Annotated[
-    Registered | CancelJob | ProtocolError | ServerMessage, Field(discriminator="control")
+    Registered | ProtocolError | ServerMessage, Field(discriminator="control")
 ]
 
 

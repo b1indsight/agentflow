@@ -127,10 +127,10 @@ async def test_wire_assessment_before_workspace_binding(store, remote_flow, monk
         await placement.scan()
         await placement.scan()
         initial = store.jobs.latest_initial(flow.required_attempt_id)
-        assert store.database.scalar("SELECT count(*) FROM jobs WHERE kind='inference'") == 1
+        assert store.database.scalar("SELECT count(*) FROM jobs WHERE kind='ask' AND inference IS NOT NULL") == 1
         assert (
             store.database.scalar(
-                "SELECT source_job_id FROM jobs WHERE kind='inference' AND source_key='placement'"
+                "SELECT source_job_id FROM jobs WHERE kind='ask' AND inference IS NOT NULL AND source_key='placement'"
             )
             == initial.id
         )

@@ -6,9 +6,9 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from app.contracts.protocol.ask import InferenceArguments
 from app.contracts.protocol.common import call_header
 from app.contracts.protocol.execution import CodingTask, ExecuteRequest, Failed
-from app.contracts.protocol.inference import InferenceRequest
 from app.contracts.protocol.workspace import SyncSkills
 from app.contracts.receipts import decode_result_inbox
 from app.controler.workflow.job_scheduling import JobSchedulingService
@@ -101,7 +101,7 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     requests = []
     for job_id, flow_id in ((1, 10), (2, 10), (3, 20)):
         args = assignment_args(job_id=job_id, flow_id=flow_id)
-        job = Mock(id=job_id, required_flow_id=flow_id, assignment_token=args.assignment_token,
+        job = Mock(id=job_id, kind=JobKind.CODING, inference=None, required_flow_id=flow_id, assignment_token=args.assignment_token,
                    state=JobState.RUNNING, assigned_worker_id="worker", workspace=args.workspace,
                    generation=args.generation, attempt_id=args.task.attempt_id)
         jobs[job_id] = job
@@ -111,7 +111,8 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     # Both updates must pass the running worker-wide inference in arrival order.
     def enqueue_inference(job_id, flow_id):
         task = InferenceTask(messages=[InferenceMessage(role="user", content="Summarize")])
-        jobs[job_id] = Mock(id=job_id, kind=JobKind.INFERENCE, flow_id=flow_id, assignment_token=f"token-{job_id}",
+        jobs[job_id] = Mock(id=job_id, kind=JobKind.ASK, flow_id=flow_id, assignment_token=f"token-{job_id}",
+                            state=JobState.RUNNING, assigned_worker_id="worker", workspace="default", generation=1,
                             inference=Mock(current_task=task, coding_agent=None))
         callbacks.enqueue_job(jobs[job_id], None)
         return callbacks.dispatch.inference
@@ -132,7 +133,7 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     ready = enqueue_inference(5, 30)
     await callbacks.poll()
     inference_request = callbacks._send.await_args.args[0]
-    assert isinstance(inference_request, InferenceRequest) and inference_request.job_id == 5
+    assert isinstance(inference_request.arguments, InferenceArguments) and inference_request.arguments.job_id == 5
     assert ready.sent and not ready.awaiting_start
     callbacks.assignments.authorize_dispatch.assert_called_with(5, "worker", "token-5", "epoch")
     assert callbacks.dispatch.remove(30, ready)

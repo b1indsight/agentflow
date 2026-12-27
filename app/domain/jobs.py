@@ -8,11 +8,10 @@ CodingPurpose = Literal["code", "answer"]
 
 class JobKind(StrEnum):
     INITIAL = "initial"  # workspace initialization
-    ASK = "ask"  # read-only workspace preparation (naming + optional skill selection)
+    ASK = "ask"  # single-turn model task, with or without a workspace
     CODING = "coding"
     ARCHIVE = "archive"  # local merge notification or historical cleanup record
     SESSION_ARCHIVE = "session_archive"  # worker-local cleanup after an Attempt ends
-    INFERENCE = "inference"
 
 
 class JobState(StrEnum):

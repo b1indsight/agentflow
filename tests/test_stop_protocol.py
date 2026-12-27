@@ -798,7 +798,8 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
         if any(isinstance(item, execution_rpc.StopAccepted) for item in message.payload):
             await sock.send_raw(raw)  # Replayed ACKs must be journal-only and idempotent.
         if any(
-            isinstance(item, execution_rpc.ExecuteRequest) and item.arguments.flow_id == flows[1].id
+            isinstance(item, execution_rpc.ExecuteRequest) and isinstance(item.arguments, execution_rpc.AssignmentArguments)
+            and item.arguments.flow_id == flows[1].id
             for item in message.payload
         ):
             successor_dispatched.set()

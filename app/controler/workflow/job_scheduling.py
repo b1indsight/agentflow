@@ -1,6 +1,7 @@
 """Orchestrate polling and locked rechecks for the execution and inference lanes."""
 
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 from uuid import uuid4
@@ -12,12 +13,22 @@ from app.domain.inference_policy import (
     plan_inference_attempt,
     resolve_inference_backend,
 )
-from app.domain.models import Job, JobState
+from app.domain.models import Flow, Job, JobState
 from app.domain.scheduling.policy import evaluate
 from app.persistence.assignments import AssignmentStore
 from app.persistence.database import Database, required
 from app.persistence.flows import AttemptStore
 from app.persistence.inference import InferenceStore
+
+
+@dataclass(frozen=True)
+class Placement:
+    """A locked job and the exact worker slot selected for this claim."""
+
+    flow: Flow | None
+    job: Job
+    workspace: str
+    generation: int
 
 
 class JobSchedulingService:
@@ -48,21 +59,31 @@ class JobSchedulingService:
             # owners in deterministic order before locking any Flow or job.
             tx.lock_workers()
             assignments = AssignmentStore(tx)
-            if slot == "infer":
-                return self._assign_inference(
-                    tx, assignments, worker_id, token, connection_epoch, blocked_flows
+            selected = (
+                self._select_inference(tx, assignments, worker_id, connection_epoch, blocked_flows)
+                if slot == "infer"
+                else self._select_workspace(assignments, worker_id, connection_epoch, now)
+            )
+            if selected is None:
+                return None
+            claimed = assignments.claim_job(
+                selected.job, worker_id, token, connection_epoch, selected.workspace,
+                selected.generation, flow=selected.flow,
+            )
+            if claimed is None:
+                InferenceStore(tx).settle_inference(
+                    selected.job, InferenceFailure(code="execution_timeout"), flow=selected.flow,
                 )
-            return self._assign_coding(assignments, worker_id, token, connection_epoch, now)
+            return claimed
 
     @staticmethod
-    def _assign_inference(
+    def _select_inference(
         tx: Database,
         assignments: AssignmentStore,
         worker_id: str,
-        token: str,
         connection_epoch: str,
         blocked_flows: AbstractSet[tuple[str, str, int]],
-    ) -> Job | None:
+    ) -> Placement | None:
         """Offer each due call to its preferred ready worker; claim when that is the caller."""
         available = assignments.inference_workers()
         if not any(
@@ -120,30 +141,17 @@ class JobSchedulingService:
                         "next_attempt_at": None,
                     }
                 )
-                claimed = assignments.claim_job(
-                    job.model_copy(update={"inference": prepared}),
-                    worker_id,
-                    token,
-                    connection_epoch,
-                    chosen.workspace,
-                    chosen.generation,
-                    flow=flow,
-                )
-                if claimed is None:
-                    inference.settle_inference(
-                        job, InferenceFailure(code="execution_timeout"), flow=flow
-                    )
-                return claimed
+                return Placement(flow, job.model_copy(update={"inference": prepared}),
+                                 chosen.workspace, chosen.generation)
         return None
 
     @staticmethod
-    def _assign_coding(
+    def _select_workspace(
         assignments: AssignmentStore,
         worker_id: str,
-        token: str,
         connection_epoch: str,
         now: datetime,
-    ) -> Job | None:
+    ) -> Placement | None:
         """Skip losing candidates before taking Flow locks, then verify the exact job."""
         candidates = assignments.coding_candidates(worker_id, connection_epoch, now)
         # A losing poll must not lock every Flow and every slot in the queue.
@@ -168,9 +176,6 @@ class JobSchedulingService:
                     or not status.permits(worker_id)
                 ):
                     continue
-            claimed = assignments.claim_workspace(
-                flow, job, row, worker_id, token, connection_epoch, now
-            )
-            if claimed is not None:
-                return claimed
+            if assignments.bind_workspace(flow, row, worker_id, now):
+                return Placement(flow, job, row.workspace, row.generation)
         return None

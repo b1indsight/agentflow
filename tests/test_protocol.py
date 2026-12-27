@@ -7,6 +7,7 @@ import pytest
 from pydantic import JsonValue, ValidationError
 
 from app.contracts.protocol import execution, messages
+from app.contracts.protocol.ask import StoredInferenceResult
 from app.contracts.protocol.common import PROTOCOL_VERSION, call_header, result_header
 from app.contracts.protocol.tools import FlowToolRequest, FlowToolResponse, SendCodingCommand
 from app.contracts.protocol.workspace import FlowArchived
@@ -244,7 +245,8 @@ def test_assignment_secret_remains_wire_only_and_flow_identity_is_checked() -> N
     }
     parsed = messages.parse_server_message(json.dumps(message([call("worker.execute", arguments)])))
     item = parsed.payload[0]
-    assert isinstance(item, execution.ExecuteRequest) and item.arguments.secret is not None
+    assert isinstance(item, execution.ExecuteRequest) and isinstance(item.arguments, execution.AssignmentArguments)
+    assert item.arguments.secret is not None
     assert item.arguments.secret.token.get_secret_value() == "push-token"
     assert "push-token" not in repr(parsed)
     assert "push-token" not in item.arguments.secret.model_dump_json()
@@ -438,27 +440,39 @@ def test_batch_static_validation_and_pure_ack_boundaries() -> None:
         messages.parse_server_message(json.dumps(error))
 
 
-def test_inference_fences_and_cancel_control_are_required_and_directional() -> None:
+def test_legacy_inference_receipt_preserves_digest_input_but_is_not_a_wire_result() -> None:
+    old = result("worker.infer", **IDENTITY, output=None, failure={"code": "cancelled", "retry_after_seconds": None})
+    assert StoredInferenceResult.model_validate(old).model_dump_json() == json.dumps(old, separators=(",", ":"))
+    with pytest.raises(ValidationError):
+        messages.parse_worker_message(json.dumps(message([old])))
+    with pytest.raises(ValidationError):
+        messages.parse_server_message(json.dumps(message([], control="cancel_job", **IDENTITY)))
+
+
+def test_inference_fences_and_stop_calls_are_required_and_directional() -> None:
     task: dict[str, JsonValue] = {
         "request_id": "a" * 32,
         "messages": [{"role": "user", "content": "Answer from supplied facts"}],
     }
-    request = {**call("worker.infer", {"kind": "inference", "input": task}), **IDENTITY}
-    response = result("worker.infer", **IDENTITY, failure={"code": "cancelled"})
-    for parse, item in ((messages.parse_server_message, request), (messages.parse_worker_message, response)):
-        assert parse(json.dumps(message([item]))).payload[0].method == "worker.infer"
+    arguments: dict[str, JsonValue] = {**IDENTITY, "task": {"kind": "inference", "input": task}}
+    request = call("worker.execute", arguments)
+    response = result("worker.execute", **IDENTITY, result={"kind": "inference", "failure": {"code": "cancelled"}})
+    stop = call("worker.stop", {**IDENTITY, "kind": "inference"})
+    for parse, item in ((messages.parse_server_message, request), (messages.parse_worker_message, response),
+                        (messages.parse_server_message, stop)):
+        assert parse(json.dumps(message([item]))).payload[0].method == item["method"]
         for key in IDENTITY:
-            malformed = {name: value for name, value in item.items() if name != key}
+            malformed = json.loads(json.dumps(item))
+            del malformed.get("arguments", malformed)[key]
             with pytest.raises(ValidationError):
                 parse(json.dumps(message([malformed])))
-    cancel = message([], control="cancel_job", **IDENTITY)
-    assert isinstance(messages.parse_server_message(json.dumps(cancel)), messages.CancelJob)
     with pytest.raises(ValidationError):
-        messages.parse_worker_message(json.dumps(cancel))
-    for fields in ({"payload": [request]}, {"connection_epoch": None}, {"job_id": 0},
-                   {"assignment_token": ""}, {"flow_id": 3}):
+        messages.parse_worker_message(json.dumps(message([stop])))
+    for fields in ({"job_id": 0}, {"assignment_token": ""}, {"flow_id": 3}):
         with pytest.raises(ValidationError):
-            messages.parse_server_message(json.dumps({**cancel, **fields}))
+            messages.parse_server_message(json.dumps(message([call("worker.stop", {
+                **IDENTITY, "kind": "inference", **fields,
+            })])))
 
 
 def test_infer_only_registration_cannot_claim_coding_recovery() -> None:
@@ -576,7 +590,6 @@ def test_current_receipts_round_trip_through_tool_and_terminal_messages(receipt)
 
 def test_legacy_codex_app_server_wire_messages_normalize_to_codex() -> None:
     from app.contracts.protocol.common import message_header
-    from app.contracts.protocol.inference import InferenceRequest
     from app.domain.inference_models import InferenceMessage, InferenceTask
 
     reg = messages.parse_worker_message(json.dumps({
@@ -600,9 +613,10 @@ def test_legacy_codex_app_server_wire_messages_normalize_to_codex() -> None:
     })
     assert ask.coding_agent == "codex"
     task = InferenceTask(messages=[InferenceMessage(role="user", content="hi")])
-    infer = InferenceRequest.model_validate({
-        **call_header(task.request_id), "method": "worker.infer", "job_id": 3, "assignment_token": "tok",
+    infer = execution.ExecuteRequest.model_validate({
+        **call_header(task.request_id), "method": "worker.execute", "arguments": {"job_id": 3, "assignment_token": "tok",
         "coding_agent": "codex-app-server",
-        "arguments": {"kind": "inference", "input": task.model_dump(mode="json")},
+        "task": {"kind": "inference", "input": task.model_dump(mode="json")}},
     })
-    assert infer.coding_agent == "codex"
+    assert not isinstance(infer.arguments, execution.AssignmentArguments)
+    assert infer.arguments.coding_agent == "codex"

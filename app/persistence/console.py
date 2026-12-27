@@ -434,9 +434,11 @@ class ConsoleStore(Repository):
             high = int(tx.scalar("SELECT coalesce(max(id),0) FROM jobs WHERE flow_id=%s", (flow_id,)))
             position, upper = _page_position(cursor, scope, high)
             rows = tx.all(
-                "SELECT id,flow_id,attempt_id,attempt,kind,state,assigned_worker_id AS worker_id,"
+                # Preserve the public display label and dispatch-count semantics for standalone Ask.
+                "SELECT id,flow_id,attempt_id,attempt,CASE WHEN inference IS NOT NULL THEN 'inference' ELSE kind END AS kind,"
+                " state,assigned_worker_id AS worker_id,"
                 " (SELECT coding_agent FROM attempts a WHERE a.id=jobs.attempt_id"
-                " AND jobs.kind IN ('ask','coding','revision')) AS coding_agent,"
+                " AND jobs.inference IS NULL AND jobs.kind IN ('ask','coding','revision')) AS coding_agent,"
                 "started_at,updated_at,created_at,CASE WHEN state IN ('succeeded','failed')"
                 " THEN updated_at ELSE NULL END AS finished_at,CASE WHEN last_error IS NOT NULL"
                 " OR prepare_last_error IS NOT NULL OR verify_last_error IS NOT NULL"

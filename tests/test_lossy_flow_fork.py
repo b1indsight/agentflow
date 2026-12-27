@@ -97,7 +97,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         assert matches["state"] == "ambiguous"
         assert ConsoleStore(store.database).detail(source.id).child_flow_ids == []
         assert [c["excerpt"] for c in matches["candidates"]] == ["Export CSV and JSON.", requirements]
-        assert not store.database.exists("SELECT 1 FROM jobs WHERE kind='inference'")
+        assert not store.database.exists("SELECT 1 FROM jobs WHERE kind='ask' AND inference IS NOT NULL")
 
         baseline = await vcs_stdout("workspace", "git", "rev-parse", "HEAD", cwd=original)
         initial = store.jobs.latest_initial(source.required_attempt_id)
@@ -142,7 +142,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
             patch.setattr(worker.workspaces, "get", only_new_workspace)
             completed = await asyncio.wait_for(fork(through_item_id=cutoff, notify=["user:alice"]), 10)
         assert set(completed) == {"flow_id"}
-        [row] = store.database.all("SELECT id FROM jobs WHERE kind='inference'")
+        [row] = store.database.all("SELECT id FROM jobs WHERE kind='ask' AND inference IS NOT NULL")
         summary = store.jobs.get_job(row["id"])
         assert summary.state is JobState.DONE
         task = summary.inference.task

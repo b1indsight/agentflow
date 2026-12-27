@@ -12,7 +12,9 @@ from app.communication.dispatch import Dispatcher
 from app.communication.reactions import Ready
 from app.communication.server_protocol import ProtocolViolation, ServerProtocol
 from app.communication.session import Session
+from app.contracts.protocol.ask import InferenceReceipt, InferenceStop
 from app.contracts.protocol.common import (
+    StopFence,
     ToolCall,
     ToolResult,
     ValidationErrorResult,
@@ -23,6 +25,7 @@ from app.contracts.protocol.common import (
 from app.contracts.protocol.execution import (
     AcceptResultRequest,
     AcceptStop,
+    ExecuteRequest,
     ExecuteResult,
     RecoveryRejected,
     RecoveryRejectedArguments,
@@ -33,9 +36,7 @@ from app.contracts.protocol.execution import (
     execution_call_id,
     stop_call_id,
 )
-from app.contracts.protocol.inference import InferenceRequest, InferenceResult
 from app.contracts.protocol.messages import (
-    CancelJob,
     Heartbeat,
     Inventory,
     InventoryPage,
@@ -245,10 +246,8 @@ class ServerCallbacks:
         elif not entry.cancelling and self.inference.inference_needs_cancel(current.id):
             assert current.assignment_token is not None
             entry.cancelling = True
-            await self.session.send(CancelJob(
-                **message_header(self.epoch), control="cancel_job", payload=[],
-                job_id=current.id, assignment_token=current.assignment_token,
-            ))
+            fence = InferenceStop(kind="inference", job_id=current.id, assignment_token=current.assignment_token)
+            await self._send_stop(fence)
 
     async def _claim_jobs(self) -> None:
         if not self.registered:
@@ -299,9 +298,13 @@ class ServerCallbacks:
         await self.coordinator.close_claims(self.worker_id, self.epoch, flow_id=intent.flow_id)
         if self.dispatch.get(intent.job_id, intent.assignment_token) is not current or current.stop is not intent:
             return
-        fence = intent.fence()
+        await self._send_stop(intent.fence())
+
+    async def _send_stop(self, fence: StopFence | InferenceStop) -> None:
         stop = StopExecution(**call_header(stop_call_id(fence)), method="worker.stop", arguments=fence)
-        self.routes.expect_reply(stop, StopResult, self.on_stopped)
+        if isinstance(fence, StopFence):
+            # Only a workspace writer needs durable exit evidence in addition to its execution result.
+            self.routes.expect_reply(stop, StopResult, self.on_stopped)
         await self._send(stop)
 
     def enqueue_message(self, message: SyncSkills) -> None:
@@ -354,13 +357,10 @@ class ServerCallbacks:
             if request is None:
                 self.session.wake()
                 continue
-            if isinstance(request, InferenceRequest):
-                self.routes.expect_reply(
-                    request, InferenceResult, self.on_result,
-                    on_rejected=partial(self._inference_rejected, request),
-                )
-            else:
-                self.routes.expect_reply(request, ExecuteResult, self.on_result)
+            self.routes.expect_reply(
+                request, ExecuteResult, self.on_result,
+                on_rejected=partial(self._inference_rejected, request) if head.inference else None,
+            )
             await self._send(request)
             self._last_dispatch_was_inference = head.inference
             return True
@@ -390,7 +390,8 @@ class ServerCallbacks:
         """Decide liveness for an authorized, current message before handling its payload."""
         return message.control is not None or any(
             (item.execution() is not None and not isinstance(item, (RenewPushCredential, SessionStarted)))
-            or (isinstance(item, InferenceResult) and self.completion.inference_owner(item) is not None)
+            or (isinstance(item, ExecuteResult) and isinstance(item.result, InferenceReceipt)
+                and self.completion.inference_owner(item) is not None)
             for item in message.payload
         )
 
@@ -461,17 +462,17 @@ class ServerCallbacks:
     async def on_started(self, item: Started, message: WorkerMessageUnion) -> None:
         self.assignment_dispatch.started(item.arguments.job_id, item.arguments.assignment_token)
 
-    async def on_result(self, item: ExecuteResult | InferenceResult, message: WorkerMessageUnion | None = None) -> None:
+    async def on_result(self, item: ExecuteResult, message: WorkerMessageUnion | None = None) -> None:
         accepted = await self.completion.receive_result(item)
-        if accepted and isinstance(item, InferenceResult):
+        if accepted and isinstance(item.result, InferenceReceipt):
             self.routes.forget_reply(item.reply_to)
 
-    async def _inference_rejected(self, request: InferenceRequest, reason: str) -> None:
+    async def _inference_rejected(self, request: ExecuteRequest, reason: str) -> None:
         """A rejected request or malformed reply ends the slot as an invalid provider response."""
-        await self.on_result(InferenceResult(
-            **result_header(request.message_id), method="worker.infer",
-            job_id=request.job_id, assignment_token=request.assignment_token,
-            failure=InferenceFailure(code="invalid_response"),
+        await self.on_result(ExecuteResult(
+            **result_header(request.message_id), method="worker.execute",
+            job_id=request.arguments.job_id, assignment_token=request.arguments.assignment_token,
+            result=InferenceReceipt(failure=InferenceFailure(code="invalid_response")),
         ))
 
     async def on_accept_result(self, item: AcceptResultRequest, message: WorkerMessageUnion) -> None:

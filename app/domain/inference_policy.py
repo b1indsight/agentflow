@@ -48,7 +48,7 @@ def decide_inference_cancellation(
         return call.cancel_failure
     if job.flow_id is not None and (
         flow is None
-        or not flow.accepts(JobKind.INFERENCE)
+        or not flow.accepts(JobKind.ASK)
         or flow.current_attempt_id != call.source_attempt_id
     ):
         return InferenceFailure(code="cancelled")

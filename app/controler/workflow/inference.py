@@ -1,6 +1,6 @@
 """Submit/read inference jobs without owning workers, retries or a second scheduler."""
 
-from app.contracts.protocol.inference import StoredInferenceResult
+from app.contracts.protocol.ask import StoredInferenceResult
 from app.controler.tasks import database_work
 from app.domain.inference_models import (
     InferenceError,

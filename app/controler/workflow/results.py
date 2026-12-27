@@ -9,6 +9,7 @@ from datetime import datetime, timedelta
 from loguru import logger
 from pluggy import PluginManager
 
+from app.contracts.protocol.ask import StoredInferenceResult
 from app.contracts.protocol.execution import (
     AskResult,
     CodingResult,
@@ -18,7 +19,6 @@ from app.contracts.protocol.execution import (
     WorkspaceInitResult,
     execution_result_kind,
 )
-from app.contracts.protocol.inference import StoredInferenceResult
 from app.contracts.receipts import MergeArchiveNotice, decode_result_inbox
 from app.contracts.result_models import (
     ResultPending,
@@ -171,7 +171,7 @@ class ResultApplication:
             if (job and job.kind in {JobKind.INITIAL, JobKind.ASK}
                     and job.verify_next_at is not None and self.database.now() < job.verify_next_at):
                 raise ResultPending(job.verify_last_error or "GitHub read deferred")
-            if job is not None and job.kind is JobKind.INFERENCE:
+            if job is not None and job.inference is not None:
                 return await self._apply_inference(job)
             return await self._apply(job_id)
 

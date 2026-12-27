@@ -14,6 +14,7 @@ from loguru import logger
 from app.communication.dispatch import Dispatcher
 from app.communication.reactions import Ready
 from app.communication.session import Session
+from app.contracts.protocol.ask import InferenceArguments, InferenceStop
 from app.contracts.protocol.common import (
     MAX_PAYLOAD_ITEMS,
     ExecutionIdentity,
@@ -53,9 +54,7 @@ from app.contracts.protocol.execution import (
     stop_receipt_id,
     terminal_id,
 )
-from app.contracts.protocol.inference import InferenceResult
 from app.contracts.protocol.messages import (
-    CancelJob,
     Inventory,
     InventoryPage,
     ProtocolError,
@@ -153,9 +152,9 @@ class WorkerStateCallbacks:
 
     def bind(self, routes: Dispatcher[ServerMessageUnion]) -> None:
         self.routes = routes
+        routes.register("worker.execute", ExecuteRequest, self.on_execute)
+        routes.register("worker.stop", StopExecution, self.on_stop)
         if self._workspace is not None:
-            routes.register("worker.execute", ExecuteRequest, self.on_execute)
-            routes.register("worker.stop", StopExecution, self.on_stop)
             routes.register("worker.reject_recovery", RecoveryRejected, self.on_reject)
         routes.configure(
             opened=self.on_opened,
@@ -270,10 +269,6 @@ class WorkerStateCallbacks:
             not isinstance(message, Registered) or not message.ready or message.recoveries
         ):
             raise WorkerProtocolError("expected ready registration without coding recovery")
-        if isinstance(message, CancelJob):
-            if not self.connection.connected:
-                raise WorkerProtocolError("job cancellation requires completed registration")
-            self.inference_callbacks.cancel_job(message)
         if isinstance(message, Registered):
             if self.connection.connected:
                 raise WorkerProtocolError("unexpected registration decision")
@@ -433,7 +428,12 @@ class WorkerStateCallbacks:
 
     async def on_execute(self, call: ExecuteRequest, message: ServerMessageUnion) -> None:
         arguments = call.arguments
-        if not self.connection.connected or call.message_id != execution_call_id(
+        if not self.connection.connected:
+            raise WorkerProtocolError("assignment requires completed registration")
+        if isinstance(arguments, InferenceArguments):
+            await self.inference_callbacks.start(arguments)
+            return
+        if self._workspace is None or call.message_id != execution_call_id(
             arguments.job_id, arguments.assignment_token
         ):
             raise WorkerProtocolError("assignment has no authorized execution identity")
@@ -499,13 +499,21 @@ class WorkerStateCallbacks:
         self._clear_accepted(reply)
 
     async def on_stop(self, call: StopExecution, message: ServerMessageUnion) -> None:
-        if call.message_id != stop_call_id(call.arguments):
+        fence = call.arguments
+        if call.message_id != stop_call_id(fence):
             raise WorkerProtocolError("stop invocation identity does not match its fence")
         assert message.connection_epoch is not None
         self._bind_epoch(message.connection_epoch)
-        execution = self.runtime.lookup_execution(call.arguments.job_id, call.arguments.assignment_token)
+        if isinstance(fence, InferenceStop):
+            if not self.connection.connected:
+                raise WorkerProtocolError("job cancellation requires completed registration")
+            self.inference_callbacks.cancel_job(fence)
+            return
+        if self._workspace is None:
+            raise WorkerProtocolError("workspace stop requires a workspace worker")
+        execution = self.runtime.lookup_execution(fence.job_id, fence.assignment_token)
         if execution is None:
-            receipt = self.runtime.missing_stop(call.arguments)
+            receipt = self.runtime.missing_stop(fence)
             await self._send_payload(StopResult(
                 **result_header(call.message_id, stop_receipt_id(receipt)), method="worker.stop", result=receipt,
             ))
@@ -521,7 +529,7 @@ class WorkerStateCallbacks:
         async def wait_for_stop() -> ExecutionStopped:
             # Only the connection owns the retry delay. Closing it leaves no polling task behind.
             delay = 1
-            while (receipt := await execution.stop(call.arguments)) is None:
+            while (receipt := await execution.stop(fence)) is None:
                 if delay == 1:
                     logger.bind(job_id=call.arguments.job_id).warning("Stop verification pending, will retry")
                 await asyncio.sleep(delay)
@@ -583,9 +591,9 @@ class WorkerStateCallbacks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def send_terminal(self, terminal: TerminalPayload | InferenceResult, agent_usage: AgentUsage | None) -> None:
+    async def send_terminal(self, terminal: TerminalPayload | ExecuteResult, agent_usage: AgentUsage | None) -> None:
         """Publish job results on this session. Only workspace journals require an acceptance call."""
-        if isinstance(terminal, InferenceResult):
+        if isinstance(terminal, ExecuteResult):
             await self._send_payload(terminal)
             return
         result_payload = terminal.result if isinstance(terminal, Succeeded) else None
@@ -640,7 +648,7 @@ class WorkerStateCallbacks:
             or message.connection_epoch != self.session.epoch
             or message.control is not None
             or (self._workspace is None and any(
-                not isinstance(item, ToolCall) or item.method != "worker.infer" for item in message.payload
+                not isinstance(item, ToolCall) or item.method not in {"worker.execute", "worker.stop"} for item in message.payload
             ))
         ):
             raise WorkerProtocolError("invalid payload has no established connection authority")

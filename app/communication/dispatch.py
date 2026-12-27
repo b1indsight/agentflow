@@ -19,7 +19,6 @@ from app.contracts.protocol.common import (
     result_header,
 )
 from app.contracts.protocol.messages import (
-    CancelJob,
     Message,
     ServerMessage,
     WorkerMessage,
@@ -238,8 +237,6 @@ class Dispatcher[Incoming: Message]:
         items = [(item, self._select(item, message)) for item in message.payload]
         keys: set[int | str] = set()
         fence = message.control in {"register", "registered", "error"}
-        if isinstance(message, CancelJob):
-            keys.add(message.job_id)
         if message.control == "inventory":
             keys.add("inventory")
         for item, _ in items:

@@ -4,9 +4,7 @@ from dataclasses import dataclass
 
 from app.communication.server_protocol import ProtocolViolation
 from app.communication.session import Session
-from app.contracts.protocol.common import call_header
 from app.contracts.protocol.execution import ExecuteRequest
-from app.contracts.protocol.inference import InferenceDispatch, InferenceRequest
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.contracts.result_models import ResultPending
 from app.controler.workers.completion import WorkerCompletion
@@ -14,7 +12,7 @@ from app.controler.workers.dispatch_queue import DispatchQueue, Execution, stop_
 from app.controler.workers.recovery import RecoveryUpdate, WorkerRecovery
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.results import ResultApplication
-from app.domain.models import Job, JobState
+from app.domain.models import JobState
 from app.persistence.assignments import AssignmentStore
 from app.persistence.jobs import JobStore
 from app.persistence.stops import StopIntent, StopStore
@@ -38,7 +36,7 @@ class AssignmentDispatch:
     recovery: WorkerRecovery
     completion: WorkerCompletion
 
-    def prepare_dispatch(self, entry: Execution) -> ExecuteRequest | InferenceRequest | None:
+    def prepare_dispatch(self, entry: Execution) -> ExecuteRequest | None:
         """Authorize one ready queue head, then construct and mark its request."""
         assert entry.ready and entry.job is not None
         job = self.assignments.authorize_dispatch(entry.job_id, self.worker_id, entry.token, self.epoch)
@@ -48,10 +46,14 @@ class AssignmentDispatch:
             self.dispatch.remove(entry.flow_id, entry)
             return None
 
-        if entry.inference:
-            request: ExecuteRequest | InferenceRequest = self._inference_request(job)
+        inputs = entry.inputs
+        if job.inference is not None:
+            selected = job.inference.coding_agent
+            defaults = self.settings.get().for_backend(selected) if selected is not None else None
+            request = ExecuteRequest.from_job(
+                job, model=defaults.utility_model if defaults else None, effort=defaults.utility_effort if defaults else None,
+            )
         else:
-            inputs = entry.inputs
             assert inputs is not None
             request = ExecuteRequest.from_job(
                 job, inputs.task, secret=inputs.secret, model=inputs.model, effort=inputs.effort,
@@ -60,22 +62,6 @@ class AssignmentDispatch:
         entry.dispatched()
         self.dispatch.rotate(entry.flow_id)
         return request
-
-    def _inference_request(self, job: Job) -> InferenceRequest:
-        assert job.assignment_token is not None and job.inference is not None
-        task = job.inference.current_task
-        assert task is not None
-        selected_agent = job.inference.coding_agent
-        model, effort = None, None
-        if selected_agent is not None:
-            defaults = self.settings.get().for_backend(selected_agent)
-            if defaults is not None:
-                model, effort = defaults.utility_model, defaults.utility_effort
-        return InferenceRequest(
-            **call_header(task.request_id), method="worker.infer", arguments=InferenceDispatch(input=task),
-            job_id=job.id, assignment_token=job.assignment_token, coding_agent=selected_agent,
-            model=model, effort=effort,
-        )
 
     def started(self, job_id: int, token: str) -> None:
         """Commit the start before notifying Workflow and updating local recovery."""

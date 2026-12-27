@@ -9,9 +9,9 @@ import pytest
 
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import tools
+from app.contracts.protocol.ask import InferenceArguments, InferenceDispatch
 from app.contracts.protocol.common import ExecutionIdentity, StopFence, call_header, result_header
-from app.contracts.protocol.execution import Failed
-from app.contracts.protocol.inference import InferenceDispatch, InferenceRequest, InferenceResult
+from app.contracts.protocol.execution import ExecuteRequest, ExecuteResult, Failed
 from app.contracts.protocol.messages import Register, parse_worker_message
 from app.domain.inference_models import InferenceError, InferenceMessage, InferenceTask
 from app.domain.models import CodingExecutionResult
@@ -309,13 +309,17 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
         for job_id, model, effort in [(1, model_id, "low"), (2, None, None)]:
             task = InferenceTask(messages=[InferenceMessage(**m) for m in messages], output_schema={"type": "string"},
                                  max_output_bytes=64, timeout_seconds=5)
-            call = InferenceRequest(**call_header(task.request_id), method="worker.infer", job_id=job_id,
-                                    assignment_token="token", arguments=InferenceDispatch(input=task), model=model, effort=effort)
+            call = ExecuteRequest(
+                **call_header(task.request_id), method="worker.execute",
+                arguments=InferenceArguments(
+                    job_id=job_id, assignment_token="token", task=InferenceDispatch(input=task), model=model, effort=effort,
+                ),
+            )
             await conn.incoming.put(server_message(call).model_dump_json())
-            _, reply = await _next_payload(conn, InferenceResult)
+            _, reply = await _next_payload(conn, ExecuteResult)
             assert reply.reply_to == call.message_id and reply.assignment_token == "token"
-            assert reply.output.kind == "inference"
-            output = reply.output.output
+            assert reply.result.kind == "inference"
+            output = reply.result.output
             assert output.adapter_version == f"{backend}/v1"
             assert output.model == (model or "observed-model")
             output.validate_for(task)
@@ -350,25 +354,30 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
                 and registration.allowed_coding_agents == ["agy", "codex"])
         await conn.incoming.put(registered().model_dump_json())
         task = InferenceTask(messages=[InferenceMessage(role="user", content="Name this task")])
-        call = InferenceRequest(
-            **call_header(task.request_id), method="worker.infer", job_id=2, assignment_token="token-2",
-            arguments=InferenceDispatch(input=task), coding_agent="codex", model="gpt-6-luna", effort="low",
+        call = ExecuteRequest(
+            **call_header(task.request_id), method="worker.execute",
+            arguments=InferenceArguments(
+                job_id=2, assignment_token="token-2", task=InferenceDispatch(input=task),
+                coding_agent="codex", model="gpt-6-luna", effort="low",
+            ),
         )
         await conn.incoming.put(server_message(call).model_dump_json())
-        _, reply = await _next_payload(conn, InferenceResult)
-        assert reply.output is not None
-        output = reply.output.output
+        _, reply = await _next_payload(conn, ExecuteResult)
+        assert reply.result is not None
+        output = reply.result.output
         assert output.adapter_version == "codex/v1" and output.model == "gpt-6-luna"
         assert seen == [("codex", "gpt-6-luna", "low")]
 
         unauthorized_task = InferenceTask(messages=[InferenceMessage(role="user", content="Denied")])
-        denied = InferenceRequest(
-            **call_header(unauthorized_task.request_id), method="worker.infer", job_id=3,
-            assignment_token="token-3", arguments=InferenceDispatch(input=unauthorized_task), coding_agent="amp",
+        denied = ExecuteRequest(
+            **call_header(unauthorized_task.request_id), method="worker.execute",
+            arguments=InferenceArguments(
+                job_id=3, assignment_token="token-3", task=InferenceDispatch(input=unauthorized_task), coding_agent="amp",
+            ),
         )
         await conn.incoming.put(server_message(denied).model_dump_json())
-        _, result = await _next_payload(conn, InferenceResult)
-        assert result.failure is not None and result.failure.code == "configuration"
+        _, result = await _next_payload(conn, ExecuteResult)
+        assert result.result.failure is not None and result.result.failure.code == "configuration"
         assert seen == [("codex", "gpt-6-luna", "low")]
 
 

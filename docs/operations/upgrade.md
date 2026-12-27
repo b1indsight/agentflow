@@ -1,5 +1,11 @@
 # 当前版本部署与重启
 
+## 升级到协议 v72
+
+控制端与 Worker 需一起升级。先停止派发，等运行中的任务结束，备份数据库后停止旧版服务。启动新版控制端时，数据库会把独立推理的 Job 类型从 `inference` 更新为 `ask`，保留原有任务 ID、请求、截止时间和回执摘要。升级后再启动新版 Worker。回滚到 v71 需要同时还原升级前的数据库。
+
+独立推理和工作区任务都使用 `worker.execute` 和 `worker.stop`。旧版 `worker.infer` 回执仍可从数据库读取。
+
 ## 检查 Worker 执行权限
 
 升级前检查各实例的 `worker.env`。省略 `AGENTFLOW_TRUSTED_HOST_EXECUTION` 时，旧版禁止执行，新版默认允许编码工具以 Worker 账号的权限执行命令。仅验证连接的实例应先设置 `AGENTFLOW_TRUSTED_HOST_EXECUTION=false`。执行任务的实例应先确认账号、容器或虚拟机已经隔离，且进程环境不含控制端凭据。新版忽略 `AGENTFLOW_EXECUTION_ISOLATION`，升级完成后可删除该项。
