@@ -15,7 +15,7 @@ from pydantic import SecretStr
 from app.contracts.conversation import HistoryItem, HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.protocol import execution
-from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.common import StopArguments
 from app.domain.models import CodingExecutionContext, SessionUnavailable
 from app.worker.agents import cli_process
 from app.worker.agents.codex import CodexAgent, app_server
@@ -339,7 +339,7 @@ async def test_worker_rebinds_live_codex_turn_without_resubmission(server, tmp_p
             assert evidence and evidence.executor_active
             owner.resume(execution.RecoveryDecision(action="resume", **identity))
             if stop:
-                fence = StopFence(request_id="stop", flow_id=3, **identity)
+                fence = StopArguments(request_id="stop", flow_id=3, **identity)
                 receipt = await owner.stop(fence)
                 assert isinstance(receipt, execution.ExecutionStopped)
                 assert receipt.request_id == fence.request_id and receipt.flow_id == fence.flow_id

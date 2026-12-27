@@ -20,7 +20,7 @@ from app.communication.session import Session, Transport
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
-from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.common import StopArguments
 from app.contracts.protocol.execution import (
     AssignmentArguments,
     MissingExecution,
@@ -418,7 +418,7 @@ class WorkerRuntime:
             raise WorkerProtocolError("execution journal is missing")
         return execution
 
-    def missing_stop(self, fence: StopFence) -> MissingExecution:
+    def missing_stop(self, fence: StopArguments) -> MissingExecution:
         owner = self.executions.get(fence.flow_id) if fence.flow_id is not None else None
         if owner is not None and owner.state.assignment is not None and owner.state.assignment.job_id == fence.job_id:
             raise ExecutionStateError("accepted assignment lost its journal")

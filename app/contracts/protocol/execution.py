@@ -17,7 +17,6 @@ from app.contracts.protocol.common import (
     MessageId,
     ProtocolModel,
     StopArguments,
-    StopFence,
     ToolCall,
     ToolResult,
     WirePushCapability,
@@ -249,13 +248,13 @@ class Failed(ExecutionIdentity):
     error: str | InferenceFailure
 
 
-class ExecutionStopped(StopFence):
+class ExecutionStopped(StopArguments):
     """Durable evidence of stopped execution, without delivery metadata."""
 
     execution_nonce: str = Field(min_length=1, max_length=128)
 
 
-class MissingExecution(StopFence):
+class MissingExecution(StopArguments):
     """Stop result for an assignment the worker has not received."""
 
     outcome: Literal["not_received"]
@@ -327,7 +326,7 @@ class AcceptResultArguments(ExecutionIdentity):
     result_id: MessageId
 
 
-class AcceptStopArguments(StopFence):
+class AcceptStopArguments(StopArguments):
     receipt_id: MessageId
 
 
@@ -492,7 +491,7 @@ class AcceptResultResponse(_ExecutionResult):
 
 class StopAccepted(_ExecutionResult):
     method: Literal["server.accept_stop"]
-    result: StopFence
+    result: StopArguments
 
 
 def execution_call_id(job_id: int, assignment_token: str) -> MessageId:

@@ -21,7 +21,7 @@ from pydantic import (
     model_validator,
 )
 
-from app.contracts.protocol.common import ClaimIdentity, MessageId, ProtocolModel, ToolResult
+from app.contracts.protocol.common import ProtocolModel, ToolResult
 from app.contracts.protocol.execution import (
     AskResult,
     ExecutionStopped,
@@ -84,27 +84,12 @@ def merge_notice_digest(notice: MergeArchiveNotice) -> str:
     ).encode()).hexdigest()
 
 
-class LegacyAnswer(ClaimIdentity):
-    """Model answer without wire headers, stored in the same inbox as journaled work."""
-
-    type: Literal["ask"] = "ask"
-    reply_to: MessageId
-    output: InferenceOutput | None = None
-    failure: InferenceFailure | None = None
-
-    @model_validator(mode="after")
-    def _outcome(self) -> Self:
-        if (self.output is None) == (self.failure is None):
-            raise ValueError("Ask requires one output or failure")
-        return self
-
-
 class StoredInferenceResult(ToolResult):
-    """Retain the original JSON field order and read pre-v72 durable receipts."""
+    """Retain the original JSON field order and read v71 durable receipts."""
 
     _outcome_spec = ("output", "failure", "inference result requires exactly one outcome")
 
-    method: Literal["worker.execute", "worker.infer"]
+    method: Literal["worker.infer"]
     job_id: int = Field(strict=True, gt=0)
     assignment_token: str = Field(strict=True, min_length=1)
     output: InferenceOutput | None = None
@@ -148,27 +133,25 @@ def decode_result_inbox(
     failure alone can use the historical token='control' sentinel. Actual application and
     source-aware lifecycle SQL remain the caller's responsibility.
     """
-    raw = data.get("terminal")
-    if "version" in data and isinstance(raw, dict) and raw.get("type") == "ask":
-        answer = LegacyAnswer.model_validate(raw)
-        if expected_reply_to is not None and answer.reply_to != expected_reply_to:
-            raise ValueError("legacy Ask invocation mismatch")
-        if not matches_terminal_digest(answer.model_dump(mode="json"), result_digest):
-            raise ValueError("legacy Ask digest mismatch")
-        return _convert_answer(data, answer, job_id, assignment_token)
     if "version" in data:
         inbox = ResultInbox.model_validate(data)
-    elif data.get("method") in ("worker.execute", "worker.infer"):
+    elif data.get("method") == "worker.infer":
         legacy = StoredInferenceResult.model_validate(data)
         if expected_reply_to is not None and legacy.reply_to != expected_reply_to:
             raise ValueError("legacy Ask invocation mismatch")
         if (legacy.job_id != job_id or legacy.assignment_token != assignment_token
                 or hashlib.sha256(legacy.model_dump_json().encode()).hexdigest() != result_digest):
             raise ValueError("legacy Ask result does not match its assignment or digest")
-        return _convert_answer({"source": "worker"}, LegacyAnswer(
-            job_id=legacy.job_id, assignment_token=legacy.assignment_token, reply_to=legacy.reply_to,
-            output=legacy.output, failure=legacy.failure,
-        ), job_id, assignment_token)
+        if legacy.output is not None:
+            if legacy.output.request_id != legacy.reply_to:
+                raise ValueError("legacy Ask invocation mismatch")
+            return ResultInbox(source="worker", terminal=Succeeded(
+                job_id=job_id, assignment_token=legacy.assignment_token, result=AskResult(output=legacy.output),
+            ))
+        assert legacy.failure is not None
+        return ResultInbox(source="worker", terminal=Failed(
+            job_id=job_id, assignment_token=legacy.assignment_token, error=legacy.failure,
+        ))
     else:
         previous = _LEGACY_TERMINAL.validate_python(data)
         inbox = ResultInbox(
@@ -226,17 +209,3 @@ def matches_stop_receipt(receipt: ExecutionStopped | MissingExecution, stored_di
     return stored_digest == stop_receipt_digest(receipt) or (
         isinstance(receipt, ExecutionStopped) and stored_digest == _stop_digest(receipt, 14)
     )
-
-
-def _convert_answer(data: dict[str, JsonValue], answer: LegacyAnswer, job_id: int, token: str | None) -> ResultInbox:
-    if answer.job_id != job_id or answer.assignment_token != token:
-        raise ValueError("legacy Ask identity mismatch")
-    outcome: Succeeded | Failed
-    if answer.output is not None:
-        if answer.output.request_id != answer.reply_to:
-            raise ValueError("legacy Ask invocation mismatch")
-        outcome = Succeeded(job_id=job_id, assignment_token=answer.assignment_token, result=AskResult(output=answer.output))
-    else:
-        assert answer.failure is not None
-        outcome = Failed(job_id=job_id, assignment_token=answer.assignment_token, error=answer.failure)
-    return ResultInbox.model_validate({**data, "terminal": outcome})

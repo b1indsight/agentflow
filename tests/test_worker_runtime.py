@@ -9,7 +9,12 @@ import pytest
 
 from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import tools
-from app.contracts.protocol.common import ExecutionIdentity, StopFence, call_header, result_header
+from app.contracts.protocol.common import (
+    ExecutionIdentity,
+    StopArguments,
+    call_header,
+    result_header,
+)
 from app.contracts.protocol.execution import (
     AskTask,
     AssignmentArguments,
@@ -247,7 +252,7 @@ async def test_search_belongs_to_one_live_assignment_and_connection(tmp_path, ou
             return
 
         if outcome == "stop":
-            await execution.stop(StopFence(request_id="stop", flow_id=assignment.flow_id,
+            await execution.stop(StopArguments(request_id="stop", flow_id=assignment.flow_id,
                                            **identity.model_dump()))
         if outcome == "replaced":
             # An equal replacement assignment must not inherit a pending read.

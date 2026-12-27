@@ -5,7 +5,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from enum import Enum
 
-from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.common import StopArguments
 from app.contracts.protocol.execution import StopResult, execution_call_id
 from app.contracts.protocol.workspace import FlowArchived, SyncSkills
 from app.controler.workflow.preparation import ExecutionInputs
@@ -31,7 +31,7 @@ class Execution:
     stop: StopIntent | None = None
     receipt: StopResult | None = None
     sent: bool = False
-    local_stop: StopFence | None = None
+    local_stop: StopArguments | None = None
 
     @property
     def journaled(self) -> bool:
@@ -46,7 +46,7 @@ class Execution:
         return execution_call_id(self.job_id, self.token)
 
     @property
-    def stop_fence(self) -> StopFence | None:
+    def stop_fence(self) -> StopArguments | None:
         return self.stop.fence() if self.stop is not None else self.local_stop
 
     @property

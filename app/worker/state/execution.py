@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from pydantic import SecretStr
 
-from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.common import StopArguments
 from app.contracts.protocol.execution import (
     AssignmentArguments,
     ExecutionResult,
@@ -306,7 +306,7 @@ class ExecutionState:
             record.acknowledged = False
         self.push_tokens.clear()
 
-    def acknowledge_stop(self, accepted: StopFence, record: ExecutionRecord | None = None) -> None:
+    def acknowledge_stop(self, accepted: StopArguments, record: ExecutionRecord | None = None) -> None:
         with self._edit(record) as current:
             if current.stopped is None or (
                 current.stopped.request_id,

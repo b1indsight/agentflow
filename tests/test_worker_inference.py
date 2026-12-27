@@ -82,8 +82,9 @@ def test_standalone_ask_retains_console_dispatch_counter(store):
     assert job.kind is JobKind.ASK and summary.kind == "inference" and summary.attempt == 0
 
 
-@pytest.mark.parametrize("old_kind", ["inference", "ask"])
-def test_upgrade_standalone_ask_preserves_identity_and_deduplication(store, old_kind):
+def test_upgrade_standalone_ask_preserves_identity_and_deduplication(store):
+    from app.persistence.console_schema import CONSOLE_FACTS_VIEW
+
     task = request()
     job = store.jobs.enqueue_ask(AskTask(input=task))
     with store.connection() as connection:
@@ -93,15 +94,15 @@ def test_upgrade_standalone_ask_preserves_identity_and_deduplication(store, old_
             "CREATE UNIQUE INDEX ux_jobs_inference_request ON jobs ((inference->'task'->>'request_id'))"
             " WHERE kind='inference'"
         )
-        connection.execute("UPDATE jobs SET kind=%s,inference=(budget-'logical_call_id')"
-                           "||jsonb_build_object('task',payload->'ask'->'input'),budget=NULL,payload=NULL WHERE id=%s", (old_kind, job.id))
-        if old_kind == "ask":
-            connection.execute("CREATE UNIQUE INDEX ux_jobs_ask_request ON jobs ((inference->'task'->>'request_id'))"
-                               " WHERE inference IS NOT NULL")
-            from app.persistence.console_schema import CONSOLE_FACTS_VIEW
-            connection.execute("DROP VIEW console_facts")
-            connection.execute("ALTER TABLE jobs DROP COLUMN budget")
-            connection.execute(CONSOLE_FACTS_VIEW.replace("budget IS NULL", "inference IS NULL"))
+        connection.execute(
+            "UPDATE jobs SET kind='inference',inference=(budget-'logical_call_id')"
+            " || jsonb_build_object('task',payload->'ask'->'input','deadline_at',now(),"
+            " 'avoid_workers',ARRAY['w1'],'excluded_workers',ARRAY['w2'],'next_attempt_at',now()),"
+            " payload=NULL WHERE id=%s", (job.id,),
+        )
+        connection.execute("DROP VIEW console_facts")
+        connection.execute("ALTER TABLE jobs DROP COLUMN budget, DROP COLUMN failure_consumed")
+        connection.execute(CONSOLE_FACTS_VIEW.replace("budget IS NULL", "kind<>'inference'"))
     store.database.init_db()
     store.database.init_db()
     restored = required(store.jobs.get_job(job.id))

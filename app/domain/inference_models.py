@@ -3,7 +3,7 @@
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.domain.ask import (
     MAX_INPUT_BYTES,
@@ -92,14 +92,6 @@ class InferenceSummary(InferenceModel):
 
 class ExecutionBudget(InferenceModel):
     """Dispatch identity and source facts. Job owns the lease and attempt count."""
-
-    @model_validator(mode="before")
-    @classmethod
-    def discard_legacy_policy(cls, value: object) -> object:
-        if isinstance(value, dict):
-            obsolete = {"deadline_at", "avoid_workers", "excluded_workers", "next_attempt_at"}
-            return {k: v for k, v in value.items() if k not in obsolete}
-        return value
 
     logical_call_id: RequestId
     current_task: InferenceTask | None = None

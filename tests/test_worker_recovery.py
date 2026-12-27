@@ -7,7 +7,7 @@ from app.communication.server_protocol import ProtocolViolation
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import (
     MAX_PAYLOAD_ITEMS,
-    StopFence,
+    StopArguments,
     ValidationErrorResult,
     call_header,
     result_header,
@@ -334,7 +334,7 @@ async def test_late_heartbeat_rechecks_stops_before_binding(server, stopping):
 @pytest.mark.parametrize("missing", [False, True])
 async def test_stop_settles_after_the_last_required_confirmation(server, missing):
     recovery = server.recovery
-    fence = StopFence(job_id=7, assignment_token="t7", request_id="stop", flow_id=1)
+    fence = StopArguments(job_id=7, assignment_token="t7", request_id="stop", flow_id=1)
     stop = Mock(**fence.model_dump(), workspace="a" * 32)
     server.registration.reported_at_registration = Mock(return_value=True)
     stop.fence.return_value = fence
@@ -521,7 +521,7 @@ async def test_result_confirmation_rechecks_execution_after_wait(server, during,
 @pytest.mark.parametrize("change", ["replace", "new_stop", "disconnect", "exception"])
 async def test_stop_confirmation_does_not_release_changed_execution(server, change):
     # A late write completion must not consume another request or its reply route.
-    fence = StopFence(job_id=7, assignment_token="t7", request_id="stop", flow_id=1)
+    fence = StopArguments(job_id=7, assignment_token="t7", request_id="stop", flow_id=1)
     stop = Mock(**fence.model_dump())
     stop.fence.return_value = fence
     entry = bind_recovered_job(server, JOB)

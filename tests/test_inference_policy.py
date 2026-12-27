@@ -156,10 +156,8 @@ def test_answer_received_on_time_survives_application_after_the_deadline():
     assert cancellation(late, now=DEADLINE + timedelta(hours=1)) == inference_models.InferenceFailure(code="execution_timeout")
 
 
-def test_old_budget_does_not_reinstate_queue_deadlines_or_retry_filters():
-    old = call(avoid_workers=["w1"], excluded_workers=["w2"], deadline_at=NOW, next_attempt_at=DEADLINE)
-    assert old == call()
-    assert cancellation(job(state=models.JobState.QUEUED, inference=old), now=DEADLINE) is None
+def test_queue_wait_does_not_expire_the_call():
+    assert cancellation(job(state=models.JobState.QUEUED), now=DEADLINE) is None
 
 
 def test_worker_choice_prefers_supported_local():

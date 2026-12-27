@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from loguru import logger
 
-from app.contracts.protocol.common import StopFence, result_header
+from app.contracts.protocol.common import StopArguments, result_header
 from app.contracts.protocol.execution import (
     AssignmentArguments,
     CodingTask,
@@ -100,7 +100,7 @@ class WorkerExecution:
         self._run: _ActiveRun | None = None
         self._tool_calls: deque[PendingToolCall] = deque()
         self.context = ExecutionContext(state, on_change)
-        self._stop: tuple[StopFence, asyncio.Task[ExecutionStopped | None]] | None = None
+        self._stop: tuple[StopArguments, asyncio.Task[ExecutionStopped | None]] | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
 
     @property
@@ -427,7 +427,7 @@ class WorkerExecution:
                 run.task.cancel()
         return run.task
 
-    async def stop(self, request: StopFence) -> ExecutionStopped | None:
+    async def stop(self, request: StopArguments) -> ExecutionStopped | None:
         """Join the owned stop attempt. None leaves the assignment fenced for another probe."""
         record = self.state.load()
         if record is None or (record.job_id, record.flow_id, record.assignment_token) != (
@@ -451,7 +451,7 @@ class WorkerExecution:
             self._stop = request, task
         return await asyncio.shield(self._stop[1])
 
-    async def _stop_execution(self, request: StopFence) -> ExecutionStopped | None:
+    async def _stop_execution(self, request: StopArguments) -> ExecutionStopped | None:
         record = self._collect_finished() or self.state.load()
         assert record is not None
         receipt = record.stopped
@@ -492,7 +492,7 @@ class WorkerExecution:
         if not task.cancelled() and task.exception() is not None:
             logger.opt(exception=task.exception()).error("worker stop remains blocked")
 
-    def on_stop_accepted(self, accepted: StopFence, record: ExecutionRecord | None = None) -> None:
+    def on_stop_accepted(self, accepted: StopArguments, record: ExecutionRecord | None = None) -> None:
         """Retire stop state only after the server accepts the durable receipt."""
         self.state.acknowledge_stop(accepted, record)
         self._stop = None

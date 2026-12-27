@@ -1,6 +1,7 @@
-"""Guard the shared Ask pipeline, including the read-only v73 inbox boundary."""
+"""Guard the shared Ask pipeline, including the v71 inbox boundary."""
 
 import ast
+import hashlib
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,7 @@ from pydantic import ValidationError
 
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopArguments
-from app.contracts.receipts import ResultInbox, decode_result_inbox
+from app.contracts.receipts import StoredInferenceResult, decode_result_inbox
 from app.domain.inference_models import (
     InferenceFailure,
     InferenceMessage,
@@ -54,23 +55,23 @@ def test_ask_has_one_claim_and_execution_contract():
 
 
 @pytest.mark.parametrize("succeeded", [True, False])
-def test_v73_read_checks_digest_and_invocation_before_conversion(succeeded):
+def test_v71_read_checks_digest_and_invocation_before_conversion(succeeded):
     task = InferenceTask(messages=[InferenceMessage(role="user", content="test")])
     output = InferenceOutput(
         request_id=task.request_id, request_digest=task.digest, text="ok", adapter_version="test"
     )
     raw = {
-        "type": "ask",
+        "type": "tool_result",
+        "method": "worker.infer",
+        "message_id": "b" * 32,
         "job_id": 2,
         "assignment_token": "claim",
         "reply_to": task.request_id,
         "output": output.model_dump(mode="json") if succeeded else None,
         "failure": None if succeeded else InferenceFailure(code="cancelled").model_dump(mode="json"),
     }
-    data = {"version": 1, "source": "worker", "terminal": raw}
-    digest = execution.terminal_digest(raw)
-    with pytest.raises(ValidationError):
-        ResultInbox.model_validate(data)
+    data = raw.copy()
+    digest = hashlib.sha256(StoredInferenceResult.model_validate(data).model_dump_json().encode()).hexdigest()
     inbox = decode_result_inbox(
         data,
         job_id=2,
@@ -79,7 +80,14 @@ def test_v73_read_checks_digest_and_invocation_before_conversion(succeeded):
         expected_reply_to=task.request_id,
     )
     assert inbox.terminal.type == ("succeeded" if succeeded else "failed")
-    assert execution.terminal_digest(raw) == digest and data["terminal"]["type"] == "ask"
+    assert data == raw
+    with pytest.raises(ValidationError):
+        decode_result_inbox({**data, "method": "worker.execute"}, job_id=2, assignment_token="claim", result_digest=digest)
+    interim = {k: v for k, v in raw.items() if k not in {"method", "message_id"}}
+    interim["type"] = "ask"
+    with pytest.raises(ValidationError):
+        decode_result_inbox({"version": 1, "source": "worker", "terminal": interim},
+                            job_id=2, assignment_token="claim", result_digest=execution.terminal_digest(interim))
     with pytest.raises(ValueError, match="invocation"):
         decode_result_inbox(
             data,

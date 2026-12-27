@@ -589,7 +589,7 @@ CREATE TABLE IF NOT EXISTS task_schedules (
 );
 """
 
-# Preserve assignment identities, deadlines, and serialized receipt digests on upgrade.
+# Migrate v71 inference rows once, discarding the retired deadline and retry policy.
 ASK_JOB_UPGRADE = """
 ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_kind_fields;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS budget JSONB;
@@ -597,16 +597,16 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS failure_consumed BOOLEAN NOT NULL DEFA
 UPDATE jobs SET kind='ask',
     payload=jsonb_build_object('ask', jsonb_build_object('kind','ask','input',inference->'task')),
     failure_consumed=COALESCE((inference->>'consumed')::boolean,FALSE),
-    budget=(inference-'task'-'consumed') || jsonb_build_object('logical_call_id',inference->'task'->>'request_id'),
-    inference=NULL WHERE inference IS NOT NULL;
+    budget=(inference - ARRAY['task','consumed','deadline_at','avoid_workers','excluded_workers','next_attempt_at'])
+        || jsonb_build_object('logical_call_id',inference->'task'->>'request_id'),
+    inference=NULL WHERE kind='inference';
 ALTER TABLE jobs ADD CONSTRAINT ck_jobs_kind_fields CHECK (inference IS NULL AND (
     (kind='session_archive' AND target_worker_id IS NOT NULL AND flow_id IS NULL
         AND budget IS NULL AND payload IS NOT NULL)
     OR (target_worker_id IS NULL AND (
         (kind='ask' AND budget IS NOT NULL AND payload IS NOT NULL AND payload ? 'ask')
         OR (kind NOT IN ('inference','session_archive') AND flow_id IS NOT NULL AND budget IS NULL)))));
-DROP INDEX IF EXISTS ux_jobs_ask_request;
-CREATE UNIQUE INDEX ux_jobs_ask_request
+CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_ask_request
     ON jobs ((payload->'ask'->'input'->>'request_id')) WHERE kind='ask';
 DROP INDEX IF EXISTS ux_jobs_inference_request;
 """

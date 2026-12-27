@@ -11,7 +11,7 @@ from pydantic import SecretStr
 
 from app.communication.dispatch import Dispatcher
 from app.contracts.protocol import execution
-from app.contracts.protocol.common import StopFence
+from app.contracts.protocol.common import StopArguments
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain import models
 from app.domain.delivery_models import PreparedDelivery
@@ -653,7 +653,7 @@ async def test_new_generation_requires_quiescence_but_not_ack(tmp_path, outcome)
     elif outcome == "stop":
         # Failed preparation can stop before a pool binding was ever journaled.
         first.state.complete(RuntimeError("preparation failed"))
-        await first.stop(StopFence(request_id="stop", flow_id=1, job_id=1, assignment_token="token-1"))
+        await first.stop(StopArguments(request_id="stop", flow_id=1, job_id=1, assignment_token="token-1"))
     before = journal_json(first.state)
     inventory = manifest_json(runtime.workspaces)
     next_assignment = init_assignment(2, target.workspace, generation=2)
@@ -690,7 +690,7 @@ async def test_cancelled_executor_must_finish_its_writes_before_handoff(tmp_path
     try:
         assert first._run is not None
         await wait_signal(entered, first._run.task)
-        fence = StopFence(request_id="stop", flow_id=1, job_id=1, assignment_token="token-1")
+        fence = StopArguments(request_id="stop", flow_id=1, job_id=1, assignment_token="token-1")
         async with managed_tasks(first.stop(fence)) as (stop,):
             try:
                 await wait_signal(cancelling, stop)

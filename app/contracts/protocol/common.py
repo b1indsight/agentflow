@@ -61,9 +61,6 @@ class StopArguments(ClaimIdentity):
     flow_id: int | None = None
 
 
-StopFence = StopArguments
-
-
 class ToolCall(ProtocolModel):
     """One typed invocation; its identity survives transport repackaging when replayed."""
 
@@ -78,7 +75,7 @@ class ToolCall(ProtocolModel):
 
 
 class _ExecutionCall(ToolCall):
-    arguments: ExecutionIdentity | StopFence
+    arguments: ExecutionIdentity | StopArguments
 
     def execution(self) -> tuple[int, str]:
         return self.arguments.job_id, self.arguments.assignment_token
@@ -110,7 +107,7 @@ class ToolResult(ProtocolModel):
 
 
 class _ExecutionResult(ToolResult):
-    result: ExecutionIdentity | StopFence
+    result: ExecutionIdentity | StopArguments
 
     def execution(self) -> tuple[int, str]:
         return self.result.job_id, self.result.assignment_token
