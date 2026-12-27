@@ -41,7 +41,7 @@ from app.controler.workflow.placement import PlacementService
 from app.controler.workflow.results import ResultApplication
 from app.controler.workflow.scheduler import FlowSchedulingService
 from app.controler.workflow.service import ControlService
-from app.domain.inference_models import InferenceError
+from app.domain.ask import AskError
 from app.github import GitHubApp
 from app.persistence.assignments import AssignmentStore
 from app.persistence.console import ConsoleStore
@@ -154,8 +154,8 @@ class ServerRuntime:
         self.webhook_store = WebhookStore(database)
         self._tasks: list[asyncio.Task[None]] = []
 
-    def blocked_inference_flows(self) -> set[tuple[str, str, int]]:
-        """Rank inference workers using the Flow heads on every live connection."""
+    def blocked_ask_flows(self) -> set[tuple[str, str, int]]:
+        """Collect occupied Flow heads to exclude from default-slot Ask placement."""
         return {key for connection in self.worker_sessions for key in connection.occupied_flows()}
 
     def request_skill_sync(self) -> None:
@@ -198,7 +198,7 @@ class ServerRuntime:
                 heartbeat_timeout=self.settings.worker_heartbeat_timeout,
                 poll_interval=self.settings.worker_poll_interval,
                 metrics=self.metrics,
-                blocked_inference_flows=self.blocked_inference_flows,
+                blocked_ask_flows=self.blocked_ask_flows,
             )
             flow = self.create_flow_callbacks(callbacks)
             skills = WorkerSkillSync(callbacks, SettingsStore(self.database), self.github)
@@ -302,8 +302,8 @@ class ServerRuntime:
                 await self.coordinator.triage(batch, judge)
             except JobPending:
                 continue  # Other batches can enqueue while this job waits for a worker or result.
-            except InferenceError as error:
-                logger.warning("review inference interrupted for batch {}: {}",
+            except AskError as error:
+                logger.warning("review Ask interrupted for batch {}: {}",
                                batch.id, error.failure.code)
             except Exception:  # noqa: BLE001 -- isolate unavailable providers/feedback batches
                 logger.exception("review prerequisite interrupted; unfinished batch will be retried")

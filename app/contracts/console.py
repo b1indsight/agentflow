@@ -19,8 +19,8 @@ from pydantic import (
 
 from app.contracts.input_images import InputImage
 from app.contracts.turn import IdentityRef
+from app.domain.ask import AdapterVersion, FailureCode, StopReason
 from app.domain.branches import flow_base_branch
-from app.domain.inference_models import AdapterVersion, FailureCode, StopReason
 from app.domain.models import (
     AgentModelSettings,
     ArchiveReason,

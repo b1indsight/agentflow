@@ -11,11 +11,11 @@ from app.controler.config import ServerSettings
 from app.controler.workflow.ask import AskJobs
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.placement import PlacementService
-from app.domain.inference_models import (
+from app.domain.ask import (
+    AskMessage,
     InferenceCapability,
-    InferenceMessage,
-    InferenceOutput,
-    InferenceTask,
+    StandaloneAskInput,
+    StandaloneAskOutput,
 )
 from app.domain.models import JobState
 from app.domain.scheduling.policy import evaluate
@@ -33,7 +33,7 @@ from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414 -- fixture re-export
 from tests.test_workspace_claims import connect, provision
 from tests.test_workspace_dispatch import wait_until
-from tests.worker_fixtures import StubInference, stub_standalone_ask
+from tests.worker_fixtures import StubStandaloneAsk, stub_standalone_ask
 from tests.workspace_fixtures import report_settled
 
 
@@ -65,7 +65,7 @@ async def test_first_start_waits_for_inference_and_matching_device(
     assert claim("a", "early", "epoch") is None
 
     async def infer(self, task):
-        return InferenceOutput(
+        return StandaloneAskOutput(
             request_id=task.request_id,
             request_digest=task.digest,
             adapter_version="mock",
@@ -111,14 +111,14 @@ def test_available_capacity_beats_poll_order(store, service, first):
 async def test_wire_assessment_before_workspace_binding(store, remote_flow, monkeypatch, valid):
     flow, server, github, worker, _ = remote_flow
     monkeypatch.setattr("app.worker.transport.workspace.sample", lambda root: machine(12))
-    model = StubInference(
+    model = StubStandaloneAsk(
         '{"tier":"small","hard_constraints":{},"evidence":[]}' if valid else '{"tier":"invalid"}'
     )
     release = asyncio.Event()
 
     async def paused(*args, **kwargs):
         await release.wait()
-        return await model.infer(*args, **kwargs)
+        return await model.ask(*args, **kwargs)
 
     stub_standalone_ask(monkeypatch, worker, paused)
     placement = PlacementService(server.database, github, server.settings)
@@ -190,7 +190,7 @@ async def test_issue_input_frozen_before_inference_reaches_coding(store, service
 
     async def infer(self, task):
         assert task.messages[-1].content == "Build\n\nCPU"
-        return await StubInference('{"tier":"small","hard_constraints":{},"evidence":[]}').infer(
+        return await StubStandaloneAsk('{"tier":"small","hard_constraints":{},"evidence":[]}').ask(
             task
         )
 
@@ -274,7 +274,7 @@ def test_placement_cannot_adopt_an_unrelated_inference(store, service):
     flow = service.create_flow("owner/repo", None, 42, task_content="build")
     initial = store.jobs.latest_initial(flow.required_attempt_id)
     assert store.assignments.freeze_assessment(initial, "build")
-    task = InferenceTask(messages=[InferenceMessage(role="user", content="build")])
+    task = StandaloneAskInput(messages=[AskMessage(role="user", content="build")])
     generic = store.jobs.enqueue_ask(AskTask(input=task), flow_id=flow.id)
     with pytest.raises(ValueError, match="another source"):
         store.jobs.enqueue_ask(AskTask(input=task), flow_id=flow.id, initial_id=initial.id)
@@ -394,7 +394,7 @@ async def test_retry_unbound_flow_reassesses_once(store, service, monkeypatch):
     async def infer(self, task):
         calls.append(task.request_id)
         gpu = "cuda" if len(calls) == 1 else "any"
-        return InferenceOutput(
+        return StandaloneAskOutput(
             request_id=task.request_id, request_digest=task.digest, adapter_version="mock",
             text='{"tier":"small","evidence":["CUDA"],"hard_constraints":{"gpu_backend":"' + gpu + '"}}',
         )

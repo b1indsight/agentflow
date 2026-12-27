@@ -9,8 +9,8 @@ from pydantic import SecretStr
 
 from app.contracts.protocol import common, execution, messages
 from app.contracts.protocol.tools import FlowToolRequest, FlowToolResponse
+from app.domain.ask import InferenceCapability
 from app.domain.delivery_models import DeliveryReceipt
-from app.domain.inference_models import InferenceCapability
 from app.domain.models import PushCapability, WorkspaceInventory
 
 

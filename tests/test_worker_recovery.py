@@ -69,7 +69,7 @@ def test_only_completed_outcomes_settle_an_entry():
 
 
 def workspace(job_id):
-    return Mock(current_job_id=job_id, connection_epoch="epoch", status=WorkerStatus.ONLINE)
+    return Mock(repository="owner/repo", current_job_id=job_id, connection_epoch="epoch", status=WorkerStatus.ONLINE)
 
 
 @pytest.fixture
@@ -105,6 +105,15 @@ async def test_final_page_checks_default_workspace_between_report_and_missing_ch
     server.registration.workers.list_workspaces.assert_not_called()
     server.registration.workers.worker_ready.assert_not_called()
     server.session.send.assert_not_awaited()
+
+
+async def test_default_slot_with_pending_result_never_requires_journal_replay(server):
+    slot = workspace(7)
+    slot.repository = None
+    server.recovery.workers.list_workspaces.return_value = [slot]
+    assert not server.recovery.build_ledger().entries
+    assert not (await server.recovery.reconcile([], final=True)).entries
+    server.jobs.get_job.assert_not_called()
 
 
 async def test_slow_inventory_delays_missing_job_requeue_until_after_ready(server):
@@ -262,14 +271,14 @@ async def test_live_reservation_blocks_inference_until_superseded(server):
     server._dispatch_one = AsyncMock(return_value=False)
     await server.recovery.reconcile([STARTED], final=True)
     await server.poll()
-    assert server.blocked_inference_flows() == {("worker", "epoch", 1)}
+    assert server.blocked_ask_flows() == {("worker", "epoch", 1)}
     server.session.set_receive_timeout.assert_called_with(server.heartbeat_timeout)
     assert not server.matches_current(7, "t7")
     server.assignments.resume_assignment.assert_not_called()
 
     # Still reserved if the heartbeat is late. Changing the token retires only the old claim.
     assert server.recovery.reconcile_due(DUE).entries[0].result is RecoveryResult.RETAINED
-    assert server.blocked_inference_flows() == {("worker", "epoch", 1)}
+    assert server.blocked_ask_flows() == {("worker", "epoch", 1)}
     server.jobs.get_job.return_value = JOB.model_copy(update={"assignment_token": "replacement"})
     assert server.recovery.reconcile_due(DUE + server.recovery.interval).entries[0].result is RecoveryResult.SUPERSEDED
     assert not server.occupied_flows()

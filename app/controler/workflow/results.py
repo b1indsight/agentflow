@@ -486,7 +486,7 @@ class ResultApplication:
             assignment_token=job.assignment_token,
             result_digest=job.result_digest,
         ).terminal
-        assert job.attempt_id is not None  # Non-inference jobs always belong to an Attempt.
+        assert job.attempt_id is not None  # Flow result plans require an Attempt.
         attempt = AttemptStore(tx).get_attempt(job.attempt_id)
         base = ResultPlan(
             job_id=job.id,

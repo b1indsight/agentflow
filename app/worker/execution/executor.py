@@ -29,8 +29,7 @@ from app.contracts.protocol.execution import (
     WorkspaceInitResult,
     WorkspaceInitTask,
 )
-from app.domain.ask import AskResponseError
-from app.domain.inference_models import InferenceTask
+from app.domain.ask import AskResponseError, StandaloneAskInput
 from app.domain.models import (
     CodingExecutionContext,
     CodingExecutionResult,
@@ -155,7 +154,7 @@ class WorkerExecutor:
             with self._redaction_scope(state):
                 workspace = await self._open_workspace(state, assignment, secret)
                 return WorkspaceInitResult(base_sha=workspace.baseline)
-        if isinstance(task, AskTask) and isinstance(task.input, InferenceTask):
+        if isinstance(task, AskTask) and isinstance(task.input, StandaloneAskInput):
             return AskResult(output=await self.asks.ask(
                 task.input, coding_agent=task.coding_agent, model=assignment.model, effort=assignment.effort,
             ))

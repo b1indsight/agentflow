@@ -10,8 +10,10 @@ from psycopg.rows import dict_row
 from app.persistence.database import (
     FLOW_TABLES,
     Row,
+    ask_column_updates,
     require_current_schema,
     require_worker_key,
+    schema_columns,
     schema_relations,
 )
 from app.persistence.schema import GITHUB_SYNC_UPGRADE, SCHEMAS
@@ -25,12 +27,7 @@ def flow_schema_version(connection: Connection[Row]) -> str:
         raise ValueError("pre-185 schema: stop writers and migrate the three legacy tables offline")
     if not relations:
         return "empty"
-    columns = {
-        (row["table_name"], row["column_name"])
-        for row in connection.execute(
-            "SELECT table_name,column_name FROM information_schema.columns WHERE table_schema=current_schema()"
-        )
-    }
+    columns = schema_columns(connection)
     if "workers" in names:
         require_worker_key(connection)
         if columns & {("workers", "workspace_state"), ("workers", "retired_generation")}:
@@ -92,7 +89,8 @@ def _unsafe(c: Connection[Row]) -> list[str]:
           WHERE j.result_digest IS DISTINCT FROM r.digest OR j.result_applied_at IS NULL
         UNION ALL SELECT 'binding',flow_id::text FROM flow_executions WHERE released_at IS NULL
         UNION ALL SELECT 'worker slot',worker_id||':'||workspace FROM workers
-          WHERE current_job_id IS NOT NULL OR current_inference_job_id IS NOT NULL
+          -- Older inventories may still store a separate reservation on the default slot.
+          WHERE current_job_id IS NOT NULL OR to_jsonb(workers)->>'current_inference_job_id' IS NOT NULL
         UNION ALL SELECT 'stop',request_id FROM execution_stops WHERE state<>'confirmed'
           OR confirmed_at IS NULL OR receipt_digest IS NULL
         UNION ALL SELECT 'effect',concat(job_id,':',effect_key) FROM result_effects
@@ -202,6 +200,8 @@ def _freeze(c: Connection[Row]) -> None:
     # A public link names a worker file, not a Flow. Retire old capabilities as one registry.
     c.execute("ALTER TABLE worker_file_links RENAME TO historical_worker_file_links")
     c.execute(GITHUB_SYNC_UPGRADE)
+    for update in ask_column_updates(schema_columns(c)):
+        c.execute(update)
     for schema in SCHEMAS:
         c.execute(schema)
     # Keep coverage, timestamps, gaps, cursors and source content. Stopping a scan does not

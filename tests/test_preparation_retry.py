@@ -13,7 +13,6 @@ from app.contracts.protocol.execution import (
     CodingTask,
     ExecuteRequest,
     Failed,
-    execution_call_id,
 )
 from app.contracts.protocol.workspace import SyncSkills
 from app.contracts.receipts import decode_result_inbox
@@ -21,7 +20,7 @@ from app.controler.workers.dispatch_queue import Resource
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
-from app.domain.inference_models import InferenceMessage, InferenceTask
+from app.domain.ask import AskMessage, StandaloneAskInput
 from app.domain.models import JobKind, JobState
 from app.github import GitHubError, GitHubErrorKind, Installation, PullRequest
 from app.persistence.assignments import AssignmentStore
@@ -119,14 +118,13 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     skills = SyncSkills(**call_header(), method="worker.sync_skills", source=None)
     # Both updates must pass the running worker-wide inference in arrival order.
     def enqueue_ask(job_id, flow_id):
-        task = InferenceTask(
-            request_id=execution_call_id(job_id, f"token-{job_id}"),
-            messages=[InferenceMessage(role="user", content="Summarize")],
+        task = StandaloneAskInput(
+            messages=[AskMessage(role="user", content="Summarize")],
         )
         jobs[job_id] = Mock(id=job_id, kind=JobKind.ASK, flow_id=flow_id, assignment_token=f"token-{job_id}",
                             state=JobState.RUNNING, assigned_worker_id="worker", workspace="default", generation=1,
                             uses_workspace=False, payload={"ask": AskTask(input=task).model_dump(mode="json")},
-                            budget=Mock(current_task=task, coding_agent=None))
+                            budget=Mock(current_task=None, assignment_epoch="epoch", coding_agent=None))
         callbacks.enqueue_job(jobs[job_id], ExecutionInputs(AskTask(input=task), None, None, None))
         return callbacks.dispatch.reserved(Resource.DEFAULT)
 

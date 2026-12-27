@@ -4,8 +4,15 @@ import pytest
 from pydantic import ValidationError
 
 from app.contracts.protocol.ask import WorkspaceAskInput, WorkspaceAskOutput
-from app.domain.ask import AskInput, AskMessage, AskOutput, AskResponseError
-from app.domain.inference_models import InferenceError, InferenceOutput, InferenceTask
+from app.domain.ask import (
+    AskError,
+    AskInput,
+    AskMessage,
+    AskOutput,
+    AskResponseError,
+    StandaloneAskInput,
+    StandaloneAskOutput,
+)
 from tests.flow_fixtures import PNG_IMAGE
 
 
@@ -13,15 +20,15 @@ def test_inference_v1_wire_shape_and_digest_are_stable():
     raw = ('{"version":1,"request_id":"11111111111111111111111111111111",'
            '"messages":[{"role":"user","content":"hello"}],"output_schema":null,'
            '"max_output_bytes":64000,"timeout_seconds":60.0}')
-    task = InferenceTask.model_validate_json(raw)
+    task = StandaloneAskInput.model_validate_json(raw)
     assert task.model_dump_json() == raw
     assert task.digest == "b206d4e1e700c83989f3cfbc35c1553215111599fff4a89fb668d4b571120a82"
     assert AskInput.model_validate_json(raw).digest == task.digest
-    result = InferenceOutput(request_id=task.request_id, request_digest=task.digest,
+    result = StandaloneAskOutput(request_id=task.request_id, request_digest=task.digest,
                              text="hello", adapter_version="test/v1")
     result.validate_for(task)
     assert AskOutput.model_validate_json(result.model_dump_json()).parse_for(task) == "hello"
-    with pytest.raises(InferenceError) as error:
+    with pytest.raises(AskError) as error:
         result.model_copy(update={"request_digest": "0" * 64}).validate_for(task)
     assert error.value.failure.code == "invalid_response"
 
@@ -39,11 +46,11 @@ def test_workspace_ask_correlates_images_and_accepts_non_naming_json():
     with pytest.raises(AskResponseError, match="invalid_response"):
         output.parse_for(request.model_copy(update={"images": []}))
     with pytest.raises(ValidationError):
-        InferenceTask.model_validate(request.model_dump() | {"timeout_seconds": 60})
+        StandaloneAskInput.model_validate(request.model_dump() | {"timeout_seconds": 60})
     with pytest.raises(ValidationError):
-        InferenceTask.model_validate(request.model_dump(exclude={"images"}))
+        StandaloneAskInput.model_validate(request.model_dump(exclude={"images"}))
     with pytest.raises(ValidationError):
-        InferenceOutput.model_validate(output.model_dump())
+        StandaloneAskOutput.model_validate(output.model_dump())
 
 
 @pytest.mark.parametrize(("text", "reason"), [
@@ -62,7 +69,7 @@ def test_ask_rejects_invalid_or_over_budget_json(text, reason):
 
 def test_ask_bounds_text_and_schema_independently_of_images():
     message = AskMessage(role="user", content="字" * 43_000)
-    for request_type in (AskInput, InferenceTask, WorkspaceAskInput):
+    for request_type in (AskInput, StandaloneAskInput, WorkspaceAskInput):
         with pytest.raises(ValidationError, match="input exceeds byte limit"):
             request_type(messages=[message])
         with pytest.raises(ValidationError, match="external schema references"):

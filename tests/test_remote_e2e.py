@@ -42,7 +42,7 @@ from tests.test_vcs import _git, _git_fixture
 from tests.test_worker_executor import RecordingAgent
 from tests.test_workspace_dispatch import wait_until
 from tests.worker_fixtures import (
-    StubInference,
+    StubStandaloneAsk,
     call_mcp,
     run_worker,
     serve_socket,
@@ -134,8 +134,8 @@ def remote_flow(
     # Script coding on the shared backend instance while keeping native history reads real.
     monkeypatch.setattr(agent, "read_history", worker._agents[worker.settings.coding_agent].read_history)
     monkeypatch.setitem(worker._agents, worker.settings.coding_agent, agent)
-    inference = StubInference()
-    stub_standalone_ask(monkeypatch, worker, inference.infer)
+    inference = StubStandaloneAsk()
+    stub_standalone_ask(monkeypatch, worker, inference.ask)
     monkeypatch.setattr(worker, "inference_capability", inference.inference_capability)
     worker.root_lock.acquire()
     worker.initialize()

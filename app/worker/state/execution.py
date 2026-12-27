@@ -20,7 +20,7 @@ from app.contracts.protocol.execution import (
     WorkspaceInitTask,
     terminal_digest,
 )
-from app.domain.inference_models import InferenceError
+from app.domain.ask import AskError
 from app.domain.models import JobState, VcsKind, WorkspaceBinding
 from app.worker.state.database import (
     ExecutionStateError,
@@ -192,7 +192,7 @@ class ExecutionState:
             terminal: TerminalPayload = Failed(
                 job_id=assignment.job_id,
                 assignment_token=assignment.assignment_token,
-                error=outcome.failure if isinstance(outcome, InferenceError) and not self.journaled else str(outcome),
+                error=outcome.failure if isinstance(outcome, AskError) and not self.journaled else str(outcome),
             )
         else:
             terminal = Succeeded(

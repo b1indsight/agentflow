@@ -71,15 +71,15 @@ flowchart TD
 
 ### 谁为 Job 42 选择 worker？
 
-假设 Job 42 是上例的 `CODING` 续跑。数据库里，Flow 已绑定到 worker A 的目录 X、代次 3。A 和 B 都在线，都能访问这个仓库，B 甚至有空目录。**结果只可能是 A 的 X 或继续等待。** 每条连接带着自己的 worker ID 到数据库找可领取的工作；已绑定的任务沿用原位置，未绑定的首次任务按资源匹配度排名。首次 `INITIAL` 才能建立新绑定。推理 Job 另走 `_assign_inference`，有自己的候选 worker 比较规则。[两个领取分支](../../app/controler/workflow/job_scheduling.py) · [已有绑定与首次绑定条件](../../app/persistence/assignments.py)
+假设 Job 42 是上例的 `CODING` 续跑。数据库里，Flow 已绑定到 worker A 的目录 X、代次 3。A 和 B 都在线，都能访问这个仓库，B 甚至有空目录。**结果只可能是 A 的 X 或继续等待。** 每条连接带着自己的 worker ID 到数据库找可领取的工作；已绑定的任务沿用原位置，未绑定的首次任务按资源匹配度排名。首次 `INITIAL` 才能建立新绑定。独立 Ask 与工作区任务共用领取流程，按模型能力与后端偏好选择默认槽位。[调度与选址](../../app/controler/workflow/job_scheduling.py) · [已有绑定与首次绑定条件](../../app/persistence/assignments.py)
 
 | 在哪一步 | 项目内参与的类 | 输入、判断与输出 |
 |---|---|---|
 | 建立候选库存 | `WorkerRegistration`、`ServerCallbacks`、`WorkerStore`、`WorkerRecord`；协议类 `Register`、`Inventory` 共用 `InventoryPage`，条目为 `WorkspaceInventory` | 注册时保存 worker 身份、连接代次和执行能力；逐个登记仓库、目录及其代次。后面 SQL 中的 `owner` 是 worker 的主记录，`slot` 是同一张 workers 表中该机的仓库目录记录。[注册与库存处理](../../app/controler/workers/registration.py) · [协议字段](../../app/contracts/protocol/messages.py) |
 | 接到入队通知 | `ServerRuntime`、`ControllerListener`、`Gateway`、`Registration`、`Session` | Runtime 把 listener 的派工通知接到 Gateway。数据库通知载荷为空；Gateway 遍历仍有效的 Registration，调用每个 Session 的 wake，使控制端连接循环提前醒来。定时轮询也能触发选取。[通知接线](../../app/controler/runtime.py) · [监听](../../app/persistence/database.py) · [唤醒](../../app/communication/gateway.py) |
-| 发起一次领取 | `Gateway`、`Dispatcher`、`ServerCallbacks` | Gateway 在 poll 前执行 before_wait。注册已完成且支持 execute 时，ServerCallbacks 触发 JobCoordinator.claim_executions，由协调器为每次领取生成 token。领到一个 Job 后可继续领其他目录的工作；返回 None 就结束本轮执行槽领取。[连接循环](../../app/communication/gateway.py) · [注册回调](../../app/controler/workers/callbacks.py#L253) · [领取循环](../../app/controler/workflow/coordinator.py#L93) |
+| 发起一次领取 | `Gateway`、`Dispatcher`、`ServerCallbacks` | Gateway 在 poll 前执行 before_wait。注册完成后，ServerCallbacks 根据工作区执行能力和默认槽位余量调用 `JobCoordinator.claim_jobs`。协调器为每次领取生成 token，继续选取任务直到没有合适的候选。[连接循环](../../app/communication/gateway.py) · [注册回调](../../app/controler/workers/callbacks.py) · [领取循环](../../app/controler/workflow/coordinator.py) |
 | 查询与锁定 | `AssignmentStore`、`Database`、`Flow`、`Job` | AssignmentStore 拥有匹配 SQL。Database 提供事务及行锁。查询直接联结 workers、jobs、flows、attempts、flow_executions 并检查 execution_stops；这里直接读取 Attempt 字段。先锁 worker 记录，再锁候选 Flow、复查条件、锁 Job。详细筛选条件见下文。[事务入口](../../app/persistence/assignments.py) · [加锁顺序](../../app/persistence/database.py) · [候选复查](../../app/persistence/assignments.py) |
-| 提交归属 | `AssignmentStore`、`FlowStore`、`Job`、`Flow`、`FlowEvent`、`FlowState`、`ActivityStore` | `_assign_coding` 与 `_assign_inference` 各自在锁内传入已锁定的 `Job`、已锁定的 `Flow` 及已核验的目录/代次（或已准备的推理任务），`claim_job` 直接写 Job 和槽位，由 `FlowStore` 应用 `JOB_CLAIMED`；若触发状态写入，由 `ActivityStore` 记入 Flow 活动。返回的 Job 已含目录、代次及 token。上述存储类共用持久层基类 `Repository`。[落库](../../app/persistence/assignments.py) · [状态规则](../../app/domain/flow_policy.py) · [活动记录](../../app/persistence/flows.py) |
+| 提交归属 | `AssignmentStore`、`FlowStore`、`Job`、`Flow`、`FlowEvent`、`FlowState`、`ActivityStore` | `assign_job` 将锁内选定的 Job、槽位、代次及可选 Flow 交给 `claim_job`。领取时写入对应槽位的 `current_job_id` 和 `last_assigned_at`。仅工作区任务通过 `FlowStore` 应用 `JOB_CLAIMED`，有状态变化时由 `ActivityStore` 记入 Flow 活动。返回的 Job 已含目录、代次及 token。上述存储类共用持久层基类 `Repository`。[落库](../../app/persistence/assignments.py) · [状态规则](../../app/domain/flow_policy.py) · [活动记录](../../app/persistence/flows.py) |
 | 首次需要增配目录时 | `ServerCallbacks`、`AssignmentStore`、`RepositoryDemand`、`ProvisionResult`、`WorkerStateCallbacks`、`WorkerRuntime`、`RepositoryWorkspaces`、`Inventory` | 普通执行派发后检查是否存在可为未绑定 INITIAL 增配目录的仓库需求。worker 收到 worker.provision 后准备目录、上报库存再回执。请求只指定仓库，未占用任何 Job；新目录仍需通过正常领取事务。已有绑定的 Job 42 继续等 X。[容量需求](../../app/persistence/assignments.py) · [WorkspaceProvisioning.poll](../../app/controler/workers/provisioning.py) · [上报顺序](../../app/worker/transport/state.py) |
 
 **Job 42 怎样通过 SQL 筛选？**
@@ -89,7 +89,7 @@ flowchart TD
 3. A 若有多个可领组合，按 Job 创建时间、Job ID、目录标识排序。事务按 worker ID、目录顺序锁定 workers 表中的行；对候选 Flow 使用 SKIP LOCKED，再以同一 Job 和目录重查。取得 Job 行锁后，首次 INITIAL 在此建立绑定；已有绑定的续跑沿用 A/X/3。需要时还把选定的编码后端写入 Attempt。[锁序](../../app/persistence/database.py) · [排序、复查和绑定](../../app/persistence/assignments.py)
 4. 事务将 Job 42 改为 running，写 A、token、X、3，更新租约并增加领取次数，同时写入槽位的 `current_job_id=42`。若无法恰好占用一个对应代次的空槽，事务报错回滚。成功返回后，JobCoordinator 才启动准备任务；此刻尚未发送 worker.execute，执行类 Job 的 `dispatch_authorized_at` 和 `started_at` 仍为空。[提交归属](../../app/persistence/assignments.py) · [领取后准备](../../app/controler/workers/callbacks.py)
 
-**哪里有重复？** 唤醒会话、核对候选资格、提交占槽分别解决等待、匹配和并发归属。`_assign_coding` 与 `_assign_inference` 在 `worker -> Flow -> job` 锁序下只锁一次目标 `Job`，并将已锁定的 `Job`、`Flow` 以及已核验的工作区代次或推理任务 直接交给 `claim_job`，同一事务内不再二次 `get_job`、`lock_job` 或重读绑定与 `workers` 行。Flow 加锁后的候选复查仍有必要，它会重新核对连接、目录、Flow 和 Job 的联合条件。进入下一阶段的 `JobCoordinator` 使用已选定的 worker 和目录准备执行参数。[编码锁 Job](../../app/persistence/assignments.py#L404) · [共享领取方法](../../app/persistence/assignments.py#L425) · [准备参数](../../app/controler/workflow/coordinator.py)
+**为什么要在锁内复查？** 候选查询只反映当时的库存和任务状态。调度器按 Worker、可选 Flow、Job 的顺序加锁，再核对任务状态和工作区绑定。独立 Ask 会重新检查来源是否仍有效，按能力筛选默认槽位。两类资源共用同一个领取事务，`JobCoordinator` 再为选定的 Worker 准备执行参数。[候选复查](../../app/persistence/assignments.py) · [槽位选择](../../app/controler/workflow/job_scheduling.py) · [准备参数](../../app/controler/workflow/coordinator.py)
 
 ### 一条 worker 连接上的 ServerCallbacks.poll 怎样跑一轮？
 
@@ -102,13 +102,13 @@ flowchart TD
 | 3. 处理停止 | 枚举该 worker 的待停止 Job。仍在等待 Started 的本轮跳过；其余交给 `_begin_stop`，已在停止中的直接返回。新停止请求会取消同一 Flow 的后台准备、尝试重新排队，并发出 `worker.stop`。会话归档 Job 和其他 Job 一起在下一步按 Flow 取队首。[停止处理](../../app/controler/workers/callbacks.py#L257) · [本轮顺序](../../app/controler/workers/callbacks.py#L276) |
 | 4. 发送一个就绪执行 | 逐个查看 Flow 队首，跳过已发且仍在等回执的执行。对可发送的队首核验授权，登记启动状态与预期回复，发送后唤醒下一轮。[队首调度](../../app/controler/workers/callbacks.py#L342) |
 | 5. 推进工作区增配 | 支持执行时调用 WorkspaceProvisioning.poll。ServerCallbacks 的 before_wait 回调已触发 JobCoordinator 领取并初始化 Job。[准备来源](../../app/controler/workflow/coordinator.py) |
-| 6. 决定下次最晚何时检查 | 取下一次轮询与会话归档回执期限中的较早者。派发前续租由协调器单独计时。推理槽被占用或有已发出的执行时，Session 还要检查接收期限。 |
+| 6. 决定下次最晚何时检查 | 取下一次轮询与会话归档回执期限中的较早者。派发前续租由协调器单独计时。有已发出的执行时，Session 还要检查接收期限。 |
 
-[派发选择](../../app/controler/workers/callbacks.py#L342)每轮至多发出一个新的执行。推理和工作区 Job 共用 [Flow 队列](../../app/controler/workers/dispatch_queue.py)，两类队首轮流优先，同一 Flow 内保持先后顺序。两类任务都以 `Execution` 入队，由 [AssignmentDispatch](../../app/controler/workers/assignment_dispatch.py) 在队首调用 [AssignmentStore.authorize_dispatch](../../app/persistence/assignments.py)，核验 Worker、连接、分配令牌和槽位归属，再用授权事务返回的 Job 组装请求。两类任务在领取时计次，派发时复核有效性，发送后等待 Started。推理无需准备仓库，排队时间不占用模型执行时间。发送前断线会重新排队，已取消或过期的推理直接释放槽位。
+[派发选择](../../app/controler/workers/callbacks.py#L342)每轮至多发出一个新的执行。推理和工作区 Job 共用 [Flow 队列](../../app/controler/workers/dispatch_queue.py)，两类队首轮流优先，同一 Flow 内保持先后顺序。两类任务都以 `Execution` 入队，由 [AssignmentDispatch](../../app/controler/workers/assignment_dispatch.py) 在队首调用 [AssignmentStore.authorize_dispatch](../../app/persistence/assignments.py)，核验 Worker、连接、分配令牌和槽位归属，再用授权事务返回的 Job 组装请求。两类任务在领取时计次，派发时复核有效性，发送后等待 Started。推理无需准备仓库，排队时间不占用模型执行时间。独立 Ask 在派发授权前断线可重新排队，已授权的调用按回执和租约结算。
 
 [Worker](../../app/worker/transport/state.py) 为两类 Job 统一生成心跳。控制端按 Job ID 和分配令牌查找[当前执行](../../app/controler/workers/dispatch_queue.py)，再核验连接和槽位。两类任务都先报告 Started，再由心跳续租。推理仍无工作区访问权限。
 
-[WorkerCompletion.receive_result](../../app/controler/workers/completion.py) 校验回执身份，先保存结果，再应用业务变更。推理回执还要匹配本次请求 ID，持久化后可释放推理槽。工作区执行保留队列位置，直到控制端发出结果确认，方便 Worker 在断线后重放本地日志。
+[WorkerCompletion.receive_result](../../app/controler/workers/completion.py) 校验回执身份，先保存结果，再应用业务变更。独立 Ask 的回执还要匹配本次请求 ID，持久化后可移出连接队列，数据库槽位在结算时释放。工作区执行保留队列位置，直到控制端发出结果确认，方便 Worker 在断线后重放本地日志。
 
 以 Job 42 为例，协调器在 `before_wait` 阶段领取并启动准备。准备完成后，在后续一轮交给 42 所属的 Flow 队列。旧执行仍在等待回执时，42 保留在它后面，其他 Flow 可独立派发。
 
@@ -156,7 +156,7 @@ Gateway 将各处理器挂到同一个 Dispatcher。worker 调用 `flow.open_pr`
 
 例如收到 `Started`，ServerCallbacks 将 Job ID 和 token 交给 AssignmentDispatch。它先查本连接执行条目的启动、停止状态和 token，确认当前确实在等这个通知；再调用 `AssignmentStore.start_assignment` 核对数据库中的 Job、worker、连接代次和工作区绑定。成功后通知 JobCoordinator，清除条目的等待启动标记，再更新 WorkerRecovery。[回调](../../app/controler/workers/callbacks.py) · [事务检查](../../app/persistence/assignments.py)
 
-因此通信与业务的分工可以定位到具体调用点。ServerCallbacks 内部的职责较宽：除维护连接状态外，它还安排领取与准备、推进推理槽、协调停止与恢复，并将结果交给 WorkerCompletion 处理。运行时也保留一组业务回调对象，用于通知 skill 设置变更；查询模型目录要同时检查回调的业务就绪状态和 Gateway 的当前 Session，以排除已被替换的连接。这是调用方需要同时了解两层状态的一处边界。[轮询](../../app/controler/workers/callbacks.py#L276) · [结果处理](../../app/controler/workers/completion.py) · [运行时通知](../../app/controler/runtime.py) · [目录查询](../../app/controler/workers/catalog.py)
+因此通信与业务的分工可以定位到具体调用点。ServerCallbacks 内部的职责较宽：除维护连接状态外，它还安排领取与准备、派发队首任务、协调停止与恢复，并将结果交给 WorkerCompletion 处理。运行时也保留一组业务回调对象，用于通知 skill 设置变更；查询模型目录要同时检查回调的业务就绪状态和 Gateway 的当前 Session，以排除已被替换的连接。这是调用方需要同时了解两层状态的一处边界。[轮询](../../app/controler/workers/callbacks.py#L276) · [结果处理](../../app/controler/workers/completion.py) · [运行时通知](../../app/controler/runtime.py) · [目录查询](../../app/controler/workers/catalog.py)
 
 ### 放大创建这一步：哪一层拿锁，哪一层开工？
 
@@ -220,7 +220,7 @@ Issue 锁覆盖查重、创建 Flow、选定 Attempt 和首次入队。[存储�
 |---|---|---|
 | [CLI、发布信息与冒烟入口](../../app/cli.py)、[插件](../../app/plugins)、[遥测](../../app/telemetry) | 启动服务和管理命令、注册扩展、输出日志与指标。 | 启动接线与业务操作有不同调用方。 |
 | [控制端](../../app/controler)的 API、runtime、console、events、workflow、workers、review、reconciliation | 接收用户与 GitHub 事件，协调作业、外部效果及后台核对，把确认结果写回数据库。 | 文件登记任务可与工作端共用。作业回执和 GitHub 操作回执分别参与恢复。[结果应用](../../app/controler/workflow/results.py) |
-| [协议](../../app/contracts)、[领域策略](../../app/domain)、[通信](../../app/communication)、[推理](../../app/inference) | 协议校验入站数据，领域策略判断状态转换，会话负责消息与请求关联，推理适配器执行推理请求。 | 通信层管理连接级后台任务，端点决定准入、封包和授权。 |
+| [协议](../../app/contracts)、[领域策略](../../app/domain)、[通信](../../app/communication)、[Ask 执行](../../app/worker/execution/ask.py) | 协议校验入站数据，领域策略判断状态转换，会话负责消息与请求关联，推理适配器执行推理请求。 | 通信层管理连接级后台任务，端点决定准入、封包和授权。 |
 | [数据库及具体仓储](../../app/persistence) | 保存 Flow、开工轮次、作业、租约、交付与控制台投影。 | 拒收分配和准备失败都需核对当前轮次，但拒收还要证明已授权派发，准备失败涉及重试预算；两者已有共用的锁定步骤。[分配事务](../../app/persistence/assignments.py) |
 | [GitHub 资源与 API](../../app/github) | 绑定安装与仓库身份，区分部分读取和完整读取，处理外部请求。 | 五类资源的未观测字段判断可收拢。 |
 | [工作端](../../app/worker)的 runtime、state、transport、execution 和 Codex、Amp、Agy、Bub 后端 | 维护本机工作区、会话和作业记录，启动编码器，回传结果。 | 文件任务与进程 I/O 见上表。各后端的会话标识和历史格式决定了各自的解析路径。 |

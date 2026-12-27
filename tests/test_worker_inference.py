@@ -23,8 +23,8 @@ from app.controler.workers.transport import serve_worker
 from app.controler.workflow.ask import AskJobs, JobPending
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.preparation import ExecutionInputs
-from app.domain import inference_models
-from app.domain.models import CodingExecutionResult, JobKind, JobState
+from app.domain import ask
+from app.domain.models import CodingExecutionResult, Job, JobKind, JobState
 from app.github import Batch, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
 from app.persistence.console import ConsoleStore
@@ -45,15 +45,28 @@ from tests.worker_fixtures import stub_standalone_ask
 pytestmark = pytest.mark.usefixtures("recording_resources")
 
 
-def _patch_inference(monkeypatch, worker, fn=None, *, text="Stub answer"):
-    stub = worker_fixtures.StubInference(text=text, fn=fn)
-    stub_standalone_ask(monkeypatch, worker, stub.infer)
+def _patch_standalone_ask(monkeypatch, worker, fn=None, *, text="Stub answer"):
+    stub = worker_fixtures.StubStandaloneAsk(text=text, fn=fn)
+    stub_standalone_ask(monkeypatch, worker, stub.ask)
     monkeypatch.setattr(worker, "inference_capability", stub.inference_capability)
 
 
 def request():
-    return inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="Summarize supplied facts")],
-                         timeout_seconds=10)
+    return ask.StandaloneAskInput(messages=[ask.AskMessage(role="user", content="Summarize supplied facts")],
+                                  timeout_seconds=10)
+
+
+def test_historical_ask_keeps_its_recorded_invocation_during_recovery():
+    frozen = request()
+    historical = frozen.model_copy(update={"request_id": "c" * 32, "timeout_seconds": 4.0})
+    job = Job.model_validate({
+        "id": 7, "flow_id": None, "attempt_id": None, "kind": "ask", "state": "done",
+        "payload": {"ask": AskTask(input=frozen).model_dump(mode="json")},
+        "assignment_token": "old-token",
+        "budget": {"logical_call_id": frozen.request_id, "current_task": historical.model_dump(mode="json")},
+    })
+    assert AskTask.invocation_id(job) == historical.request_id
+    assert AskTask.from_job(job).invocation_input(job).digest == historical.digest
 
 
 def test_enqueuing_ask_enforces_capacity_before_mutating_queue(store):
@@ -82,6 +95,7 @@ def test_standalone_ask_retains_console_dispatch_counter(store):
     assert job.kind is JobKind.ASK and summary.kind == "inference" and summary.attempt == 0
 
 
+@pytest.mark.isolated_schema
 def test_upgrade_standalone_ask_preserves_identity_and_deduplication(store):
     from app.persistence.console_schema import CONSOLE_FACTS_VIEW
 
@@ -128,10 +142,10 @@ async def connected(server, worker, *, shutdown: bool = True):
 
 
 @asynccontextmanager
-async def raw_inference_worker(server):
+async def raw_ask_worker(server):
     sock, conn = queue_pair()
     async with managed_tasks(worker_fixtures.serve_socket(server, sock)) as (serving,):
-        reg = wire.register_message(inference=inference_models.InferenceCapability(adapter_version="codex/v1"))
+        reg = wire.register_message(inference=ask.InferenceCapability(adapter_version="codex/v1"))
         await conn.outgoing.put(reg.model_dump_json())
         async with asyncio.timeout(3):
             while not isinstance(ack := messages.parse_server_message(await conn.incoming.get()), messages.Registered):
@@ -164,11 +178,12 @@ async def test_pending_ask_result_honors_retry_after_and_resumes_coding(store, r
         assert not working.done() and not serving.done()
 
 
-async def test_shared_listener_rechecks_commits_missed_before_listen(store, monkeypatch):
+async def test_job_listener_rechecks_missed_commits_and_receives_live_completions(store, monkeypatch):
     # A completion can commit while the shared listener is disconnected.
     flow = store.flows.create_flow("owner/repo", 9, 42)
     job = store.jobs.enqueue_ask(AskTask(input=request()), flow_id=flow.id)
-    other = store.jobs.enqueue_ask(AskTask(input=request()))
+    other_flow = store.flows.create_flow("owner/repo", 10, 42)
+    other = store.jobs.enqueue_ask(AskTask(input=request()), flow_id=other_flow.id)
     listener = store.database.listener
     subscribe = listener.job_finished
     parked = {job.id: asyncio.Event(), other.id: asyncio.Event()}
@@ -179,7 +194,7 @@ async def test_shared_listener_rechecks_commits_missed_before_listen(store, monk
             wait = changed.wait
 
             async def observed():
-                # The initial database read must already have missed the cancellation.
+                # The database read has completed and the job is still pending.
                 parked[job_id].set()
                 return await wait()
 
@@ -192,18 +207,21 @@ async def test_shared_listener_rechecks_commits_missed_before_listen(store, monk
         unrelated = group.create_task(store.jobs.wait_for_job(other))
         for signal in parked.values():
             await signal.wait()
-        store.jobs.cancel_flow_inference(flow.id)
+        store.jobs.cancel_standalone_asks(flow.id)
         assert not waiting.done() and not unrelated.done()
+        parked[other.id].clear()
         task = group.create_task(listener.run(lambda _: None, lambda: None, lambda: None))
         assert (await waiting).state is JobState.FAILED
+        await parked[other.id].wait()
         assert not unrelated.done()
-        unrelated.cancel()
+        store.jobs.cancel_standalone_asks(other_flow.id)
+        assert (await unrelated).state is JobState.FAILED
         task.cancel()
     assert not listener._job_waiters
     assert (await store.jobs.wait_for_job(job)).state is JobState.FAILED
 
 
-async def test_pending_inference_result_keeps_worker_connected(store, remote_flow, monkeypatch):
+async def test_pending_standalone_ask_result_keeps_worker_connected(store, remote_flow, monkeypatch):
     from app.contracts.result_models import ResultPending
 
     flow, server, _github, worker, _agent = remote_flow
@@ -236,7 +254,7 @@ async def test_pending_inference_result_keeps_worker_connected(store, remote_flo
 
 
 @pytest.mark.parametrize("reason", ["cancelled", "execution_timeout"])
-async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, remote_flow, monkeypatch, reason):
+async def test_standalone_ask_cleanup_keeps_its_slot_without_blocking_coding(store, remote_flow, monkeypatch, reason):
     accepted = asyncio.Event()
     original = WorkerExecution.on_stop_accepted
 
@@ -267,14 +285,14 @@ async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, r
         infer_entered.set()
         try:
             await infer_release.wait()
-            return inference_models.InferenceOutput(request_id=task.request_id, request_digest=task.digest,
+            return ask.StandaloneAskOutput(request_id=task.request_id, request_digest=task.digest,
                                    text="Summary", adapter_version="codex/v1")
         finally:
             infer_cleaning.set()
             await cleanup_release.wait()
             infer_closed.set()
 
-    _patch_inference(monkeypatch, worker, infer)
+    _patch_standalone_ask(monkeypatch, worker, infer)
     async with connected(server, worker) as (working, serving):
         try:
             await asyncio.wait_for(coding_entered.wait(), 3)
@@ -285,7 +303,7 @@ async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, r
             await asyncio.wait_for(infer_entered.wait(), 3)
             await wait_until(lambda: store.jobs.get_job(inference.id).started_at is not None)
             if source is not None:
-                store.jobs.cancel_flow_inference(source.id)
+                store.jobs.cancel_standalone_asks(source.id)
             else:
                 sql_exec(store, "UPDATE jobs SET lease_expires_at=%s WHERE id=%s", (store.now(), inference.id))
                 running = store.jobs.get_job(inference.id)
@@ -297,14 +315,14 @@ async def test_inference_cleanup_keeps_its_slot_without_blocking_coding(store, r
             coding_release.set()
             await wait_until(lambda: store.jobs.get_job(coding.id).state is JobState.DONE)
             assert store.jobs.get_job(inference.id).state is JobState.RUNNING
-            assert store.workers.list_workers()[0].current_inference_job_id == inference.id
+            assert store.workers.list_workers()[0].current_job_id == inference.id
             assert not infer_closed.is_set()
             cleanup_release.set()
             await settled(store, inference, JobState.FAILED)
             await asyncio.wait_for(accepted.wait(), 3)
             assert store.jobs.get_job(inference.id).last_error == reason
             assert infer_closed.is_set()
-            assert store.workers.list_workers()[0].current_inference_job_id != inference.id
+            assert store.workers.list_workers()[0].current_job_id != inference.id
             assert not working.done() and not serving.done()
         finally:
             cleanup_release.set()
@@ -326,7 +344,7 @@ async def test_local_mini_and_repo_free_worker_share_dispatch_and_results(
     monkeypatch.setattr(BubCodingAgent, "_run", local_completion)
     monkeypatch.setattr(type(server.github), "fetch_installations", AsyncMock(return_value=Batch()))
     worker = WorkerRuntime(worker_fixtures.worker_settings(tmp_path / "worker", execute=False))
-    _patch_inference(monkeypatch, worker, text="Remote answer")
+    _patch_standalone_ask(monkeypatch, worker, text="Remote answer")
     server.startup()
     flow = store.flows.create_flow("owner/repo", 7, 42) if flow_bound else None
     flow_id = flow.id if flow is not None else None
@@ -343,7 +361,7 @@ async def test_local_mini_and_repo_free_worker_share_dispatch_and_results(
                 await caller.ask(local_task)
             local = store.jobs.get_job(pending.value.job_id)
             await asyncio.wait_for(entered.wait(), 3)
-            assert store.jobs.get_job(local.id).assigned_worker_id == inference_models.LOCAL_BUB_WORKER_ID
+            assert store.jobs.get_job(local.id).assigned_worker_id == ask.LOCAL_BUB_WORKER_ID
             if flow is not None:
                 # A text call referenced as the title job must still have no naming side effect.
                 sql_exec(store, "UPDATE flows SET title_job_id=%s WHERE id=%s", (local.id, flow.id))
@@ -358,7 +376,7 @@ async def test_local_mini_and_repo_free_worker_share_dispatch_and_results(
             with store.database.connection() as connection:
                 assert connection.execute("SELECT count(*) AS n FROM flow_executions").fetchone()["n"] == 0
             assert {w.worker_id: w.execute for w in store.workers.list_workers()} == {
-                inference_models.LOCAL_BUB_WORKER_ID: False, "worker-1": False,
+                ask.LOCAL_BUB_WORKER_ID: False, "worker-1": False,
             }
             assert not worker.settings.worker_root.exists()
     finally:
@@ -408,11 +426,11 @@ async def test_inference_only_does_not_grant_full_host_access(monkeypatch):
 
 
 @pytest.mark.parametrize("reason", ["cancelled", "execution_timeout"])
-async def test_retire_before_inference_dispatch_releases_job_without_worker_cleanup(store, server_runtime, reason):
+async def test_retire_before_standalone_ask_dispatch_releases_job_without_worker_cleanup(store, server_runtime, reason):
     from app.communication.dispatch import Dispatcher
 
     callbacks = worker_fixtures.server_callbacks(server_runtime(), "worker-a", "epoch")
-    callbacks.register.inference = inference_models.InferenceCapability(adapter_version="codex/v1")
+    callbacks.register.inference = ask.InferenceCapability(adapter_version="codex/v1")
     callbacks.session.send = AsyncMock(return_value=True)
     callbacks._send = AsyncMock(return_value=True)
     callbacks.bind(Dispatcher())
@@ -430,7 +448,7 @@ async def test_retire_before_inference_dispatch_releases_job_without_worker_clea
     callbacks._send.assert_not_awaited()
 
     if reason == "cancelled":
-        store.jobs.cancel_flow_inference(flow.id)
+        store.jobs.cancel_standalone_asks(flow.id)
     else:
         sql_exec(
             store, "UPDATE jobs SET lease_expires_at=%s WHERE id=%s",
@@ -449,16 +467,20 @@ async def test_retire_before_inference_dispatch_releases_job_without_worker_clea
     assert sent.arguments.job_id == following.id
     stored = required(store.jobs.get_job(following.id))
     assert stored.dispatch_authorized_at is not None and stored.attempt == 1
-    assert sent.arguments.task.input == stored.budget.current_task
+    frozen = AskTask.from_job(stored).input
+    assert sent.arguments.task.input == frozen.model_copy(update={
+        "request_id": execution_call_id(stored.id, stored.assignment_token),
+    })
+    assert "current_task" not in stored.budget.model_dump(mode="json")
     assert sent.arguments.task.input.timeout_seconds == request().timeout_seconds
 
 
-async def test_inference_heartbeat_and_receipt_share_active_assignment_without_workspace_access(store, server_runtime):
+async def test_standalone_ask_heartbeat_and_receipt_share_active_assignment_without_workspace_access(store, server_runtime):
     from app.communication.dispatch import Dispatcher
     from app.communication.server_protocol import ProtocolViolation
 
     callbacks = worker_fixtures.server_callbacks(server_runtime(), "worker-a", "epoch")
-    callbacks.register.inference = inference_models.InferenceCapability(adapter_version="codex/v1")
+    callbacks.register.inference = ask.InferenceCapability(adapter_version="codex/v1")
     callbacks.session.send = AsyncMock(return_value=True)
     callbacks._send = AsyncMock(return_value=True)
     callbacks.bind(Dispatcher())
@@ -497,7 +519,7 @@ async def test_inference_heartbeat_and_receipt_share_active_assignment_without_w
     assert store.jobs.poll_claim(job.id, entry.token, "worker-a", "epoch") == "keep"
     reply = ExecuteResult(
         **common.result_header(call.message_id), method="worker.execute", job_id=job.id,
-        assignment_token=entry.token, error=inference_models.InferenceFailure(code="invalid_response"),
+        assignment_token=entry.token, error=ask.AskFailure(code="invalid_response"),
     )
     reply.message_id = terminal_id(reply.terminal())
     for stale in (reply.model_copy(update={"assignment_token": "old"}), reply.model_copy(update={"reply_to": "old"})):
@@ -524,7 +546,7 @@ async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(sto
 
     runtime = server_runtime()
     callbacks = server_callbacks(runtime, "worker-a", "epoch")
-    callbacks.register.inference = inference_models.InferenceCapability(adapter_version="codex/v1")
+    callbacks.register.inference = ask.InferenceCapability(adapter_version="codex/v1")
     callbacks._send = AsyncMock(return_value=True)
     callbacks.session.send = AsyncMock(return_value=True)
     routes = Dispatcher()
@@ -549,7 +571,7 @@ async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(sto
     peer.register.inference = callbacks.register.inference
     peer._send = AsyncMock(return_value=True)
     peer.session.send = AsyncMock(return_value=True)
-    peer.blocked_inference_flows = runtime.blocked_inference_flows
+    peer.blocked_ask_flows = runtime.blocked_ask_flows
     runtime.worker_sessions.update(dict.fromkeys((callbacks, peer)))
     peer.bind(Dispatcher())
     peer.on_published()
@@ -566,7 +588,7 @@ async def test_blocked_flow_keeps_inference_queued_and_leaves_slot_available(sto
     assert callbacks.dispatch.reserved(Resource.DEFAULT).job_id == other.id
     assert callbacks._send.await_args.args[0].arguments.job_id == other.id
 
-    store.jobs.cancel_flow_inference(flow.id)
+    store.jobs.cancel_standalone_asks(flow.id)
     await routes.prepare()
     await callbacks.poll()
     assert callbacks.dispatch.reserved(Resource.DEFAULT).job_id == other.id
@@ -593,16 +615,16 @@ async def test_stopping_inference_only_worker_does_not_cancel_its_host():
 
 
 async def test_network_worker_cannot_claim_local_priority_even_with_a_configured_token():
-    socket = Mock(headers={"x-flowtool-worker-id": inference_models.LOCAL_BUB_WORKER_ID,
+    socket = Mock(headers={"x-flowtool-worker-id": ask.LOCAL_BUB_WORKER_ID,
                            "authorization": "Bearer secret"}, close=AsyncMock(), accept=AsyncMock())
     serve = AsyncMock()
-    await serve_worker(socket, authenticate={"secret": inference_models.LOCAL_BUB_WORKER_ID}.get, serve=serve)
+    await serve_worker(socket, authenticate={"secret": ask.LOCAL_BUB_WORKER_ID}.get, serve=serve)
     socket.close.assert_awaited_once_with(code=1008)
     assert not socket.accept.called and not serve.called
 
 
 @pytest.mark.parametrize("wrong_token", [False, True])
-async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payload(
+async def test_completed_standalone_ask_heartbeat_skips_renewal_but_dispatches_payload(
     store, wrong_token, server_runtime,
 ):
     # A queued heartbeat can follow its result, even after another slot starts work.
@@ -615,7 +637,7 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
 
     def answer(call):
         task = call.arguments.task.input
-        output = inference_models.InferenceOutput(
+        output = ask.StandaloneAskOutput(
             request_id=task.request_id, request_digest=task.digest, adapter_version="codex/v1",
             text='{"title":"Implement task","branch_slug":"feat/implement-task"}'
                 if task.output_schema is not None else "Answer",
@@ -627,7 +649,7 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
         response.message_id = terminal_id(response.terminal())
         return response
 
-    async with raw_inference_worker(server) as (outgoing, incoming, epoch, serving):
+    async with raw_ask_worker(server) as (outgoing, incoming, epoch, serving):
         async def next_call(model):
             async with asyncio.timeout(3):
                 while True:
@@ -686,13 +708,13 @@ async def test_completed_inference_heartbeat_skips_renewal_but_dispatches_payloa
 
 
 @pytest.mark.parametrize("defect", ["malformed_reply", "rejected_request"])
-async def test_invalid_inference_exchange_fails_its_slot_and_keeps_the_connection(
+async def test_invalid_standalone_ask_exchange_fails_its_slot_and_keeps_the_connection(
     store, defect, server_runtime,
 ):
     # The ExecuteRequest's own reply receiver records the failure; without it a malformed
     # answer or a worker rejection would wait for the provider deadline instead.
     server = server_runtime()
-    async with raw_inference_worker(server) as (outgoing, incoming, epoch, serving):
+    async with raw_ask_worker(server) as (outgoing, incoming, epoch, serving):
         async with asyncio.timeout(3):
             job = store.jobs.enqueue_ask(AskTask(input=request()))
             server.gateway.wake_all()
@@ -701,7 +723,7 @@ async def test_invalid_inference_exchange_fails_its_slot_and_keeps_the_connectio
                 ExecuteRequest,
             ):
                 pass
-        output = inference_models.InferenceOutput(
+        output = ask.StandaloneAskOutput(
             request_id=call.arguments.task.input.request_id, request_digest=call.arguments.task.input.digest,
             text="Answer", adapter_version="codex/v1",
         )
@@ -748,10 +770,10 @@ async def test_slow_coding_dispatch_keeps_inference_live(store, remote_flow, mon
     async def infer(task, **_):
         inferring.set()
         await infer_release.wait()
-        return inference_models.InferenceOutput(request_id=task.request_id, request_digest=task.digest,
+        return ask.StandaloneAskOutput(request_id=task.request_id, request_digest=task.digest,
                                text="Answer during preparation", adapter_version="codex/v1")
 
-    _patch_inference(monkeypatch, worker, infer)
+    _patch_standalone_ask(monkeypatch, worker, infer)
     async with connected(server, worker) as (working, serving):
         await asyncio.wait_for(preparing.wait(), 3)
         coding, = [j for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING]
@@ -811,7 +833,7 @@ async def test_utility_model_settings_apply_to_worker_inference_independently_of
         async def capture_infer(task, *, coding_agent=None, model=None, effort=None):
             seen.append((worker_id, coding_agent, model, effort))
             backend = coding_agent or runtime.coding_agent.backend
-            return inference_models.InferenceOutput(
+            return ask.StandaloneAskOutput(
                 request_id=task.request_id, request_digest=task.digest,
                 text="Utility answer", adapter_version=f"{backend}/v1", model=model,
             )
@@ -868,12 +890,12 @@ async def test_utility_model_settings_apply_to_worker_inference_independently_of
 
 
 @pytest.mark.parametrize("with_flow", [True, False])
-def test_only_current_assignment_can_authorize_inference_once(store, with_flow):
+def test_only_current_assignment_can_authorize_standalone_ask_once(store, with_flow):
     from tests.workspace_fixtures import register_worker
 
     register_worker(store, "worker-a", epoch="epoch")
     assert store.workers.worker_ready(
-        "worker-a", "epoch", inference_models.InferenceCapability(adapter_version="codex/v1"),
+        "worker-a", "epoch", ask.InferenceCapability(adapter_version="codex/v1"),
     )
     flow_id = store.flows.create_flow("owner/repo", 77, 42).id if with_flow else None
     queued = store.jobs.enqueue_ask(AskTask(input=request()), flow_id=flow_id)
@@ -896,7 +918,7 @@ def test_disconnect_before_dispatch_preserves_inference_budget_and_worker_eligib
 
     register_worker(store, "worker-a", epoch="epoch")
     assert store.workers.worker_ready(
-        "worker-a", "epoch", inference_models.InferenceCapability(adapter_version="codex/v1"),
+        "worker-a", "epoch", ask.InferenceCapability(adapter_version="codex/v1"),
     )
     queued = store.jobs.enqueue_ask(AskTask(input=request()))
     claimed = required(JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch", execute=False, blocked_flows=frozenset()))
@@ -907,14 +929,14 @@ def test_disconnect_before_dispatch_preserves_inference_budget_and_worker_eligib
     assert not restored.budget.failures
 
 
-def test_assign_inference_locks_once_and_skips_cancelled_candidate(store, monkeypatch):
+def test_assign_standalone_ask_locks_once_and_skips_cancelled_candidate(store, monkeypatch):
     from app.persistence.database import Database
     from app.persistence.jobs import JobStore
     from tests.workspace_fixtures import register_worker
 
     register_worker(store, "worker-a", epoch="epoch")
     assert store.workers.worker_ready(
-        "worker-a", "epoch", inference_models.InferenceCapability(adapter_version="codex/v1"),
+        "worker-a", "epoch", ask.InferenceCapability(adapter_version="codex/v1"),
     )
     flow = store.flows.create_flow("owner/repo", 77, 42)
     infer = store.jobs.enqueue_ask(AskTask(input=request()), flow_id=flow.id)
@@ -952,7 +974,7 @@ def test_queue_delay_does_not_reduce_execution_timeout(store, monkeypatch, late_
 
     register_worker(store, "worker-a", epoch="epoch")
     assert store.workers.worker_ready(
-        "worker-a", "epoch", inference_models.InferenceCapability(adapter_version="codex/v1"),
+        "worker-a", "epoch", ask.InferenceCapability(adapter_version="codex/v1"),
     )
     job = store.jobs.enqueue_ask(AskTask(input=request()))
     deadline = store.now() + timedelta(seconds=request().timeout_seconds)
@@ -971,4 +993,4 @@ def test_queue_delay_does_not_reduce_execution_timeout(store, monkeypatch, late_
     assert claimed.attempt == 1 and claimed.lease_expires_at == now + store.database.lease_duration
     sent = required(store.assignments.authorize_dispatch(job.id, "worker-a", "late", "epoch"))
     assert sent.attempt == claimed.attempt
-    assert sent.budget.current_task.timeout_seconds == request().timeout_seconds
+    assert AskTask.from_job(sent).invocation_input(sent).timeout_seconds == request().timeout_seconds

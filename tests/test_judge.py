@@ -11,7 +11,7 @@ import pytest
 from pydantic import SecretStr, ValidationError
 
 from app.controler.review.judge import ReviewJudge
-from app.domain.inference_models import InferenceError
+from app.domain.ask import AskError
 from app.domain.models import TriageVerdict
 from app.worker.agents.bub import BubCodingAgent
 from app.worker.agents.cli_process import ProcessResult
@@ -139,7 +139,7 @@ async def test_missing_configuration_never_starts_a_process(monkeypatch, judge_f
 
 async def test_provider_returns_one_sanitized_failure_without_owning_retries(judge_for):
     async with model_endpoint(status=500, output="secret-diagnostic") as (url, calls):
-        with pytest.raises(InferenceError) as caught:
+        with pytest.raises(AskError) as caught:
             await judge_for(model="openai:test", api_key=SecretStr("fake"),
                             api_base=url).triage(context())
     assert caught.value.failure.code == "backend_unavailable"
@@ -211,7 +211,7 @@ async def test_timeout_and_cancellation_kill_and_reap_child(monkeypatch, mode, j
     monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(return_value=child))
     judge = judge_for(timeout=0.01 if mode == "timeout" else 60, model="openai:test", api_key=SecretStr("fake"))
     if mode == "timeout":
-        with pytest.raises(InferenceError) as caught:
+        with pytest.raises(AskError) as caught:
             await judge.triage(context())
         assert caught.value.failure.code == "execution_timeout"
     else:

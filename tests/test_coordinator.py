@@ -402,16 +402,16 @@ async def test_ask_modes_share_inbox_and_release_only_their_own_slot(store, pend
 
     from app.contracts.receipts import decode_result_inbox
     from app.controler.workflow.ask import AskJobs, JobPending
-    from app.domain.inference_models import (
+    from app.domain.ask import (
+        AskFailure,
+        AskMessage,
         InferenceCapability,
-        InferenceFailure,
-        InferenceMessage,
-        InferenceTask,
+        StandaloneAskInput,
     )
 
     _flow, subject, naming = pending_naming
     assert store.workers.worker_ready("worker-a", "epoch", InferenceCapability(adapter_version="test"))
-    model = store.jobs.enqueue_ask(AskTask(input=InferenceTask(messages=[InferenceMessage(role="user", content="Summarize")])))
+    model = store.jobs.enqueue_ask(AskTask(input=StandaloneAskInput(messages=[AskMessage(role="user", content="Summarize")])))
     caller = AskJobs(store.database)
     scheduler = JobSchedulingService(store.database)
     for job, token in ((naming, "workspace"), (model, "model")):
@@ -424,7 +424,7 @@ async def test_ask_modes_share_inbox_and_release_only_their_own_slot(store, pend
     terminals = [
         execution.Failed(job_id=naming.id, assignment_token="workspace", error="cannot prepare"),
         execution.Failed(
-            job_id=model.id, assignment_token="model", error=InferenceFailure(code="invalid_response"),
+            job_id=model.id, assignment_token="model", error=AskFailure(code="invalid_response"),
         ),
     ]
     if not workspace_first:

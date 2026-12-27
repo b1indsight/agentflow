@@ -23,7 +23,7 @@ from app.contracts.protocol.messages import (
     parse_worker_message,
 )
 from app.contracts.validation import parse_worker_input
-from app.domain.inference_models import LOCAL_BUB_WORKER_ID
+from app.domain.ask import LOCAL_BUB_WORKER_ID
 
 
 class WorkerSocket(Transport, Protocol):

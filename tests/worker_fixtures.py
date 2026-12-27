@@ -17,7 +17,7 @@ from app.contracts.validation import parse_worker_input
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.dispatch_queue import Execution
 from app.controler.workers.transport import control_ack, serve_worker
-from app.domain.inference_models import InferenceCapability, InferenceOutput
+from app.domain.ask import InferenceCapability, StandaloneAskInput, StandaloneAskOutput
 from app.domain.models import Job, WorkspaceInventory
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerExecution
@@ -71,17 +71,16 @@ def worker_settings(
 
 def stub_standalone_ask(patch, runtime, answer):
     """Keep workspace preparation on the real runner when stubbing supplied-message calls."""
-    from app.domain.inference_models import InferenceTask
 
     run = runtime.asks.ask
 
     async def dispatch(request, **kwargs):
-        return await (answer if isinstance(request, InferenceTask) else run)(request, **kwargs)
+        return await (answer if isinstance(request, StandaloneAskInput) else run)(request, **kwargs)
 
     patch.setattr(runtime.asks, "ask", dispatch)
 
 
-class StubInference:
+class StubStandaloneAsk:
     """Runtime mixin scripting only the model answer, not dispatch or result handling."""
 
     def __init__(self, text: str = "Stub answer", fn=None):
@@ -90,10 +89,10 @@ class StubInference:
     def inference_capability(self):
         return InferenceCapability(adapter_version="codex/v1")
 
-    async def infer(self, task, *, coding_agent=None, model=None, effort=None):
+    async def ask(self, task, *, coding_agent=None, model=None, effort=None):
         if self._fn is not None:
             return await self._fn(task, coding_agent=coding_agent, model=model, effort=effort)
-        return InferenceOutput(
+        return StandaloneAskOutput(
             request_id=task.request_id, request_digest=task.digest, adapter_version="codex/v1",
             text=self._text,
         )

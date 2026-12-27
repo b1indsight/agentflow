@@ -4,12 +4,12 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from app.domain.context_models import MAX_CONTEXT_BYTES, ReviewContext
-from app.domain.inference_models import (
-    InferenceError,
-    InferenceMessage,
-    InferenceTask,
+from app.domain.ask import (
+    AskError,
+    AskMessage,
+    StandaloneAskInput,
 )
+from app.domain.context_models import MAX_CONTEXT_BYTES, ReviewContext
 from app.domain.json import strict_json
 from app.domain.judge_models import JudgeDecision, JudgeRequest, waiting
 from app.domain.models import TriageVerdict
@@ -32,14 +32,14 @@ confidence must be a finite number in [0,1]. Use the participants' language for 
 
 
 class ReviewJudge:
-    """One batch's interpreter; jobs own execution, retries and failure notices.
+    """Interpret a review batch without applying GitHub effects.
 
-    Recoverable transport/provider failures escape without a semantic WAIT. Permanent
-    failures retain conservative WAIT handling. Neither path applies GitHub effects.
+    A transient error before settlement lets the scanner resume the same Ask.
+    Settled failures yield WAIT without another model call.
     """
 
-    def __init__(self, inference: Ask, *, timeout: float = 60.0) -> None:
-        self.inference, self.timeout = inference, timeout
+    def __init__(self, asks: Ask, *, timeout: float = 60.0) -> None:
+        self.asks, self.timeout = asks, timeout
 
     async def triage(self, context: ReviewContext) -> JudgeDecision:
         request = JudgeRequest(session_id=uuid4().hex, context=context)
@@ -51,17 +51,17 @@ class ReviewJudge:
         try:
             schema = TriageVerdict.model_json_schema()
             del schema["properties"]["answer"]
-            task = InferenceTask(
+            task = StandaloneAskInput(
                 request_id=request.session_id,
-                messages=[InferenceMessage(role="system", content=SYSTEM_PROMPT),
-                          InferenceMessage(role="user", content=evidence)],
+                messages=[AskMessage(role="system", content=SYSTEM_PROMPT),
+                          AskMessage(role="user", content=evidence)],
                 output_schema=schema, timeout_seconds=self.timeout,
             )
         except ValidationError:
             return waiting(request, None, "incomplete-context")
         try:
-            output = await self.inference.ask(task)
-        except InferenceError as error:
+            output = await self.asks.ask(task)
+        except AskError as error:
             if not error.settled and (error.failure.recoverable or error.failure.code == "unavailable"):
                 raise
             return waiting(request, None, error.failure.code,

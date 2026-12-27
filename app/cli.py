@@ -287,7 +287,7 @@ def workers() -> None:
                 typer.echo(
                     f"  {workspace.workspace}\tgeneration={workspace.generation}"
                     f"\trepo={workspace.repository or '-'}"
-                    f"\tjob={workspace.current_job_id or workspace.current_inference_job_id or '-'}"
+                    f"\tjob={workspace.current_job_id or '-'}"
                     f"\tflow={binding.flow_id if binding else '-'}"
                 )
 

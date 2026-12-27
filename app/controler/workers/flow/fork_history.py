@@ -10,11 +10,11 @@ from app.contracts.protocol.tools import CreateFlow, ForkFlow
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.history import PendingTools
 from app.controler.workflow.ask import AskJobs
-from app.domain.inference_models import (
+from app.domain.ask import (
     MAX_INPUT_BYTES,
-    InferenceError,
-    InferenceMessage,
-    InferenceTask,
+    AskError,
+    AskMessage,
+    StandaloneAskInput,
 )
 from app.persistence.database import Database
 
@@ -106,16 +106,16 @@ Return only the task text, without XML markers, tool logs or a progress summary.
 async def summarize(database: Database, history: str) -> CreateFlow:
     """Turn masked evidence into validated input for ordinary Flow creation."""
     try:
-        task = InferenceTask(messages=[
-            InferenceMessage(role="system", content=_SUMMARIZE),
-            InferenceMessage(role="user", content=history),
+        task = StandaloneAskInput(messages=[
+            AskMessage(role="system", content=_SUMMARIZE),
+            AskMessage(role="user", content=history),
         ], max_output_bytes=32768)
     except ValidationError as exc:
         raise ConversationFailure("history_limit") from exc
     try:
         output = await AskJobs(database).ask(task, wait=True)
         return CreateFlow(task_content=output.text)
-    except InferenceError as exc:
+    except AskError as exc:
         raise ForkRejected(exc.failure.code) from exc
     except ValidationError as exc:
         raise ForkRejected("invalid_fork_requirements") from exc

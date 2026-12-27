@@ -27,10 +27,10 @@ from app.contracts.protocol.execution import (
     WorkspaceInitTask,
 )
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
-from app.domain.inference_models import (
+from app.domain.ask import (
+    AskError,
+    AskFailure,
     InferenceCapability,
-    InferenceError,
-    InferenceFailure,
 )
 from app.domain.models import CODING_BACKENDS, CodingBackend, PushCapability
 from app.worker.agents.agy import AgyAgent
@@ -507,11 +507,11 @@ class WorkerRuntime:
         else:
             allowed = self.registered_allowed_agents or ()
             if coding_agent not in allowed:
-                raise InferenceError(InferenceFailure(code="configuration"), backend=f"{coding_agent}/v1")
+                raise AskError(AskFailure(code="configuration"), backend=f"{coding_agent}/v1")
             agent = self._agents[coding_agent]
         adapter_version = agent.adapter_version
         if self.inference_capability() is None or agent.trusted_host is False:
-            raise InferenceError(InferenceFailure(code="configuration"), backend=adapter_version)
+            raise AskError(AskFailure(code="configuration"), backend=adapter_version)
         validate_worker_environment(self.settings)  # Library callers need not have entered run().
         cwd = (self.workspaces.inference_path if self.settings.execute else
                Path(cleanup.enter_context(TemporaryDirectory(prefix="agentflow-infer-"))))

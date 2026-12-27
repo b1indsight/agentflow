@@ -605,7 +605,7 @@ def test_current_receipts_round_trip_through_tool_and_terminal_messages(receipt)
 
 def test_legacy_codex_app_server_wire_messages_normalize_to_codex() -> None:
     from app.contracts.protocol.common import message_header
-    from app.domain.inference_models import InferenceMessage, InferenceTask
+    from app.domain.ask import AskMessage, StandaloneAskInput
 
     reg = messages.parse_worker_message(json.dumps({
         **message_header(None), "control": "register", "payload": [],
@@ -627,7 +627,7 @@ def test_legacy_codex_app_server_wire_messages_normalize_to_codex() -> None:
         "input": {"issue_number": None, "task_content": "task"}, "coding_agent": "codex-app-server",
     })
     assert ask.coding_agent == "codex"
-    task = InferenceTask(messages=[InferenceMessage(role="user", content="hi")])
+    task = StandaloneAskInput(messages=[AskMessage(role="user", content="hi")])
     infer = execution.ExecuteRequest.model_validate({
         **call_header(task.request_id), "method": "worker.execute", "arguments": {"job_id": 3, "assignment_token": "tok",
         "task": {"kind": "ask", "coding_agent": "codex-app-server", "input": task.model_dump(mode="json")}},

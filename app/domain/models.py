@@ -25,6 +25,11 @@ from pydantic import (
 from pydantic_core import PydanticUseDefault
 
 from app.domain import utcnow
+from app.domain.ask import (
+    ExecutionBudget,
+    FailureCode,
+    InferenceCapability,
+)
 from app.domain.attempts import (  # noqa: F401 -- public model imports
     CODING_BACKENDS,
     Attempt,
@@ -35,11 +40,6 @@ from app.domain.attempts import (  # noqa: F401 -- public model imports
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.identity import IdentityRef
-from app.domain.inference_models import (
-    ExecutionBudget,
-    FailureCode,
-    InferenceCapability,
-)
 from app.domain.jobs import CodingPurpose, JobKind, JobState
 from app.github.apps import PushCapability
 
@@ -368,8 +368,6 @@ class WorkerRecord(BaseModel):
     allowed_coding_agents: list[CodingBackend] | None = None
     default_coding_agent: CodingBackend | None = None
     inference: InferenceCapability | None = None
-    current_inference_job_id: int | None = None
-    last_inference_assigned_at: datetime | None = None
     connection_epoch: str | None = None
     current_job_id: int | None = None
     first_connected_at: datetime

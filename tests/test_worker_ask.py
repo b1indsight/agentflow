@@ -8,8 +8,7 @@ import pytest
 
 from app.contracts.protocol.ask import WorkspaceAskInput, WorkspaceAskOutput
 from app.contracts.protocol.execution import PreparationInput, PreparationOutput
-from app.domain.ask import AskMessage
-from app.domain.inference_models import InferenceTask
+from app.domain.ask import AskMessage, StandaloneAskInput
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.execution.ask import AskRunner
 from app.worker.execution.preparation import apply_preparation, preparation_request
@@ -54,7 +53,7 @@ async def test_workspace_ask_keeps_schema_outside_checkout_and_cleans_up(tmp_pat
 
 
 async def test_single_message_inference_keeps_role_and_has_no_workspace_context(tmp_path):
-    request = InferenceTask(messages=[AskMessage(role="user", content="Summarize")])
+    request = StandaloneAskInput(messages=[AskMessage(role="user", content="Summarize")])
     agent = AsyncMock()
     agent.adapter_version = "test/v1"
     agent.start.return_value = CodingExecutionResult(None, "answer", 0)

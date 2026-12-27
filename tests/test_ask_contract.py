@@ -10,11 +10,11 @@ from pydantic import ValidationError
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopArguments
 from app.contracts.receipts import StoredInferenceResult, decode_result_inbox
-from app.domain.inference_models import (
-    InferenceFailure,
-    InferenceMessage,
-    InferenceOutput,
-    InferenceTask,
+from app.domain.ask import (
+    AskFailure,
+    AskMessage,
+    StandaloneAskInput,
+    StandaloneAskOutput,
 )
 from app.domain.models import Job
 from app.persistence.jobs import JobStore
@@ -32,6 +32,10 @@ def test_ask_has_one_claim_and_execution_contract():
     assert JobStore.enqueue_ask.__annotations__["task"] in (execution.AskTask, "AskTask")
     retired = {
         "InferenceJob",
+        "InferenceTask",
+        "InferenceOutput",
+        "InferenceFailure",
+        "InferenceError",
         "StandaloneArguments",
         "StandaloneResult",
         "_ModelRun",
@@ -56,8 +60,8 @@ def test_ask_has_one_claim_and_execution_contract():
 
 @pytest.mark.parametrize("succeeded", [True, False])
 def test_v71_read_checks_digest_and_invocation_before_conversion(succeeded):
-    task = InferenceTask(messages=[InferenceMessage(role="user", content="test")])
-    output = InferenceOutput(
+    task = StandaloneAskInput(messages=[AskMessage(role="user", content="test")])
+    output = StandaloneAskOutput(
         request_id=task.request_id, request_digest=task.digest, text="ok", adapter_version="test"
     )
     raw = {
@@ -68,7 +72,7 @@ def test_v71_read_checks_digest_and_invocation_before_conversion(succeeded):
         "assignment_token": "claim",
         "reply_to": task.request_id,
         "output": output.model_dump(mode="json") if succeeded else None,
-        "failure": None if succeeded else InferenceFailure(code="cancelled").model_dump(mode="json"),
+        "failure": None if succeeded else AskFailure(code="cancelled").model_dump(mode="json"),
     }
     data = raw.copy()
     digest = hashlib.sha256(StoredInferenceResult.model_validate(data).model_dump_json().encode()).hexdigest()
@@ -102,7 +106,7 @@ def test_v71_read_checks_digest_and_invocation_before_conversion(succeeded):
 
 def test_connection_local_claim_cannot_acquire_or_persist_workspace_authority(tmp_path):
     task = execution.AskTask(
-        input=InferenceTask(messages=[InferenceMessage(role="user", content="test")])
+        input=StandaloneAskInput(messages=[AskMessage(role="user", content="test")])
     )
     args = execution.AssignmentArguments(job_id=7, assignment_token="claim", task=task)
     with pytest.raises(ValidationError):

@@ -12,7 +12,7 @@ from email.utils import parsedate_to_datetime
 
 from loguru import logger
 
-from app.domain.inference_models import MAX_INPUT_BYTES, InferenceFailure
+from app.domain.ask import MAX_INPUT_BYTES, AskFailure
 from app.domain.json import strict_json
 from app.worker.agents.bub import Completion
 
@@ -25,22 +25,22 @@ with contextlib.redirect_stdout(sys.stderr):
     from bub.builtin.settings import AgentSettings
 
 
-def classify(error: Exception) -> InferenceFailure:
+def classify(error: Exception) -> AskFailure:
     """Use typed SDK facts, never stderr or exception-message pattern matching."""
     if isinstance(error, (openai.APITimeoutError, anthropic.APITimeoutError)):
-        return InferenceFailure(code="execution_timeout")
+        return AskFailure(code="execution_timeout")
     if isinstance(error, (openai.APIConnectionError, anthropic.APIConnectionError)):
-        return InferenceFailure(code="backend_unavailable")
+        return AskFailure(code="backend_unavailable")
     if isinstance(error, (MissingApiKeyError, UnsupportedProviderError)):
-        return InferenceFailure(code="configuration")
+        return AskFailure(code="configuration")
     if isinstance(error, (openai.APIStatusError, anthropic.APIStatusError)):
         if error.status_code in {401, 403}:
-            return InferenceFailure(code="authentication")
+            return AskFailure(code="authentication")
         body = error.body
         detail = body.get("error", body) if isinstance(body, dict) else None
         code = detail.get("code") or detail.get("type") if isinstance(detail, dict) else None
         if code in ("insufficient_quota", "billing_hard_limit_reached", "credit_balance_too_low"):
-            return InferenceFailure(code="configuration")
+            return AskFailure(code="configuration")
         # An opaque 429 could be permanent quota exhaustion. Only known transient
         # provider codes justify another paid attempt.
         limited = error.status_code == 429 and code in ("rate_limit_exceeded", "rate_limit_error")
@@ -57,12 +57,12 @@ def classify(error: Exception) -> InferenceFailure:
                         pass
                 if delay is not None:
                     delay = max(0, delay) if math.isfinite(delay) else None
-            return InferenceFailure(code="rate_limited" if limited else "backend_unavailable",
+            return AskFailure(code="rate_limited" if limited else "backend_unavailable",
                                     retry_after_seconds=delay)
-    return InferenceFailure(code="backend_error")
+    return AskFailure(code="backend_error")
 
 
-async def run(task: Completion) -> str | InferenceFailure:
+async def run(task: Completion) -> str | AskFailure:
     """Complete arbitrary messages once; callers own domain schemas and semantic actions."""
     class ExplicitSettings(AgentSettings):
         @classmethod
@@ -90,26 +90,26 @@ async def run(task: Completion) -> str | InferenceFailure:
             finished = False
             async for chunk in response:
                 if len(chunk.choices) > 1:
-                    return InferenceFailure(code="invalid_response")
+                    return AskFailure(code="invalid_response")
                 for choice in chunk.choices:
                     if choice.delta.tool_calls or choice.index != 0:
-                        return InferenceFailure(code="invalid_response")
+                        return AskFailure(code="invalid_response")
                     if choice.finish_reason is not None:
                         if choice.finish_reason != "stop":
-                            return InferenceFailure(code="invalid_response")
+                            return AskFailure(code="invalid_response")
                         finished = True
                     raw += choice.delta.content or ""
                     if len(raw.encode()) > task.max_output_bytes:
-                        return InferenceFailure(code="output_limit")
+                        return AskFailure(code="output_limit")
             if not finished:
-                return InferenceFailure(code="invalid_response")
+                return AskFailure(code="invalid_response")
         else:
             if (len(response.choices) != 1 or response.choices[0].message.tool_calls
                     or response.choices[0].finish_reason != "stop"):
-                return InferenceFailure(code="invalid_response")
+                return AskFailure(code="invalid_response")
             raw = response.choices[0].message.content or ""
             if len(raw.encode()) > task.max_output_bytes:
-                return InferenceFailure(code="output_limit")
+                return AskFailure(code="output_limit")
     except Exception as error:  # noqa: BLE001 — sanitized process boundary, never serialize errors.
         return classify(error)
     return raw

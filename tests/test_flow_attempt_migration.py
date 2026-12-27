@@ -94,6 +94,30 @@ def legacy(postgresql_url):
     return postgresql_url
 
 
+def test_cutover_checks_legacy_default_slot_before_merging_assignments(legacy):
+    with psycopg.connect(legacy) as c:
+        c.execute("""
+            ALTER TABLE workers DROP CONSTRAINT workers_current_job_id_fkey,
+              ADD current_inference_job_id bigint REFERENCES jobs(id),
+              ADD last_inference_assigned_at timestamptz;
+            ALTER TABLE review_batches RENAME COLUMN ask_job_id TO inference_job_id;
+            ALTER TABLE workers DISABLE TRIGGER console_worker_changed;
+            INSERT INTO workers(worker_id,workspace,protocol_version,status,first_connected_at,
+                last_connected_at,last_seen_at,current_inference_job_id,last_assigned_at,last_inference_assigned_at)
+              VALUES ('w',repeat('a',32),71,'offline',now(),now(),now(),11,'2026-01-02','2026-01-01');
+        """)
+    report = migrate(legacy, apply=True)
+    assert not report["applied"] and any("worker slot w:" in item for item in report["conflicts"])
+    with psycopg.connect(legacy) as c:
+        c.execute("UPDATE workers SET current_inference_job_id=NULL")
+        c.execute("ALTER TABLE workers ENABLE TRIGGER console_worker_changed")
+    assert migrate(legacy, apply=True)["applied"]
+    assert migrate(legacy)["status"] == "current"
+    with psycopg.connect(legacy) as c:
+        assert c.execute("SELECT current_job_id,last_assigned_at='2026-01-01' FROM workers").fetchone() == (None, True)
+        c.execute("SELECT ask_job_id FROM review_batches")
+
+
 def test_upgrade_preserves_archived_history(legacy):
     with closing(Database(legacy)) as db, pytest.raises(ValueError, match="offline"):
         db.init_db()

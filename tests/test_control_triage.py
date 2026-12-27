@@ -7,13 +7,13 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from starlette.testclient import TestClient
 
-from app.contracts.protocol.execution import AskResult, ExecutionStopped, Failed, Succeeded
+from app.contracts.protocol.execution import AskResult, AskTask, ExecutionStopped, Failed, Succeeded
 from app.controler.http.api import create_app
 from app.controler.review.judge import ReviewJudge
 from app.controler.workflow.ask import AskJobs, JobPending
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain import models
-from app.domain.inference_models import InferenceCapability, InferenceFailure, InferenceOutput
+from app.domain.ask import AskFailure, InferenceCapability, StandaloneAskOutput
 from app.domain.models import JobKind, JobState, TriageVerdict, Verdict
 from app.domain.review_models import BatchState, FeedbackUpdate
 from app.github.webhooks import normalize_webhook
@@ -119,18 +119,17 @@ async def test_slow_judge_keeps_settle_available_without_a_second_execution(tria
     assert judge.triage.await_count == 1
 
 
-async def finish_inference(store, subject, reply: str | InferenceFailure):
+async def finish_inference(store, subject, reply: str | AskFailure):
     job = JobSchedulingService(store.database).assign_job("plain", "token", "epoch", execute=False, blocked_flows=frozenset())
-    assert job and job.assignment_token and job.budget and job.budget.current_task
+    assert job and job.assignment_token and job.budget
     authorized = store.assignments.authorize_dispatch(job.id, "plain", "token", "epoch")
     assert authorized and authorized.budget
     assert store.assignments.start_assignment(job.id, job.attempt_id, "plain", "token", "epoch")
-    task = authorized.budget.current_task
-    assert task is not None
+    task = AskTask.from_job(authorized).invocation_input(authorized)
     response = (Failed(job_id=job.id, assignment_token=job.assignment_token, error=reply)
-                if isinstance(reply, InferenceFailure) else Succeeded(
+                if isinstance(reply, AskFailure) else Succeeded(
             job_id=job.id, assignment_token=job.assignment_token,
-            result=AskResult(output=InferenceOutput(request_id=task.request_id, request_digest=task.digest,
+            result=AskResult(output=StandaloneAskOutput(request_id=task.request_id, request_digest=task.digest,
             text=reply, adapter_version="codex/v1"))))
     assert store.assignments.record_assignment_result(
         job.id, "plain", job.assignment_token, "epoch", response,
@@ -191,7 +190,7 @@ async def test_exhausted_inference_recovers_notice_without_a_second_attempt(
     register_worker(store, "plain", epoch="epoch")
     store.workers.worker_ready("plain", "epoch", InferenceCapability(adapter_version="codex/v1"))
     await runtime._run_triage()
-    timeout = InferenceFailure(code="execution_timeout")
+    timeout = AskFailure(code="execution_timeout")
 
     # A crash after the last receipt must recover that receipt, not call the provider again.
     with monkeypatch.context() as patch:

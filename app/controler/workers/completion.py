@@ -122,7 +122,7 @@ class WorkerCompletion:
         return job
 
     async def receive_result(self, item: ExecuteResult) -> bool:
-        """Persist before applying effects. Only inference ends without an acceptance handshake."""
+        """Persist before applying effects. Only journaled results need an acceptance handshake."""
         owner = self.result_owner(item)
         if not item.requires_ack and owner is None:
             return False
@@ -136,7 +136,7 @@ class WorkerCompletion:
         )
         if receipt in {"conflict", "rejected"}:
             if not item.requires_ack:
-                return False  # A stale inference reply cannot release the current slot.
+                return False  # A stale reply cannot release the default slot.
             raise ProtocolViolation("result conflicts with persisted assignment facts")
         if item.requires_ack:
             self.recovery.update(RecoveryUpdate(self.epoch, job.id, item.assignment_token, "result_received"))
@@ -151,7 +151,7 @@ class WorkerCompletion:
             except ResultPending:
                 if item.requires_ack:
                     raise
-                # The recovery sweep retries the persisted inference result.
+                # Recovery retries application of the persisted result.
         if not item.requires_ack:
             assert owner is not None
             self.release_execution(owner)

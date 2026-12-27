@@ -68,7 +68,7 @@ worker 交回结构化结果后，control 仍会核验交付、保存摘要及�
 
 对普通讨论，[上下文构建器](../../app/controler/review/context.py)把已选反馈、PR 标题与正文、来源和目标提交放入快照。只有 inline 反馈会补读关联线程，沿用评论自带的文件路径和 diff 片段；不会把整个仓库 diff、原 Issue 或其他线程全部送给 Judge。每组最多 60 项、每项最多 4,000 字符、快照最多 96,000 个 JSON 字节。相关证据不完整时可停在 `wait`；没有代码片段不妨碍 worker 查仓库回答问题。[上下文边界测试](../../tests/test_review_context.py)
 
-[Judge](../../app/controler/review/judge.py)通过无工作区的 `ASK` Job 判断下一步，不占用 Flow 的编码会话。批次保存上下文及其摘要、推理任务关联和决定；重启可接着取结果。如果尚未执行时发现 PR 的 head/base 已变化，control 丢弃不再适用的上下文和决定，重新观察。下发的 `CodingTask` 则绑定原 worker、仓库、attempt 和会话；worker 必须交回这些身份对应的结果。[推理持久化](../../app/persistence/jobs.py) · [任务准备](../../app/controler/workflow/revisions.py)
+[Judge](../../app/controler/review/judge.py)通过无工作区的 `ASK` Job 判断下一步，不占用 Flow 的编码会话。批次保存上下文及其摘要、关联的 `ask_job_id` 和决定，重启后可接着取结果。如果尚未执行时发现 PR 的 head/base 已变化，control 丢弃不再适用的上下文和决定，重新观察。下发的 `CodingTask` 则绑定原 worker、仓库、attempt 和会话；worker 必须交回这些身份对应的结果。[Ask 持久化](../../app/persistence/jobs.py) · [任务准备](../../app/controler/workflow/revisions.py)
 
 Judge 交回的结构化判定 [`TriageVerdict`](../../app/domain/models.py) 包含 `verdict`、`confidence`、`reason` 和 `instruction`。在完整证据上，先处理已同意的修改，再处理可独立回答的问题，都无法处理时才等待；整批无关则忽略。`answer` 和 `revise` 需要非空任务指令，`wait`、`ignore` 不得带指令。Judge 不写最终答案。
 
@@ -91,7 +91,7 @@ Judge 交回的结构化判定 [`TriageVerdict`](../../app/domain/models.py) 包
 | `wait` 或低置信度 `revise` | 保存判定原因，不消费反馈版本；新反馈到来时接续。 |
 | `ignore` | 消费这一批的精确版本，不写 GitHub，也不消费同一评论后来的编辑。 |
 
-证据不全或推理 Job 失败时，Judge 记录等待决定。后续扫描复用相同评审上下文的结算结果，避免重复调用模型。数据库暂时不可用时，扫描可稍后继续读取。Control 不会把这类运行故障当成答案发给审查者。
+证据不全或独立 Ask 失败时，Judge 记录等待决定。后续扫描复用相同评审上下文的结算结果，避免重复调用模型。数据库暂时不可用时，扫描可稍后继续读取。Control 不会把这类运行故障当成答案发给审查者。
 
 谁把「请改成可配置」变成编码任务？[JobCoordinator.triage](../../app/controler/workflow/coordinator.py#L89) 委托给[评审流程](../../app/controler/review/triage.py)，后者 先在 Flow 锁内确认批次仍有效并冻结上下文，再在锁外调用 [ReviewJudge.triage(context)](../../app/controler/review/judge.py)。返回的 `JudgeDecision` 带上下文摘要，只能用于这份快照。若判为 `revise` 且达到阈值，协调器先复读 PR，再次加锁确认批次和基线：基线已变就撤销旧上下文；仍匹配才在**同一事务**记录决定、创建含 `batch_id` 和指令的 CODING Job，并把批次关联到它。推理尚未返回时，[运行时](../../app/controler/runtime.py)先处理其他批次，下轮继续查询。
 
@@ -161,7 +161,7 @@ Control 把核验事实、待发布的说明和处理依据冻结成 `ResultPlan
 | `AGENTFLOW_WORKER_SWEEP_INTERVAL` | 5 秒。周期扫描已持久化的截止时间，到点不代表模型已开工。 |
 | `AGENTFLOW_CONFIDENCE_THRESHOLD` | 0.6。用于 Judge 判 `revise`。 |
 | `AGENTFLOW_MAX_REVISION_CYCLES` | 500。每个 Attempt 单独计数。只有延续已有 PR 的作业才计入。答疑与改代码共用额度，重试作业首次[确认启动](../../app/persistence/assignments.py#L411)时再计一次。 |
-| `AGENTFLOW_JUDGE_MODEL` / `AGENTFLOW_JUDGE_API_KEY` / `AGENTFLOW_JUDGE_API_BASE` | 默认不配置；模型、凭据和可选的 API 地址供 control 托管的 bub 推理 worker 使用。没有合适的 bub 时，可由具备推理能力的普通 worker 在独立会话处理。[推理调度](../../app/domain/inference_policy.py) |
+| `AGENTFLOW_JUDGE_MODEL` / `AGENTFLOW_JUDGE_API_KEY` / `AGENTFLOW_JUDGE_API_BASE` | 默认不配置；模型、凭据和可选的 API 地址供 control 托管的 bub 推理 worker 使用。没有合适的 bub 时，可由具备推理能力的普通 worker 在独立会话处理。[调度策略](../../app/domain/job_policy.py) |
 | `AGENTFLOW_JUDGE_TIMEOUT_SECONDS` | 60 秒。一次模型调用的执行超时，排队时间另计。 |
 | `AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS` / `AGENTFLOW_AMP_RUN_TIMEOUT_SECONDS` | 均为 1,200 秒。编码进程连续无新 stdout/stderr 输出的空闲时限；有进度输出的长任务可超过该时长。 |
 

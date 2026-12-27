@@ -54,7 +54,7 @@ class ReviewBatch(BaseModel):
     state: BatchState
     trigger: Literal["discussion", "strong"]
     job_id: int | None
-    inference_job_id: int | None = None
+    ask_job_id: int | None = None
     feedback: list[ReviewFeedback]
     created_at: datetime
     context: ReviewContext | None = None

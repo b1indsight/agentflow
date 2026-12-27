@@ -1,11 +1,11 @@
-"""Orchestrate polling and locked rechecks for the execution and inference lanes."""
+"""Match queued jobs to workspace and default slots under lock."""
 
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 
-from app.contracts.protocol.execution import AskTask, execution_call_id
-from app.domain.inference_models import InferenceTask
-from app.domain.inference_policy import (
+from app.contracts.protocol.execution import AskTask
+from app.domain.ask import StandaloneAskInput
+from app.domain.job_policy import (
     capability_rank,
     resolve_inference_backend,
 )
@@ -64,7 +64,7 @@ class JobSchedulingService:
                     continue
                 flow, job, row = locked
                 selected = self._place(
-                    tx, job, flow, row, workers, worker_id, connection_epoch, token, blocked_flows or frozenset(),
+                    tx, job, flow, row, workers, worker_id, connection_epoch, blocked_flows or frozenset(),
                 )
                 if selected is None:
                     continue
@@ -76,7 +76,7 @@ class JobSchedulingService:
     @staticmethod
     def _place(
         tx: Database, job: Job, flow: Flow | None, row: WorkspaceCandidate | None,
-        available: list[WorkerRecord], worker_id: str, connection_epoch: str, token: str,
+        available: list[WorkerRecord], worker_id: str, connection_epoch: str,
         blocked_flows: AbstractSet[tuple[str, str, int]],
     ) -> Placement | None:
         """Recheck the locked candidate and return its concrete slot and frozen inputs."""
@@ -96,8 +96,8 @@ class JobSchedulingService:
         attempts = AttemptStore(tx)
         call = required(job.budget)
         task = AskTask.from_job(job)
-        assert isinstance(task.input, InferenceTask)
-        attempt = task.input.model_copy(update={"request_id": execution_call_id(job.id, token)})
+        assert isinstance(task.input, StandaloneAskInput)
+        request = task.input
         source_attempt = (
             attempts.get_attempt(job.attempt_id) if job.attempt_id is not None else None
         )
@@ -112,7 +112,7 @@ class JobSchedulingService:
             ]
         )
         chosen = select_slot(
-            (w, capability_rank(attempt, w, preferred_agent=flow_agent)) for w in candidates
+            (w, capability_rank(request, w, preferred_agent=flow_agent)) for w in candidates
         )
         if chosen is not None and chosen.worker_id == worker_id:
             assert chosen.inference is not None
@@ -126,7 +126,7 @@ class JobSchedulingService:
             )
             prepared = call.model_copy(
                 update={
-                    "current_task": attempt,
+                    "current_task": None,
                     "assignment_epoch": connection_epoch,
                     "coding_agent": agent,
                     "backend": backend,

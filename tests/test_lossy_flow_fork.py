@@ -27,7 +27,7 @@ from tests.test_coordinator import claim_coding
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_vcs import _git
-from tests.worker_fixtures import StubInference, call_mcp, stub_standalone_ask
+from tests.worker_fixtures import StubStandaloneAsk, call_mcp, stub_standalone_ask
 from tests.workspace_fixtures import register_worker
 
 
@@ -52,7 +52,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
 
     monkeypatch.setattr(agent, "start", expose)
     requirements = "Export UTF-8 CSV with column headers."
-    stub_standalone_ask(monkeypatch, worker, StubInference(text=requirements).infer)
+    stub_standalone_ask(monkeypatch, worker, StubStandaloneAsk(text=requirements).ask)
     transcript = rollout(tmp_path / "codex", [
         message("user", "Export CSV and JSON."),
         {"type": "response_item", "payload": {"type": "function_call", "call_id": "c1",
@@ -182,7 +182,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
 
         async def fill_during_summary(task, **kwargs):
             store.flows.set_quota(2)
-            return await StubInference(text=requirements).infer(task, **kwargs)
+            return await StubStandaloneAsk(text=requirements).ask(task, **kwargs)
 
         with monkeypatch.context() as patch:
             stub_standalone_ask(patch, worker, fill_during_summary)
@@ -202,7 +202,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         assert len(store.database.all("SELECT id FROM flows")) == 2
 
         # Summary failures reach the original call and never create a Flow.
-        stub_standalone_ask(monkeypatch, worker, StubInference(text=" ").infer)
+        stub_standalone_ask(monkeypatch, worker, StubStandaloneAsk(text=" ").ask)
         await asyncio.wait_for(fork(error="invalid_response"), 10)
         assert len(store.database.all("SELECT id FROM flows")) == 2
 
@@ -213,7 +213,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
         # Losing the source while this call awaits the summary must prevent creation.
         async def archive_source(task, **kwargs):
             service.cancel(source)
-            return await StubInference(text=requirements).infer(task, **kwargs)
+            return await StubStandaloneAsk(text=requirements).ask(task, **kwargs)
 
         stub_standalone_ask(monkeypatch, worker, archive_source)
         await asyncio.wait_for(fork(through="UTF-8 CSV", error="fork_source_unavailable"), 10)

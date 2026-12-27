@@ -30,7 +30,7 @@ from app.contracts.protocol.execution import (
     Succeeded,
     matches_terminal_digest,
 )
-from app.domain.inference_models import InferenceFailure, InferenceOutput
+from app.domain.ask import AskFailure, StandaloneAskOutput
 
 _JSON = TypeAdapter(dict[str, JsonValue])
 _INTEGER = TypeAdapter(StrictInt)
@@ -92,8 +92,8 @@ class StoredInferenceResult(ToolResult):
     method: Literal["worker.infer"]
     job_id: int = Field(strict=True, gt=0)
     assignment_token: str = Field(strict=True, min_length=1)
-    output: InferenceOutput | None = None
-    failure: InferenceFailure | None = None
+    output: StandaloneAskOutput | None = None
+    failure: AskFailure | None = None
 
 
 class ResultInbox(ProtocolModel):

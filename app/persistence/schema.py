@@ -154,7 +154,7 @@ CREATE TABLE IF NOT EXISTS workers (
   status TEXT NOT NULL,
   connection_epoch TEXT,
   draining BOOLEAN NOT NULL DEFAULT FALSE,
-  current_job_id BIGINT,
+  current_job_id BIGINT REFERENCES jobs(id),
   first_connected_at TIMESTAMPTZ NOT NULL,
   last_connected_at TIMESTAMPTZ NOT NULL,
   last_seen_at TIMESTAMPTZ NOT NULL,
@@ -164,8 +164,6 @@ CREATE TABLE IF NOT EXISTS workers (
   coding_agent TEXT CHECK (coding_agent IN ('codex','amp','agy')),
   execute BOOLEAN NOT NULL DEFAULT TRUE,
   inference JSONB,
-  current_inference_job_id BIGINT REFERENCES jobs(id),
-  last_inference_assigned_at TIMESTAMPTZ,
   PRIMARY KEY(worker_id,workspace)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_workers_default ON workers(worker_id) WHERE repository IS NULL;
@@ -315,7 +313,7 @@ CREATE TABLE IF NOT EXISTS review_batches (
   context JSONB,
   decision JSONB,
   threads JSONB,
-  inference_job_id BIGINT REFERENCES jobs(id)
+  ask_job_id BIGINT REFERENCES jobs(id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_review_active_batch ON review_batches(flow_id)
   WHERE state IN ('ready','processing');
@@ -587,6 +585,25 @@ CREATE TABLE IF NOT EXISTS task_schedules (
     name text PRIMARY KEY,
     next_run_at timestamptz NOT NULL
 );
+"""
+
+# The default row used to carry both the worker's last workspace assignment
+# and its own Ask timestamp. Only the latter belongs to the default slot.
+WORKER_SLOT_UPGRADE = """
+DO $$
+BEGIN
+    IF EXISTS (SELECT FROM workers WHERE
+        (repository IS NOT NULL AND current_inference_job_id IS NOT NULL)
+        OR (repository IS NULL AND current_job_id IS NOT NULL
+            AND current_job_id IS DISTINCT FROM current_inference_job_id)) THEN
+        RAISE EXCEPTION 'conflicting worker slot assignments; inspect offline';
+    END IF;
+END $$;
+UPDATE workers SET current_job_id=current_inference_job_id,
+    last_assigned_at=last_inference_assigned_at WHERE repository IS NULL;
+ALTER TABLE workers DROP COLUMN current_inference_job_id,
+    DROP COLUMN last_inference_assigned_at,
+    ADD FOREIGN KEY (current_job_id) REFERENCES jobs(id);
 """
 
 # Migrate v71 inference rows once, discarding the retired deadline and retry policy.

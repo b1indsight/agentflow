@@ -8,11 +8,11 @@ from tempfile import TemporaryDirectory
 
 from pydantic import BaseModel, Field, JsonValue, SecretStr
 
-from app.domain.inference_models import (
+from app.domain.ask import (
     MAX_INPUT_BYTES,
     MAX_OUTPUT_BYTES,
-    InferenceFailure,
-    InferenceMessage,
+    AskFailure,
+    AskMessage,
 )
 from app.domain.json import strict_json
 from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
@@ -23,7 +23,7 @@ from app.worker.agents.cli_process import run_cli_process
 class Completion(BaseModel, extra="forbid"):
     """Private child input. Job identity and deadlines belong to the parent worker."""
 
-    messages: list[InferenceMessage] = Field(min_length=1, max_length=64)
+    messages: list[AskMessage] = Field(min_length=1, max_length=64)
     output_schema: dict[str, JsonValue] | None
     max_output_bytes: int = Field(ge=0, le=MAX_OUTPUT_BYTES)
 
@@ -46,16 +46,16 @@ class BubCodingAgent(CodingAgent):
         return bool(self.model or (self.api_key and self.api_key.get_secret_value().strip())
                     or (self.api_base and self.api_base.strip()))
 
-    def configuration_failure(self) -> InferenceFailure | None:
+    def configuration_failure(self) -> AskFailure | None:
         parts = self.model.split(":", 1)
         if (len(parts) != 2 or not all(part.strip() for part in parts)
                 or not self.api_key or not self.api_key.get_secret_value().strip()):
-            return InferenceFailure(code="configuration")
+            return AskFailure(code="configuration")
         try:
             if version("bub") != "0.4.1":
-                return InferenceFailure(code="configuration")
+                return AskFailure(code="configuration")
         except PackageNotFoundError:
-            return InferenceFailure(code="configuration")
+            return AskFailure(code="configuration")
         return None
 
     async def _run(
@@ -102,7 +102,7 @@ class BubCodingAgent(CodingAgent):
             data = strict_json(process.stdout)
             if isinstance(data, str) and data.strip():
                 return CodingExecutionResult(None, data, 0, model=self.model)
-            failure = InferenceFailure.model_validate(data)
+            failure = AskFailure.model_validate(data)
             return CodingExecutionResult(None, "", 1, failure_kind=failure.code,
                                          retry_after_seconds=failure.retry_after_seconds)
         except ValueError:

@@ -1,16 +1,16 @@
-"""Pure inference-call decisions over locked facts; stores own locking, fencing and writes."""
+"""Job settlement, standalone Ask cancellation and worker selection over locked facts."""
 
 from collections.abc import Sequence
 from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict
 
-from app.domain.inference_models import (
+from app.domain.ask import (
     LOCAL_BUB_WORKER_ID,
+    AskFailure,
     ExecutionBudget,
-    InferenceFailure,
     InferenceSummary,
-    InferenceTask,
+    StandaloneAskInput,
 )
 from app.domain.models import CodingBackend, Flow, Job, JobKind, JobState, WorkerRecord
 from app.domain.review_models import ReviewBatch
@@ -24,12 +24,12 @@ class JobSettlement(BaseModel):
     state: JobState
     budget: ExecutionBudget | None
     last_error: str | None = None
-    failure: InferenceFailure | None
+    failure: AskFailure | None
 
 
-def decide_inference_cancellation(
+def decide_ask_cancellation(
     job: Job, *, flow: Flow | None, batch: ReviewBatch | None, batch_current: bool, now: datetime,
-) -> InferenceFailure | None:
+) -> AskFailure | None:
     """Only source currentness and the assignment lease can retire an active call.
 
     ``flow`` is the row of ``job.flow_id`` and ``batch`` the row of the call's batch, each
@@ -45,22 +45,22 @@ def decide_inference_cancellation(
         or not flow.accepts(JobKind.ASK)
         or flow.current_attempt_id != call.source_attempt_id
     ):
-        return InferenceFailure(code="cancelled")
+        return AskFailure(code="cancelled")
     if call.batch_id is not None:
         assert batch is not None
-        if (batch.inference_job_id != job.id or not batch_current or batch.decision is not None
+        if (batch.ask_job_id != job.id or not batch_current or batch.decision is not None
                 or (call.context_digest is not None
                     and (batch.context is None or batch.context.digest != call.context_digest))):
-            return InferenceFailure(code="cancelled")
+            return AskFailure(code="cancelled")
     # An on-time durable answer stays valid when application resumes after restart.
     received = job.result_received_at if job.state is JobState.RUNNING and job.result_applied_at is None else None
     if job.state is JobState.RUNNING and job.lease_expires_at is not None and (received or now) >= job.lease_expires_at:
-        return InferenceFailure(code="execution_timeout")
+        return AskFailure(code="execution_timeout")
     return None
 
 
 def decide_settlement(
-    job: Job, failure: InferenceFailure | None, *, cancellation: InferenceFailure | None, now: datetime, state: JobState | None = None,
+    job: Job, failure: AskFailure | None, *, cancellation: AskFailure | None, now: datetime, state: JobState | None = None,
 ) -> JobSettlement:
     """Finish, fail or requeue one attempt; cancellation overrides the reported outcome.
 
@@ -113,7 +113,7 @@ def resolve_inference_backend(
 
 
 def capability_rank(
-    task: InferenceTask, worker: WorkerRecord, *, preferred_agent: CodingBackend | None = None,
+    task: StandaloneAskInput, worker: WorkerRecord, *, preferred_agent: CodingBackend | None = None,
 ) -> tuple[bool, bool] | None:
     """A compatible worker's preference within the least-recently-assigned order."""
     if worker.inference is None or not worker.inference.supports(task):

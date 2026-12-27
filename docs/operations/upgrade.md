@@ -6,6 +6,10 @@
 
 控制端将 v71 `inference` Job 的原始任务迁入 `jobs.payload.ask`。原 Job ID、请求 ID、失败消费状态和回执摘要都保留。旧的绝对截止时间和重试策略不再生效。新任务使用 `jobs.budget` 保存调用身份与来源，旧列 `jobs.inference` 留空。
 
+如果已部署过仍使用旧槽位字段的 v72，也请按上面的步骤升级。Job 完成通知改用 `job_finished_` 前缀，新旧控制端不能混用。启动时控制端[迁移槽位和评审批次](../../app/persistence/database.py)。默认槽位将 `current_inference_job_id` 和 `last_inference_assigned_at` 迁入本行的 `current_job_id` 和 `last_assigned_at`，仓库槽位保留原值。评审批次的 `inference_job_id` 改名为 `ask_job_id`。
+
+若[迁移检查](../../app/persistence/schema.py)发现仓库槽位记录了独立 Ask，或默认槽位的两列占用记录冲突，升级会中止。保持服务停止，核对原始 Job、Worker 槽位和分配令牌，确认任务归属后再继续。
+
 v72 要求独立推理也发送 `Started` 和停止证明。两类 Ask 都用 `worker.execute` 和 `worker.stop`。模型后端由 `arguments.task.coding_agent` 指定。成功回执的输出位于 `terminal.result.output`，失败原因位于 `terminal.error`。v71 的 `worker.infer` 回执仅在读取时校验和转换。
 
 ## 检查 Worker 执行权限
@@ -30,7 +34,7 @@ agentflow worker-import
 
 早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
 
-[有损 fork](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow) 沿用源分支。Worker 通过 `WorkspaceInitResult.base_sha` 报告实际检出的提交，仅在已校验的回执含有 SHA 时固定新 Flow 的起点。命令成功时仍返回 `flow_id`，仅在 fork 匹配多条消息时返回 `candidates`。此功能沿用现有推理 Job 存储，无需新增表。
+[有损 fork](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow) 沿用源分支。Worker 通过 `WorkspaceInitResult.base_sha` 报告实际检出的提交，仅在已校验的回执含有 SHA 时固定新 Flow 的起点。命令成功时仍返回 `flow_id`，仅在 fork 匹配多条消息时返回 `candidates`。摘要通过独立 Ask 保存结果。
 
 从 v52 升级时请留意 v53 的变化。每轮 agent 操作统一为编码 Job，会话归档 Job 通过 `worker.flow_archived` 接收执行回执。升级前先结清旧回执并归档所有 Flow，再一起升级控制端与 worker。控制端启动时为 Attempt 添加等待输入标志、更新控制台视图，并把待发归档通知迁入 `session_archive` Job，保留目标 worker 和会话 ID。[统一编码轮次](../plan/unify-coding-turns.md)
 

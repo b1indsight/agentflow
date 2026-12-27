@@ -20,8 +20,8 @@ from app.contracts.console import (
 )
 from app.contracts.input_images import image_ref
 from app.contracts.turn import TurnContext
+from app.domain.ask import InferenceSummary
 from app.domain.flow_policy import ORIGIN_KINDS, FlowFact
-from app.domain.inference_models import InferenceSummary
 from app.domain.models import Flow
 from app.github.console import Observation, display_body
 from app.github.text import visible_text

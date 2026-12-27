@@ -4,8 +4,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.domain.ask import AdapterVersion, FailureCode
 from app.domain.context_models import ReviewContext
-from app.domain.inference_models import AdapterVersion, FailureCode
 from app.domain.models import TriageVerdict, Verdict
 
 ADAPTER_VERSION: Literal["bub-0.4.1/v1"] = "bub-0.4.1/v1"
