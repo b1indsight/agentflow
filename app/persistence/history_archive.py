@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import re
+from bisect import bisect_right
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,7 +19,6 @@ from app.contracts.conversation import (
     HistoryItem,
     HistoryPage,
 )
-from app.persistence.database import Database
 
 Reference = dict[str, int | str]
 # JSON escapes a single control byte as six bytes. Allow room for the record envelope.
@@ -65,14 +65,7 @@ class HistoryWriter:
     def __init__(self, root: Path, flow_id: int, attempt_id: int, checkpoint: str | None):
         self.path = root / str(flow_id) / f"{attempt_id}.jsonl"
         self.data = bytearray()
-        # Old full scans wrote to a separate .partial file. Preserve the published file.
-        if checkpoint and checkpoint.startswith("rebuild:"):
-            try:
-                self.offset = self.path.stat().st_size
-            except OSError as exc:
-                raise HistoryWriteError from exc
-        else:
-            self.offset = int(checkpoint or 0)
+        self.offset = int(checkpoint or 0)
 
     @staticmethod
     def _reference(offset: int, line: bytes, record: HistoryItem) -> Reference:
@@ -91,35 +84,6 @@ class HistoryWriter:
         ref = self._reference(self.offset + len(self.data), line, record)
         self.data.extend(line)
         return ref
-
-    def existing(self) -> dict[tuple[str, str], Reference]:
-        """Index the committed prefix once when moving a legacy Attempt out of PostgreSQL."""
-        refs: dict[tuple[str, str], Reference] = {}
-        ambiguous: set[tuple[str, str]] = set()
-        if not self.offset:
-            return refs
-        try:
-            with self.path.open("rb") as stream:
-                while (start := stream.tell()) < self.offset:
-                    line = stream.readline(min(self.offset - start, _MAX_LINE))
-                    if not line.endswith(b"\n"):
-                        raise HistoryWriteError
-                    record = HistoryItem.model_validate_json(line)
-                    body = record.content.text or record.content.arguments or ""
-                    if record.kind != "message":
-                        body = body[:2000]
-                    digest = hashlib.sha256(body.replace("\0", "\\u0000").encode()).hexdigest()
-                    key = (record.id, digest)
-                    ref = self._reference(start, line, record)
-                    if key in refs and refs[key]["sha256"] != ref["sha256"]:
-                        # Two tool versions may share an old, truncated preview.
-                        ambiguous.add(key)
-                    refs[key] = ref
-        except (OSError, ValueError) as exc:
-            raise HistoryWriteError from exc
-        for key in ambiguous:
-            del refs[key]
-        return refs
 
     def flush(self) -> str:
         try:
@@ -154,12 +118,12 @@ def read_history_body(root: Path | None, flow_id: int, row: dict[str, Any]) -> s
     """Read only the selected immutable version. Never expose the internal index in the API."""
     if row["source"] != "worker" or "_history" not in row["metadata"]:
         return None
-    with _open_archive(root, flow_id, row["attempt_id"]) as stream:
-        return display_history(_record(stream, row["metadata"].pop("_history")))
+    with open_archive(root, flow_id, row["attempt_id"]) as stream:
+        return display_history(read_record(stream, row["metadata"].pop("_history")))
 
 
 @contextmanager
-def _open_archive(root: Path | None, flow_id: int, attempt_id: int) -> Iterator[BinaryIO]:
+def open_archive(root: Path | None, flow_id: int, attempt_id: int) -> Iterator[BinaryIO]:
     if root is None or not attempt_id:
         raise ConsoleFailure("history_unavailable", 503)
     try:
@@ -169,7 +133,7 @@ def _open_archive(root: Path | None, flow_id: int, attempt_id: int) -> Iterator[
         raise ConsoleFailure("history_unavailable", 503) from exc
 
 
-def _record(stream: BinaryIO, ref: dict[str, Any]) -> HistoryItem:
+def read_record(stream: BinaryIO, ref: dict[str, Any]) -> HistoryItem:
     try:
         if type(ref["size"]) is not int or not 0 < ref["size"] <= _MAX_LINE:
             raise ValueError
@@ -194,46 +158,49 @@ def _public_item(record: HistoryItem, record_id: str, pairing: str | None) -> Hi
     )
 
 
+# Bound the per-request index to the existing 64-page, 500-record scan budget.
+MAX_HISTORY_SLOTS = 64 * 500
+
+
+@dataclass(frozen=True, slots=True)
+class HistorySlot:
+    first: int
+    latest: int
+    record_id: str | None
+    ref: dict[str, Any]
+    indexed: bool
+    changed: bool
+
+
 @dataclass(frozen=True)
 class ArchivedHistory:
-    """One committed Attempt snapshot. Never interpret a Worker cursor as an archive position."""
+    """The ordered references for a single committed snapshot. No database or bodies retained."""
 
-    db: Database
     root: Path
     flow_id: int
     attempt_id: int
     session_id: str
-    generation: int
     version: int
+    slots: tuple[HistorySlot, ...]
 
     def page(self, cursor: str | None, limit: int) -> HistoryPage:
-        # Revisions replace their original slot. Raw JSONL order includes superseded versions.
         after = int(cursor or 0)
-        rows = self.db.all(
-            "WITH slots AS (SELECT min(version) AS first,max(version) AS latest FROM console_activity"
-            " WHERE flow_id=%s AND attempt_id=%s AND source='worker' AND version<=%s"
-            " AND metadata->>'session_id'=%s AND metadata->>'session_generation'=%s"
-            " GROUP BY key HAVING min(version)>%s ORDER BY first LIMIT %s)"
-            " SELECT first,metadata->>'record_id' AS record_id,metadata->'_history' AS ref FROM slots JOIN console_activity"
-            " ON flow_id=%s AND version=latest ORDER BY first",
-            (self.flow_id, self.attempt_id, self.version, self.session_id, str(self.generation),
-             after, limit + 1, self.flow_id),
-        )
+        start = bisect_right(self.slots, after, key=lambda slot: slot.first)
         items: list[HistoryItem] = []
         size = 0
         try:
-            with _open_archive(self.root, self.flow_id, self.attempt_id) as stream:
-                for row in rows[:limit]:
-                    record = _record(stream, row["ref"])
+            with open_archive(self.root, self.flow_id, self.attempt_id) as stream:
+                for slot in self.slots[start:start + limit]:
+                    record = read_record(stream, slot.ref)
                     items.append(_public_item(
-                        record, row["record_id"] or record.id, row["ref"].get("pair", record.anonymous_id),
+                        record, slot.record_id or record.id, slot.ref.get("pair", record.anonymous_id),
                     ))
-                    after = row["first"]
-                    size += row["ref"]["size"]
+                    after = slot.first
+                    size += slot.ref["size"]
                     if size >= MAX_HISTORY_CONTENT:
                         break
         except ConsoleFailure as exc:
             raise ConversationFailure("history_unavailable") from exc
         return HistoryPage(
-            session_id=self.session_id, items=items, next_cursor=str(after), has_more=len(rows) > len(items),
+            session_id=self.session_id, items=items, next_cursor=str(after), has_more=start + len(items) < len(self.slots),
         )

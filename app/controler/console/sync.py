@@ -61,20 +61,8 @@ class ConsoleSynchronizer:
             return await _drain(task)
 
     async def run(self) -> None:
-        # Move at most one old Attempt between batches. Existing snapshots remain readable meanwhile.
-        legacy: list[tuple[int, int]] | None = None
         while True:
             try:
-                if self.history_root is not None:
-                    if legacy is None:
-                        legacy = await self.db(self.store.legacy_attempts)
-                    if legacy:
-                        flow_id, attempt_id = legacy[-1]
-                        try:
-                            await self.db(partial(self.store.migrate_attempt, self.history_root, flow_id, attempt_id))
-                        except (HistoryWriteError, ValueError):
-                            logger.warning("Retaining inline history for Flow {} Attempt {}", flow_id, attempt_id)
-                        legacy.pop()
                 claims = []
                 for _ in range(4):
                     claim = await self.db(self.store.claim)
@@ -92,8 +80,6 @@ class ConsoleSynchronizer:
                             if not task.done() and not task.cancelling():
                                 task.cancel()
                         await _drain(asyncio.gather(*tasks, return_exceptions=True))
-                    continue
-                if legacy:
                     continue
             except (DatabaseError, PoolTimeout):
                 logger.warning(

@@ -25,6 +25,7 @@ from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.persistence.console_sync import ConsoleSyncStore, SyncClaim
 from app.persistence.history_archive import HistoryWriteError, HistoryWriter
+from app.persistence.history_migration import HistoryMigration
 from app.persistence.store import Store
 from tests.flow_fixtures import activity_record, enqueue_job, sql_all, sql_exec, sql_one
 from tests.workspace_fixtures import register_worker
@@ -779,55 +780,49 @@ async def test_worker_body_versions_use_immutable_jsonl_ranges(store, issue_flow
         reader.page(flow_id)
 
 
-def test_inline_worker_migration_preserves_snapshot_and_reuses_existing_lines(store, issue_flow, tmp_path):
+async def test_inline_worker_migration_preserves_snapshot_and_legacy_progress(store, issue_flow, tmp_path, server_runtime):
     flow_id, attempt_id = issue_flow.id, issue_flow.required_attempt_id
     reader = ActivityStore(store.database, tmp_path)
-    sync = ConsoleSyncStore(store.database)
+    migration = HistoryMigration(store.database)
     for key in ("first", "second"):
         # Model an existing pre-index row, bypassing the new public write guard.
         reader._append(flow_id, activity_record(
             issue_flow, f"worker:{key}", "worker", "message", "assistant",
             body=key, attempt_id=attempt_id, metadata={"record_id": key, "session_generation": 0, "session_id": "old"},
         ))
-    before = reader.page(flow_id)
-    writer = HistoryWriter(tmp_path, flow_id, attempt_id, None)
-    writer.add(conversation.HistoryItem(
-        id="first", role="assistant", kind="message", content=conversation.ConversationContent(text="first"),
+    reader._append(flow_id, activity_record(
+        issue_flow, "worker:tool", "worker", "tool_result", "tool", body="preview", attempt_id=attempt_id,
+        metadata={"record_id": "old:tool", "session_generation": 0, "session_id": "old", "summary_truncated": True},
     ))
-    sql_exec(store, "INSERT INTO console_sync(flow_id,source,cursor,pending) VALUES(%s,%s,%s,FALSE)",
-             (flow_id, f"worker:{attempt_id}:0:old", writer.flush()))
-    assert sync.legacy_attempts() == [(flow_id, attempt_id)]
+    path = tmp_path / str(flow_id) / f"{attempt_id}.jsonl"
+    sql_exec(store, "INSERT INTO console_sync(flow_id,source,pending,reason) VALUES(%s,%s,FALSE,'not_found')",
+             (flow_id, f"worker:{attempt_id}:0:old"))
+    before = reader.page(flow_id)
+    assert migration.legacy_attempts() == [(flow_id, attempt_id)]
     broken = tmp_path / "broken"
     broken.touch()
     with pytest.raises(HistoryWriteError):
-        sync.migrate_attempt(broken, flow_id, attempt_id)
+        migration.migrate_attempt(broken, flow_id, attempt_id)
     assert reader.page(flow_id) == before
-    sync.migrate_attempt(tmp_path, flow_id, attempt_id)
-    assert not sync.legacy_attempts()
+    runtime = server_runtime(settings={"history_root": tmp_path})
+    await runtime._migrate_history()
+    await runtime._migrate_history()  # Restart must not duplicate published versions.
+    assert not migration.legacy_attempts()
     assert reader.page(flow_id) == before
-    assert len(writer.path.read_bytes().splitlines()) == 2
+    records = [conversation.HistoryItem.model_validate_json(line) for line in path.read_bytes().splitlines()]
+    assert [record.id for record in records] == ["first", "second", "tool"]
+    assert records[-1].truncated and records[-1].content.text == "preview"
     assert not sql_one(store, "SELECT 1 FROM console_activity WHERE source='worker' AND body<>''")
-    assert sql_all(store, "SELECT source FROM console_sync WHERE source LIKE 'worker:%'") == [
-        {"source": f"worker:{attempt_id}"},
+    assert sql_all(store, "SELECT source,reason FROM console_sync WHERE source LIKE 'worker:%'") == [
+        {"source": f"worker:{attempt_id}", "reason": "not_found"},
     ]
     sql_exec(store, "DELETE FROM console_sync WHERE source LIKE 'worker:%'")
     with pytest.raises(HistoryWriteError):
-        sync.migrate_attempt(tmp_path, flow_id, attempt_id)
-    assert reader.page(flow_id) == before
+        migration.migrate_attempt(tmp_path, flow_id, attempt_id)
+    assert reader.page(flow_id).items == before.items
 
 
-def test_migration_does_not_guess_between_tool_versions_with_same_preview(tmp_path):
-    writer = HistoryWriter(tmp_path, 3, 7, None)
-    preview = "x" * 2000
-    for suffix in ("first", "second"):
-        writer.add(conversation.HistoryItem(
-            id="tool", role="tool", kind="tool_result",
-            content=conversation.ConversationContent(text=preview + suffix),
-        ))
-    assert HistoryWriter(tmp_path, 3, 7, writer.flush()).existing() == {}
-
-
-async def test_unified_archive_reads_latest_slots_without_worker(store, issue_flow, tmp_path):
+async def test_unified_archive_reads_latest_slots_without_worker(store, issue_flow, tmp_path, monkeypatch):
     from app.contracts.protocol.tools import FlowHistoryQuery, ForkFlow
     from app.controler.workers.flow.fork_history import select_history
     from app.controler.workers.history import AttemptIdentity, HistorySource
@@ -869,7 +864,24 @@ async def test_unified_archive_reads_latest_slots_without_worker(store, issue_fl
         record(1, "old"), record(2, "secret", "tool_call"), record(3, "secret", "tool_result", "tool"),
         record(4, "hidden", role="system"), record(5, "last"),
     ])
+    # One index query pins all pages even if a slot is revised between reads.
+    database = Mock(wraps=store.database)
+    reader = ActivityStore(database, tmp_path)
+    snapshot = reader.archived_history(flow_id, attempt.id, session.session_id, 0)
+    assert snapshot is not None
+    page = snapshot.page(None, 2)
+    assert page.has_more and page.items[0].content.text == "old"
     await publish([record(1, "updated " + link)])
+    assert snapshot.page(None, 1).items[0].content.text == "old"
+    page = snapshot.page(page.next_cursor, 2)
+    assert page.has_more and page.items[0].kind == "tool_result"
+    page = snapshot.page(page.next_cursor, 2)
+    assert not page.has_more and page.items[0].content.text == "last"
+    assert len(database.method_calls) == 1
+    with monkeypatch.context() as patch:
+        patch.setattr("app.persistence.activity.MAX_HISTORY_SLOTS", 4)
+        with pytest.raises(conversation.ConversationFailure, match="history_limit"):
+            reader.archived_history(flow_id, attempt.id, session.session_id, 0)
     assert service.activity.page(flow_id).total == 5
 
     async def read(cursor=None):

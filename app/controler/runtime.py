@@ -7,6 +7,8 @@ from datetime import timedelta
 from functools import partial
 
 from loguru import logger
+from psycopg import Error as DatabaseError
+from psycopg_pool import PoolTimeout
 
 from app.communication.gateway import Gateway
 from app.communication.session import Session
@@ -48,6 +50,8 @@ from app.persistence.console import ConsoleStore
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.database import Database, database_ready
 from app.persistence.github_sync import CI, DISCUSSIONS, PR_SOURCE
+from app.persistence.history_archive import HistoryWriteError
+from app.persistence.history_migration import HistoryMigration
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.schedules import ScheduleStore
@@ -234,6 +238,7 @@ class ServerRuntime:
             )),
             asyncio.create_task(self.webhooks.run()),
             asyncio.create_task(self.notifications.run()),
+            asyncio.create_task(self._migrate_history()),
             asyncio.create_task(self.console.run()),
             asyncio.create_task(self.project_sync.run()),
             asyncio.create_task(self.reconciler.run()),
@@ -264,6 +269,20 @@ class ServerRuntime:
         async with self._readiness_lock:
             healthy = await database_ready(self.settings.database_url)
             return self._ready and healthy
+
+    async def _migrate_history(self) -> None:
+        """Run once at startup. Failed Attempts keep their inline bodies until the next startup."""
+        migration = HistoryMigration(self.database)
+        try:
+            attempts = await database_work(migration.legacy_attempts)
+        except (DatabaseError, PoolTimeout):
+            logger.warning("Could not list inline Worker history for migration")
+            return
+        for flow_id, attempt_id in attempts:
+            try:
+                await database_work(migration.migrate_attempt, self.settings.history_root, flow_id, attempt_id)
+            except (HistoryWriteError, ValueError, DatabaseError, PoolTimeout):
+                logger.warning("Retaining inline history for Flow {} Attempt {}", flow_id, attempt_id)
 
     async def _recover_assignments(self) -> None:
         requeued, failed = await database_work(self.assignments.sweep_expired_assignments)

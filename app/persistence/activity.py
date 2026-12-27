@@ -29,7 +29,13 @@ from app.github.console import Observation, display_body
 from app.github.text import visible_text
 from app.persistence.console_page import Cursor, resolve_snapshot, slice_page, source_statuses
 from app.persistence.database import LIVE_FLOW_SQL, Database, Repository, Row, required
-from app.persistence.history_archive import ArchivedHistory, HistoryWriter, read_history_body
+from app.persistence.history_archive import (
+    MAX_HISTORY_SLOTS,
+    ArchivedHistory,
+    HistorySlot,
+    HistoryWriter,
+    read_history_body,
+)
 from app.persistence.job_activity import activity_alias, activity_keys, object_key_sql
 
 _FLOW_FACT_TITLES = {
@@ -177,7 +183,7 @@ class ActivityStore(Repository):
             return None
         # An append can extend an MCP cursor. Editing a previously visible slot
         # invalidates the counts and pending tool pairs saved with that cursor.
-        snapshot = self._db.one(
+        slots = self._db.all(
             "WITH slots AS (SELECT min(a.version) AS first,max(a.version) AS latest,"
             " bool_and(a.metadata ? '_history') AS indexed,"
             " count(DISTINCT coalesce(a.metadata->'_history'->>'public',a.version::text)) AS projections"
@@ -191,15 +197,22 @@ class ActivityStore(Repository):
             " AND a.metadata->>'session_id'=%s AND a.metadata->>'session_generation'=%s"
             " AND NOT s.pending AND s.status IN ('available','partial')"
             " AND c.status='available' AND c.last_success_at IS NOT NULL AND NOT c.worker_scan_clean"
-            " GROUP BY a.key) SELECT max(latest) AS version,"
-            " bool_or(first<=%s AND latest>%s AND projections>1) AS changed FROM slots HAVING bool_and(indexed)",
-            (f"worker:{attempt_id}", flow_id, attempt_id, session_id, str(generation), previous, previous),
+            " GROUP BY a.key)"
+            " SELECT first,latest,indexed,(first<=%s AND latest>%s AND projections>1) AS changed,"
+            " metadata->>'record_id' AS record_id,metadata->'_history' AS ref"
+            " FROM slots JOIN console_activity ON flow_id=%s AND version=latest ORDER BY first LIMIT %s",
+            (f"worker:{attempt_id}", flow_id, attempt_id, session_id, str(generation),
+             previous, previous, flow_id, MAX_HISTORY_SLOTS + 1),
+            model=HistorySlot,
         )
-        if not snapshot:
+        if len(slots) > MAX_HISTORY_SLOTS:
+            raise ConversationFailure("history_limit")
+        if not slots or not all(slot.indexed for slot in slots):
             return None
-        if snapshot["changed"]:
+        if any(slot.changed for slot in slots):
             raise ConversationFailure("cursor_invalid")
-        return ArchivedHistory(self._db, self.history_root, flow_id, attempt_id, session_id, generation, snapshot["version"])
+        version = max(slot.latest for slot in slots)
+        return ArchivedHistory(self.history_root, flow_id, attempt_id, session_id, version, tuple(slots))
 
     def append_worker(self, flow_id: int, item: Observation, writer: HistoryWriter, record: HistoryItem) -> bool:
         if item.source != "worker" or not item.attempt_id or item.key.startswith("flow:"):

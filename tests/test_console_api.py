@@ -1827,8 +1827,6 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     assert refresh and refresh.cursor is None
     await sync.handle(refresh)
     assert archive.read_bytes() == complete
-    partial = archive.with_suffix(".partial")
-    assert not partial.exists()
     with archive.open("ab") as stream:
         stream.write(b"interrupted")
     sync = ConsoleSynchronizer(Mock(), conversations, database=store._db, history_root=root)
@@ -1836,7 +1834,6 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     continuation = sync.store.claim()
     assert continuation and continuation.cursor
     await sync.handle(continuation)
-    assert not partial.exists()
     assert archive.read_bytes() == complete
     console_runtime.console = sync
     console_runtime.conversations = conversations

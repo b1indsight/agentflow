@@ -1,6 +1,5 @@
 """Durable bounded source claims, retries and checkpoints for the console archive."""
 
-import hashlib
 from collections.abc import Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -9,12 +8,11 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
-from app.contracts.console import ConsoleFailure
 from app.contracts.conversation import HistoryItem, SessionHistory
 from app.github.console import ConsoleObservation, Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import LIVE_FLOW_SQL, Database, Repository, Row
-from app.persistence.history_archive import HistoryWriteError, HistoryWriter, read_history_body
+from app.persistence.history_archive import HistoryWriteError, HistoryWriter
 
 _WORKER_AVAILABILITY = ("no_worker", "no_session", "not_found", "unsupported")
 
@@ -47,25 +45,17 @@ class SyncClaim(BaseModel):
     activity_version: int
 
 
-def _worker_progress(tx: Database, flow_id: int, attempt_id: int, legacy: str | None = None) -> Row | None:
+def worker_progress(tx: Database, flow_id: int, attempt_id: int, legacy: str | None) -> Row | None:
     source = f"worker:{attempt_id}"
     previous = tx.one(
         "SELECT reason,worker_scan_clean,cursor FROM console_sync"
         " WHERE flow_id=%s AND source=%s FOR UPDATE", (flow_id, source),
     )
-    if previous is None:
-        # Startup migration may precede the first Worker query after upgrade.
-        if legacy is None:
-            legacy = tx.scalar(
-                "SELECT %s || ':' || (metadata->>'session_generation') || ':' || (metadata->>'session_id')"
-                " FROM console_activity WHERE flow_id=%s AND attempt_id=%s AND source='worker'"
-                " ORDER BY version DESC LIMIT 1", (source, flow_id, attempt_id),
-            )
-        if legacy:
-            previous = tx.one(
-                "UPDATE console_sync SET source=%s WHERE flow_id=%s AND source=%s"
-                " RETURNING reason,worker_scan_clean,cursor", (source, flow_id, legacy),
-            )
+    if previous is None and legacy:
+        previous = tx.one(
+            "UPDATE console_sync SET source=%s WHERE flow_id=%s AND source=%s"
+            " RETURNING reason,worker_scan_clean,cursor", (source, flow_id, legacy),
+        )
     if (not previous or previous["cursor"] in (None, "0")) and tx.exists(
         "SELECT 1 FROM console_activity WHERE flow_id=%s AND attempt_id=%s"
         " AND source='worker' AND metadata ? '_history'", (flow_id, attempt_id),
@@ -77,66 +67,6 @@ def _worker_progress(tx: Database, flow_id: int, attempt_id: int, legacy: str | 
 
 class ConsoleSyncStore(Repository):
     """A source page and its checkpoint commit together; a crashed claim can be reclaimed."""
-
-    def legacy_attempts(self) -> list[tuple[int, int]]:
-        """Unassigned legacy rows have no safe archive destination."""
-        return [
-            (row["flow_id"], row["attempt_id"]) for row in self._db.all(
-                "SELECT DISTINCT flow_id,attempt_id FROM console_activity WHERE source='worker'"
-                " AND attempt_id IS NOT NULL AND NOT metadata ? '_history' ORDER BY flow_id,attempt_id"
-            )
-        ]
-
-    def migrate_attempt(self, root: Path, flow_id: int, attempt_id: int) -> None:
-        """Move existing Worker versions without changing their keys, versions or snapshot order."""
-        source = f"worker:{attempt_id}"
-        with self._db.transaction() as tx:
-            tx.one("SELECT flow_id FROM console_flows WHERE flow_id=%s FOR UPDATE", (flow_id,))
-            previous = _worker_progress(tx, flow_id, attempt_id)
-            checkpoint = previous["cursor"] if previous else None
-            writer = HistoryWriter(root, flow_id, attempt_id, checkpoint)
-            refs = writer.existing()
-            version = 0
-            while rows := tx.all(
-                "SELECT version,body,metadata,kind,author,occurred_at,title FROM console_activity"
-                " WHERE flow_id=%s AND attempt_id=%s AND source='worker' AND NOT metadata ? '_history'"
-                " AND version>%s ORDER BY version LIMIT 50", (flow_id, attempt_id, version),
-            ):
-                for row in rows:
-                    version = row["version"]
-                    meta = row["metadata"]
-                    local_id = str(meta.get("record_id") or f"legacy:{version}").removeprefix(
-                        f"{meta.get('session_id')}:"
-                    )
-                    ref = refs.get((local_id, hashlib.sha256(row["body"].encode()).hexdigest()))
-                    if ref is None:
-                        # Earlier databases may have only the tool preview. Preserve it as truncated.
-                        record = HistoryItem.model_validate({
-                            "id": local_id, "timestamp": row["occurred_at"].isoformat(),
-                            "role": row["author"], "kind": row["kind"], "call_id": meta.get("call_id"),
-                            "content": {"text": row["body"], "name": row["title"] if row["kind"] != "message" else None},
-                            "truncated": bool(meta.get("source_truncated") or meta.get("summary_truncated")),
-                        })
-                        ref = writer.add(record)
-                    row["ref"] = ref
-                checkpoint = writer.flush()
-                for row in rows:
-                    ref = row["ref"]
-                    try:
-                        read_history_body(root, flow_id, {
-                            "source": "worker", "attempt_id": attempt_id, "metadata": {"_history": ref},
-                        })
-                    except ConsoleFailure as exc:
-                        raise HistoryWriteError from exc
-                    tx.exec(
-                        "UPDATE console_activity SET body='',metadata=metadata || %s"
-                        " WHERE flow_id=%s AND version=%s", (Jsonb({"_history": ref}), flow_id, row["version"]),
-                    )
-                writer = HistoryWriter(root, flow_id, attempt_id, checkpoint)
-            tx.exec(
-                "INSERT INTO console_sync(flow_id,source,pending,status,cursor) VALUES(%s,%s,FALSE,'available',%s)"
-                " ON CONFLICT(flow_id,source) DO UPDATE SET cursor=excluded.cursor", (flow_id, source, checkpoint),
-            )
 
     def boundary(self, flow_id: int) -> int:
         return self._db.scalar("SELECT activity_version FROM console_flows WHERE flow_id=%s", (flow_id,))
@@ -291,7 +221,7 @@ class ConsoleSyncStore(Repository):
             # Each non-queued Attempt row tracks coverage and its local byte cursor.
             for session in sessions:
                 child_source = f"worker:{session.attempt_id}"
-                previous = _worker_progress(
+                previous = worker_progress(
                     tx, claim.flow_id, session.attempt_id,
                     f"{child_source}:{session.session_generation}:{session.session_id}",
                 )

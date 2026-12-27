@@ -15,9 +15,8 @@ Flow 状态变化、活动绑定的 Worker 重连或手动刷新会触发[后台
 [活动索引](../../app/persistence/activity.py)在 PostgreSQL 的 `console_activity` 中保留 Worker 活动的身份、时间、版本、工具名等元数据。`body` 为空字符串，内部字段 `metadata._history` 记录文件偏移、字节长度和校验摘要。活动列表、正文分页、旧快照和版本对比按索引读取 JSONL。Flow 事件和 GitHub 讨论仍从数据库读取。
 
 - 增量同步和完整重读都只追加新版本。重复读到相同版本时跳过，内容变化时保留旧行，确保旧快照可读。先写文件并执行 `fsync`，再提交活动索引和两个游标。中途退出时，下次同步会截掉未提交的尾部。写盘失败保留原进度，显示 `history_write_failed`，30 秒后重试。
-- 控制面启动后，后台按 Attempt 迁移旧版 Worker 活动。优先复用匹配的 JSONL 行，缺失时写入数据库已有的正文，只有工具摘要时保留截断标记。文件校验通过后才清空数据库正文。无法确定 Attempt 的旧记录仍从数据库读取，迁移失败的记录在下次启动时重试。
+- 控制面启动时单独运行一次[旧正文迁移](../../app/persistence/history_migration.py)。它和后台同步共用 Flow 发布锁，按 Attempt 将数据库中的旧正文写入 JSONL，只有工具摘要时保留截断标记。文件校验通过后才清空数据库正文。无法确定 Attempt 的旧记录仍从数据库读取，迁移失败的记录在下次启动时重试。
 - 已建立索引的正文没有数据库副本。文件缺失、记录不完整或校验失败时，相关读取返回 HTTP 503（`history_unavailable`）。请停服并从同一次备份恢复数据库和历史目录，单独刷新无法恢复旧版本。
-- 旧版控制面 SQLite 文件保留在原处。新版本会在下次同步时从 Worker 补读生成 JSONL，不直接转换 SQLite。当前只保存本地文件，尚未上传到对象存储。
 
 ## 哪些查询会访问 Worker？
 
@@ -29,7 +28,9 @@ Flow 状态变化、活动绑定的 Worker 重连或手动刷新会触发[后台
 | MCP `read_flow_history`、Fork | 只读控制面已提交的 JSONL 快照。归档未就绪时立即报告 `history_unavailable`。 |
 | 同步服务 | 只有后台循环领取同步任务，向 Worker 请求历史并发布新版本。 |
 
-[归档查询](../../app/persistence/history_archive.py)按消息首次发布的顺序逐条取快照内最新版本。跨 Flow 只保留公开消息文本，遮蔽附件链接，并用匿名标识匹配工具调用和结果。Fork 沿用原消息 ID 定位截取边界。已选定的归档缺失或校验失败时返回 `history_unavailable`，避免在一次查询中混合两个来源。
+MCP 和 Fork 每次打开快照时，[活动索引查询](../../app/persistence/activity.py)一次选出各条消息的最新版本，按首次发布顺序排列。单个快照最多保留 32,000 条索引，超限返回 `history_limit`。同一快照内[分页读取](../../app/persistence/history_archive.py)只按索引定位 JSONL，无需重新分组。后续请求会重新打开快照并校验游标，期间追加或修订的内容不影响已打开的快照。
+
+跨 Flow 只保留公开消息文本，遮蔽附件链接，并用匿名标识匹配工具调用和结果。Fork 沿用原消息 ID 定位截取边界。已选定的归档缺失或校验失败时返回 `history_unavailable`，避免在一次查询中混合两个来源。
 
 ## 请求经过哪些模块？
 
