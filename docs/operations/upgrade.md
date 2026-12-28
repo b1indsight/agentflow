@@ -2,22 +2,15 @@
 
 ## 从 v72 迁移至 v73
 
-空库可直接启动。已有部署需要停机迁移。控制端和 Worker 必须一起升级至[协议 v73](../../app/contracts/protocol/common.py)。早期 v72 部署先用 `c2eedcf8` 的源码完成下节的 Ask 迁移。
+**控制端和各 Worker 启动时分别升级。** 控制端只需访问原 PostgreSQL 和历史目录，无需挂载 Worker 根目录或手动运行会话迁移脚本。空库可直接启动。尚未完成 Ask 迁移的早期 v72 部署，先用 `c2eedcf8` 的源码完成下节步骤。
 
-1. 暂停新任务，等所有执行结束、回执结清、旧归档队列清空。停止控制端、Worker 和其他写入方。一起备份 PostgreSQL、控制端历史目录和所有 Worker 根目录，先用副本演练。
-2. 在能访问数据库和原 Worker 根目录的主机上运行[离线迁移](../../scripts/migrate_attempt_sessions.py)。使用环境变量 `AGENTFLOW_DATABASE_URL` 指向目标库和正确的 schema。每个原 Worker 提供一个 `--worker-root`，保留原身份和 `worker.sqlite3`。确保进程可独占这些目录和数据库表。
-3. 先运行第一条命令预检，核对绑定数量。若缺少原 Worker 或本地绑定冲突，先核实目录、身份和备份。预检通过后执行第二条命令，再次预检应报告零条待迁移绑定。
+1. **在旧版上收尾。** 暂停派发新任务，等执行结束、回执结清、旧归档队列清空。停止旧控制端、Worker 和其他写入方。备份 PostgreSQL 和控制端历史目录，各 Worker 在本机备份原根目录。
+2. **启动 v73 控制端。** 确认数据库账号有 DDL 权限。[首次启动](../../app/persistence/database.py)会锁定相关表，在同一事务内校验旧回执、更新任务和历史索引。保留 `attempts.codex_session_id`、`attempts.session_generation` 和 `jobs.observed_session_id` 的原值。发现未结清任务或校验失败时，升级会回滚。用旧版处理未结工作或核对备份后再启动。[自动升级逻辑](../../app/persistence/attempt_upgrade.py)
+3. **在各台机器上启动 v73 Worker。** 保留原身份和目录，Worker 首次打开本地数据库时自动升级到 [SQLite v12](../architecture/worker-storage.md)。两端都使用[协议 v73](../../app/contracts/protocol/common.py)。核对 Worker 上线和控制台历史后恢复调度。
 
-```sh
-uv run --locked python -m scripts.migrate_attempt_sessions --worker-root /srv/worker-a --worker-root /srv/worker-b
-uv run --locked python -m scripts.migrate_attempt_sessions --worker-root /srv/worker-a --worker-root /srv/worker-b --apply
-```
+**历史可读范围。** 从首页重新打开旧任务，即使原 Worker 离线，控制台也能读取已同步到控制端的历史。升级不会补齐仅留在 Worker 上的内容，也不为旧 Attempt 恢复续聊绑定。需要继续旧任务时，重新开工创建新 Attempt。新任务的续聊绑定保存在执行它的 Worker 本机。[历史读取和重复启动测试](../../tests/test_attempt_migration.py)
 
-迁移保留 `attempts.codex_session_id`、`attempts.session_generation` 和 `jobs.observed_session_id` 三列及其原值。脚本从旧编码回执和待处理归档任务恢复 Worker 绑定。脚本和新版控制端均不读取或更新这三列。如果某轮的会话信息只留在旧列中，迁移无法自动恢复该轮的续聊绑定。
-
-预检会回滚写入。应用时先提交各 Worker 的本地绑定，再一次性提交 PostgreSQL 中的任务、回执、历史索引和表结构变更。中断后可能有部分 Worker 已写入相同绑定，保持服务停止，修正问题后可重复执行。如需回退，同时恢复全部备份和旧程序。[迁移测试](../../tests/test_attempt_migration.py)
-
-成功后启动 v73 控制端和 Worker。Worker 首次打开数据库时升级到 [SQLite 结构 v12](../architecture/worker-storage.md)。核对每台 Worker 的原身份、已有 Attempt 的历史和续聊。旧的历史分页游标需要从首页重新读取。
+升级成功后如需回退，恢复升级前的数据库、历史目录、各 Worker 备份和对应版本的程序。
 
 ## 从 v72 的 main 一次性迁移 Ask
 

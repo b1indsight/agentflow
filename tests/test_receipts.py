@@ -11,6 +11,7 @@ from app.contracts import receipts
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.messages import parse_worker_message
+from app.persistence.attempt_upgrade import convert_receipt
 
 DIGEST = "7d5ffce4a80c24063e4b20afae27f1eb2b9b2ff35c2e4457ce28ba5371199e8e"
 
@@ -150,7 +151,6 @@ def test_legacy_inbox_preserves_baseline_outcomes(
         "result": result,
     }
     if "session_id" in result:
-        from scripts.migrate_attempt_sessions import convert_receipt
         terminal = json.loads(json.dumps(terminal))
         digest = convert_receipt(terminal, digest)
         result = {k: v for k, v in result.items() if k != "session_id"}
