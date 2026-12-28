@@ -3,6 +3,7 @@ kind: ConfigMap
 metadata:
   name: agentflow-serve-config
 data:
+  AGENTFLOW_HISTORY_ROOT: /var/lib/agentflow/history
   AGENTFLOW_HOST: 0.0.0.0
   AGENTFLOW_PORT: '8000'
   AGENTFLOW_LOG_FORMAT: json

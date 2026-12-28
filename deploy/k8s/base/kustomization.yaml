@@ -5,6 +5,7 @@ resources:
 - namespace.yaml
 - config.yaml
 - serve.yaml
+- history.yaml
 - worker.yaml
 - services.yaml
 - network.yaml

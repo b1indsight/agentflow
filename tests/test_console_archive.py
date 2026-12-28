@@ -15,7 +15,13 @@ from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.persistence.session_archives import SessionArchiveStore
-from tests.flow_fixtures import activity_record, apply_flow_event, enqueue_job, later
+from tests.flow_fixtures import (
+    activity_record,
+    apply_flow_event,
+    enqueue_job,
+    later,
+    publish_activity,
+)
 from tests.test_cancel_drain import running
 from tests.workspace_fixtures import register_worker
 
@@ -65,19 +71,19 @@ def test_worker_slot_uses_recovered_version_without_changing_message_time(store,
 
     # The recovered middle message predates the C previously published in its slot.
     c = message(1, "C", 2)
-    activity.append(flow.id, message(0, "A", 0))
-    activity.append(flow.id, c)
+    publish_activity(activity, flow, message(0, "A", 0))
+    publish_activity(activity, flow, c)
     old = activity.page(flow.id)
     b = message(1, "B", 1)
-    activity.append(flow.id, b)
-    activity.append(flow.id, message(2, "C", 2))
+    publish_activity(activity, flow, b)
+    publish_activity(activity, flow, message(2, "C", 2))
     recovered = activity.page(flow.id, since=old.snapshot)
     assert [i.body for i in recovered.items] == ["A", "B", "C"]
     assert recovered.items[1].occurred_at == recovered.items[1].updated_at == b.occurred_at
     assert recovered.items[1].previous_version == old.items[1].version
     assert recovered.changes["edited"] == 1
     assert activity.page(flow.id, snapshot=old.snapshot).items == old.items
-    assert activity.append(flow.id, c) and not activity.append(flow.id, c)
+    assert publish_activity(activity, flow, c) and not publish_activity(activity, flow, c)
     restored = activity.page(flow.id).items[1]
     assert restored.body == "C" and restored.previous_version == recovered.items[1].version
 
@@ -87,8 +93,8 @@ def test_activity_tail_resumes_in_latest_or_explicit_snapshot(store, activity, f
 
     def append(key, second):
         timestamp = flow.created_at + timedelta(seconds=second)
-        activity.append(flow.id, Observation(key=key, source="worker", kind="message",
-                                           author="agent", occurred_at=timestamp, updated_at=timestamp))
+        publish_activity(activity, flow, Observation(key=key, source="worker", kind="message",
+                                           author="assistant", occurred_at=timestamp, updated_at=timestamp))
 
     for second, key in enumerate("abc"):
         append(key, second)

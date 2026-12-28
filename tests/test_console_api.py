@@ -62,6 +62,7 @@ from tests.flow_fixtures import (
     apply_flow_event,
     enqueue_job,
     later,
+    publish_activity,
     sql_all,
     sql_exec,
     sql_one,
@@ -77,7 +78,7 @@ from tests.workspace_fixtures import register_worker, report_settled
 
 
 @pytest.fixture
-def console_runtime(store):
+def console_runtime(store, tmp_path):
     issuer = AccessIssuer()
     return SimpleNamespace(
         database=store._db,
@@ -89,8 +90,8 @@ def console_runtime(store):
         startup=lambda: None,
         shutdown=issuer.auth.close,
         console_store=ConsoleStore(store._db),
-        console=ConsoleSynchronizer(SimpleNamespace(), SimpleNamespace(), database=store._db),
-        conversations=SimpleNamespace(read=AsyncMock()),
+        console=ConsoleSynchronizer(SimpleNamespace(), SimpleNamespace(), database=store._db, history_root=tmp_path),
+        conversations=ConversationService(Mock(), database=store._db, history_root=tmp_path),
         worker_sessions=set(),
         request_skill_sync=Mock(),
     )
@@ -1615,7 +1616,7 @@ def test_conversation_excludes_flow_audit_from_items_pagination_and_changes(clie
     assert initial["items"] == [] and initial["total"] == 0
     assert not initial["has_more"] and initial["next_cursor"] is None
     for source in ("issue.comments", "worker"):
-        activity.append(issue_flow.id, activity_record(issue_flow, source, source, "message", "owner", body="保留的会话正文"))
+        publish_activity(activity, issue_flow, activity_record(issue_flow, source, source, "message", "user", body="保留的会话正文"))
     first = client.get(
         path, headers=headers, params={"limit": 1, "since": initial["snapshot"]}
     ).json()
@@ -1763,8 +1764,9 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
         seen_cursors.append(request.cursor)
         return reader.read_history(request)
 
-    conversations = ConversationService(SimpleNamespace(query=query), database=store._db)
-    sync = ConsoleSynchronizer(Mock(), conversations, database=store._db)
+    root = tmp_path / "controller"
+    conversations = ConversationService(SimpleNamespace(query=query), database=store._db, history_root=root)
+    sync = ConsoleSynchronizer(Mock(), conversations, database=store._db, history_root=root)
 
     def only_worker_due(*, clear_dirty: bool = False) -> None:
         with store.connection() as connection:
@@ -1795,6 +1797,15 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     assert checkpoint is not None and checkpoint["cursor"] is not None
     eof_cursor = checkpoint["cursor"]
 
+    archive = root / str(issue_flow.id) / f"{attempt.id}.jsonl"
+    committed = archive.read_bytes()
+    assert SESSION.encode() not in committed
+    assert sql_one(store, "SELECT cursor FROM console_sync WHERE source=%s", (f"worker:{attempt.id}",)) == {
+        "cursor": str(len(committed)),
+    }
+    # Simulate a crash before the database transaction commits.
+    with archive.open("ab") as stream:
+        stream.write(b'{"uncommitted": true}\n{"part')
     # Append a new assistant reply after EOF and enqueue the next incremental sync.
     with path.open("a") as file:
         file.write(json.dumps(stamped("assistant", "Final appended assistant reply", 100)) + "\n")
@@ -1805,8 +1816,33 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     third_claim = sync.store.claim()
     assert third_claim is not None and third_claim.source == "worker"
     assert third_claim.cursor == eof_cursor
+    sync = ConsoleSynchronizer(Mock(), conversations, database=store._db, history_root=root)
     await sync.handle(third_claim)
     assert len(seen_cursors) == 3 and seen_cursors[2] is not None
+    assert archive.read_bytes().startswith(committed)
+    saved = [json.loads(line) for line in archive.read_bytes().splitlines()]
+    assert len(saved) > 50
+    assert saved[-1]["content"]["text"] == "Final appended assistant reply"
+    assert len({row["id"] for row in saved}) == len(saved)
+
+    # A full refresh keeps the complete snapshot readable between pages, even after restart.
+    complete = archive.read_bytes()
+    ConsoleStore(store._db).request_sync(issue_flow.id, active_only=False)
+    only_worker_due(clear_dirty=True)
+    refresh = sync.store.claim()
+    assert refresh and refresh.cursor is None
+    await sync.handle(refresh)
+    assert archive.read_bytes() == complete
+    with archive.open("ab") as stream:
+        stream.write(b"interrupted")
+    sync = ConsoleSynchronizer(Mock(), conversations, database=store._db, history_root=root)
+    only_worker_due()
+    continuation = sync.store.claim()
+    assert continuation and continuation.cursor
+    await sync.handle(continuation)
+    assert archive.read_bytes() == complete
+    console_runtime.console = sync
+    console_runtime.conversations = conversations
 
     with TestClient(create_app(console_runtime)) as client:
         api_path = f"/api/flows/{issue_flow.id}/activity"

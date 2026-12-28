@@ -7,7 +7,7 @@ import pytest
 from app.contracts.console import ConsoleFailure
 from app.domain.models import ArchiveReason
 from app.persistence.console import ConsoleStore
-from tests.flow_fixtures import activity_record, later
+from tests.flow_fixtures import activity_record, later, publish_activity
 
 MARKER = "<!-- flowtool:effect:" + "a" * 64 + " -->"
 
@@ -117,7 +117,7 @@ def test_display_preserves_worker_literals_and_unrelated_html(store, activity):
     unrelated = "note\n\n<!-- flowtool:effect:not-a-digest -->"
     observations = (("worker:1", "worker", literal), ("comment:1", "issue.comments", unrelated))
     for key, source, body in observations:
-        assert activity.append(flow.id, activity_record(flow, key, source, "message", "author", body=body))
+        assert publish_activity(activity, flow, activity_record(flow, key, source, "message", "assistant", body=body))
     displayed = {item.key: item.body for item in activity.page(flow.id, limit=20).items}
     assert displayed == {"worker:1": literal, "comment:1": unrelated}
 
@@ -133,7 +133,7 @@ def test_coding_summary_display_preserves_archives_paging_and_version_comparison
     display = summary + ("\n\n待澄清：\n\n- 先选范围？\n- 再选分支？" if revision else "")
     raw = json.dumps(payload)
     original = activity_record(flow, "worker:summary", "worker", "message", "assistant", body=raw)
-    assert activity.append(flow.id, original)
+    assert publish_activity(activity, flow, original)
     page = activity.page(flow.id)
     item = page.items[0]
     assert item.body == summary[:2000]
@@ -147,24 +147,24 @@ def test_coding_summary_display_preserves_archives_paging_and_version_comparison
             break
         offset = part.next_offset
     assert text == display
-    assert not activity.append(flow.id, original)  # A repeated Worker scan reuses the same record.
+    assert not publish_activity(activity, flow, original)  # A repeated Worker scan reuses the same record.
     assert activity.versions(flow.id, item.key).items == page.items
     with store._db.connection() as connection:
         row = connection.execute(
             "SELECT body FROM console_activity WHERE flow_id=%s AND key=%s AND version=%s",
             (flow.id, item.key, item.version),
         ).fetchone()
-    assert row["body"] == raw
+    assert row["body"] == ""
 
     # Envelope formatting/backend changes do not make an unchanged summary look edited.
     payload["vcs_backend_used"] = "git" if revision else "jj"
-    assert activity.append(flow.id, later(original, 1, body=json.dumps(payload, ensure_ascii=False, indent=2)))
+    assert publish_activity(activity, flow, later(original, 1, body=json.dumps(payload, ensure_ascii=False, indent=2)))
     unchanged = activity.page(flow.id, since=page.snapshot)
     assert unchanged.changes == {}
     assert unchanged.items[0].previous_version is None
 
     payload["summary"] = summary.replace("JSON 展示", "摘要展示")
-    assert activity.append(flow.id, later(original, 2, body=json.dumps(payload, ensure_ascii=False)))
+    assert publish_activity(activity, flow, later(original, 2, body=json.dumps(payload, ensure_ascii=False)))
     changed = activity.page(flow.id, since=unchanged.snapshot)
     assert changed.changes == {"edited": 1}
     diff = activity.content(flow.id, item.key, changed.items[0].version, 0, compare=True)
@@ -201,7 +201,7 @@ def test_summary_display_leaves_user_tool_and_non_result_json_unchanged(store, a
     for i, (source, author, kind, body) in enumerate(cases):
         key = f"record:{i}"
         expected[key] = body
-        assert activity.append(flow.id, activity_record(flow, key, source, kind, author, body=body))
+        assert publish_activity(activity, flow, activity_record(flow, key, source, kind, author, body=body))
     page = activity.page(flow.id)
     assert {item.key: item.body for item in page.items} == expected
     for item in page.items:

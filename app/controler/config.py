@@ -43,6 +43,7 @@ class ServerSettings(BaseSettings):
 
     webhook_max_body_bytes: int = Field(default=25 * 1024 * 1024, ge=1, le=100 * 1024 * 1024)
     github_app_id: int = 0
+    history_root: Path = Path("~/.local/share/agentflow/history")
     github_private_key_path: Path = Path("./agentflow-app.private-key.pem")
     github_webhook_secret: str = ""
     github_request_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
@@ -160,7 +161,7 @@ class ServerSettings(BaseSettings):
             raise ValueError("AGENTFLOW_DATABASE_URL is required")
         return value
 
-    @field_validator("github_private_key_path", mode="after")
+    @field_validator("github_private_key_path", "history_root", mode="after")
     @classmethod
     def _expand_path(cls, value: Path) -> Path:
         return value.expanduser()

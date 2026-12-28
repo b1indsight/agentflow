@@ -1,4 +1,4 @@
-"""Route HTTP conversation reads to the owning worker's live connection."""
+"""Read published history and route background ingestion to the owning Worker."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import base64
 import hashlib
 import json
 from collections.abc import AsyncIterator, Callable
+from pathlib import Path
 
 from pydantic import ValidationError
 
@@ -24,14 +25,19 @@ from app.contracts.protocol.common import call_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.contracts.protocol.queries import ConversationQuery, ConversationResult, HistoryArguments
 from app.contracts.protocol.tools import FlowHistoryPage, FlowHistoryQuery
-from app.controler.workers.history import HistoryCursors, HistorySource, HistoryWindows
+from app.controler.workers.history import (
+    AttemptIdentity,
+    HistoryCursors,
+    HistorySource,
+)
 from app.controler.workflow.service import FlowReadOnly
+from app.persistence.activity import ActivityStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 
 
 class ConversationBroker(BoundedQueryBroker[ConversationFailure]):
-    """Own bounded HTTP query waiters; Dispatcher correlates replies on their originating connection."""
+    """Own bounded history query waiters; Dispatcher correlates replies on their originating connection."""
 
     def __init__(self, peers: Gateway[WorkerMessageUnion, ServerMessageUnion]) -> None:
         # Amp export allows 20s, followed by up to 9s of descendant/process cleanup.
@@ -75,15 +81,16 @@ class ConversationBroker(BoundedQueryBroker[ConversationFailure]):
 
 
 class ConversationService:
-    """Resolve trusted flow/session metadata before sending a worker query."""
+    """Serve published activity, authorized Attempt reads and live Worker ingestion."""
 
-    def __init__(self, broker: ConversationBroker, *, database: Database) -> None:
+    def __init__(self, broker: ConversationBroker, *, database: Database, history_root: Path | None = None) -> None:
+        self.activity = ActivityStore(database, history_root)
         self.attempts = AttemptStore(database)
         self.flows = FlowStore(database)
         self.broker = broker
         self._cursors = HistoryCursors()
 
-    def _resolve(self, flow_id: int) -> tuple[str | None, list[HistoryWindows]]:
+    def _resolve(self, flow_id: int) -> tuple[str | None, list[AttemptIdentity]]:
         flow = self.flows.get_flow(flow_id)
         if flow is None:
             raise ConversationFailure("flow_not_found")
@@ -92,11 +99,17 @@ class ConversationService:
         execution = self.flows.get_flow_execution(flow_id)
         if execution is None:
             return None, []
-        attempts: dict[str, HistoryWindows] = {}
+        attempts: dict[str, AttemptIdentity] = {}
         for attempt in self.attempts.list_attempts(flow_id):
-            window = HistoryWindows(self, attempt)
-            if key := window.archive_key:
-                attempts.setdefault(key, window)
+            if not (session := attempt.codex_session_id):
+                continue
+            try:
+                HistoryQuery(session_id=session, attempt_id=attempt.id)
+            except ValidationError as exc:
+                raise ConversationFailure("history_unreadable") from exc
+            # Native backends share session files. Codex stores each Attempt independently.
+            key = session if session.startswith(("T-", "agy-")) else f"attempt:{attempt.id}"
+            attempts.setdefault(key, AttemptIdentity(attempt.id, session, attempt.session_generation))
         if len(attempts) > 128:
             raise ConversationFailure("history_limit")
         return execution.worker_id, list(attempts.values())
@@ -104,18 +117,27 @@ class ConversationService:
     async def read_flow_history(
         self, query: FlowHistoryQuery, resolve: Callable[[], HistorySource],
     ) -> FlowHistoryPage:
-        return await HistoryWindows.read_history(self, query, self._cursors, resolve)
+        return await self._cursors.read_history(self.activity, query, resolve)
 
     async def iter_items(self, attempt_id: int) -> AsyncIterator[HistoryItem]:
         """Read the selected Attempt without traversing earlier or later Attempts."""
         attempt = await asyncio.to_thread(self.attempts.get_attempt, attempt_id)
-        if not attempt:
+        if not attempt or not attempt.codex_session_id:
             raise ConversationFailure("no_session")
-        async for item in HistoryWindows(self, attempt).iter_items():
-            yield item
+        archive = await asyncio.to_thread(
+            self.activity.archived_history, attempt.flow_id, attempt.id, attempt.codex_session_id, attempt.session_generation,
+        )
+        cursor = None
+        while True:
+            page = await asyncio.to_thread(archive.page, cursor, 100)
+            for item in page.items:
+                yield item
+            if not page.has_more:
+                return
+            cursor = page.next_cursor
 
     async def read(self, flow_id: int, cursor: str | None, limit: int) -> ConversationPage:
-        """Read one session per HTTP page; control owns cross-session continuation."""
+        """Read one session per sync page; control owns cross-session continuation."""
         worker_id, attempts = await asyncio.to_thread(self._resolve, flow_id)
         if worker_id is None or not attempts:
             if cursor:
@@ -125,10 +147,7 @@ class ConversationService:
                 unavailable_reason="no_worker" if worker_id is None else "no_session",
             )
         fingerprint = hashlib.sha256(
-            json.dumps(
-                ["file-links-v4-revision-context", flow_id,
-                 [window.identity for window in attempts]]
-            ).encode()
+            json.dumps(["file-links-v4-revision-context", flow_id, attempts]).encode()
         ).hexdigest()
         # Invalidate pre-link archive checkpoints once, using the existing bounded
         # cursor-invalid recovery. The worker's native cursor/digest never changes.
@@ -148,10 +167,20 @@ class ConversationService:
                     raise ValueError("invalid flow cursor scope")
             except (ValueError, TypeError) as exc:
                 raise ConversationFailure("cursor_invalid") from exc
-        window = attempts[index]
+        target = attempts[index]
+        assert target.session_id
+        try:
+            query = HistoryQuery(session_id=target.session_id, attempt_id=target.attempt_id, cursor=inner_cursor, limit=limit)
+        except ValidationError as exc:
+            raise ConversationFailure("cursor_invalid" if inner_cursor is not None else "history_unreadable") from exc
         gap = None
         try:
-            page = await window.read(inner_cursor, limit)
+            owner = await asyncio.to_thread(self.attempts.session_worker, target.attempt_id)
+            if owner is None:
+                raise ConversationFailure("worker_unavailable")
+            page = await self.broker.query(owner, query)
+            if page.has_more and (not page.next_cursor or page.next_cursor == inner_cursor):
+                raise ConversationFailure("cursor_invalid")
         except ConversationFailure as exc:
             if exc.code not in ("worker_unavailable", "history_unavailable") or index + 1 == len(attempts):
                 raise
@@ -159,7 +188,7 @@ class ConversationService:
             gap = exc.code
             page = None
         # Only control attaches trusted Flow/Attempt attribution to worker records.
-        attribution = window.identity._asdict()
+        attribution = target._asdict()
         next_index, next_inner = index, page.next_cursor if page else None
         has_more = page.has_more if page else False
         if not has_more and index + 1 < len(attempts):

@@ -163,7 +163,7 @@ AGENTFLOW_CODEX_RUN_TIMEOUT_SECONDS=1200
 
 在 Worker 账号下安装并认证所允许的 CLI。授权列表不能为空或包含重复项；增减后端后需要重启 Worker，仅调整填写顺序没有影响。在这个范围内更改控制台默认值或创建 Attempt 时选择 Agent，均不需要重启。清除控制台覆盖恢复启动默认值。
 
-选择 `agy` 时，先在 Worker 的 PATH 中安装并配置 Antigravity CLI。可在控制台「设置」选择该 Worker 的 `agy models` 返回的模型和推理强度；未指定时使用 CLI 默认值。Worker 用 `agy -p` 执行任务，通过会话 ID 续接修订。Flow 的 HTTP MCP 配置按作业生成在仓库外。控制台的会话历史直接分页读取该 Worker 账号的本地 agy 日志，已有会话只要保留了日志也可查询。[会话历史的数据来源](../architecture/conversation-api.md) · [CLI 无界面模式](https://antigravity.google/docs/cli/headless/) · [额外工作目录的配置发现规则](https://antigravity.google/docs/customization-discovery/)
+选择 `agy` 时，先在 Worker 的 PATH 中安装并配置 Antigravity CLI。可在控制台「设置」选择该 Worker 的 `agy models` 返回的模型和推理强度；未指定时使用 CLI 默认值。Worker 用 `agy -p` 执行任务，通过会话 ID 续接修订。Flow 的 HTTP MCP 配置按作业生成在仓库外。控制面后台分页读取该 Worker 账号的本地 agy 日志，已有会话只要保留了日志也可查询。[会话历史的数据来源](../architecture/conversation-api.md) · [CLI 无界面模式](https://antigravity.google/docs/cli/headless/) · [额外工作目录的配置发现规则](https://antigravity.google/docs/customization-discovery/)
 
 在已配置 agy 的 Worker 账号下，从仓库根目录运行 `AGENTFLOW_TEST_LIVE_AGY=1 uv run pytest -q tests/test_agy_live.py` 可验收真实 CLI。测试会消耗模型配额，可用 `AGENTFLOW_TEST_AGY_MODEL` 指定本机 `agy models` 中的模型。它在临时 Git 仓库执行首轮编码和同会话修订，核对本地远端的提交、Flow MCP 回执和评审项编号。GitHub 接收 PR 的步骤使用测试替身。
 

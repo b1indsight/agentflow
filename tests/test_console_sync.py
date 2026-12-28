@@ -14,6 +14,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from app.contracts import conversation
+from app.contracts.console import ConsoleFailure
 from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.workers.conversation import ConversationService
 from app.controler.workflow.job_scheduling import JobSchedulingService
@@ -23,8 +24,10 @@ from app.github import GitHubApp
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.persistence.console_sync import ConsoleSyncStore, SyncClaim
+from app.persistence.history_archive import HistoryWriteError, HistoryWriter
+from app.persistence.history_migration import HistoryMigration
 from app.persistence.store import Store
-from tests.flow_fixtures import enqueue_job, sql_all, sql_exec, sql_one
+from tests.flow_fixtures import activity_record, enqueue_job, sql_all, sql_exec, sql_one
 from tests.workspace_fixtures import register_worker
 
 
@@ -136,7 +139,7 @@ async def test_queued_historical_ci_is_retired_without_github_reads(store, issue
 
 @pytest.mark.parametrize("resume_during_read", [False, True])
 async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
-    store, activity, issue_flow, service, resume_during_read, monkeypatch
+    store, activity, issue_flow, service, resume_during_read, monkeypatch, tmp_path
 ):
     attempt = store.attempts.get_current_attempt(issue_flow)
     assert attempt is not None
@@ -166,7 +169,7 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
             next_cursor="eof-checkpoint"
         )
     )
-    sync = ConsoleSynchronizer(Mock(spec=GitHubApp), conversations, database=store._db)
+    sync = ConsoleSynchronizer(Mock(spec=GitHubApp), conversations, database=store._db, history_root=tmp_path)
     claim = sync.store.claim()
     assert claim and claim.source == "worker" and claim.attempt_id == attempt.id
     if resume_during_read:
@@ -177,6 +180,7 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
         assert issue_flow.current_attempt_id != attempt.id
     await sync.handle(claim)
     conversations.read.assert_awaited_once_with(issue_flow.id, None, 50)
+    activity = ActivityStore(store.database, tmp_path)
     first = activity.page(issue_flow.id)
     message = next(i for i in first.items if i.source == "worker" and i.kind == "message")
     assert message.key == f"worker:{attempt.id}:0:record-1"
@@ -187,7 +191,12 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     summary = next(i for i in first.items if i.kind == "tool_call")
     assert summary.title == "shell\\u0000"
     assert summary.body == "x" * 2000
-    assert summary.metadata["summary_truncated"] and summary.metadata["query"] == "conversation"
+    assert summary.body_length == 3000
+    assert activity.content(issue_flow.id, summary.key, summary.version, 2000).text == "x" * 1000
+    assert "_history" not in summary.metadata
+    rows = sql_all(store, "SELECT body,metadata FROM console_activity WHERE source='worker'")
+    assert len(rows) == 3 and all(row["body"] == "" and "_history" in row["metadata"] for row in rows)
+    assert all("worker display body" not in str(row) and "x" * 100 not in str(row) for row in rows)
     ConsoleStore(store._db).request_sync(issue_flow.id)
     only_worker(store._db)
     if resume_during_read:
@@ -195,9 +204,15 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
         due = store.now() + timedelta(milliseconds=100)
         monkeypatch.setattr(store.database, "_clock", lambda: due)
     again = sync.store.claim()
-    assert again and again.cursor == "eof-checkpoint"
+    assert again and again.cursor == "jsonl-v1:eof-checkpoint"
     assert again.attempt_id == issue_flow.current_attempt_id
     await sync.handle(again)
+    conversations.read.assert_awaited_with(issue_flow.id, "eof-checkpoint", 50)
+    directory = tmp_path / str(issue_flow.id)
+    path = directory / f"{attempt.id}.jsonl"
+    assert list(directory.iterdir()) == [path]
+    records = path.read_bytes().splitlines()
+    assert [conversation.HistoryItem.model_validate_json(row) for row in records] == [item, tool, result]
     assert activity.page(issue_flow.id).snapshot == first.snapshot
     [answer] = [i for i in first.items if i.key == f"worker:{attempt.id}:0:record-3"]
     assert (answer.source, answer.author) == ("worker", "assistant")
@@ -647,3 +662,270 @@ def test_uncommitted_publication_is_not_a_reading_snapshot(store, activity, issu
         assert during.snapshot == before.snapshot
     assert activity.page(issue_flow.id, snapshot=during.snapshot).total == before.total
     assert activity.page(issue_flow.id).total == before.total + 1
+
+
+async def test_history_write_failure_preserves_checkpoint_and_replays_old_summary(store, issue_flow, tmp_path):
+    only_worker(store.database)
+    sql_exec(store, "UPDATE console_sync SET cursor='old-summary' WHERE source='worker'")
+    session = session_history(issue_flow)
+    page = conversation.ConversationPage(
+        flow_id=issue_flow.id, sessions=[session], next_cursor="end",
+        items=[conversation.HistoryItem(
+            id="first", role="assistant", kind="message", content=conversation.ConversationContent(text="saved"),
+        )],
+    )
+    conversations = Mock(spec=ConversationService)
+    conversations.read = AsyncMock(return_value=page)
+    legacy = f"worker:{session.attempt_id}:0:{session.session_id}"
+    sql_exec(store, "INSERT INTO console_sync(flow_id,source,pending,status) VALUES(%s,%s,FALSE,'available')",
+             (issue_flow.id, legacy))
+    root = tmp_path / "history"
+    root.touch()
+    sync = ConsoleSynchronizer(Mock(), conversations, database=store.database, history_root=root)
+    claim = sync.store.claim()
+    assert claim and claim.cursor == "old-summary"
+    await sync.handle(claim)
+    conversations.read.assert_awaited_once_with(issue_flow.id, None, 50)
+    assert sql_one(store, "SELECT pending,cursor,reason FROM console_sync WHERE source='worker'") == {
+        "pending": True, "cursor": "old-summary", "reason": "history_write_failed",
+    }
+
+    assert sql_one(store, "SELECT source FROM console_sync WHERE source=%s", (legacy,))
+    root.unlink()
+    sql_exec(store, "UPDATE console_sync SET next_at=now()")
+    retry = sync.store.claim()
+    assert retry and retry.claim_token != claim.claim_token
+    await sync.handle(claim)  # The old owner must not create a file.
+    assert not root.exists()
+    await sync.handle(retry)
+    path = root / str(issue_flow.id) / f"{session.attempt_id}.jsonl"
+    assert sql_all(store, "SELECT source,cursor FROM console_sync WHERE source LIKE 'worker:%'") == [
+        {"source": f"worker:{session.attempt_id}", "cursor": str(path.stat().st_size)},
+    ]
+    assert sql_one(store, "SELECT pending,cursor FROM console_sync WHERE source='worker'") == {
+        "pending": False, "cursor": "jsonl-v1:end",
+    }
+
+
+def test_attempt_archive_requires_complete_local_prefix_for_continuation(tmp_path):
+    writer = HistoryWriter(tmp_path, 3, 7, None)
+    assert writer.flush() == "0"
+    path = tmp_path / "3" / "7.jsonl"
+    assert path.read_bytes() == b""
+    record = conversation.HistoryItem(
+        id="recorded:1", role="assistant", kind="message",
+        content=conversation.ConversationContent(text="第一行\n第二行"),
+    )
+    writer.add(record)
+    end = writer.flush()
+    assert end == str(path.stat().st_size)
+    assert len(path.read_bytes().splitlines()) == 1
+    assert conversation.HistoryItem.model_validate_json(path.read_bytes()).id == "recorded:1"
+    path.write_bytes(b"short")
+    with pytest.raises(HistoryWriteError):
+        HistoryWriter(tmp_path, 3, 7, end).flush()
+    assert path.read_bytes() == b"short"
+    path.unlink()
+    with pytest.raises(HistoryWriteError):
+        HistoryWriter(tmp_path, 3, 7, end).flush()
+    assert not path.exists()
+
+
+async def test_worker_body_versions_use_immutable_jsonl_ranges(store, issue_flow, tmp_path):
+    flow_id = issue_flow.id
+    session = session_history(issue_flow)
+    conversations = Mock(spec=ConversationService)
+    sync = ConsoleSynchronizer(Mock(), conversations, database=store.database, history_root=tmp_path)
+    reader = ActivityStore(store.database, tmp_path)
+
+    async def publish(text):
+        only_worker(store.database)
+        sql_exec(store, "UPDATE console_sync SET next_at=now(),cursor=NULL WHERE source='worker'")
+        claim = sync.store.claim()
+        assert claim and claim.source == "worker"
+        record = conversation.HistoryItem(
+            id=f"{session.session_id}:recorded:1", role="assistant", kind="message",
+            content=conversation.ConversationContent(text=text),
+        )
+        conversations.read = AsyncMock(return_value=conversation.ConversationPage(
+            flow_id=flow_id, sessions=[session], items=[record], next_cursor="tail",
+        ))
+        await sync.handle(claim)
+
+    original = "甲🙂" * 1100
+    await publish(original)
+    first = reader.page(flow_id)
+    old = first.items[0]
+    assert old.body == original[:2000] and old.body_length == 2200
+    await publish("修正")
+    changed = reader.page(flow_id, since=first.snapshot)
+    assert changed.changes == {"edited": 1}
+    current = changed.items[0]
+    assert current.previous_version == old.version
+    assert reader.versions(flow_id, old.key).items == [old, current]
+    assert reader.page(flow_id, snapshot=first.snapshot).items == first.items
+    assert reader.content(flow_id, old.key, old.version, 1999, 10).text == original[1999:2009]
+    patch = reader.content(flow_id, old.key, current.version, 0, compare=True)
+    assert f"-{original}" in patch.text and "+修正" in patch.text
+    await publish("修正")
+    path = tmp_path / str(flow_id) / f"{session.attempt_id}.jsonl"
+    assert len(path.read_bytes().splitlines()) == 2
+    data = path.read_bytes()
+    path.write_bytes(data.replace("修正".encode(), "错误".encode()))
+    with pytest.raises(ConsoleFailure, match="history_unavailable"):
+        reader.content(flow_id, old.key, current.version, 0)
+    assert reader.page(flow_id, snapshot=first.snapshot).items == first.items
+    path.unlink()
+    with pytest.raises(ConsoleFailure, match="history_unavailable"):
+        reader.page(flow_id)
+
+
+async def test_inline_worker_migration_preserves_snapshot_and_legacy_progress(store, issue_flow, tmp_path, server_runtime):
+    flow_id, attempt_id = issue_flow.id, issue_flow.required_attempt_id
+    reader = ActivityStore(store.database, tmp_path)
+    migration = HistoryMigration(store.database)
+    for key in ("first", "second"):
+        # Model an existing pre-index row, bypassing the new public write guard.
+        reader._append(flow_id, activity_record(
+            issue_flow, f"worker:{key}", "worker", "message", "assistant",
+            body=key, attempt_id=attempt_id, metadata={"record_id": key, "session_generation": 0, "session_id": "old"},
+        ))
+    reader._append(flow_id, activity_record(
+        issue_flow, "worker:tool", "worker", "tool_result", "tool", body="preview", attempt_id=attempt_id,
+        metadata={"record_id": "old:tool", "session_generation": 0, "session_id": "old", "summary_truncated": True},
+    ))
+    path = tmp_path / str(flow_id) / f"{attempt_id}.jsonl"
+    sql_exec(store, "INSERT INTO console_sync(flow_id,source,pending,reason) VALUES(%s,%s,FALSE,'not_found')",
+             (flow_id, f"worker:{attempt_id}:0:old"))
+    before = reader.page(flow_id)
+    assert all(not item.body and not item.body_length for item in before.items if item.source == "worker")
+    first = next(item for item in before.items if item.key == "worker:first")
+    assert migration.legacy_attempts() == [(flow_id, attempt_id)]
+    broken = tmp_path / "broken"
+    broken.touch()
+    with pytest.raises(HistoryWriteError):
+        migration.migrate_attempt(broken, flow_id, attempt_id)
+    assert reader.page(flow_id) == before
+    with pytest.raises(ConsoleFailure, match="history_unavailable"):
+        reader.content(flow_id, first.key, first.version, 0)
+    assert sql_one(store, "SELECT body FROM console_activity WHERE key='worker:first'") == {"body": "first"}
+    runtime = server_runtime(settings={"history_root": tmp_path})
+    await runtime._migrate_history()
+    await runtime._migrate_history()  # Restart must not duplicate published versions.
+    assert not migration.legacy_attempts()
+    published = reader.page(flow_id, snapshot=before.snapshot)
+    assert [(i.key, i.version) for i in published.items] == [(i.key, i.version) for i in before.items]
+    assert reader.content(flow_id, first.key, first.version, 0).text == "first"
+    records = [conversation.HistoryItem.model_validate_json(line) for line in path.read_bytes().splitlines()]
+    assert [record.id for record in records] == ["first", "second", "tool"]
+    assert records[-1].truncated and records[-1].content.text == "preview"
+    assert not sql_one(store, "SELECT 1 FROM console_activity WHERE source='worker' AND body<>''")
+    assert sql_all(store, "SELECT source,reason FROM console_sync WHERE source LIKE 'worker:%'") == [
+        {"source": f"worker:{attempt_id}", "reason": "not_found"},
+    ]
+    sql_exec(store, "DELETE FROM console_sync WHERE source LIKE 'worker:%'")
+    with pytest.raises(HistoryWriteError):
+        migration.migrate_attempt(tmp_path, flow_id, attempt_id)
+    assert reader.page(flow_id).items == published.items
+
+
+async def test_unified_archive_reads_latest_slots_without_worker(store, issue_flow, tmp_path, monkeypatch):
+    from app.contracts.protocol.tools import FlowHistoryQuery, ForkFlow
+    from app.controler.workers.flow.fork_history import select_history
+    from app.controler.workers.history import AttemptIdentity, HistorySource
+    from app.domain.models import FlowExecution
+
+    flow_id = issue_flow.id
+    session = session_history(issue_flow)
+    attempt = store.attempts.get_current_attempt(issue_flow)
+    attempt.codex_session_id = session.session_id
+    store.attempts.update_attempt(attempt)
+    broker = AsyncMock()
+    service = ConversationService(broker, database=store.database, history_root=tmp_path)
+    source = HistorySource(
+        1, FlowExecution(flow_id=flow_id, worker_id="offline", workspace="x", generation=1),
+        AttemptIdentity(attempt.id, session.session_id, 0),
+    )
+    link = "/api/files/" + "a" * 32
+
+    def record(index, text, kind="message", role="assistant"):
+        return conversation.HistoryItem(
+            id=f"{session.session_id}:recorded:{index}", role=role, kind=kind,
+            call_id="private" if kind != "message" else None,
+            content=conversation.ConversationContent(text=text),
+        )
+
+    async def publish(items):
+        only_worker(store.database)
+        sql_exec(store, "UPDATE console_sync SET next_at=now(),dirty=FALSE WHERE source='worker'")
+        responses = Mock()
+        responses.read = AsyncMock(return_value=conversation.ConversationPage(
+            flow_id=flow_id, sessions=[session], items=items, next_cursor="tail",
+        ))
+        sync = ConsoleSynchronizer(Mock(), responses, database=store.database, history_root=tmp_path)
+        claim = sync.store.claim()
+        assert claim
+        await sync.handle(claim)
+
+    await publish([
+        record(1, "old"), record(2, "secret", "tool_call"), record(3, "secret", "tool_result", "tool"),
+        record(4, "hidden", role="system"), record(5, "last"),
+    ])
+    # One index query pins all pages even if a slot is revised between reads.
+    database = Mock(wraps=store.database)
+    reader = ActivityStore(database, tmp_path)
+    snapshot = reader.archived_history(flow_id, attempt.id, session.session_id, 0)
+    assert snapshot is not None
+    page = snapshot.page(None, 2)
+    assert page.has_more and page.items[0].content.text == "old"
+    await publish([record(1, "updated " + link)])
+    assert snapshot.page(None, 1).items[0].content.text == "old"
+    page = snapshot.page(page.next_cursor, 2)
+    assert page.has_more and page.items[0].kind == "tool_result"
+    page = snapshot.page(page.next_cursor, 2)
+    assert not page.has_more and page.items[0].content.text == "last"
+    assert len(database.method_calls) == 1
+    with monkeypatch.context() as patch:
+        patch.setattr("app.persistence.activity.MAX_HISTORY_SLOTS", 4)
+        with pytest.raises(conversation.ConversationFailure, match="history_limit"):
+            reader.archived_history(flow_id, attempt.id, session.session_id, 0)
+    assert service.activity.page(flow_id).total == 5
+
+    async def read(cursor=None):
+        return await service.read_flow_history(FlowHistoryQuery(flow_id=flow_id, limit=2, cursor=cursor), lambda: source)
+
+    tail = await read()
+    assert tail.older_cursor and tail.next_cursor
+    assert tail.items[0].status == "completed" and tail.items[1].text == "last"
+    older = await read(tail.older_cursor)
+    assert older.items[0].text == "updated " + "*" * len(link)
+    assert older.items[1].ref == tail.items[0].ref
+    assert (await read(tail.next_cursor)).status == "no_updates"
+    prefix = await select_history(service, ForkFlow(flow_id=flow_id, through_item_id=record(5, "").id), attempt.id)
+    assert isinstance(prefix, str) and "updated" in prefix and "last" in prefix
+    assert all(value not in prefix for value in ("old", "private", "secret", "hidden", link))
+    broker.query.assert_not_awaited()
+
+    # Re-check the caller after archive I/O just as for live responses.
+    revoked = Mock(side_effect=[source, conversation.ConversationFailure("cursor_invalid")])
+    with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
+        await service.read_flow_history(FlowHistoryQuery(flow_id=flow_id), revoked)
+    assert revoked.call_count == 2
+    await publish([record(6, "new")])
+    delta = await read(tail.next_cursor)
+    assert [item.text for item in delta.items] == ["new"]
+    # A pending publication makes even a valid file temporarily unavailable.
+    only_worker(store.database)
+    queue = sql_all(store, "SELECT * FROM console_sync ORDER BY source")
+    assert (await read()).status == "history_unavailable"
+    assert (await read(delta.next_cursor)).status == "history_unavailable"
+    with pytest.raises(conversation.ConversationFailure, match="history_unavailable"):
+        await anext(service.iter_items(attempt.id))
+    assert sql_all(store, "SELECT * FROM console_sync ORDER BY source") == queue
+    broker.query.assert_not_awaited()
+    await publish([record(1, "edited")])
+    with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
+        await read(tail.next_cursor)
+    (tmp_path / str(flow_id) / f"{attempt.id}.jsonl").unlink()
+    assert (await read()).status == "history_unavailable"
+    broker.query.assert_not_awaited()

@@ -18,8 +18,6 @@ from fastapi import (
     FastAPI,
     Header,
     HTTPException,
-    Path,
-    Query,
     Request,
     Response,
     WebSocket,
@@ -32,7 +30,6 @@ from starlette.responses import FileResponse, JSONResponse, RedirectResponse
 from starlette.websockets import WebSocketState
 
 from app.contracts.console import ConsoleFailure
-from app.contracts.conversation import ConversationFailure, ConversationPage
 from app.contracts.files import FileFailure
 from app.controler.config import ServerSettings
 from app.controler.http.console import router as console_router
@@ -155,31 +152,6 @@ def create_app(runtime: ServerRuntime | None = None) -> FastAPI:
             query.cancel()
             disconnect_scope.cancel()
             await asyncio.gather(query, disconnected, return_exceptions=True)
-
-    @application.get("/api/flows/{flow_id}/conversation", response_model=ConversationPage,
-                     dependencies=[Depends(_require_owner)])
-    async def conversation(
-        request: Request,
-        response: Response,
-        flow_id: int = Path(gt=0),
-        cursor: str | None = Query(default=None, min_length=1, max_length=2048),
-        limit: int = Query(default=100, ge=1, le=500),
-    ) -> ConversationPage | Response:
-        runtime: ServerRuntime = request.app.state.runtime
-        headers = {"Cache-Control": "no-store"}
-        try:
-            done, page = await _run_until_disconnect(request, runtime.conversations.read(flow_id, cursor, limit))
-            if not done:
-                return Response(status_code=499, headers=headers)
-            response.headers.update(headers)
-            assert page is not None
-            return page
-        except ConversationFailure as exc:
-            status = {"flow_not_found": 404, "worker_unavailable": 503, "query_timeout": 504,
-                      "query_busy": 503, "cursor_invalid": 409}.get(exc.code, 502)
-            raise HTTPException(status, exc.code, headers=headers) from exc
-        except (DatabaseError, PoolTimeout) as exc:
-            raise HTTPException(503, "database_unavailable", headers=headers) from exc
 
     @application.get("/api/files/{link_id}", dependencies=[Depends(_require_owner)])
     async def file_content(request: Request, link_id: str) -> Response:

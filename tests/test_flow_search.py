@@ -1,7 +1,7 @@
 """Exercise Flow search and delegation through authenticated worker routes."""
 
 from threading import get_ident
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -245,7 +245,7 @@ async def test_fork_rechecks_authority_before_returning_excerpts(store, prepared
     attempt.codex_session_id = SESSION
     store.attempts.update_attempt(attempt)
 
-    async def read_and_stop(*args):
+    def read_and_stop(*args):
         with store.transaction() as tx:
             tx.lock_workflow(source.id)
             tx.stops.request(source.id)
@@ -254,10 +254,11 @@ async def test_fork_rechecks_authority_before_returning_excerpts(store, prepared
             for index in (1, 2)
         ])
 
-    read = AsyncMock(side_effect=read_and_stop)
-    monkeypatch.setattr(runtime.conversations.broker, "query", read)
+    archive = Mock(version=1)
+    archive.page.side_effect = read_and_stop
+    monkeypatch.setattr(runtime.conversations.activity, "archived_history", Mock(return_value=archive))
     other = store.flows.create_flow("other/repo", 1, 99)
     assert (await call(command=tools.ForkFlow(flow_id=other.id))).error == "fork_source_unavailable"
-    read.assert_not_awaited()
+    archive.page.assert_not_called()
     result = await call(command=tools.ForkFlow(flow_id=source.id, through="CSV"))
     assert result.error == "inactive coding assignment" and result.flow_id is None and result.candidates is None

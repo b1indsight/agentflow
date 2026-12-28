@@ -3,11 +3,14 @@
 from datetime import timedelta
 from typing import Any
 
+from app.contracts.conversation import HistoryItem
 from app.controler.workflow.attempts import AttemptService
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import DeliveryState, Flow, Job, JobKind
 from app.github.console import Observation
+from app.persistence.activity import ActivityStore
 from app.persistence.database import required
+from app.persistence.history_archive import HistoryWriter
 from app.persistence.store import Store
 
 PNG_IMAGE = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAIAAAB7QOjd"
@@ -60,3 +63,28 @@ def activity_record(flow: Flow, key: str, source: str, kind: str, author: str, *
 
 def later(item: Observation, seconds: int, **changes: Any) -> Observation:
     return item.model_copy(update={"updated_at": item.updated_at + timedelta(seconds=seconds), **changes})
+
+
+def publish_activity(activity: ActivityStore, flow: Flow, item: Observation) -> bool:
+    """Use the same file-backed Worker path in display, pagination and comparison tests."""
+    if item.source != "worker":
+        return activity.append(flow.id, item)
+    assert activity.history_root is not None
+    attempt_id = flow.required_attempt_id
+    path = activity.history_root / str(flow.id) / f"{attempt_id}.jsonl"
+    writer = HistoryWriter(activity.history_root, flow.id, attempt_id, str(path.stat().st_size) if path.exists() else None)
+    record = HistoryItem.model_validate({
+        "id": item.key, "role": item.author, "kind": item.kind, "content": {"text": item.body},
+    })
+    added = activity.append_worker(flow.id, item.model_copy(update={"attempt_id": attempt_id}), writer, record)
+    writer.flush()
+    return added
+
+
+async def publish_history_page(store, runtime, flow_id):
+    """Run a background page separately from any MCP or Fork request."""
+    sql_exec(store, "UPDATE console_sync SET pending=TRUE,dirty=FALSE,next_at='-infinity'"
+             " WHERE flow_id=%s AND source='worker'", (flow_id,))
+    claim = runtime.console.store.claim()
+    assert claim and claim.flow_id == flow_id and claim.source == "worker"
+    await runtime.console.handle(claim)

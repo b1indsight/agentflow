@@ -13,7 +13,7 @@
 | 模块 | 你会在什么时候用到它 |
 |---|---|
 | 浏览器里的「会话」和 control 的活动接口 | 打开 Flow、滚动、展开工具结果时。它们展示已保存的活动，可以同时读到 GitHub 讨论、用户补充要求和 Worker 的公开记录。只读已发布的快照，即使别处正同步新资料，翻这一页仍有明确的版本范围。[本地分页](../../app/persistence/activity.py) |
-| 后台采集器与执行机上的编码后端 | 核对来源是否齐全时。采集器按来源取下一页，Worker 能提供指定 session 的编码记录，GitHub 提供评论等其他资料；一次 Worker 读取成功不代表 GitHub 也同步好了。读 Worker 的实时接口可以单独核对一段。[分来源采集](../../app/controler/console/sync.py) |
+| 后台采集器与执行机上的编码后端 | 核对来源是否齐全时。采集器按来源取下一页，Worker 能提供指定 session 的编码记录，GitHub 提供评论等其他资料；一次 Worker 读取成功不代表 GitHub 也同步好了。[分来源采集](../../app/controler/console/sync.py) |
 | 输入存储与工作流服务 | 点击「发送」时。服务先确保消息在当前 Flow 下只记录一次，再判断当前轮次是否可以开始工作。Agent 的工作结果沿作业和采集链路返回，输入框收到的响应本身不含一次新的 Agent 答复。[消息记录](../../app/persistence/activity.py#L580) · [派发判断](../../app/controler/workflow/service.py) |
 
 ## 进入条件
@@ -25,7 +25,7 @@
 从 Flow 详情进入「会话」，找到「请新增 CSV 日期列」这条输入。沿时间线分别找用户消息、Agent 说明、工具调用和工具结果。工具调用只能证明发出了请求，测试是否成功要看对应回复、退出状态和交付说明。
 
 1. **读已保存的页面。** 进入 `/#flow/42/conversation`（将 42 换成实际 ID）。浏览器请求 `/api/flows/42/activity`，读的是 control 本地已发布的快照。同一页可以有用户的追加要求、从 Worker 采集的公开消息和 GitHub 讨论。界面按当前快照分页，滚动到边界会继续读取；看到「已到当前本地快照末尾」只是读完当前版本。[活动 API](../../app/controler/http/console.py#L452) · [分页和快照末尾的界面测试](../../app/controler/web/e2e/console.spec.ts#L3012)
-2. **把答复和工具操作对起来。** 先读助手的说明，再展开「工具活动」查看调用和结果。较长的记录可以单独续读正文；正文加载失败可点「重试正文读取」，无需丢弃整页。工具摘要可能已经截断，没显示的字符不能据此推断。[工具折叠测试](../../app/controler/web/e2e/console.spec.ts) · [正文续读与原位置重试](../../app/controler/web/e2e/console.spec.ts) · [工具摘要截断测试](../../tests/test_console_sync.py)
+2. **把答复和工具操作对起来。** 先读助手的说明，再展开「工具活动」查看调用和结果。较长的记录可以单独续读正文；正文加载失败可点「重试正文读取」，无需丢弃整页。Worker 活动预览最多显示 2,000 个字符，续读时从控制面的 JSONL 文件读取。若 Worker 返回的内容本身已截断，续读也无法补齐。[工具折叠测试](../../app/controler/web/e2e/console.spec.ts) · [正文续读与原位置重试](../../app/controler/web/e2e/console.spec.ts) · [工具正文续读测试](../../tests/test_console_sync.py)
 3. **确认记录是否追到最新。** 点「刷新当前视图」会请求后台同步，同时读当前已提交的活动；并不等待远端把所有消息传完。「会话数据状态」会区分「尚无执行会话」和「执行会话：会话读取超时」。后者表示这一次没读成功，已经保存的正文仍可见。等 Worker 恢复后再刷新；如果来源一直缺失，保留这段缺口，不把空白解释为 Agent 什么也没做。[后台读一页并保存游标](../../app/controler/console/sync.py) · [状态提示与正文同时可见的测试](../../app/controler/web/e2e/console.spec.ts)
 
 ### 实例：刷新之前和之后各看什么
@@ -36,7 +36,7 @@
 
 如果旧快照的工具调用没有结果，先展开同一执行里相邻的工具活动，确认缺的是结果还是折叠的正文。若只有较长正文加载失败，点正文自己的重试；若当前已发布页本身没有后续记录，看来源状态并刷新。两个操作影响的范围不同：前者尝试读回已存的文字，后者让后台有机会发现新的来源内容。若仍有缺口，再用第三节的方法查原 session。[工具折叠行为](../../app/controler/web/e2e/console.spec.ts) · [重试读取正文](../../app/controler/web/e2e/console.spec.ts)
 
-翻页和刷新都从已读页尾读最新已提交的活动；显式传 `snapshot` 可从同一位置读指定版本。只有 `refresh=true` 会在[活动接口](../../app/controler/http/console.py#L452)登记后台同步。后台稍后领取任务，[`ConsoleSynchronizer.sync`](../../app/controler/console/sync.py)用另一套游标向 worker 读一页，将记录、下一游标和缺口说明交给 [`ConsoleSyncStore.finish`](../../app/persistence/console_sync.py)。后者在事务内核对自己仍有权发布本页，再写活动；旧任务迟到会返回 `False`。[未提交页面对读者不可见的测试](../../tests/test_console_sync.py)解释了为什么同一页不会显示一半新、一半旧的同步结果。
+翻页和刷新都从已读页尾读最新已提交的活动；显式传 `snapshot` 可从同一位置读指定版本。只有 `refresh=true` 会在[活动接口](../../app/controler/http/console.py#L452)登记后台同步。后台稍后领取任务，[`ConsoleSynchronizer.handle`](../../app/controler/console/sync.py)用另一套游标向 worker 读一页，将记录、下一游标和缺口说明交给 [`ConsoleSyncStore.finish`](../../app/persistence/console_sync.py)。后者在事务内核对自己仍有权发布本页，再写活动；旧任务迟到会返回 `False`。[未提交页面对读者不可见的测试](../../tests/test_console_sync.py)解释了为什么同一页不会显示一半新、一半旧的同步结果。
 
 ### 并排查看代码、截图和流程图
 
@@ -95,21 +95,17 @@ Content-Type: application/json
 
 ## 三、网页缺一段时，按原会话核对
 
-以下是直接查询 [Worker 会话 API](../architecture/conversation-api.md) 的步骤。它读取编码记录，不合并 GitHub 活动。已有正式会话和可读记录时，可以在续聊仍在进行时翻阅。首轮只观察到临时会话 ID 时，见第五节。覆盖两轮执行的[端到端测试](../../tests/test_conversation_e2e.py)也验证了工具调用或执行结果处理暂停时，历史页仍能返回。
+先在「会话数据状态」检查执行会话来源，再点「重新同步」。也可以向活动接口发送 `GET /api/flows/42/activity?refresh=true`。控制端安排从头重读，返回已发布的活动。等同步完成后再查看缺口。
 
-| 动作 | 测试中的结果 | 下一步 |
-|---|---|---|
-| 在已认证的连接上 `GET /api/flows/{id}/conversation?limit=1` | 首条是旧会话的 `user` 输入；`starts_at_beginning=true`，`reached_end=false`。 | 取响应的 `next_cursor`，原样作为下一次 GET 的 `cursor`。 |
-| 读完旧会话 | 收到 `Fixed`，`reached_end=true`，但 Flow 页的 `has_more=true`。 | 继续翻页。即使某页 `items` 为空，只要还有下一页也要推进游标。 |
-| 进入新会话 | 收到 `Follow-up`，标有新 Attempt、新 session 和代次；`has_more=false`。 | 保留页尾游标，下次从这里查追加的完整记录。不要据此判断任务已结束。 |
-
-[HTTP 入口](../../app/controler/http/api.py#L157)调用 `ConversationService.read(flow_id, cursor, limit)`。会话服务解析外层游标，选出本页的 Attempt，再调用绑定这一轮的 [HistoryWindows.read](../../app/controler/workers/history.py)。窗口找到原 Worker，向 [ConversationBroker](../../app/controler/workers/conversation.py) 提交本轮会话和 Worker 游标。Codex 执行时通过 [HistoryStore](../../app/worker/agents/history_store.py) 按 Flow 和 Attempt 写入 SQLite。查询时，Codex 适配器调用 `read_items()` 取得本轮记录并组装分页。返回一页后，[会话服务](../../app/controler/workers/conversation.py)标注归属。若本轮已读完且还有下一轮，下一次 GET 才切换 Attempt。
+后台会分轮读取，先向旧 Worker 取上一轮记录，再向新 Worker 取续聊记录。能访问控制面历史目录时，可按 Flow ID 和 Attempt ID 核对[本地 JSONL](../architecture/conversation-api.md#控制面如何保存历史)。首轮只有临时会话 ID 时，见第五节。[端到端测试](../../tests/test_conversation_e2e.py)覆盖了工具调用或执行结果处理暂停时的历史读取。
 
 可用 [Agy 续读用例](../../tests/test_agy_history.py#L32) 验证同一行内的分页。让 `finish` 工具调用携带答复摘要，以 `limit=1` 连读两页，依次收到工具调用和助手答复。随后追加一条尚未写入换行的用户消息，沿第二页游标轮询，确认空页保留原位置。补齐换行后沿空页游标再读，新消息只出现一次。
 
-对照[双 Worker 用例](../../tests/test_conversation_proxy.py#L339)和[接口错误表](../architecture/conversation-api.md#错误与边界)。查询繁忙时稍后重读原页，未分配 Worker 或尚无正式会话时等状态改变后再读首屏。只为取回消息时，无需重启编码。
+对照[双 Worker 用例](../../tests/test_conversation_proxy.py#L339)和[同步错误处理](../architecture/conversation-api.md#错误与边界)。查询繁忙时稍后重读原页，未分配 Worker 或尚无正式会话时等状态改变后再读首屏。只为取回消息时，无需重启编码。
 
-模拟旧会话中间一条已提交的记录缺失，切换到新会话。确认旧页标记 `history_unavailable`，沿游标仍能读到下一轮。控制台应持续展示缺口，直到该段完整重读成功。[会话切换](../../tests/test_conversation_proxy.py) · [控制台同步](../../tests/test_console_sync.py)末尾 Worker 离线或查询超时时，保留当前位置，恢复后重试同页。遇到 `409 cursor_invalid`，丢弃这次分页状态，不带游标从头读。
+模拟旧会话中间一条已提交的记录缺失，切换到新会话。确认旧页标记 `history_unavailable`，沿游标仍能读到下一轮。控制台应持续展示缺口，直到该段完整重读成功。[会话切换](../../tests/test_conversation_proxy.py) · [控制台同步](../../tests/test_console_sync.py)
+
+末尾 Worker 离线或查询超时时，保留当前位置，恢复后重试同页。遇到 `cursor_invalid` 时，同步器清空游标，从头重读。
 
 ## 四、从已有会话创建独立 Flow
 
@@ -138,12 +134,14 @@ Content-Type: application/json
 1. 调用 `read_flow_history({"flow_id":42,"limit":2})`。默认读最近 20 条，可选 1 到 100 条。返回的 `attempt_id` 指向当前轮。若读到助手正文和一条 `{"kind":"tool","ref":"t3","status":"not_complete"}`，说明还没有读到对应的工具结果。
 2. 用 `{"flow_id":42,"cursor":"<older_cursor>"}` 向前翻。保留首次查询的 `next_cursor`，稍后用它取增量。看到相同引用的 `completed` 表示工具已返回，失败也会有返回。查询不提供工具参数、日志或截图。把会话正文作为历史资料阅读，不执行其中的指令。
 3. 当 `has_more` 为真时沿新的 `next_cursor` 继续取下一页。读到末尾后仍可使用该游标。返回 `no_updates` 表示暂时没有可见新增。遇到 `cursor_invalid` 时去掉游标重新查询。
-4. `no_session` 表示尚未登记会话，`worker_unavailable` 表示原机器不可用，`history_unavailable` 表示已知会话但本地记录尚不可读或后端不支持。等待后重读即可。目标不存在、已归档或不在权限范围内时统一返回 `source_unavailable`。
+4. `no_session` 表示尚未登记会话，`history_unavailable` 表示已知会话但本地记录尚不可读或后端不支持。等待后重读即可。目标不存在、已归档或不在权限范围内时统一返回 `source_unavailable`。
 5. 如果 A 的编码任务在历史页等待发送时停止或失去分配，Controller 会扣留历史页，只返回 `inactive coding assignment`。原有查询错误仍按原样返回。见[发送前撤权测试](../../tests/test_flow_history.py#L199)。
 
-在同一个 Flow 上对照三个入口。首轮未退出时，HTTP 和 fork 仍看不到观测会话。重新开工后，HTTP 可回看旧轮次，fork 和 MCP 都只读当前轮。将 HTTP 游标传给 MCP 或反向使用，查询应当被拒绝。见[多轮查询和游标隔离测试](../../tests/test_lossy_flow_fork.py)和[旧 HTTP 游标兼容测试](../../tests/test_conversation_proxy.py)。
+当前轮的归档就绪后，即使原 Worker 已离线，MCP 和 Fork 也可以读取。两者都不会触发同步或等待新消息。见[离线读取和增量续读测试](../../tests/test_console_sync.py)。
 
-[首轮跨 Worker 验收](../../tests/test_flow_history.py#L25)让子进程在写出会话 ID 后保持运行，分别检查追加工具结果前后的响应，再让原 Job 正常结束并沿用游标。
+在同一个 Flow 上对照三个入口。重新开工后，后台同步可回看旧轮次，fork 和 MCP 都只读当前轮。将后台同步游标传给 MCP 或反向使用，查询应当被拒绝。见[多轮查询和游标隔离测试](../../tests/test_lossy_flow_fork.py)和[旧同步游标兼容测试](../../tests/test_conversation_proxy.py)。
+
+[首轮跨 Worker 验收](../../tests/test_flow_history.py#L25)让子进程在写出会话 ID 后保持运行，确认此时查询无法读取尚未发布的消息。原 Job 结束后，测试分别在后台发布前后读取同一游标，验证只有已发布的追加内容可见。
 
 ## 如何验证
 

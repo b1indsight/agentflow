@@ -56,6 +56,8 @@ spec:
             cpu: '1'
             memory: 512Mi
         volumeMounts:
+        - name: history
+          mountPath: /var/lib/agentflow
         - name: agentflow-app-key
           mountPath: /run/secrets/github
           readOnly: true
@@ -104,6 +106,9 @@ spec:
             port: wss
           periodSeconds: 5
       volumes:
+      - name: history
+        persistentVolumeClaim:
+          claimName: agentflow-serve-history
       - name: agentflow-app-key
         secret:
           secretName: agentflow-app-key

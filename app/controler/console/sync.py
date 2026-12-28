@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable
 from datetime import UTC, datetime
 from functools import partial
+from pathlib import Path
 
 from loguru import logger
 from psycopg import Error as DatabaseError
@@ -16,6 +17,9 @@ from app.github import GitHubApp, GitHubError, Repository, retry_delay
 from app.github.console import Observation, read_source, sources
 from app.persistence.console_sync import ConsoleSyncStore, SyncClaim
 from app.persistence.database import Database
+from app.persistence.history_archive import HistoryWriteError
+
+_HISTORY_CURSOR = "jsonl-v1:"
 
 
 async def _drain[T](future: asyncio.Future[T]) -> T:
@@ -42,8 +46,9 @@ class ConsoleSynchronizer:
     """
 
     def __init__(
-        self, github: GitHubApp, conversations: ConversationService, *, database: Database
+        self, github: GitHubApp, conversations: ConversationService, *, database: Database, history_root: Path | None = None
     ) -> None:
+        self.history_root = history_root
         self.github = github
         self.conversations = conversations
         self.store = ConsoleSyncStore(database)
@@ -101,9 +106,16 @@ class ConsoleSynchronizer:
                         )
                     )
                 elif claim.source == "worker":
-                    page = await self.conversations.read(claim.flow_id, claim.cursor, 50)
+                    cursor = claim.cursor
+                    if self.history_root is not None and cursor:
+                        # Old checkpoints do not cover JSONL files. Replay from the first page once.
+                        cursor = cursor.removeprefix(_HISTORY_CURSOR) if cursor.startswith(_HISTORY_CURSOR) else None
+                    page = await self.conversations.read(claim.flow_id, cursor, 50)
                     if page.flow_id != claim.flow_id:
                         raise ConversationFailure("invalid_response")
+                    checkpoint = page.next_cursor
+                    if self.history_root is not None and checkpoint:
+                        checkpoint = _HISTORY_CURSOR + checkpoint
                     limitations: list[str] = []
                     items = [self._worker(item, page.sessions[0], claim) for item in page.items]
                     if any(item.truncated for item in page.items):
@@ -112,7 +124,8 @@ class ConsoleSynchronizer:
                         lambda: self.store.finish(
                             claim,
                             items,
-                            cursor=page.next_cursor,
+                            cursor=checkpoint,
+                            history_root=self.history_root, records=page.items,
                             more=page.has_more,
                             limitations=limitations,
                             unavailable_reason=page.unavailable_reason,
@@ -142,6 +155,9 @@ class ConsoleSynchronizer:
                             children=page_remote.child_sources,
                         )
                     )
+        except HistoryWriteError:
+            logger.warning("Failed to save local history for Flow {}, retrying", claim.flow_id)
+            await self.db(lambda: self.store.fail(claim, "history_write_failed", delay=30))
         except ConversationFailure as error:
             reset = error.code == "cursor_invalid"
             await self.db(
@@ -198,12 +214,10 @@ class ConsoleSynchronizer:
         if item.kind != "message":
             body = body or item.content.arguments or ""
             original_size = len(body)
-            body = body[:2000]
             metadata.update(
                 summary=True,
                 displayed_characters=original_size,
-                summary_truncated=original_size > len(body),
-                query="conversation",
+                summary_truncated=False,
                 arguments_available=item.content.arguments is not None,
             )
         return Observation(

@@ -1,5 +1,7 @@
 # Changelog
 
+- 控制台只从 JSONL 读取 Worker 正文。旧记录迁移完成前，列表显示元数据，正文请求返回 503。
+
 - M5 F4：Docker smoke 保持 worker 运行并验证 serve 换 IP 后连接 epoch 更新，排除旧 online 状态及容器重启误报。
 
 - M5 F2：补充真实并发接收提交顺序回归，并验证移除事务锁会导致测试失败。
@@ -7,6 +9,14 @@
 - M5 F8：恢复测试从实际连接读取 fixture 端口，兼容 URL 省略端口的 libpq 配置。
 
 ## Unreleased
+
+- 网页、MCP 和 Fork 共用控制面历史查询服务。MCP 和 Fork 只读已提交的 JSONL 快照，归档未就绪时立即报告 `history_unavailable`。同步任务仅由后台循环领取。MCP 和 Fork 在同一快照内复用一次查询得到的索引，超过 32,000 条时返回 `history_limit`。
+
+- Worker 消息和工具正文改由每个 Attempt 的 JSONL 文件提供，`console_activity` 只保存这些活动的元数据和索引。启动时独立迁移旧正文，备份和恢复时需同时保留 PostgreSQL 和历史目录。
+
+- 移除 `GET /api/flows/{flow_id}/conversation`。网页会话页继续使用 `GET /api/flows/{flow_id}/activity` 读取已同步的活动，追加 `refresh=true` 可请求后台同步。
+
+- 控制面后台同步按 Flow 分目录，每个 Attempt 保存一个 JSONL 文件。归档记录 ID 去掉会话前缀，PostgreSQL 保存已提交的字节进度，写入失败保留原游标并重试。[目录与恢复](docs/architecture/conversation-api.md#控制面如何保存历史)
 
 - Worker 精简 Agent 驱动与历史子系统：Amp 改用单遍增量流解析器 `_AmpStream` 接入 `stream_stdout` 并移除 `observe_stdout` 与 8 MiB stdout 全量缓冲，`amp/history.py` 拆平 `_RepairBuilder`、共用块投影与 `open_history_file` 安全打开；`cli_process.py` 与 `history_store.py` 统一复用 `async_utils.shield_join`（支持 `on_cancel` 即时中止）；`CliCodingAgent` 上提共享执行信封、脱敏前原始长度校验与环境拼装并清理 Codex/Agy/Bub 冗余代码（同时统一 `parse_agy_session_id` 修复 `agy/usage.py` 非法 UUID 未捕获 `ValueError`）；`codex/converter.py` 拆离实时与回放转换，`history_redaction.py` 统一 `redact_history_item`/`tool_summary`，Codex 分页与初始模型设置迁入 `codex/history.py`（消费调用方传入的惰性行流，保持单向无存储依赖）；`history_links.py` 收窄 `_spans` 至文本目标并在 `_prepare` 合并内联媒体、短路纯文本 `link_record`；对外功能、协议、历史格式、权限控制与包边界保持不变。
 
