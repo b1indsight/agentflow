@@ -580,6 +580,37 @@ def test_mixed_jobs_use_creation_order_and_independent_capacity(store: Store, wo
     assert first.workspace != second.workspace
 
 
+@pytest.mark.parametrize("ask_first", [False, True])
+def test_priority_preserves_standalone_ask_turn(store, monkeypatch, ask_first):
+    # A later deployment takes the research slot, not the independent Ask's next turn.
+    from app.persistence.assignments import AssignmentStore
+
+    connect(store, "a", execution_limit=2)
+    provision(store, "a")
+    provision(store, "a", 1)
+    store.workers.worker_ready("a", "epoch", ask.InferenceCapability(adapter_version="test"))
+    if not ask_first:
+        study = queued(store)
+        store.flows.set_initial_priority(study.flow_id, models.FlowPriority.RESEARCH)
+    question = store.jobs.enqueue_ask(AskTask(input=ask.StandaloneAskInput(
+        messages=[ask.AskMessage(role="user", content="Summarize")],
+    )))
+    release = queued(store, 2)
+    store.flows.set_initial_priority(release.flow_id, models.FlowPriority.DEPLOY)
+    scheduler = JobSchedulingService(store.database)
+    if not ask_first:
+        assert scheduler.assign_job("a", "first", "epoch", blocked_flows=frozenset()).id == release.id
+
+    def unexpected(*args):
+        pytest.fail("standalone Ask should not lock or evaluate workspace offers")
+
+    if ask_first:
+        monkeypatch.setattr(AssignmentStore, "scheduling_snapshot", unexpected)
+    assert scheduler.assign_job("a", "ask", "epoch", blocked_flows=frozenset()).id == question.id
+    if not ask_first:
+        assert claim(store).id == study.id
+
+
 @pytest.mark.isolated_schema
 def test_slot_upgrade_preserves_both_claims_and_review_link(store: Store, postgresql_url: str) -> None:
     connect(store, "a")

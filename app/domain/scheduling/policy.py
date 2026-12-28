@@ -10,7 +10,7 @@ from app.domain.scheduling.resources import DEFAULT_DEMAND, reservation_total, r
 
 
 def workspace_rank(priority: FlowPriority | None, misses: int) -> tuple[int, int]:
-    """Lower ranks win. Stable ordering preserves FIFO when both terms tie."""
+    """Lower ranks win. Break ties by the original job queue order."""
     base = list(FlowPriority).index(priority or FlowPriority.FEAT)
     return max(0, base - misses // 3), -misses
 

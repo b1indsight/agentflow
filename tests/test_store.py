@@ -144,6 +144,21 @@ def test_child_flow_ids_survive_upgrade_and_restart(store):
     assert store.flows.set_child_flow_ids(parent.id, []).child_flow_ids == []
 
 
+@pytest.mark.isolated_schema
+def test_historical_card_backfills_priority_without_activity(store, service):
+    # History-only cards retain their last publication when the live schema is upgraded.
+    flow = store.flows.create_flow("owner/repo", 1, 42)
+    service.cancel(flow)
+    sql_exec(store, "UPDATE flows SET history_only=true WHERE id=%s", (flow.id,))
+    sql_exec(store, "UPDATE console_flows SET facts=facts-'priority'")
+    sql_exec(store, "ALTER TABLE flows DROP COLUMN priority")
+    before = store.database.scalar("SELECT activity_version FROM console_flows")
+    store.init_db()
+    store.init_db()
+    assert ConsoleStore(store.database).detail(flow.id).priority == "feat"
+    assert store.database.scalar("SELECT activity_version FROM console_flows") == before
+
+
 def test_historical_flow_rejects_child_changes(store, service):
     # Imported history remains read-only even when all child IDs are valid.
     parent = store.flows.create_flow("owner/repo", 1, 42)

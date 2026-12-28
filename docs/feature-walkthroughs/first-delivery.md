@@ -22,6 +22,8 @@
 
 两项都能在该机执行时，先领部署。每次完成部署、释放绑定，再加入新的部署。调研连续落选 15 次后，第 16 次应先于新部署获选。详情仍显示基础值 `research`。只与文档竞争时，连续落选 3 次即可追平，下一次先领调研。见[持续竞争测试](../../tests/test_resource_placement.py)和[并发领取及回滚测试](../../tests/test_workspace_claims.py)。
 
+验证混合队列时，在调研和部署之间插入一条独立 Ask。让同一台 Worker 能承接这三项任务，连续领取的顺序应为部署、独立 Ask、调研。再让仅支持小于 4096 字节输出的 Worker 提供 JSON 推理，确认新建的根 Flow 按 `feat` 继续调度。见[混合队列测试](../../tests/test_workspace_claims.py)和[推理降级测试](../../tests/test_resource_placement.py)。
+
 ## 确认全局剩余名额
 
 在控制端运行 `agentflow flow quota`。若显示 `unarchived=19 limit=20`，所有用户、Agent、仓库和 Worker 合计还能创建或重开一个任务。等待依赖、排队、运行、等待输入、评审、阻塞和收尾都占名额。管理员可用 `agentflow flow quota --limit 30` 设置正整数上限。降低上限不会中断已有任务。

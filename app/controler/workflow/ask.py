@@ -32,14 +32,14 @@ class AskJobs:
     """
 
     def __init__(self, database: Database, *,
-                 flow_id: int | None = None, batch_id: int | None = None, initial_id: int | None = None) -> None:
+                 flow_id: int | None = None, batch_id: int | None = None, initial: Job | None = None) -> None:
         self.jobs = JobStore(database)
         self.flow_id, self.batch_id = flow_id, batch_id
-        self.initial_id = initial_id
+        self.initial = initial
 
     async def ask(self, task: StandaloneAskInput, *, wait: bool = False) -> StandaloneAskOutput:
         job = await database_work(
-            self.jobs.enqueue_ask, AskTask(input=task), flow_id=self.flow_id, batch_id=self.batch_id, initial_id=self.initial_id,
+            self.jobs.enqueue_ask, AskTask(input=task), flow_id=self.flow_id, batch_id=self.batch_id, initial=self.initial,
             validation="review" if self.batch_id is not None else "text",
         )
         try:

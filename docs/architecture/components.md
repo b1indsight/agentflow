@@ -99,11 +99,11 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ### 多个 Flow 同时能执行时先领哪一个
 
-[首次评估](../../app/controler/workflow/placement.py)用冻结的任务输入判断主要交付目标。根 Flow 的分类与资源需求共用一次结构化 Ask，分别校验。没有资源上报时只分类。无 JSON 推理能力、分类缺失或失败时按 `feat` 处理。[FlowStore](../../app/persistence/flows.py)只填充尚未确定的 `priority`。重试、重开或重新评估资源都保留基础值，控制台列表和详情通过同名字段返回它。
+[首次评估](../../app/controler/workflow/placement.py)用冻结的任务输入判断主要交付目标。根 Flow 的分类与资源需求共用一次结构化 Ask，分别校验。没有资源上报时先分类。若绑定前收到资源上报，控制端复用原文补评资源需求。无兼容推理能力、分类缺失或失败时按 `feat` 处理。[FlowStore](../../app/persistence/flows.py)只填充尚未确定的 `priority`。重试、重开或重新评估资源都保留基础值。控制台列表和详情通过同名字段返回它，升级时也会给历史卡片补上该字段并保留原活动记录。
 
 [领取服务](../../app/controler/workflow/job_scheduling.py)在 Worker 锁下复查连接、绑定和容量，按 Flow 取可执行的工作区队首，未绑定的 INITIAL 还要通过选机检查。[领域策略](../../app/domain/scheduling/policy.py)按 `deploy > fix > feat > refactor > docs > research` 比较基础等级，每落选 3 次临时升一级。最高为 `deploy`。同级时先比较落选次数，再按排队时间和 Job ID 先后领取。
 
-[分配存储](../../app/persistence/assignments.py)在同一事务中清零获选 Job 的 `scheduling_misses`，其他可领取的 Flow 各给队首 Job 加一次。计数随 Job 持久化。多个目录只计一次，空轮询、独立 Ask 领取和事务回滚不计数。已经运行的任务继续执行。见[竞争演练](../feature-walkthroughs/first-delivery.md#验证优先级和等待提级)。
+[分配存储](../../app/persistence/assignments.py)在同一事务中清零获选 Job 的 `scheduling_misses`，其他可领取的 Flow 各给队首 Job 加一次。如果排在后面的任务先获选，原队首通过 `workspace_turn_id` 接替它的位置，中间的独立 Ask 保持原位。队首独立 Ask 能直接领取时，调度器跳过工作区候选的加锁和复查。多个目录只计一次，空轮询、独立 Ask 领取和事务回滚不计数。已经运行的任务继续执行。见[竞争演练](../feature-walkthroughs/first-delivery.md#验证优先级和等待提级)。
 
 ### 编码尚未退出时，其他 Flow 如何读取进度？
 
@@ -276,7 +276,7 @@ Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.
 
 启动依赖放行、INITIAL 入队后，[PlacementService](../../app/controler/workflow/placement.py) 在推理前读取 Issue 标题和正文，把输入冻结到 INITIAL 的 `payload.placement.content` 并复用 AskJobs。评估完成后在同一对象保存 `demand` 和 `degraded`。新建 INITIAL 时去掉旧评估，避免手动重试沿用旧结果。读取失败由准备阶段的重试策略判定，永久错误或预算耗尽时通过控制端结果收件箱结算。初始化后 ASK 和首次编码使用同一份快照。推理走独立槽，等待结果时不占编码工作区。
 
-需求评估通过独立 Ask 执行，以 `source_job_id` 关联 INITIAL，以 `source_key=placement` 去重。排队和运行中的推理不再进入待评估列表。控制端监听调度和 Job 完成通知，读取已保存的结果并校验，写入需求的事务同时通知 Worker 重新尝试领取。定期扫描负责补偿遗漏的通知与到期的重试。评估流程通过 `database_work` 在事件循环外执行同步数据库操作。
+需求评估通过独立 Ask 执行，以 `source_job_id` 关联 INITIAL。首次评估用 `source_key=placement` 去重，仅在分类后补评资源时用 `placement_resources`。控制端跳过运行中的推理，排队期间按冻结请求复查在线 Worker 的格式和容量。兼容的 Worker 忙碌时继续等待，全部离线或能力不足时结束排队并降级。控制端监听调度和 Job 完成通知，读取已保存的结果并校验，写入需求的事务同时通知 Worker 重新尝试领取。定期扫描负责补偿遗漏的通知与到期的重试。评估流程通过 `database_work` 在事件循环外执行同步数据库操作。
 
 没有在线 JSON 推理能力时使用中档，纯旧版集群沿用原领取顺序。推理失败也按中档降级，无法保证识别自然语言中的约束。已绑定的 ASK、编码和续跑不重新选机。
 

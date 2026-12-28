@@ -109,7 +109,7 @@ class PlacementService:
         )
 
     async def _assess(self, initial: Job) -> None:
-        job_id, flow_id = initial.id, initial.required_flow_id
+        flow_id = initial.required_flow_id
         flow = await database_work(FlowStore(self.database).get_flow, flow_id)
         if not flow or initial.attempt_id != flow.current_attempt_id:
             return
@@ -140,28 +140,40 @@ class PlacementService:
             if frozen is None:
                 return
             initial = frozen
-        priority_only = bool((initial.payload or {})["placement"].get("priority_only"))
-        if priority_only:
-            prompt, schema = _PRIORITY_PROMPT, Classification.model_json_schema()
-        elif flow.priority is None:
-            prompt, schema = _PROMPT + "\n" + _PRIORITY_PROMPT, Assessment.model_json_schema()
-        else:
-            prompt, schema = _PROMPT, SchedulingDemand.model_json_schema()
+        priority_only = flow.priority is None and bool((initial.payload or {})["placement"].get("priority_only"))
         try:
-            task = StandaloneAskInput(
-                request_id=uuid5(NAMESPACE_URL, f"placement/v3/{job_id}").hex,
-                messages=[
-                    AskMessage(role="system", content=prompt),
-                    AskMessage(role="user", content=content),
-                ],
-                output_schema=schema,
-                timeout_seconds=30,
-                max_output_bytes=4096,
-            )
-            output = await AskJobs(self.database, flow_id=flow_id, initial_id=job_id).ask(task)
+            task = self._request(initial, content, flow.priority, priority_only)
+            output = await AskJobs(self.database, flow_id=flow_id, initial=initial).ask(task)
             priority, demand, degraded = _decision(output.text, content, priority_only)
         except JobPending:
             return
         except (AskError, ValidationError):
             priority, demand, degraded = FlowPriority.FEAT, None if priority_only else DEFAULT_DEMAND, True
         await database_work(self.store.finish_assessment, initial, demand, priority=priority, degraded=degraded)
+
+    @staticmethod
+    def _request(
+        initial: Job, content: str, priority: FlowPriority | None, priority_only: bool,
+    ) -> StandaloneAskInput:
+        """A classified Flow only needs the resource contract, including on a late report."""
+        request_id = uuid5(NAMESPACE_URL, f"{initial.placement_source}/v3/{initial.id}").hex
+        if priority is not None:
+            return StandaloneAskInput(
+                request_id=request_id,
+                messages=[
+                    AskMessage(role="system", content=_PROMPT),
+                    AskMessage(role="user", content=content),
+                ],
+                output_schema=SchedulingDemand.model_json_schema(mode="serialization"),
+                timeout_seconds=30,
+                max_output_bytes=4096,
+            )
+        prompt = _PRIORITY_PROMPT if priority_only else _PROMPT + "\n" + _PRIORITY_PROMPT
+        schema = Classification if priority_only else Assessment
+        return StandaloneAskInput(
+            request_id=request_id,
+            messages=[AskMessage(role="system", content=prompt), AskMessage(role="user", content=content)],
+            output_schema=schema.model_json_schema(mode="serialization"),
+            timeout_seconds=30,
+            max_output_bytes=4096,
+        )

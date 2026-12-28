@@ -248,6 +248,7 @@ class Job(BaseModel):
     budget: ExecutionBudget | None = None
     failure_consumed: bool = False
     scheduling_misses: int = Field(default=0, ge=0)
+    workspace_turn_id: int | None = None
     attempt: int = 0
     heartbeat_at: datetime | None = None
     target_worker_id: str | None = None
@@ -297,6 +298,14 @@ class Job(BaseModel):
         """Read the input frozen for this INITIAL and its derived tasks."""
         placement = (self.payload or {}).get("placement")
         return placement.get("content") if placement else None
+
+    @property
+    def placement_source(self) -> str:
+        """A completed classification may need a distinct resource Ask before binding."""
+        placement = (self.payload or {}).get("placement", {})
+        if placement.get("priority_only") and "demand" in placement:
+            return "placement_resources"
+        return "placement"
 
     @property
     def coding_purpose(self) -> CodingPurpose | None:

@@ -32,6 +32,7 @@ from app.domain.ask import (
     AskError,
     AskFailure,
     ExecutionBudget,
+    InferenceCapability,
     StandaloneAskInput,
     StandaloneAskOutput,
 )
@@ -537,7 +538,7 @@ class JobStore(Repository):
     def enqueue_ask(
         self, task: AskTask, *, flow_id: int | None = None, owner: Flow | None = None,
         metadata: dict[str, object] | None = None, source_job_id: int | None = None, source_key: str | None = None,
-        batch_id: int | None = None, initial_id: int | None = None, validation: Literal["text", "review"] = "text",
+        batch_id: int | None = None, initial: Job | None = None, validation: Literal["text", "review"] = "text",
     ) -> Job:
         """Freeze one Ask, insert it once and link its source in the same transaction."""
         if owner is not None and (self._db._bound_connection is None or flow_id is not None):
@@ -552,18 +553,18 @@ class JobStore(Repository):
             task = AskTask.model_validate_json(task.model_dump_json())
             budget = None
             if isinstance(task.input, PreparationInput):
-                if (batch_id is not None or initial_id is not None or validation != "text"
+                if (batch_id is not None or initial is not None or validation != "text"
                         or owner is None or task.flow_id != owner.id or task.attempt_id != owner.required_attempt_id):
                     raise ValueError("Ask preparation belongs to another Flow or Attempt")
             else:
                 if owner is not None or metadata is not None or source_job_id is not None or source_key is not None:
                     raise ValueError("a frozen call cannot inherit workspace metadata")
-                prepared = jobs._resolve_source(task.input, flow, batch_id, initial_id, validation)
+                prepared = jobs._resolve_source(task.input, flow, batch_id, initial, validation)
                 if isinstance(prepared, Job):
                     return prepared
                 budget = prepared
-                if initial_id is not None:
-                    source_job_id, source_key = initial_id, "placement"
+                if initial is not None:
+                    source_job_id, source_key = initial.id, initial.placement_source
                 if task.input.request_id != budget.logical_call_id:
                     task = task.model_copy(update={"input": task.input.model_copy(update={"request_id": budget.logical_call_id})})
             payload = {**(metadata or {}), "ask": task.model_dump(mode="json")}
@@ -577,8 +578,16 @@ class JobStore(Repository):
                 tx.exec("UPDATE review_batches SET ask_job_id=%s WHERE id=%s", (job.id, batch_id))
             return job
 
+    def _can_assess(self, task: StandaloneAskInput) -> bool:
+        """Busy providers can serve the queue later. Missing or undersized ones cannot."""
+        rows = self._db.all(
+            "SELECT inference FROM workers WHERE repository IS NULL AND NOT draining"
+            " AND status IN ('online','busy') AND inventory_epoch=connection_epoch AND inference IS NOT NULL"
+        )
+        return any(InferenceCapability.model_validate(row["inference"]).supports(task) for row in rows)
+
     def _resolve_source(
-        self, task: StandaloneAskInput, flow: Flow | None, batch_id: int | None, initial_id: int | None,
+        self, task: StandaloneAskInput, flow: Flow | None, batch_id: int | None, initial: Job | None,
         validation: Literal["text", "review"],
     ) -> ExecutionBudget | Job:
         """Reuse the original logical request across scans and restarts."""
@@ -587,22 +596,28 @@ class JobStore(Repository):
         if batch_id is not None and flow_id is None:
             raise ValueError("review inference requires its source Flow")
         attempt_id = flow.required_attempt_id if flow else None
-        if initial_id is not None:
+        if initial is not None:
             if flow is None or batch_id is not None:
                 raise ValueError("placement requires a source Flow without a review batch")
             # Serialize competing scans with cancellation and assignment. Once linked,
             # recover the original call even if the prompt has since changed.
-            initial = tx.lock_job(initial_id)
-            if (initial is None or initial.flow_id != flow_id or initial.attempt_id != attempt_id
-                    or initial.kind is not JobKind.INITIAL or initial.state is not JobState.QUEUED
-                    or initial.placement_content is None
+            current = tx.lock_job(initial.id)
+            if (current is None or current.flow_id != flow_id or current.attempt_id != attempt_id
+                    or current.kind is not JobKind.INITIAL or current.state is not JobState.QUEUED
+                    or current.placement_content is None or current.placement_source != initial.placement_source
                     or not flow.accepts(JobKind.ASK)):
                 raise AskError(AskFailure(code="cancelled"))
             linked = tx.one(
-                "SELECT * FROM jobs WHERE source_job_id=%s AND source_key='placement'",
-                (initial_id,), model=Job,
+                "SELECT * FROM jobs WHERE source_job_id=%s AND source_key=%s FOR UPDATE",
+                (initial.id, initial.placement_source), model=Job,
             )
             if linked is not None:
+                if linked.state is JobState.QUEUED:
+                    frozen = AskTask.from_job(linked).input
+                    assert isinstance(frozen, StandaloneAskInput)
+                    if not self._can_assess(frozen):
+                        self.settle_locked(linked, AskFailure(code="unavailable"), flow=flow)
+                        return required(self.get_job(linked.id))
                 return linked
         previous = None
         batch = None
@@ -632,9 +647,11 @@ class JobStore(Repository):
                     raise ValueError("logical inference request belongs to another caller")
                 if AskTask.from_job(existing).input != task or existing.budget.validation != validation:
                     raise ValueError("logical inference request does not match its frozen call")
-                if initial_id is not None or existing.source_job_id is not None:
+                if initial is not None or existing.source_job_id is not None:
                     raise ValueError("logical inference request belongs to another source")
                 return existing
+        if initial is not None and not self._can_assess(task):
+            raise AskError(AskFailure(code="unavailable"))
         return ExecutionBudget(
             logical_call_id=uuid4().hex if previous is not None else task.request_id,
             validation=validation, batch_id=batch_id,

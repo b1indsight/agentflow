@@ -437,6 +437,7 @@ COLUMN_ADDITIONS = {
           FROM pending ORDER BY id ON CONFLICT DO NOTHING;
     """,
     ("flows", "depends_on"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS depends_on TEXT[] NOT NULL DEFAULT '{}'",
+    ("jobs", "workspace_turn_id"): "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS workspace_turn_id BIGINT",
     ("jobs", "scheduling_misses"): (
         "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS scheduling_misses BIGINT NOT NULL DEFAULT 0"
         " CHECK (scheduling_misses >= 0)"

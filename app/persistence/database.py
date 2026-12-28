@@ -242,13 +242,6 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         updates.append(ACTIVITY_INDEXES)
     if "ix_jobs_flow_kind" not in relations:
         updates.append(JOB_FLOW_KIND_INDEX)
-    if ("flows", "priority") not in columns:
-        updates.extend((CONSOLE_REFRESH,
-                        "SELECT console_refresh(id) FROM flows WHERE NOT history_only ORDER BY id"))
-    elif ("flows", "depends_on") not in columns:
-        updates.extend((CONSOLE_REFRESH,
-                        ("SELECT console_refresh(id) FROM flows WHERE NOT history_only"
-                         " AND child_flow_ids IS NOT NULL ORDER BY id")))
     if "worker_identities" not in tables:
         updates.append(WORKER_IDENTITIES)
     if "ux_review_batch_job" not in relations:
@@ -261,6 +254,16 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
     for probe, ddl in _SCHEMA_PROBES:
         if connection.execute(probe).fetchone():
             updates.extend(ddl)
+    # Publish a single card version when the facts view also needs upgrading.
+    if ("flows", "priority") not in columns or connection.execute(
+        "SELECT 1 WHERE strpos(pg_get_functiondef('console_refresh(bigint,boolean)'::regprocedure),"
+        " 'history_priority') = 0"
+    ).fetchone():
+        updates.extend((CONSOLE_REFRESH, "SELECT console_refresh(id) FROM flows ORDER BY id"))
+    elif ("flows", "depends_on") not in columns:
+        updates.extend((CONSOLE_REFRESH,
+                        ("SELECT console_refresh(id) FROM flows WHERE NOT history_only"
+                         " AND child_flow_ids IS NOT NULL ORDER BY id")))
     return updates
 
 

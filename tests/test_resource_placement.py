@@ -74,6 +74,64 @@ async def test_inferred_priority_ages_only_on_successful_workspace_claims(
         assert store.flows.release_flow_execution(other.id)
 
 
+@pytest.mark.parametrize("disconnect", [False, True])
+async def test_classification_without_compatible_provider_releases_initial(store, service, disconnect):
+    # JSON alone is insufficient. An unclaimed Ask has no execution timeout.
+    connect(store, "a")
+    provision(store, "a")
+    connect(store, "provider")
+    capability = InferenceCapability(adapter_version="mock", max_output_bytes=4096 if disconnect else 2048)
+    store.workers.worker_ready("provider", "epoch", capability)
+    flow = service.create_flow("owner/repo", None, 42, task_content="Compare vendors")
+    placement = PlacementService(store.database, RecordingGitHub(), ServerSettings(database_url="test"))
+    await placement.scan()
+    if disconnect:
+        assert any(job.budget and job.state == JobState.QUEUED for job in store.jobs.list_jobs(flow.id))
+        store.workers.worker_disconnected("provider", connection_epoch="epoch")
+        await placement.scan()
+    assert store.flows.get_flow(flow.id).priority == FlowPriority.FEAT
+    assert not any(job.budget and job.state == JobState.QUEUED for job in store.jobs.list_jobs(flow.id))
+    assert JobSchedulingService(store.database).assign_job("a", "claim", "epoch").flow_id == flow.id
+
+
+async def test_late_resources_assess_frozen_input_without_reclassifying(store, service, monkeypatch):
+    # An inference worker can finish classification before the first execution worker registers.
+    connect(store, "provider")
+    store.workers.worker_ready("provider", "epoch", InferenceCapability(adapter_version="mock"))
+    flow = service.create_flow("owner/repo", None, 42, task_content="Fix training on CUDA")
+    placement = PlacementService(store.database, RecordingGitHub(), ServerSettings(database_url="test"))
+    requests = []
+
+    async def infer(self, task):
+        assert task.messages[-1].content == flow.task_content
+        requests.append(task)
+        if len(requests) == 1:
+            return await StubStandaloneAsk('{"priority":"fix"}').ask(task)
+        assert "priority" not in task.output_schema["properties"]
+        return await StubStandaloneAsk(
+            '{"tier":"small","hard_constraints":{"gpu_backend":"cuda"},"evidence":["CUDA"]}'
+        ).ask(task)
+
+    monkeypatch.setattr(AskJobs, "ask", infer)
+    await placement.scan()
+    assert store.flows.get_flow(flow.id).priority == FlowPriority.FIX
+    connect(store, "cpu")
+    provision(store, "cpu")
+    store.workers.report_resources("cpu", "epoch", machine(0).model_copy(update={"gpus": []}))
+    claim = JobSchedulingService(store.database).assign_job
+    assert claim("cpu", "early", "epoch") is None
+    await placement.scan()
+    await placement.scan()
+    assert len(requests) == 2 and requests[0].request_id != requests[1].request_id
+    assert claim("cpu", "wrong", "epoch") is None
+    assert store.flows.get_flow(flow.id).priority == FlowPriority.FIX
+    assert evaluate(store.assignments.scheduling_snapshot([flow.id]))[flow.id].summary.can_reassess
+    connect(store, "gpu")
+    provision(store, "gpu")
+    store.workers.report_resources("gpu", "epoch", machine(12))
+    assert claim("gpu", "ok", "epoch").flow_id == flow.id
+
+
 def machine(vram, cores=8, os="linux"):
     return ResourceSnapshot(
         os=os,
@@ -164,10 +222,12 @@ async def test_wire_assessment_before_workspace_binding(store, remote_flow, monk
         '{"priority":"fix","tier":"small","hard_constraints":{},"evidence":[]}' if valid else '{"tier":"invalid"}'
     )
     release = asyncio.Event()
+    schemas = []
 
-    async def paused(*args, **kwargs):
+    async def paused(task, **kwargs):
+        schemas.append(task.output_schema)
         await release.wait()
-        return await model.ask(*args, **kwargs)
+        return await model.ask(task, **kwargs)
 
     stub_standalone_ask(monkeypatch, worker, paused)
     placement = PlacementService(server.database, github, server.settings)
@@ -183,6 +243,7 @@ async def test_wire_assessment_before_workspace_binding(store, remote_flow, monk
             )
             == initial.id
         )
+        await wait_until(lambda: bool(schemas))
         assert not store.assignments.pending_assessments()
         epoch = store.workers.list_workers()[0].connection_epoch
         assert JobSchedulingService(store.database).assign_job(worker.worker_id, "pending", epoch) is None
@@ -209,10 +270,15 @@ async def test_wire_assessment_before_workspace_binding(store, remote_flow, monk
             await wait_until(lambda: store.flows.get_flow_execution(flow.id) is not None)
             scanning.cancel()
             watching.cancel()
-        assert store.flows.get_flow(flow.id).priority == ("fix" if valid else "feat")
+        # Codex requires every declared property, including nested fields with defaults.
+        (schema,) = schemas
+        for obj in (schema, schema["$defs"]["HardConstraints"]):
+            assert set(obj.get("required", [])) == set(obj["properties"])
+            assert obj["additionalProperties"] is False
         assert store.database.scalar("SELECT payload #>> '{placement,demand,tier}' FROM jobs WHERE kind='initial'") == (
             "small" if valid else "medium"
         )
+        assert store.flows.get_flow(flow.id).priority == ("fix" if valid else "feat")
 
 
 @pytest.mark.usefixtures("recording_resources")
@@ -327,7 +393,7 @@ def test_placement_cannot_adopt_an_unrelated_inference(store, service):
     task = StandaloneAskInput(messages=[AskMessage(role="user", content="build")])
     generic = store.jobs.enqueue_ask(AskTask(input=task), flow_id=flow.id)
     with pytest.raises(ValueError, match="another source"):
-        store.jobs.enqueue_ask(AskTask(input=task), flow_id=flow.id, initial_id=initial.id)
+        store.jobs.enqueue_ask(AskTask(input=task), flow_id=flow.id, initial=initial)
     assert store.jobs.get_job(generic.id).source_job_id is None
 
 

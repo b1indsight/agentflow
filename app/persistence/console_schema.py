@@ -61,7 +61,7 @@ LEFT JOIN LATERAL (
 CONSOLE_REFRESH = """
 CREATE OR REPLACE FUNCTION console_refresh(identity BIGINT, baseline BOOLEAN DEFAULT FALSE)
 RETURNS VOID AS $$
-DECLARE next_facts JSONB; previous_facts JSONB; next_version BIGINT; state_revision BIGINT;
+DECLARE next_facts JSONB; previous_facts JSONB; next_version BIGINT; state_revision BIGINT; history_priority TEXT;
  diagnostic_fields CONSTANT TEXT[] := ARRAY['updated_at','priority','child_flow_ids','depends_on','diagnostic_job_id','diagnostic_kind','diagnostic_state',
    'execution_started','recovering','preparation_retry','verification_retry','result_pending','effect_failed'];
 BEGIN
@@ -72,10 +72,15 @@ BEGIN
  SELECT to_jsonb(f) INTO next_facts FROM console_facts f WHERE id=identity;
  IF (next_facts->>'history_only')::boolean THEN
    -- Keep the last published card and its activity history. Classification is not a new event.
-   IF previous_facts->>'history_only'='true' AND previous_facts ? 'diagnostic_job_id' THEN RETURN; END IF;
-   -- Older cards may lack an Attempt or its start time, filled by the offline migration.
-   next_facts := next_facts || previous_facts || jsonb_build_object('history_only',TRUE,
-     'current_attempt_id',next_facts->'current_attempt_id','attempt_started_at',next_facts->'attempt_started_at');
+   IF previous_facts->>'history_only'='true' AND previous_facts ? 'diagnostic_job_id' THEN
+     next_facts := previous_facts;
+   ELSE
+     -- Older cards may lack an Attempt or its start time, filled by the offline migration.
+     next_facts := next_facts || previous_facts || jsonb_build_object('history_only',TRUE,
+       'current_attempt_id',next_facts->'current_attempt_id','attempt_started_at',next_facts->'attempt_started_at');
+   END IF;
+   SELECT priority INTO history_priority FROM flows WHERE id=identity;
+   next_facts := next_facts || jsonb_build_object('priority',history_priority);
    UPDATE console_flows SET facts=next_facts,state_version=state_version+1
     WHERE flow_id=identity AND facts IS DISTINCT FROM next_facts;
    RETURN;

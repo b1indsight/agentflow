@@ -34,8 +34,9 @@ class WorkspaceOffer:
     slot: WorkspaceCandidate
 
     @property
-    def rank(self) -> tuple[int, int]:
-        return workspace_rank(self.flow.priority, self.job.scheduling_misses)
+    def rank(self) -> tuple[int, int, datetime, int]:
+        # Turn transfers affect slot order only. Equal ranks still use original FIFO.
+        return (*workspace_rank(self.flow.priority, self.job.scheduling_misses), self.job.created_at, self.job.id)
 
 
 class JobSchedulingService:
@@ -61,20 +62,23 @@ class JobSchedulingService:
             candidates, workers = assignments.candidates(
                 worker_id, connection_epoch, now, execute=execute, allow_default=blocked_flows is not None,
             )
-            offers = self._workspace_offers(assignments, candidates, worker_id, connection_epoch, now)
+            offers = None
             for candidate in candidates:
                 if candidate.workspace is not None:
                     # Compete at the first eligible workspace position. Independent
                     # Ask slots retain their place in the shared queue.
+                    if offers is None:
+                        offers = self._workspace_offers(assignments, candidates, worker_id, connection_epoch, now)
                     if candidate.id not in offers:
                         continue
                     while offers:
+                        displaced = next(iter(offers))
                         best = min(offers, key=lambda key: offers[key].rank)
                         winner = offers.pop(best)
                         slot = winner.slot
                         if not assignments.bind_workspace(winner.flow, slot, worker_id, now):
                             continue
-                        assignments.record_misses(list(offers))
+                        assignments.record_misses(list(offers), displaced=displaced, winner=winner.job)
                         return assignments.claim_job(
                             winner.job, worker_id, token, connection_epoch, slot.workspace, slot.generation,
                             flow=winner.flow,
@@ -100,12 +104,9 @@ class JobSchedulingService:
     ) -> dict[int, WorkspaceOffer]:
         """Collect one locked head per Flow before a binding consumes capacity."""
         heads: dict[int, WorkspaceOffer] = {}
-        seen: set[int] = set()
         for candidate in candidates:
-            if candidate.workspace is None or candidate.flow_id is None or candidate.flow_id in seen:
+            if candidate.workspace is None:
                 continue
-            # A locked head must not let a later turn in the same Flow overtake it.
-            seen.add(candidate.flow_id)
             locked = assignments.lock_candidate(worker, epoch, now, candidate)
             if locked is None:
                 continue

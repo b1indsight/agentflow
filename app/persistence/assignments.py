@@ -124,11 +124,14 @@ _HAS_RESOURCES = """EXISTS (SELECT FROM workers WHERE repository IS NULL AND exe
 
 # Unclassified roots still need a decision on fleets without resource reports.
 _NEEDS_ASSESSMENT = f"""
-j.kind='initial' AND j.payload->'placement'->'demand' IS NULL AND (j.payload->'placement' IS NOT NULL OR (
-    (f.priority IS NULL OR {_HAS_RESOURCES})
-    AND EXISTS (SELECT FROM workers WHERE repository IS NULL AND NOT draining
-            AND status IN ('online','busy') AND inference->'formats' ? 'json')
-))
+j.kind='initial' AND j.payload->'placement'->>'demand' IS NULL AND (
+    (j.payload->'placement' IS NOT NULL AND j.payload->'placement'->'demand' IS NULL)
+    OR EXISTS (SELECT FROM jobs followup WHERE followup.source_job_id=j.id
+               AND followup.source_key='placement_resources')
+    OR ((f.priority IS NULL OR {_HAS_RESOURCES})
+        AND EXISTS (SELECT FROM workers WHERE repository IS NULL AND NOT draining
+                    AND status IN ('online','busy') AND inference->'formats' ? 'json'))
+)
 """
 
 _CODING_SQL = (
@@ -308,9 +311,10 @@ class AssignmentStore(Repository):
             result = {"demand": demand.model_dump() if demand else None, "degraded": degraded}
             changed = tx.exec(
                 "UPDATE jobs SET payload=jsonb_set(payload,'{placement}',(payload->'placement') || %s)"
-                " WHERE id=%s AND state='queued' AND kind='initial' AND payload->'placement'->'demand' IS NULL"
+                " WHERE id=%s AND state='queued' AND kind='initial'"
+                " AND payload->'placement'->'demand' IS NOT DISTINCT FROM %s::jsonb"
                 " AND payload->'placement'->>'content' IS NOT NULL AND " + _ASSIGNMENT_FLOW,
-                (Jsonb(result), initial.id),
+                (Jsonb(result), initial.id, Jsonb(None) if initial.placement_source == "placement_resources" else None),
             )
             if changed:
                 FlowStore(tx).set_initial_priority(flow.id, priority)
@@ -324,7 +328,7 @@ class AssignmentStore(Repository):
             WHERE j.kind='initial' AND j.state='queued' AND {_PENDING_JOB}
               AND NOT EXISTS (SELECT FROM flow_executions b WHERE b.flow_id=f.id AND b.released_at IS NULL)
               AND NOT EXISTS (SELECT FROM jobs call WHERE call.source_job_id=j.id
-                              AND call.source_key='placement' AND call.state IN ('queued','running'))
+                              AND call.source_key IN ('placement','placement_resources') AND call.state='running')
               AND {_NEEDS_ASSESSMENT} AND ({_JOB_WAIT}) IS NULL ORDER BY j.id
         """, (self._db.now(),), model=Job)
 
@@ -411,10 +415,13 @@ class AssignmentStore(Repository):
         available = any(w.worker_id == worker_id and w.connection_epoch == epoch for w in workers)
         rows = self._db.all(
             "SELECT q.id,q.flow_id,q.workspace FROM ("
-            " SELECT id,flow_id,workspace FROM (" + _CODING_SQL + ") slots WHERE %s"
+            # Pick each Flow's oldest job before sorting by donated workspace turns.
+            " (SELECT DISTINCT ON (s.flow_id) s.id,s.flow_id,s.workspace FROM (" + _CODING_SQL + ") s"
+            " JOIN jobs head ON head.id=s.id WHERE %s ORDER BY s.flow_id,head.created_at,s.id,s.workspace)"
             " UNION ALL SELECT id,flow_id,NULL FROM jobs WHERE %s AND state='queued'"
             f" AND budget IS NOT NULL AND {WRITABLE_JOB_SQL}"
-            ") q JOIN jobs j ON j.id=q.id ORDER BY j.created_at,q.id,q.workspace",
+            ") q JOIN jobs j ON j.id=q.id JOIN jobs turn ON turn.id=COALESCE(j.workspace_turn_id,j.id)"
+            " ORDER BY turn.created_at,turn.id",
             (worker_id, epoch, now, execute, available), row_factory=class_row(JobCandidate),
         )
         return rows, workers
@@ -469,12 +476,14 @@ class AssignmentStore(Repository):
             )
         return True
 
-    def record_misses(self, job_ids: list[int]) -> None:
-        """Age each locked, eligible workspace runner-up once in the claim transaction."""
+    def record_misses(self, job_ids: list[int], *, displaced: int, winner: Job) -> None:
+        """Transfer the winner's later turn to the displaced head, preserving intervening Ask slots."""
         if job_ids:
             self._db.exec(
-                "UPDATE jobs SET scheduling_misses=scheduling_misses+1 WHERE id=ANY(%s) AND state='queued'",
-                (job_ids,),
+                "UPDATE jobs SET scheduling_misses=scheduling_misses+1,"
+                " workspace_turn_id=CASE WHEN id=%s THEN %s ELSE workspace_turn_id END"
+                " WHERE id=ANY(%s) AND state='queued'",
+                (displaced, winner.workspace_turn_id or winner.id, job_ids),
             )
 
     def claim_job(
@@ -494,7 +503,8 @@ class AssignmentStore(Repository):
         now = self._db.now()
         budget = job.budget
         assigned = self._db.one(
-            "UPDATE jobs SET state='running',scheduling_misses=0,assigned_worker_id=%s,assignment_token=%s,"
+            "UPDATE jobs SET state='running',scheduling_misses=0,workspace_turn_id=NULL,"
+            " assigned_worker_id=%s,assignment_token=%s,"
             " workspace=%s,generation=%s,"
             " started_at=NULL,observed_session_id=NULL,dispatch_authorized_at=NULL,last_error=NULL,attempt=attempt+1,"
             " heartbeat_at=%s,lease_expires_at=%s,recovery_deadline=NULL,result_payload=NULL,"
