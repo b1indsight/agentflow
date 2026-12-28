@@ -1,4 +1,4 @@
-"""Assess unbound first starts through the ordinary durable inference lane."""
+"""Assess resource requirements through a standalone Ask before binding a workspace."""
 
 import asyncio
 from uuid import NAMESPACE_URL, uuid5
@@ -14,7 +14,7 @@ from app.controler.workflow.preparation import (
     PreparationReadFailure,
     PreparationReads,
 )
-from app.domain.inference_models import InferenceError, InferenceMessage, InferenceTask
+from app.domain.ask import AskError, AskMessage, StandaloneAskInput
 from app.domain.models import Job
 from app.domain.scheduling.resources import DEFAULT_DEMAND, HardConstraints, SchedulingDemand
 from app.github import GitHubApp, GitHubError, GitHubErrorKind
@@ -96,11 +96,11 @@ class PlacementService:
             if not await database_work(self.store.freeze_assessment, initial, content):
                 return
         try:
-            task = InferenceTask(
+            task = StandaloneAskInput(
                 request_id=uuid5(NAMESPACE_URL, f"placement/v2/{job_id}").hex,
                 messages=[
-                    InferenceMessage(role="system", content=_PROMPT),
-                    InferenceMessage(role="user", content=content),
+                    AskMessage(role="system", content=_PROMPT),
+                    AskMessage(role="user", content=content),
                 ],
                 output_schema=SchedulingDemand.model_json_schema(),
                 timeout_seconds=30,
@@ -115,7 +115,7 @@ class PlacementService:
             ) or any(not quote.strip() or quote not in content for quote in demand.evidence)
         except JobPending:
             return
-        except (InferenceError, ValidationError):
+        except (AskError, ValidationError):
             degraded = True
         if degraded:
             demand = DEFAULT_DEMAND

@@ -30,8 +30,8 @@ from app.contracts.protocol.tools import (
     LiveOutcome,
     LiveQuery,
 )
+from app.domain.ask import AskError, AskFailure
 from app.domain.delivery_models import DeliveryReceipt
-from app.domain.inference_models import InferenceError, InferenceFailure
 from app.domain.models import JobState
 from app.worker.agents.process_identity import agent_exited, current_process, process_key
 from app.worker.async_utils import shield_join
@@ -214,11 +214,11 @@ class WorkerExecution:
             raise WorkerProtocolError("cannot record an unfinished or missing executor")
         try:
             if run.task.cancelled() or (not self.state.journaled and run.task.cancelling()):
-                raise InferenceError(InferenceFailure(code="cancelled"))
+                raise AskError(AskFailure(code="cancelled"))
             outcome: ExecutionResult | Exception = run.task.result()
         except Exception as exc:  # noqa: BLE001
             if not self.state.journaled:
-                outcome = exc if isinstance(exc, InferenceError) else InferenceError(InferenceFailure(code="backend_error"))
+                outcome = exc if isinstance(exc, AskError) else AskError(AskFailure(code="backend_error"))
             else:
                 logger.bind(
                     event="job_failed",

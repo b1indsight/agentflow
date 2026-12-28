@@ -27,7 +27,6 @@ from app.persistence.console_schema import (
     OBSOLETE_ACTIVITY_INDEXES,
 )
 from app.persistence.schema import (
-    ASK_JOB_UPGRADE,
     BASE_BRANCH_UPGRADE,
     COLUMN_ADDITIONS,
     DISPATCH_NOTIFY,
@@ -87,7 +86,7 @@ _SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
          " OR default_coding_agent='codex-app-server'"
          " OR 'codex-app-server' = ANY(COALESCE(allowed_coding_agents, ARRAY[]::TEXT[])))"
          " OR EXISTS (SELECT 1 FROM attempts WHERE coding_agent='codex-app-server')"
-         " OR EXISTS (SELECT 1 FROM jobs WHERE {job_budget}->>'coding_agent'='codex-app-server')"),
+         " OR EXISTS (SELECT 1 FROM jobs WHERE budget->>'coding_agent'='codex-app-server')"),
         (
             "UPDATE workers SET coding_agent='codex' WHERE coding_agent='codex-app-server'",
             "UPDATE workers SET default_coding_agent='codex' WHERE default_coding_agent='codex-app-server'",
@@ -160,6 +159,17 @@ def schema_relations(connection: Connection[Row]) -> dict[str, str]:
     }
 
 
+def schema_columns(connection: Connection[Row]) -> set[tuple[str, str]]:
+    return {
+        (r["relname"], r["attname"])
+        for r in connection.execute(
+            "SELECT c.relname,a.attname FROM pg_class c JOIN pg_attribute a ON c.oid=a.attrelid"
+            " WHERE c.relnamespace=current_schema()::regnamespace AND a.attnum>0 AND NOT a.attisdropped"
+            " AND c.relkind IN ('r','p')"
+        )
+    }
+
+
 def require_worker_key(connection: Connection[Row]) -> None:
     primary = connection.execute(
         "SELECT array_agg(a.attname::text ORDER BY k.ordinality) AS columns"
@@ -185,19 +195,16 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         raise ValueError(
             "expected Flow schema v3; inspect the database offline with scripts.migrate_flow_attempts"
         )
-    columns = {
-        (r["relname"], r["attname"])
-        for r in connection.execute(
-            "SELECT c.relname,a.attname FROM pg_class c JOIN pg_attribute a ON c.oid=a.attrelid"
-            " WHERE c.relnamespace=current_schema()::regnamespace AND a.attnum>0 AND NOT a.attisdropped"
-            " AND c.relkind IN ('r','p')"
-        )
-    }
+    columns = schema_columns(connection)
     if not (_V3_REQUIRED_COLUMNS <= columns
             and connection.execute("SELECT version FROM flowtool_schema_version").fetchall() == [{"version": 3}]):
         raise ValueError(
             "expected Flow schema v3; inspect the database offline with scripts.migrate_flow_attempts"
         )
+    if (("jobs", "inference") in columns or ("review_batches", "ask_job_id") not in columns
+            or not {("jobs", "budget"), ("jobs", "failure_consumed")} <= columns
+            or "ux_jobs_ask_request" not in relations):
+        raise ValueError("expected migrated Ask schema; run scripts.migrate_ask offline before startup")
     sync_table = "reconcile_checks" if upgrade_sync else "github_sync_state"
     sync_fields = {"flow_id", "source", "next_at", "last_success_at", "cursor",
                    "failures", "last_error", "scan_incomplete", "hint_version"}
@@ -248,10 +255,7 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         " AND NOT attisdropped AND NOT attnotnull"
     ).fetchone():
         updates.extend(BASE_BRANCH_UPGRADE)
-    if "ux_jobs_ask_request" not in relations or not {("jobs", "budget"), ("jobs", "failure_consumed")} <= columns:
-        updates.extend((ASK_JOB_UPGRADE, CONSOLE_FACTS_VIEW))
     for probe, ddl in _SCHEMA_PROBES:
-        probe = probe.replace("{job_budget}", "budget" if ("jobs", "budget") in columns else "inference")
         if connection.execute(probe).fetchone():
             updates.extend(ddl)
     return updates
@@ -378,13 +382,12 @@ class Database:
             "SELECT worker_id,workspace FROM workers WHERE worker_id IN"
             " (SELECT worker_id FROM flow_executions WHERE flow_id=ANY(%s))"
             " OR current_job_id IN (SELECT id FROM jobs WHERE flow_id=ANY(%s))"
-            " OR current_inference_job_id IN (SELECT id FROM jobs WHERE flow_id=ANY(%s))"
         )
         while True:
             try:
                 with connection.transaction():
                     locked = connection.execute(owners + " ORDER BY worker_id,workspace FOR UPDATE",
-                                                (flow_ids, flow_ids, flow_ids)).fetchall()
+                                                (flow_ids, flow_ids)).fetchall()
                     flows: dict[int, Flow] = {}
                     for index, batch in enumerate(batches):
                         if index == 1:
@@ -394,7 +397,7 @@ class Database:
                                 cursor.execute("SELECT * FROM flows WHERE id=ANY(%s) ORDER BY id FOR NO KEY UPDATE",
                                                (batch,))
                                 flows.update((flow.id, flow) for flow in cursor)
-                    current = connection.execute(owners, (flow_ids, flow_ids, flow_ids)).fetchall()
+                    current = connection.execute(owners, (flow_ids, flow_ids)).fetchall()
                     if not {(row["worker_id"], row["workspace"]) for row in current} <= {
                         (row["worker_id"], row["workspace"]) for row in locked
                     }:
@@ -529,7 +532,7 @@ async def database_ready(database_url: str) -> bool:
 
 
 class ControllerListener:
-    """Subscribe to committed dispatch, inference and console changes on a dedicated PostgreSQL session."""
+    """Listen for dispatch, job completion, scheduling and console changes on one PostgreSQL session."""
 
     def __init__(self, database_url: str) -> None:
         self.database_url = database_url
@@ -581,9 +584,9 @@ class ControllerListener:
                     if not schema or not schema[0]:
                         raise psycopg.OperationalError("controller schema unavailable")
                     dispatch = f"dispatch_{schema[0]}"
-                    inference = f"inference_{schema[0]}"
+                    job_finished = f"job_finished_{schema[0]}"
                     scheduling = f"scheduling_{schema[0]}"
-                    for channel in (dispatch, inference, scheduling, f"console_flow_{schema[0]}"):
+                    for channel in (dispatch, job_finished, scheduling, f"console_flow_{schema[0]}"):
                         await connection.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
                     wake_workers()
                     # First connect and reconnect can both race a completion.
@@ -592,7 +595,7 @@ class ControllerListener:
                     notify_flow()
                     delay = 1
                     async for notice in connection.notifies():
-                        if notice.channel in (scheduling, dispatch, inference):
+                        if notice.channel in (scheduling, dispatch, job_finished):
                             self._scheduling_change.set()
                         if notice.channel == scheduling:
                             continue
@@ -603,7 +606,7 @@ class ControllerListener:
                             identifier = int(notice.payload)
                         except ValueError:
                             continue
-                        if notice.channel == inference:
+                        if notice.channel == job_finished:
                             for event, job_id in self._job_waiters.items():
                                 if job_id == identifier:
                                     event.set()

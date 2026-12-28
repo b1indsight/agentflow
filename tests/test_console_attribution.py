@@ -6,7 +6,7 @@ import pytest
 
 from app.contracts.protocol.execution import AskTask
 from app.controler.workflow.service import ControlService
-from app.domain.inference_models import InferenceMessage, InferenceSummary, InferenceTask
+from app.domain.ask import AskMessage, InferenceSummary, StandaloneAskInput
 from app.domain.models import ArchiveReason, DeliveryState, Flow, FlowState
 from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore, InferenceNoticeStore
@@ -195,7 +195,7 @@ def test_remote_claims_only_attribute_pr_owned_objects(store, service, source, k
 def test_delayed_inference_notice_uses_frozen_job_and_batch_identity(store, service, review_flow, clock):
     ingest(store, review_flow, feedback(clock))
     batch, = claim(store, clock)
-    task = InferenceTask(messages=[InferenceMessage(role="user", content="Review feedback")])
+    task = StandaloneAskInput(messages=[AskMessage(role="user", content="Review feedback")])
     job = store.jobs.enqueue_ask(AskTask(input=task), flow_id=review_flow.id, batch_id=batch.id)
     resumed = service.resume(archive(store, review_flow), expected_attempt_id=review_flow.required_attempt_id)
     assert resumed.current_attempt_id != review_flow.current_attempt_id

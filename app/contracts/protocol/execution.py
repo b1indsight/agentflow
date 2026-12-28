@@ -26,8 +26,8 @@ from app.contracts.protocol.common import (
     call_header,
 )
 from app.contracts.turn import NotificationBatch, TurnContext
+from app.domain.ask import AskFailure, StandaloneAskInput, StandaloneAskOutput
 from app.domain.delivery_models import DeliveryReceipt
-from app.domain.inference_models import InferenceFailure, InferenceOutput, InferenceTask
 from app.domain.jobs import CodingPurpose
 from app.domain.models import (
     CodingBackend,
@@ -68,7 +68,7 @@ class PreparationInput(ProtocolModel):
     unavailable_branches: list[str] = Field(default_factory=list, max_length=32, exclude_if=lambda value: not value)
 
 
-type AskInput = PreparationInput | InferenceTask
+type AskInput = PreparationInput | StandaloneAskInput
 
 
 class AskTask(ProtocolModel):
@@ -89,6 +89,12 @@ class AskTask(ProtocolModel):
             raise ValueError("Ask input does not match its job")
         return task
 
+    def invocation_input(self, job: Job) -> StandaloneAskInput:
+        """Combine the frozen prompt with the claimed invocation."""
+        if job.budget is None or job.budget.invocation is None or not isinstance(self.input, StandaloneAskInput):
+            raise ValueError("Ask requires its authorized input")
+        return self.input.model_copy(update=job.budget.invocation.model_dump())
+
     @model_validator(mode="after")
     def _validate_scope(self) -> Self:
         bound = isinstance(self.input, PreparationInput)
@@ -103,7 +109,7 @@ class PreparationOutput(ProtocolModel):
     session_id: str | None = None
 
 
-type AskOutput = PreparationOutput | InferenceOutput
+type AskOutput = PreparationOutput | StandaloneAskOutput
 
 
 class AskResult(ProtocolModel):
@@ -245,7 +251,7 @@ class Succeeded(ExecutionIdentity):
 
 class Failed(ExecutionIdentity):
     type: Literal["failed"] = "failed"
-    error: str | InferenceFailure
+    error: str | AskFailure
 
 
 class ExecutionStopped(StopArguments):
@@ -343,7 +349,7 @@ class ExecuteRequest(ToolCall):
     @model_validator(mode="after")
     def _request_identity(self) -> Self:
         task = self.arguments.task
-        if isinstance(task, AskTask) and isinstance(task.input, InferenceTask) and self.message_id != task.input.request_id:
+        if isinstance(task, AskTask) and isinstance(task.input, StandaloneAskInput) and self.message_id != task.input.request_id:
             raise ValueError("inference request identity mismatch")
         return self
 
@@ -364,9 +370,9 @@ class ExecuteRequest(ToolCall):
         if isinstance(task, AskTask) and task.input != AskTask.from_job(job).input:
             raise ValueError("Ask input differs from the queued request")
         if job.budget is not None:
-            if not isinstance(task, AskTask) or job.budget.current_task is None:
+            if not isinstance(task, AskTask):
                 raise ValueError("Ask requires its authorized input")
-            task = task.model_copy(update={"input": job.budget.current_task, "coding_agent": job.budget.coding_agent})
+            task = task.model_copy(update={"input": task.invocation_input(job), "coding_agent": job.budget.coding_agent})
         arguments = AssignmentArguments(
             job_id=job.id, flow_id=job.required_flow_id if job.uses_workspace else None, assignment_token=token,
             workspace=job.workspace if job.uses_workspace else None,
@@ -440,7 +446,7 @@ class AgentUsage(ProtocolModel):
 def requires_journal(terminal: TerminalPayload) -> bool:
     if isinstance(terminal, Failed):
         return isinstance(terminal.error, str)
-    return not (isinstance(terminal.result, AskResult) and isinstance(terminal.result.output, InferenceOutput))
+    return not (isinstance(terminal.result, AskResult) and isinstance(terminal.result.output, StandaloneAskOutput))
 
 
 class ExecuteResult(ToolResult):
@@ -452,7 +458,7 @@ class ExecuteResult(ToolResult):
     # Display-only metadata stays outside terminal() and its durable digest.
     agent_usage: AgentUsage | None = Field(default=None, exclude_if=lambda v: v is None)
     result: ExecutionResult | None = None
-    error: str | InferenceFailure | None = None
+    error: str | AskFailure | None = None
 
     @property
     def requires_ack(self) -> bool:

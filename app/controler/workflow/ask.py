@@ -4,11 +4,11 @@ import psycopg
 
 from app.contracts.protocol.execution import AskTask
 from app.controler.tasks import database_work
-from app.domain.inference_models import (
-    InferenceError,
-    InferenceFailure,
-    InferenceOutput,
-    InferenceTask,
+from app.domain.ask import (
+    AskError,
+    AskFailure,
+    StandaloneAskInput,
+    StandaloneAskOutput,
 )
 from app.domain.models import Job, JobState
 from app.persistence.database import Database
@@ -24,7 +24,7 @@ class JobPending(Exception):
 
 
 class AskJobs:
-    """One caller's durable inference boundary, optionally attributed to a review batch.
+    """Submit and resolve standalone Ask jobs, optionally attributed to a review batch.
 
     Repeating ask with the same logical request returns its saved result. Review callers
     resume by batch identity, so rebuilding a prompt cannot reset an active job's budget.
@@ -37,7 +37,7 @@ class AskJobs:
         self.flow_id, self.batch_id = flow_id, batch_id
         self.initial_id = initial_id
 
-    async def ask(self, task: InferenceTask, *, wait: bool = False) -> InferenceOutput:
+    async def ask(self, task: StandaloneAskInput, *, wait: bool = False) -> StandaloneAskOutput:
         job = await database_work(
             self.jobs.enqueue_ask, AskTask(input=task), flow_id=self.flow_id, batch_id=self.batch_id, initial_id=self.initial_id,
             validation="review" if self.batch_id is not None else "text",
@@ -45,18 +45,18 @@ class AskJobs:
         try:
             job = await self.resolve(job, wait=wait)
         except psycopg.Error as exc:
-            raise InferenceError(InferenceFailure(code="connection_closed")) from exc
+            raise AskError(AskFailure(code="connection_closed")) from exc
         state = job.budget
         assert state is not None
         if job.state is JobState.FAILED:
             summary = state.summary
             if summary is None:
-                raise InferenceError(InferenceFailure(code="cancelled"))
-            raise InferenceError(
-                InferenceFailure(code=summary.last_failure_code), backend=summary.backend, settled=True,
+                raise AskError(AskFailure(code="cancelled"))
+            raise AskError(
+                AskFailure(code=summary.last_failure_code), backend=summary.backend, settled=True,
             )
         result = self.jobs.read_answer(job)
-        assert isinstance(result, InferenceOutput)
+        assert isinstance(result, StandaloneAskOutput)
         return result
 
     async def resolve(self, job: Job, *, wait: bool) -> Job:

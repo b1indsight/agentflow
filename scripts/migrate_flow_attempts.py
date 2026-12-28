@@ -12,9 +12,11 @@ from app.persistence.database import (
     Row,
     require_current_schema,
     require_worker_key,
+    schema_columns,
     schema_relations,
 )
 from app.persistence.schema import GITHUB_SYNC_UPGRADE, SCHEMAS
+from scripts.migrate_ask import migrate_jobs, migrate_slots
 
 
 def flow_schema_version(connection: Connection[Row]) -> str:
@@ -25,12 +27,7 @@ def flow_schema_version(connection: Connection[Row]) -> str:
         raise ValueError("pre-185 schema: stop writers and migrate the three legacy tables offline")
     if not relations:
         return "empty"
-    columns = {
-        (row["table_name"], row["column_name"])
-        for row in connection.execute(
-            "SELECT table_name,column_name FROM information_schema.columns WHERE table_schema=current_schema()"
-        )
-    }
+    columns = schema_columns(connection)
     if "workers" in names:
         require_worker_key(connection)
         if columns & {("workers", "workspace_state"), ("workers", "retired_generation")}:
@@ -92,7 +89,8 @@ def _unsafe(c: Connection[Row]) -> list[str]:
           WHERE j.result_digest IS DISTINCT FROM r.digest OR j.result_applied_at IS NULL
         UNION ALL SELECT 'binding',flow_id::text FROM flow_executions WHERE released_at IS NULL
         UNION ALL SELECT 'worker slot',worker_id||':'||workspace FROM workers
-          WHERE current_job_id IS NOT NULL OR current_inference_job_id IS NOT NULL
+          -- Older inventories may still store a separate reservation on the default slot.
+          WHERE current_job_id IS NOT NULL OR to_jsonb(workers)->>'current_inference_job_id' IS NOT NULL
         UNION ALL SELECT 'stop',request_id FROM execution_stops WHERE state<>'confirmed'
           OR confirmed_at IS NULL OR receipt_digest IS NULL
         UNION ALL SELECT 'effect',concat(job_id,':',effect_key) FROM result_effects
@@ -202,6 +200,22 @@ def _freeze(c: Connection[Row]) -> None:
     # A public link names a worker file, not a Flow. Retire old capabilities as one registry.
     c.execute("ALTER TABLE worker_file_links RENAME TO historical_worker_file_links")
     c.execute(GITHUB_SYNC_UPGRADE)
+    migrate_slots(c, apply=True)
+    # Only this archived round-ledger importer predates the v72 Ask envelope.
+    if ("jobs", "inference") in schema_columns(c):
+        c.execute("""
+            ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_kind_fields,
+                ADD COLUMN IF NOT EXISTS budget JSONB,
+                ADD COLUMN IF NOT EXISTS failure_consumed BOOLEAN NOT NULL DEFAULT FALSE;
+            UPDATE jobs SET kind='ask',
+                payload=jsonb_build_object('ask',jsonb_build_object('kind','ask','input',inference->'task')),
+                failure_consumed=COALESCE((inference->>'consumed')::boolean,FALSE),
+                budget=(inference - ARRAY['task','consumed','deadline_at','avoid_workers','excluded_workers','next_attempt_at'])
+                    || jsonb_build_object('logical_call_id',inference->'task'->>'request_id')
+                WHERE kind='inference';
+            ALTER TABLE jobs DROP COLUMN inference;
+        """)
+        migrate_jobs(c, apply=True)
     for schema in SCHEMAS:
         c.execute(schema)
     # Keep coverage, timestamps, gaps, cursors and source content. Stopping a scan does not

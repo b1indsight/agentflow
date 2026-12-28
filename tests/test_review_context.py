@@ -12,8 +12,8 @@ import pytest
 from app import github
 from app.controler.review.context import build_review_context
 from app.controler.review.judge import ReviewJudge
+from app.domain.ask import StandaloneAskOutput
 from app.domain.context_models import MAX_CONTEXT_BYTES, ReviewContext
-from app.domain.inference_models import InferenceOutput
 from app.domain.models import Flow, FlowState, ReviewItemKind, Verdict
 from app.domain.review_models import BatchState, ReviewBatch, ReviewFeedback
 from app.github.models.threads import fetch_threads, list_review_threads
@@ -175,7 +175,7 @@ async def test_question_without_snippet_does_not_wait_or_fetch_discussion_prefix
 
     async def ask(request):
         assert json.loads(request.messages[-1].content)["feedback"][0]["body"] == batch.feedback[0].body
-        return InferenceOutput(
+        return StandaloneAskOutput(
             request_id=request.request_id, request_digest=request.digest,
             text='{"verdict":"ignore","confidence":1,"reason":"Chatter"}',
             adapter_version="test/v1",

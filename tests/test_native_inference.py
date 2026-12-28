@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from app.domain.inference_models import InferenceMessage
+from app.domain.ask import AskMessage
 from app.domain.models import CodingExecutionContext, CodingExecutionResult
 from app.worker.agents import base
 from app.worker.agents.agy import AgyAgent
@@ -44,7 +44,7 @@ async def test_schema_calls_use_existing_cwd_and_clean_only_owned_files(monkeypa
     native = tmp_path / "native"
     native.mkdir()
     (native / "settings.json").write_text("caller-owned settings")
-    messages = [InferenceMessage(role="system", content="Summarize"), InferenceMessage(role="user", content="例")]
+    messages = [AskMessage(role="system", content="Summarize"), AskMessage(role="user", content="例")]
     evidence = '[{"role":"system","content":"Summarize"},{"role":"user","content":"例"}]'
 
     async def cli(*args, **kwargs):

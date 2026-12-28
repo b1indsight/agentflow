@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | `app/github` | 离线 GitHub 资源模型、错误/退避与惰性 SDK 操作（独立底层包） | 无（不依赖其他 `app.*` 包） |
 | `app/domain` | 核心领域实体、纯业务策略与端口协议 | `app.github` |
-| `app/contracts` | 跨进程协议（`protocol/` 按子协议拆为 `common` → `execution`/`tools`/`inference`/`workspace`/`queries` → `messages`）、回执、控制台与会话/文件契约 | `app.domain`、`app.github` |
+| `app/contracts` | 跨进程协议（`protocol/` 按子协议拆为 `common` → `execution`/`tools`/`ask`/`workspace`/`queries` → `messages`）、回执、控制台与会话/文件契约 | `app.domain`、`app.github` |
 | `app/communication` | 通用连接会话、消息分发、网关与请求应答 | `app.contracts` |
 | `app/persistence` | PostgreSQL 连接池、表结构与领域仓储 | `app.domain`、`app.contracts`、`app.github` |
 | `app/plugins` | Pluggy 生命周期钩子与内置插件 | `app.domain` |
@@ -34,7 +34,7 @@
   - `workspace/`：工作区清单和实时句柄（`workspaces.py`）、底层 VCS 命令与共享孤立裸仓（`vcs_cmd.py`，复用 `worker.async_utils.shield_join`）、种子与检出维护（`checkout.py`）、交付上下文与结果校验/冲突探测（`vcs.py`）、差异预览（`workspace_diff.py`）、凭据（`credentials.py`，不再依赖 `app.contracts.input_images`）、Git 身份（`git_identity.py`）、Skill（`skill.py`）、产物回收（`artifacts.py`）和目录描述符遍历（`filesystem.py`，复用 `shield_join`），内部零跨模块私有导入且严格单向依赖（仅依赖 `worker.errors`、`worker.async_utils`、`worker.state`）
   - `agents/`：编码 Agent 抽象接口、`CliCodingAgent` 共享执行信封与任务图片落盘（`base.py`）、CLI 进程（复用 `shield_join` 且统一 `stream_stdout`）/权限/模型目录/历史工具（`history_store.py` 复用 `shield_join`、`history_links.py` 由 `_spans` 专注文本目标并在 `_prepare` 合并内联媒体且短路纯文本条目）及相互隔离的 `agy`（`parse_agy_session_id` 归口 `agy/history.py`）、`amp`（`_AmpStream` 单遍流解析与 `_RepairBuilder` 修复引擎）、`bub`、`codex`（实时/回放拆离转换器与 `codex/history.py` 无存储耦合分页及初始模型设置读取）后端（仅依赖 `worker.errors`、`worker.async_utils`、`worker.history_redaction`、`worker.state`、`worker.workspace`）
   - `execution/`：任务执行编排、编码提示词、生命周期与本地 MCP 工具服务（仅依赖 `worker.errors`、`worker.async_utils`、`worker.state`、`worker.workspace`、`worker.agents.base`，不依赖具体后端与 `transport`）
-  - `transport/`：共享连接就绪态与封包辅助（`framing.py`）、控制端-工作端会话回调（`state.py`、`business.py`、`inference.py`、仅在 `execute=True` 时挂载的 `workspace.py`）与连接/出站 RPC 客户端（`client.py`，持有 `Gateway`、`WebSocketTransport` 与重连循环；整个包不依赖 `worker.agents`）
+  - `transport/`：共享连接就绪态与封包辅助（`framing.py`）、控制端-工作端会话回调（`state.py`、`business.py`、仅在 `execute=True` 时挂载的 `workspace.py`）与连接/出站 RPC 客户端（`client.py`，持有 `Gateway`、`WebSocketTransport` 与重连循环；整个包不依赖 `worker.agents`）
   - 顶层装配与进程入口：`runtime.py`（装配根与执行/能力注册表）、`local_inference.py`、`config.py`、`health.py`、`self_update.py`、`cli.py`。
 
 ## 已解除的历史回引与循环
@@ -45,7 +45,7 @@
 - **Worker 后端依赖**由[边界测试](../../tests/test_boundaries.py)约束。`transport` 通过 Runtime 调用 Agent，`agents` 不导入 `app.communication` 或 `anyio`。共享历史代码用 [AmpAttachmentURL](../../app/worker/agents/history_file.py) 校验附件，下载能力留在 Amp。单独导入 Codex 不加载 Amp 或 `ijson`，只有大记录恢复需要流式解析器。
 - **工作端内部回引**：提取 `app/worker/errors.py` 并拆分 `workspace/` 与 `agents/`，将 `history_links.py` 移出 `state/`、将 `mcp.py` 移入 `execution/`，消除了 `credentials → inventory → vcs → credentials` 三模块运行时循环及 4 对子包双向依赖；第二轮单元 2 进一步将 `workspace/vcs.py` 单向拆分为 `vcs_cmd.py` → `checkout.py` / `vcs.py`（消除 8 处跨模块私有导入与 `merge_conflict`/`workspace_diff` 孤立裸仓配置漂移），并将 `write_images()` 从 `workspace/credentials.py` 迁入 `agents/base.py`，由[边界测试](../../tests/test_boundaries.py)禁止 `worker/workspace` 导入 `app.contracts.input_images`。
 - **控制端控制台 HTTP 回引**：将 `api.py` 与 `console/api.py` 统一收归 `app/controler/http/`，消除了 `console ↔ runtime` 双向依赖。
-- **跨进程协议按子协议拆包**：原单文件 `app/contracts/protocol.py` 拆分为三层无环包 `app/contracts/protocol/`（`common` → 相互隔离的 `execution`、`tools`、`inference`、`workspace`、`queries` → 顶层消息封包与联合解析 `messages`），`__init__.py` 保持轻量，调用方按需直连子协议模块。
+- **跨进程协议按子协议拆包**：原单文件 `app/contracts/protocol.py` 拆分为三层无环包 `app/contracts/protocol/`（`common` → 相互隔离的 `execution`、`tools`、`ask`、`workspace`、`queries` → 顶层消息封包与联合解析 `messages`），`__init__.py` 保持轻量，调用方按需直连子协议模块。
 
 ## 保留的特殊边（非运行时静态导入环）
 

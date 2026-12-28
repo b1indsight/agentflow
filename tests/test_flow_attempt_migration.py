@@ -26,7 +26,7 @@ def legacy(postgresql_url):
             DROP TABLE flowtool_schema_version;
             ALTER TABLE flows DROP history_only;
             DROP TRIGGER preserve_job_owner ON jobs;
-            ALTER TABLE jobs DROP CONSTRAINT ck_jobs_kind_fields;
+            ALTER TABLE jobs DROP CONSTRAINT ck_jobs_kind_fields, ADD COLUMN inference JSONB;
             DROP INDEX ux_jobs_ask_request;
             DROP TRIGGER require_selected_attempt ON flows;
             ALTER TABLE flows ADD current_round_no integer NOT NULL DEFAULT 1;
@@ -73,7 +73,8 @@ def legacy(postgresql_url):
               VALUES(10,7,'archive','done',1,'2026-01-02','2026-01-02'),
                     (11,7,'initial','failed',2,'2026-01-03','2026-01-03');
             INSERT INTO jobs(kind,state,inference,created_at,updated_at)
-              VALUES ('inference','failed','{}',now(),now());
+              VALUES ('inference','failed','{"task":{"request_id":"11111111111111111111111111111111",
+                "messages":[{"role":"user","content":"old call"}]}}',now(),now());
             UPDATE jobs SET started_at=created_at,result_payload='{"old":"receipt"}',result_digest='original',
               result_received_at=now(),result_applied_at=now() WHERE id=10;
             INSERT INTO result_applications VALUES(10,'original','{"old":"plan"}',now());
@@ -92,6 +93,30 @@ def legacy(postgresql_url):
             CREATE VIEW console_facts AS SELECT id,current_round_no,delivery_branch FROM flows;
             """)
     return postgresql_url
+
+
+def test_cutover_checks_legacy_default_slot_before_merging_assignments(legacy):
+    with psycopg.connect(legacy) as c:
+        c.execute("""
+            ALTER TABLE workers DROP CONSTRAINT workers_current_job_id_fkey,
+              ADD current_inference_job_id bigint REFERENCES jobs(id),
+              ADD last_inference_assigned_at timestamptz;
+            ALTER TABLE review_batches RENAME COLUMN ask_job_id TO inference_job_id;
+            ALTER TABLE workers DISABLE TRIGGER console_worker_changed;
+            INSERT INTO workers(worker_id,workspace,protocol_version,status,first_connected_at,
+                last_connected_at,last_seen_at,current_inference_job_id,last_assigned_at,last_inference_assigned_at)
+              VALUES ('w',repeat('a',32),71,'offline',now(),now(),now(),11,'2026-01-02','2026-01-01');
+        """)
+    report = migrate(legacy, apply=True)
+    assert not report["applied"] and any("worker slot w:" in item for item in report["conflicts"])
+    with psycopg.connect(legacy) as c:
+        c.execute("UPDATE workers SET current_inference_job_id=NULL")
+        c.execute("ALTER TABLE workers ENABLE TRIGGER console_worker_changed")
+    assert migrate(legacy, apply=True)["applied"]
+    assert migrate(legacy)["status"] == "current"
+    with psycopg.connect(legacy) as c:
+        assert c.execute("SELECT current_job_id,last_assigned_at='2026-01-01' FROM workers").fetchone() == (None, True)
+        c.execute("SELECT ask_job_id FROM review_batches")
 
 
 def test_upgrade_preserves_archived_history(legacy):

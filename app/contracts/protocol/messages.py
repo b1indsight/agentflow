@@ -67,7 +67,7 @@ from app.contracts.protocol.workspace import (
     WorkspaceDiffQuery,
     WorkspaceDiffResult,
 )
-from app.domain.inference_models import FailureCode, InferenceCapability
+from app.domain.ask import FailureCode, InferenceCapability
 from app.domain.models import CodingBackend, WorkspaceInventory, normalize_coding_backend
 from app.domain.scheduling.resources import ResourceSnapshot
 

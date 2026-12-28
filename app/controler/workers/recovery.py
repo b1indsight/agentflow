@@ -1,6 +1,6 @@
 """Reconcile worker execution reports across registration and subsequent acknowledgements."""
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from enum import Enum, auto
@@ -12,7 +12,7 @@ from app.communication.server_protocol import ProtocolViolation
 from app.contracts.protocol.execution import Failed, RecoveryDescriptor, Succeeded, TerminalPayload
 from app.contracts.receipts import decode_result_inbox
 from app.controler.workers.dispatch_queue import DispatchQueue
-from app.domain.models import Job, JobState, WorkerStatus
+from app.domain.models import Job, JobState, WorkerRecord, WorkerStatus
 from app.persistence.assignments import AssignmentStore
 from app.persistence.jobs import JobStore
 from app.persistence.stops import StopIntent, StopStore
@@ -20,6 +20,13 @@ from app.persistence.workers import WorkerStore
 from app.telemetry.metrics import Metrics
 
 _TERMINAL = (JobState.DONE, JobState.FAILED)
+
+
+def _journaled_jobs(slots: list[WorkerRecord]) -> Iterator[int]:
+    """The default slot can retain a pending result but never has a replayable journal."""
+    for slot in slots:
+        if slot.repository is not None and slot.current_job_id is not None:
+            yield slot.current_job_id
 
 
 class RecoveryAction(Enum):
@@ -195,10 +202,8 @@ class WorkerRecovery:
     def build_ledger(self) -> RecoveryLedger:
         """Snapshot server assignments once the new connection has been published."""
         self.clear()
-        for slot in self.workers.list_workspaces(self.worker_id):
-            if slot.current_job_id is None:
-                continue
-            job = self.jobs.get_job(slot.current_job_id)
+        for job_id in _journaled_jobs(self.workers.list_workspaces(self.worker_id)):
+            job = self.jobs.get_job(job_id)
             if job and job.assignment_token and job.assigned_worker_id == self.worker_id:
                 entry = RecoveryEntry(job.id, job.assignment_token, RecoveryResult.AWAITING_REPORT,
                                       reason="waiting for inventory")
@@ -252,9 +257,8 @@ class WorkerRecovery:
     def _finish_inventory(self, stops: dict[int, StopIntent]) -> list[RecoveryEntry]:
         """Re-read slots after all pages, preserving rejected reports as seen."""
         changed: list[RecoveryEntry] = []
-        for slot in self.workers.list_workspaces(self.worker_id):
-            job_id = slot.current_job_id
-            if job_id is None or job_id in self._reported:
+        for job_id in _journaled_jobs(self.workers.list_workspaces(self.worker_id)):
+            if job_id in self._reported:
                 continue
             job = self.jobs.get_job(job_id)
             if job is None or job.assignment_token is None or job.assigned_worker_id != self.worker_id:
@@ -300,7 +304,7 @@ class WorkerRecovery:
             return outcome(RecoveryResult.RETAINED, "waiting for execution evidence")
 
         # Polling may start before the worker receives Registered. Hold the Flow
-        # against inference and successor dispatch without authorizing the execution.
+        # against subsequent dispatch without authorizing the execution.
         assert job is not None
         assert job.assignment_token is not None
         self.dispatch.ensure(job.required_flow_id, job.id, job.assignment_token)
@@ -412,7 +416,7 @@ class WorkerRecovery:
             self.clear()
             return RecoveryBatch()
         stops = {(s.job_id, s.assignment_token): s for s in self.stops.pending_for_worker(self.worker_id)}
-        owned = {slot.current_job_id for slot in slots}
+        owned = set(_journaled_jobs(slots))
         entries = []
         for entry in due:
             stop = stops.get((entry.job_id, entry.assignment_token))

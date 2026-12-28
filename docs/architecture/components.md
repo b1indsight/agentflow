@@ -33,7 +33,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 行锁只能串行化准入。REPEATABLE READ 等事务级快照可能仍然看到前一个事务提交前的用量。在同一条语句里先检查当前事务的 `transaction_isolation` 再决定是否锁行，避免旧快照遇到调额时先触发序列化失败。fork 预检用一条只读查询检查隔离级别和是否已满。只有 `read committed` 允许新增占用。其他值返回 `flow_quota_requires_read_committed`，不修改调用方的隔离级别。只读查询、归档和已有任务的正常重试不受此检查影响。
 
-[Agent fork](../../app/controler/workers/flow/service.py) 在唯一截点确定后先检查余量，避免满额时生成推理 Job。摘要期间没有预留名额，最终创建仍需竞争。如果此时已满，保留已完成的独立推理记录，拒绝创建子任务。
+[Agent fork](../../app/controler/workers/flow/service.py) 在唯一截点确定后先检查余量，避免满额时提交摘要 Ask。摘要期间没有预留名额，最终创建仍需竞争。如果此时已满，保留已完成的独立推理记录，拒绝创建子任务。
 
 升级时停用旧版 Controller 和管理 CLI，使用新版本初始化数据库后再开放写入。v3 增量更新为现有库添加默认值 20。已超限时保留全部任务，不强制归档。详见[配额演练](../feature-walkthroughs/first-delivery.md#确认全局剩余名额)。
 
@@ -84,9 +84,9 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [执行器](../../app/worker/execution/executor.py)通过同一个[编码接口](../../app/worker/agents/base.py)启动或恢复 Codex、Amp、Agy。新会话使用本次任务指定的编码设置，恢复已有会话不会把后来的全局默认设置强加给它。
 
-工作区准备和独立推理共用[单轮 Ask 输入输出](../../app/domain/ask.py)。输入包含消息、可选的输出 Schema、字节预算和超时。输出通过请求 ID 和摘要关联输入，`parse_for` 检查字节数并按需严格解析 JSON，字段语义由调用方校验。[独立推理](../../app/domain/inference_models.py)要求有限超时。[工作区准备](../../app/worker/execution/preparation.py)根据本地技能快照组装提示词，使用[带图片和会话标识的扩展协议](../../app/contracts/protocol/ask.py)。两条路径在 Agent Worker 中共用[单轮执行入口](../../app/worker/execution/ask.py)，统一传递模型设置、输出上限和超时，并关联请求与结果。独立推理保留消息角色，不传工作区上下文。工作区准备使用原始提示词、图片和技能目录，临时 Schema 文件写在仓库外。
+工作区准备和独立推理共用[单轮 Ask 输入输出](../../app/domain/ask.py)。输入包含消息、可选的输出 Schema、字节预算和超时。输出通过请求 ID 和摘要关联输入，`parse_for` 检查字节数并按需严格解析 JSON，字段语义由调用方校验。独立 Ask 的 `StandaloneAskInput` 要求有限超时，`StandaloneAskOutput` 检查输出是否匹配本次请求。[工作区准备](../../app/worker/execution/preparation.py)根据本地技能快照组装提示词，使用[带图片和会话标识的扩展协议](../../app/contracts/protocol/ask.py)。两条路径在 Agent Worker 中共用[单轮执行入口](../../app/worker/execution/ask.py)，统一传递模型设置、输出上限和超时，并关联请求与结果。独立推理保留消息角色，不传工作区上下文。工作区准备使用原始提示词、图片和技能目录，临时 Schema 文件写在仓库外。
 
-协议 v72 中，工作区准备和独立推理都通过 [JobStore.enqueue_ask](../../app/persistence/jobs.py) 入队。原始输入冻结在 `jobs.payload.ask`，失败消费状态记录在 `jobs.failure_consumed`。详见[两类 Ask 的验收表](ask-acceptance.md)。调度器选择槽位后，控制端在派发队列中登记同一种执行记录。两类任务的调用 ID 都由 Job ID 和分配令牌生成。控制端通过 [worker.execute 和 worker.stop](../../app/contracts/protocol/execution.py) 派发和停止任务。
+协议 v72 中，工作区准备和独立推理都通过 [JobStore.enqueue_ask](../../app/persistence/jobs.py) 入队。原始输入冻结在 `jobs.payload.ask`，失败消费状态记录在 `jobs.failure_consumed`。详见[两类 Ask 的验收表](ask-acceptance.md)。调度器选择槽位后，控制端在派发队列中登记同一种执行记录。两类任务的调用 ID 都由 Job ID 和分配令牌生成。独立 Ask 在 `jobs.budget.invocation` 中记录请求 ID 和超时，结合冻结输入还原本次调用并校验回执。旧格式由[离线迁移脚本](../../scripts/migrate_ask.py)一次性转换。控制端通过 [worker.execute 和 worker.stop](../../app/contracts/protocol/execution.py) 派发和停止任务。
 
 - [工作区准备](../../app/worker/execution/preparation.py) 需要 Flow、Attempt、仓库和工作区代次。Worker 写入执行日志并确认启动，停止时提供写入进程已退出的证据。控制端验证 `PreparationOutput` 后推进工作流。
 - 独立推理占用默认槽位。两类 Ask 在领取时计次，启动和心跳续租。模型执行超时从调用开始计算。普通失败直接结算。停止时 Worker 等待清理完成后提供退出证明，双方确认回执。调用方可以等待结果，也可以在下一轮扫描中按原请求取回结果。
@@ -95,7 +95,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 共享 skill 由工作端后台同步，使用来源仓库单独的只读授权。`INITIAL` 阶段取当前来源最近成功发布的本地快照，固定该槽位的快照引用并立即链接不冲突的常驻项；随后同一工作区执行只读 `ASK` 准备作业（使用当前后端的工具模型设置，无推送凭据与 MCP），在同一回合内原地完成分支命名与可选 skill 选择并在本地建软链（已有分支且无可选 skill 时零模型调用短路）；`CODING` 阶段直接沿用已建好的链接，不再安装 skill 或调用选 skill 模型。同步时依据工作区链接、槽位固定引用和正在进行的安装回收旧版，至少保留一份快照，见[安装与回收逻辑](../../app/worker/workspace/skill.py)。
 
-只需要无工作区模型判断的工作走推理路径，比如判断 PR 评审评论是在提问还是要求修改，不需要占用原 Flow 的代码目录。[调度器](../../app/controler/workflow/job_scheduling.py)将这些 Ask 和工作区任务放在同一候选列表中，按创建顺序匹配资源。符合条件时优先使用控制端托管的 bub 推理 worker，也可以由支持推理的 Agent Worker（含仅执行推理的原生 Worker）在独立会话中完成；Agent Worker 优先按该 Flow 当前 Attempt 的 `coding_agent` 选后端并读取对应工具模型设置，缺失或未授权时回退到 Worker 排名第一的后端。如何由判断变成下一轮编码，见[评审循环](review-loop.md)。
+独立 Ask 可判断 PR 评审评论是在提问还是要求修改，无需占用原 Flow 的代码目录。[调度器](../../app/controler/workflow/job_scheduling.py)将这些 Ask 和工作区任务放在同一候选列表中，按创建顺序匹配资源。符合条件时优先使用控制端托管的 bub 推理 worker，也可以由支持推理的 Agent Worker（含仅执行推理的原生 Worker）在独立会话中完成；Agent Worker 优先按该 Flow 当前 Attempt 的 `coding_agent` 选后端并读取对应工具模型设置，缺失或未授权时回退到 Worker 排名第一的后端。如何由判断变成下一轮编码，见[评审循环](review-loop.md)。
 
 ### 编码尚未退出时，其他 Flow 如何读取进度？
 
@@ -135,7 +135,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [Worker MCP](../../app/worker/execution/mcp.py) 将 `fork_flow` 作为普通 [Flow 命令](../../app/controler/workers/flow/routes.py)发送。[控制端](../../app/controler/workers/flow/service.py)校验调用方与来源属于同一仓库和安装，再用[会话服务](../../app/controler/workers/conversation.py)直接读取当前 Attempt 的单个会话，分页沿用 Worker 游标。多条消息命中时只返回裁剪后的 `HistoryItem`，MCP 将它们展示为[候选列表](../feature-walkthroughs/conversation.md#四从已有会话创建独立-flow)。
 
-截点唯一时，[历史整理](../../app/controler/workers/flow/fork_history.py)将脱敏后的 XML 交给推理 Job。[推理存储](../../app/persistence/jobs.py)先登记等待者，再读取 Job 状态。[控制端共享监听器](../../app/persistence/database.py)按 Job ID 唤醒等待者，建立或恢复连接时唤醒所有等待者，防止漏掉已提交的结果。正文只从 Job 回执读取。
+截点唯一时，[历史整理](../../app/controler/workers/flow/fork_history.py)将脱敏后的 XML 交给独立 Ask。[JobStore.wait_for_job](../../app/persistence/jobs.py) 先登记等待者，再读取 Job 状态。[控制端共享监听器](../../app/persistence/database.py)接收 `job_finished_<schema 摘要>` 通知，按 Job ID 唤醒等待者，建立或恢复连接时唤醒所有等待者，防止漏掉已提交的结果。正文只从 Job 回执读取。
 
 fork 与普通创建共用[创建事务](../../app/controler/workers/flow/service.py#L174-L217)，都向调用方的 `child_flow_ids` 追加新 ID。[事务加锁](../../app/persistence/database.py#L286-L320)先锁调用方的 Worker，再按 ID 升序锁定调用方和分叉来源，避免相互 fork 时反向加锁。复核调用方、源 Attempt 和工作区绑定后，[Attempt 存储](../../app/persistence/flows.py)读取同一工作区代次的成功初始化记录，用[回执解码器](../../app/contracts/receipts.py)核对任务、分配令牌及摘要。[VCS 模块](../../app/domain/vcs.py)统一校验提交标识，Worker 检出和复用工作区时还会核对指定提交。新 Flow 沿用源分支，仅使用已校验回执中的 SHA 固定提交。回执没有 SHA 时直接按分支初始化。创建完成后，原 MCP 调用返回 `flow_id`。
 
@@ -146,7 +146,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 3. **执行。** [`WorkerStateCallbacks.on_execute`](../../app/worker/transport/state.py)核对连接已就绪、调用编号与分配凭据匹配，再交给本机执行对象。重复送达且已越过接收阶段的分配不会再启动编码器。只有 INITIAL 可以调用 [`RepositoryWorkspaces.prepare`](../../app/worker/workspace/workspaces.py)，按日志绑定对齐仓库并安装常驻 Skill。工作区 ASK、CODING 和差异查询用同步的 `get(binding)` 打开就绪目录。两者都返回 `WorkspaceCheckout`，每次访问复核归属与基线，差异查询和 Git 身份配置在取得仓库锁后复核。
 4. **调用编码后端。** [`WorkerExecutor.execute`](../../app/worker/execution/executor.py)按任务类型三路分发（初始化、只读 Ask、编码），接收可选临时授权、分配级执行上下文和工具调用接口，返回对应的 `ExecutionResult`。[编码提示词](../../app/worker/execution/prompts.py)按首轮、续接、修订及纠错组装，后端与历史读取器共用[消息封包](../../app/contracts/turn_content.py)。独立 Ask 在临时目录运行。工作区 Ask 只读运行并核验仓库洁净与 HEAD 未移动。编码任务在单循环中统一处理首轮启动/续跑与纠错重试，并在退出凭据脱敏作用域后补充差异与用量。合并后由[停止回执](../../app/persistence/stops.py)和结果记录决定何时释放工作区。[业务回调](../../app/worker/transport/business.py)接收 `worker.flow_archived`，在独立有界 `ConnectionTaskPool` 中执行 `WorkerRuntime.archive_session` 并回复结果（不占用 `Session._watches` 槽位），并在事件循环 `prepare()` 中纯内存核对待发工具调用。只有有效的 Amp 线程交给驱动归档，无需占用工作区。[`CodingAgent.start` 和 `resume`](../../app/worker/agents/base.py)只在调用方指定的目录运行后端；后者还需要明确的会话 ID。它们返回编码进程的结果，解释最终 JSON 是否满足业务契约仍是执行器的责任。
 
-推理调用者看到的是另一种返回语义。[`AskJobs.ask(task)`](../../app/controler/workflow/ask.py)先查找或登记对应的持久推理 Job。若仍在排队或执行，它唤醒调度并抛出带 Job ID 的 `JobPending`，让扫描器先处理其他批次；下次以同一请求回来，可读到保存的 `InferenceOutput`。失败则携带已有失败分类，不把重扫一轮当作重新获得一份推理预算。
+[`AskJobs.ask(task)`](../../app/controler/workflow/ask.py) 查找或登记独立 Ask。调用方指定 `wait=True` 时等待任务完成。默认情况下，排队中或执行中的任务抛出带 Job ID 的 `JobPending`，让扫描器先处理其他批次。下次以同一请求回来可读取保存的 `StandaloneAskOutput`。已结算的失败会以 `AskError` 返回，重新扫描不会再次请求模型。
 
 [CLI 驱动](../../app/worker/agents/base.py)在 `CliCodingAgent` 上统一提供模板 `_run` 与共享 `_environment`，按固定顺序完成可信主机校验、后端会话 ID 校验、只读/无工具访问判定、临时目录创建、GitHub/MCP 凭据汇总（含 `include_mcp_token=False` 的 Agy 令牌脱敏）以及结果脱敏；Agy 会话 ID 校验统一归口至 [`agy/history.py:parse_agy_session_id`](../../app/worker/agents/agy/history.py)。模型目录、用量查询与编码执行共用[子进程管理](../../app/worker/agents/cli_process.py)，其清理收尾与历史写入统一复用[异步收尾原语](../../app/worker/async_utils.py)（支持取消时立即触发 `on_cancel` 中止事件）。目录命令与 Agy 用量查询丢弃 stderr，目录 stdout 上限为 4 MiB，总时限为 15 秒；正常退出也会清理进程组。Amp 驱动通过单遍增量解析器 `_AmpStream` 接入 `stream_stdout`（每行仅解析一次 JSON，不保留 8 MiB 全量 stdout 缓存），首行即验证并记录 `initialized_thread` 供取消或非持久失败补归档复用，续跑始终保留原线程。
 
@@ -268,7 +268,7 @@ Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.
 
 启动依赖放行、INITIAL 入队后，[PlacementService](../../app/controler/workflow/placement.py) 在推理前读取 Issue 标题和正文，把输入冻结到 INITIAL 的 `payload.placement.content` 并复用 AskJobs。评估完成后在同一对象保存 `demand` 和 `degraded`。新建 INITIAL 时去掉旧评估，避免手动重试沿用旧结果。读取失败由准备阶段的重试策略判定，永久错误或预算耗尽时通过控制端结果收件箱结算。初始化后 ASK 和首次编码使用同一份快照。推理走独立槽，等待结果时不占编码工作区。
 
-与 ASK 一样，需求推理以 `source_job_id` 关联 INITIAL，以 `source_key=placement` 去重。排队和运行中的推理不再进入待评估列表。控制端监听调度和推理结算通知，读取已保存的结果并校验，写入需求的事务同时通知 Worker 重新尝试领取。定期扫描负责补偿遗漏的通知与到期的重试。评估流程通过 `database_work` 在事件循环外执行同步数据库操作。
+需求评估通过独立 Ask 执行，以 `source_job_id` 关联 INITIAL，以 `source_key=placement` 去重。排队和运行中的推理不再进入待评估列表。控制端监听调度和 Job 完成通知，读取已保存的结果并校验，写入需求的事务同时通知 Worker 重新尝试领取。定期扫描负责补偿遗漏的通知与到期的重试。评估流程通过 `database_work` 在事件循环外执行同步数据库操作。
 
 没有在线 JSON 推理能力时使用中档，纯旧版集群沿用原领取顺序。推理失败也按中档降级，无法保证识别自然语言中的约束。已绑定的 ASK、编码和续跑不重新选机。
 

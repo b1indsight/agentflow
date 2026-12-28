@@ -10,11 +10,11 @@ from typing import TypedDict, overload
 from pydantic import JsonValue
 
 from app.contracts.protocol.ask import WorkspaceAskInput, WorkspaceAskOutput
-from app.domain.inference_models import (
-    InferenceError,
-    InferenceFailure,
-    InferenceOutput,
-    InferenceTask,
+from app.domain.ask import (
+    AskError,
+    AskFailure,
+    StandaloneAskInput,
+    StandaloneAskOutput,
 )
 from app.domain.models import CodingBackend, CodingExecutionContext, CodingExecutionResult
 from app.worker.agents.base import AgentPrompt, CodingAgent
@@ -47,8 +47,8 @@ class AskRunner:
     @overload
     async def ask(
         self,
-        request: InferenceTask, *, coding_agent: CodingBackend | None = None, model: str | None = None, effort: str | None = None,
-    ) -> InferenceOutput: ...
+        request: StandaloneAskInput, *, coding_agent: CodingBackend | None = None, model: str | None = None, effort: str | None = None,
+    ) -> StandaloneAskOutput: ...
 
     @overload
     async def ask(
@@ -60,19 +60,19 @@ class AskRunner:
 
     async def ask(
         self,
-        request: InferenceTask | WorkspaceAskInput, *, agent: CodingAgent | None = None, cwd: Path | None = None,
+        request: StandaloneAskInput | WorkspaceAskInput, *, agent: CodingAgent | None = None, cwd: Path | None = None,
         coding_agent: CodingBackend | None = None,
         model: str | None = None, effort: str | None = None, skill_dirs: tuple[Path, ...] = (),
         record: Callable[[CodingExecutionResult], None] | None = None,
-    ) -> InferenceOutput | WorkspaceAskOutput:
+    ) -> StandaloneAskOutput | WorkspaceAskOutput:
         """Run one Ask and project its result after recording any workspace invocation."""
         prompt: AgentPrompt = request.messages
         schema: Path | dict[str, JsonValue] | None = request.output_schema
         context = None
         with ExitStack() as cleanup:
-            if isinstance(request, InferenceTask):
+            if isinstance(request, StandaloneAskInput):
                 if self.context is None:
-                    raise InferenceError(InferenceFailure(code="configuration"))
+                    raise AskError(AskFailure(code="configuration"))
                 agent, cwd = self.context(cleanup, coding_agent)
             if agent is None or cwd is None:
                 raise ValueError("Ask requires an authorized agent and working directory")
@@ -97,8 +97,8 @@ class AskRunner:
         if record is not None:
             record(run)
         if run.exit_code or run.failure_kind is not None:
-            if isinstance(request, InferenceTask):
-                raise InferenceError(InferenceFailure(
+            if isinstance(request, StandaloneAskInput):
+                raise AskError(AskFailure(
                     code="execution_timeout" if run.failure_kind == "timeout" else run.failure_kind or "backend_error",
                     retry_after_seconds=run.retry_after_seconds,
                 ), backend=agent.adapter_version)
@@ -109,4 +109,4 @@ class AskRunner:
         )
         if isinstance(request, WorkspaceAskInput):
             return WorkspaceAskOutput(**fields, session_id=run.session_id)
-        return InferenceOutput(**fields)
+        return StandaloneAskOutput(**fields)

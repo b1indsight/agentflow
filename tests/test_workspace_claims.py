@@ -14,12 +14,13 @@ from app.contracts.protocol.execution import AskTask, ExecutionStopped, Failed
 from app.contracts.protocol.messages import InventoryPage, Register
 from app.controler.workers.registration import WorkerRegistration
 from app.controler.workflow.job_scheduling import JobSchedulingService
-from app.domain import inference_models, models
+from app.domain import ask, models
 from app.domain.flow_policy import FlowEvent
 from app.domain.scheduling.policy import evaluate
 from app.persistence.console import ConsoleStore
 from app.persistence.database import required
 from app.persistence.store import Store
+from scripts.migrate_ask import migrate
 from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec
 
 
@@ -32,7 +33,7 @@ def connect(store: Store, worker: str, limit: int = 2, epoch: str = "epoch", *,
     store.workers.worker_connected(
         worker, PROTOCOL_VERSION, epoch, workspace=identity(worker + ":default"), repo_workspace_limit=limit,
         execution_limit=execution_limit,
-        coding_agent=None if worker == inference_models.LOCAL_BUB_WORKER_ID else "codex", allowed_coding_agents=allowed,
+        coding_agent=None if worker == ask.LOCAL_BUB_WORKER_ID else "codex", allowed_coding_agents=allowed,
     )
     assert store.workers.report_workspace(worker, epoch, models.WorkspaceInventory(
         workspace=identity(worker + ":default"), repository=None, generation=1, flow_id=None,
@@ -540,11 +541,11 @@ def test_missing_or_wrong_workspace_rejects_every_assignment_api(store: Store, c
 def test_mixed_jobs_use_creation_order_and_independent_capacity(store: Store, workspace_first: bool) -> None:
     connect(store, "a", execution_limit=1)
     provision(store, "a")
-    assert store.workers.worker_ready("a", "epoch", inference_models.InferenceCapability(adapter_version="test"))
+    assert store.workers.worker_ready("a", "epoch", ask.InferenceCapability(adapter_version="test"))
     if workspace_first:
         queued(store)
-    store.jobs.enqueue_ask(AskTask(input=inference_models.InferenceTask(
-        messages=[inference_models.InferenceMessage(role="user", content="Summarize")],
+    store.jobs.enqueue_ask(AskTask(input=ask.StandaloneAskInput(
+        messages=[ask.AskMessage(role="user", content="Summarize")],
     )))
     if not workspace_first:
         queued(store)
@@ -559,25 +560,74 @@ def test_mixed_jobs_use_creation_order_and_independent_capacity(store: Store, wo
     assert first.workspace != second.workspace
 
 
-def test_inference_is_one_default_lane_with_local_preference(store: Store) -> None:
+@pytest.mark.isolated_schema
+def test_slot_upgrade_preserves_both_claims_and_review_link(store: Store, postgresql_url: str) -> None:
+    connect(store, "a")
+    provision(store, "a")
+    assert store.workers.worker_ready("a", "epoch", ask.InferenceCapability(adapter_version="test"))
+    initial = queued(store)
+    flow = required(store.flows.get_flow(initial.required_flow_id))
+    batch = store.reviews.create_batch(flow, trigger="discussion", feedback=[])
+    standalone = store.jobs.enqueue_ask(AskTask(input=ask.StandaloneAskInput(
+        messages=[ask.AskMessage(role="user", content="Summarize")],
+    )))
+    scheduler = JobSchedulingService(store.database)
+    for token in ("workspace", "default"):
+        assert scheduler.assign_job("a", token, "epoch", blocked_flows=frozenset())
+    slots = store.workers.list_workspaces("a")
+    assert {s.repository: s.current_job_id for s in slots} == {None: standalone.id, flow.repo: initial.id}
+
+    # Recreate the old default row, including a later workspace assignment timestamp.
+    sql_exec(store, """
+        ALTER TABLE jobs ADD COLUMN inference JSONB;
+        ALTER TABLE workers DROP CONSTRAINT workers_current_job_id_fkey,
+            ADD COLUMN current_inference_job_id BIGINT REFERENCES jobs(id),
+            ADD COLUMN last_inference_assigned_at TIMESTAMPTZ;
+        UPDATE workers SET current_inference_job_id=current_job_id, current_job_id=NULL,
+            last_inference_assigned_at=last_assigned_at, last_assigned_at=last_assigned_at + interval '1 hour'
+            WHERE repository IS NULL;
+        ALTER TABLE review_batches RENAME COLUMN ask_job_id TO inference_job_id;
+        ALTER TABLE review_batches RENAME CONSTRAINT review_batches_ask_job_id_fkey TO review_batches_inference_job_id_fkey;
+    """)
+    sql_exec(store, "UPDATE review_batches SET inference_job_id=%s WHERE id=%s", (standalone.id, batch.id))
+    # A contradictory ownership record must stop the upgrade before either claim is lost.
+    sql_exec(store, "UPDATE workers SET current_job_id=%s WHERE repository IS NULL", (initial.id,))
+    with pytest.raises(ValueError, match="scripts.migrate_ask"):
+        store.init_db()
+    for apply in (False, True):
+        with pytest.raises(ValueError, match="conflicting worker slot assignments"):
+            migrate(postgresql_url, apply=apply)
+    assert store.database.scalar("SELECT current_inference_job_id FROM workers WHERE repository IS NULL") == standalone.id
+    sql_exec(store, "UPDATE workers SET current_job_id=NULL WHERE repository IS NULL")
+    assert migrate(postgresql_url)["status"] == "pending"
+    assert migrate(postgresql_url, apply=True)["applied"]
+    assert migrate(postgresql_url, apply=True)["status"] == "current"
+    store.init_db()
+    assert store.workers.list_workspaces("a") == slots
+    assert store.database.scalar("SELECT ask_job_id FROM review_batches WHERE id=%s", (batch.id,)) == standalone.id
+    assert store.database.scalar("""SELECT count(*) FROM pg_constraint WHERE conrelid='review_batches'::regclass
+        AND conname='review_batches_ask_job_id_fkey'""") == 1
+
+
+def test_standalone_ask_uses_one_default_slot_with_local_preference(store: Store) -> None:
     connect(store, "a", 3, execution_limit=1)
-    connect(store, inference_models.LOCAL_BUB_WORKER_ID)
+    connect(store, ask.LOCAL_BUB_WORKER_ID)
     for i in range(3):
         provision(store, "a", i)
-    for worker in ("a", inference_models.LOCAL_BUB_WORKER_ID):
-        assert store.workers.worker_ready(worker, "epoch", inference_models.InferenceCapability(adapter_version="test"))
+    for worker in ("a", ask.LOCAL_BUB_WORKER_ID):
+        assert store.workers.worker_ready(worker, "epoch", ask.InferenceCapability(adapter_version="test"))
     queued(store)
     claim(store)
-    first = store.jobs.enqueue_ask(AskTask(input=inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="one")])))
+    first = store.jobs.enqueue_ask(AskTask(input=ask.StandaloneAskInput(messages=[ask.AskMessage(role="user", content="one")])))
     assert JobSchedulingService(store.database).assign_job("a", "remote", "epoch", execute=False, blocked_flows=frozenset()) is None
-    local = JobSchedulingService(store.database).assign_job(inference_models.LOCAL_BUB_WORKER_ID, "local", "epoch", execute=False, blocked_flows=frozenset())
+    local = JobSchedulingService(store.database).assign_job(ask.LOCAL_BUB_WORKER_ID, "local", "epoch", execute=False, blocked_flows=frozenset())
     assert local is not None
-    assert local.id == first.id and local.workspace == identity(inference_models.LOCAL_BUB_WORKER_ID + ":default")
-    store.jobs.enqueue_ask(AskTask(input=inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="two")])))
+    assert local.id == first.id and local.workspace == identity(ask.LOCAL_BUB_WORKER_ID + ":default")
+    store.jobs.enqueue_ask(AskTask(input=ask.StandaloneAskInput(messages=[ask.AskMessage(role="user", content="two")])))
     remote = JobSchedulingService(store.database).assign_job("a", "remote", "epoch", execute=False, blocked_flows=frozenset())
     assert remote is not None
     assert remote.workspace == identity("a:default")
-    store.jobs.enqueue_ask(AskTask(input=inference_models.InferenceTask(messages=[inference_models.InferenceMessage(role="user", content="three")])))
+    store.jobs.enqueue_ask(AskTask(input=ask.StandaloneAskInput(messages=[ask.AskMessage(role="user", content="three")])))
     assert JobSchedulingService(store.database).assign_job("a", "extra", "epoch", execute=False, blocked_flows=frozenset()) is None
 
 
@@ -657,8 +707,8 @@ def test_legacy_app_server_rows_migrate_to_codex_and_claim(store: Store) -> None
     )
     sql_exec(store, "UPDATE attempts SET coding_agent='codex-app-server' WHERE flow_id=%s", (flow.id,))
     infer_job = store.jobs.enqueue_ask(
-        AskTask(input=inference_models.InferenceTask(
-            messages=[inference_models.InferenceMessage(role="user", content="hi")],
+        AskTask(input=ask.StandaloneAskInput(
+            messages=[ask.AskMessage(role="user", content="hi")],
         )),
         flow_id=flow.id,
     )

@@ -453,7 +453,7 @@ class ReviewStore(BatchReader):
                     raise ValueError("review job no longer exists")
                 ReviewStore(tx).for_job(current)
             cleared = tx.exec(
-                "UPDATE review_batches SET context=NULL,decision=NULL,inference_job_id=NULL,"
+                "UPDATE review_batches SET context=NULL,decision=NULL,ask_job_id=NULL,"
                 " job_id=CASE WHEN %s THEN NULL ELSE job_id END,"
                 " threads=CASE WHEN %s THEN NULL ELSE threads END WHERE id=%s AND context=%s",
                 (job is not None, job is not None, batch.id, Jsonb(context.model_dump(mode="json"))),

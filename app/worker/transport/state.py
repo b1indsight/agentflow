@@ -68,9 +68,9 @@ from app.contracts.protocol.messages import (
 )
 from app.contracts.protocol.tools import FlowToolResponse
 from app.contracts.validation import RejectedMessage
-from app.domain.inference_models import (
+from app.domain.ask import (
+    AskFailure,
     InferenceCapability,
-    InferenceFailure,
 )
 from app.domain.models import WorkspaceInventory
 from app.worker.async_utils import shield_join
@@ -450,7 +450,7 @@ class WorkerStateCallbacks:
                 j.execution is not None and not j.execution.state.journaled for j in self._jobs.values())):
             await self.send_terminal(Failed(
                 job_id=arguments.job_id, assignment_token=arguments.assignment_token,
-                error=InferenceFailure(code="busy"),
+                error=AskFailure(code="busy"),
             ), None)
             return
         execution, record = self.runtime.receive(arguments)

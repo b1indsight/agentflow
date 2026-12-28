@@ -21,16 +21,14 @@ from pydantic import (
     model_validator,
 )
 
-from app.contracts.protocol.common import ProtocolModel, ToolResult
+from app.contracts.protocol.common import ProtocolModel
 from app.contracts.protocol.execution import (
-    AskResult,
     ExecutionStopped,
     Failed,
     MissingExecution,
     Succeeded,
     matches_terminal_digest,
 )
-from app.domain.inference_models import InferenceFailure, InferenceOutput
 
 _JSON = TypeAdapter(dict[str, JsonValue])
 _INTEGER = TypeAdapter(StrictInt)
@@ -84,18 +82,6 @@ def merge_notice_digest(notice: MergeArchiveNotice) -> str:
     ).encode()).hexdigest()
 
 
-class StoredInferenceResult(ToolResult):
-    """Retain the original JSON field order and read v71 durable receipts."""
-
-    _outcome_spec = ("output", "failure", "inference result requires exactly one outcome")
-
-    method: Literal["worker.infer"]
-    job_id: int = Field(strict=True, gt=0)
-    assignment_token: str = Field(strict=True, min_length=1)
-    output: InferenceOutput | None = None
-    failure: InferenceFailure | None = None
-
-
 class ResultInbox(ProtocolModel):
     """One stored business outcome and its origin, with no delivery metadata."""
 
@@ -125,7 +111,6 @@ def decode_result_inbox(
     job_id: int,
     assignment_token: str | None,
     result_digest: str,
-    expected_reply_to: str | None = None,
 ) -> ResultInbox:
     """Read a versioned inbox or a known v14/v15 terminal against the owning job.
 
@@ -135,23 +120,6 @@ def decode_result_inbox(
     """
     if "version" in data:
         inbox = ResultInbox.model_validate(data)
-    elif data.get("method") == "worker.infer":
-        legacy = StoredInferenceResult.model_validate(data)
-        if expected_reply_to is not None and legacy.reply_to != expected_reply_to:
-            raise ValueError("legacy Ask invocation mismatch")
-        if (legacy.job_id != job_id or legacy.assignment_token != assignment_token
-                or hashlib.sha256(legacy.model_dump_json().encode()).hexdigest() != result_digest):
-            raise ValueError("legacy Ask result does not match its assignment or digest")
-        if legacy.output is not None:
-            if legacy.output.request_id != legacy.reply_to:
-                raise ValueError("legacy Ask invocation mismatch")
-            return ResultInbox(source="worker", terminal=Succeeded(
-                job_id=job_id, assignment_token=legacy.assignment_token, result=AskResult(output=legacy.output),
-            ))
-        assert legacy.failure is not None
-        return ResultInbox(source="worker", terminal=Failed(
-            job_id=job_id, assignment_token=legacy.assignment_token, error=legacy.failure,
-        ))
     else:
         previous = _LEGACY_TERMINAL.validate_python(data)
         inbox = ResultInbox(

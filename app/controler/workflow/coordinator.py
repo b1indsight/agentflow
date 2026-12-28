@@ -95,14 +95,14 @@ class JobCoordinator:
     async def claim_jobs(
         self, worker: str, epoch: str, heartbeat_interval: float, queued: Callable[[], tuple[Job, ...]],
         enqueue: Callable[[Job, ExecutionInputs], object], wake: Callable[[], None],
-        *, execute: bool = True, blocked_inference_flows: set[tuple[str, str, int]] | None = None,
+        *, execute: bool = True, blocked_ask_flows: set[tuple[str, str, int]] | None = None,
     ) -> None:
         """Claim available slots and queue each Job as soon as its inputs are ready.
 
-        Inference already has frozen inputs and a deadline. Only workspace Jobs
-        need asynchronous preparation and reservation renewal.
+        A standalone Ask has frozen inputs and needs no external reads. Its model
+        timeout starts at execution, independent of the reservation lease.
         """
-        if not execute and blocked_inference_flows is None:
+        if not execute and blocked_ask_flows is None:
             return
         connection = self.claims.setdefault((worker, epoch), ConnectionClaims())
         if connection.renewal is not None and connection.renewal.done():
@@ -117,7 +117,7 @@ class JobCoordinator:
         for _ in range(MAX_PAYLOAD_ITEMS):
             token = uuid4().hex
             claimed = self.scheduler.assign_job(
-                worker, token, epoch, execute=execute, blocked_flows=blocked_inference_flows,
+                worker, token, epoch, execute=execute, blocked_flows=blocked_ask_flows,
             )
             if claimed is None:
                 break
@@ -129,7 +129,7 @@ class JobCoordinator:
             if not claimed.uses_workspace:
                 # No external reads. Publish the reservation before this poll can dispatch another slot.
                 await task
-                blocked_inference_flows = None
+                blocked_ask_flows = None
                 if not execute:
                     break
         else:

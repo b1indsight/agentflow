@@ -225,7 +225,7 @@ class FlowToolService:
             raise ForkRejected("fork_source_changed")
         if isinstance(history, list):
             return history
-        # Avoid starting a durable inference job when full. Creation rechecks under lock.
+        # Avoid submitting a summary Ask when full. Creation rechecks under lock.
         try:
             await asyncio.to_thread(self.flows.check_flow_capacity)
         except FlowQuotaError as exc:

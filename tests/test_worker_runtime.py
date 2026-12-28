@@ -24,7 +24,7 @@ from app.contracts.protocol.execution import (
     execution_call_id,
 )
 from app.contracts.protocol.messages import Register, parse_worker_message
-from app.domain.inference_models import InferenceError, InferenceMessage, InferenceTask
+from app.domain.ask import AskError, AskMessage, StandaloneAskInput
 from app.domain.models import CodingExecutionResult
 from app.persistence.session_archives import SessionArchiveStore
 from app.worker.agents.agy import AgyAgent
@@ -320,8 +320,8 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
         await conn.incoming.put(registered().model_dump_json())
         # Alternate a utility override with the default to detect leaked call settings.
         for job_id, model, effort in [(1, model_id, "low"), (2, None, None)]:
-            task = InferenceTask(request_id=execution_call_id(job_id, "token"),
-                                 messages=[InferenceMessage(**m) for m in messages], output_schema={"type": "string"},
+            task = StandaloneAskInput(request_id=execution_call_id(job_id, "token"),
+                                 messages=[AskMessage(**m) for m in messages], output_schema={"type": "string"},
                                  max_output_bytes=64, timeout_seconds=5)
             call = ExecuteRequest(
                 **call_header(task.request_id), method="worker.execute",
@@ -385,8 +385,8 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
         assert (registration.execute is execute and registration.coding_agent == "agy"
                 and registration.allowed_coding_agents == ["agy", "codex"])
         await conn.incoming.put(registered().model_dump_json())
-        task = InferenceTask(request_id=execution_call_id(2, "token-2"),
-                             messages=[InferenceMessage(role="user", content="Name this task")])
+        task = StandaloneAskInput(request_id=execution_call_id(2, "token-2"),
+                             messages=[AskMessage(role="user", content="Name this task")])
         call = ExecuteRequest(
             **call_header(task.request_id), method="worker.execute",
             arguments=AssignmentArguments(
@@ -400,8 +400,8 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
         assert output.adapter_version == "codex/v1" and output.model == "gpt-6-luna"
         assert seen == [("codex", "gpt-6-luna", "low")]
 
-        unauthorized_task = InferenceTask(request_id=execution_call_id(3, "token-3"),
-                                          messages=[InferenceMessage(role="user", content="Denied")])
+        unauthorized_task = StandaloneAskInput(request_id=execution_call_id(3, "token-3"),
+                                          messages=[AskMessage(role="user", content="Denied")])
         denied = ExecuteRequest(
             **call_header(unauthorized_task.request_id), method="worker.execute",
             arguments=AssignmentArguments(
@@ -420,8 +420,8 @@ async def test_disabled_execution_blocks_inference_even_with_legacy_isolation(tm
     runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="worker", worker_token="secret"))
     assert not hasattr(runtime.settings, "execution_isolation")
     assert runtime.inference_capability() is None
-    with pytest.raises(InferenceError) as rejected:
-        await runtime.asks.ask(InferenceTask(messages=[InferenceMessage(role="user", content="Answer")]))
+    with pytest.raises(AskError) as rejected:
+        await runtime.asks.ask(StandaloneAskInput(messages=[AskMessage(role="user", content="Answer")]))
     assert rejected.value.failure.code == "configuration"
 
 
@@ -443,8 +443,8 @@ async def test_runtime_translates_agent_failures_to_external_inference_errors(
                                      failure_detail="private backend diagnostics")
 
     monkeypatch.setattr(runtime._agents["codex"], "_run", run)
-    with pytest.raises(InferenceError) as failed:
-        await runtime.asks.ask(InferenceTask(messages=[InferenceMessage(role="user", content="Answer")]))
+    with pytest.raises(AskError) as failed:
+        await runtime.asks.ask(StandaloneAskInput(messages=[AskMessage(role="user", content="Answer")]))
     assert failed.value.failure.code == expected
     assert failed.value.backend == "codex/v1"
     assert "private" not in str(failed.value)

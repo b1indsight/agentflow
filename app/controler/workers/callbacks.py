@@ -95,7 +95,7 @@ class ServerCallbacks:
         heartbeat_timeout: float = 45.0,
         poll_interval: float = 2.0,
         metrics: Metrics | None = None,
-        blocked_inference_flows: Callable[[], set[tuple[str, str, int]]] | None = None,
+        blocked_ask_flows: Callable[[], set[tuple[str, str, int]]] | None = None,
     ) -> None:
         self.worker_id, self.register, self.session = worker_id, register, session
         self.jobs = JobStore(database)
@@ -103,7 +103,7 @@ class ServerCallbacks:
         self.assignments = AssignmentStore(database)
         self.database = database
         self.dispatch = DispatchQueue()
-        self.blocked_inference_flows = blocked_inference_flows or self.occupied_flows
+        self.blocked_ask_flows = blocked_ask_flows or self.occupied_flows
         self.coordinator, self.results = coordinator, results
         self.metrics = metrics
         self.heartbeat_timeout = heartbeat_timeout
@@ -226,18 +226,18 @@ class ServerCallbacks:
     async def _claim_jobs(self) -> None:
         if not self.registered:
             return
-        infer = self.register.inference is not None and not self.dispatch.full(Resource.DEFAULT)
+        allow_default = self.register.inference is not None and not self.dispatch.full(Resource.DEFAULT)
         try:
             await self.coordinator.claim_jobs(
                 self.worker_id, self.epoch, self.heartbeat_interval, self.waiting_jobs, self.enqueue_job,
                 self.session.wake, execute=self.register.execute,
-                blocked_inference_flows=self.blocked_inference_flows() if infer else None,
+                blocked_ask_flows=self.blocked_ask_flows() if allow_default else None,
             )
         except PreparationStale as error:
             raise ProtocolViolation(str(error)) from error
 
     def waiting_jobs(self) -> tuple[Job, ...]:
-        """Renew workspace reservations until the execution is dispatched."""
+        """List queued workspace jobs that need reservation renewal before dispatch."""
         return tuple(e.job for e in self.dispatch.executions() if e.job is not None and e.inputs is not None)
 
     def enqueue_job(self, job: Job, inputs: ExecutionInputs) -> None:
@@ -288,7 +288,7 @@ class ServerCallbacks:
     def enqueue_message(self, message: SyncSkills) -> None:
         """Queue a completed payload for delivery on this connection."""
         queue = self.dispatch.entries(None)
-        # Skills pass a running worker-wide inference, preserving their arrival order.
+        # Keep skill updates in arrival order ahead of any Ask without a Flow.
         index = next((i for i, item in enumerate(queue) if not isinstance(item, SyncSkills)), len(queue))
         self.dispatch.enqueue(None, message, index=index)
         self.session.wake()

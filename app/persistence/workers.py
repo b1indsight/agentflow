@@ -11,7 +11,7 @@ from uuid import uuid4
 from psycopg import sql
 from psycopg.types.json import Jsonb
 
-from app.domain.inference_models import LOCAL_BUB_WORKER_ID, InferenceCapability
+from app.domain.ask import LOCAL_BUB_WORKER_ID, InferenceCapability
 from app.domain.models import (
     AgentModelSettings,
     CodingBackend,
@@ -280,15 +280,14 @@ class WorkerStore(Repository):
             ):
                 return
             _fence_recovery(tx, now + self._db.recovery_grace, now, worker_id=worker_id)
+            # Only repository bindings can resume a journal after disconnect.
             tx.exec(
-                "UPDATE workers SET status=CASE WHEN EXISTS (SELECT 1 FROM jobs"
-                " WHERE jobs.id=workers.current_job_id AND jobs.state=%s"
-                " AND jobs.started_at IS NOT NULL) OR EXISTS (SELECT 1"
+                "UPDATE workers SET status=CASE WHEN EXISTS (SELECT 1"
                 " FROM flow_executions e WHERE e.worker_id=workers.worker_id"
                 " AND e.released_at IS NULL) THEN %s ELSE %s END,"
                 " inference=NULL,last_seen_at=%s, last_error=%s, last_disconnect_reason=%s"
                 " WHERE repository IS NULL AND worker_id=%s AND connection_epoch=%s",
-                (JobState.RUNNING, WorkerStatus.RECOVERING, WorkerStatus.OFFLINE,
+                (WorkerStatus.RECOVERING, WorkerStatus.OFFLINE,
                  now, reason, reason, worker_id, connection_epoch),
             )
 

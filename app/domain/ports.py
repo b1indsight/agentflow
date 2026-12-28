@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from typing import Protocol
 
+from app.domain.ask import StandaloneAskInput, StandaloneAskOutput
 from app.domain.context_models import ReviewContext
-from app.domain.inference_models import InferenceOutput, InferenceTask
 from app.domain.judge_models import JudgeDecision
 
 
@@ -18,4 +18,4 @@ class Judge(Protocol):
 class Ask(Protocol):
     """Generate text or JSON from supplied messages without a business task enum."""
 
-    async def ask(self, task: InferenceTask) -> InferenceOutput: ...
+    async def ask(self, task: StandaloneAskInput) -> StandaloneAskOutput: ...

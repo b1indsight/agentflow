@@ -1,18 +1,31 @@
-"""Shared single-turn Ask inputs and outputs, independent of scheduling and business rules."""
+"""Single-turn Ask inputs, outputs, failure reporting and standalone execution data."""
 
 import hashlib
 import json
+from datetime import datetime
 from typing import Annotated, Literal, Self
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
+from app.domain.attempts import CodingBackend
 from app.domain.json import strict_json
 
 MAX_INPUT_BYTES = 128_000
 MAX_OUTPUT_BYTES = 64_000
 RequestId = Annotated[str, Field(strict=True, pattern=r"^[0-9a-f]{32}$")]
 AdapterVersion = Annotated[str, Field(strict=True, pattern=r"^[a-zA-Z0-9._/-]{1,64}$")]
+LOCAL_BUB_WORKER_ID = "__local_bub__"
+FailureCode = Literal[
+    "unavailable", "busy", "connection_closed", "rpc_timeout", "execution_timeout",
+    "rate_limited", "backend_unavailable", "authentication", "configuration",
+    "invalid_response", "output_limit", "backend_error", "cancelled",
+]
+StopReason = Literal["max_attempts", "deadline", "non_retryable", "unavailable"]
+_RECOVERABLE = frozenset({
+    "busy", "connection_closed", "rpc_timeout", "execution_timeout", "rate_limited",
+    "backend_unavailable",
+})
 
 
 class AskModel(BaseModel):
@@ -93,3 +106,92 @@ class AskResponseError(ValueError):
     def __init__(self, code: Literal["invalid_response", "output_limit"]) -> None:
         super().__init__(code)
         self.code = code
+
+
+class StandaloneAskInput(AskInput):
+    """Standalone Ask calls require a finite execution timeout."""
+
+    timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
+
+
+class StandaloneAskOutput(AskOutput):
+    def validate_for(self, task: StandaloneAskInput) -> None:
+        try:
+            self.parse_for(task)
+        except AskResponseError as error:
+            raise AskError(AskFailure(code=error.code)) from None
+
+
+class InferenceCapability(AskModel):
+    adapter_version: AdapterVersion
+    formats: frozenset[Literal["text", "json"]] = frozenset({"text", "json"})
+    max_input_bytes: int = Field(default=MAX_INPUT_BYTES, strict=True, gt=0, le=MAX_INPUT_BYTES)
+    max_output_bytes: int = Field(default=MAX_OUTPUT_BYTES, strict=True, gt=0, le=MAX_OUTPUT_BYTES)
+
+    def supports(self, task: StandaloneAskInput) -> bool:
+        return (("json" if task.output_schema is not None else "text") in self.formats
+                and len(task.model_dump_json().encode()) <= self.max_input_bytes
+                and task.max_output_bytes <= self.max_output_bytes)
+
+
+class AskFailure(AskModel):
+    code: FailureCode
+    retry_after_seconds: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+    @property
+    def recoverable(self) -> bool:
+        return self.code in _RECOVERABLE
+
+
+class InferenceSummary(AskModel):
+    """Stable end-of-call facts; callers attach their own Flow/batch attribution."""
+
+    logical_call_id: RequestId
+    attempts: int = Field(strict=True, ge=0)
+    # A recorded fact for notifications, never a retry budget.
+    max_attempts: int = Field(default=1, ge=1, strict=True)
+    stop_reason: StopReason
+    last_failure_code: FailureCode
+    last_worker_id: str | None = None
+    backend: AdapterVersion | None = None
+    finished_at: datetime
+    elapsed_ms: int = Field(ge=0)
+
+    @property
+    def notify(self) -> bool:
+        return self.attempts > 0 and self.last_failure_code != "cancelled"
+
+
+class AskInvocation(AskModel):
+    """The two input fields fixed at dispatch for receipt verification."""
+
+    request_id: RequestId
+    timeout_seconds: float = Field(gt=0, allow_inf_nan=False)
+
+
+class ExecutionBudget(AskModel):
+    """Attribution, assignment and settlement facts for a standalone Ask."""
+
+    logical_call_id: RequestId
+    validation: Literal["text", "review"] = "text"
+    batch_id: int | None = None
+    source_attempt_id: int | None = None
+    context_digest: str | None = None
+
+    invocation: AskInvocation | None = None
+    assignment_epoch: str | None = None
+    coding_agent: CodingBackend | None = None
+    backend: AdapterVersion | None = None
+
+    summary: InferenceSummary | None = None
+    cancel_failure: AskFailure | None = None
+    failures: list[AskFailure] = Field(default_factory=list)
+
+
+class AskError(Exception):
+    """A failed Ask call without raw provider output or credentials."""
+
+    def __init__(self, failure: AskFailure, *, backend: str | None = None, settled: bool = False) -> None:
+        super().__init__(failure.code)
+        self.failure, self.backend = failure, backend
+        self.settled = settled

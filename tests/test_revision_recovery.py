@@ -239,7 +239,7 @@ async def test_changed_pr_rebuilds_judge_context_before_unstarted_revision(store
         return
     assert await subject.initialize_execution(job, "worker-a", "token", "epoch") is models.JobState.DONE
     fresh = store.reviews.get_batch(batch.id)
-    assert fresh.context is fresh.decision is fresh.inference_job_id is fresh.job_id is None
+    assert fresh.context is fresh.decision is fresh.ask_job_id is fresh.job_id is None
     assert fresh.feedback == batch.feedback and store.reviews.pending(flow.id)
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 0
     # Restart before the driver's completion callback: the detached job must never be reclaimed.

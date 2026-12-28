@@ -138,7 +138,7 @@ agentflow flow show 42
 
 在第一条命令的输出里核对 `DRAINING` 和工作区占用。在[第二条命令的输出](../../app/cli.py#L293)里找到 `execution` 的 Worker、目录、代次和 `active`。逐条查看 Job 的 `recovery` 与 `result`。看到 `result=received` 只能确认结果已收妥，还要核对作业状态和未完成的远端操作。
 
-[CLI 的 `worker_drain`](../../app/cli.py#L244)把 worker ID 和 `not undo` 交给 [`WorkerStore.drain`](../../app/persistence/workers.py#L288)，命令输出的是保存的开关。以后调度器[用 `_assign_coding` 选作业](../../app/persistence/assignments.py)时，原绑定按 worker、目录和代次匹配；一个新 Flow 要占空目录，还必须检查这个开关没打开。这就是为什么同一台机器可以在排空时完成旧 Flow 的修订，新 Flow 却仍留在队列里。
+[CLI 的 `worker_drain`](../../app/cli.py#L244)把 worker ID 和 `not undo` 交给 [`WorkerStore.drain`](../../app/persistence/workers.py#L288)，命令输出的是保存的开关。以后调度器[用 `lock_candidate` 复核工作区](../../app/persistence/assignments.py)时，原绑定按 worker、目录和代次匹配；一个新 Flow 要占空目录，还必须检查这个开关没打开。这就是为什么同一台机器可以在排空时完成旧 Flow 的修订，新 Flow 却仍留在队列里。
 
 ### 需要结束任务时怎样确认停止
 

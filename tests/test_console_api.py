@@ -34,8 +34,8 @@ from app.controler.http.api import create_app
 from app.controler.workers.conversation import ConversationService
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.service import ControlService
+from app.domain.ask import AskMessage, StandaloneAskInput
 from app.domain.flow_policy import FlowEvent
-from app.domain.inference_models import InferenceMessage, InferenceTask
 from app.domain.models import (
     ArchiveReason,
     DeliveryState,
@@ -585,7 +585,7 @@ async def test_flow_stream_replays_committed_job_ends_after_last_event_id(stream
     assert await streaming_console.results.apply(first.id) is JobState.FAILED
     enqueue_job(store, flow.id, JobKind.INITIAL)
     enqueue_job(store, flow.id, JobKind.CODING)
-    store.jobs.enqueue_ask(AskTask(input=InferenceTask(messages=[InferenceMessage(role="user", content="name")])),
+    store.jobs.enqueue_ask(AskTask(input=StandaloneAskInput(messages=[AskMessage(role="user", content="name")])),
                                       flow_id=flow.id)
     await asyncio.to_thread(streaming_console.service.cancel, flow)
     async with asyncio.timeout(5), stream(start) as replay, stream(last_id) as resumed:
