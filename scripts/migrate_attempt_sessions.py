@@ -15,7 +15,7 @@ from psycopg.types.json import Jsonb
 from app.contracts.protocol.execution import matches_terminal_digest, terminal_digest
 from app.contracts.receipts import decode_result_inbox
 from app.persistence.console_schema import CONSOLE_FACTS_VIEW
-from app.persistence.database import Row, require_current_schema, schema_columns, schema_relations
+from app.persistence.database import Row, require_current_schema, schema_relations
 from app.persistence.schema import ATTEMPT_ARCHIVE_INDEX, JOB_KIND_CONSTRAINT
 from app.worker.runtime import WorkerRootLock
 from app.worker.state.database import WORKER_ID
@@ -58,10 +58,10 @@ def _receipts(c: psycopg.Connection[Row]) -> None:
 
 def _bindings(c: psycopg.Connection[Row], workers: dict[str, sqlite3.Connection]) -> int:
     rows = c.execute("""
-        SELECT a.id, a.codex_session_id AS sid,
-          (SELECT assigned_worker_id FROM jobs WHERE attempt_id=a.id AND kind IN ('initial','coding','revision')
-           AND assigned_worker_id IS NOT NULL ORDER BY (kind='initial'),id DESC LIMIT 1) AS owner
-        FROM attempts a WHERE a.codex_session_id IS NOT NULL
+        SELECT attempt_id AS id, coalesce(result_payload->'terminal',result_payload)#>>'{result,session_id}' AS sid,
+               assigned_worker_id AS owner
+        FROM jobs WHERE kind IN ('initial','coding','revision','answer')
+          AND coalesce(result_payload->'terminal',result_payload)#>>'{result,session_id}' IS NOT NULL
         UNION
         SELECT (payload->>'attempt_id')::bigint,payload->>'session_id',target_worker_id FROM jobs
          WHERE kind='session_archive' AND state='queued' AND payload->>'session_id' IS NOT NULL
@@ -81,9 +81,7 @@ def _bindings(c: psycopg.Connection[Row], workers: dict[str, sqlite3.Connection]
 
 
 _CUTOVER = """
-DROP VIEW console_facts;
-ALTER TABLE attempts DROP COLUMN codex_session_id, DROP COLUMN session_generation;
-ALTER TABLE jobs DROP COLUMN observed_session_id, DROP CONSTRAINT ck_jobs_kind_fields;
+ALTER TABLE jobs DROP CONSTRAINT ck_jobs_kind_fields;
 DROP INDEX IF EXISTS worker_archive_job_identity;
 UPDATE console_flows SET facts=facts-'codex_session_id'-'session_generation';
 UPDATE console_activity SET body=(body::jsonb #- '{before,codex_session_id}' #- '{after,codex_session_id}'
@@ -105,7 +103,6 @@ UPDATE console_sync SET cursor=NULL,reason=CASE WHEN reason='no_session' THEN 'n
  WHERE source='worker';
 UPDATE review_batches SET decision=(decision-'session_id') || jsonb_build_object('request_id',decision->'session_id')
  WHERE decision ? 'session_id';
-""" + CONSOLE_FACTS_VIEW + """
 UPDATE jobs SET payload=jsonb_set(payload,'{coding}', ((payload->'coding')-'resume_session_id') ||
     CASE WHEN payload#>>'{coding,resume_session_id}' IS NOT NULL THEN '{"continue_attempt":true}'::jsonb
     ELSE '{}'::jsonb END) WHERE payload->'coding' ? 'resume_session_id';
@@ -119,7 +116,6 @@ WITH ranked AS (
 UPDATE jobs SET payload=payload || jsonb_build_object('superseded_by',ranked.latest)
     FROM ranked WHERE jobs.id=ranked.id AND ranked.id<>ranked.latest AND jobs.state IN ('done','failed');
 UPDATE jobs SET kind='attempt_archive',payload=payload-'session_id' WHERE kind='session_archive';
-DROP TABLE IF EXISTS worker_flow_archives,amp_thread_archives;
 """ + JOB_KIND_CONSTRAINT + ATTEMPT_ARCHIVE_INDEX
 
 
@@ -129,13 +125,13 @@ def migrate(url: str, roots: list[Path], *, apply: bool = False) -> int:
         c = stack.enter_context(psycopg.connect(url, row_factory=dict_row))
         stack.enter_context(c.transaction(force_rollback=not apply))
         c.execute("LOCK TABLE attempts,jobs,result_applications,console_flows,console_activity,console_sync IN ACCESS EXCLUSIVE MODE")
-        if ("attempts", "codex_session_id") not in schema_columns(c):
-            require_current_schema(c, schema_relations(c))
+        tables = schema_relations(c)
+        if "worker_archive_job_identity" not in tables:
+            require_current_schema(c, tables)
             return 0
         if c.execute("SELECT 1 FROM jobs WHERE state='running' OR (result_received_at IS NOT NULL"
                      " AND result_applied_at IS NULL) LIMIT 1").fetchone():
             raise ValueError("drain active jobs and settle receipts first")
-        tables = schema_relations(c)
         for name in ("worker_flow_archives", "amp_thread_archives"):
             if name in tables and c.execute(sql.SQL("SELECT 1 FROM {} LIMIT 1").format(sql.Identifier(name))).fetchone():
                 raise ValueError("drain legacy archive queues first")
@@ -159,6 +155,9 @@ def migrate(url: str, roots: list[Path], *, apply: bool = False) -> int:
                 raise ValueError("settle Worker journals first")
             workers[owner[0]] = db
         count = _bindings(c, workers)
+        # Result updates fire console_refresh. Replace the old projection before any Job writes.
+        c.execute("DROP VIEW console_facts")
+        c.execute(CONSOLE_FACTS_VIEW)
         _receipts(c)
         c.execute(_CUTOVER)
         require_current_schema(c, schema_relations(c))

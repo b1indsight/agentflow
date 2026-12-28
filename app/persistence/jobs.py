@@ -53,7 +53,13 @@ from app.domain.recovery_policy import (
     decide_job_recovery,
 )
 from app.persistence.activity import InferenceNoticeStore
-from app.persistence.database import Repository, enum_values_sql, required, stored_job_kind
+from app.persistence.database import (
+    JOB_COLUMNS,
+    Repository,
+    enum_values_sql,
+    required,
+    stored_job_kind,
+)
 from app.persistence.flows import AWAITING_START_SQL, FlowStore
 from app.persistence.results import RESOURCE_JOB_SQL
 from app.persistence.review_batches import BatchReader
@@ -119,7 +125,7 @@ class JobStore(Repository):
     def lifecycle_job(self, flow_id: int) -> Job | None:
         """Latest coding execution, excluding jobs cancelled before they could run."""
         return self._db.one(
-            "SELECT * FROM jobs WHERE flow_id=%s AND kind='coding'"
+            f"SELECT {JOB_COLUMNS} FROM jobs WHERE flow_id=%s AND kind='coding'"
             " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id)"
             " AND (state='running' OR started_at IS NOT NULL OR result_received_at IS NOT NULL)"
             " AND NOT (started_at IS NULL AND COALESCE("
@@ -205,7 +211,7 @@ class JobStore(Repository):
             " DO UPDATE SET source_key=excluded.source_key"
             " WHERE jobs.attempt_id=excluded.attempt_id AND jobs.kind=excluded.kind"
             " AND jobs.payload IS NOT DISTINCT FROM excluded.payload"
-            " AND jobs.budget IS NOT DISTINCT FROM excluded.budget RETURNING *",
+            f" AND jobs.budget IS NOT DISTINCT FROM excluded.budget RETURNING {JOB_COLUMNS}",
             (flow_id, attempt_id, kind, JobState.QUEUED, Jsonb(payload) if payload else None,
              Jsonb(budget.model_dump(mode="json")) if budget else None, now, now,
              source_job_id, source_key, flow_id, flow_id, attempt_id, source_job_id, source_job_id, attempt_id),
@@ -236,7 +242,7 @@ class JobStore(Repository):
         return required(self.get_job(job.id))
 
     def get_job(self, job_id: int) -> Job | None:
-        return self._db.one("SELECT * FROM jobs WHERE id=%s", (job_id,), row_factory=_JOB_ROW)
+        return self._db.one(f"SELECT {JOB_COLUMNS} FROM jobs WHERE id=%s", (job_id,), row_factory=_JOB_ROW)
 
     def retire_preparation(self, job: Job) -> None:
         """Retire undispatched work under the caller's workflow/job locks, without an inbox."""
@@ -254,7 +260,7 @@ class JobStore(Repository):
             connection.execute(CLEAR_WORKER_SLOT_SQL, (job.id,))
 
     def list_jobs(self, flow_id: int) -> list[Job]:
-        return self._db.all("SELECT * FROM jobs WHERE flow_id=%s ORDER BY id", (flow_id,), row_factory=_JOB_ROW)
+        return self._db.all(f"SELECT {JOB_COLUMNS} FROM jobs WHERE flow_id=%s ORDER BY id", (flow_id,), row_factory=_JOB_ROW)
 
     def coding_issue_content(self, attempt_id: int) -> str | None:
         """Reuse the first coding job's unmodified Issue input when the owner continues."""
@@ -266,7 +272,7 @@ class JobStore(Repository):
     def enqueue_notification(self, flow: Flow, member: NotificationMember) -> None:
         """Under the target workflow lock, only the unactivated queue tail can grow."""
         tail = self._db.one(
-            f"SELECT * FROM jobs WHERE attempt_id=%s AND {_AWAITING_TURN_SQL}"
+            f"SELECT {JOB_COLUMNS} FROM jobs WHERE attempt_id=%s AND {_AWAITING_TURN_SQL}"
             " ORDER BY id DESC LIMIT 1 FOR UPDATE", (flow.required_attempt_id,), model=Job,
         )
         instruction = member.instruction()
@@ -297,7 +303,7 @@ class JobStore(Repository):
 
     def next_pending_turn(self, attempt_id: int, *, owner_only: bool = False) -> Job | None:
         job = self._db.one(
-            f"SELECT * FROM jobs WHERE attempt_id=%s AND {_AWAITING_TURN_SQL}"
+            f"SELECT {JOB_COLUMNS} FROM jobs WHERE attempt_id=%s AND {_AWAITING_TURN_SQL}"
             " AND (NOT %s OR starts_with(payload->'turn'->>'source','user:'))"
             " ORDER BY id LIMIT 1 FOR UPDATE", (attempt_id, owner_only), model=Job,
         )
@@ -328,7 +334,7 @@ class JobStore(Repository):
 
     def latest_initial(self, attempt_id: int) -> Job | None:
         return self._db.one(
-            "SELECT * FROM jobs WHERE attempt_id=%s AND kind='initial' ORDER BY id DESC LIMIT 1",
+            f"SELECT {JOB_COLUMNS} FROM jobs WHERE attempt_id=%s AND kind='initial' ORDER BY id DESC LIMIT 1",
             (attempt_id,), model=Job,
         )
 
@@ -355,7 +361,7 @@ class JobStore(Repository):
     def latest_failed_job(self, flow_id: int) -> Job | None:
         """Return the current failed job; a later job retires every earlier retry candidate."""
         return self._db.one(
-            "SELECT * FROM (SELECT * FROM jobs WHERE flow_id=%s AND budget IS NULL"
+            f"SELECT * FROM (SELECT {JOB_COLUMNS} FROM jobs WHERE flow_id=%s AND budget IS NULL"
             " AND NOT COALESCE(payload ? 'awaiting_turn',FALSE)"
             " AND attempt_id=(SELECT current_attempt_id FROM flows WHERE id=jobs.flow_id)"
             " ORDER BY updated_at DESC,id DESC LIMIT 1) latest WHERE state=%s",
@@ -374,7 +380,7 @@ class JobStore(Repository):
     ) -> list[Job]:
         """Page interrupted terminal results by stable job ID; recovery wraps after the last page."""
         return self._db.all(
-            f"SELECT * FROM jobs WHERE {_UNAPPLIED_RESULT_SQL} AND id>%s"
+            f"SELECT {JOB_COLUMNS} FROM jobs WHERE {_UNAPPLIED_RESULT_SQL} AND id>%s"
             " AND (%s::bigint IS NULL OR id<=%s) ORDER BY id LIMIT %s",
             (JobState.RUNNING, after_id, through_id, through_id, limit), model=Job,
         )
@@ -586,7 +592,7 @@ class JobStore(Repository):
                     or not flow.accepts(JobKind.ASK)):
                 raise AskError(AskFailure(code="cancelled"))
             linked = tx.one(
-                "SELECT * FROM jobs WHERE source_job_id=%s AND source_key='placement'",
+                f"SELECT {JOB_COLUMNS} FROM jobs WHERE source_job_id=%s AND source_key='placement'",
                 (initial_id,), model=Job,
             )
             if linked is not None:
@@ -610,7 +616,7 @@ class JobStore(Repository):
         if batch is None:
             tx.exec("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (f"ask:{task.request_id}",))
             existing = tx.one(
-                "SELECT * FROM jobs WHERE budget IS NOT NULL AND payload->'ask'->'input'->>'request_id'=%s",
+                f"SELECT {JOB_COLUMNS} FROM jobs WHERE budget IS NOT NULL AND payload->'ask'->'input'->>'request_id'=%s",
                 (task.request_id,), model=Job,
             )
             if existing is not None:
@@ -756,7 +762,7 @@ class JobStore(Repository):
                 "WITH target AS (SELECT id FROM jobs WHERE flow_id=%s AND budget IS NOT NULL"
                 " AND state IN ('queued','running') ORDER BY id FOR UPDATE)"
                 " UPDATE jobs SET budget=jsonb_set(budget,'{cancel_failure}',%s)"
-                " FROM target WHERE jobs.id=target.id RETURNING jobs.*",
+                f" FROM target WHERE jobs.id=target.id RETURNING {JOB_COLUMNS}",
                 (flow_id, Jsonb(failure.model_dump(mode="json"))),
                 model=Job,
             )

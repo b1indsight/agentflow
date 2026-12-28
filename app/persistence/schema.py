@@ -53,6 +53,9 @@ CREATE TABLE IF NOT EXISTS attempts (
         delivery_version,delivery_created_at,delivery_updated_at) IS NULL
     OR (delivery_branch IS NOT NULL AND delivery_state IS NOT NULL AND delivery_version IS NOT NULL
         AND delivery_created_at IS NOT NULL AND delivery_updated_at IS NOT NULL)),
+  -- Retained for existing installations. Worker bindings are local to each Worker.
+  codex_session_id TEXT,
+  session_generation INTEGER NOT NULL DEFAULT 0,
   awaiting_input BOOLEAN NOT NULL DEFAULT FALSE,
   last_revision_summary TEXT NOT NULL DEFAULT '',
   revision_cycles INTEGER NOT NULL DEFAULT 0,
@@ -98,6 +101,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   workspace TEXT,
   generation BIGINT CHECK (generation>0),
   assignment_token TEXT,
+  observed_session_id TEXT,
   started_at TIMESTAMPTZ,
   dispatch_authorized_at TIMESTAMPTZ,
   lease_expires_at TIMESTAMPTZ,
@@ -181,6 +185,17 @@ CREATE TABLE IF NOT EXISTS flow_executions (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS ux_flow_executions_workspace_active
   ON flow_executions(worker_id,workspace) WHERE released_at IS NULL;
+
+-- Keep legacy archive columns in the updater's schema comparison. Only jobs receive new work.
+CREATE TABLE IF NOT EXISTS amp_thread_archives (
+  worker_id TEXT NOT NULL, thread_id TEXT NOT NULL, PRIMARY KEY(worker_id,thread_id)
+);
+CREATE TABLE IF NOT EXISTS worker_flow_archives (
+  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  worker_id TEXT NOT NULL, flow_id BIGINT, attempt_id BIGINT, session_id TEXT,
+  CHECK ((flow_id IS NULL) = (attempt_id IS NULL)),
+  CHECK (flow_id IS NOT NULL OR session_id IS NOT NULL)
+);
 
 CREATE TABLE IF NOT EXISTS flow_tool_calls (
   call_id TEXT PRIMARY KEY,
@@ -377,7 +392,7 @@ ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_kind_fields,
 """
 
 ATTEMPT_ARCHIVE_INDEX = """
-CREATE UNIQUE INDEX IF NOT EXISTS worker_archive_job_identity ON jobs
+CREATE UNIQUE INDEX IF NOT EXISTS attempt_archive_job_identity ON jobs
   (target_worker_id, (payload->>'attempt_id'))
   WHERE kind='attempt_archive' AND NOT (payload ? 'superseded_by');
 """
@@ -584,6 +599,8 @@ SCHEMAS = (
     REVIEW_BATCH_JOB_INDEX,
     RECONCILE_SCHEMA,
     PROJECT_SCHEMA,
+    # The updater replays fresh declarations over v72, whose view exposed additional columns.
+    "DROP VIEW IF EXISTS console_facts;",
     CONSOLE_SCHEMA,
     ACTIVITY_INDEXES,
     """

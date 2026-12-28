@@ -30,14 +30,15 @@ async def test_attempt_cutover_preserves_owner_archive_and_receipts(store, compl
     offset = writer.flush()
     with store.connection() as c:
         c.execute("""
-            ALTER TABLE attempts ADD codex_session_id text, ADD session_generation integer DEFAULT 0;
-            ALTER TABLE jobs ADD observed_session_id text;
+            ALTER INDEX attempt_archive_job_identity RENAME TO worker_archive_job_identity;
             ALTER TABLE jobs DROP CONSTRAINT ck_jobs_kind_fields;
-            ALTER TABLE jobs ADD CONSTRAINT ck_jobs_kind_fields CHECK(true);
-            CREATE TABLE amp_thread_archives(worker_id text,thread_id text);
-            CREATE TABLE worker_flow_archives(worker_id text,session_id text);
+            ALTER TABLE jobs ADD CONSTRAINT ck_jobs_kind_fields CHECK(
+                (target_worker_id IS NOT NULL) = (kind='session_archive')
+            );
         """)
-        c.execute("UPDATE attempts SET codex_session_id=%s WHERE id=%s", (SESSION, attempt))
+        # The retired columns deliberately disagree with the verified coding receipt.
+        c.execute("UPDATE attempts SET codex_session_id='legacy',session_generation=7 WHERE id=%s", (attempt,))
+        c.execute("UPDATE jobs SET observed_session_id='legacy-observation' WHERE id=%s", (job,))
         payload = c.execute("SELECT result_payload FROM jobs WHERE id=%s", (job,)).fetchone()["result_payload"]
         payload["terminal"]["result"]["session_id"] = SESSION
         old = terminal_digest(payload["terminal"])
@@ -49,10 +50,10 @@ async def test_attempt_cutover_preserves_owner_archive_and_receipts(store, compl
                   (old, SESSION, old, job))
         c.execute("INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)"
                   " VALUES ('session_archive','queued','worker-a',%s,now(),now())",
-                  (Jsonb({"flow_id": flow.id, "attempt_id": attempt, "session_id": SESSION}),))
+                  (Jsonb({"flow_id": flow.id, "attempt_id": attempt, "session_id": None}),))
         c.execute("INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)"
                   " VALUES ('session_archive','done','worker-a',%s,now(),now())",
-                  (Jsonb({"flow_id": flow.id, "attempt_id": attempt, "session_id": None}),))
+                  (Jsonb({"flow_id": flow.id, "attempt_id": attempt, "session_id": SESSION}),))
         c.execute("INSERT INTO console_activity(flow_id,version,key,attempt_id,source,kind,occurred_at,updated_at,"
                   "author,title,body,metadata,digest) VALUES(%s,100,%s,%s,'worker','message',now(),now(),"
                   "'assistant','test','hello',%s,'old')",
@@ -75,6 +76,16 @@ async def test_attempt_cutover_preserves_owner_archive_and_receipts(store, compl
     assert migrate(url, [tmp_path], apply=True) == 0
     store.init_db()
     assert attempt_session(tmp_path, attempt) == SESSION
+    selected = store.attempts.get_current_attempt(flow)
+    assert "legacy" not in selected.model_dump_json()
+    store.attempts.update_attempt(selected)
+    with store.connection() as c:
+        assert c.execute("SELECT codex_session_id,session_generation FROM attempts WHERE id=%s", (attempt,)).fetchone() == {
+            "codex_session_id": "legacy", "session_generation": 7,
+        }
+        assert c.execute("SELECT observed_session_id FROM jobs WHERE id=%s", (job,)).fetchone() == {
+            "observed_session_id": "legacy-observation",
+        }
     current = store.jobs.get_job(job)
     assert store.jobs.frozen_coding(current).continue_attempt
     assert SESSION not in current.model_dump_json()

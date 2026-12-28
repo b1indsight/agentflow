@@ -13,6 +13,8 @@ uv run --locked python -m scripts.migrate_attempt_sessions --worker-root /srv/wo
 uv run --locked python -m scripts.migrate_attempt_sessions --worker-root /srv/worker-a --worker-root /srv/worker-b --apply
 ```
 
+迁移保留 `attempts.codex_session_id`、`attempts.session_generation` 和 `jobs.observed_session_id` 三列及其原值。脚本从旧编码回执和待处理归档任务恢复 Worker 绑定。脚本和新版控制端均不读取或更新这三列。如果某轮的会话信息只留在旧列中，迁移无法自动恢复该轮的续聊绑定。
+
 预检会回滚写入。应用时先提交各 Worker 的本地绑定，再一次性提交 PostgreSQL 中的任务、回执、历史索引和表结构变更。中断后可能有部分 Worker 已写入相同绑定，保持服务停止，修正问题后可重复执行。如需回退，同时恢复全部备份和旧程序。[迁移测试](../../tests/test_attempt_migration.py)
 
 成功后启动 v73 控制端和 Worker。Worker 首次打开数据库时升级到 [SQLite 结构 v12](../architecture/worker-storage.md)。核对每台 Worker 的原身份、已有 Attempt 的历史和续聊。旧的历史分页游标需要从首页重新读取。

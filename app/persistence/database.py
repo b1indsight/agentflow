@@ -53,6 +53,10 @@ def enum_values_sql(values: Iterable[str]) -> str:
     return "(" + ",".join(sql.Literal(str(value)).as_string() for value in sorted(values)) + ")"
 
 
+# Keep unused database columns out of both SELECT and RETURNING, including locked rows.
+JOB_COLUMNS = ",".join(f"jobs.{name}" for name in Job.model_fields)
+ALIASED_JOB_COLUMNS = ",".join(f"j.{name}" for name in Job.model_fields)
+
 LIVE_FLOW_SQL = f"NOT f.history_only AND f.state IN {enum_values_sql(WORKING_STATES)} AND f.archive_reason IS NULL"
 
 
@@ -205,7 +209,7 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
             or not {("jobs", "budget"), ("jobs", "failure_consumed")} <= columns
             or "ux_jobs_ask_request" not in relations):
         raise ValueError("expected migrated Ask schema; run scripts.migrate_ask offline before startup")
-    if ("attempts", "codex_session_id") in columns or ("jobs", "observed_session_id") in columns:
+    if "worker_archive_job_identity" in relations:
         raise ValueError("run scripts.migrate_attempt_sessions offline before startup")
     sync_table = "reconcile_checks" if upgrade_sync else "github_sync_state"
     sync_fields = {"flow_id", "source", "next_at", "last_success_at", "cursor",
@@ -415,7 +419,7 @@ class Database:
         """Lock a job after its workflow has been locked in the same transaction."""
         connection = self._tx_connection("job lock requires a workflow transaction")
         with connection.cursor(row_factory=class_row(Job)) as cursor:
-            return cursor.execute("SELECT * FROM jobs WHERE id=%s FOR UPDATE", (job_id,)).fetchone()
+            return cursor.execute(f"SELECT {JOB_COLUMNS} FROM jobs WHERE id=%s FOR UPDATE", (job_id,)).fetchone()
 
     def lock_worker(self, worker_id: str) -> None:
         """Keep assignment writers ordered worker -> job/binding, like workflow completion."""

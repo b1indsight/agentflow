@@ -422,7 +422,19 @@ def test_superseded_job_cannot_be_reowned_or_enqueue_work_for_new_attempt(store,
     assert [j.attempt_id for j in store.jobs.list_jobs(old.id)] == [old.current_attempt_id] + [new.current_attempt_id]
 
 
-def test_attempt_and_job_lifecycle_round_trip(store: Store) -> None:
+def test_attempt_and_job_lifecycle_round_trip(store: Store, monkeypatch) -> None:
+    # Pydantic ignores extra fields. Check the actual PostgreSQL results, including RETURNING.
+    execute = psycopg.Cursor.execute
+
+    def check_columns(cursor, *args, **kwargs):
+        result = execute(cursor, *args, **kwargs)
+        assert {"codex_session_id", "session_generation", "observed_session_id"}.isdisjoint(
+            column.name for column in cursor.description or ()
+        )
+        return result
+
+    monkeypatch.setattr(psycopg.Cursor, "execute", check_columns)
+
     flow = store.flows.create_flow("owner/repo", 8, installation_id=12, coding_agent="codex")
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt.delivery is None

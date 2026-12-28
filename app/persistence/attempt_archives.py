@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from psycopg.types.json import Jsonb
 
 from app.domain.models import Job
-from app.persistence.database import Repository
+from app.persistence.database import JOB_COLUMNS, Repository
 
 
 class AttemptArchiveStore(Repository):
@@ -33,7 +33,7 @@ class AttemptArchiveStore(Repository):
     def pending(self, worker_id: str, *, occupied: Iterable[int | None] = (), limit: int = 32) -> list[Job]:
         """Read the oldest queued work eligible for a free Flow head (0 denotes legacy unbound jobs)."""
         return self._db.all(
-            "SELECT * FROM jobs WHERE kind='attempt_archive' AND target_worker_id=%s"
+            f"SELECT {JOB_COLUMNS} FROM jobs WHERE kind='attempt_archive' AND target_worker_id=%s"
             " AND state='queued' AND COALESCE((payload->>'flow_id')::bigint,0)<>ALL(%s::bigint[])"
             " ORDER BY id LIMIT %s", (worker_id, [flow or 0 for flow in occupied], limit), model=Job,
         )

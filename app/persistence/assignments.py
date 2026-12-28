@@ -49,6 +49,8 @@ from app.domain.scheduling.resources import (
     SchedulingDemand,
 )
 from app.persistence.database import (
+    ALIASED_JOB_COLUMNS,
+    JOB_COLUMNS,
     LIVE_FLOW_SQL,
     Database,
     Repository,
@@ -277,7 +279,7 @@ class AssignmentStore(Repository):
             " WHERE flow_id=%s AND attempt_id=%s AND kind='initial' AND state='queued'"
             " AND payload->'placement'->'demand' IS NOT NULL AND attempt=0"
             " AND NOT EXISTS (SELECT FROM flow_executions b WHERE b.flow_id=jobs.flow_id"
-            " AND b.released_at IS NULL) RETURNING *",
+            f" AND b.released_at IS NULL) RETURNING {JOB_COLUMNS}",
             (self._db.now(), flow.id, flow.required_attempt_id), model=Job,
         )
 
@@ -305,7 +307,7 @@ class AssignmentStore(Repository):
 
     def pending_assessments(self) -> list[Job]:
         return self._db.all(f"""
-            SELECT j.* FROM jobs j
+            SELECT {ALIASED_JOB_COLUMNS} FROM jobs j
             JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id
             WHERE j.kind='initial' AND j.state='queued' AND {_PENDING_JOB}
               AND NOT EXISTS (SELECT FROM flow_executions b WHERE b.flow_id=f.id AND b.released_at IS NULL)
@@ -477,7 +479,7 @@ class AssignmentStore(Repository):
             " started_at=NULL,dispatch_authorized_at=NULL,last_error=NULL,attempt=attempt+1,"
             " heartbeat_at=%s,lease_expires_at=%s,recovery_deadline=NULL,result_payload=NULL,"
             " result_digest=NULL,result_received_at=NULL,result_applied_at=NULL,updated_at=%s,budget=%s"
-            " WHERE id=%s AND state='queued' RETURNING *",
+            f" WHERE id=%s AND state='queued' RETURNING {JOB_COLUMNS}",
             (worker_id, token, workspace, generation, now,
              now + self._db.lease_duration, now,
              Jsonb(budget.model_dump(mode="json")) if budget else None, job.id),
@@ -554,7 +556,7 @@ class AssignmentStore(Repository):
             return tx.one(
                 "UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s),"
                 " lease_expires_at=%s, budget=%s, updated_at=%s"
-                " WHERE id=%s RETURNING *",
+                f" WHERE id=%s RETURNING {JOB_COLUMNS}",
                 (now, lease, Jsonb(call.model_dump(mode="json")) if call else None,
                  now, job_id), model=Job,
             )
@@ -691,7 +693,7 @@ class AssignmentStore(Repository):
         with self._db.transaction() as tx:
             tx.lock_worker(worker_id)
             row = tx.one(
-                "SELECT * FROM jobs WHERE id=%s AND assigned_worker_id=%s AND assignment_token=%s"
+                f"SELECT {JOB_COLUMNS} FROM jobs WHERE id=%s AND assigned_worker_id=%s AND assignment_token=%s"
                 " AND EXISTS (SELECT 1 FROM workers WHERE worker_id=%s"
                 " AND repository IS NULL AND connection_epoch=%s) FOR UPDATE",
                 (job_id, worker_id, token, worker_id, connection_epoch), model=Job,
@@ -915,7 +917,7 @@ class AssignmentStore(Repository):
             # facts and updates in this transaction, and lock selected jobs before
             # deciding so a received result cannot be overwritten by a stale read.
             candidates = tx.all(
-                "SELECT jobs.*, EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=jobs.flow_id"
+                f"SELECT {JOB_COLUMNS}, EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=jobs.flow_id"
                 " AND s.state!='confirmed') AS has_pending_stop FROM jobs"
                 f" WHERE {WRITABLE_JOB_SQL} AND kind IN {WORKSPACE_KINDS_SQL}"
                 " AND ((budget IS NOT NULL AND state IN ('queued','running'))"
