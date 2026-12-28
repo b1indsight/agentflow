@@ -102,7 +102,7 @@ class PlacementService:
                     AskMessage(role="system", content=_PROMPT),
                     AskMessage(role="user", content=content),
                 ],
-                output_schema=SchedulingDemand.model_json_schema(),
+                output_schema=SchedulingDemand.model_json_schema(mode="serialization"),
                 timeout_seconds=30,
                 max_output_bytes=4096,
             )
