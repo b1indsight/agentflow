@@ -580,7 +580,7 @@ def test_result_inbox_deduplicates_and_rejects_conflicting_payloads(store: Store
     )
 
     # A coding receipt cannot complete the workspace job or enqueue its successor.
-    wrong = terminal.model_copy(update={"result": execution_rpc.InitialTaskResult(session_id=None, last_message="", exit_code=0)})
+    wrong = terminal.model_copy(update={"result": execution_rpc.InitialTaskResult(last_message="", exit_code=0)})
     assert store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-1", wrong) == "rejected"
     assert (
         store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-1", terminal)

@@ -43,7 +43,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 | 手头的问题 | 查哪个对象 | 它能回答什么 |
 | --- | --- | --- |
-| 原任务归档后又开工了，当前在做哪一轮？ | `Flow.current_attempt_id` → `Attempt` | Flow 保持同一个任务身份。Attempt 保存这一次开工的会话 ID 和修订轮次；网络重连无需更换 Attempt。 |
+| 原任务归档后又开工了，当前在做哪一轮？ | `Flow.current_attempt_id` → `Attempt` | Flow 保持同一个任务身份。Attempt 保存本轮交付与修订进度，网络重连无需更换 Attempt。 |
 | 编码已经完成，为什么详情页还有待处理的工作？ | `Job` | 每份 Job 有自己的类型、分配和结果；可以分开查看只读命名、首轮编码及后续修订。收到结果和应用结果各有一个时间戳。 |
 | 可以到另一台 worker 的同名目录继续吗？ | `FlowExecution` | 绑定同时记录 worker、仓库身份、位置及代次。路径字符串本身不能证明这个目录仍归当前任务。 |
 | 链接里展示的 PR 属于哪次开工？ | `FlowDelivery` | 顺着 Attempt 查分支、提交和 PR 编号；旧 Attempt 的交付资料不应该充当本轮交付。 |
@@ -99,9 +99,9 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ### 编码尚未退出时，其他 Flow 如何读取进度？
 
-[Worker](../../app/worker/transport/state.py) 先发送 `server.execution_started` 再启动执行。[Codex 驱动](../../app/worker/agents/codex/__init__.py) 从 stdout 的完整 JSONL 行提取首个有效 `thread.started`，通过执行上下文通知 Worker。终态复用同一个解析结果，忽略格式无效的 ID。最后一行没有换行符时，驱动在进程结束后解析这一行，供终态补登记。在同一执行重新获得授权时，Worker 也会发送 `server.session_started`。
+[Worker](../../app/worker/transport/state.py) 先发送 `server.execution_started` 再启动执行。驱动发现原生会话后，Worker 在[本机 SQLite](../../app/worker/state/sessions.py) 按 Attempt 固定绑定。重连与续跑直接复用这条绑定。
 
-[分配存储](../../app/persistence/assignments.py) 核验当前连接、分配和 Attempt 后，只把 ID 写入 `jobs.observed_session_id`。这个字段供只读查询定位正在写入的会话，恢复、重试、控制台和 fork 都不读取它。[终态处理](../../app/controler/workflow/results.py) 在交付前核对 ID，缺少早报时仍用结果登记正式会话。
+控制端按 Attempt 向原 Worker 请求历史。Worker [转换条目标识](../../app/worker/native_history.py)后才发回结果。控制端无需等到编码结束就能同步已录制的记录。
 
 [Flow 工具服务](../../app/controler/workers/flow/service.py) 对 `read_flow_history` 复用 fork 的授权条件，在每次读取后复核来源。[会话服务](../../app/controler/workers/conversation.py) 管理跨 Attempt 的后台同步分页和短期 MCP 游标。MCP 和 Fork 共用[已发布的 Attempt 快照](../../app/persistence/history_archive.py)。仅同步服务向 Worker 请求历史。MCP 和 Fork 在归档未就绪时立即报告不可用。查询不派发编码或推理任务。见[使用示例](../feature-walkthroughs/conversation.md#五在另一个-flow-编码期间查看进度)。
 
@@ -150,7 +150,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 [CLI 驱动](../../app/worker/agents/base.py)在 `CliCodingAgent` 上统一提供模板 `_run` 与共享 `_environment`，按固定顺序完成可信主机校验、后端会话 ID 校验、只读/无工具访问判定、临时目录创建、GitHub/MCP 凭据汇总（含 `include_mcp_token=False` 的 Agy 令牌脱敏）以及结果脱敏；Agy 会话 ID 校验统一归口至 [`agy/history.py:parse_agy_session_id`](../../app/worker/agents/agy/history.py)。模型目录、用量查询与编码执行共用[子进程管理](../../app/worker/agents/cli_process.py)，其清理收尾与历史写入统一复用[异步收尾原语](../../app/worker/async_utils.py)（支持取消时立即触发 `on_cancel` 中止事件）。目录命令与 Agy 用量查询丢弃 stderr，目录 stdout 上限为 4 MiB，总时限为 15 秒；正常退出也会清理进程组。Amp 驱动通过单遍增量解析器 `_AmpStream` 接入 `stream_stdout`（每行仅解析一次 JSON，不保留 8 MiB 全量 stdout 缓存），首行即验证并记录 `initialized_thread` 供取消或非持久失败补归档复用，续跑始终保留原线程。
 
-[WorkerRuntime](../../app/worker/runtime.py) 作为装配根与执行/能力注册表复用一个执行器，负责环境校验、根锁与回调装配，并单向委托[传输客户端](../../app/worker/transport/client.py)管理 `Gateway`、WebSocket 重连、单源连接就绪态（[transport/framing.py](../../app/worker/transport/framing.py)）与出站服务端 RPC；工作区供给、技能同步与按值传入活跃执行 ID 的资源上报由仅在 `execute=True` 时挂载的[工作区回调](../../app/worker/transport/workspace.py)负责，采样调度留在会话状态层。[WorkerExecution](../../app/worker/execution/lifecycle.py) 持有本 Flow 的活跃运行对象（含运行期取消栅栏）、合并停止状态、工具请求队列和 [ExecutionState](../../app/worker/state/execution.py)。每次新分配建立独立上下文，记录首个会话 ID 和用量，断线重连继续使用。推送凭据的脱敏范围随异步任务进入和退出；运行时、执行器、文件系统线程与 VCS 进程组的不可中断停机清理共用[异步收尾原语](../../app/worker/async_utils.py)。自更新模块[self_update.py](../../app/worker/self_update.py) 复用[releases.py](../../app/releases.py) 的固定仓库标识与有界 2 MiB GitHub JSON 拉取辅助。
+[WorkerRuntime](../../app/worker/runtime.py) 作为装配根与执行/能力注册表复用一个执行器，负责环境校验、根锁与回调装配，并单向委托[传输客户端](../../app/worker/transport/client.py)管理 `Gateway`、WebSocket 重连、单源连接就绪态（[transport/framing.py](../../app/worker/transport/framing.py)）与出站服务端 RPC；工作区供给、技能同步与按值传入活跃执行 ID 的资源上报由仅在 `execute=True` 时挂载的[工作区回调](../../app/worker/transport/workspace.py)负责，采样调度留在会话状态层。[WorkerExecution](../../app/worker/execution/lifecycle.py) 持有本 Flow 的活跃运行对象（含运行期取消栅栏）、合并停止状态、工具请求队列和 [ExecutionState](../../app/worker/state/execution.py)。每次新分配建立独立上下文，记录调用用量，断线重连继续使用。推送凭据的脱敏范围随异步任务进入和退出；运行时、执行器、文件系统线程与 VCS 进程组的不可中断停机清理共用[异步收尾原语](../../app/worker/async_utils.py)。自更新模块[self_update.py](../../app/worker/self_update.py) 复用[releases.py](../../app/releases.py) 的固定仓库标识与有界 2 MiB GitHub JSON 拉取辅助。
 
 ### Worker 重连后，谁决定如何接回执行？
 
@@ -205,13 +205,13 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 **读取历史时，先按记录的用途选择入口。** 要解释“为什么从评审转入归档”，从 Flow 事实及对应 Attempt 查起；要解释“GitHub 已经有评论，为什么修订还没有完成”，应查 Job 和远端操作。比如[最终提交中断的用例](../../tests/test_result_recovery.py)让评论先成功，再在本地完成 Job 的事务中抛错。回滚后评审记录保持原样，Job 的应用时间为空，但评论操作已有成功回执。控制端再应用原结果，便能填上完成时间；GitHub 上还是一条评论，数据库也没多出一份修订 Job。若只看一张表，就无法区分“还要发评论”和“只要完成本地记账”。
 
-若要读的是**编码者当时说了什么**，则查原 worker 与会话 ID。[查询服务测试](../../tests/test_conversation_proxy.py#L311)用同一个 Flow 逐步补全线索：没有绑定时读到 `no_worker`；已分配位置、还没有会话 ID 时读到 `no_session`；补上会话 ID 后，即使取消任务、释放位置，查询服务仍把请求交给记录中的原 worker，并携带原会话 ID。这个例子验证了查询发往何处；原机器是否在线、是否仍保留相应文件，还要由实际读取来确认。释放写入位置和删除历史对话是两件不同的事。
+要查编码者当时说了什么，先查 Attempt 和执行它的 Worker。[查询服务测试](../../tests/test_conversation_proxy.py)覆盖了工作区释放后的读取。控制端仍可向原 Worker 请求该 Attempt 的历史，已经发布的快照在 Worker 离线时也可读。
 
 [Runtime](../../app/controler/runtime.py) 将 PR、CI 和讨论分别绑定到 PullRequestService、CIService 和 FeedbackService 的 `handle(target)`。Webhook 只提前登记指定目标，周期任务批量登记。两种触发共用 [GitHub 读取器](../../app/github/queries.py)。[同步状态](../../app/persistence/github_sync.py)用 pending 区分待办和已完成目标，空闲记录没有自己的周期。控制台的 Issue 描述补读与标签命令共用 IssueService。
 
 [GitHub 执行器](../../app/controler/github_sync/dispatcher.py)接收收件提交后的来源通知和 TaskScheduler 的周期登记，按需调用[远端读取器](../../app/github/queries.py)核对已跟踪的 PR、CI 和讨论，同时登记 Issue 刷新。GitHub Projects 看板由独立任务维护，远端看板写入失败不会倒过来改变 Flow。类似地，[生命周期插件](../../app/plugins/hookspecs.py)可观察业务事件，插件执行成功不能充当 PR 已创建的证据。
 
-要跟踪续聊时的执行顺序，从[一次分配怎样装进消息](simplified-architecture-table.md#从-job-到-message谁负责哪一步)继续。只想知道另一项任务的进度时，优先使用[只读历史查询](../plan/early-session-and-cross-flow-history.md)。
+要跟踪续聊时的执行顺序，从[一次分配怎样装进消息](simplified-architecture-table.md#从-job-到-message谁负责哪一步)继续。只想知道另一项任务的进度时，优先使用[只读历史查询](conversation-api.md)。
 
 ## 如何验证
 

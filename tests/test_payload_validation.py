@@ -27,7 +27,6 @@ from app.worker.workspace.vcs import VcsOutcome
 from tests import wire
 from tests.async_helpers import managed_tasks
 from tests.fakes import QueueConnection, Socket, StubExecutor
-from tests.test_conversation_history import SESSION
 from tests.test_worker_handler import queued_coding as queued_coding  # noqa: PLC0414
 from tests.test_workspace_dispatch import wait_until
 from tests.worker_fixtures import run_worker, worker_runtime
@@ -226,7 +225,7 @@ async def test_history_invalid_response_finishes_original_query_and_allows_next(
     async with server_connection(store, server_runtime()) as (runtime, _store, socket, serving):
         await receive(socket)  # Read-only replies do not need the execution's Started.
         broker = ConversationBroker(runtime.gateway)
-        query = asyncio.create_task(broker.query("worker-1", HistoryQuery(session_id=SESSION)))
+        query = asyncio.create_task(broker.query("worker-1", HistoryQuery(attempt_id=1)))
         request = (await receive(socket)).payload[0]
         reply = common.ValidationErrorResult(
             **common.result_header(request.message_id),
@@ -257,7 +256,7 @@ async def test_history_invalid_response_finishes_original_query_and_allows_next(
                 item["message_id"] for item in message["payload"]
             ]
             assert all(item.error.model_dump() == ERROR for item in errors)
-        again = asyncio.create_task(broker.query("worker-1", HistoryQuery(session_id=SESSION)))
+        again = asyncio.create_task(broker.query("worker-1", HistoryQuery(attempt_id=1)))
         request = (await receive(socket)).payload[0]
         await socket.incoming.put(
             wire.worker_message(

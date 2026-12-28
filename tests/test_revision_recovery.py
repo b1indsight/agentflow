@@ -311,7 +311,6 @@ async def test_result_commit_failure_replays_facts_without_new_execution(store, 
         with pytest.raises(RuntimeError, match="final SQL"):
             await subject.results.apply(job.id)
     assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
-    assert store.attempts.get_attempt(task.attempt_id).codex_session_id == "old-session"
     assert len(store.reviews.pending(flow.id)) == 2
     assert store.jobs.get_job(job.id).result_applied_at is None
     reads, comments = github.reads, list(github.comments)
@@ -322,9 +321,7 @@ async def test_result_commit_failure_replays_facts_without_new_execution(store, 
     assert github.reads == reads and github.comments == comments
     assert store.attempts.get_delivery(flow.id).head_sha == "revision"
     attempt = store.attempts.get_attempt(task.attempt_id)
-    assert (attempt.codex_session_id, attempt.session_generation, attempt.revision_cycles) == (
-        "old-session", 0, 1,
-    )
+    assert attempt.revision_cycles == 1
     assert [item.github_id for item in store.reviews.pending(flow.id)] == [102]
     persisted = store.jobs.get_job(job.id)
     assert persisted.result_payload == accepted.result_payload
@@ -487,7 +484,6 @@ async def test_rejected_revision_notification_keeps_verified_result_recoverable(
         assert store.flows.get_flow_execution(flow.id).released_at is None
         assert [s.job_id for s in store.stops.pending_for_worker("worker-a")] == [job.id]
         assert github.comments == comments and github.review_requests == []
-        assert store.attempts.get_attempt(task.attempt_id).codex_session_id == "old-session"
         return
     if transition == "cancel":
         service.cancel(flow)
@@ -506,8 +502,6 @@ async def test_rejected_revision_notification_keeps_verified_result_recoverable(
     assert github.review_requests == [["carol"]]
     assert store.attempts.get_delivery(flow.id).head_sha == "revision"
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 1
-    assert store.attempts.get_attempt(task.attempt_id).codex_session_id == "old-session"
-    assert store.attempts.get_attempt(task.attempt_id).session_generation == 0
     assert store.reviews.pending(flow.id) == []
     assert JobSchedulingService(store.database).assign_job("worker-a", "next-token", "epoch") is None
 
@@ -539,7 +533,6 @@ async def test_merge_during_revision_application_preserves_delivery_and_session(
     assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
     archived = store.flows.get_flow(flow.id)
     assert (archived.state, archived.archive_reason) == (models.FlowState.ARCHIVED, models.ArchiveReason.SUCCEEDED)
-    assert store.attempts.get_attempt(task.attempt_id).codex_session_id == "old-session"
     assert store.flows.get_flow_execution(flow.id).released_at is None
     assert len(store.reviews.pending(flow.id)) == 1
     persisted = store.jobs.get_job(job.id)
@@ -707,7 +700,6 @@ async def test_console_continuation_only_sends_current_input(store, service, bro
     monkeypatch.setattr(subject.reads, "task_content", AsyncMock(side_effect=AssertionError("unexpected task read")))
     service.append_agent_task(flow.id, "Only this follow-up", str(uuid4()))
     task = await subject.prepare(JobSchedulingService(store.database).assign_job("worker-a", "next", "epoch"))
-    assert task.resume_session_id == "initial-session"
     assert task.task_content.endswith("# Current request\nOnly this follow-up")
     assert "# Original task" not in task.task_content and "Original requirements" not in task.task_content
     assert image_ref(PNG_IMAGE) not in task.task_content and not task.images
@@ -729,7 +721,7 @@ async def test_retry_delivers_owner_input_that_failed_before_agent_invocation(
     report_settled(store, job.id, epoch="epoch")
     assert service.retry(flow)
     followup = await subject.prepare(JobSchedulingService(store.database).assign_job("worker-a", "retry", "epoch"))
-    assert followup.resume_session_id == task.resume_session_id
+    assert followup.attempt_id == task.attempt_id
     assert "Keep the existing tests" in followup.task_content
     assert "coding workspace changed" in followup.task_content
 
@@ -794,7 +786,7 @@ async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(stor
     next_job = JobSchedulingService(store.database).assign_job("worker-a", "reply", "epoch")
     next_task = await subject.prepare(next_job)
     assert next_job.id != job.id and next_task.attempt_id == task.attempt_id
-    assert next_task.pr_number == task.pr_number and next_task.resume_session_id == task.resume_session_id
+    assert next_task.pr_number == task.pr_number and next_task.attempt_id == task.attempt_id
     assert "Use five" in next_task.task_content
     assert store.assignments.start_assignment(next_job.id, next_task.attempt_id, "worker-a", "reply", "epoch")
     subject.mark_started(next_job, "worker-a")

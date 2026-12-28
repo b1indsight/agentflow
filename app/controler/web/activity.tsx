@@ -1213,7 +1213,7 @@ function ThreadReplies({
   );
 }
 
-/** Adjacent authors share identity; worker records must also have the same explicit session. */
+/** Adjacent authors share identity; worker records must also have the same explicit Attempt. */
 export function sameActivityGroup(
   left: ActivityIdentity | undefined,
   right: ActivityIdentity | undefined,
@@ -1242,12 +1242,8 @@ export function sameActivityGroup(
           (role) => role === "assistant" || role === "tool",
         ))) &&
     (worker
-      ? (["attempt_id", "session_id", "session_generation"] as const).every(
-          (key) =>
-            left.metadata[key] !== undefined &&
-            left.metadata[key] !== null &&
-            left.metadata[key] === right.metadata[key],
-        )
+      ? left.metadata.attempt_id != null &&
+        left.metadata.attempt_id === right.metadata.attempt_id
       : operations || left.kind === right.kind),
   );
 }

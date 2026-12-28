@@ -42,7 +42,7 @@ class ReviewJudge:
         self.asks, self.timeout = asks, timeout
 
     async def triage(self, context: ReviewContext) -> JudgeDecision:
-        request = JudgeRequest(session_id=uuid4().hex, context=context)
+        request = JudgeRequest(request_id=uuid4().hex, context=context)
         evidence = context.visible().model_dump_json()
         if (context.limitations or len(evidence.encode()) > MAX_CONTEXT_BYTES
                 or context.pull_request is None or context.pull_request.state != "open"
@@ -52,7 +52,7 @@ class ReviewJudge:
             schema = TriageVerdict.model_json_schema()
             del schema["properties"]["answer"]
             task = StandaloneAskInput(
-                request_id=request.session_id,
+                request_id=request.request_id,
                 messages=[AskMessage(role="system", content=SYSTEM_PROMPT),
                           AskMessage(role="user", content=evidence)],
                 output_schema=schema, timeout_seconds=self.timeout,
@@ -71,6 +71,6 @@ class ReviewJudge:
         except ValueError:
             return waiting(request, None, "invalid_response", adapter_version=output.adapter_version)
         return JudgeDecision(
-            context_digest=context.digest, session_id=output.request_id,
+            context_digest=context.digest, request_id=output.request_id,
             model=output.model, adapter_version=output.adapter_version, verdict=verdict,
         )

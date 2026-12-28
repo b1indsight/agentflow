@@ -16,7 +16,8 @@ from app.domain.ask import (
     StandaloneAskInput,
     StandaloneAskOutput,
 )
-from app.domain.models import CodingBackend, CodingExecutionContext, CodingExecutionResult
+from app.domain.models import CodingBackend
+from app.worker.agent_models import CodingExecutionContext, CodingExecutionResult
 from app.worker.agents.base import AgentPrompt, CodingAgent
 
 
@@ -108,5 +109,5 @@ class AskRunner:
             adapter_version=agent.adapter_version, model=run.model,
         )
         if isinstance(request, WorkspaceAskInput):
-            return WorkspaceAskOutput(**fields, session_id=run.session_id)
+            return WorkspaceAskOutput(**fields)
         return StandaloneAskOutput(**fields)

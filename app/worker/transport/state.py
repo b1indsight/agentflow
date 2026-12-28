@@ -39,8 +39,6 @@ from app.contracts.protocol.execution import (
     Failed,
     InitialTaskResult,
     RecoveryRejected,
-    SessionIdentity,
-    SessionStarted,
     Started,
     StopAccepted,
     StopExecution,
@@ -109,7 +107,6 @@ class _Job:
     execution: WorkerExecution | None = None
     reported_token: str | None = None
     authorized: bool = False
-    session_reported: bool = False
     started: tuple[str, str] | None = None
     terminal: tuple[str, str] | None = None
     stopped: tuple[str, str] | None = None
@@ -380,20 +377,10 @@ class WorkerStateCallbacks:
             if not job.authorized or job.stop is not None:
                 continue
             execution = job.execution
-            assignment = job.lease()
             if execution is not None:
                 current = execution.state.assignment
                 if current is not None and current.job_id != job_id:
                     continue
-                sid = execution.context.observed_session_id
-                if assignment and assignment.job_id == job_id and sid and not job.session_reported:
-                    job.session_reported = True
-                    await self._send_payload(SessionStarted(
-                        **call_header(), method="server.session_started",
-                        arguments=SessionIdentity(
-                            job_id=assignment.job_id, assignment_token=assignment.assignment_token, session_id=sid,
-                        ),
-                    ))
             terminal = job.take_terminal()
             if terminal is not None and terminal.job_id == job_id:
                 await self.send_terminal(terminal, execution.context.agent_usage if execution else None)
@@ -596,7 +583,7 @@ class WorkerStateCallbacks:
             # flush_execution may already hold this job while sending another stop receipt.
             job.result_ack = None
             job.started = job.terminal = None
-            job.authorized = job.session_reported = False
+            job.authorized = False
             job.reported_token = None
         else:
             if job.stop_ack:

@@ -84,7 +84,7 @@ async def prepare_delivery(store, delegated, monkeypatch, *, selection=None, def
                              merged_at=None, merge_sha=None),
     )
     monkeypatch.setattr(merges, "incoming", AsyncMock(return_value=remote))
-    result = verified_result(child, delivery_receipt=receipt.result, session_id="b", commit_sha="abc123", remote_sha="abc123")
+    result = verified_result(child, delivery_receipt=receipt.result, commit_sha="abc123", remote_sha="abc123")
     return remote, result
 
 
@@ -165,7 +165,7 @@ async def test_pr_review(store, service, delegated, monkeypatch, mode):
         delivery = store.attempts.get_delivery(child_id)
         delivery.head_sha = "new"
         store.attempts.update_delivery(delivery)
-    waiting = verified_result(task, session_id="a", input_request="Waiting",
+    waiting = verified_result(task, input_request="Waiting",
                               output=revision_output(finish={"message": "Waiting", "notify": []}))
     assert await apply_result(subject, a, waiting) == JobState.DONE
     report_settled(store, a.id, epoch="epoch")

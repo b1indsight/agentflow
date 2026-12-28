@@ -8,7 +8,7 @@ import time
 from collections import OrderedDict, defaultdict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, NamedTuple, Self
+from typing import TYPE_CHECKING, Self
 
 from app.contracts.conversation import ConversationFailure, HistoryItem
 from app.contracts.protocol.tools import (
@@ -21,7 +21,6 @@ from app.domain.models import FlowExecution
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore
 from app.persistence.history_archive import ArchivedHistory
-from app.persistence.jobs import JobStore
 
 if TYPE_CHECKING:
     from app.persistence.activity import ActivityStore
@@ -46,19 +45,11 @@ class PendingTools[T](defaultdict[str, deque[T]]):
         return value
 
 
-class AttemptIdentity(NamedTuple):
-    """The field order is part of the existing console checkpoint fingerprint."""
-
-    attempt_id: int
-    session_id: str | None
-    session_generation: int
-
-
 @dataclass(frozen=True)
 class HistorySource:
     caller_job: int
     execution: FlowExecution
-    identity: AttemptIdentity
+    attempt_id: int
 
     @classmethod
     def for_flow(
@@ -69,13 +60,9 @@ class HistorySource:
         attempt = attempts.get_attempt(attempt_id)
         if not attempt or attempt.flow_id != execution.flow_id:
             return None
-        session_id = attempt.codex_session_id
-        if session_id:
-            if attempts.session_worker(attempt_id) != execution.worker_id:
-                return None
-        else:
-            session_id = JobStore(tx).observed_session(attempt_id, execution)
-        return cls(caller_job, execution, AttemptIdentity(attempt.id, session_id, attempt.session_generation))
+        if attempts.attempt_worker(attempt_id) != execution.worker_id:
+            return None
+        return cls(caller_job, execution, attempt.id)
 
 
 @dataclass
@@ -127,9 +114,6 @@ class HistoryCursors:
     ) -> FlowHistoryPage:
         source = await asyncio.to_thread(resolve)
         position = self.load(source, query.cursor) if query.cursor else None
-        target = source.identity
-        if not target.session_id:
-            return FlowHistoryPage(status="no_session", attempt_id=target.attempt_id)
 
         async def recheck() -> None:
             if await asyncio.to_thread(resolve) != source:
@@ -137,15 +121,15 @@ class HistoryCursors:
 
         try:
             archive = await asyncio.to_thread(
-                activity.archived_history, source.execution.flow_id, target.attempt_id, target.session_id,
-                target.session_generation, position.archive_version if position else 0,
+                activity.archived_history, source.execution.flow_id, source.attempt_id,
+                position.archive_version if position else 0,
             )
             return await self._scan(query, archive, source, position, recheck)
         except ConversationFailure as exc:
             if exc.code != "history_unavailable":
                 raise
             await recheck()
-            return FlowHistoryPage(status=exc.code, attempt_id=target.attempt_id)
+            return FlowHistoryPage(status=exc.code, attempt_id=source.attempt_id)
 
     async def _scan(
         self, query: FlowHistoryQuery, archive: ArchivedHistory, source: HistorySource,

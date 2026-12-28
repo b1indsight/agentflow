@@ -282,7 +282,6 @@ def delivered_revision_flow(store):
     flow = store.flows.create_flow("owner/repo", 8, 42)
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
-    attempt.codex_session_id = "old-session"
     store.attempts.update_attempt(attempt)
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     initial = enqueue_job(store, flow.id, models.JobKind.INITIAL)
@@ -336,7 +335,7 @@ async def prepared_initial(store: Store, recording_resources: None, request, ini
     tool = await subject.tools.execute(request, worker_id="worker-a", connection_epoch="epoch")
     assert tool.result is not None
     result = CodingResult(
-        session_id="initial-session", last_message="done", exit_code=0,
+        last_message="done", exit_code=0,
         output=CodingOutput(summary="done", addressed=[], deferred=[]), branch=task.branch, commit_sha="abc123", remote_sha="abc123",
         delivery_receipt=tool.result,
     )

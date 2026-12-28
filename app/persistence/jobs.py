@@ -42,7 +42,6 @@ from app.domain.models import (
     WORKSPACE_KINDS,
     Flow,
     FlowDelivery,
-    FlowExecution,
     Job,
     JobKind,
     JobState,
@@ -117,18 +116,6 @@ class JobStore(Repository):
             (attempt_id, head),
         )}
 
-    def observed_session(self, attempt_id: int, execution: FlowExecution) -> str | None:
-        """Only the current coding assignment can expose a provisional read target."""
-        return self._db.scalar(
-            "SELECT observed_session_id FROM jobs WHERE flow_id=%s AND attempt_id=%s AND kind='coding'"
-            " AND state='running' AND assigned_worker_id=%s AND workspace=%s AND generation=%s"
-            " AND started_at IS NOT NULL AND assignment_token IS NOT NULL AND result_applied_at IS NULL"
-            " AND (result_received_at IS NULL OR result_payload#>>'{terminal,result,session_id}'=observed_session_id)"
-            " AND NOT EXISTS (SELECT 1 FROM execution_stops s WHERE s.job_id=jobs.id"
-            " AND s.assignment_token=jobs.assignment_token) ORDER BY id DESC LIMIT 1",
-            (execution.flow_id, attempt_id, execution.worker_id, execution.workspace, execution.generation),
-        )
-
     def lifecycle_job(self, flow_id: int) -> Job | None:
         """Latest coding execution, excluding jobs cancelled before they could run."""
         return self._db.one(
@@ -194,8 +181,8 @@ class JobStore(Repository):
         The caller locks the workflow before any job writes, or supplies a Flow
         created in the same transaction. This method never reacquires those locks.
         """
-        if kind is JobKind.SESSION_ARCHIVE:
-            raise ValueError("use SessionArchiveStore.enqueue for session archive jobs")
+        if kind is JobKind.ATTEMPT_ARCHIVE:
+            raise ValueError("use AttemptArchiveStore.enqueue for Attempt archive jobs")
         if budget is not None:
             if kind is not JobKind.ASK or not (payload or {}).get("ask"):
                 raise ValueError("inference requires an Ask job without workspace inputs")
@@ -450,7 +437,7 @@ class JobStore(Repository):
             raise ValueError("result completion requires a locked transaction")
         if state not in (JobState.DONE, JobState.FAILED):
             raise ValueError("persisted results can only complete terminal jobs")
-        if (job.kind is JobKind.SESSION_ARCHIVE or job.state is not JobState.RUNNING
+        if (job.kind is JobKind.ATTEMPT_ARCHIVE or job.state is not JobState.RUNNING
                 or job.result_received_at is None or job.result_applied_at is not None):
             return False
         if not self._db.exists(

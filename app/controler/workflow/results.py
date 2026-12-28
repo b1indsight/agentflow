@@ -36,7 +36,7 @@ from app.controler.workflow.archive import merge_notice_plan
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.initial import initial_plan
-from app.controler.workflow.plans import failed_plan, observed_session_error
+from app.controler.workflow.plans import failed_plan
 from app.controler.workflow.preparation import (
     AttemptTaskUnavailable,
     BranchAlreadyExists,
@@ -60,6 +60,7 @@ from app.domain.review_models import BatchState
 from app.github import GitHubApp, GitHubError, merges
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
+from app.persistence.attempt_archives import AttemptArchiveStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.job_activity import job_key
@@ -68,7 +69,6 @@ from app.persistence.notifications import NotificationStore
 from app.persistence.results import ResultStore, ToolCallStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.scheduling import WaitStore
-from app.persistence.session_archives import SessionArchiveStore
 from app.plugins import emit_hook
 
 MAX_ASK_BRANCH_RETRIES = 2
@@ -369,13 +369,13 @@ class ResultApplication:
             # Preserve the frozen plan/receipts as history; only execution facts survive merge.
             if plan.archive_notice is None:
                 plan = self._retired_plan(current, plan.attempt_id)
-            # A coding job can first report its session after the Attempt already ended.
-            if plan.run is not None and plan.run.session_id and (
+            # A coding job can finish after the Attempt already ended.
+            if plan.run is not None and (
                 flow.state is FlowState.ARCHIVED or current.attempt_id != flow.current_attempt_id
             ):
                 assert current.attempt_id is not None
-                SessionArchiveStore(tx).enqueue(
-                    current.assigned_worker_id, flow.id, current.attempt_id, plan.run.session_id,
+                AttemptArchiveStore(tx).enqueue(
+                    current.assigned_worker_id, flow.id, current.attempt_id,
                 )
             failure = None
         state = JobState.FAILED if failure else plan.state
@@ -533,9 +533,6 @@ class ResultApplication:
             ):
                 return failed_plan(base, "invalid ask naming result")
             return base
-        if error := observed_session_error(job, message):
-            # Do not construct a RunUpdate: even a failed result can otherwise install a session.
-            return failed_plan(base, error)
         if isinstance(result, CodingResult) and result.output and result.output.finish:
             finish = result.output.finish
             if result.input_request != finish.message or result.delivery_receipt:
@@ -584,8 +581,7 @@ class ResultApplication:
             if execution_result_kind(result) != job.execution_kind:
                 raise ValueError("result kind does not match persisted job")
             if isinstance(result, CodingResult):
-                run = RunUpdate(session_id=result.session_id,
-                                exit_code=result.exit_code)
+                run = RunUpdate(exit_code=result.exit_code)
                 if result.exit_code != 0:
                     state = JobState.FAILED
         else:
@@ -611,8 +607,7 @@ class ResultApplication:
             attempt = attempts_tx.get_attempt(plan.attempt_id)
             if attempt is None:
                 raise ValueError("result attempt disappeared")
-            if not retired and plan.run.session_id and attempt.codex_session_id in (None, plan.run.session_id):
-                attempt.codex_session_id = plan.run.session_id
+            if not retired:
                 if plan.state is JobState.DONE and not failure:
                     attempt.awaiting_input = plan.input_request is not None
                 if plan.pr_turn is not None:

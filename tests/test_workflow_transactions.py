@@ -404,7 +404,6 @@ def bound_review_flow(store: Store):
     flow = store.flows.create_flow("owner/repo", 703, 42)
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
-    attempt.codex_session_id = "session"
     store.attempts.update_attempt(attempt)
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
     delivery.state, delivery.base_branch, delivery.pr_number = models.DeliveryState.OPEN, "trunk", 17
@@ -437,7 +436,7 @@ def accepted_coding(store: Store, *, receive: bool = True, started: bool = True)
     assert flow.current_attempt_id is not None and binding is not None
     task = CodingTask(attempt_id=flow.required_attempt_id, flow_id=flow.id, issue_number=flow.issue_number,
                       repo=flow.repo, branch=f"flow/{flow.id}", pr_number=17, base_branch="trunk",
-                      previous_head_sha="abc123", resume_session_id="session", task_content=job.payload["instruction"])
+                      previous_head_sha="abc123", task_content=job.payload["instruction"])
     with store.transaction() as tx:
         assert tx.lock_workflow(flow.id) is not None
         tx.jobs.freeze_coding(job, task)

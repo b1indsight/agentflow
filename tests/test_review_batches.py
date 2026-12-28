@@ -95,7 +95,7 @@ def test_legacy_frozen_context_keeps_digest_and_completed_decision(store, review
     assert snapshot.task_content is None
     assert snapshot.model_dump_json() == legacy and snapshot.digest == digest
     decision = JudgeDecision(
-        context_digest=digest, session_id="legacy", model="fake",
+        context_digest=digest, request_id="legacy", model="fake",
         verdict=models.TriageVerdict(verdict=models.Verdict.ANSWER, confidence=1, reason="Known", answer="Ten"),
     )
     with store.transaction() as tx:

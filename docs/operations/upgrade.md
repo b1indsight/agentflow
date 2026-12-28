@@ -1,12 +1,29 @@
 # 当前版本部署与重启
 
+## 从 v72 迁移至 v73
+
+空库可直接启动。已有部署需要停机迁移。控制端和 Worker 必须一起升级至[协议 v73](../../app/contracts/protocol/common.py)。早期 v72 部署先用 `c2eedcf8` 的源码完成下节的 Ask 迁移。
+
+1. 暂停新任务，等所有执行结束、回执结清、旧归档队列清空。停止控制端、Worker 和其他写入方。一起备份 PostgreSQL、控制端历史目录和所有 Worker 根目录，先用副本演练。
+2. 在能访问数据库和原 Worker 根目录的主机上运行[离线迁移](../../scripts/migrate_attempt_sessions.py)。使用环境变量 `AGENTFLOW_DATABASE_URL` 指向目标库和正确的 schema。每个原 Worker 提供一个 `--worker-root`，保留原身份和 `worker.sqlite3`。确保进程可独占这些目录和数据库表。
+3. 先运行第一条命令预检，核对绑定数量。若缺少原 Worker 或本地绑定冲突，先核实目录、身份和备份。预检通过后执行第二条命令，再次预检应报告零条待迁移绑定。
+
+```sh
+uv run --locked python -m scripts.migrate_attempt_sessions --worker-root /srv/worker-a --worker-root /srv/worker-b
+uv run --locked python -m scripts.migrate_attempt_sessions --worker-root /srv/worker-a --worker-root /srv/worker-b --apply
+```
+
+预检会回滚写入。应用时先提交各 Worker 的本地绑定，再一次性提交 PostgreSQL 中的任务、回执、历史索引和表结构变更。中断后可能有部分 Worker 已写入相同绑定，保持服务停止，修正问题后可重复执行。如需回退，同时恢复全部备份和旧程序。[迁移测试](../../tests/test_attempt_migration.py)
+
+成功后启动 v73 控制端和 Worker。Worker 首次打开数据库时升级到 [SQLite 结构 v12](../architecture/worker-storage.md)。核对每台 Worker 的原身份、已有 Attempt 的历史和续聊。旧的历史分页游标需要从首页重新读取。
+
 ## 从 v72 的 main 一次性迁移 Ask
 
 已有数据库以 `main` 提交 `db0bdeca` 的 v72 结构为起点。**先迁移，再启动新版控制端。** 新建空库可直接启动。仍在使用 v71 的库先用 `db0bdeca` 完成当时的升级。即使已经运行 v72，库里仍可能留有更早的回执。
 
 1. 停止新任务派发，等待执行结束，停掉旧控制端、Worker 和其他写入方。备份 PostgreSQL，先用恢复出的副本演练。新旧控制端的槽位字段和完成通知通道不同，不能混用。
-2. 在新版源码根目录运行[迁移脚本](../../scripts/migrate_ask.py)。把示例里的 `ask_target` 换成指向目标数据库和正确 schema 的 libpq 服务名，使用能修改表和视图的账号。第一条命令只读，检查 `pending` 报告中的独立 Ask 数、待转换回执数和关联结果计划数。
-3. 核对备份和预检结果后执行第二条命令。脚本在同一事务中获取排他锁、重新校验并写入。成功返回 `migrated`，再次检查应返回 `current`。在正式库重复相同步骤，再启动新版控制端和 Worker。
+2. 在 `c2eedcf8` 的源码根目录运行 `scripts/migrate_ask.py`。把示例里的 `ask_target` 换成指向目标数据库和正确 schema 的 libpq 服务名，使用能修改表和视图的账号。第一条命令只读，检查 `pending` 报告中的独立 Ask 数、待转换回执数和关联结果计划数。
+3. 核对备份和预检结果后执行第二条命令。脚本在同一事务中获取排他锁、重新校验并写入。成功返回 `migrated`，再次检查应返回 `current`。在正式库重复相同步骤，再继续上节的 v73 迁移。
 
 ```bash
 uv run --locked python -m scripts.migrate_ask --database-url 'service=ask_target'
@@ -38,7 +55,7 @@ agentflow worker-import
 
 ## 协议与数据库版本
 
-当前 serve 与 worker 使用[协议 v58](../../app/contracts/protocol/common.py#L13)。从旧版升级时，排空正在执行的任务，同时替换两端，再恢复调度。新消息包含会话发现通知、跨 Flow 历史查询、只读历史选项、Flow 信息查询和 PR 合并。控制端启动时为现有 v3 库的 jobs 表添加可空的 `observed_session_id`，并创建防止重复合并的 `pr_merge_writes` 表，无需回填或迁移 Worker journal。确认服务账号有 DDL 权限。
+当前 serve 与 worker 使用[协议 v73](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
 
 早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
 

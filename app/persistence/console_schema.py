@@ -32,7 +32,7 @@ SELECT f.id, f.repo, f.issue_number, f.state AS lifecycle, f.created_at,
  j.started_at,j.result_applied_at,
  CASE WHEN j.last_error IS NOT NULL OR j.prepare_last_error IS NOT NULL
  OR j.verify_last_error IS NOT NULL THEN 'execution_error' ELSE NULL END AS error_code,
- a.id AS attempt_id,a.codex_session_id,a.session_generation,a.last_revision_summary,
+ a.id AS attempt_id,a.last_revision_summary,
  f.current_attempt_id,a.created_at AS attempt_started_at,f.archive_reason,
  f.archive_summary,f.archived_at,f.title AS task_title,f.history_only,
  diagnostic.*

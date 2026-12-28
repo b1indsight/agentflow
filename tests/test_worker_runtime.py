@@ -25,8 +25,8 @@ from app.contracts.protocol.execution import (
 )
 from app.contracts.protocol.messages import Register, parse_worker_message
 from app.domain.ask import AskError, AskMessage, StandaloneAskInput
-from app.domain.models import CodingExecutionResult
-from app.persistence.session_archives import SessionArchiveStore
+from app.persistence.attempt_archives import AttemptArchiveStore
+from app.worker.agent_models import CodingExecutionResult
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.codex import CodexAgent
@@ -55,12 +55,12 @@ async def _next_payload(conn: QueueConnection, item_type):
 
 
 @pytest.mark.parametrize("cleanup_ok", [True, False, "exception", "timeout"])
-async def test_session_archive_jobs_settle_without_a_workspace(store, server_runtime, tmp_path, monkeypatch, cleanup_ok):
+async def test_attempt_archive_jobs_settle_without_a_workspace(store, server_runtime, tmp_path, monkeypatch, cleanup_ok):
     # A late session can arrive after the original Attempt released its workspace.
     thread = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"
-    archives = SessionArchiveStore(store.database)
-    archives.enqueue("worker", 1, 2, "other-session")
-    archives.enqueue("worker", 1, 2, thread)
+    archives = AttemptArchiveStore(store.database)
+    archives.enqueue("worker", 1, 1)
+    archives.enqueue("worker", 1, 2)
     other, amp = archives.pending("worker")
     calls = []
 
@@ -74,12 +74,14 @@ async def test_session_archive_jobs_settle_without_a_workspace(store, server_run
 
     monkeypatch.setattr(AmpCodingAgent, "archive_thread", archive)
     worker = WorkerRuntime(worker_settings(tmp_path, worker_id="worker"))
+    from app.worker.state.sessions import bind_session
+    bind_session(worker.settings.worker_root, 2, thread)
     server = server_runtime()
     async with remote_connection(server, worker):
         if cleanup_ok == "timeout":
             await wait_until(lambda: bool(calls))
             callbacks = next(iter(server.worker_sessions))
-            callbacks.session_archives.reply_deadline = asyncio.get_running_loop().time()
+            callbacks.attempt_archives.reply_deadline = asyncio.get_running_loop().time()
             callbacks.session.wake()
         await wait_until(lambda: store.jobs.get_job(amp.id).result_applied_at is not None)
     assert store.jobs.get_job(other.id).state == "done"
@@ -152,12 +154,15 @@ async def test_runtime_shares_configured_agent_for_coding_and_history(
     assert agent.max_output_bytes == 8 * 1024 * 1024
 
     session_id = ("T-" if backend == "amp" else "") + "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-    page = HistoryPage(session_id=session_id, status="unsupported")
-    monkeypatch.setattr(expected, "read_history", lambda self, query: HistoryPage(
+    from app.worker.native_history import HistoryPage as NativePage
+    from app.worker.state.sessions import bind_session
+    bind_session(runtime.settings.worker_root, 1, session_id)
+    page = NativePage(session_id=session_id, status="unsupported")
+    monkeypatch.setattr(expected, "read_history", lambda self, query: NativePage(
         session_id=query.session_id, status="not_found",
     ))
     monkeypatch.setattr(agent, "read_history", lambda query: page)
-    assert await runtime.read_history(HistoryQuery(session_id=session_id)) == page
+    assert await runtime.read_history(HistoryQuery(attempt_id=1)) == HistoryPage(attempt_id=1, status="unsupported")
     assert other.executor is execution.executor
 
 
@@ -193,7 +198,6 @@ async def _live_flow_worker(tmp_path, *, revision=False):
     assignment = assignment_args(workspace=next(s.workspace for s in slots if s.repository))
     if revision:
         assignment.task.pr_number = 17
-        assignment.task.resume_session_id = "session"
     execution, _ = runtime.receive(assignment)
     executor = StubExecutor(block_forever=True)
     execution.executor = executor

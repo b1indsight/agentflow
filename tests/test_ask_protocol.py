@@ -40,7 +40,7 @@ def test_workspace_ask_correlates_images_and_accepts_non_naming_json():
     )
     output = WorkspaceAskOutput(
         request_id=request.request_id, request_digest=request.digest, text='{"count":2}',
-        adapter_version="test/v1", session_id="session",
+        adapter_version="test/v1",
     )
     assert output.parse_for(WorkspaceAskInput.model_validate_json(request.model_dump_json())) == {"count": 2}
     with pytest.raises(AskResponseError, match="invalid_response"):
@@ -49,8 +49,7 @@ def test_workspace_ask_correlates_images_and_accepts_non_naming_json():
         StandaloneAskInput.model_validate(request.model_dump() | {"timeout_seconds": 60})
     with pytest.raises(ValidationError):
         StandaloneAskInput.model_validate(request.model_dump(exclude={"images"}))
-    with pytest.raises(ValidationError):
-        StandaloneAskOutput.model_validate(output.model_dump())
+    assert "session_id" not in output.model_dump()
 
 
 @pytest.mark.parametrize(("text", "reason"), [

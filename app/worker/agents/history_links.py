@@ -28,8 +28,6 @@ from app.contracts.conversation import (
     ConversationContent,
     ConversationFailure,
     HistoryItem,
-    HistoryPage,
-    HistoryQuery,
 )
 from app.contracts.files import FileFailure
 from app.contracts.turn_content import revision_markdown_parts
@@ -45,6 +43,7 @@ from app.worker.history_redaction import (
     PUBLIC_PATH,
     local_attachment,
 )
+from app.worker.native_history import HistoryPage, HistoryQuery
 from app.worker.transfer import InlineMedia
 from app.worker.workspace.credentials import credential_values, push_redactions, redact_agent_text
 
@@ -437,8 +436,9 @@ async def read_history(
     register: Callable[[Path | str, str], Awaitable[str]], publish: Callable[[str], Awaitable[str]],
 ) -> HistoryPage:
     """Apply the session's output policy even when a custom reader supplies the page."""
-    backend = "amp" if query.session_id.startswith("T-") else "codex"
-    if query.session_id.startswith("agy-"):
+    sid = query.session_id or ""
+    backend = "amp" if sid.startswith("T-") else "codex"
+    if sid.startswith("agy-"):
         backend = "agy"
     source = agents[backend]
     # Mask tokens still held by running executions, including rotated credentials.

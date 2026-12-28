@@ -54,8 +54,6 @@ CREATE TABLE IF NOT EXISTS attempts (
     OR (delivery_branch IS NOT NULL AND delivery_state IS NOT NULL AND delivery_version IS NOT NULL
         AND delivery_created_at IS NOT NULL AND delivery_updated_at IS NOT NULL)),
   awaiting_input BOOLEAN NOT NULL DEFAULT FALSE,
-  codex_session_id TEXT,
-  session_generation INTEGER NOT NULL DEFAULT 0,
   last_revision_summary TEXT NOT NULL DEFAULT '',
   revision_cycles INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL,
@@ -100,7 +98,6 @@ CREATE TABLE IF NOT EXISTS jobs (
   workspace TEXT,
   generation BIGINT CHECK (generation>0),
   assignment_token TEXT,
-  observed_session_id TEXT,
   started_at TIMESTAMPTZ,
   dispatch_authorized_at TIMESTAMPTZ,
   lease_expires_at TIMESTAMPTZ,
@@ -372,11 +369,17 @@ BASE_BRANCH_UPGRADE = (
 JOB_KIND_CONSTRAINT = """
 ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_kind_fields,
   ADD CONSTRAINT ck_jobs_kind_fields CHECK (
-    (kind='session_archive' AND target_worker_id IS NOT NULL AND flow_id IS NULL
+    (kind='attempt_archive' AND target_worker_id IS NOT NULL AND flow_id IS NULL
         AND budget IS NULL AND payload IS NOT NULL)
     OR (target_worker_id IS NULL AND (
         (kind='ask' AND budget IS NOT NULL AND payload IS NOT NULL AND payload ? 'ask')
-        OR (kind NOT IN ('inference','session_archive') AND flow_id IS NOT NULL AND budget IS NULL))));
+        OR (kind NOT IN ('inference','attempt_archive') AND flow_id IS NOT NULL AND budget IS NULL))));
+"""
+
+ATTEMPT_ARCHIVE_INDEX = """
+CREATE UNIQUE INDEX IF NOT EXISTS worker_archive_job_identity ON jobs
+  (target_worker_id, (payload->>'attempt_id'))
+  WHERE kind='attempt_archive' AND NOT (payload ? 'superseded_by');
 """
 
 # These declarations also apply to existing v3 databases when the column is absent.
@@ -390,7 +393,6 @@ COLUMN_ADDITIONS = {
         "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS max_unarchived_flows"
         " INTEGER NOT NULL DEFAULT 20 CHECK (max_unarchived_flows > 0)"
     ),
-    ("jobs", "observed_session_id"): "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS observed_session_id TEXT",
     ("attempts", "awaiting_input"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS awaiting_input BOOLEAN NOT NULL DEFAULT FALSE",
     ("flows", "base_branch"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT 'main'",
     ("flow_executions", "repo_identity"): "ALTER TABLE flow_executions ADD COLUMN IF NOT EXISTS repo_identity TEXT",
@@ -408,34 +410,9 @@ COLUMN_ADDITIONS = {
     ("runtime_settings", "models"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS models JSONB NOT NULL DEFAULT '{}'::jsonb",
     ("runtime_settings", "agy_model"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_model TEXT",
     ("runtime_settings", "agy_effort"): "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS agy_effort TEXT",
-    # Keep the v42 declaration for the updater's live-column preservation check.
-    ("amp_thread_archives", "thread_id"): "CREATE TABLE IF NOT EXISTS amp_thread_archives ("
-        "worker_id TEXT NOT NULL, thread_id TEXT NOT NULL, PRIMARY KEY(worker_id,thread_id))",
-    ("worker_flow_archives", "attempt_id"): """
-        CREATE TABLE IF NOT EXISTS worker_flow_archives (
-            id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-            worker_id TEXT NOT NULL, flow_id BIGINT, attempt_id BIGINT, session_id TEXT,
-            CHECK ((flow_id IS NULL) = (attempt_id IS NULL)),
-            CHECK (flow_id IS NOT NULL OR session_id IS NOT NULL)
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS worker_flow_archive_identity
-            ON worker_flow_archives(worker_id, COALESCE(attempt_id, 0), md5(COALESCE(session_id, '')));
-        WITH pending AS (DELETE FROM amp_thread_archives RETURNING worker_id, thread_id)
-        INSERT INTO worker_flow_archives(worker_id, session_id)
-            SELECT worker_id, thread_id FROM pending ON CONFLICT DO NOTHING;
-    """,
     ("jobs", "target_worker_id"): """
         ALTER TABLE jobs ADD COLUMN IF NOT EXISTS target_worker_id TEXT;
-    """ + JOB_KIND_CONSTRAINT + """
-        CREATE UNIQUE INDEX IF NOT EXISTS worker_archive_job_identity ON jobs
-          (target_worker_id, (payload->>'attempt_id'), (md5(payload->>'session_id')))
-          NULLS NOT DISTINCT WHERE kind='session_archive';
-        WITH pending AS (DELETE FROM worker_flow_archives RETURNING *)
-        INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)
-          SELECT 'session_archive','queued',worker_id,
-                 jsonb_build_object('flow_id',flow_id,'attempt_id',attempt_id,'session_id',session_id),now(),now()
-          FROM pending ORDER BY id ON CONFLICT DO NOTHING;
-    """,
+    """ + JOB_KIND_CONSTRAINT + ATTEMPT_ARCHIVE_INDEX,
     ("flows", "depends_on"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS depends_on TEXT[] NOT NULL DEFAULT '{}'",
     ("flows", "child_flow_id"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS child_flow_id BIGINT REFERENCES flows(id)",
     # Keep the scalar column for live upgrades. Only backfill when adding the array.

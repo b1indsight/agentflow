@@ -14,12 +14,14 @@ from pydantic import SecretStr
 
 from app.contracts.conversation import HistoryQuery
 from app.contracts.protocol.common import PROTOCOL_VERSION
-from app.domain.models import CodingExecutionContext, PushCapability, SessionUnavailable
+from app.domain.models import PushCapability
+from app.worker.agent_models import CodingExecutionContext, SessionUnavailable
 from app.worker.agents.agy import AgyAgent, _result
 from app.worker.agents.cli_process import ProcessResult
 from app.worker.config import WorkerSettings
 from app.worker.execution.prompts import build_initial_prompt
 from app.worker.runtime import WorkerRuntime
+from app.worker.state.sessions import bind_session
 from tests.flow_fixtures import PNG_IMAGE
 
 NATIVE_ID = "055a398f-db14-4c5f-abbb-1bf03f8120a7"
@@ -84,7 +86,8 @@ print(json.dumps({{'event':'result','result':{{'conversation_id':native,'status'
         ),
     )
     assert revised.exit_code == 0 and revised.session_id == result.session_id
-    history = await runtime.read_history(HistoryQuery(session_id=result.session_id))
+    bind_session(runtime.settings.worker_root, 1, result.session_id)
+    history = await runtime.read_history(HistoryQuery(attempt_id=1))
     assert history.status == "available"
     assert [item.content.text for item in history.items] == ["task", "first", "task", "next"]
 

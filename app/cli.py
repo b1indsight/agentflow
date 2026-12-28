@@ -355,7 +355,7 @@ def flow_show(flow_id: int) -> None:
         for att in store.attempts.list_attempts(f.id):
             cur = " (current)" if att.id == f.current_attempt_id else ""
             typer.echo(
-                f"  session={att.codex_session_id or '-'}{cur}: started={att.created_at}"
+                f"  轮次{cur}: started={att.created_at}"
                 f" cycles={att.revision_cycles}"
             )
         jobs = store.jobs.list_jobs(f.id)

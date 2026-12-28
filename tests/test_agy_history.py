@@ -6,9 +6,12 @@ from pathlib import Path
 
 import pytest
 
-from app.contracts.conversation import ConversationFailure, HistoryQuery
+from app.contracts.conversation import (
+    ConversationFailure,
+)
 from app.contracts.files import FileFailure
 from app.worker.agents.agy import history as agy_history
+from app.worker.native_history import HistoryQuery
 from app.worker.runtime import WorkerRuntime
 from tests.worker_fixtures import worker_settings
 

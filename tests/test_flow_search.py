@@ -242,14 +242,13 @@ async def test_fork_rechecks_authority_before_returning_excerpts(store, prepared
     call = flow_route(store, runtime, request.arguments.job_id)
 
     attempt = store.attempts.get_current_attempt(source)
-    attempt.codex_session_id = SESSION
     store.attempts.update_attempt(attempt)
 
     def read_and_stop(*args):
         with store.transaction() as tx:
             tx.lock_workflow(source.id)
             tx.stops.request(source.id)
-        return HistoryPage(session_id=SESSION, items=[
+        return HistoryPage(attempt_id=1, items=[
             HistoryItem(id=f"{SESSION}:{index}", role="user", kind="message", content={"text": "CSV"})
             for index in (1, 2)
         ])

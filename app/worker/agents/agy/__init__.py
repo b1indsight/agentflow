@@ -7,11 +7,14 @@ from pathlib import Path
 from pydantic import JsonValue
 
 from app.contracts.catalog import MODEL_EFFORTS, CatalogModel
-from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol.execution import AgentUsage
 from app.contracts.turn_content import add_backend_instructions
 from app.domain.json import strict_json
-from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
+from app.worker.agent_models import (
+    CodingExecutionContext,
+    CodingExecutionResult,
+    SessionUnavailable,
+)
 from app.worker.agents.agy.history import (
     agy_working_directory,
     parse_agy_session_id,
@@ -26,6 +29,7 @@ from app.worker.agents.base import (
 )
 from app.worker.agents.cli_process import ProcessResult, run_cli_process
 from app.worker.agents.model_catalog import CatalogUnavailable, read_catalog_output
+from app.worker.native_history import HistoryPage, HistoryQuery
 from app.worker.transfer import WorkerFileService, resolve_session_file
 
 

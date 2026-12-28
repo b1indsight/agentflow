@@ -13,8 +13,8 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
+from app.persistence.attempt_archives import AttemptArchiveStore
 from app.persistence.console import ConsoleStore
-from app.persistence.session_archives import SessionArchiveStore
 from tests.flow_fixtures import (
     activity_record,
     apply_flow_event,
@@ -315,23 +315,9 @@ def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(s
     assert second_archive is not None and second_archive.metadata["archive_reason"] == "abandoned"
 
 
-@pytest.mark.isolated_schema
-def test_pending_archive_notifications_survive_queue_upgrade(store):
-    # Pre-upgrade queues only recorded the original worker and session.
-    with store.connection() as conn:
-        conn.execute("ALTER TABLE jobs RENAME COLUMN target_worker_id TO unused_target")
-        conn.execute("DROP INDEX worker_archive_job_identity")
-        conn.execute("DROP TABLE worker_flow_archives")
-        conn.execute("INSERT INTO amp_thread_archives VALUES ('w', 'saved-session')")
-    store.database.init_db()
-    store.database.init_db()
-    job, = SessionArchiveStore(store.database).pending("w")
-    assert job.payload == {"flow_id": None, "attempt_id": None, "session_id": "saved-session"}
-
-
-def test_session_archive_requeues_on_reconnect_and_ignores_late_receipt(store):
-    archives = SessionArchiveStore(store.database)
-    archives.enqueue("worker", 1, 2, "session")
+def test_attempt_archive_requeues_on_reconnect_and_ignores_late_receipt(store):
+    archives = AttemptArchiveStore(store.database)
+    archives.enqueue("worker", 1, 2)
     job, = archives.pending("worker")
     register_worker(store, "worker", epoch="first")
     assert archives.claim(job, "old-call", "first")
@@ -342,7 +328,7 @@ def test_session_archive_requeues_on_reconnect_and_ignores_late_receipt(store):
     archives.finish(job.id, "worker", "old-call", "first", None)
     assert store.jobs.get_job(job.id).state is JobState.RUNNING
     archives.finish(job.id, "worker", "new-call", "second", None)
-    archives.enqueue("worker", 1, 2, "session")
+    archives.enqueue("worker", 1, 2)
     assert store.jobs.get_job(job.id).state is JobState.DONE
     assert not archives.pending("worker")
 
@@ -351,8 +337,6 @@ def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_th
     # Cancelling an in-flight executor retains its slot until a real stop receipt arrives.
     flow, job = running(store)
     attempt = store.attempts.get_current_attempt(flow)
-    thread = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"
-    attempt.codex_session_id = thread
     store.attempts.update_attempt(attempt)
     control = service
     control.cancel(flow)
@@ -365,10 +349,10 @@ def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_th
     assert detail.archived_at is not None and binding.released_at is None
     assert store.flows.get_active_flow(flow.repo, flow.issue_number) is None
     assert console.flows(q="is:active").items == []
-    archives = SessionArchiveStore(store.database)
+    archives = AttemptArchiveStore(store.database)
     assert not archives.pending("another-worker")
     cleanup, = archives.pending("w")
-    assert cleanup.payload == {"flow_id": flow.id, "attempt_id": attempt.id, "session_id": thread}
+    assert cleanup.payload == {"flow_id": flow.id, "attempt_id": attempt.id}
     control.cancel(store.flows.get_flow(flow.id))
     assert archives.pending("w") == [cleanup]
     assert store.stops.pending_for_worker("w") == [stop]

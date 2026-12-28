@@ -303,7 +303,7 @@ class ToolStatus(ProtocolModel):
 
 
 class FlowHistoryPage(ProtocolModel):
-    status: Literal["ok", "no_updates", "no_session", "worker_unavailable", "history_unavailable"]
+    status: Literal["ok", "no_updates", "worker_unavailable", "history_unavailable"]
     attempt_id: int
     items: list[HistoryMessage | ToolStatus] = Field(default_factory=list, max_length=100)
     older_cursor: str | None = None

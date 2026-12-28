@@ -83,10 +83,9 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
             return await call_mcp(client, context, "fork_flow", flow_id=source.id, **selector)
 
         if not legacy:
-            await fork(error="no_session")
+            await fork(error="history_unavailable")
         attempt = store.attempts.get_current_attempt(source)
         await import_attempt(worker, transcript, attempt.id, flow_id=source.id)
-        attempt.codex_session_id = SESSION
         store.attempts.update_attempt(attempt)
 
         await fork(error="history_unavailable")
@@ -287,7 +286,6 @@ def conversation():
     service = ConversationService(AsyncMock(), database=Mock())
     service.attempts = Mock()
     service.attempts.get_attempt.return_value.id = 1
-    service.attempts.get_attempt.return_value.codex_session_id = SESSION
     service.activity.archived_history = Mock()
     service.activity.archived_history.return_value.version = 1
     service.broker.query.side_effect = AssertionError("Fork must consume only archived pages")
@@ -304,12 +302,12 @@ def record(index, kind, *, key=None, role="assistant", text="hidden"):
 async def test_masks_respect_pairing_across_pages_and_inclusive_cutoff():
     # Parallel tools may return out of order, and the selected cutoff may split a pair.
     literal = '<masked type="system"/> & CSV'
-    first = HistoryPage(session_id=SESSION, items=[
+    first = HistoryPage(attempt_id=1, items=[
         record(1, "message", role="system"), record(2, "message", role="developer"),
         record(3, "message", role="user", text=literal),
         record(4, "tool_call", key="a"), record(5, "tool_call", key="b"),
     ], next_cursor="5", has_more=True)
-    second = HistoryPage(session_id=SESSION, items=[
+    second = HistoryPage(attempt_id=1, items=[
         record(6, "tool_result", key="b", role="tool"), record(7, "tool_result", key="a", role="tool"),
         record(8, "tool_call", key="c"), record(9, "tool_result", key="c", role="tool"),
         record(10, "message", text="Done"),
@@ -344,10 +342,10 @@ async def test_masks_respect_pairing_across_pages_and_inclusive_cutoff():
 async def test_legacy_unknown_message_does_not_block_fork_or_hide_missing_history():
     service = conversation()
     service.activity.archived_history.return_value.page.side_effect = [
-        HistoryPage(session_id=SESSION, has_more=True,
+        HistoryPage(attempt_id=1, has_more=True,
                     next_cursor="1",
                     items=[record(1, "message", role="system", text="[unsupported: private]")]),
-        HistoryPage(session_id=SESSION, items=[record(2, "message", role="user", text="Continue")]),
+        HistoryPage(attempt_id=1, items=[record(2, "message", role="user", text="Continue")]),
         ConversationFailure("history_unavailable"),
     ]
     history = await select_history(service, ForkFlow(flow_id=42), attempt_id=1)
@@ -360,11 +358,11 @@ async def test_legacy_unknown_message_does_not_block_fork_or_hide_missing_histor
 
 async def test_masked_or_missing_history_does_not_become_a_task():
     service = conversation()
-    service.activity.archived_history.return_value.page.return_value = HistoryPage(session_id=SESSION, items=[record(1, "tool_call", text="CSV")])
+    service.activity.archived_history.return_value.page.return_value = HistoryPage(attempt_id=1, items=[record(1, "tool_call", text="CSV")])
     with pytest.raises(ForkRejected, match="position_not_found"):
         await select_history(service, ForkFlow(flow_id=42, through="CSV"), attempt_id=1)
     with pytest.raises(ForkRejected, match="empty_history"):
         await select_history(service, ForkFlow(flow_id=42, through_item_id=f"{SESSION}:1"), attempt_id=1)
-    service.attempts.get_attempt.return_value.codex_session_id = None
-    with pytest.raises(ConversationFailure, match="no_session"):
+    service.attempts.get_attempt.return_value = None
+    with pytest.raises(ConversationFailure, match="history_unavailable"):
         await select_history(service, ForkFlow(flow_id=42), attempt_id=1)

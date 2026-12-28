@@ -425,7 +425,7 @@ async def test_next_revision_combines_valid_historical_coverage_on_the_same_pr(
     job = JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch")
     task = await subject.prepare(job)
     assert isinstance(task, CodingTask)
-    assert task.previous_head_sha == "revision" and task.resume_session_id == "old-session"
+    assert task.previous_head_sha == "revision"
     assert [f.github_id for f in store.reviews.for_job(job).feedback] == [2, 3]
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
     subject.mark_started(job, "worker-a")

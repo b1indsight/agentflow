@@ -11,12 +11,12 @@ from pathlib import Path
 
 from loguru import logger
 
-from app.contracts.conversation import CODEX_THREAD_ID
-from app.domain.models import CodingExecutionResult, SessionUnavailable
+from app.worker.agent_models import CodingExecutionResult, SessionUnavailable
 from app.worker.agents.base import CliCodingAgent
 from app.worker.agents.cli_process import run_cli_process
 from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.history_store import HistoryStore
+from app.worker.native_history import CODEX_THREAD_ID
 
 # Suppress redundant per-token streaming deltas until live streaming is wired up,
 # keeping bounded RPC stdout volume comparable to `codex exec --json`.

@@ -15,7 +15,8 @@ import pytest
 from pydantic import SecretStr
 
 from app.contracts.protocol.tools import flow_tool_names
-from app.domain.models import CodingExecutionContext, PushCapability, SessionUnavailable
+from app.domain.models import PushCapability
+from app.worker.agent_models import CodingExecutionContext, SessionUnavailable
 from app.worker.agents.codex import CodexAgent, _app_server_args
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_conversation_history import SESSION

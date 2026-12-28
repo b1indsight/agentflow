@@ -14,7 +14,8 @@ from typing import Literal
 
 from pydantic import SecretStr
 
-from app.domain.models import CodingBackend, CodingExecutionContext, PushCapability
+from app.domain.models import CodingBackend, PushCapability
+from app.worker.agent_models import CodingExecutionContext
 from app.worker.errors import VcsVerificationError
 from app.worker.state.inventory import validate_repository
 

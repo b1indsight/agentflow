@@ -59,7 +59,7 @@ async def test_waiting_parent(store, service, recording_resources, monkeypatch, 
     if mode not in ("unknown", "replace"):
         finish["wait_for"] = [child]
     output = revision_output(summary="Delegated", finish=finish)
-    result = verified_result(task, output=output, session_id="session", input_request="Waiting")
+    result = verified_result(task, output=output, input_request="Waiting")
     assert await apply_result(subject, job, result) is JobState.DONE
     report_settled(store, job.id, epoch="epoch")
     if mode in ("prequeued", "replace"):
@@ -71,7 +71,7 @@ async def test_waiting_parent(store, service, recording_resources, monkeypatch, 
         finish["wait_for"] = [child] if mode == "replace" else None
         output = revision_output(summary="Updated", finish=finish)
         result = verified_result(subject.load_coding_task(followup), output=output,
-                                 session_id="session", input_request="Waiting")
+                                 input_request="Waiting")
         assert await apply_result(subject, followup, result) is JobState.DONE
         report_settled(store, followup.id, epoch="epoch")
         scan_blocks(db)
@@ -161,7 +161,7 @@ async def _waiting_owner(store, service, subject, worker, backend):
     store.flows.set_child_flow_ids(parent.id, [child.id])
     task = subject.load_coding_task(job)
     output = revision_output(summary="Delegated", finish={"message": "Wait", "notify": [], "wait_for": [child.id]})
-    result = verified_result(task, output=output, session_id=f"parent-{parent.id}", input_request="Wait")
+    result = verified_result(task, output=output, input_request="Wait")
     assert await apply_result(subject, job, result) is JobState.DONE
     report_settled(store, job.id, epoch="epoch")
     return parent, child, job

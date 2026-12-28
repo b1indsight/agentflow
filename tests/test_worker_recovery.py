@@ -45,7 +45,7 @@ REPLAY = RecoveryDescriptor(job_id=7, assignment_token="t7", state="failed", res
 
 @pytest.mark.parametrize(("job", "report", "expected"), [
     (None, STARTED, RecoveryAction.REJECT_ASSIGNMENT),
-    (JOB.model_copy(update={"kind": JobKind.SESSION_ARCHIVE}), STARTED, RecoveryAction.REJECT_ASSIGNMENT),
+    (JOB.model_copy(update={"kind": JobKind.ATTEMPT_ARCHIVE}), STARTED, RecoveryAction.REJECT_ASSIGNMENT),
     (JOB.model_copy(update={"assigned_worker_id": "other"}), STARTED, RecoveryAction.REJECT_ASSIGNMENT),
     (JOB, STARTED.model_copy(update={"assignment_token": "old"}), RecoveryAction.REJECT_ASSIGNMENT),
     (APPLIED, RECEIVED.model_copy(update={"result_digest": "other"}), RecoveryAction.REJECT_DIGEST),

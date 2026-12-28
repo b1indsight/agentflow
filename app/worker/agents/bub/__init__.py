@@ -15,7 +15,11 @@ from app.domain.ask import (
     AskMessage,
 )
 from app.domain.json import strict_json
-from app.domain.models import CodingExecutionContext, CodingExecutionResult, SessionUnavailable
+from app.worker.agent_models import (
+    CodingExecutionContext,
+    CodingExecutionResult,
+    SessionUnavailable,
+)
 from app.worker.agents.base import AgentPrompt, CodingAgent
 from app.worker.agents.cli_process import run_cli_process
 

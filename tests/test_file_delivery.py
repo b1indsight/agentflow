@@ -288,7 +288,8 @@ async def test_workspace_rejects_unsafe_paths(workspace_report):
 
 
 async def test_creator_reviews_revised_file_before_archive(store, remote_flow, tmp_path, coding_seed, monkeypatch):
-    from app.domain.models import CodingExecutionResult, CodingOutput, FlowState, TurnFinish
+    from app.domain.models import CodingOutput, FlowState, TurnFinish
+    from app.worker.agent_models import CodingExecutionResult
     from tests.test_workspace_dispatch import wait_until
 
     parent, server, _, worker, agent = remote_flow

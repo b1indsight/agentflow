@@ -88,7 +88,6 @@ Effect = Annotated[
 
 
 class RunUpdate(FrozenModel):
-    session_id: str | None
     exit_code: int
 
 

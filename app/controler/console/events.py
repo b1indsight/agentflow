@@ -28,7 +28,7 @@ class FlowEventStream:
         self._ms = self._seq = 0
         self._recent = deque([(self._identity(), READY)], maxlen=REPLAY_LIMIT + 1)
         self._changed = asyncio.Event()
-        self._session_usage: dict[int, dict[str, object]] = {}
+        self._attempt_usage: dict[int, dict[str, object]] = {}
         self._agent_usage: dict[str, list[dict[str, object]]] = {}
 
     def _identity(self) -> str:
@@ -58,7 +58,7 @@ class FlowEventStream:
 
     @hookimpl
     def on_agent_usage(self, worker_id: str, attempt_id: int, usage: AgentUsage) -> None:
-        """Share quota across the worker but isolate session totals by attempt."""
+        """Share quota across the worker but isolate usage totals by attempt."""
         with suppress(RuntimeError):
             self._loop.call_soon_threadsafe(self._update_usage, worker_id, attempt_id, usage)
 
@@ -72,11 +72,11 @@ class FlowEventStream:
         if usage.tokens:
             update["tokens"] = usage.tokens.model_dump()
         # Keep the model group with the attempt even when the quota is unchanged.
-        session = {"quota_key": key, "tokens": update.get("tokens")}
-        self._session_usage.pop(attempt_id, None)
-        self._session_usage[attempt_id] = session
-        if len(self._session_usage) > REPLAY_LIMIT:
-            del self._session_usage[next(iter(self._session_usage))]
+        totals = {"quota_key": key, "tokens": update.get("tokens")}
+        self._attempt_usage.pop(attempt_id, None)
+        self._attempt_usage[attempt_id] = totals
+        if len(self._attempt_usage) > REPLAY_LIMIT:
+            del self._attempt_usage[next(iter(self._attempt_usage))]
         data = json.dumps(update)
         self._append(f"event: agent.usage.v1\ndata: {data}\n\n")
 
@@ -118,7 +118,7 @@ class FlowEventStream:
                 # A live tab normally needs only the newest pair.
                 last_id, frame = next((newer for newer, (cursor, _) in pairwise(reversed(self._recent))
                                        if cursor == last_id), (head, READY))
-                if frame == READY and (self._agent_usage or self._session_usage):
-                    data = json.dumps({"agent_usage": self._agent_usage, "session_usage": self._session_usage})
+                if frame == READY and (self._agent_usage or self._attempt_usage):
+                    data = json.dumps({"agent_usage": self._agent_usage, "attempt_usage": self._attempt_usage})
                     frame = f"event: ready\ndata: {data}\n\n"
                 yield f"id: {last_id}\n{frame}"

@@ -104,7 +104,7 @@ async def test_real_bub_contract_is_stateless_and_has_no_tools(monkeypatch, judg
     assert first.verdict.instruction == "Explain the configured retry limit."
     assert first.verdict.answer == ""
     assert first.context_digest == context().digest
-    assert first.session_id != second.session_id
+    assert first.request_id != second.request_id
     assert len(calls) == 2
     for call in calls:
         assert not call.get("tools")

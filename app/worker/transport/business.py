@@ -14,7 +14,7 @@ from loguru import logger
 from app.communication.dispatch import Dispatcher
 from app.communication.session import Session
 from app.communication.tasks import ConnectionTaskPool
-from app.contracts.conversation import AMP_THREAD_PATTERN, ConversationFailure, HistoryQuery
+from app.contracts.conversation import ConversationFailure, HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
@@ -28,13 +28,15 @@ from app.contracts.protocol.queries import (
 )
 from app.contracts.protocol.tools import FlowToolResponse
 from app.contracts.protocol.workspace import (
+    AttemptArchiveResult,
     FlowArchived,
-    SessionArchiveResult,
     WorkspaceDiffQuery,
     WorkspaceDiffResult,
 )
 from app.worker.errors import VcsVerificationError, WorkerProtocolError
 from app.worker.execution.lifecycle import PendingToolCall, WorkerExecution
+from app.worker.native_history import AMP_THREAD_PATTERN
+from app.worker.state.sessions import attempt_session
 from app.worker.transport.framing import WorkerConnectionState, worker_payload
 
 if TYPE_CHECKING:
@@ -58,7 +60,7 @@ class WorkerBusinessCallbacks:
         self.pending: dict[int, PendingToolCall] = {}
         self._queries = ConnectionTaskPool[tuple[_QueryResult, str | None]](session.wake, limit=2)
         self._file_reads = ConnectionTaskPool[FileResult](session.wake, limit=4)
-        self._archives = ConnectionTaskPool[SessionArchiveResult](session.wake, limit=4)
+        self._archives = ConnectionTaskPool[AttemptArchiveResult](session.wake, limit=4)
 
     def bind(self, routes: Dispatcher[ServerMessageUnion]) -> None:
         self.routes = routes
@@ -71,36 +73,32 @@ class WorkerBusinessCallbacks:
 
     async def on_flow_archived(self, call: FlowArchived, message: ServerMessageUnion) -> None:
         if not self.connection.connected:
-            raise WorkerProtocolError("thread archival requires completed registration")
-        if call.session_id and re.fullmatch(AMP_THREAD_PATTERN, call.session_id):
-            # ConnectionTaskPool's key deduplicates in-flight request IDs without leaving
-            # app/communication/ modified; both capacity saturation and duplicate keys reply busy.
-            if self._archives.try_start(
-                partial(self._archive, call, call.session_id), key=call.message_id,
-            ) == "busy":
-                await self._send_result(self._archive_result(call, False), self.session.epoch)
-        else:
-            await self._send_result(self._archive_result(call, True), self.session.epoch)
+            raise WorkerProtocolError("Attempt archival requires completed registration")
+        if self._archives.try_start(partial(self._archive, call), key=call.message_id) == "busy":
+            await self._send_result(self._archive_result(call, False), self.session.epoch)
 
-    async def _archive(self, call: FlowArchived, session_id: str) -> SessionArchiveResult:
-        # An independent cleanup failure must settle its job without closing the worker connection.
+    async def _archive(self, call: FlowArchived) -> AttemptArchiveResult:
+        # Contain lookup and cleanup failures within the independent archive job.
         try:
-            ok = await self.runtime.archive_session(session_id)
+            sid = await asyncio.to_thread(attempt_session, self.runtime.settings.worker_root, call.attempt_id)
+            ok = True
+            if sid and re.fullmatch(AMP_THREAD_PATTERN, sid):
+                ok = await self.runtime.archive_session(sid)
         except Exception:  # noqa: BLE001
-            logger.exception("session archive failed")
+            logger.exception("Attempt archive failed")
             ok = False
         return self._archive_result(call, ok)
 
     @staticmethod
-    def _archive_result(call: FlowArchived, ok: bool) -> SessionArchiveResult:
-        return SessionArchiveResult(
+    def _archive_result(call: FlowArchived, ok: bool) -> AttemptArchiveResult:
+        return AttemptArchiveResult(
             **result_header(call.message_id),
             method=call.method,
-            error_message=None if ok else "worker could not archive session",
+            error_message=None if ok else "worker could not archive Attempt",
         )
 
     async def _send_result(
-        self, result: _QueryResult | FileResult | SessionArchiveResult, epoch: str | None,
+        self, result: _QueryResult | FileResult | AttemptArchiveResult, epoch: str | None,
     ) -> None:
         await self.session.send(worker_payload(epoch, result))
 

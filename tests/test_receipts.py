@@ -149,6 +149,11 @@ def test_legacy_inbox_preserves_baseline_outcomes(
         "connection_epoch": "epoch-1",
         "result": result,
     }
+    if "session_id" in result:
+        from scripts.migrate_attempt_sessions import convert_receipt
+        terminal = json.loads(json.dumps(terminal))
+        digest = convert_receipt(terminal, digest)
+        result = {k: v for k, v in result.items() if k != "session_id"}
     inbox = receipts.decode_result_inbox(
         terminal, job_id=5, assignment_token="assignment-1", result_digest=digest
     )
@@ -229,7 +234,7 @@ def test_control_inbox_cannot_claim_worker_success_or_worker_authority() -> None
         "type": "succeeded",
         "job_id": 5,
         "assignment_token": "assignment-1",
-        "result": {"kind": "initial", "session_id": "s", "last_message": "done", "exit_code": 0},
+        "result": {"kind": "initial", "last_message": "done", "exit_code": 0},
     }
     digest = execution.terminal_digest(execution.Succeeded.model_validate(success))
     cases: list[dict[str, JsonValue]] = [

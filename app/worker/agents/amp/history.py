@@ -24,8 +24,6 @@ from app.contracts.conversation import (
     ConversationContent,
     ConversationFailure,
     HistoryItem,
-    HistoryPage,
-    HistoryQuery,
 )
 from app.worker.agents.history_file import (
     MAX_PAGE,
@@ -36,6 +34,7 @@ from app.worker.agents.history_file import (
     masked_message,
     open_history_file,
 )
+from app.worker.native_history import HistoryPage, HistoryQuery
 from app.worker.state.database import write_private_record
 from app.worker.workspace.credentials import credential_values, redact_agent_text
 
@@ -346,7 +345,7 @@ class AmpHistory:
 
     def _page_or_repair(self, query: HistoryQuery, export: Export) -> HistoryPage:
         sid = query.session_id
-        if query.read_only and not self.root.exists():
+        if not sid or (query.read_only and not self.root.exists()):
             return HistoryPage(session_id=sid, status="not_found")
         path = self.path(sid)
         with self.lock:

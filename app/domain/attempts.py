@@ -1,4 +1,4 @@
-"""A Flow attempt, its coding session, and its optional delivery."""
+"""A Flow attempt, and its optional delivery."""
 
 from datetime import datetime
 from enum import StrEnum
@@ -73,8 +73,6 @@ class Attempt(BaseModel):
     coding_model: str | None = None
     delivery: FlowDelivery | None = None
     awaiting_input: bool = False
-    codex_session_id: str | None = None
-    session_generation: int = 0
     last_revision_summary: str = ""
     revision_cycles: int = 0
     created_at: datetime = Field(default_factory=utcnow)

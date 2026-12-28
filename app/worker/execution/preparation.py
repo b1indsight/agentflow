@@ -86,7 +86,7 @@ def preparation_request(
 
 def apply_preparation(
     task: PreparationInput, candidates: list[SkillMetadata], skills: WorkspaceSkills,
-    output: object, session_id: str | None,
+    output: object,
 ) -> PreparationOutput:
     """Validate the entire answer before changing links in the prepared workspace."""
     expected_keys: set[str] = set()
@@ -114,4 +114,4 @@ def apply_preparation(
             raise VcsVerificationError("ask", "invalid skill selection")
         skills.link_selected(list(dict.fromkeys(raw_skills)))
 
-    return PreparationOutput(title=title, branch_slug=branch_slug, session_id=session_id)
+    return PreparationOutput(title=title, branch_slug=branch_slug)

@@ -21,8 +21,6 @@ import {
 
 const ownership = {
   attempt_id: 1,
-  session_id: "session-a",
-  session_generation: 0,
 };
 
 function record(
@@ -119,7 +117,6 @@ test("identity projection preserves ownership values and missingness without ret
   const full = record("identity", {
     metadata: {
       attempt_id: 0,
-      session_id: null,
       call_id: "",
       enormous: "x".repeat(4000),
     },
@@ -127,7 +124,6 @@ test("identity projection preserves ownership values and missingness without ret
   const identity = activityIdentity(full);
   assert.deepEqual(identity.metadata, {
     attempt_id: 0,
-    session_id: null,
     call_id: "",
   });
   assert.equal(Object.hasOwn(identity.metadata, "session_generation"), false);
@@ -202,11 +198,7 @@ test("command snapshots only update calls with matching ownership and call ID", 
     state: "已退出，待读取结果",
   });
   assert.deepEqual(status(cleared), { id: "31910", state: "已结束，结果未知" });
-  for (const change of [
-    { session_id: "other" },
-    { session_generation: 1 },
-    { attempt_id: 2 },
-  ]) {
+  for (const change of [{ attempt_id: 2 }]) {
     const other = { ...snapshot, metadata: { ...ownership, ...change } };
     assert.equal(status(other)?.state, "运行中");
     assert.equal(rows(call, result, other).at(-1)?.key, "summary:status");
@@ -333,10 +325,7 @@ test("identity classifiers retain cross-source operations and worker ownership a
   });
   for (const patch of [
     { metadata: { ...ownership, attempt_id: 2, call_id: "a" } },
-    { metadata: { ...ownership, session_id: "other", call_id: "a" } },
-    { metadata: { ...ownership, session_generation: 1, call_id: "a" } },
     { metadata: { call_id: "a" } },
-    { metadata: { ...ownership, session_id: null, call_id: "a" } },
     { prior: true },
     { deleted: true },
     { parent_key: "thread" },

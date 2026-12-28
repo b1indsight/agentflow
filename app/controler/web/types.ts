@@ -26,7 +26,7 @@ export interface TokenUsage {
 
 export interface UsageSnapshot {
   windows: ReadonlyMap<string, UsageWindow[]>;
-  sessions: Readonly<
+  attempts: Readonly<
     Record<number, { quota_key: string; tokens?: TokenUsage | null }>
   >;
 }
@@ -44,7 +44,7 @@ export interface AgentModelSettings {
   utility_model?: string | null;
   utility_effort?: string | null;
 }
-/** Server-global defaults for newly created coding sessions and utility inference, guarded by a revision. */
+/** Server-global defaults for new Attempts and utility inference, guarded by a revision. */
 export interface CodingModelSettings {
   models: Record<string, AgentModelSettings>;
   revision: number;
@@ -232,12 +232,7 @@ export interface ActivityIdentity extends Pick<
   | "deleted"
 > {
   command?: CommandEvent;
-  metadata: Partial<
-    Pick<
-      ActivityItem["metadata"],
-      "attempt_id" | "session_id" | "session_generation" | "call_id"
-    >
-  >;
+  metadata: Partial<Pick<ActivityItem["metadata"], "attempt_id" | "call_id">>;
 }
 
 /** One continuous data-defined group, with inclusive raw-record bounds. */

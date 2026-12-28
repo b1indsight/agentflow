@@ -12,11 +12,14 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.conversation import HistoryItem, HistoryQuery
+from app.contracts.conversation import (
+    HistoryItem,
+    HistoryQuery,
+)
 from app.contracts.files import FileFailure
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopArguments
-from app.domain.models import CodingExecutionContext, SessionUnavailable
+from app.worker.agent_models import CodingExecutionContext, SessionUnavailable
 from app.worker.agents import cli_process
 from app.worker.agents.codex import CodexAgent, app_server
 from app.worker.execution.executor import WorkerExecutor
@@ -321,7 +324,7 @@ async def test_worker_rebinds_live_codex_turn_without_resubmission(server, tmp_p
     async def execute(*args, **kwargs):
         result = await server.start("task", tmp_path)
         return execution.CodingResult(
-            session_id=result.session_id, last_message=result.last_message, exit_code=result.exit_code,
+            last_message=result.last_message, exit_code=result.exit_code,
         )
 
     executor.execute.side_effect = execute
@@ -362,7 +365,7 @@ async def test_worker_rebinds_live_codex_turn_without_resubmission(server, tmp_p
     else:
         assert isinstance(terminal, execution.Succeeded)
         assert isinstance(terminal.result, execution.CodingResult)
-        assert terminal.result.session_id == SESSION and terminal.result.exit_code == 0
+        assert "session_id" not in terminal.result.model_dump() and terminal.result.exit_code == 0
     executor.execute.assert_awaited_once()
     assert turns.read_text().splitlines() == [str(pgid)]
     with pytest.raises(ProcessLookupError):
@@ -397,7 +400,7 @@ async def test_history_saved_before_turn_end_and_published_explicitly(server, se
             local = f"/api/files/{handle}#name=report.txt"
             assert item.content.text == f"See [report]({local}) [report.txt]({local}) `./out/code.txt`"
             publish.assert_not_awaited()
-            query = HistoryQuery(session_id=SESSION, attempt_id=101)
+            query = HistoryQuery(attempt_id=101)
             masked = await worker.read_history(query.model_copy(update={"read_only": True}))
             assert handle not in masked.model_dump_json()
             publish.assert_not_awaited()

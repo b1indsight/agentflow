@@ -30,15 +30,12 @@ from app.contracts.protocol.execution import (
     WorkspaceInitTask,
 )
 from app.domain.ask import AskResponseError, StandaloneAskInput
-from app.domain.models import (
+from app.domain.models import CodingOutput, PushCapability, VcsKind, utcnow
+from app.worker.agent_models import (
     CodingExecutionContext,
     CodingExecutionResult,
-    CodingOutput,
-    PushCapability,
     SessionBusy,
     SessionUnavailable,
-    VcsKind,
-    utcnow,
 )
 from app.worker.agents.base import CodingAgent
 from app.worker.execution.ask import AskExecutionError, AskRunner
@@ -53,6 +50,7 @@ from app.worker.execution.prompts import (
 )
 from app.worker.state.execution import ExecutionState
 from app.worker.state.record import AgentInvocationRecord
+from app.worker.state.sessions import attempt_session, bind_session
 from app.worker.workspace.checkout import require_idle_repository
 from app.worker.workspace.credentials import push_redactions, require_gh
 from app.worker.workspace.skill import SkillService
@@ -81,15 +79,7 @@ class ExecutionContext:
     """Per-assignment observations survive reconnects but never move to the next job."""
 
     state: ExecutionState
-    on_change: Callable[[], None] | None = None
-    observed_session_id: str | None = None
     agent_usage: AgentUsage | None = None
-
-    def observe_session(self, session_id: str) -> None:
-        if self.observed_session_id is None:
-            self.observed_session_id = session_id
-            if self.on_change is not None:
-                self.on_change()
 
 
 class WorkerExecutor:
@@ -147,7 +137,7 @@ class WorkerExecutor:
         assignment = state.assignment
         if assignment is None or assignment.task != task:
             if isinstance(task, CodingTask):
-                return _vcs_failure(task.resume_session_id, "", "binding", "coding assignment target is missing")
+                return _vcs_failure("", "binding", "coding assignment target is missing")
             detail = "ask assignment target is missing" if isinstance(task, AskTask) else "workspace initialization target changed"
             raise VcsVerificationError("binding", detail)
         if isinstance(task, WorkspaceInitTask):
@@ -171,16 +161,17 @@ class WorkerExecutor:
         agent: CodingAgent,
         workspace: WorkspaceCheckout,
         result: CodingResult,
+        task: CodingTask,
     ) -> None:
         try:
             result.workspace_diff, _ = await workspace.diff(delivered=result.remote_sha)
         except (OSError, VcsVerificationError) as error:
             # Display metadata must not turn a completed coding task into a failure.
             logger.debug("workspace diff unavailable after execution: {}", type(error).__name__)
-        if result.session_id:
+        if session_id := attempt_session(context.state.worker_root, task.attempt_id):
             try:
                 async with asyncio.timeout(8):
-                    context.agent_usage = await agent.read_usage(result.session_id)
+                    context.agent_usage = await agent.read_usage(session_id)
             except (ConversationFailure, OSError, ValueError, RecursionError) as error:
                 logger.debug("usage unavailable after coding: {}", type(error).__name__)
 
@@ -250,7 +241,7 @@ class WorkerExecutor:
             output = response.parse_for(request)
         except (AskResponseError, ValidationError) as exc:
             raise VcsVerificationError("ask", "invalid ask response JSON") from exc
-        return AskResult(output=apply_preparation(task.input, candidates, skills, output, response.session_id))
+        return AskResult(output=apply_preparation(task.input, candidates, skills, output))
 
     async def _credentials(
         self, state: ExecutionState, secret: PushCapability | None, repository: str, assignment: AssignmentArguments,
@@ -286,12 +277,13 @@ class WorkerExecutor:
         assignment: AssignmentArguments,
     ) -> CodingResult:
         state = execution.state
+        session_id = attempt_session(state.worker_root, task.attempt_id)
         workspace: WorkspaceCheckout | None = None
         result: CodingResult
         with self._redaction_scope(state):
             try:
-                if task.pr_number is not None and not task.resume_session_id:
-                    raise VcsVerificationError("session", "existing PR requires the original session")
+                if (task.pr_number is not None or task.continue_attempt) and not session_id:
+                    raise VcsVerificationError("binding", "original Attempt is unavailable")
                 capability = await self._credentials(state, secret, task.repo, assignment)
                 workspace = await self._open_workspace(state, assignment)
                 answer_sha = await local_commit(workspace.path) if task.purpose == "answer" else None
@@ -302,7 +294,7 @@ class WorkerExecutor:
                         workspace.path, task.branch, remote=task.remote, ignore_working_copy=answer_sha is not None,
                     )
                     vcs_context = replace(vcs_context, push_token=capability)
-                    if task.resume_session_id and task.pr_number is None:
+                    if session_id and task.pr_number is None:
                         baseline = workspace.baseline
                         vcs_context = replace(vcs_context, git_base_sha=baseline, jj_ancestor_sha=baseline,
                                               jj_base_sha=baseline if vcs_context.jj_base_sha else None)
@@ -310,18 +302,18 @@ class WorkerExecutor:
                     await workspace.configure_git_identity(capability.bot_login, capability.bot_user_id)
                 skill_dirs = self.skills.directories(workspace)
             except VcsVerificationError as error:
-                result = _vcs_failure(task.resume_session_id, "", error.stage, str(error))
+                result = _vcs_failure("", error.stage, str(error))
             except OSError:
                 result = _vcs_failure(
-                    task.resume_session_id, "", "bootstrap", "repository filesystem preparation failed",
+                    "", "bootstrap", "repository filesystem preparation failed",
                 )
             else:
                 result = await self._run_coding_turns(
                     execution, task, capability, tool_caller, agent, assignment, workspace,
-                    vcs_context, skill_dirs, answer_sha,
+                    vcs_context, skill_dirs, answer_sha, session_id,
                 )
         if workspace is not None:
-            await self._attach_coding_metadata(execution, agent, workspace, result)
+            await self._attach_coding_metadata(execution, agent, workspace, result, task)
         return result
 
     async def _run_coding_turns(
@@ -336,9 +328,10 @@ class WorkerExecutor:
         vcs_context: VcsExecutionContext,
         skill_dirs: tuple[Path, ...],
         answer_sha: str | None,
+        session_id: str | None,
     ) -> CodingResult:
         state = execution.state
-        turn_prompt = build_coding_prompt(task)
+        turn_prompt = build_coding_prompt(task, resuming=bool(session_id))
         run: CodingExecutionResult | None = None
         with _output_schema_path(CodingOutput) as schema_path:
             try:
@@ -351,9 +344,8 @@ class WorkerExecutor:
                         github=capability, mcp_url=mcp.url, mcp_token=mcp.token, images=tuple(task.images),
                         skill_dirs=skill_dirs,
                         history_owner=(assignment.binding, task.attempt_id),
-                        on_session_started=execution.observe_session if agent.backend == "codex" else None,
+                        on_session_started=lambda sid: bind_session(state.worker_root, task.attempt_id, sid),
                     )
-                    session_id = task.resume_session_id
                     corrections = 0
                     while True:
                         mode: Literal["start", "resume"] = "resume" if session_id else "start"
@@ -370,7 +362,11 @@ class WorkerExecutor:
                                 turn_prompt, workspace.path, output_schema=schema_path, context=context,
                                 model=assignment.model, effort=assignment.effort,
                             )
-                        session_id = session_id or run.session_id
+                        if session_id is None:
+                            session_id = attempt_session(state.worker_root, task.attempt_id)
+                            if session_id is None and run.session_id:
+                                bind_session(state.worker_root, task.attempt_id, run.session_id)
+                                session_id = run.session_id
                         if context.images:
                             context = replace(context, images=())
                         state.record_invocation(AgentInvocationRecord(
@@ -378,7 +374,7 @@ class WorkerExecutor:
                         ))
                         if run.session_id != session_id:
                             return _vcs_failure(
-                                session_id, run.last_message, "session", "resume returned a different session",
+                                run.last_message, "binding", "agent changed Attempt identity",
                             )
                         try:
                             output = CodingOutput.model_validate_json(run.last_message) if not run.exit_code else None
@@ -430,36 +426,35 @@ class WorkerExecutor:
                             )
             except SessionBusy:
                 return CodingResult(
-                    session_id=run.session_id if run else task.resume_session_id,
-                    last_message="Session busy. Retry when history recovery completes.",
-                    exit_code=1, failure_stage="execution", failure_detail="session busy",
+                    last_message="Attempt busy. Retry when history recovery completes.",
+                    exit_code=1, failure_stage="execution", failure_detail="Attempt busy",
                 )
             except VcsVerificationError as error:
                 return _vcs_failure(
-                    run.session_id if run else None, run.last_message if run else "", error.stage, str(error),
+                    run.last_message if run else "", error.stage, str(error),
                 )
 
     def _session_unavailable(self, state: ExecutionState, session_id: str) -> CodingResult:
         state.record_invocation(AgentInvocationRecord(
             mode="resume", session_id=session_id, exit_code=VCS_VERIFICATION_EXIT_CODE, failure="session_unavailable",
         ))
-        return _vcs_failure(session_id, "", "session", "original coding session is unavailable")
+        return _vcs_failure("", "binding", "original Attempt is unavailable")
 
     async def _turn_result(
         self, state: ExecutionState, task: CodingTask, run: CodingExecutionResult, vcs_context: VcsExecutionContext,
         mcp: WorkerMCP, answer_sha: str | None, output: CodingOutput | None,
     ) -> CodingResult:
         """Verify only the action authorized for this turn before accepting its receipt."""
-        result = CodingResult(session_id=run.session_id, last_message=run.last_message, exit_code=run.exit_code)
+        result = CodingResult(last_message=run.last_message, exit_code=run.exit_code)
         if run.exit_code:
             result.failure_stage = "execution"
             result.failure_detail = run.failure_detail or "CodingAgent exited unsuccessfully; execution may have occurred"
             return result
         try:
             if not run.session_id:
-                raise VcsVerificationError("session", "missing coding session")
+                raise VcsVerificationError("binding", "missing Attempt binding")
             if output is None:
-                return _vcs_failure(run.session_id, run.last_message, "result", "invalid coding output")
+                return _vcs_failure(run.last_message, "result", "invalid coding output")
             if output.finish and mcp.last_result:
                 raise VcsVerificationError("delivery", "finish conflicts with open_pr")
             if task.pr_number is None and output.finish is None and mcp.last_result is None:
@@ -488,7 +483,7 @@ class WorkerExecutor:
             result.delivery_receipt = mcp.last_result
             result.input_request = output.finish.message if output.finish else None
         except VcsVerificationError as error:
-            return _vcs_failure(run.session_id, run.last_message, error.stage, str(error))
+            return _vcs_failure(run.last_message, error.stage, str(error))
         return result
 
 
@@ -507,13 +502,12 @@ def _output_schema_path(model: type[CodingOutput]) -> Iterator[Path]:
 
 
 def _vcs_failure(
-    session_id: str | None, last_message: str, stage: str, detail: str
+    last_message: str, stage: str, detail: str
 ) -> CodingResult:
     message = f"VCS verification failed [{stage}]: {detail}"
     if last_message:
         message = f"{last_message.rstrip()}\n\n{message}"
     return CodingResult(
-        session_id=session_id,
         last_message=message,
         exit_code=VCS_VERIFICATION_EXIT_CODE,
         failure_stage=stage,

@@ -52,8 +52,8 @@ def legacy(postgresql_url):
             INSERT INTO flows(id,repo,issue_number,state,current_round_no,created_at,updated_at,
                 delivery_branch,delivery_state,delivery_created_at,delivery_updated_at,delivery_version,archived_at,archive_reason)
               VALUES(7,'o/r',1,'archived',2,'2026-01-01','2026-01-05','existing-branch','none',now(),now(),3,'2026-01-05','abandoned');
-            INSERT INTO attempts(id,flow_id,round_no,created_at,updated_at,codex_session_id)
-              VALUES(42,7,1,'2026-01-02','2026-01-02','old-session'),(20,7,2,'2026-01-04','2026-01-04',null);
+            INSERT INTO attempts(id,flow_id,round_no,created_at,updated_at)
+              VALUES(42,7,1,'2026-01-02','2026-01-02'),(20,7,2,'2026-01-04','2026-01-04');
             UPDATE flows SET current_attempt_id=20 WHERE id=7;
             INSERT INTO flows(id,repo,issue_number,state,is_issue_owner,title,created_at,updated_at,archived_at,archive_reason)
               VALUES(9,'o/r',2,'archived',true,'original title','2026-01-01','2026-01-01','2026-01-01','abandoned');

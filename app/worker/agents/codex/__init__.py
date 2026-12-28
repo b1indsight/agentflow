@@ -12,12 +12,10 @@ from loguru import logger
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import (
     ConversationFailure,
-    HistoryPage,
-    HistoryQuery,
 )
 from app.contracts.protocol.execution import AgentUsage
 from app.contracts.protocol.tools import FORK_TIMEOUT_SECONDS, flow_tool_names
-from app.domain.models import CodingExecutionContext, CodingExecutionResult
+from app.worker.agent_models import CodingExecutionContext, CodingExecutionResult
 from app.worker.agents.base import (
     CliCodingAgent,
     CliRunContext,
@@ -28,6 +26,7 @@ from app.worker.agents.codex.app_server import run_app_server
 from app.worker.agents.codex.history import CodexRollouts, page_codex_history, read_usage
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import read_model_catalog
+from app.worker.native_history import HistoryPage, HistoryQuery
 from app.worker.permissions import FULL_ACCESS, PermissionProfile
 
 CODEX_BIN = "codex"

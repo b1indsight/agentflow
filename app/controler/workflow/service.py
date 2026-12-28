@@ -353,7 +353,7 @@ class ControlService:
                 or (delivery.state is not DeliveryState.OPEN
                     and not (delivery.state is DeliveryState.NONE
                              and (attempt.awaiting_input
-                                  or (flow.state is FlowState.BLOCKED and attempt.codex_session_id is not None))))
+                                  or flow.state is FlowState.BLOCKED)))
                 or not execution or execution.released_at
                 or StopStore(tx).has_pending(flow.id) or jobs.reopen_blocked(flow.id)
                 or jobs.has_active_job(flow.id)):
@@ -391,14 +391,14 @@ class ControlService:
             batch = reviews.create_batch(flow, trigger=prior.trigger, feedback=prior.feedback)
             if prior.context:
                 reviews.freeze_context(batch, prior.context.model_copy(update={"batch_id": batch.id}))
-            # The session already received the paused instruction and any images it referenced.
+            # The paused Attempt already received the paused instruction and any images it referenced.
             payload.update(pr_number=delivery.required_pr_number, purpose=paused.coding_purpose)
             reviews.advance(batch.id, job)
         elif delivery.pr_number is None:
             text = payload["instruction"]
             task = AttemptService.prepare_coding(flow, attempt, task_content=text, turn=payload.get("turn"),
                                                  notification_batch=payload.get("notification_batch"),
-                                                 images=AgentInputStore(tx).images_for(flow.id, text))
+                                                 images=AgentInputStore(tx).images_for(flow.id, text), continue_attempt=True)
             payload["coding"] = task.model_dump(mode="json")
         else:
             payload["pr_number"] = delivery.pr_number

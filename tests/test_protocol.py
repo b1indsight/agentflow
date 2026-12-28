@@ -96,7 +96,7 @@ TASK: dict[str, JsonValue] = {
     "branch": "flow/3",
 }
 REVISION: dict[str, JsonValue] = {
-    **TASK, "pr_number": 17, "purpose": "code", "previous_head_sha": "abc", "resume_session_id": "session",
+    **TASK, "pr_number": 17, "purpose": "code", "previous_head_sha": "abc",
 }
 FLOW: dict[str, JsonValue] = {
     **IDENTITY,
@@ -162,7 +162,7 @@ SERVER_ITEMS = [
     execute({**TASK, "issue_number": None}),
     execute(REVISION),
     call("worker.stop", FENCE),
-    call("worker.history", {"session_id": SESSION, "cursor": "bad-cursor"}),
+    call("worker.history", {"attempt_id": 1, "cursor": "bad-cursor"}),
     call("worker.reject_recovery", {"job_id": 5, "reason": "stale", "register_message_id": "c" * 32}),
     result("server.accept_result", result={**IDENTITY, "state": "failed"}),
     result("server.accept_stop", result=FENCE),
@@ -178,7 +178,7 @@ WORKER_ITEMS = [
     call("server.accept_stop", {**FENCE, "receipt_id": "c" * 32}),
     call("flow.open_pr", FLOW),
     result("worker.execute", **IDENTITY, error="failed"),
-    result("worker.execute", **IDENTITY, result={"session_id": None, "last_message": "done", "exit_code": 0}),
+    result("worker.execute", **IDENTITY, result={"last_message": "done", "exit_code": 0}),
     result("worker.stop", result={**FENCE, "execution_nonce": "execution-1"}),
     result("worker.history", error="cursor_invalid"),
 ]
@@ -405,7 +405,7 @@ def test_register_recovery_and_registered_decisions_are_control_fields() -> None
         assert len(decision.recoveries) == (1 if action is not None else 0)
         if action is not None:
             assert decision.recoveries[0].action == action
-        registered["payload"] = [call("worker.history", {"session_id": SESSION})]
+        registered["payload"] = [call("worker.history", {"attempt_id": 1})]
         with pytest.raises(ValidationError):
             messages.parse_server_message(json.dumps(registered))
 
@@ -422,7 +422,7 @@ def test_batch_static_validation_and_pure_ack_boundaries() -> None:
     for payload in (
         [item, item],
         [{**item, "reply_to": "d" * 32}],
-        [result("worker.history", error="cursor_invalid", page={"session_id": SESSION})],
+        [result("worker.history", error="cursor_invalid", page={"attempt_id": 1})],
         [{**result("worker.execute", **IDENTITY, error="failure"), "reply_to": "b" * 32}],
     ):
         with pytest.raises(ValidationError):
@@ -436,7 +436,7 @@ def test_batch_static_validation_and_pure_ack_boundaries() -> None:
         [], control="error", connection_epoch=None, code="version", detail="unsupported"
     )
     assert messages.parse_server_message(json.dumps(error)).payload == []
-    error["payload"] = [call("worker.history", {"session_id": SESSION})]
+    error["payload"] = [call("worker.history", {"attempt_id": 1})]
     with pytest.raises(ValidationError):
         messages.parse_server_message(json.dumps(error))
 
@@ -511,7 +511,7 @@ def test_infer_only_registration_cannot_claim_coding_recovery() -> None:
 def test_archive_notification_requires_complete_identity(flow, attempt):
     with pytest.raises(ValidationError):
         FlowArchived(**call_header(), method="worker.flow_archived",
-                     flow_id=flow, attempt_id=attempt, session_id=None)
+                     flow_id=flow, attempt_id=attempt)
 
 
 def test_ask_task_and_result_protocol_contracts() -> None:
@@ -535,7 +535,7 @@ def test_ask_task_and_result_protocol_contracts() -> None:
     with pytest.raises(ValidationError):
         execution.AskTask.model_validate({**wire, **flat})
 
-    output = execution.PreparationOutput(title="Migrate orders", branch_slug="feat/migrate-orders", session_id="ask-1")
+    output = execution.PreparationOutput(title="Migrate orders", branch_slug="feat/migrate-orders")
     ask_result = execution.AskResult(output=output)
     assert execution.AskResult.model_validate_json(ask_result.model_dump_json()) == ask_result
     assert ask_result.model_dump(mode="json") == {"kind": "ask", "output": output.model_dump()}
@@ -575,7 +575,6 @@ def test_current_receipts_round_trip_through_tool_and_terminal_messages(receipt)
             "job_id": 1,
             "assignment_token": "token",
             "result": {
-                "session_id": "session",
                 "last_message": "done",
                 "exit_code": 0,
                 "delivery_receipt": receipt,

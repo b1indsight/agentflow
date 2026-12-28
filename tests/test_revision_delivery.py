@@ -26,6 +26,11 @@ from app.domain.review_models import FeedbackUpdate
 from app.github import repositories as repo_api
 from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
+from app.worker.agent_models import (
+    CodingExecutionContext,
+    CodingExecutionResult,
+    SessionUnavailable,
+)
 from app.worker.execution.executor import ExecutionContext, WorkerExecutor
 from app.worker.state.execution import ExecutionState
 from app.worker.workspace import checkout, vcs
@@ -62,7 +67,7 @@ def revision_seed(tmp_path, coding_seed, request):
     sha = _git("rev-parse", "flow/1", cwd=repo)
     task = CodingTask(flow_id=1, attempt_id=1, repo="owner/repo", issue_number=None,
                       branch="flow/1", base_branch="main", pr_number=17, previous_head_sha=sha,
-                      resume_session_id="session-1", task_content="Fix the feedback")
+                      task_content="Fix the feedback")
     return repo, remote, task
 
 
@@ -90,6 +95,8 @@ async def revision_workspace(tmp_path, revision_seed, fast_server_poll, offline_
         expires_at=datetime.now(UTC) + timedelta(minutes=30),
         bot_login="agentflow[bot]", bot_user_id=7654321,
     )
+    from app.worker.state.sessions import bind_session
+    bind_session(root, task.attempt_id, "session-1")
     journal = ExecutionState(root, 1)
     journal.record_received(
         AssignmentArguments(job_id=1, flow_id=1, assignment_token="token", task=task, secret=secret,
@@ -153,7 +160,7 @@ class RevisionAgent:
 
     def __init__(self, repo: Path, behavior="noop"):
         self.repo, self.behavior = repo, behavior
-        self.calls: list[tuple[str, models.CodingExecutionContext | None, str]] = []
+        self.calls: list[tuple[str, CodingExecutionContext | None, str]] = []
         self.models: list[str | None] = []
         self.efforts: list[str | None] = []
 
@@ -161,9 +168,9 @@ class RevisionAgent:
         assert cwd == self.repo
         self.calls.append(("resume", context, prompt))
         if self.behavior == "missing":
-            raise models.SessionUnavailable("session not found before execution")
+            raise SessionUnavailable("session not found before execution")
         if self.behavior == "timeout":
-            return models.CodingExecutionResult(session_id, "", 124, failure_detail="/private/agent-diagnostic")
+            return CodingExecutionResult(session_id, "", 124, failure_detail="/private/agent-diagnostic")
         if len(self.calls) == 1 and self.behavior in {"unpushed", "dirty", "push"}:
             (self.repo / "change.txt").write_text("revision\n")
             if self.behavior != "dirty":
@@ -171,7 +178,7 @@ class RevisionAgent:
                 _git("commit", "-m", "revision", cwd=self.repo)
                 if self.behavior == "push":
                     _git("push", "origin", "flow/1", cwd=self.repo)
-        return models.CodingExecutionResult(session_id,
+        return CodingExecutionResult(session_id,
                         "" if self.behavior == "empty" else revision_output().model_dump_json(), 0)
 
     async def start(self, prompt, cwd, *, output_schema=None, context=None, model=None,
@@ -180,7 +187,7 @@ class RevisionAgent:
         self.models.append(model)
         self.efforts.append(effort)
         self.calls.append(("start", context, prompt))
-        return models.CodingExecutionResult("new-session", revision_output().model_dump_json(), 0)
+        return CodingExecutionResult("new-session", revision_output().model_dump_json(), 0)
 
 
 async def test_missing_merge_target_preserves_delivery(revision_workspace):
@@ -248,7 +255,7 @@ async def test_explicit_retry_leaves_branch_reconciliation_to_original_session(
 
     class ReconcilingAgent(RevisionAgent):
         async def resume(self, session_id, prompt, *, cwd, output_schema=None, context=None):
-            assert session_id == task.resume_session_id
+            assert session_id == "session-1"
             assert _git("show-ref", cwd=cwd) == before
             assert "Previous push failed." in prompt and "Keep my changes." in prompt
             assert task.task_content in prompt and task.previous_head_sha not in prompt
@@ -278,14 +285,14 @@ async def test_retry_keeps_unfinished_edits_but_does_not_accept_an_unpushed_comm
         async def resume(self, session_id, prompt, *, cwd, output_schema=None, context=None):
             assert (cwd / "README.md").read_text() == "unfinished\n"
             if (cwd / "README.md").read_text() == "unfinished\n" and await local_commit(cwd) != before:
-                return models.CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
+                return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
             if revision_backend is models.VcsKind.JJ:
                 env = os.environ | {"JJ_USER": "AgentFlow Test", "JJ_EMAIL": "agentflow@example.test"}
                 await _jj("commit", "-m", "Local change", cwd=cwd, env=env)
                 await _jj("bookmark", "set", task.branch, "-r", "@-", cwd=cwd, env=env)
             else:
                 _git("commit", "-am", "Local change", cwd=cwd)
-            return models.CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
+            return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
 
     result = await execute_revision(revision_workspace, task, UnpublishedAgent(repo))
     assert len(ExecutionState(root, task.flow_id).load().invocations) == 2
@@ -296,10 +303,14 @@ async def test_retry_keeps_unfinished_edits_but_does_not_accept_an_unpushed_comm
 async def test_explicit_retry_reports_missing_session_without_fallback(revision_workspace, session):
     # Starting a fresh conversation would silently lose the failed agent's in-flight work.
     _, repo, task, _, _ = revision_workspace
-    task = task.model_copy(update={"task_content": "Push failed", "resume_session_id": session})
+    task = task.model_copy(update={"task_content": "Push failed"})
+    if not session:
+        from app.worker.state.database import transaction
+        with transaction(revision_workspace[0], write=True) as db:
+            db.execute("DELETE FROM kv WHERE key=?", (f"attempt/{task.attempt_id}/session",))
     agent = RevisionAgent(repo, "missing")
     result = await execute_revision(revision_workspace, task, agent)
-    assert result.exit_code != 0 and result.failure_stage == "session"
+    assert result.exit_code != 0 and result.failure_stage == "binding"
     assert [call[0] for call in agent.calls] == (["resume"] if session else [])
 
 
@@ -413,7 +424,7 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
 
     async def resume(session_id, prompt, *, cwd, context, **kwargs):
         nonlocal now, original
-        assert session_id == task.resume_session_id and cwd == repo
+        assert session_id == "session-1" and cwd == repo
         if original is None:
             assert "Workflows write" in prompt
             _git("commit", "--allow-empty", "-m", "revision before expiry", cwd=cwd)
@@ -424,12 +435,12 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
             elif state_at_expiry == "remote-changed":
                 _git("remote", "set-url", "origin", str(cwd / "wrong-remote"), cwd=cwd)
             elif state_at_expiry == "agent-error":
-                return models.CodingExecutionResult(session_id, "", 1, "native stderr\x00fresh-token")
+                return CodingExecutionResult(session_id, "", 1, "native stderr\x00fresh-token")
             elif state_at_expiry == "invalid-output":
-                return models.CodingExecutionResult(session_id, "invalid JSON: fresh-token", 0)
+                return CodingExecutionResult(session_id, "invalid JSON: fresh-token", 0)
             else:
                 (cwd / "unfinished.txt").write_text("finish after renewal\n")
-            return models.CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
+            return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
         assert context.github.token.get_secret_value() == "replacement"
 
         assert "credential was renewed" in prompt
@@ -439,7 +450,7 @@ async def test_expired_revision_reconciles_before_resuming(revision_workspace, m
             _git("add", "unfinished.txt", cwd=cwd)
             _git("commit", "-m", "finish after renewal", cwd=cwd)
         _git("push", "origin", task.branch, cwd=cwd)
-        return models.CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
+        return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
 
     monkeypatch.setattr(agent, "resume", resume)
     renewed = secret.model_copy(update={"expires_at": now + timedelta(hours=26), "token": SecretStr("replacement")})
@@ -584,7 +595,7 @@ async def revision_control(store, completed_open_initial, revision_feedback, req
 
 def verified_result(task, **updates):
     values = {
-        "session_id": task.resume_session_id, "last_message": "done", "exit_code": 0,
+        "last_message": "done", "exit_code": 0,
         "output": revision_output(), "branch": task.branch, "commit_sha": task.previous_head_sha,
         "remote_sha": task.previous_head_sha, "baseline_sha": task.previous_head_sha if task.purpose == "code" else None,
     }
@@ -863,7 +874,7 @@ async def test_answer_checks_real_jj_working_commit(revision_workspace, changed_
         async def resume(self, session_id, prompt, *, cwd, output_schema=None, context=None):
             if changed_commit:
                 await _jj("new", "-m", "Unexpected new commit", cwd=repo, env=env)
-            return models.CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
+            return CodingExecutionResult(session_id, revision_output().model_dump_json(), 0)
 
     result = await WorkerExecutor(AnswerAgent(repo), workspaces=pool).execute(
         task, secret, context=ExecutionContext(assigned_state(root, task, secret)), tool_caller=RecordingToolCaller())
@@ -946,6 +957,6 @@ async def test_review_question_keeps_its_feedback_versions_after_user_reply(revi
     assert replacement.id != job.id and store.reviews.for_job(replacement).feedback == feedback
     continued = await subject.prepare(replacement)
     assert continued.purpose == task.purpose
-    assert continued.resume_session_id == task.resume_session_id
+    assert continued.attempt_id == task.attempt_id
     assert continued.task_content.endswith("# Current request\nUse five")
     assert "# Original task" not in continued.task_content

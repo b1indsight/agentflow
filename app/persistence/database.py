@@ -205,6 +205,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
             or not {("jobs", "budget"), ("jobs", "failure_consumed")} <= columns
             or "ux_jobs_ask_request" not in relations):
         raise ValueError("expected migrated Ask schema; run scripts.migrate_ask offline before startup")
+    if ("attempts", "codex_session_id") in columns or ("jobs", "observed_session_id") in columns:
+        raise ValueError("run scripts.migrate_attempt_sessions offline before startup")
     sync_table = "reconcile_checks" if upgrade_sync else "github_sync_state"
     sync_fields = {"flow_id", "source", "next_at", "last_success_at", "cursor",
                    "failures", "last_error", "scan_incomplete", "hint_version"}

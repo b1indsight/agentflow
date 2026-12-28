@@ -111,7 +111,7 @@ def agent_guidance(branch: str, *, remote: str = "origin") -> str:
     )
 
 
-def build_coding_prompt(task: CodingTask) -> str:
+def build_coding_prompt(task: CodingTask, *, resuming: bool = False) -> str:
     """Assemble turn-specific instructions ahead of the verbatim request."""
     if task.pr_number is not None:
         rules = ("Answer only. Do not modify code, commit or push." if task.purpose == "answer" else
@@ -123,7 +123,7 @@ def build_coding_prompt(task: CodingTask) -> str:
             "To pause return finish with message and notify (null inherits, [] suppresses) and input_request=null. "
             "Otherwise return finish=null. Return the requested JSON schema.",
         )
-    elif task.resume_session_id:
+    elif resuming:
         prompt = build_resume_prompt(task.task_content, task.branch)
     else:
         prompt = build_initial_prompt(task.task_content, agent_guidance(task.branch, remote=task.remote))

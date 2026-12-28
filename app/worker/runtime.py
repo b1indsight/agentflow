@@ -12,13 +12,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import IO, cast
 
-from pydantic import JsonValue
+from pydantic import JsonValue, ValidationError
 
 from app.communication.dispatch import SessionCallbacks
 from app.communication.gateway import Gateway
 from app.communication.session import Session, Transport
 from app.contracts.catalog import CatalogModel
-from app.contracts.conversation import HistoryPage, HistoryQuery
+from app.contracts.conversation import ConversationFailure, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.protocol.common import StopArguments
 from app.contracts.protocol.execution import (
@@ -47,10 +47,12 @@ from app.worker.execution.ask import AskRunner
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.health import HealthFile
+from app.worker.native_history import HistoryQuery as NativeHistoryQuery
 from app.worker.permissions import FULL_ACCESS
 from app.worker.state.database import WORKER_ID, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.state.record import ExecutionRecord
+from app.worker.state.sessions import attempt_session
 from app.worker.transfer import WorkerFileService
 from app.worker.transport.business import WorkerBusinessCallbacks
 from app.worker.transport.client import (
@@ -478,18 +480,26 @@ class WorkerRuntime:
     async def read_history(self, query: HistoryQuery) -> HistoryPage:
         """Supply the shared history reader with the current credentials and file operations."""
         if not self.settings.execute:
-            return HistoryPage(session_id=query.session_id, status="unsupported")
+            return HistoryPage(attempt_id=query.attempt_id, status="unsupported")
+        # Codex records are independently readable by Attempt, including imported history.
+        sid = await asyncio.to_thread(attempt_session, self.settings.worker_root, query.attempt_id)
+        try:
+            native = NativeHistoryQuery(session_id=sid, **query.model_dump())
+        except ValidationError:
+            raise ConversationFailure("history_unreadable") from None
         deadline = asyncio.get_running_loop().time() + HISTORY_TIMEOUT
 
         async def register(path: Path | str, owner: str) -> str:
             if isinstance(path, Path) and await asyncio.to_thread(self.files.requires_session, path):
-                return await self.register_file(path, owner, session_id=query.session_id)
+                return await self.register_file(path, owner, session_id=sid)
             return await self.register_file(path, owner)
 
-        return await read_history(
-            query, self._agents, deadline=deadline, register=register, publish=self.publish_files,
+        page = await read_history(
+            native, self._agents, deadline=deadline, register=register, publish=self.publish_files,
             push_tokens={token for execution in self.executions.values() for token in execution.state.push_tokens},
         )
+
+        return page.for_attempt(native)
 
     async def archive_session(self, session_id: str) -> bool:
         return await AmpCodingAgent.archive_thread(session_id)

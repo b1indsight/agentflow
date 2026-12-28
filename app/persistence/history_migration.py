@@ -31,12 +31,7 @@ class HistoryMigration(Repository):
         source = f"worker:{attempt_id}"
         with self._db.transaction() as tx:
             tx.one("SELECT flow_id FROM console_flows WHERE flow_id=%s FOR UPDATE", (flow_id,))
-            legacy = tx.scalar(
-                "SELECT %s || ':' || (metadata->>'session_generation') || ':' || (metadata->>'session_id')"
-                " FROM console_activity WHERE flow_id=%s AND attempt_id=%s AND source='worker'"
-                " ORDER BY version DESC LIMIT 1", (source, flow_id, attempt_id),
-            )
-            previous = worker_progress(tx, flow_id, attempt_id, legacy)
+            previous = worker_progress(tx, flow_id, attempt_id)
             checkpoint = previous["cursor"] if previous else None
             writer = HistoryWriter(root, flow_id, attempt_id, checkpoint)
             version = 0
@@ -49,7 +44,7 @@ class HistoryMigration(Repository):
                     version = row["version"]
                     meta = row["metadata"]
                     local_id = str(meta.get("record_id") or f"legacy:{version}").removeprefix(
-                        f"{meta.get('session_id')}:"
+                        f"{attempt_id}:"
                     )
                     # Earlier databases may have only the tool preview. Preserve it as truncated.
                     record = HistoryItem.model_validate({

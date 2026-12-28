@@ -99,7 +99,7 @@ class WorkerExecution:
         self._dispatch_live = dispatch_live
         self._run: _ActiveRun | None = None
         self._tool_calls: deque[PendingToolCall] = deque()
-        self.context = ExecutionContext(state, on_change)
+        self.context = ExecutionContext(state)
         self._stop: tuple[StopArguments, asyncio.Task[ExecutionStopped | None]] | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
 
@@ -146,7 +146,7 @@ class WorkerExecution:
             record = self.state.record_received(assignment, record)
         except PendingStopError as error:
             raise WorkerProtocolError("received a second assignment while busy") from error
-        self.context = ExecutionContext(self.state, self._on_change)
+        self.context = ExecutionContext(self.state)
         return record
 
     def start(self) -> None:

@@ -1,4 +1,4 @@
-"""Session archive jobs addressed to a worker, independent of a live Flow or workspace."""
+"""Attempt archive jobs addressed to a worker, independent of a live Flow or workspace."""
 
 from collections.abc import Iterable
 
@@ -8,17 +8,17 @@ from app.domain.models import Job
 from app.persistence.database import Repository
 
 
-class SessionArchiveStore(Repository):
+class AttemptArchiveStore(Repository):
     def enqueue(
-        self, worker_id: str | None, flow_id: int, attempt_id: int, session_id: str | None,
+        self, worker_id: str | None, flow_id: int, attempt_id: int,
     ) -> None:
         if worker_id is None:
             return
         now = self._db.now()
-        payload = {"flow_id": flow_id, "attempt_id": attempt_id, "session_id": session_id}
+        payload = {"flow_id": flow_id, "attempt_id": attempt_id}
         self._db.exec(
             "INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)"
-            " VALUES('session_archive','queued',%s,%s,%s,%s) ON CONFLICT DO NOTHING",
+            " VALUES('attempt_archive','queued',%s,%s,%s,%s) ON CONFLICT DO NOTHING",
             (worker_id, Jsonb(payload), now, now),
         )
 
@@ -26,14 +26,14 @@ class SessionArchiveStore(Repository):
         """Return unfinished idempotent calls to the queue under the worker lifecycle lock."""
         self._db.exec(
             "UPDATE jobs SET state='queued',assigned_worker_id=NULL,assignment_token=NULL,"
-            " dispatch_authorized_at=NULL,updated_at=%s WHERE kind='session_archive' AND state='running'"
+            " dispatch_authorized_at=NULL,updated_at=%s WHERE kind='attempt_archive' AND state='running'"
             " AND (%s::text IS NULL OR target_worker_id=%s)", (self._db.now(), worker_id, worker_id),
         )
 
     def pending(self, worker_id: str, *, occupied: Iterable[int | None] = (), limit: int = 32) -> list[Job]:
         """Read the oldest queued work eligible for a free Flow head (0 denotes legacy unbound jobs)."""
         return self._db.all(
-            "SELECT * FROM jobs WHERE kind='session_archive' AND target_worker_id=%s"
+            "SELECT * FROM jobs WHERE kind='attempt_archive' AND target_worker_id=%s"
             " AND state='queued' AND COALESCE((payload->>'flow_id')::bigint,0)<>ALL(%s::bigint[])"
             " ORDER BY id LIMIT %s", (worker_id, [flow or 0 for flow in occupied], limit), model=Job,
         )

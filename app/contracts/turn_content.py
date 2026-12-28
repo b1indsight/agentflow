@@ -8,7 +8,7 @@ from app.domain.review_models import ReviewFeedback
 
 _PUBLIC_STAGES = {
     "baseline", "binding", "bootstrap", "branch", "commit", "delivery", "discovery",
-    "execution", "push", "result", "session", "workspace",
+    "execution", "push", "result", "workspace",
 }
 # Only fixed Worker diagnostics (or the strictly numeric timeout) belong in chat or retry prompts.
 _PUBLIC_DETAILS = {
@@ -17,7 +17,7 @@ _PUBLIC_DETAILS = {
     "finish conflicts with open_pr",
     "unregistered workspace unexpectedly exists", "repository has uncommitted changes",
     "coding workspace changed",
-    "original coding session is unavailable", "invalid coding output", "Amp execution output exceeded byte limit",
+    "original Attempt is unavailable", "invalid coding output", "Amp execution output exceeded byte limit",
     "Codex execution output exceeded byte limit", "Agy execution output exceeded byte limit",
 }
 

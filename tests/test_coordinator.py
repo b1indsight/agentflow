@@ -276,7 +276,6 @@ async def test_initial_job_crosses_worker_boundary_and_opens_pr(store, prepared_
     assert await apply_result(subject, job, result) is JobState.DONE
     assert await apply_result(subject, job, result) is JobState.DONE
     assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
-    assert store.attempts.get_current_attempt(store.flows.get_flow(flow.id)).codex_session_id == result.session_id
     delivery = store.attempts.get_delivery(flow.id)
     assert delivery.state is DeliveryState.OPEN and delivery.pr_number == 17
     if flow.issue_number is None:
@@ -503,7 +502,7 @@ async def test_initial_failure_after_open_pr_request_has_no_github_pr_side_effec
     # An agent can call the tool and then fail; its prepared receipt must not open a PR.
     flow, subject, github, request, _ = prepared_initial
     job = store.jobs.get_job(request.arguments.job_id)
-    result = execution.CodingResult(session_id="session-1", last_message="failed", exit_code=1)
+    result = execution.CodingResult(last_message="failed", exit_code=1)
     assert await apply_result(subject, job, result) is JobState.FAILED
     assert github.opened == []
     assert store.attempts.get_delivery(flow.id).state is DeliveryState.OPENING
@@ -535,7 +534,6 @@ async def test_initial_failure_keeps_diagnostics_local(store, prepared_initial, 
         delivery.pr_number, delivery.state = pr_number, DeliveryState.OPEN
         store.attempts.update_delivery(delivery)
     result = execution.CodingResult(
-        session_id=None if stage == "workspace" else "session-1",
         last_message="ignored raw message", exit_code=65, failure_stage=stage, failure_detail=detail,
     )
     assert await apply_result(subject, job, result) is JobState.FAILED
