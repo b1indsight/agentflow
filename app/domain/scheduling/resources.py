@@ -58,6 +58,9 @@ class ResourceSnapshot(ResourceModel):
 
 
 class HardConstraints(ResourceModel):
+    # Require explicit "any" in model output while accepting omitted fields on input.
+    model_config = ConfigDict(json_schema_serialization_defaults_required=True)
+
     os: Literal["any", "linux", "macos", "windows"] = "any"
     arch: Literal["any", "x86_64", "arm64"] = "any"
     gpu_backend: Literal["any", "required", "cuda", "rocm", "metal"] = "any"

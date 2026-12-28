@@ -115,10 +115,12 @@ async def test_wire_assessment_before_workspace_binding(store, remote_flow, monk
         '{"tier":"small","hard_constraints":{},"evidence":[]}' if valid else '{"tier":"invalid"}'
     )
     release = asyncio.Event()
+    schemas = []
 
-    async def paused(*args, **kwargs):
+    async def paused(task, **kwargs):
+        schemas.append(task.output_schema)
         await release.wait()
-        return await model.ask(*args, **kwargs)
+        return await model.ask(task, **kwargs)
 
     stub_standalone_ask(monkeypatch, worker, paused)
     placement = PlacementService(server.database, github, server.settings)
@@ -160,6 +162,11 @@ async def test_wire_assessment_before_workspace_binding(store, remote_flow, monk
             await wait_until(lambda: store.flows.get_flow_execution(flow.id) is not None)
             scanning.cancel()
             watching.cancel()
+        # Codex requires every declared property, including nested fields with defaults.
+        (schema,) = schemas
+        for obj in (schema, schema["$defs"]["HardConstraints"]):
+            assert set(obj.get("required", [])) == set(obj["properties"])
+            assert obj["additionalProperties"] is False
         assert store.database.scalar("SELECT payload #>> '{placement,demand,tier}' FROM jobs WHERE kind='initial'") == (
             "small" if valid else "medium"
         )
