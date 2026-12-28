@@ -17,7 +17,7 @@ from app.contracts.turn import TurnContext
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history
 from app.controler.workers.flow.service import FlowToolRejected
-from app.domain.models import JobState
+from app.domain.models import FlowPriority, JobState
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.worker.workspace.vcs_cmd import vcs_stdout
@@ -230,6 +230,7 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
 async def test_concurrent_forks_belong_to_callers_and_preserve_direct_children(store, service, prepared_initial):
     a, subject, _, request, _ = prepared_initial
     b = service.create_flow(a.repo, None, a.installation_id, task_content="second caller", base_branch="release")
+    store.flows.set_initial_priority(b.id, FlowPriority.DEPLOY)
     store.attempts.bind_delivery(b.required_attempt_id, "feat/second-caller", base_branch=b.base_branch)
     register_worker(store, "worker-b", repo=b.repo, epoch="epoch")
     job = await claim_coding(store, subject, worker="worker-b")
@@ -244,14 +245,18 @@ async def test_concurrent_forks_belong_to_callers_and_preserve_direct_children(s
             checkout = (origin.required_attempt_id, store.flows.get_flow_execution(origin.id), origin.base_branch)
         return subject.tools.create_flow(call, worker_id=worker, connection_epoch="epoch", fork=checkout)
 
-    direct, from_b, from_a = await asyncio.gather(
+    direct, from_b, from_a, delegated_by_b = await asyncio.gather(
         asyncio.to_thread(create, "worker-a", request.arguments.job_id),
         asyncio.to_thread(create, "worker-a", request.arguments.job_id, b),
         asyncio.to_thread(create, "worker-b", job.id, a),
+        asyncio.to_thread(create, "worker-b", job.id),
     )
     console = ConsoleStore(store.database)
     assert sorted(console.detail(a.id).child_flow_ids) == sorted([direct, from_b])
-    assert console.detail(b.id).child_flow_ids == [from_a]
+    assert sorted(console.detail(b.id).child_flow_ids) == sorted([from_a, delegated_by_b])
+    # A fork can use another Flow's checkout. Only its caller lends priority.
+    assert console.detail(from_a).priority == console.detail(delegated_by_b).priority == FlowPriority.DEPLOY
+    assert console.detail(from_b).priority == console.detail(direct).priority == FlowPriority.FEAT
     # B delegates to A's child while its initial job is queued. An owner follows up before dispatch.
     command = SendCodingCommand(flow_id=direct, instruction='{"source":"flow:999"}',
                                 notify=[f"flow:{b.id}", "user:alice"])
@@ -281,6 +286,15 @@ async def test_concurrent_forks_belong_to_callers_and_preserve_direct_children(s
         initial, = store.jobs.list_jobs(child)
         assert initial.payload["workspace_init"]["base_branch"] == origin.base_branch
         assert initial.payload["turn"]["source"] == f"flow:{b.id if origin is a else a.id}"
+
+    # A grandchild keeps B's class even when fork history comes from A.
+    register_worker(store, "worker-c", repo=b.repo, epoch="epoch")
+    child_job = await claim_coding(store, subject, worker="worker-c")
+    assert child_job.flow_id in (delegated_by_b, from_a)
+    assert store.assignments.start_assignment(child_job.id, child_job.attempt_id, "worker-c", "token", "epoch")
+    subject.mark_started(child_job, "worker-c")
+    grandchild = create("worker-c", child_job.id, a)
+    assert console.detail(grandchild).priority == FlowPriority.DEPLOY
 
 
 def conversation():

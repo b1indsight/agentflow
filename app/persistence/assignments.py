@@ -29,6 +29,7 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
     CodingBackend,
     Flow,
+    FlowPriority,
     Job,
     JobKind,
     JobState,
@@ -118,11 +119,13 @@ _EXECUTION_USED = """(
       AND active.current_job_id IS NOT NULL
 )"""
 
-# Fleets without resource reports or a JSON-capable provider can claim immediately.
-_NEEDS_ASSESSMENT = """
+_HAS_RESOURCES = """EXISTS (SELECT FROM workers WHERE repository IS NULL AND execute
+            AND resources IS NOT NULL AND status IN ('online','busy'))"""
+
+# Unclassified roots still need a decision on fleets without resource reports.
+_NEEDS_ASSESSMENT = f"""
 j.kind='initial' AND j.payload->'placement'->'demand' IS NULL AND (j.payload->'placement' IS NOT NULL OR (
-    EXISTS (SELECT FROM workers WHERE repository IS NULL AND execute
-            AND resources IS NOT NULL AND status IN ('online','busy'))
+    (f.priority IS NULL OR {_HAS_RESOURCES})
     AND EXISTS (SELECT FROM workers WHERE repository IS NULL AND NOT draining
             AND status IN ('online','busy') AND inference->'formats' ? 'json')
 ))
@@ -228,7 +231,6 @@ class JobCandidate:
     id: int
     flow_id: int | None
     workspace: str | None
-    bound_flow: int | None
 
 
 class AssignmentStore(Repository):
@@ -276,31 +278,42 @@ class AssignmentStore(Repository):
         return self._db.one(
             "UPDATE jobs SET state='failed',last_error='Placement reassessment requested',updated_at=%s"
             " WHERE flow_id=%s AND attempt_id=%s AND kind='initial' AND state='queued'"
-            " AND payload->'placement'->'demand' IS NOT NULL AND attempt=0"
+            " AND payload->'placement'->>'demand' IS NOT NULL AND attempt=0"
             " AND NOT EXISTS (SELECT FROM flow_executions b WHERE b.flow_id=jobs.flow_id"
             " AND b.released_at IS NULL) RETURNING *",
             (self._db.now(), flow.id, flow.required_attempt_id), model=Job,
         )
 
-    def freeze_assessment(self, initial: Job, content: str) -> bool:
-        return self._db.exec(
-            "UPDATE jobs SET payload=COALESCE(payload,'{}'::jsonb) || %s,"
+    def freeze_assessment(self, initial: Job, content: str) -> Job | None:
+        """Freeze both the input and the scope of this Ask across fleet changes and restarts."""
+        return self._db.one(
+            "UPDATE jobs SET payload=COALESCE(payload,'{}'::jsonb) || jsonb_build_object('placement',"
+            f" jsonb_build_object('content',%s::text,'priority_only',NOT {_HAS_RESOURCES})),"
             " prepare_failures=0,prepare_first_failed_at=NULL,"
             " prepare_next_at=NULL,prepare_last_error=NULL,last_error=NULL"
             " WHERE id=%s AND prepare_failures=%s AND state='queued' AND kind='initial'"
-            " AND payload->'placement' IS NULL AND " + _ASSIGNMENT_FLOW,
-            (Jsonb({"placement": {"content": content}}), initial.id, initial.prepare_failures),
-        ) == 1
+            " AND payload->'placement' IS NULL AND " + _ASSIGNMENT_FLOW + " RETURNING *",
+            (content, initial.id, initial.prepare_failures), model=Job,
+        )
 
-    def finish_assessment(self, job_id: int, demand: SchedulingDemand, *, degraded: bool) -> None:
+    def finish_assessment(
+        self, initial: Job, demand: SchedulingDemand | None, *, priority: FlowPriority, degraded: bool,
+    ) -> None:
+        """Commit classification and demand together only for a still-current INITIAL."""
         with self._db.transaction() as tx:
+            flow = tx.lock_workflow(initial.required_flow_id)
+            if flow is None or flow.current_attempt_id != initial.attempt_id:
+                return
+            # JSON null marks a completed priority-only assessment, distinct from a missing key.
+            result = {"demand": demand.model_dump() if demand else None, "degraded": degraded}
             changed = tx.exec(
                 "UPDATE jobs SET payload=jsonb_set(payload,'{placement}',(payload->'placement') || %s)"
                 " WHERE id=%s AND state='queued' AND kind='initial' AND payload->'placement'->'demand' IS NULL"
                 " AND payload->'placement'->>'content' IS NOT NULL AND " + _ASSIGNMENT_FLOW,
-                (Jsonb({"demand": demand.model_dump(), "degraded": degraded}), job_id),
+                (Jsonb(result), initial.id),
             )
             if changed:
+                FlowStore(tx).set_initial_priority(flow.id, priority)
                 # INITIAL is already queued, so the normal enqueue trigger will not fire.
                 tx.exec("SELECT pg_notify('dispatch_' || md5(current_schema()), '')")
 
@@ -397,9 +410,9 @@ class AssignmentStore(Repository):
         ) if allow_default else []
         available = any(w.worker_id == worker_id and w.connection_epoch == epoch for w in workers)
         rows = self._db.all(
-            "SELECT q.id,q.flow_id,q.workspace,q.bound_flow FROM ("
-            " SELECT id,flow_id,workspace,bound_flow FROM (" + _CODING_SQL + ") slots WHERE %s"
-            " UNION ALL SELECT id,flow_id,NULL,NULL FROM jobs WHERE %s AND state='queued'"
+            "SELECT q.id,q.flow_id,q.workspace FROM ("
+            " SELECT id,flow_id,workspace FROM (" + _CODING_SQL + ") slots WHERE %s"
+            " UNION ALL SELECT id,flow_id,NULL FROM jobs WHERE %s AND state='queued'"
             f" AND budget IS NOT NULL AND {WRITABLE_JOB_SQL}"
             ") q JOIN jobs j ON j.id=q.id ORDER BY j.created_at,q.id,q.workspace",
             (worker_id, epoch, now, execute, available), row_factory=class_row(JobCandidate),
@@ -418,7 +431,7 @@ class AssignmentStore(Repository):
             )
             if flow is None:
                 return None
-        job = self._db.lock_job(candidate.id)
+        job = self._db.lock_job(candidate.id, skip_locked=candidate.workspace is not None)
         if (job is None or job.state is not JobState.QUEUED or job.flow_id != candidate.flow_id
                 or job.uses_workspace != (candidate.workspace is not None)):
             return None
@@ -456,6 +469,14 @@ class AssignmentStore(Repository):
             )
         return True
 
+    def record_misses(self, job_ids: list[int]) -> None:
+        """Age each locked, eligible workspace runner-up once in the claim transaction."""
+        if job_ids:
+            self._db.exec(
+                "UPDATE jobs SET scheduling_misses=scheduling_misses+1 WHERE id=ANY(%s) AND state='queued'",
+                (job_ids,),
+            )
+
     def claim_job(
         self,
         job: Job,
@@ -473,7 +494,7 @@ class AssignmentStore(Repository):
         now = self._db.now()
         budget = job.budget
         assigned = self._db.one(
-            "UPDATE jobs SET state='running',assigned_worker_id=%s,assignment_token=%s,"
+            "UPDATE jobs SET state='running',scheduling_misses=0,assigned_worker_id=%s,assignment_token=%s,"
             " workspace=%s,generation=%s,"
             " started_at=NULL,observed_session_id=NULL,dispatch_authorized_at=NULL,last_error=NULL,attempt=attempt+1,"
             " heartbeat_at=%s,lease_expires_at=%s,recovery_deadline=NULL,result_payload=NULL,"
@@ -494,8 +515,12 @@ class AssignmentStore(Repository):
         if claimed != 1:
             raise ValueError("assignment lost its locked workspace generation")
         if job.uses_workspace:
-            WaitStore(self._db).resume(required(flow).required_attempt_id)
-            FlowStore(self._db).transition(required(flow), FlowEvent.JOB_CLAIMED, now=now)
+            owner = required(flow)
+            WaitStore(self._db).resume(owner.required_attempt_id)
+            flows = FlowStore(self._db)
+            if owner.priority is None:
+                flows.set_initial_priority(owner.id, FlowPriority.FEAT)
+            flows.transition(owner, FlowEvent.JOB_CLAIMED, now=now)
         return required(assigned)
 
     def _workspace_job(self, job_id: int) -> Job | None:

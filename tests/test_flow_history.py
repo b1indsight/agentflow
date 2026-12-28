@@ -9,7 +9,6 @@ import httpx
 import pytest
 
 from app.contracts.conversation import ConversationFailure
-from app.controler.workflow.service import ControlService
 from app.domain.models import JobState
 from app.worker.agents.codex import CodexAgent
 from app.worker.runtime import WorkerRuntime
@@ -17,7 +16,7 @@ from tests.async_helpers import managed_tasks
 from tests.fakes import queue_pair
 from tests.flow_fixtures import publish_history_page
 from tests.test_conversation_history import SESSION, import_attempt, message, response_item, rollout
-from tests.test_remote_e2e import remote_connection
+from tests.test_remote_e2e import create_remote_flow, remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_workspace_dispatch import wait_until
 from tests.worker_fixtures import call_mcp, run_worker, serve_socket, worker_settings
@@ -92,7 +91,7 @@ assert not sys.stdin.read()
             caller.initialize()
             monkeypatch.setattr(caller._agents["codex"], "start", run)
             await stack.enter_async_context(remote_connection(server, caller))
-        other = ControlService(database=store.database).create_flow("owner/repo", 9, 42, base_branch="trunk")
+        other = create_remote_flow(store, 9)
         context = await asyncio.wait_for(contexts.get(), 10)
         assert (store.flows.get_flow_execution(other.id).worker_id != worker.worker_id) == separate
         client = await stack.enter_async_context(httpx.AsyncClient(trust_env=False))

@@ -4,8 +4,15 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import datetime
 
+from app.domain.models import FlowPriority
 from app.domain.scheduling.models import Scheduling, SchedulingSnapshot, WorkerCapacity
 from app.domain.scheduling.resources import DEFAULT_DEMAND, reservation_total, resource_fit
+
+
+def workspace_rank(priority: FlowPriority | None, misses: int) -> tuple[int, int]:
+    """Lower ranks win. Stable ordering preserves FIFO when both terms tie."""
+    base = list(FlowPriority).index(priority or FlowPriority.FEAT)
+    return max(0, base - misses // 3), -misses
 
 
 def select_slot[T, R: tuple](offers: Iterable[tuple[T, R | None]]) -> T | None:

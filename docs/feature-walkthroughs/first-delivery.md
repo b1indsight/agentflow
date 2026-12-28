@@ -16,6 +16,12 @@
 
 在同一台 Worker 分配两个不同目录，同时运行 Amp 和 Codex。分别核对两条 Flow 的模型、工作目录和最终会话 ID。Codex 首次报告的会话只应出现在对应 Job，查看另一条 Flow 时不应看到该会话或用量。完成后检查本地执行表，每次调用只追加一条明细。见[并发隔离测试](../../tests/test_workspace_inventory.py)和[存储演练](recovery.md#核对本地升级与结果确认)。
 
+## 验证优先级和等待提级
+
+让一台 Worker 只保留一个执行名额，按[示例](../plan/flow-priority-scheduling-and-aging.md#验收示例)先提交供应商调研，再提交生产部署。等推理完成，检查控制台详情接口的 `priority` 分别为 `research` 和 `deploy`。调研指非代码调研。排查登录回归归 `fix`，单独梳理现有代码归 `refactor`，为新功能调查代码跟随 `feat`。
+
+两项都能在该机执行时，先领部署。每次完成部署、释放绑定，再加入新的部署。调研连续落选 15 次后，第 16 次应先于新部署获选。详情仍显示基础值 `research`。只与文档竞争时，连续落选 3 次即可追平，下一次先领调研。见[持续竞争测试](../../tests/test_resource_placement.py)和[并发领取及回滚测试](../../tests/test_workspace_claims.py)。
+
 ## 确认全局剩余名额
 
 在控制端运行 `agentflow flow quota`。若显示 `unarchived=19 limit=20`，所有用户、Agent、仓库和 Worker 合计还能创建或重开一个任务。等待依赖、排队、运行、等待输入、评审、阻塞和收尾都占名额。管理员可用 `agentflow flow quota --limit 30` 设置正整数上限。降低上限不会中断已有任务。

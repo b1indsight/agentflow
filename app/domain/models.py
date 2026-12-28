@@ -135,6 +135,17 @@ class CodingModelSettings(BaseModel):
         return self.models.get("codex" if backend == "codex-app-server" else backend)
 
 
+class FlowPriority(StrEnum):
+    """Base scheduling classes, ordered from highest to lowest priority."""
+
+    DEPLOY = "deploy"
+    FIX = "fix"
+    FEAT = "feat"
+    REFACTOR = "refactor"
+    DOCS = "docs"
+    RESEARCH = "research"
+
+
 class Flow(BaseModel):
     """Stable task lifecycle with either live Issue input or persisted direct content."""
 
@@ -148,6 +159,7 @@ class Flow(BaseModel):
     task_content: str | None = None
     title: str | None = None
     title_job_id: int | None = None
+    priority: FlowPriority | None = None
     history_only: bool = False
     state: FlowState
     installation_id: int | None = None
@@ -235,6 +247,7 @@ class Job(BaseModel):
     state: JobState
     budget: ExecutionBudget | None = None
     failure_consumed: bool = False
+    scheduling_misses: int = Field(default=0, ge=0)
     attempt: int = 0
     heartbeat_at: datetime | None = None
     target_worker_id: str | None = None

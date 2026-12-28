@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- 控制端在首次分配前推断 Flow 优先级，子任务继承父级基础值。工作区名额优先分给部署、修复等任务。可执行任务每落选 3 次临时升一级，获选后清零。[调度演练](docs/feature-walkthroughs/first-delivery.md#验证优先级和等待提级)
+
 - 网页、MCP 和 Fork 共用控制面历史查询服务。MCP 和 Fork 只读已提交的 JSONL 快照，归档未就绪时立即报告 `history_unavailable`。同步任务仅由后台循环领取。MCP 和 Fork 在同一快照内复用一次查询得到的索引，超过 32,000 条时返回 `history_limit`。
 
 - Worker 消息和工具正文改由每个 Attempt 的 JSONL 文件提供，`console_activity` 只保存这些活动的元数据和索引。启动时独立迁移旧正文，备份和恢复时需同时保留 PostgreSQL 和历史目录。

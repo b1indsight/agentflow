@@ -24,7 +24,7 @@ from app.controler.workflow.ask import AskJobs, JobPending
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.preparation import ExecutionInputs
 from app.domain import ask
-from app.domain.models import CodingExecutionResult, JobKind, JobState
+from app.domain.models import CodingExecutionResult, FlowPriority, JobKind, JobState
 from app.github import Batch, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
 from app.persistence.console import ConsoleStore
@@ -587,6 +587,7 @@ async def test_completed_standalone_ask_heartbeat_skips_renewal_but_dispatches_p
 ):
     # A queued heartbeat can follow its result, even after another slot starts work.
     flow = store.flows.create_flow("owner/repo", 8, 42)
+    store.flows.set_initial_priority(flow.id, FlowPriority.FEAT)
     from tests.github import RecordingGitHub
 
     github = RecordingGitHub()

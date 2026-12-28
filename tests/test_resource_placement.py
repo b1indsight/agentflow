@@ -17,7 +17,7 @@ from app.domain.ask import (
     StandaloneAskInput,
     StandaloneAskOutput,
 )
-from app.domain.models import JobState
+from app.domain.models import FlowPriority, JobState
 from app.domain.scheduling.policy import evaluate
 from app.domain.scheduling.resources import (
     GPU,
@@ -31,10 +31,47 @@ from tests.github import RecordingGitHub
 from tests.test_coordinator import apply_result, coordinator, finish_naming_and_claim
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414 -- fixture re-export
-from tests.test_workspace_claims import connect, provision
+from tests.test_workspace_claims import connect, finish, provision
 from tests.test_workspace_dispatch import wait_until
 from tests.worker_fixtures import StubStandaloneAsk, stub_standalone_ask
 from tests.workspace_fixtures import report_settled
+
+
+@pytest.mark.parametrize(("competitor", "losses"), [("docs", 3), ("deploy", 15)])
+async def test_inferred_priority_ages_only_on_successful_workspace_claims(
+    store, service, monkeypatch, competitor, losses,
+):
+    connect(store, "a", execution_limit=1)
+    provision(store, "a")
+    provision(store, "a", 1)
+    store.workers.worker_ready("a", "epoch", InferenceCapability(adapter_version="mock"))
+    placement = PlacementService(store.database, RecordingGitHub(), ServerSettings(database_url="test"))
+    study = service.create_flow("owner/repo", None, 42, task_content="Compare vendors")
+    initial = store.jobs.latest_initial(study.required_attempt_id)
+
+    async def infer(self, task):
+        # No resource reports. A classification alone must not introduce resource constraints.
+        assert set(task.output_schema["properties"]) == {"priority"}
+        priority = "research" if task.messages[-1].content == study.task_content else competitor
+        return await StubStandaloneAsk('{"priority":"' + priority + '"}').ask(task)
+
+    monkeypatch.setattr(AskJobs, "ask", infer)
+    assert JobSchedulingService(store.database).assign_job("a", "early", "epoch") is None
+    for index in range(losses + 1):
+        other = service.create_flow("owner/repo", None, 42, task_content=competitor)
+        await placement.scan()
+        # A fresh scheduler must recover the count from the original queued job.
+        scheduler = JobSchedulingService(store.database)
+        winner = scheduler.assign_job("a", f"claim-{index}", "epoch")
+        if index == losses:
+            assert winner.id == initial.id and winner.scheduling_misses == 0
+            assert store.flows.get_flow(study.id).priority == "research"
+            break
+        assert winner.flow_id == other.id
+        assert scheduler.assign_job("a", "full", "epoch") is None
+        assert store.jobs.get_job(initial.id).scheduling_misses == index + 1
+        finish(store, winner)
+        assert store.flows.release_flow_execution(other.id)
 
 
 def machine(vram, cores=8, os="linux"):
@@ -76,6 +113,17 @@ async def test_first_start_waits_for_inference_and_matching_device(
     monkeypatch.setattr(AskJobs, "ask", infer)
     await placement.scan()
     assert claim("a", "wrong-platform", "epoch") is None
+    # Winning another job on macOS must not age a Linux-only job in the same repository.
+    other = service.create_flow("owner/repo", None, 42, task_content="macOS")
+    mac_job = store.jobs.latest_initial(other.required_attempt_id)
+    assert store.assignments.freeze_assessment(mac_job, "macOS")
+    demand = SchedulingDemand.model_validate(
+        {"tier": "small", "evidence": ["macOS"], "hard_constraints": {"os": "macos"}}
+    )
+    store.assignments.finish_assessment(mac_job, demand, priority=FlowPriority.DOCS, degraded=False)
+    assert claim("a", "mac", "epoch").id == mac_job.id
+    assert store.jobs.latest_initial(flow.required_attempt_id).scheduling_misses == 0
+    assert store.flows.get_flow(flow.id).priority == FlowPriority.FEAT
     assert claim("c", "lower-score", "epoch") is None
     if recover:
         now = store.database.now()
@@ -107,12 +155,13 @@ def test_available_capacity_beats_poll_order(store, service, first):
     assert JobSchedulingService(store.database).assign_job(second, "token", "epoch").flow_id == flow.id
 
 
+@pytest.mark.parametrize("remote_flow", [None], indirect=True)
 @pytest.mark.parametrize("valid", [True, False])
 async def test_wire_assessment_before_workspace_binding(store, remote_flow, monkeypatch, valid):
     flow, server, github, worker, _ = remote_flow
     monkeypatch.setattr("app.worker.transport.workspace.sample", lambda root: machine(12))
     model = StubStandaloneAsk(
-        '{"tier":"small","hard_constraints":{},"evidence":[]}' if valid else '{"tier":"invalid"}'
+        '{"priority":"fix","tier":"small","hard_constraints":{},"evidence":[]}' if valid else '{"tier":"invalid"}'
     )
     release = asyncio.Event()
 
@@ -160,6 +209,7 @@ async def test_wire_assessment_before_workspace_binding(store, remote_flow, monk
             await wait_until(lambda: store.flows.get_flow_execution(flow.id) is not None)
             scanning.cancel()
             watching.cancel()
+        assert store.flows.get_flow(flow.id).priority == ("fix" if valid else "feat")
         assert store.database.scalar("SELECT payload #>> '{placement,demand,tier}' FROM jobs WHERE kind='initial'") == (
             "small" if valid else "medium"
         )
@@ -291,7 +341,7 @@ def test_placement_preserves_initial_payload_and_scores_cuda(store, service):
     demand = SchedulingDemand.model_validate(
         {"tier": "large", "evidence": ["CUDA"], "hard_constraints": {"gpu_backend": "cuda"}}
     )
-    store.assignments.finish_assessment(initial.id, demand, degraded=False)
+    store.assignments.finish_assessment(initial, demand, priority=FlowPriority.FEAT, degraded=False)
     saved = store.jobs.latest_initial(flow.required_attempt_id).payload
     assert saved["workspace_init"]["flow_id"] == flow.id
     assert saved["placement"]["content"] == "CUDA 12 GiB"
@@ -393,10 +443,11 @@ async def test_retry_unbound_flow_reassesses_once(store, service, monkeypatch):
 
     async def infer(self, task):
         calls.append(task.request_id)
+        assert ("priority" in task.output_schema["properties"]) == (len(calls) == 1)
         gpu = "cuda" if len(calls) == 1 else "any"
         return StandaloneAskOutput(
             request_id=task.request_id, request_digest=task.digest, adapter_version="mock",
-            text='{"tier":"small","evidence":["CUDA"],"hard_constraints":{"gpu_backend":"' + gpu + '"}}',
+            text='{"priority":"docs","tier":"small","evidence":["CUDA"],"hard_constraints":{"gpu_backend":"' + gpu + '"}}',
         )
 
     monkeypatch.setattr(AskJobs, "ask", infer)
@@ -407,6 +458,7 @@ async def test_retry_unbound_flow_reassesses_once(store, service, monkeypatch):
     assert not service.retry(flow)
     await placement.scan()
     assert len(set(calls)) == 2
+    assert store.flows.get_flow(flow.id).priority == "docs"
     assert JobSchedulingService(store.database).assign_job("a", "placed", "epoch").flow_id == flow.id
     assert not service.retry(flow)
 

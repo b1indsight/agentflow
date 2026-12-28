@@ -198,6 +198,18 @@ def test_worker_execution_limit_across_repositories(store: Store) -> None:
     assert required(console.detail(third).scheduling).reason == "repo_full"
 
 
+@pytest.mark.parametrize(("higher", "lower"), [
+    ("deploy", "fix"), ("fix", "feat"), ("feat", "refactor"), ("refactor", "docs"), ("docs", "research"),
+])
+def test_workspace_priority_precedes_fifo(store: Store, higher: str, lower: str) -> None:
+    connect(store, "a", execution_limit=1)
+    provision(store, "a")
+    first, second = queued(store), queued(store, 2)
+    store.flows.set_initial_priority(first.required_flow_id, models.FlowPriority(lower))
+    store.flows.set_initial_priority(second.required_flow_id, models.FlowPriority(higher))
+    assert claim(store).id == second.id
+
+
 def test_last_execution_slot_is_shared_by_bound_and_new_jobs(store: Store) -> None:
     connect(store, "a", execution_limit=1)
     provision(store, "a")
@@ -207,6 +219,11 @@ def test_last_execution_slot_is_shared_by_bound_and_new_jobs(store: Store) -> No
     revision = enqueue_job(store, first.required_flow_id, models.JobKind.CODING)
     provision(store, "a", repo="owner/other")
     other = queued(store, 2, "owner/other").required_flow_id
+    with pytest.raises(RuntimeError, match="rollback"), store.transaction() as tx:
+        assert claim(tx).id == revision.id
+        raise RuntimeError("rollback")
+    waiting, = store.jobs.list_jobs(other)
+    assert waiting.scheduling_misses == 0
     barrier = Barrier(2)
 
     def compete(token: str) -> models.Job | None:
@@ -217,6 +234,8 @@ def test_last_execution_slot_is_shared_by_bound_and_new_jobs(store: Store) -> No
         winner, = [job for job in pool.map(compete, ("one", "two")) if job is not None]
     assert winner.id == revision.id
     assert store.flows.get_flow_execution(other) is None
+    waiting, = store.jobs.list_jobs(other)
+    assert waiting.scheduling_misses == 1
     assert evaluate(store.assignments.scheduling_snapshot([other]))[other].summary.reason == "worker_full"
     connect(store, "b", execution_limit=1)
     provision(store, "b", repo="owner/other")
@@ -233,6 +252,7 @@ def test_rolled_back_claim_leaves_both_workers_eligible(store: Store) -> None:
         assert claim(tx).required_flow_id == flow_id
         raise RuntimeError("rollback")
     assert store.flows.get_flow_execution(flow_id) is None
+    assert required(store.flows.get_flow(flow_id)).priority is None
     candidates = evaluate(store.assignments.scheduling_snapshot([flow_id]))[flow_id].candidates
     assert [worker.execution_used for worker in candidates] == [0, 0]
     barrier = Barrier(2)
@@ -541,19 +561,19 @@ def test_missing_or_wrong_workspace_rejects_every_assignment_api(store: Store, c
 def test_mixed_jobs_use_creation_order_and_independent_capacity(store: Store, workspace_first: bool) -> None:
     connect(store, "a", execution_limit=1)
     provision(store, "a")
-    assert store.workers.worker_ready("a", "epoch", ask.InferenceCapability(adapter_version="test"))
+    assert store.workers.worker_ready("a", "epoch", ask.InferenceCapability(adapter_version="test", formats=frozenset({"text"})))
     if workspace_first:
         queued(store)
     store.jobs.enqueue_ask(AskTask(input=ask.StandaloneAskInput(
         messages=[ask.AskMessage(role="user", content="Summarize")],
     )))
     if not workspace_first:
-        queued(store)
+        waiting = queued(store)
     scheduler = JobSchedulingService(store.database)
-    first, second = (
-        required(scheduler.assign_job("a", token, "epoch", blocked_flows=frozenset()))
-        for token in ("one", "two")
-    )
+    first = required(scheduler.assign_job("a", "one", "epoch", blocked_flows=frozenset()))
+    if not workspace_first:
+        assert required(store.jobs.get_job(waiting.id)).scheduling_misses == 0
+    second = required(scheduler.assign_job("a", "two", "epoch", blocked_flows=frozenset()))
     assert first.id < second.id
     assert first.uses_workspace is workspace_first
     assert second.uses_workspace is not workspace_first
@@ -564,7 +584,7 @@ def test_mixed_jobs_use_creation_order_and_independent_capacity(store: Store, wo
 def test_slot_upgrade_preserves_both_claims_and_review_link(store: Store, postgresql_url: str) -> None:
     connect(store, "a")
     provision(store, "a")
-    assert store.workers.worker_ready("a", "epoch", ask.InferenceCapability(adapter_version="test"))
+    assert store.workers.worker_ready("a", "epoch", ask.InferenceCapability(adapter_version="test", formats=frozenset({"text"})))
     initial = queued(store)
     flow = required(store.flows.get_flow(initial.required_flow_id))
     batch = store.reviews.create_batch(flow, trigger="discussion", feedback=[])
@@ -615,7 +635,7 @@ def test_standalone_ask_uses_one_default_slot_with_local_preference(store: Store
     for i in range(3):
         provision(store, "a", i)
     for worker in ("a", ask.LOCAL_BUB_WORKER_ID):
-        assert store.workers.worker_ready(worker, "epoch", ask.InferenceCapability(adapter_version="test"))
+        assert store.workers.worker_ready(worker, "epoch", ask.InferenceCapability(adapter_version="test", formats=frozenset({"text"})))
     queued(store)
     claim(store)
     first = store.jobs.enqueue_ask(AskTask(input=ask.StandaloneAskInput(messages=[ask.AskMessage(role="user", content="one")])))

@@ -31,6 +31,7 @@ from app.domain.models import (
     Flow,
     FlowDelivery,
     FlowExecution,
+    FlowPriority,
     FlowState,
     Job,
 )
@@ -303,6 +304,7 @@ class FlowStore(Repository):
     def insert_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None, *, task_content: str | None,
         base_branch: str | None = None, depends_on: list[int] | None = None,
+        priority: FlowPriority | None = None,
     ) -> Flow:
         """Insert in the caller's Issue reservation; select the first Attempt before commit."""
         if self._db._bound_connection is None:
@@ -324,11 +326,15 @@ class FlowStore(Repository):
         now = self._db.now()
         return required(self._db.one(
             "INSERT INTO flows(repo, issue_number, installation_id, task_content, base_branch, state,"
-            " created_at, updated_at, depends_on) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+            " created_at, updated_at, depends_on, priority) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
             (repo, issue_number, installation_id, task_content, flow_base_branch(base_branch),
-             decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now, [str(key) for key in ids]),
+             decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now, [str(key) for key in ids], priority),
             model=Flow,
         ))
+
+    def set_initial_priority(self, flow_id: int, priority: FlowPriority) -> None:
+        """Keep inherited and previously assessed priorities across attempts."""
+        self._db.exec("UPDATE flows SET priority=%s WHERE id=%s AND priority IS NULL", (priority, flow_id))
 
     def select_attempt(self, flow: Flow, attempt: Attempt, *, turn: TurnContext | None = None) -> Flow:
         """Select the new Attempt and append its creation or reopen fact under the same lock."""

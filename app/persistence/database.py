@@ -242,7 +242,10 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         updates.append(ACTIVITY_INDEXES)
     if "ix_jobs_flow_kind" not in relations:
         updates.append(JOB_FLOW_KIND_INDEX)
-    if ("flows", "depends_on") not in columns:
+    if ("flows", "priority") not in columns:
+        updates.extend((CONSOLE_REFRESH,
+                        "SELECT console_refresh(id) FROM flows WHERE NOT history_only ORDER BY id"))
+    elif ("flows", "depends_on") not in columns:
         updates.extend((CONSOLE_REFRESH,
                         ("SELECT console_refresh(id) FROM flows WHERE NOT history_only"
                          " AND child_flow_ids IS NOT NULL ORDER BY id")))
@@ -409,11 +412,12 @@ class Database:
             except _WorkflowOwnershipChanged:
                 continue
 
-    def lock_job(self, job_id: int) -> Job | None:
+    def lock_job(self, job_id: int, *, skip_locked: bool = False) -> Job | None:
         """Lock a job after its workflow has been locked in the same transaction."""
         connection = self._tx_connection("job lock requires a workflow transaction")
         with connection.cursor(row_factory=class_row(Job)) as cursor:
-            return cursor.execute("SELECT * FROM jobs WHERE id=%s FOR UPDATE", (job_id,)).fetchone()
+            query = "SELECT * FROM jobs WHERE id=%s FOR UPDATE"
+            return cursor.execute(query + (" SKIP LOCKED" if skip_locked else ""), (job_id,)).fetchone()
 
     def lock_worker(self, worker_id: str) -> None:
         """Keep assignment writers ordered worker -> job/binding, like workflow completion."""

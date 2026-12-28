@@ -437,12 +437,27 @@ COLUMN_ADDITIONS = {
           FROM pending ORDER BY id ON CONFLICT DO NOTHING;
     """,
     ("flows", "depends_on"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS depends_on TEXT[] NOT NULL DEFAULT '{}'",
+    ("jobs", "scheduling_misses"): (
+        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS scheduling_misses BIGINT NOT NULL DEFAULT 0"
+        " CHECK (scheduling_misses >= 0)"
+    ),
     ("flows", "child_flow_id"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS child_flow_id BIGINT REFERENCES flows(id)",
     # Keep the scalar column for live upgrades. Only backfill when adding the array.
     ("flows", "child_flow_ids"): """
         ALTER TABLE flows ADD COLUMN IF NOT EXISTS child_flow_ids BIGINT[];
         UPDATE flows SET child_flow_ids=ARRAY[child_flow_id]
         WHERE child_flow_id IS NOT NULL AND child_flow_ids IS NULL;
+    """,
+    ("flows", "priority"): """
+        ALTER TABLE flows ADD COLUMN IF NOT EXISTS priority TEXT DEFAULT 'feat'
+          CHECK (priority IN ('deploy','fix','feat','refactor','docs','research'));
+        ALTER TABLE flows ALTER COLUMN priority DROP DEFAULT;
+        -- Only unstarted roots may still need classification. Existing children
+        -- keep the same baseline as their already running parent.
+        UPDATE flows SET priority=NULL WHERE state='queued' AND NOT history_only
+          AND id NOT IN (SELECT child FROM flows p, unnest(p.child_flow_ids) child WHERE child<>p.id)
+          AND NOT EXISTS (SELECT FROM jobs j WHERE j.flow_id=flows.id AND j.kind='initial'
+                          AND (j.attempt>0 OR j.payload->'placement'->'demand' IS NOT NULL));
     """,
     ("flow_input_images", "ref"): "CREATE TABLE IF NOT EXISTS flow_input_images ("
         "flow_id BIGINT NOT NULL REFERENCES flows(id) ON DELETE CASCADE, ref TEXT NOT NULL,"

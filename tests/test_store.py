@@ -121,11 +121,14 @@ def test_child_flow_ids_survive_upgrade_and_restart(store):
     sql_exec(store, "UPDATE flows SET child_flow_id=%s WHERE id=%s", (first.id, parent.id))
     sql_exec(store, "CREATE OR REPLACE FUNCTION console_refresh(identity bigint, baseline boolean DEFAULT false)"
                     " RETURNS void AS $$ BEGIN RETURN; END; $$ LANGUAGE plpgsql")
-    sql_exec(store, "ALTER TABLE flows DROP COLUMN child_flow_ids, DROP COLUMN depends_on")
+    sql_exec(store, "ALTER TABLE flows DROP COLUMN child_flow_ids, DROP COLUMN depends_on, DROP COLUMN priority")
+    sql_exec(store, "ALTER TABLE jobs DROP COLUMN scheduling_misses")
     sql_exec(store, "DROP INDEX ix_jobs_flow_kind")
     store.init_db()
     assert store.database.scalar(flow_kind_index)
-    assert [job.id for job in store.jobs.list_jobs(first.id)] == [initial.id]
+    assert [(job.id, job.scheduling_misses) for job in store.jobs.list_jobs(first.id)] == [(initial.id, 0)]
+    assert store.flows.get_flow(first.id).priority == "feat"
+    assert store.flows.get_flow(second.id).priority is None
     assert store.flows.get_flow(parent.id).depends_on == []
     assert store.flows.get_flow(parent.id).child_flow_ids == [first.id]
     assert store.flows.get_flow(first.id).child_flow_ids == [first.id]
