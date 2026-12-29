@@ -381,6 +381,14 @@ ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_kind_fields,
 
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
+    ("flows", "priority"): """
+        ALTER TABLE flows ADD COLUMN IF NOT EXISTS priority TEXT
+          CHECK (priority IN ('research','docs','refactor','feat','fix','deploy'));
+    """,
+    ("flows", "scheduling_misses"): (
+        "ALTER TABLE flows ADD COLUMN IF NOT EXISTS scheduling_misses INTEGER NOT NULL DEFAULT 0"
+        " CHECK (scheduling_misses >= 0)"
+    ),
     ("workers", "resources_at"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS resources_at TIMESTAMPTZ",
     ("workers", "resources"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS resources JSONB",
     ("attempts", "delivery_review_recipients"):

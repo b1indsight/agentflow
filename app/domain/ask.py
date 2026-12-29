@@ -191,7 +191,10 @@ class ExecutionBudget(AskModel):
 class AskError(Exception):
     """A failed Ask call without raw provider output or credentials."""
 
-    def __init__(self, failure: AskFailure, *, backend: str | None = None, settled: bool = False) -> None:
+    def __init__(
+        self, failure: AskFailure, *, backend: str | None = None, settled: bool = False, finished_at: datetime | None = None,
+    ) -> None:
         super().__init__(failure.code)
         self.failure, self.backend = failure, backend
         self.settled = settled
+        self.finished_at = finished_at

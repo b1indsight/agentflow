@@ -6,6 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.domain.models import FlowPriority
 from app.domain.scheduling.resources import ResourceSnapshot, SchedulingDemand
 
 
@@ -69,6 +70,22 @@ class WorkerObservation:
     snapshot: ResourceSnapshot
     received: datetime | None
     active: list[tuple[str | None, SchedulingDemand]]
+
+
+@dataclass(frozen=True)
+class FirstBinding:
+    """One queued Flow, in INITIAL enqueue order before aging."""
+
+    flow_id: int
+    repo: str
+    priority: FlowPriority
+    misses: int
+
+    @property
+    def rank(self) -> tuple[int, int]:
+        levels = list(FlowPriority)
+        base = levels.index(self.priority)
+        return -min(len(levels) - 1, base + self.misses // 3), -self.misses
 
 
 @dataclass(frozen=True)

@@ -242,10 +242,11 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         updates.append(ACTIVITY_INDEXES)
     if "ix_jobs_flow_kind" not in relations:
         updates.append(JOB_FLOW_KIND_INDEX)
+    if ("flows", "priority") not in columns or ("flows", "depends_on") not in columns:
+        updates.append(CONSOLE_REFRESH)
     if ("flows", "depends_on") not in columns:
-        updates.extend((CONSOLE_REFRESH,
-                        ("SELECT console_refresh(id) FROM flows WHERE NOT history_only"
-                         " AND child_flow_ids IS NOT NULL ORDER BY id")))
+        updates.append("SELECT console_refresh(id) FROM flows WHERE NOT history_only"
+                       " AND child_flow_ids IS NOT NULL ORDER BY id")
     if "worker_identities" not in tables:
         updates.append(WORKER_IDENTITIES)
     if "ux_review_batch_job" not in relations:
