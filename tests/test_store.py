@@ -108,27 +108,6 @@ def test_activity_indexes_on_bootstrap_and_upgrade(store):
 
 
 @pytest.mark.isolated_schema
-def test_upgrade_moves_only_first_binding_waits_to_flows(store):
-    # An installation running the earlier priority schema may already have aged INITIALs.
-    waiting, released = [store.flows.create_flow("owner/repo", n, 42) for n in (1, 2)]
-    for flow in (waiting, released):
-        enqueue_job(store, flow.id, JobKind.INITIAL)
-    sql_exec(store, "ALTER TABLE flows DROP COLUMN scheduling_misses")
-    sql_exec(store, "ALTER TABLE jobs ADD COLUMN scheduling_misses BIGINT NOT NULL DEFAULT 6,"
-                    " ADD COLUMN workspace_turn_id BIGINT")
-    sql_exec(store, "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,released_at)"
-                    " VALUES (%s,'old',%s,1,now(),now())", (released.id, "a" * 32))
-    store.init_db()
-    store.init_db()
-    assert store.flows.get_flow(waiting.id).scheduling_misses == 6
-    assert store.flows.get_flow(released.id).scheduling_misses == 0
-    assert not store.database.exists(
-        "SELECT FROM pg_attribute WHERE attrelid='jobs'::regclass AND NOT attisdropped"
-        " AND attname IN ('scheduling_misses','workspace_turn_id')"
-    )
-
-
-@pytest.mark.isolated_schema
 def test_child_flow_ids_survive_upgrade_and_restart(store):
     flow_kind_index = (
         "SELECT NOT indisunique AND indpred IS NULL AND indnkeyatts=2"
@@ -167,28 +146,14 @@ def test_child_flow_ids_survive_upgrade_and_restart(store):
 
 
 @pytest.mark.isolated_schema
-@pytest.mark.parametrize("has_priority", [False, True])
-def test_historical_card_defaults_to_lowest_priority_without_refresh(store, service, has_priority):
+def test_historical_card_defaults_to_lowest_priority_without_refresh(store, service):
     # Both imported history and ordinary completed cards can predate classification.
     flow = store.flows.create_flow("owner/repo", 1, 42)
     service.cancel(flow)
     sql_exec(store, "UPDATE flows SET history_only=true WHERE id=%s", (flow.id,))
     service.cancel(store.flows.create_flow("owner/repo", 2, 42))
     sql_exec(store, "UPDATE console_flows SET facts=facts-'priority'")
-    if has_priority:
-        # The previous function rewrote frozen cards even after both columns were installed.
-        sql_exec(store, """
-            CREATE OR REPLACE FUNCTION console_refresh(identity bigint, baseline boolean DEFAULT false)
-            RETURNS void AS $$
-            DECLARE history_priority TEXT;
-            BEGIN
-              SELECT priority INTO history_priority FROM flows WHERE id=identity;
-              UPDATE console_flows SET facts=facts || jsonb_build_object('priority',history_priority)
-              WHERE flow_id=identity;
-            END; $$ LANGUAGE plpgsql
-        """)
-    else:
-        sql_exec(store, "ALTER TABLE flows DROP COLUMN priority")
+    sql_exec(store, "ALTER TABLE flows DROP COLUMN priority")
     snapshot = "SELECT facts,state_version,activity_version FROM console_flows ORDER BY flow_id"
     before = store.database.all(snapshot)
     store.init_db()

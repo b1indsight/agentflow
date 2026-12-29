@@ -53,7 +53,7 @@ print(first.flow_id)
 
 [领取服务](../../app/controler/workflow/job_scheduling.py)使用 [AssignmentStore](../../app/persistence/assignments.py) 的候选队列。只有从未产生过 `flow_executions` 记录的 Flow 才参与首次绑定竞争。独立 Ask、已绑定任务和释放后的重新绑定保留原排队顺序，优先级只在连续的首次绑定候选中生效。每个 Flow 只取一个可执行的 INITIAL。
 
-[调度策略](../../app/domain/scheduling/policy.py)以基础等级和 `flows.scheduling_misses` 计算临时等级。每落选 3 次升一级，最高为 `deploy`。同级时按落选次数从多到少，再按排队时间和 Job ID 排序。计数从 0 开始，派生任务只继承基础等级。Job 不保存优先级、计数或队列位置。升级旧版优先级表结构时，仅转移未绑定 Flow 当前 Attempt 中排队的 INITIAL 的落选次数，移除 Job 上的两个旧字段。
+[调度策略](../../app/domain/scheduling/policy.py)以基础等级和 `flows.scheduling_misses` 计算临时等级。每落选 3 次升一级，最高为 `deploy`。同级时按落选次数从多到少，再按排队时间和 Job ID 排序。计数从 0 开始，派生任务只继承基础等级。Job 不保存优先级、计数或队列位置。
 
 [FlowStore](../../app/persistence/flows.py)在首次绑定成功的事务内清零获选 Flow 的计数，给其余可绑定的竞争者各加一次。继续按 Worker、Flow、Job 的顺序加锁，排除锁冲突、已取消或不符合选机条件的候选。没有首次绑定就不记账。详见[组件职责](../architecture/components.md)、[派生规则](../architecture/derivable-flows.md)和[首次交付演练](../feature-walkthroughs/first-delivery.md)。
 

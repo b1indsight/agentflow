@@ -31,7 +31,6 @@ from app.persistence.schema import (
     COLUMN_ADDITIONS,
     DISPATCH_NOTIFY,
     FILE_GRANTS,
-    FLOW_WAIT_UPGRADE,
     GITHUB_SYNC_UPGRADE,
     JOB_FLOW_KIND_INDEX,
     MERGE_SCHEMA,
@@ -215,8 +214,6 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         raise ValueError(f"incomplete {sync_table}; inspect offline")
     require_worker_key(connection)
     updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
-    if ("jobs", "scheduling_misses") in columns:
-        updates.append(FLOW_WAIT_UPGRADE)
     if upgrade_sync:
         updates.append(GITHUB_SYNC_UPGRADE)
     if "scheduling_edges" not in tables or ("scheduling_waits", "recheck_until") not in columns:
@@ -258,10 +255,7 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         if connection.execute(probe).fetchone():
             updates.extend(ddl)
     # Existing cards default to the lowest priority on read. Publish real values on the next change.
-    if ("flows", "priority") not in columns or ("flows", "depends_on") not in columns or connection.execute(
-        "SELECT 1 WHERE strpos(pg_get_functiondef('console_refresh(bigint,boolean)'::regprocedure),"
-        " 'history_priority') > 0"
-    ).fetchone():
+    if ("flows", "priority") not in columns or ("flows", "depends_on") not in columns:
         updates.append(CONSOLE_REFRESH)
     if ("flows", "depends_on") not in columns:
         updates.append("SELECT console_refresh(id) FROM flows WHERE NOT history_only"

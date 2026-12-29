@@ -379,20 +379,6 @@ ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_kind_fields,
         OR (kind NOT IN ('inference','session_archive') AND flow_id IS NOT NULL AND budget IS NULL))));
 """
 
-# Earlier priority builds tracked the current wait on the queued INITIAL.
-FLOW_WAIT_UPGRADE = """
-UPDATE flows f SET scheduling_misses=GREATEST(f.scheduling_misses, waiting.misses)
-FROM (
-    SELECT flow_id, attempt_id, MAX(scheduling_misses) AS misses FROM jobs
-    WHERE kind='initial' AND state='queued' AND scheduling_misses>0
-    GROUP BY flow_id, attempt_id
-) waiting
-WHERE f.id=waiting.flow_id AND f.current_attempt_id=waiting.attempt_id
-  AND NOT EXISTS (SELECT FROM flow_executions e WHERE e.flow_id=f.id);
-ALTER TABLE jobs DROP COLUMN scheduling_misses, DROP COLUMN IF EXISTS workspace_turn_id;
-"""
-
-
 # These declarations also apply to existing v3 databases when the column is absent.
 COLUMN_ADDITIONS = {
     ("workers", "resources_at"): "ALTER TABLE workers ADD COLUMN IF NOT EXISTS resources_at TIMESTAMPTZ",
