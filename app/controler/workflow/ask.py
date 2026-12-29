@@ -37,10 +37,12 @@ class AskJobs:
         self.flow_id, self.batch_id = flow_id, batch_id
         self.initial = initial
 
-    async def ask(self, task: StandaloneAskInput, *, wait: bool = False) -> StandaloneAskOutput:
+    async def ask(
+        self, task: StandaloneAskInput, *, wait: bool = False, retry_placement: bool = False,
+    ) -> StandaloneAskOutput:
         job = await database_work(
             self.jobs.enqueue_ask, AskTask(input=task), flow_id=self.flow_id, batch_id=self.batch_id, initial=self.initial,
-            validation="review" if self.batch_id is not None else "text",
+            validation="review" if self.batch_id is not None else "text", retry_placement=retry_placement,
         )
         try:
             job = await self.resolve(job, wait=wait)

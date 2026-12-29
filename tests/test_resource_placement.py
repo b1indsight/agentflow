@@ -50,7 +50,7 @@ async def test_inferred_priority_ages_only_on_successful_workspace_claims(
     study = service.create_flow("owner/repo", None, 42, task_content="Compare vendors")
     initial = store.jobs.latest_initial(study.required_attempt_id)
 
-    async def infer(self, task):
+    async def infer(self, task, **kwargs):
         # No resource reports. A classification alone must not introduce resource constraints.
         assert set(task.output_schema["properties"]) == {"priority"}
         priority = "research" if task.messages[-1].content == study.task_content else competitor
@@ -105,7 +105,7 @@ async def _answer_placement(store, github, flow, source, text, epoch="epoch"):
     assert job.source_key == source
     task = AskTask.from_job(job).invocation_input(job)
     assert task.messages[-1].content == flow.task_content
-    assert ("priority" in task.output_schema["properties"]) == (source == "placement")
+    assert ("priority" in task.output_schema["properties"]) == (not source.startswith("placement_resources"))
     assert store.assignments.authorize_dispatch(job.id, "provider", source, epoch)
     assert store.assignments.start_assignment(job.id, job.attempt_id, "provider", source, epoch)
     answer = await StubStandaloneAsk(text).ask(task)
@@ -185,6 +185,75 @@ async def test_startup_does_not_lock_queued_resource_followup_during_cancel(stor
     assert store.jobs.get_job(followup.id).state == JobState.FAILED
 
 
+@pytest.mark.parametrize("provider_returns", [True, False])
+async def test_expired_reservation_retries_resource_assessment_once(
+    store, clock, queued_resource_followup, provider_returns,
+):
+    # Restart after the lease expires, before the provider can reconnect or see the reservation.
+    github, placement, flow, followup = queued_resource_followup
+    claim = JobSchedulingService(store.database).assign_job
+    assert claim("provider", "lost", "epoch", execute=False, blocked_flows=frozenset()).id == followup.id
+    clock.now += store.database.lease_duration + timedelta(seconds=1)
+    store.workers.recover_abandoned_assignments()
+    assert store.jobs.get_job(followup.id).budget.summary.last_failure_code == "execution_timeout"
+    await asyncio.gather(placement.scan(), placement.scan())
+    restarted = PlacementService(store.database, github, placement.settings)
+    await restarted.scan()
+    retry, = [job for job in store.jobs.list_jobs(flow.id) if job.state == JobState.QUEUED and job.budget]
+    assert retry.source_job_id == followup.source_job_id
+    assert retry.budget.logical_call_id != followup.budget.logical_call_id
+    assert not store.assignments.pending_assessments()
+    _connect_cpu(store)
+    assert claim("cpu", "early", "epoch") is None
+    if not provider_returns:
+        sweep = store.assignments.sweep_expired_assignments
+        assert sweep() == (0, 0)
+        clock.now += store.database.recovery_grace
+        assert sweep() == (0, 1)
+        await restarted.scan()
+        await restarted.scan()
+        assert store.jobs.get_job(retry.id).state == JobState.FAILED
+        assert len(store.jobs.list_jobs(flow.id)) == 4
+        assert store.jobs.latest_initial(flow.required_attempt_id).payload["placement"]["degraded"]
+        assert store.flows.get_flow(flow.id).priority == FlowPriority.FIX
+        return
+    connect(store, "provider", epoch="back")
+    store.workers.worker_ready("provider", "back", StubStandaloneAsk().inference_capability())
+    assert await _answer_placement(
+        store, github, flow, "placement_resources_retry",
+        '{"tier":"small","hard_constraints":{"gpu_backend":"cuda"},"evidence":["CUDA"]}', "back",
+    ) == retry.id
+    await restarted.scan()
+    assert store.flows.get_flow(flow.id).priority == FlowPriority.FIX
+    assert claim("cpu", "wrong", "epoch") is None
+    connect(store, "gpu")
+    provision(store, "gpu")
+    store.workers.report_resources("gpu", "epoch", machine(12))
+    assert claim("gpu", "ok", "epoch").flow_id == flow.id
+
+
+async def test_invalid_priority_retry_keeps_valid_cuda_requirement(store, service):
+    # A malformed classification must not discard the first response's valid resource evidence.
+    _connect_cpu(store)
+    connect(store, "provider")
+    store.workers.worker_ready("provider", "epoch", StubStandaloneAsk().inference_capability())
+    flow = service.create_flow("owner/repo", None, 42, task_content="Fix training on CUDA")
+    github = RecordingGitHub()
+    placement = PlacementService(store.database, github, ServerSettings(database_url="test"))
+    await placement.scan()
+    await _answer_placement(
+        store, github, flow, "placement",
+        '{"priority":"wrong","tier":"small","hard_constraints":{"gpu_backend":"cuda"},"evidence":["CUDA"]}',
+    )
+    await placement.scan()
+    assert store.flows.get_flow(flow.id).priority is None
+    await _answer_placement(store, github, flow, "placement_retry", '{"priority":"fix"}')
+    await placement.scan()
+    assert store.flows.get_flow(flow.id).priority == FlowPriority.FIX
+    assert JobSchedulingService(store.database).assign_job("cpu", "wrong", "epoch") is None
+    assert len(store.jobs.list_jobs(flow.id)) == 3
+
+
 async def test_queued_resource_followup_loses_provider(store, clock, queued_resource_followup):
     # Repeated restarts during a single outage must not extend the recovery window.
     _, placement, flow, followup = queued_resource_followup
@@ -246,12 +315,12 @@ async def test_first_start_waits_for_inference_and_matching_device(
     claim = JobSchedulingService(store.database).assign_job
     assert claim("a", "early", "epoch") is None
 
-    async def infer(self, task):
+    async def infer(self, task, **kwargs):
         return StandaloneAskOutput(
             request_id=task.request_id,
             request_digest=task.digest,
             adapter_version="mock",
-            text='{"tier":"large","evidence":["Linux x86_64 CUDA 12 GiB"],"hard_constraints":'
+            text='{"priority":"feat","tier":"large","evidence":["Linux x86_64 CUDA 12 GiB"],"hard_constraints":'
             '{"os":"linux","arch":"x86_64","gpu_backend":"cuda"}}',
         )
 
@@ -355,6 +424,10 @@ async def test_wire_assessment_before_workspace_binding(store, remote_flow, monk
             await asyncio.wait_for(checked.wait(), 5)
             release.set()
             await wait_until(lambda: store.flows.get_flow_execution(flow.id) is not None)
+            if not valid:
+                # Invalid structured output gets exactly one retry with the original schema.
+                assert len(schemas) == 2
+                assert schemas.pop() == schemas[0]
             scanning.cancel()
             watching.cancel()
         # Codex requires every declared property, including nested fields with defaults.
@@ -391,9 +464,9 @@ async def test_issue_input_frozen_before_inference_reaches_coding(store, service
             state="open",
         )
 
-    async def infer(self, task):
+    async def infer(self, task, **kwargs):
         assert task.messages[-1].content == "Build\n\nCPU"
-        return await StubStandaloneAsk('{"tier":"small","hard_constraints":{},"evidence":[]}').ask(
+        return await StubStandaloneAsk('{"priority":"feat","tier":"small","hard_constraints":{},"evidence":[]}').ask(
             task
         )
 
@@ -594,7 +667,7 @@ async def test_retry_unbound_flow_reassesses_once(store, service, monkeypatch):
     placement = PlacementService(store.database, RecordingGitHub(), ServerSettings(database_url="test"))
     calls = []
 
-    async def infer(self, task):
+    async def infer(self, task, **kwargs):
         calls.append(task.request_id)
         assert ("priority" in task.output_schema["properties"]) == (len(calls) == 1)
         gpu = "cuda" if len(calls) == 1 else "any"

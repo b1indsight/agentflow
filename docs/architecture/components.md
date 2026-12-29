@@ -99,7 +99,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 ### 多个 Flow 同时能执行时先领哪一个
 
-[首次评估](../../app/controler/workflow/placement.py)用冻结的任务输入判断主要交付目标。根 Flow 的分类与资源需求共用一次结构化 Ask，分别校验。没有资源上报时先分类。若绑定前收到资源上报，控制端复用原文补评资源需求。无兼容推理能力、分类缺失或失败时按 `feat` 处理。[FlowStore](../../app/persistence/flows.py)只填充尚未确定的 `priority`。重试、重开或重新评估资源都保留基础值。控制台列表和详情通过同名字段返回它，旧卡片缺少字段时按最低档 `research` 展示，无需升级时逐条刷新。新任务的显式空值仍表示等待定级。
+[首次评估](../../app/controler/workflow/placement.py)用冻结的任务输入判断主要交付目标。根 Flow 的分类与资源需求共用一次结构化 Ask，分别校验。没有资源上报时先分类。若绑定前收到资源上报，控制端复用原文补评资源需求。无兼容推理能力或重试后仍缺少有效分类时按 `feat` 处理。[FlowStore](../../app/persistence/flows.py)只填充尚未确定的 `priority`。重试、重开或重新评估资源都保留基础值。控制台列表和详情通过同名字段返回它，旧卡片缺少字段时按最低档 `research` 展示，无需升级时逐条刷新。新任务的显式空值仍表示等待定级。
 
 [领取服务](../../app/controler/workflow/job_scheduling.py)在 Worker 锁下复查连接、绑定和容量，按 Flow 取可执行的工作区队首，未绑定的 INITIAL 还要通过选机检查。[领域策略](../../app/domain/scheduling/policy.py)按 `deploy > fix > feat > refactor > docs > research` 比较基础等级，每落选 3 次临时升一级。最高为 `deploy`。同级时先比较落选次数，再按排队时间和 Job ID 先后领取。
 
@@ -278,8 +278,10 @@ Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.
 
 需求评估通过独立 Ask 执行，以 `source_job_id` 关联 INITIAL。首次评估用 `source_key=placement` 去重，仅在分类后补评资源时用 `placement_resources`。评估扫描跳过排队和运行中的 Ask。控制端监听调度和 Job 完成通知，读取已保存的结果并校验，写入需求的事务同时通知 Worker 重新尝试领取。定期扫描负责补偿遗漏的通知与到期的重试。评估流程通过 `database_work` 在事件循环外执行同步数据库操作。
 
-[Job 巡检](../../app/persistence/assignments.py)按 Worker、Flow、Job 的顺序加锁，[恢复流程](../../app/persistence/jobs.py)按冻结请求检查排队中的评估。首次发现没有兼容 Worker 时，按 `worker_recovery_grace` 设置恢复期限。重复重启沿用原期限。发现兼容 Worker 时即使它繁忙也清除期限，之后再次断线可重新等待。到期仍无兼容 Worker 时，Job 以 `unavailable` 结算。派发授权前失去连接的预留会重新入队，遵循同一规则。其他独立 Ask 沿用原有生命周期。
+每个阶段遇到[可恢复错误](../../app/domain/ask.py)、`invalid_response` 或缺少有效字段时，评估服务最多再提交一次独立 Ask。[JobStore](../../app/persistence/jobs.py)复用原请求的冻结输入，分配新请求 ID，按同一个 INITIAL 和带 `_retry` 后缀的来源键去重。重启后从已保存的两次结果中分别取第一个有效分类和第一份有效资源需求。取消、配置错误或无兼容能力时不重试。读取结果遇到临时数据库错误时，下一轮继续读取原 Job。
 
-入队前没有在线 JSON 推理能力时使用中档，纯旧版集群沿用原领取顺序。推理失败也按中档降级，无法保证识别自然语言中的约束。已绑定的 ASK、编码和续跑不重新选机。
+[Job 巡检](../../app/persistence/assignments.py)按 Worker、Flow、Job 的顺序加锁，[恢复流程](../../app/persistence/jobs.py)按冻结请求检查排队中的评估。首次发现没有兼容 Worker 时，按 `worker_recovery_grace` 设置恢复期限。重复重启沿用原期限。发现兼容 Worker 时即使它繁忙也清除期限，之后再次断线可重新等待。到期仍无兼容 Worker 时，Job 以 `unavailable` 结算。派发授权前断线且租约仍有效的预留会重新入队。租约已过期时，原 Job 按超时结算，由评估服务决定是否重试。其他独立 Ask 沿用原有生命周期。
+
+入队前没有在线 JSON 推理能力时使用中档，纯旧版集群沿用原领取顺序。评估结束后仍无有效资源判断时也按中档降级，无法保证识别自然语言中的约束。已绑定的 ASK、编码和续跑不重新选机。
 
 [采集器](../../app/worker/resources.py) 通过 Register 和空闲期也会发送的 Inventory 上报执行环境。先升级控制端，再升级 Worker。WorkerStore 按连接代次更新快照。[领域策略](../../app/domain/scheduling/resources.py) 按系统、架构和 GPU 枚举过滤候选，用 45 秒内的余量按等级目标打分。要求 GPU 时需有新鲜的设备信息。所需资源实测为零时等待，正余量低于目标按比例降分。每次调度查询只解析一次各 Worker 快照并汇总预留，领取复查重新计算。Linux cgroup v2 下按 CPU 配额和使用量增量计算可用核数，按内存限额和当前用量计算余量。[JobSchedulingService](../../app/controler/workflow/job_scheduling.py) 在事务内调用 AssignmentStore 获取候选和快照，按队列顺序尝试领取，在 Worker、Flow 和 Job 锁内重新取快照复查。控制台、循环等待检测和领取共用[调度算法](../../app/domain/scheduling/policy.py)。算法只读取快照，计算预留、资格、排名和等待原因。AssignmentStore 负责查询、加锁和持久化绑定。分数只在本次查询内有效，绑定时间取 `flow_executions.bound_at`。Worker 在采样前记录活跃执行调用 ID。快照未覆盖的活跃执行按同一 Flow、Attempt、Worker、工作区和代次下最近一条已分配 INITIAL 的等级预留，扣除后不足则等待下次同步。CUDA 设置可见范围时由独立进程查询驱动，按 UUID 匹配显存。该预算不限制进程实际使用量。

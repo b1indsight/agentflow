@@ -50,8 +50,8 @@ class Assessment(SchedulingDemand):
     priority: FlowPriority
 
 
-def _decision(text: str, content: str, priority_only: bool) -> tuple[FlowPriority, SchedulingDemand | None, bool]:
-    """Keep usable resource constraints even when reading a legacy or invalid classification."""
+def _decision(text: str, content: str, priority_only: bool) -> tuple[FlowPriority | None, SchedulingDemand | None]:
+    """Keep independent valid fields so a retry cannot erase usable constraints."""
     try:
         data = strict_json(text)
     except ValueError:
@@ -61,18 +61,18 @@ def _decision(text: str, content: str, priority_only: bool) -> tuple[FlowPriorit
     try:
         priority = FlowPriority(data.pop("priority", None))
     except ValueError:
-        priority = FlowPriority.FEAT
+        priority = None
     if priority_only:
-        return priority, None, False
+        return priority, None
     try:
         demand = SchedulingDemand.model_validate(data)
     except ValidationError:
-        return priority, DEFAULT_DEMAND, True
+        return priority, None
     if (demand.hard_constraints != HardConstraints() and not demand.evidence) or any(
         not quote.strip() or quote not in content for quote in demand.evidence
     ):
-        return priority, DEFAULT_DEMAND, True
-    return priority, demand, False
+        return priority, None
+    return priority, demand
 
 
 class PlacementService:
@@ -141,15 +141,38 @@ class PlacementService:
                 return
             initial = frozen
         priority_only = flow.priority is None and bool((initial.payload or {})["placement"].get("priority_only"))
+        calls = AskJobs(self.database, flow_id=flow_id, initial=initial)
+        priority, demand = flow.priority, None
         try:
-            task = self._request(initial, content, flow.priority, priority_only)
-            output = await AskJobs(self.database, flow_id=flow_id, initial=initial).ask(task)
-            priority, demand, degraded = _decision(output.text, content, priority_only)
+            request = self._request(initial, content, priority, priority_only)
+            # Replaying the first answer recovers valid partial results across scans.
+            for retry in (False, True):
+                try:
+                    output = await calls.ask(request, retry_placement=retry)
+                except AskError as error:
+                    if error.failure.code == "cancelled":
+                        return
+                    if not error.settled and error.failure.recoverable:
+                        # A database read failed. Resolve the same call on the next scan.
+                        return
+                    if error.failure.recoverable or error.failure.code == "invalid_response":
+                        continue
+                    break
+                category, resources = _decision(output.text, content, priority_only)
+                priority, demand = priority or category, demand or resources
+                if priority is not None and (priority_only or demand is not None):
+                    break
         except JobPending:
             return
-        except (AskError, ValidationError):
-            priority, demand, degraded = FlowPriority.FEAT, None if priority_only else DEFAULT_DEMAND, True
-        await database_work(self.store.finish_assessment, initial, demand, priority=priority, degraded=degraded)
+        except ValidationError:
+            # An invalid request cannot be retried with the same input.
+            pass
+        degraded = priority is None if priority_only else demand is None
+        if not priority_only and demand is None:
+            demand = DEFAULT_DEMAND
+        await database_work(
+            self.store.finish_assessment, initial, demand, priority=priority or FlowPriority.FEAT, degraded=degraded,
+        )
 
     @staticmethod
     def _request(

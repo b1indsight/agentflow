@@ -24,7 +24,9 @@
 
 验证混合队列时，在调研和部署之间插入一条独立 Ask。让同一台 Worker 能承接这三项任务，连续领取的顺序应为部署、独立 Ask、调研。再让仅支持小于 4096 字节输出的 Worker 提供 JSON 推理，确认新建的根 Flow 按 `feat` 继续调度。见[混合队列测试](../../tests/test_workspace_claims.py)和[推理降级测试](../../tests/test_resource_placement.py)。
 
-验证重启恢复时，先让推理 Worker 给需要 CUDA 的修复任务定级，再让 CPU Worker 上报资源。分别在资源补评排队时、领取后尚未授权派发时重启控制端。首次巡检时保持推理 Worker 离线，确认原补评仍在排队。恢复期内重新连接推理 Worker，原补评应能直接领取。返回 CUDA 约束后，只有满足该约束的设备能接手任务。若一直没有兼容 Worker，恢复期结束后补评应降级。见[补评与重连测试](../../tests/test_resource_placement.py)。
+验证重启恢复时，先让推理 Worker 给需要 CUDA 的修复任务定级，再让 CPU Worker 上报资源。分别在资源补评排队时、领取后尚未授权派发时重启控制端。在租约到期前恢复，首次巡检时保持推理 Worker 离线，确认原补评仍在排队。恢复期内重新连接推理 Worker，原补评应能直接领取。返回 CUDA 约束后，只有满足该约束的设备能接手任务。若一直没有兼容 Worker，恢复期结束后补评应降级。见[补评与重连测试](../../tests/test_resource_placement.py)。
+
+再让控制端停机超过领取租约。原补评应以超时结算，重启后可看到一个新请求 `placement_resources_retry`。重复扫描或再次重启，确认仍只有这一次重试。让推理 Worker 回来并返回 CUDA 约束，确认 CPU Worker 无法领取，原优先级不变。如果重试也失败，应按中档降级。见[租约过期与重试测试](../../tests/test_resource_placement.py)。
 
 ## 确认全局剩余名额
 

@@ -63,6 +63,7 @@ from app.persistence.jobs import (
     ACTIVE_ASSIGNMENT_SQL,
     CLEAR_BOUND_WORKER_SLOT_SQL,
     CLEAR_WORKER_SLOT_SQL,
+    PLACEMENT_KEYS,
     WORKSPACE_KINDS_SQL,
     WRITABLE_JOB_SQL,
     JobStore,
@@ -328,7 +329,7 @@ class AssignmentStore(Repository):
             WHERE j.kind='initial' AND j.state='queued' AND {_PENDING_JOB}
               AND NOT EXISTS (SELECT FROM flow_executions b WHERE b.flow_id=f.id AND b.released_at IS NULL)
               AND NOT EXISTS (SELECT FROM jobs call WHERE call.source_job_id=j.id
-                              AND call.source_key IN ('placement','placement_resources')
+                              AND call.source_key IN {enum_values_sql(PLACEMENT_KEYS)}
                               AND call.state IN ('queued','running'))
               AND {_NEEDS_ASSESSMENT} AND ({_JOB_WAIT}) IS NULL ORDER BY j.id
         """, (self._db.now(),), model=Job)
