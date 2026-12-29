@@ -4,15 +4,17 @@ import asyncio
 import threading
 from datetime import UTC, datetime, timedelta
 
+import psycopg
 import pytest
 
-from app.contracts.protocol.execution import AskResult, AskTask, WorkspaceInitResult
+from app.contracts.protocol.execution import AskResult, AskTask, Failed, WorkspaceInitResult
 from app.controler.config import ServerSettings
 from app.controler.workflow.ask import AskJobs
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.placement import PlacementService
 from app.controler.workflow.service import ControlService
 from app.domain.ask import (
+    AskFailure,
     AskMessage,
     InferenceCapability,
     StandaloneAskInput,
@@ -28,6 +30,7 @@ from app.domain.scheduling.resources import (
     resource_fit,
 )
 from app.github import GitHubError, GitHubErrorKind, Issue
+from app.persistence.jobs import JobStore
 from tests.github import RecordingGitHub
 from tests.test_coordinator import apply_result, coordinator, finish_naming_and_claim
 from tests.test_remote_e2e import remote_connection
@@ -98,7 +101,7 @@ async def test_classification_without_compatible_provider_releases_initial(store
     assert JobSchedulingService(store.database).assign_job("a", "claim", "epoch").flow_id == flow.id
 
 
-async def _answer_placement(store, github, flow, source, text, epoch="epoch"):
+async def _answer_placement(store, github, flow, source, response, epoch="epoch"):
     job = JobSchedulingService(store.database).assign_job(
         "provider", source, epoch, execute=False, blocked_flows=frozenset(),
     )
@@ -108,8 +111,14 @@ async def _answer_placement(store, github, flow, source, text, epoch="epoch"):
     assert ("priority" in task.output_schema["properties"]) == (not source.startswith("placement_resources"))
     assert store.assignments.authorize_dispatch(job.id, "provider", source, epoch)
     assert store.assignments.start_assignment(job.id, job.attempt_id, "provider", source, epoch)
-    answer = await StubStandaloneAsk(text).ask(task)
-    assert await apply_result(coordinator(store, github), job, AskResult(output=answer)) == JobState.DONE
+    subject = coordinator(store, github)
+    if isinstance(response, AskFailure):
+        failure = Failed(job_id=job.id, assignment_token=source, error=response)
+        store.assignments.record_assignment_result(job.id, "provider", source, epoch, failure)
+        assert await subject.results.apply(job.id) == JobState.FAILED
+    else:
+        answer = await StubStandaloneAsk(response).ask(task)
+        assert await apply_result(subject, job, AskResult(output=answer)) == JobState.DONE
     return job.id
 
 
@@ -232,7 +241,64 @@ async def test_expired_reservation_retries_resource_assessment_once(
     assert claim("gpu", "ok", "epoch").flow_id == flow.id
 
 
-async def test_invalid_priority_retry_keeps_valid_cuda_requirement(store, service):
+async def test_provider_cancel_finishes_live_placement(store, queued_resource_followup):
+    # The provider stopped its own call. The user still expects the Flow to run.
+    github, placement, flow, _ = queued_resource_followup
+    await _answer_placement(store, github, flow, "placement_resources", AskFailure(code="cancelled"))
+    await placement.scan()
+    assert not store.assignments.pending_assessments()
+    assert len(store.jobs.list_jobs(flow.id)) == 3
+    assert store.flows.get_flow(flow.id).priority == FlowPriority.FIX
+    assert store.jobs.latest_initial(flow.required_attempt_id).payload["placement"]["degraded"]
+    assert JobSchedulingService(store.database).assign_job("cpu", "fallback", "epoch").flow_id == flow.id
+
+
+async def test_retry_after_survives_restart(store, clock, queued_resource_followup):
+    # A late first scan must count from settlement, and repeated scans cannot restart the cooldown.
+    github, placement, flow, _ = queued_resource_followup
+    failure = AskFailure(code="rate_limited", retry_after_seconds=30)
+    await _answer_placement(store, github, flow, "placement_resources", failure)
+    clock.now += timedelta(seconds=10)
+    await placement.scan()
+    assert len(store.jobs.list_jobs(flow.id)) == 3
+    restarted = PlacementService(store.database, github, placement.settings)
+    clock.now += timedelta(seconds=19)
+    await restarted.scan()
+    assert len(store.jobs.list_jobs(flow.id)) == 3
+    assert JobSchedulingService(store.database).assign_job("cpu", "early", "epoch") is None
+    clock.now += timedelta(seconds=1)
+    await asyncio.gather(placement.scan(), restarted.scan())
+    assert len(store.jobs.list_jobs(flow.id)) == 4
+    await _answer_placement(
+        store, github, flow, "placement_resources_retry", '{"tier":"small","hard_constraints":{},"evidence":[]}',
+    )
+    await restarted.scan()
+    assert not store.jobs.latest_initial(flow.required_attempt_id).payload["placement"]["degraded"]
+
+
+async def test_consume_failure_read_error_does_not_spend_retry(store, queued_resource_followup, monkeypatch):
+    # A database outage while consuming a failure must leave the original job available for the next scan.
+    github, placement, flow, original = queued_resource_followup
+    await _answer_placement(store, github, flow, "placement_resources", AskFailure(code="busy"))
+
+    def unavailable(self, job_id):
+        assert job_id == original.id
+        raise psycopg.OperationalError("temporary disconnect")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(JobStore, "consume_failure", unavailable)
+        await placement.scan()
+    assert not store.jobs.get_job(original.id).failure_consumed
+    assert len(store.jobs.list_jobs(flow.id)) == 3
+    assert store.assignments.pending_assessments()
+    await placement.scan()
+    await placement.scan()
+    assert store.jobs.get_job(original.id).failure_consumed
+    retry, = [job for job in store.jobs.list_jobs(flow.id) if job.source_key == "placement_resources_retry"]
+    assert retry.state == JobState.QUEUED
+
+
+async def test_invalid_priority_retry_keeps_valid_cuda_requirement(store, service, monkeypatch):
     # A malformed classification must not discard the first response's valid resource evidence.
     _connect_cpu(store)
     connect(store, "provider")
@@ -241,13 +307,23 @@ async def test_invalid_priority_retry_keeps_valid_cuda_requirement(store, servic
     github = RecordingGitHub()
     placement = PlacementService(store.database, github, ServerSettings(database_url="test"))
     await placement.scan()
-    await _answer_placement(
+    original = await _answer_placement(
         store, github, flow, "placement",
         '{"priority":"wrong","tier":"small","hard_constraints":{"gpu_backend":"cuda"},"evidence":["CUDA"]}',
     )
+    # A deployment can change the prompt, schema and limits after the first response.
+    frozen = AskTask.from_job(store.jobs.get_job(original)).input
+    changed = StandaloneAskInput(
+        messages=[AskMessage(role="user", content="changed")], output_schema={"type": "string"},
+        max_output_bytes=512, timeout_seconds=5,
+    )
+    monkeypatch.setattr(placement, "_request", lambda *args: changed)
     await placement.scan()
     assert store.flows.get_flow(flow.id).priority is None
-    await _answer_placement(store, github, flow, "placement_retry", '{"priority":"fix"}')
+    retry = await _answer_placement(store, github, flow, "placement_retry", '{"priority":"fix"}')
+    replay = AskTask.from_job(store.jobs.get_job(retry)).input
+    assert replay.request_id != frozen.request_id
+    assert replay == frozen.model_copy(update={"request_id": replay.request_id})
     await placement.scan()
     assert store.flows.get_flow(flow.id).priority == FlowPriority.FIX
     assert JobSchedulingService(store.database).assign_job("cpu", "wrong", "epoch") is None

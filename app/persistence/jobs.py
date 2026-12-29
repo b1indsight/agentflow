@@ -40,6 +40,7 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.job_policy import decide_ask_cancellation, decide_settlement
 from app.domain.json import strict_json
 from app.domain.models import (
+    PLACEMENT_KEYS,
     WORKSPACE_KINDS,
     Flow,
     FlowDelivery,
@@ -62,7 +63,6 @@ from app.persistence.review_batches import BatchReader
 
 # Used by dispatch and recovery to match Job.uses_workspace.
 WORKSPACE_KINDS_SQL = enum_values_sql(WORKSPACE_KINDS)
-PLACEMENT_KEYS = ("placement", "placement_retry", "placement_resources", "placement_resources_retry")
 
 # Assigned archive jobs are historical. Only local merge notices may still apply effects.
 WRITABLE_JOB_SQL = (
@@ -540,11 +540,8 @@ class JobStore(Repository):
         self, task: AskTask, *, flow_id: int | None = None, owner: Flow | None = None,
         metadata: dict[str, object] | None = None, source_job_id: int | None = None, source_key: str | None = None,
         batch_id: int | None = None, initial: Job | None = None, validation: Literal["text", "review"] = "text",
-        retry_placement: bool = False,
     ) -> Job:
         """Freeze one Ask, insert it once and link its source in the same transaction."""
-        if retry_placement and initial is None:
-            raise ValueError("a placement retry requires an INITIAL")
         if owner is not None and (self._db._bound_connection is None or flow_id is not None):
             raise ValueError("workspace Ask requires its owning transaction")
         with self._db.transaction() as tx:
@@ -555,43 +552,51 @@ class JobStore(Repository):
                 raise ValueError("history-only Flow cannot enqueue inference")
             jobs = JobStore(tx)
             task = AskTask.model_validate_json(task.model_dump_json())
-            budget = None
             if isinstance(task.input, PreparationInput):
                 if (batch_id is not None or initial is not None or validation != "text"
                         or owner is None or task.flow_id != owner.id or task.attempt_id != owner.required_attempt_id):
                     raise ValueError("Ask preparation belongs to another Flow or Attempt")
-            else:
-                if owner is not None or metadata is not None or source_job_id is not None or source_key is not None:
-                    raise ValueError("a frozen call cannot inherit workspace metadata")
-                if initial is not None:
-                    if flow is None or batch_id is not None:
-                        raise ValueError("placement requires a source Flow without a review batch")
-                    source_job_id = initial.id
-                    source_key = initial.placement_source + ("_retry" if retry_placement else "")
-                    placement = jobs._resolve_placement(flow, initial, source_key, task)
-                    if isinstance(placement, Job):
-                        return placement
-                    task = placement
-                assert isinstance(task.input, StandaloneAskInput)
-                prepared = jobs._resolve_source(task.input, flow, batch_id, initial, validation)
-                if isinstance(prepared, Job):
-                    return prepared
-                # A retry may queue while providers reconnect. The Job sweep bounds that wait.
-                if initial is not None and not retry_placement and not jobs._can_assess(task.input):
-                    raise AskError(AskFailure(code="unavailable"))
-                budget = prepared
-                if task.input.request_id != budget.logical_call_id:
-                    task = task.model_copy(update={"input": task.input.model_copy(update={"request_id": budget.logical_call_id})})
-            payload = {**(metadata or {}), "ask": task.model_dump(mode="json")}
-            job = jobs.enqueue_job(
-                flow, JobKind.ASK, payload, budget=budget, source_job_id=source_job_id, source_key=source_key,
+                job = jobs.enqueue_job(
+                    owner, JobKind.ASK, {**(metadata or {}), "ask": task.model_dump(mode="json")},
+                    source_job_id=source_job_id, source_key=source_key,
+                )
+                if task.input.need_naming:
+                    FlowStore(tx).set_title_job(owner.id, job.id)
+                return job
+            if owner is not None or metadata is not None or source_job_id is not None or source_key is not None:
+                raise ValueError("a frozen call cannot inherit workspace metadata")
+            if initial is not None:
+                if flow is None or batch_id is not None:
+                    raise ValueError("placement requires a source Flow without a review batch")
+                source_key = initial.placement_source
+                linked = jobs._placement_job(flow, initial, source_key)
+                if linked is not None:
+                    return linked
+            return jobs._enqueue_standalone(
+                flow, task, initial=initial, source_key=source_key, batch_id=batch_id, validation=validation,
             )
-            if isinstance(task.input, PreparationInput) and task.input.need_naming:
-                assert task.flow_id is not None
-                FlowStore(tx).set_title_job(task.flow_id, job.id)
-            if batch_id is not None:
-                tx.exec("UPDATE review_batches SET ask_job_id=%s WHERE id=%s", (job.id, batch_id))
-            return job
+
+    def _enqueue_standalone(
+        self, flow: Flow | None, task: AskTask, *, initial: Job | None, source_key: str | None,
+        batch_id: int | None = None, validation: Literal["text", "review"] = "text",
+    ) -> Job:
+        """Insert one standalone Ask in the caller's locked workflow transaction."""
+        assert isinstance(task.input, StandaloneAskInput)
+        budget = self._resolve_source(task.input, flow, batch_id, initial, validation)
+        if isinstance(budget, Job):
+            return budget
+        # A retry may queue while providers reconnect. The Job sweep bounds that wait.
+        if initial is not None and source_key == initial.placement_source and not self._can_assess(task.input):
+            raise AskError(AskFailure(code="unavailable"))
+        if task.input.request_id != budget.logical_call_id:
+            task = task.model_copy(update={"input": task.input.model_copy(update={"request_id": budget.logical_call_id})})
+        job = self.enqueue_job(
+            flow, JobKind.ASK, {"ask": task.model_dump(mode="json")}, budget=budget,
+            source_job_id=initial.id if initial is not None else None, source_key=source_key,
+        )
+        if batch_id is not None:
+            self._db.exec("UPDATE review_batches SET ask_job_id=%s WHERE id=%s", (job.id, batch_id))
+        return job
 
     def _can_assess(self, task: StandaloneAskInput) -> bool:
         """Busy providers can serve the queue later. Missing or undersized ones cannot."""
@@ -601,30 +606,41 @@ class JobStore(Repository):
         )
         return any(InferenceCapability.model_validate(row["inference"]).supports(task) for row in rows)
 
-    def _resolve_placement(self, flow: Flow, initial: Job, key: str, task: AskTask) -> Job | AskTask:
-        """Reuse the linked call or replay its exact frozen input under the workflow lock."""
+    def _placement_job(self, flow: Flow, initial: Job, key: str) -> Job | None:
+        """Lock the current stage before checking or creating its linked call."""
         current = self._db.lock_job(initial.id)
         if (current is None or current.flow_id != flow.id or current.attempt_id != flow.required_attempt_id
                 or current.kind is not JobKind.INITIAL or current.state is not JobState.QUEUED
                 or current.placement_content is None or current.placement_source != initial.placement_source
                 or not flow.accepts(JobKind.ASK)):
             raise AskError(AskFailure(code="cancelled"))
-        linked = self._db.one(
+        return self._db.one(
             "SELECT * FROM jobs WHERE source_job_id=%s AND source_key=%s",
             (initial.id, key), model=Job,
         )
-        if linked is not None:
-            return linked
-        if key == initial.placement_source:
-            return task
-        original = self._db.one(
-            "SELECT * FROM jobs WHERE source_job_id=%s AND source_key=%s AND state IN ('done','failed')",
-            (initial.id, initial.placement_source), model=Job,
-        )
-        if original is None:
-            raise AskError(AskFailure(code="cancelled"))
-        frozen = AskTask.from_job(original)
-        return AskTask(input=frozen.input.model_copy(update={"request_id": uuid4().hex}))
+
+    def retry_placement(self, initial: Job) -> Job | None:
+        """Replay the settled call once. Return None while its provider requests a delay."""
+        with self._db.transaction() as tx:
+            flow = tx.lock_workflow(initial.required_flow_id)
+            if flow is None or flow.history_only:
+                raise AskError(AskFailure(code="cancelled"))
+            jobs = JobStore(tx)
+            key = initial.placement_source.retry_key
+            linked = jobs._placement_job(flow, initial, key)
+            if linked is not None:
+                return linked
+            original = tx.one(
+                "SELECT * FROM jobs WHERE source_job_id=%s AND source_key=%s AND state IN ('done','failed')",
+                (initial.id, initial.placement_source), model=Job,
+            )
+            if original is None:
+                raise AskError(AskFailure(code="cancelled"))
+            if required(original.budget).retry_delayed(tx.now()):
+                return None
+            frozen = AskTask.from_job(original)
+            request = frozen.input.model_copy(update={"request_id": uuid4().hex})
+            return jobs._enqueue_standalone(flow, AskTask(input=request), initial=initial, source_key=key)
 
     def _resolve_source(
         self, task: StandaloneAskInput, flow: Flow | None, batch_id: int | None, initial: Job | None,

@@ -28,6 +28,8 @@
 
 再让控制端停机超过领取租约。原补评应以超时结算，重启后可看到一个新请求 `placement_resources_retry`。重复扫描或再次重启，确认仍只有这一次重试。让推理 Worker 回来并返回 CUDA 约束，确认 CPU Worker 无法领取，原优先级不变。如果重试也失败，应按中档降级。见[租约过期与重试测试](../../tests/test_resource_placement.py)。
 
+让资源补评返回 `rate_limited` 和 `retry_after_seconds=30`。结算 10 秒后重启控制端，第 29 秒扫描时仍应等待。第 30 秒同时触发两次扫描，确认只新增一个重试 Job。另起一次补评，让推理方单独返回 `cancelled`，确认 Flow 保留原优先级，按中档资源需求继续调度。见[限流及取消测试](../../tests/test_resource_placement.py)。
+
 ## 确认全局剩余名额
 
 在控制端运行 `agentflow flow quota`。若显示 `unarchived=19 limit=20`，所有用户、Agent、仓库和 Worker 合计还能创建或重开一个任务。等待依赖、排队、运行、等待输入、评审、阻塞和收尾都占名额。管理员可用 `agentflow flow quota --limit 30` 设置正整数上限。降低上限不会中断已有任务。

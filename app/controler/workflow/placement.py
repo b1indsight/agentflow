@@ -141,19 +141,23 @@ class PlacementService:
                 return
             initial = frozen
         priority_only = flow.priority is None and bool((initial.payload or {})["placement"].get("priority_only"))
-        calls = AskJobs(self.database, flow_id=flow_id, initial=initial)
+        calls = AskJobs(self.database, flow_id=flow_id)
         priority, demand = flow.priority, None
         try:
             request = self._request(initial, content, priority, priority_only)
             # Replaying the first answer recovers valid partial results across scans.
             for retry in (False, True):
                 try:
-                    output = await calls.ask(request, retry_placement=retry)
+                    if retry:
+                        output = await calls.retry_placement(initial)
+                        if output is None:
+                            return
+                    else:
+                        output = await calls.ask(request, initial=initial)
                 except AskError as error:
-                    if error.failure.code == "cancelled":
-                        return
-                    if not error.settled and error.failure.recoverable:
-                        # A database read failed. Resolve the same call on the next scan.
+                    if not error.settled and (error.failure.code == "cancelled" or error.failure.recoverable):
+                        # Stale source or transient read error. A provider cancellation is settled
+                        # and must instead finish the live assessment with any valid partial fields.
                         return
                     if error.failure.recoverable or error.failure.code == "invalid_response":
                         continue

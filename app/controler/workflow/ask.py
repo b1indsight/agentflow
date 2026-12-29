@@ -32,18 +32,25 @@ class AskJobs:
     """
 
     def __init__(self, database: Database, *,
-                 flow_id: int | None = None, batch_id: int | None = None, initial: Job | None = None) -> None:
+                 flow_id: int | None = None, batch_id: int | None = None) -> None:
         self.jobs = JobStore(database)
         self.flow_id, self.batch_id = flow_id, batch_id
-        self.initial = initial
 
     async def ask(
-        self, task: StandaloneAskInput, *, wait: bool = False, retry_placement: bool = False,
+        self, task: StandaloneAskInput, *, wait: bool = False, initial: Job | None = None,
     ) -> StandaloneAskOutput:
         job = await database_work(
-            self.jobs.enqueue_ask, AskTask(input=task), flow_id=self.flow_id, batch_id=self.batch_id, initial=self.initial,
-            validation="review" if self.batch_id is not None else "text", retry_placement=retry_placement,
+            self.jobs.enqueue_ask, AskTask(input=task), flow_id=self.flow_id, batch_id=self.batch_id, initial=initial,
+            validation="review" if self.batch_id is not None else "text",
         )
+        return await self._answer(job, wait=wait)
+
+    async def retry_placement(self, initial: Job) -> StandaloneAskOutput | None:
+        """Resume a frozen placement retry, or defer it until the provider's cooldown expires."""
+        job = await database_work(self.jobs.retry_placement, initial)
+        return None if job is None else await self._answer(job, wait=False)
+
+    async def _answer(self, job: Job, *, wait: bool) -> StandaloneAskOutput:
         try:
             job = await self.resolve(job, wait=wait)
         except psycopg.Error as exc:

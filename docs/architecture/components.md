@@ -86,7 +86,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 工作区准备和独立推理共用[单轮 Ask 输入输出](../../app/domain/ask.py)。输入包含消息、可选的输出 Schema、字节预算和超时。输出通过请求 ID 和摘要关联输入，`parse_for` 检查字节数并按需严格解析 JSON，字段语义由调用方校验。独立 Ask 的 `StandaloneAskInput` 要求有限超时，`StandaloneAskOutput` 检查输出是否匹配本次请求。[工作区准备](../../app/worker/execution/preparation.py)根据本地技能快照组装提示词，使用[带图片和会话标识的扩展协议](../../app/contracts/protocol/ask.py)。两条路径在 Agent Worker 中共用[单轮执行入口](../../app/worker/execution/ask.py)，统一传递模型设置、输出上限和超时，并关联请求与结果。独立推理保留消息角色，不传工作区上下文。工作区准备使用原始提示词、图片和技能目录，临时 Schema 文件写在仓库外。
 
-协议 v72 中，工作区准备和独立推理都通过 [JobStore.enqueue_ask](../../app/persistence/jobs.py) 入队。原始输入冻结在 `jobs.payload.ask`，失败消费状态记录在 `jobs.failure_consumed`。详见[两类 Ask 的验收表](ask-acceptance.md)。调度器选择槽位后，控制端在派发队列中登记同一种执行记录。两类任务的调用 ID 都由 Job ID 和分配令牌生成。独立 Ask 在 `jobs.budget.invocation` 中记录请求 ID 和超时，结合冻结输入还原本次调用并校验回执。旧格式由[离线迁移脚本](../../scripts/migrate_ask.py)一次性转换。控制端通过 [worker.execute 和 worker.stop](../../app/contracts/protocol/execution.py) 派发和停止任务。
+协议 v72 中，工作区准备和独立推理都通过 [JobStore](../../app/persistence/jobs.py) 入队。原始输入冻结在 `jobs.payload.ask`，失败消费状态记录在 `jobs.failure_consumed`。详见[两类 Ask 的验收表](ask-acceptance.md)。调度器选择槽位后，控制端在派发队列中登记同一种执行记录。两类任务的调用 ID 都由 Job ID 和分配令牌生成。独立 Ask 在 `jobs.budget.invocation` 中记录请求 ID 和超时，结合冻结输入还原本次调用并校验回执。旧格式由[离线迁移脚本](../../scripts/migrate_ask.py)一次性转换。控制端通过 [worker.execute 和 worker.stop](../../app/contracts/protocol/execution.py) 派发和停止任务。
 
 - [工作区准备](../../app/worker/execution/preparation.py) 需要 Flow、Attempt、仓库和工作区代次。Worker 写入执行日志并确认启动，停止时提供写入进程已退出的证据。控制端验证 `PreparationOutput` 后推进工作流。
 - 独立推理占用默认槽位。两类 Ask 在领取时计次，启动和心跳续租。模型执行超时从调用开始计算。普通失败直接结算。停止时 Worker 等待清理完成后提供退出证明，双方确认回执。调用方可以等待结果，也可以在下一轮扫描中按原请求取回结果。
@@ -278,7 +278,9 @@ Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.
 
 需求评估通过独立 Ask 执行，以 `source_job_id` 关联 INITIAL。首次评估用 `source_key=placement` 去重，仅在分类后补评资源时用 `placement_resources`。评估扫描跳过排队和运行中的 Ask。控制端监听调度和 Job 完成通知，读取已保存的结果并校验，写入需求的事务同时通知 Worker 重新尝试领取。定期扫描负责补偿遗漏的通知与到期的重试。评估流程通过 `database_work` 在事件循环外执行同步数据库操作。
 
-每个阶段遇到[可恢复错误](../../app/domain/ask.py)、`invalid_response` 或缺少有效字段时，评估服务最多再提交一次独立 Ask。[JobStore](../../app/persistence/jobs.py)复用原请求的冻结输入，分配新请求 ID，按同一个 INITIAL 和带 `_retry` 后缀的来源键去重。重启后从已保存的两次结果中分别取第一个有效分类和第一份有效资源需求。取消、配置错误或无兼容能力时不重试。读取结果遇到临时数据库错误时，下一轮继续读取原 Job。
+每个阶段遇到[可恢复错误](../../app/domain/ask.py)、`invalid_response` 或缺少有效字段时，评估服务最多再提交一次独立 Ask。[JobStore](../../app/persistence/jobs.py)复用原请求的冻结输入，分配新请求 ID，按同一个 INITIAL 和带 `_retry` 后缀的来源键去重。重启后从已保存的两次结果中分别取第一个有效分类和第一份有效资源需求。若服务方返回 `retry_after_seconds`，从原 Job 结算时间算起，到期后的首次扫描才允许重试入队。读取结果遇到临时数据库错误时，下一轮继续读取原 Job，不消耗重试次数。
+
+取消、配置错误或无兼容能力时不重试。推理方单独取消请求时，仍有效的评估保留已验证的字段，缺失字段按既有规则降级。Flow 已取消或 Attempt 已过期时，旧结果不能写回。
 
 [Job 巡检](../../app/persistence/assignments.py)按 Worker、Flow、Job 的顺序加锁，[恢复流程](../../app/persistence/jobs.py)按冻结请求检查排队中的评估。首次发现没有兼容 Worker 时，按 `worker_recovery_grace` 设置恢复期限。重复重启沿用原期限。发现兼容 Worker 时即使它繁忙也清除期限，之后再次断线可重新等待。到期仍无兼容 Worker 时，Job 以 `unavailable` 结算。派发授权前断线且租约仍有效的预留会重新入队。租约已过期时，原 Job 按超时结算，由评估服务决定是否重试。其他独立 Ask 沿用原有生命周期。
 

@@ -4,7 +4,7 @@
 
 | # | 验收项 | 共用实现 | 可观察的验收结果 |
 |---|---|---|---|
-| 1 | 提交 | `JobStore.enqueue_ask(AskTask)` | 初次准备、重试、评审、资源评估和历史摘要均提交 Ask Job |
+| 1 | 提交 | `JobStore.enqueue_ask(AskTask)`、`JobStore.retry_placement(initial)` | 初次准备、重试、评审、资源评估和历史摘要均提交 Ask Job |
 | 2 | 数据结构 | `AskTask`、`AskResult` | `StandaloneAskInput` 和 `PreparationInput` 均可还原。独立 Ask 不携带工作区身份 |
 | 3 | 冻结与去重 | `payload.ask`、`enqueue_job` | 按来源或请求 ID 重放时复用原任务，升级保留预算 |
 | 4 | 等待与消费 | `AskJobs.resolve`、`JobStore.read_answer`、`consume_failure` | 等待者按 Job ID 收到完成通知，重连补查已提交结果。轮询可重复消费失败，工作区可直接用已提交回执推进 |

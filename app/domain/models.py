@@ -239,6 +239,20 @@ class FlowToolCall(BaseModel):
 WORKSPACE_KINDS = (JobKind.INITIAL, JobKind.ASK, JobKind.CODING)
 
 
+class PlacementSource(StrEnum):
+    """Stable source keys for the two independent assessments of an INITIAL."""
+
+    INITIAL = "placement"
+    RESOURCES = "placement_resources"
+
+    @property
+    def retry_key(self) -> str:
+        return f"{self.value}_retry"
+
+
+PLACEMENT_KEYS = frozenset(key for stage in PlacementSource for key in (stage.value, stage.retry_key))
+
+
 class Job(BaseModel):
     id: int
     flow_id: int | None
@@ -300,12 +314,12 @@ class Job(BaseModel):
         return placement.get("content") if placement else None
 
     @property
-    def placement_source(self) -> str:
+    def placement_source(self) -> PlacementSource:
         """A completed classification may need a distinct resource Ask before binding."""
         placement = (self.payload or {}).get("placement", {})
         if placement.get("priority_only") and "demand" in placement:
-            return "placement_resources"
-        return "placement"
+            return PlacementSource.RESOURCES
+        return PlacementSource.INITIAL
 
     @property
     def coding_purpose(self) -> CodingPurpose | None:

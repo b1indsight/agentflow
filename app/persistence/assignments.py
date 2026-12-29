@@ -27,12 +27,14 @@ from app.domain.ask import AskFailure
 from app.domain.attempts import SUPERSEDING_DELIVERY_STATES
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
+    PLACEMENT_KEYS,
     CodingBackend,
     Flow,
     FlowPriority,
     Job,
     JobKind,
     JobState,
+    PlacementSource,
     WorkerRecord,
 )
 from app.domain.recovery_policy import (
@@ -63,7 +65,6 @@ from app.persistence.jobs import (
     ACTIVE_ASSIGNMENT_SQL,
     CLEAR_BOUND_WORKER_SLOT_SQL,
     CLEAR_WORKER_SLOT_SQL,
-    PLACEMENT_KEYS,
     WORKSPACE_KINDS_SQL,
     WRITABLE_JOB_SQL,
     JobStore,
@@ -128,7 +129,7 @@ _NEEDS_ASSESSMENT = f"""
 j.kind='initial' AND j.payload->'placement'->>'demand' IS NULL AND (
     (j.payload->'placement' IS NOT NULL AND j.payload->'placement'->'demand' IS NULL)
     OR EXISTS (SELECT FROM jobs followup WHERE followup.source_job_id=j.id
-               AND followup.source_key='placement_resources')
+               AND followup.source_key='{PlacementSource.RESOURCES}')
     OR ((f.priority IS NULL OR {_HAS_RESOURCES})
         AND EXISTS (SELECT FROM workers WHERE repository IS NULL AND NOT draining
                     AND status IN ('online','busy') AND inference->'formats' ? 'json'))
@@ -315,7 +316,7 @@ class AssignmentStore(Repository):
                 " WHERE id=%s AND state='queued' AND kind='initial'"
                 " AND payload->'placement'->'demand' IS NOT DISTINCT FROM %s::jsonb"
                 " AND payload->'placement'->>'content' IS NOT NULL AND " + _ASSIGNMENT_FLOW,
-                (Jsonb(result), initial.id, Jsonb(None) if initial.placement_source == "placement_resources" else None),
+                (Jsonb(result), initial.id, Jsonb(None) if initial.placement_source is PlacementSource.RESOURCES else None),
             )
             if changed:
                 FlowStore(tx).set_initial_priority(flow.id, priority)

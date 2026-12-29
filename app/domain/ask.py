@@ -187,6 +187,13 @@ class ExecutionBudget(AskModel):
     cancel_failure: AskFailure | None = None
     failures: list[AskFailure] = Field(default_factory=list)
 
+    def retry_delayed(self, now: datetime) -> bool:
+        """Measure the provider's delay from settlement, never from the latest scan."""
+        if not self.failures or self.summary is None:
+            return False
+        delay = self.failures[-1].retry_after_seconds
+        return delay is not None and (now - self.summary.finished_at).total_seconds() < delay
+
 
 class AskError(Exception):
     """A failed Ask call without raw provider output or credentials."""
