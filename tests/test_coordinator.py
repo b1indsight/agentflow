@@ -388,6 +388,9 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, service, pe
     else:
         assert all(j.kind is not JobKind.CODING for j in store.jobs.list_jobs(flow.id))
         assert store.attempts.get_delivery(flow.id) is None
+        if not cancelled:
+            error = ConsoleStore(store.database).jobs(flow.id).items[0].error_code
+            assert error == ("verification_error" if reply is not None else "execution_error")
     assert store.jobs.get_job(assigned.id).result_applied_at is not None
 
 
@@ -473,6 +476,7 @@ async def test_failed_ask_blocks_flow_and_retry_reuses_workspace_without_reiniti
     failed = execution.Failed(job_id=assigned.id, assignment_token="ask-fail", error="ask timed out")
     assert store.assignments.record_assignment_result(assigned.id, "worker-a", "ask-fail", "epoch", failed) == "pending"
     assert await subject.results.apply(assigned.id) is JobState.FAILED
+    assert ConsoleStore(store.database).jobs(flow.id).items[0].error_code == "execution_error"
     report_settled(store, assigned.id, epoch="epoch")
     assert store.flows.get_flow(flow.id).state is FlowState.BLOCKED
     assert store.attempts.get_delivery(flow.id) is None
@@ -671,6 +675,8 @@ async def test_ask_branch_collision_retries_with_feedback_and_carries_to_manual_
     assert s2 is JobState.FAILED and store.flows.get_flow(flow.id).state is FlowState.RUNNING
     _, s3 = await _run_ask(store, subject, "ask-3", "fix/two", expected_unavailable=["fix/claimed", "fix/one"])
     assert s3 is JobState.FAILED and store.flows.get_flow(flow.id).state is FlowState.BLOCKED
+    jobs = ConsoleStore(store.database).jobs(flow.id).items
+    assert [job.error_code for job in jobs if job.kind == "ask"] == ["verification_error"] * 3
     notices = [item.body for item in ActivityStore(store.database).page(flow.id).items if item.source == "workflow_result"]
     assert any("fix/claimed" in body and "自动重试 1/2" in body for body in notices)
     assert any("fix/two" in body and "点击重试" in body for body in notices)

@@ -268,6 +268,23 @@ def test_current_schema_restarts_in_a_read_only_transaction(store):
 
 
 @pytest.mark.isolated_schema
+def test_upgrade_refreshes_legacy_job_error_codes_without_activity(store):
+    flow = store.flows.create_flow("owner/repo", 1, None)
+    job = enqueue_job(store, flow.id, JobKind.INITIAL)
+    with store.database.connection() as conn:
+        old = conn.execute("SELECT pg_get_viewdef('console_facts'::regclass) AS definition").fetchone()["definition"]
+        conn.execute("CREATE OR REPLACE VIEW console_facts AS " + old.replace("verification_error", "execution_error"))
+        conn.execute("UPDATE jobs SET verify_last_error='private' WHERE id=%s", (job.id,))
+    query = "SELECT facts->>'error_code' AS code,activity_version FROM console_flows WHERE flow_id=%s"
+    before = sql_one(store, query, (flow.id,))
+    assert before["code"] == "execution_error"
+    store.init_db()
+    assert sql_one(store, query, (flow.id,)) == {
+        "code": "verification_error", "activity_version": before["activity_version"],
+    }
+
+
+@pytest.mark.isolated_schema
 def test_v3_upgrade_backfills_diagnostics_without_creating_activity(store):
     flow = store.flows.create_flow("owner/repo", 1, None)
     job = enqueue_job(store, flow.id, JobKind.INITIAL)

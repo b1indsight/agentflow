@@ -153,7 +153,8 @@ export interface JobSummary {
   updated_at: string;
   created_at: string;
   finished_at: string | null;
-  error_code: string | null;
+  error_code:
+    "preparation_error" | "execution_error" | "verification_error" | null;
 }
 export interface JobPage {
   items: JobSummary[];

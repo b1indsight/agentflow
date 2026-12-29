@@ -407,9 +407,10 @@ class JobStore(Repository):
         self._db.exec(
             "UPDATE jobs SET state=%s,budget=%s,last_error=%s,updated_at=%s,"
             " lease_expires_at=NULL,recovery_deadline=NULL,"
-            " verify_failures=0,verify_next_at=NULL,verify_last_error=NULL,"
+            " verify_failures=0,verify_next_at=NULL,verify_last_error=%s,"
             " result_applied_at=CASE WHEN result_received_at IS NOT NULL THEN %s ELSE NULL END WHERE id=%s",
-            (state, Jsonb(budget.model_dump(mode="json")) if budget else None, last_error, now, now, job.id),
+            (state, Jsonb(budget.model_dump(mode="json")) if budget else None, last_error, now,
+             last_error if state is JobState.FAILED and last_error == job.verify_last_error else None, now, job.id),
         )
         if state in (JobState.DONE, JobState.FAILED):
             self._db.exec("SELECT pg_notify('job_finished_' || md5(current_schema()), %s)", (str(job.id),))

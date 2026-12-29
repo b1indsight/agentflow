@@ -95,8 +95,10 @@ class ResultStore(Repository):
                 if previous is None or previous.digest != plan.digest:
                     raise ValueError("result plan digest conflicts with persisted result")
                 return
+            # A completed verification also retires its mirrored error, not unrelated failures.
             connection.execute(
-                "UPDATE jobs SET verify_failures=0,verify_next_at=NULL,verify_last_error=NULL WHERE id=%s",
+                "UPDATE jobs SET verify_failures=0,verify_next_at=NULL,"
+                " last_error=NULLIF(last_error,verify_last_error),verify_last_error=NULL WHERE id=%s",
                 (plan.job_id,),
             )
             for position, effect in enumerate(plan.effects):

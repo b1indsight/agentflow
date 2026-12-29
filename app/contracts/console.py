@@ -287,7 +287,7 @@ class JobSummary(ConsoleModel):
     updated_at: datetime
     created_at: datetime
     finished_at: datetime | None
-    error_code: str | None
+    error_code: Literal["preparation_error", "execution_error", "verification_error"] | None
 
 
 class JobPage(CursorPage[JobSummary]):
