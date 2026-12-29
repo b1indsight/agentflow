@@ -270,6 +270,54 @@ async def test_history_revoked_while_waiting_to_send(store, prepared_initial, se
     assert result.error == ("cursor_invalid" if race == "error" else "inactive coding assignment")
 
 
+async def test_explicit_history_grant_does_not_grant_fork(store, prepared_initial, server_runtime, monkeypatch):
+    from unittest.mock import Mock
+
+    from app.contracts.conversation import HistoryItem, HistoryPage
+    from app.contracts.protocol.common import ExecutionIdentity
+    from app.contracts.protocol.tools import FlowHistoryQuery, ForkFlow
+    from app.controler.workers.flow.service import FlowToolRejected
+    from app.controler.workflow.job_scheduling import JobSchedulingService
+    from app.domain.models import JobKind
+    from tests.flow_fixtures import enqueue_job
+    from tests.test_flow_search import flow_route
+    from tests.workspace_fixtures import register_worker
+
+    caller, _, _, request, _ = prepared_initial
+    identity = ExecutionIdentity(job_id=request.arguments.job_id, assignment_token="token")
+    target = store.flows.create_flow("other/repo", 9, 42)
+    register_worker(store, "worker-b", repo=target.repo, epoch="epoch")
+    enqueue_job(store, target.id, JobKind.INITIAL)
+    job = JobSchedulingService(store.database).assign_job("worker-b", "other", "epoch")
+    assert job.flow_id == target.id
+    attempt = store.attempts.get_current_attempt(target)
+    attempt.codex_session_id = SESSION
+    store.attempts.update_attempt(attempt)
+    archive = Mock(version=1, attempt_id=attempt.id)
+    archive.page.return_value = HistoryPage(session_id=SESSION, next_cursor="1", items=[
+        HistoryItem(id=f"{SESSION}:1", role="user", kind="message", content={"text": "published"}),
+    ])
+
+    async def read(runtime, cursor=None):
+        query = FlowHistoryQuery(flow_id=target.id, cursor=cursor)
+        return await runtime.tools.read_flow_history(query.to_call(identity), runtime.conversations, "worker-a", "epoch")
+
+    private = server_runtime()
+    with pytest.raises(FlowToolRejected, match="source_unavailable"):
+        await read(private)
+    monkeypatch.setenv("AGENTFLOW_FLOW_READ_RULES",
+                       f'[{{"caller_flow_id":{caller.id},"target_flow_ids":[{target.id}]}}]')
+    shared = server_runtime()
+    monkeypatch.setattr(shared.conversations.activity, "archived_history", Mock(return_value=archive))
+    page = await read(shared)
+    assert page.next_cursor and page.items[0].text == "published"
+    call = flow_route(store, shared, identity.job_id)
+    assert (await call(command=ForkFlow(flow_id=target.id))).error == "fork_source_unavailable"
+    # A saved cursor cannot reopen the target after the controller drops the grant.
+    with pytest.raises(FlowToolRejected, match="source_unavailable"):
+        await read(private, page.next_cursor)
+
+
 async def test_history_requires_live_caller_and_pinned_target(store, prepared_initial, server_runtime, monkeypatch):
     from unittest.mock import AsyncMock, Mock
 

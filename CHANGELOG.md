@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- Flow 搜索和历史读取默认限同一 GitHub App 安装下的同仓库任务。管理员可用 `AGENTFLOW_FLOW_READ_RULES` 为单个 Flow 开放一个或多个跨仓目标，授权不扩展到 Fork。[配置和验证](docs/feature-walkthroughs/first-delivery.md#验证-flow-搜索范围)
+
 - 控制台打开的会话在 Job 成功或失败后自动加载后续记录，保留阅读位置和输入草稿。
 
 - Flow 首次绑定工作区时按有效优先级在整个集群选机，每次选择都扣除本轮容量。每真实落选 3 次临时升一级。派生和 fork 继承直接父级的基础优先级。

@@ -135,6 +135,8 @@ Content-Type: application/json
 
 若页面已经读完，等待写出时调用方分配失效，调用方只会收到 `inactive coding assignment`。参见[写出前撤销权限的测试](../../tests/test_flow_history.py)。
 
+按[跨仓授权示例](first-delivery.md#验证-flow-搜索范围)配置后，Flow 10 可用 `read_flow_history({"flow_id":12})` 读取 12 的当前轮公开消息。12 无权据此反向读取 10，10 也不能 Fork 12。撤销对 12 的授权并重启控制端后，用旧游标读取 12 和直接读取 12 都返回 `source_unavailable`。14 的授权不受影响。见[历史授权测试](../../tests/test_flow_history.py)。
+
 假设你正在 Flow A 中编码，想知道同仓库、同安装的 Flow 42 是否已经开始检查导出。即使两者使用不同机器，也可以让 A 的编码 Agent 调用 `read_flow_history`。这不会给 42 发送消息或创建 Job。
 
 1. 调用 `read_flow_history({"flow_id":42,"limit":2})`。默认读最近 20 条，可选 1 到 100 条。返回的 `attempt_id` 指向当前轮。若读到助手正文和一条 `{"kind":"tool","ref":"t3","status":"not_complete"}`，说明还没有读到对应的工具结果。
