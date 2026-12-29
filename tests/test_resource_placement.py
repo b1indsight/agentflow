@@ -6,18 +6,19 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app.contracts.protocol.execution import AskTask, WorkspaceInitResult
+from app.contracts.protocol.execution import AskTask, Failed, WorkspaceInitResult
 from app.controler.config import ServerSettings
 from app.controler.workflow.ask import AskJobs
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.placement import PlacementService
 from app.domain.ask import (
+    AskFailure,
     AskMessage,
     InferenceCapability,
     StandaloneAskInput,
     StandaloneAskOutput,
 )
-from app.domain.models import JobState
+from app.domain.models import FlowPriority, JobState
 from app.domain.scheduling.policy import evaluate
 from app.domain.scheduling.resources import (
     GPU,
@@ -107,12 +108,13 @@ def test_available_capacity_beats_poll_order(store, service, first):
     assert JobSchedulingService(store.database).assign_job(second, "token", "epoch").flow_id == flow.id
 
 
+@pytest.mark.parametrize("remote_priority", [None])
 @pytest.mark.parametrize("valid", [True, False])
 async def test_wire_assessment_before_workspace_binding(store, remote_flow, monkeypatch, valid):
     flow, server, github, worker, _ = remote_flow
     monkeypatch.setattr("app.worker.transport.workspace.sample", lambda root: machine(12))
     model = StubStandaloneAsk(
-        '{"tier":"small","hard_constraints":{},"evidence":[]}' if valid else '{"tier":"invalid"}'
+        '{"priority":"fix","tier":"small","hard_constraints":{},"evidence":[]}' if valid else '{"tier":"invalid"}'
     )
     release = asyncio.Event()
     schemas = []
@@ -163,7 +165,8 @@ async def test_wire_assessment_before_workspace_binding(store, remote_flow, monk
             scanning.cancel()
             watching.cancel()
         # Codex requires every declared property, including nested fields with defaults.
-        (schema,) = schemas
+        assert len(schemas) == (1 if valid else 2)
+        schema = schemas[0]
         for obj in (schema, schema["$defs"]["HardConstraints"]):
             assert set(obj.get("required", [])) == set(obj["properties"])
             assert obj["additionalProperties"] is False
@@ -403,7 +406,7 @@ async def test_retry_unbound_flow_reassesses_once(store, service, monkeypatch):
         gpu = "cuda" if len(calls) == 1 else "any"
         return StandaloneAskOutput(
             request_id=task.request_id, request_digest=task.digest, adapter_version="mock",
-            text='{"tier":"small","evidence":["CUDA"],"hard_constraints":{"gpu_backend":"' + gpu + '"}}',
+            text='{"priority":"docs","tier":"small","evidence":["CUDA"],"hard_constraints":{"gpu_backend":"' + gpu + '"}}',
         )
 
     monkeypatch.setattr(AskJobs, "ask", infer)
@@ -479,3 +482,256 @@ def test_placement_does_not_extend_jobs_schema(store):
         "SELECT FROM pg_attribute WHERE attrelid='jobs'::regclass AND NOT attisdropped"
         " AND attname IN ('assessment', 'demand', 'placed_at', 'resource_score')"
     )
+
+
+async def assess_pair(store, service, monkeypatch, *, with_ask=False):
+    study = service.create_flow("owner/repo", None, 42, task_content="compare pricing")
+    if with_ask:
+        store.jobs.enqueue_ask(AskTask(input=StandaloneAskInput(messages=[AskMessage(role="user", content="summarize")])))
+    release = service.create_flow("owner/repo", None, 42, task_content="deploy")
+    store.workers.worker_ready("a", "epoch", InferenceCapability(adapter_version="mock"))
+
+    async def infer(self, task):
+        priority = "deploy" if self.flow_id == release.id else "research"
+        return await StubStandaloneAsk(
+            '{"priority":"' + priority + '","tier":"medium","hard_constraints":{},"evidence":[]}'
+        ).ask(task)
+
+    monkeypatch.setattr(AskJobs, "ask", infer)
+    await PlacementService(store.database, RecordingGitHub(), ServerSettings(database_url="test")).scan()
+    return study, release
+
+
+@pytest.mark.parametrize("order", ["ab", "ba"])
+async def test_priority_spills_to_second_worker(store, service, monkeypatch, order):
+    # Both prefer a. Choosing each Flow's best machine independently strands b.
+    for worker, cores in [("a", 8), ("b", 1)]:
+        connect(store, worker, execution_limit=1)
+        provision(store, worker)
+        store.workers.report_resources(worker, "epoch", machine(0, cores))
+    study, release = await assess_pair(store, service, monkeypatch)
+    claim = JobSchedulingService(store.database).assign_job
+    assigned = {w: claim(w, w, "epoch") for w in order}
+    assert assigned["a"].flow_id == release.id
+    assert assigned["b"].flow_id == study.id
+    assert store.flows.get_flow(study.id).scheduling_misses == 0
+
+
+@pytest.mark.parametrize("allow_ask", [True, False])
+async def test_ask_cannot_split_priority_queue(store, service, monkeypatch, allow_ask):
+    # A standalone call inserted between two initializations must not isolate the older one.
+    connect(store, "a", execution_limit=1)
+    provision(store, "a")
+    store.workers.report_resources("a", "epoch", machine(0))
+    study, release = await assess_pair(store, service, monkeypatch, with_ask=True)
+    claim = JobSchedulingService(store.database).assign_job
+    first = claim("a", "one", "epoch", blocked_flows=set() if allow_ask else None)
+    if not first.uses_workspace:
+        assert allow_ask and store.flows.get_flow(study.id).scheduling_misses == 0
+        first = claim("a", "two", "epoch")
+    assert first.flow_id == release.id
+    assert claim("a", "full", "epoch") is None
+    assert store.flows.get_flow(study.id).scheduling_misses == 1
+
+
+@pytest.mark.parametrize(("competitor", "threshold"), [(FlowPriority.DOCS, 3), (FlowPriority.DEPLOY, 15)])
+def test_aging_counts_only_committed_competition(store, service, competitor, threshold):
+    # Two directories share one execution slot. Polling or rolling back cannot age a Flow.
+    connect(store, "a", execution_limit=1)
+    provision(store, "a")
+    provision(store, "a", 1)
+    create = service.flow_service.create_flow
+    study = create("owner/repo", None, 42, task_content="compare prices", priority=FlowPriority.RESEARCH)
+    for n in range(1, threshold + 2):
+        release = create("owner/repo", None, 42, task_content="urgent", priority=competitor)
+        if n == 1:
+            with pytest.raises(RuntimeError, match="rollback"), store.transaction() as tx:
+                assert JobSchedulingService(tx.database).assign_job("a", "rolled-back", "epoch").flow_id == release.id
+                raise RuntimeError("rollback")
+            assert store.flows.get_flow(study.id).scheduling_misses == 0
+        claim = JobSchedulingService(store.database).assign_job
+        job = claim("a", str(n), "epoch")
+        if n > threshold:
+            assert job.flow_id == study.id
+            saved = store.flows.get_flow(study.id)
+            assert saved.priority == FlowPriority.RESEARCH and saved.scheduling_misses == 0
+            break
+        assert job.flow_id == release.id
+        assert claim("a", "empty", "epoch") is None
+        assert store.flows.get_flow(study.id).scheduling_misses == n
+        assert store.assignments.finish_assignment(job.id, "a", str(n), JobState.DONE, "epoch")
+        assert store.flows.release_flow_execution(release.id)
+
+
+@pytest.mark.parametrize("first", ["priority", "constraints"])
+async def test_placement_retry_keeps_valid_fields(store, service, monkeypatch, first):
+    # A partial answer followed by a timeout must not drop a valid CUDA restriction or priority.
+    from app.domain.ask import AskError
+
+    flow = service.create_flow("owner/repo", None, 42, task_content="deploy CUDA")
+    connect(store, "a")
+    provision(store, "a")
+    store.workers.report_resources("a", "epoch", machine(0).model_copy(update={"gpus": []}))
+    store.workers.worker_ready("a", "epoch", InferenceCapability(adapter_version="mock"))
+    calls = []
+
+    async def infer(self, task):
+        calls.append(task.output_schema["properties"])
+        if len(calls) > 1:
+            raise AskError(AskFailure(code="execution_timeout"), settled=True)
+        text = ('{"priority":"deploy"}' if first == "priority" else
+                '{"tier":"small","hard_constraints":{"gpu_backend":"cuda"},"evidence":["CUDA"]}')
+        return await StubStandaloneAsk(text).ask(task)
+
+    monkeypatch.setattr(AskJobs, "ask", infer)
+    placement = PlacementService(store.database, RecordingGitHub(), ServerSettings(database_url="test"))
+    await placement.scan()
+    await placement.scan()
+    assert len(calls) == 2 and ("priority" in calls[1]) == (first == "constraints")
+    assert store.flows.get_flow(flow.id).priority == ("deploy" if first == "priority" else "feat")
+    job = JobSchedulingService(store.database).assign_job("a", "first", "epoch")
+    assert (job is None) == (first == "constraints")
+    if first == "constraints":
+        study = service.flow_service.create_flow(
+            "owner/repo", None, 42, task_content="research", priority=FlowPriority.RESEARCH,
+        )
+        await placement.scan()
+        assert JobSchedulingService(store.database).assign_job("a", "next", "epoch").flow_id == study.id
+    assert store.flows.get_flow(flow.id).scheduling_misses == 0
+
+
+async def test_classification_without_reports_expires_after_provider_loss(store, service, monkeypatch):
+    flow = service.create_flow("owner/repo", None, 42, task_content="deploy")
+    connect(store, "a")
+    provision(store, "a")
+    store.workers.worker_ready("a", "epoch", InferenceCapability(adapter_version="mock"))
+    placement = PlacementService(store.database, RecordingGitHub(), ServerSettings(database_url="test"))
+    await placement.scan()
+    initial, call = store.jobs.list_jobs(flow.id)
+    assert set(AskTask.from_job(call).input.output_schema["properties"]) == {"priority"}
+    store.workers.worker_ready("a", "epoch", InferenceCapability(adapter_version="mock", formats=frozenset({"text"})))
+    store.assignments.sweep_expired_assignments()
+    assert store.jobs.get_job(call.id).state is JobState.QUEUED
+    later = store.database.now() + store.database.recovery_grace
+    monkeypatch.setattr(store.database, "_clock", lambda: later)
+    store.assignments.sweep_expired_assignments()
+    await placement.scan()
+    assert store.flows.get_flow(flow.id).priority == "feat"
+    assert JobSchedulingService(store.database).assign_job("a", "claim", "epoch").id == initial.id
+
+
+@pytest.mark.isolated_schema
+def test_priority_upgrade_does_not_refresh_old_cards(store, service):
+    from app.persistence.console import ConsoleStore
+
+    flow = service.create_flow("owner/repo", None, 42, task_content="research")
+    console = ConsoleStore(store.database)
+    assert console.detail(flow.id).priority is None
+    store.database.exec("UPDATE console_flows SET facts=facts-'priority' WHERE flow_id=%s", (flow.id,))
+    store.database.exec("ALTER TABLE flows DROP COLUMN priority, DROP COLUMN scheduling_misses")
+    store.init_db()
+    assert console.detail(flow.id).priority == FlowPriority.RESEARCH
+    assert not store.database.scalar("SELECT facts ? 'priority' FROM console_flows WHERE flow_id=%s", (flow.id,))
+
+
+@pytest.mark.usefixtures("recording_resources")
+async def test_oversized_issue_can_still_bind(store, service, monkeypatch):
+    # A valid Issue can exceed the Ask byte limit once the multibyte text is serialized.
+    body = "调" * 45_000
+
+    async def refetch(issue):
+        return Issue(issue.repository, issue.number, title="Build", body=body, state="open")
+
+    monkeypatch.setattr(Issue, "refetch", refetch)
+    flow = service.create_flow("owner/repo", 8, 42)
+    connect(store, "a")
+    provision(store, "a")
+    store.workers.report_resources("a", "epoch", machine(0))
+    store.workers.worker_ready("a", "epoch", InferenceCapability(adapter_version="mock"))
+    placement = PlacementService(store.database, RecordingGitHub(), ServerSettings(database_url="test"))
+    await placement.scan()
+    initial, = store.jobs.list_jobs(flow.id)
+    assert initial.placement_content == "Build\n\n" + body
+    assert store.flows.get_flow(flow.id).priority == FlowPriority.FEAT
+    assert initial.payload["placement"]["degraded"]
+    assert not store.assignments.pending_assessments()
+    assert JobSchedulingService(store.database).assign_job("a", "claim", "epoch").id == initial.id
+
+
+async def test_placement_retry_uses_saved_failure_time(store, service, monkeypatch):
+    # Restart during a rate limit. The original deadline still applies, but a
+    # second rate limit must settle immediately without creating a third Job.
+    flow = service.create_flow("owner/repo", None, 42, task_content="deploy")
+    connect(store, "a")
+    store.workers.worker_ready("a", "epoch", InferenceCapability(adapter_version="mock"))
+    now = store.database.now()
+    monkeypatch.setattr(store.database, "_clock", lambda: now)
+    claim = JobSchedulingService(store.database).assign_job
+
+    async def scan():
+        await PlacementService(store.database, RecordingGitHub(), ServerSettings(database_url="test")).scan()
+
+    await scan()
+    for token in ("first", "retry"):
+        call = claim("a", token, "epoch", execute=False, blocked_flows=set())
+        assert store.assignments.authorize_dispatch(call.id, "a", token, "epoch")
+        assert store.assignments.start_assignment(call.id, call.attempt_id, "a", token, "epoch")
+        result = Failed(job_id=call.id, assignment_token=token, error=AskFailure(code="rate_limited", retry_after_seconds=30))
+        assert store.assignments.record_assignment_result(call.id, "a", token, "epoch", result) == "pending"
+        assert store.jobs.complete_persisted_result(call.id, JobState.FAILED)
+        await scan()
+        if token == "first":
+            now += timedelta(seconds=29)
+            await scan()
+            assert len(store.jobs.list_jobs(flow.id)) == 2
+            assert store.flows.get_flow(flow.id).priority is None
+            now += timedelta(seconds=1)
+            await scan()
+    assert len(store.jobs.list_jobs(flow.id)) == 3
+    assert store.flows.get_flow(flow.id).priority == FlowPriority.FEAT
+
+
+async def test_provider_recovery_shares_inventory_and_resets_grace(store, service, monkeypatch):
+    # A short outage must not consume the grace period of a later outage.
+    from app.persistence.database import Database
+
+    connect(store, "a")
+    provider = InferenceCapability(adapter_version="mock")
+    store.workers.worker_ready("a", "epoch", provider)
+    flows = [service.create_flow("owner/repo", None, 42, task_content=body) for body in ("deploy", "study")]
+    await PlacementService(store.database, RecordingGitHub(), ServerSettings(database_url="test")).scan()
+    calls = [store.jobs.list_jobs(f.id)[1].id for f in flows]
+    reads = 0
+    query_all = Database.all
+
+    def counted(db, query, *args, **kwargs):
+        nonlocal reads
+        if isinstance(query, str) and "FROM workers" in query and "inference IS NOT NULL" in query:
+            reads += 1
+        return query_all(db, query, *args, **kwargs)
+
+    monkeypatch.setattr(Database, "all", counted)
+    store.workers.worker_ready("a", "epoch", None)
+    store.assignments.sweep_expired_assignments()
+    assert reads == 1
+    assert all(store.jobs.get_job(key).recovery_deadline for key in calls)
+    store.workers.worker_ready("a", "epoch", provider)
+    store.assignments.sweep_expired_assignments()
+    assert reads == 2
+    assert all(store.jobs.get_job(key).recovery_deadline is None for key in calls)
+
+
+def test_freezing_issue_excludes_concurrent_first_binding(store, service):
+    # The provider went offline while fetching an Issue. A poll can see the
+    # unfrozen INITIAL until commit, but must not allocate it during the write.
+    flow = service.create_flow("owner/repo", 8, 42)
+    initial, = store.jobs.list_jobs(flow.id)
+    connect(store, "a")
+    provision(store, "a")
+    with store.transaction() as writer:
+        assert writer.assignments.freeze_assessment(initial, "requires CUDA")
+        with store.transaction() as poll:
+            poll.database.lock_workers()
+            assert not poll.assignments.first_bindings(poll.database.now())
+    assert JobSchedulingService(store.database).assign_job("a", "early", "epoch") is None
+    assert store.assignments.pending_assessments()

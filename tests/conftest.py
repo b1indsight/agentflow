@@ -297,6 +297,11 @@ def delivered_revision_flow(store):
 
 
 @pytest.fixture
+def remote_priority():
+    return models.FlowPriority.FEAT
+
+
+@pytest.fixture
 def initial_body():
     return "Body"
 

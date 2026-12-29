@@ -54,11 +54,13 @@ from tests.worker_fixtures import (
 @pytest.fixture
 def remote_flow(
     store, tmp_path, monkeypatch, recording_resources, server_runtime, request, coding_seed, fast_server_poll, offline_gh,
+    remote_priority,
 ):
     """Use the normal coordinator/executor; only GitHub and the coding agent are scripted."""
-    flow = required(ControlService(database=store.database).create_flow("owner/repo", 8, 42, base_branch="trunk"))
-    # The connection-only fixture has no placement loop. Simulate a legacy fleet
-    # unless a test explicitly supplies observations and starts assessment.
+    # Connection-only tests have no placement loop. Start them already classified.
+    flow = required(ControlService(database=store.database).flow_service.create_flow(
+        "owner/repo", 8, 42, base_branch="trunk", priority=remote_priority,
+    ))
     monkeypatch.setattr("app.worker.transport.workspace.sample", lambda root: None)
     github = RecordingGitHub()
     server = server_runtime(github=github)
@@ -313,7 +315,9 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, service, r
         await wait_until(lambda: not store.stops.pending_for_worker("worker-1"))
         assert required(store.jobs.get_job(intent.job_id)).started_at is None
         assert required(store.flows.get_flow_execution(flow.id)).released_at is not None
-        other = required(control.create_flow("owner/repo", 9, 42, base_branch="trunk"))
+        other = required(control.flow_service.create_flow(
+            "owner/repo", 9, 42, base_branch="trunk", priority=flow.priority,
+        ))
         await wait_until(lambda: any(j.kind.value == "initial" and j.started_at for j in store.jobs.list_jobs(other.id)))
         assert [stop.model_dump() for stop in stops] == [intent.fence().model_dump()]
 

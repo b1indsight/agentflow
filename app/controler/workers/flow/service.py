@@ -48,6 +48,7 @@ from app.domain.models import (
     Flow,
     FlowDelivery,
     FlowExecution,
+    FlowPriority,
     Job,
     JobKind,
 )
@@ -274,7 +275,7 @@ class FlowToolService:
                 created = FlowService(tx).create_flow(
                     caller.repo, None, caller.installation_id, base_branch=base_branch, base_sha=base_sha,
                     task_content=command.task_content, coding_agent=backend, coding_model=command.model,
-                    depends_on=command.depends_on,
+                    depends_on=command.depends_on, priority=caller.priority or FlowPriority.RESEARCH,
                     turn=_sender(caller, job, request),
                 )
             except FlowQuotaError as exc:

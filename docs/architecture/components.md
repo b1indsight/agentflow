@@ -95,7 +95,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 共享 skill 由工作端后台同步，使用来源仓库单独的只读授权。`INITIAL` 阶段取当前来源最近成功发布的本地快照，固定该槽位的快照引用并立即链接不冲突的常驻项；随后同一工作区执行只读 `ASK` 准备作业（使用当前后端的工具模型设置，无推送凭据与 MCP），在同一回合内原地完成分支命名与可选 skill 选择并在本地建软链（已有分支且无可选 skill 时零模型调用短路）；`CODING` 阶段直接沿用已建好的链接，不再安装 skill 或调用选 skill 模型。同步时依据工作区链接、槽位固定引用和正在进行的安装回收旧版，至少保留一份快照，见[安装与回收逻辑](../../app/worker/workspace/skill.py)。
 
-独立 Ask 可判断 PR 评审评论是在提问还是要求修改，无需占用原 Flow 的代码目录。[调度器](../../app/controler/workflow/job_scheduling.py)将这些 Ask 和工作区任务放在同一候选列表中，按创建顺序匹配资源。符合条件时优先使用控制端托管的 bub 推理 worker，也可以由支持推理的 Agent Worker（含仅执行推理的原生 Worker）在独立会话中完成；Agent Worker 优先按该 Flow 当前 Attempt 的 `coding_agent` 选后端并读取对应工具模型设置，缺失或未授权时回退到 Worker 排名第一的后端。如何由判断变成下一轮编码，见[评审循环](review-loop.md)。
+独立 Ask 可判断 PR 评审评论是在提问还是要求修改，无需占用原 Flow 的代码目录。[调度器](../../app/controler/workflow/job_scheduling.py)先在全局排好首次绑定的 Flow，再把本机获选的初始化任务与已绑定工作、重新绑定和独立 Ask 按创建顺序匹配各自的槽位。符合条件时优先使用控制端托管的 bub 推理 worker，也可以由支持推理的 Agent Worker（含仅执行推理的原生 Worker）在独立会话中完成；Agent Worker 优先按该 Flow 当前 Attempt 的 `coding_agent` 选后端并读取对应工具模型设置，缺失或未授权时回退到 Worker 排名第一的后端。如何由判断变成下一轮编码，见[评审循环](review-loop.md)。
 
 ### 编码尚未退出时，其他 Flow 如何读取进度？
 
@@ -141,7 +141,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 ### 分到一个位置，不等于已经启动进程
 
-1. **领取。** 控制端轮询时调用 [`JobSchedulingService.assign_job(worker_id, token, connection_epoch, execute=…, blocked_flows=…)`](../../app/controler/workflow/job_scheduling.py)。三个身份参数分别表示哪台机器、哪次分配、哪条连接。调度器按创建顺序检查可用槽位。工作区沿用原 Flow 的绑定，默认槽位可执行无需仓库的 Ask。返回 `None` 表示本次没有领到匹配的工作；返回 `Job` 只意味着分配已记录。
+1. **领取。** 控制端轮询时调用 [`JobSchedulingService.assign_job(worker_id, token, connection_epoch, execute=…, blocked_flows=…)`](../../app/controler/workflow/job_scheduling.py)。三个身份参数分别表示哪台机器、哪次分配、哪条连接。调度器先计算[首次工作区选择](#首次工作区选择)，再领取本机可执行的工作。工作区沿用原 Flow 的绑定，默认槽位可执行无需仓库的 Ask。返回 `None` 表示本次没有领到匹配的工作；返回 `Job` 只意味着分配已记录。
 2. **准备与授权。** [`JobCoordinator.initialize_execution`](../../app/controler/workflow/coordinator.py)用该 Job 和同一组身份准备任务、模型设置和临时授权：`ASK` 读取工具模型设置且不签发 GitHub 推送令牌，`CODING` 读取编码模型设置并签发推送令牌。成功返回 `ExecutionInputs`，与 Job 一起入队；也可能返回 `JobState`，此时连接处理器应重新排队或结束这次准备，不能把状态值发给编码器。即便准备成功，发送前仍须经过 [`AssignmentStore.authorize_dispatch` 的调用点](../../app/controler/workers/assignment_dispatch.py)：准备期间收到的取消，不能因为参数已经组装好就被忽略。
 3. **执行。** [`WorkerStateCallbacks.on_execute`](../../app/worker/transport/state.py)核对连接已就绪、调用编号与分配凭据匹配，再交给本机执行对象。重复送达且已越过接收阶段的分配不会再启动编码器。只有 INITIAL 可以调用 [`RepositoryWorkspaces.prepare`](../../app/worker/workspace/workspaces.py)，按日志绑定对齐仓库并安装常驻 Skill。工作区 ASK、CODING 和差异查询用同步的 `get(binding)` 打开就绪目录。两者都返回 `WorkspaceCheckout`，每次访问复核归属与基线，差异查询和 Git 身份配置在取得仓库锁后复核。
 4. **调用编码后端。** [`WorkerExecutor.execute`](../../app/worker/execution/executor.py)按任务类型三路分发（初始化、只读 Ask、编码），接收可选临时授权、分配级执行上下文和工具调用接口，返回对应的 `ExecutionResult`。[编码提示词](../../app/worker/execution/prompts.py)按首轮、续接、修订及纠错组装，后端与历史读取器共用[消息封包](../../app/contracts/turn_content.py)。独立 Ask 在临时目录运行。工作区 Ask 只读运行并核验仓库洁净与 HEAD 未移动。编码任务在单循环中统一处理首轮启动/续跑与纠错重试，并在退出凭据脱敏作用域后补充差异与用量。合并后由[停止回执](../../app/persistence/stops.py)和结果记录决定何时释放工作区。[业务回调](../../app/worker/transport/business.py)接收 `worker.flow_archived`，在独立有界 `ConnectionTaskPool` 中执行 `WorkerRuntime.archive_session` 并回复结果（不占用 `Session._watches` 槽位），并在事件循环 `prepare()` 中纯内存核对待发工具调用。只有有效的 Amp 线程交给驱动归档，无需占用工作区。[`CodingAgent.start` 和 `resume`](../../app/worker/agents/base.py)只在调用方指定的目录运行后端；后者还需要明确的会话 ID。它们返回编码进程的结果，解释最终 JSON 是否满足业务契约仍是执行器的责任。
@@ -266,10 +266,12 @@ Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.
 
 ## 首次工作区选择
 
-启动依赖放行、INITIAL 入队后，[PlacementService](../../app/controler/workflow/placement.py) 在推理前读取 Issue 标题和正文，把输入冻结到 INITIAL 的 `payload.placement.content` 并复用 AskJobs。评估完成后在同一对象保存 `demand` 和 `degraded`。新建 INITIAL 时去掉旧评估，避免手动重试沿用旧结果。读取失败由准备阶段的重试策略判定，永久错误或预算耗尽时通过控制端结果收件箱结算。初始化后 ASK 和首次编码使用同一份快照。推理走独立槽，等待结果时不占编码工作区。
+启动依赖放行、INITIAL 入队后，[PlacementService](../../app/controler/workflow/placement.py) 在推理前读取 Issue 标题和正文，先锁住所属 Flow，再把输入冻结到 INITIAL 的 `payload.placement.content` 并复用 AskJobs。评估完成后在同一对象保存 `demand` 和 `degraded`。新建 INITIAL 时去掉旧评估，避免手动重试沿用旧结果。读取失败由准备阶段的重试策略判定，永久错误或预算耗尽时通过控制端结果收件箱结算。初始化后 ASK 和首次编码使用同一份快照。推理走独立槽，等待结果时不占编码工作区。
 
-需求评估通过独立 Ask 执行，以 `source_job_id` 关联 INITIAL，以 `source_key=placement` 去重。排队和运行中的推理不再进入待评估列表。控制端监听调度和 Job 完成通知，读取已保存的结果并校验，写入需求的事务同时通知 Worker 重新尝试领取。定期扫描负责补偿遗漏的通知与到期的重试。评估流程通过 `database_work` 在事件循环外执行同步数据库操作。
+扫描一次读取待评估的 INITIAL、基础优先级、绑定历史、直接输入和集群资源上报状态。仅在需要读取 Issue 时另取完整 Flow。根 Flow 的基础优先级和资源需求通过同一个独立 Ask 评估。已有定级时只评估资源，缺少资源上报时只定级。以 `source_job_id` 关联 INITIAL，`source_key` 区分资源评估、单独定级和各自的一次补评。临时失败或输出无效时保留已验证的部分，再用标准 Job 补评缺失部分。若失败结果指定了重试间隔，从该 Job 的完成时间起算，重启后仍按原时间补评。排队和运行中的推理不再进入待评估列表。控制端监听调度和 Job 完成通知，读取已保存的结果并校验，写入需求的事务同时通知 Worker 重新尝试领取。定期扫描负责补偿遗漏的通知与到期的重试。评估流程通过 `database_work` 在事件循环外执行同步数据库操作。
 
-没有在线 JSON 推理能力时使用中档，纯旧版集群沿用原领取顺序。推理失败也按中档降级，无法保证识别自然语言中的约束。已绑定的 ASK、编码和续跑不重新选机。
+没有在线 JSON 推理能力、冻结的输入超过 Ask 请求上限或补评后仍有缺项时，新根 Flow 缺失的分类按 `feat` 处理，缺失的资源需求按中档降级。Job 巡检每轮为排队中的评估共用一份推理能力清单。[恢复策略](../../app/domain/recovery_policy.py)在持续缺少兼容 Worker 达到宽限期后决定结算。兼容 Worker 恢复时即清除期限，即使它还在忙。已有卡片缺少优先级字段时按 `research` 读取。
 
-[采集器](../../app/worker/resources.py) 通过 Register 和空闲期也会发送的 Inventory 上报执行环境。先升级控制端，再升级 Worker。WorkerStore 按连接代次更新快照。[领域策略](../../app/domain/scheduling/resources.py) 按系统、架构和 GPU 枚举过滤候选，用 45 秒内的余量按等级目标打分。要求 GPU 时需有新鲜的设备信息。所需资源实测为零时等待，正余量低于目标按比例降分。每次调度查询只解析一次各 Worker 快照并汇总预留，领取复查重新计算。Linux cgroup v2 下按 CPU 配额和使用量增量计算可用核数，按内存限额和当前用量计算余量。[JobSchedulingService](../../app/controler/workflow/job_scheduling.py) 在事务内调用 AssignmentStore 获取候选和快照，按队列顺序尝试领取，在 Worker、Flow 和 Job 锁内重新取快照复查。控制台、循环等待检测和领取共用[调度算法](../../app/domain/scheduling/policy.py)。算法只读取快照，计算预留、资格、排名和等待原因。AssignmentStore 负责查询、加锁和持久化绑定。分数只在本次查询内有效，绑定时间取 `flow_executions.bound_at`。Worker 在采样前记录活跃执行调用 ID。快照未覆盖的活跃执行按同一 Flow、Attempt、Worker、工作区和代次下最近一条已分配 INITIAL 的等级预留，扣除后不足则等待下次同步。CUDA 设置可见范围时由独立进程查询驱动，按 UUID 匹配显存。该预算不限制进程实际使用量。
+[AssignmentStore](../../app/persistence/assignments.py) 在 Worker 锁内选出全局就绪且没有任何绑定记录的 Flow，并锁定这些竞争者。[领域策略](../../app/domain/scheduling/policy.py)将每 3 次落选折算为临时一级，最高为 `deploy`。同级先比较落选次数，再按 INITIAL 的创建时间和 ID 排队。每个 Flow 从剩余容量中选机，扣减整机执行名额、仓库目录和配额以及资源预算。无匹配时保留排队资格。轮询连接只提交本机首个获选项，其他机器的分配不写租约。首次绑定与 [FlowStore](../../app/persistence/flows.py) 的记账一起提交，获选者保存本次排名采用的基础优先级并清零落选次数，能竞争该名额且未分到任何机器者各加一次。已绑定工作和释放后重新绑定沿用原规则。
+
+[采集器](../../app/worker/resources.py) 通过 Register 和空闲期也会发送的 Inventory 上报执行环境。先升级控制端，再升级 Worker。WorkerStore 按连接代次更新快照。[领域策略](../../app/domain/scheduling/resources.py) 按系统、架构和 GPU 枚举过滤候选，用 45 秒内的余量按等级目标打分。要求 GPU 时需有新鲜的设备信息。所需资源实测为零时等待，正余量低于目标按比例降分。每轮调度只解析一次各 Worker 快照并汇总预留。Linux cgroup v2 下按 CPU 配额和使用量增量计算可用核数，按内存限额和当前用量计算余量。[JobSchedulingService](../../app/controler/workflow/job_scheduling.py) 在事务内读取容量快照，领取前在 Worker、Flow 和 Job 锁内复查连接、任务和具体目录。控制台、循环等待检测和领取共用[调度算法](../../app/domain/scheduling/policy.py)。算法只读取快照，计算预留、资格、排名和等待原因。AssignmentStore 负责查询、加锁和持久化绑定。分数只在本次查询内有效，绑定时间取 `flow_executions.bound_at`。Worker 在采样前记录活跃执行调用 ID。快照未覆盖的活跃执行按同一 Flow、Attempt、Worker、工作区和代次下最近一条已分配 INITIAL 的等级预留，扣除后不足则等待下次同步。CUDA 设置可见范围时由独立进程查询驱动，按 UUID 匹配显存。该预算不限制进程实际使用量。

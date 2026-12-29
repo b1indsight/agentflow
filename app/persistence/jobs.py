@@ -537,7 +537,8 @@ class JobStore(Repository):
     def enqueue_ask(
         self, task: AskTask, *, flow_id: int | None = None, owner: Flow | None = None,
         metadata: dict[str, object] | None = None, source_job_id: int | None = None, source_key: str | None = None,
-        batch_id: int | None = None, initial_id: int | None = None, validation: Literal["text", "review"] = "text",
+        batch_id: int | None = None, initial_id: int | None = None, placement_key: str = "placement",
+        validation: Literal["text", "review"] = "text",
     ) -> Job:
         """Freeze one Ask, insert it once and link its source in the same transaction."""
         if owner is not None and (self._db._bound_connection is None or flow_id is not None):
@@ -558,12 +559,12 @@ class JobStore(Repository):
             else:
                 if owner is not None or metadata is not None or source_job_id is not None or source_key is not None:
                     raise ValueError("a frozen call cannot inherit workspace metadata")
-                prepared = jobs._resolve_source(task.input, flow, batch_id, initial_id, validation)
+                prepared = jobs._resolve_source(task.input, flow, batch_id, initial_id, validation, placement_key)
                 if isinstance(prepared, Job):
                     return prepared
                 budget = prepared
                 if initial_id is not None:
-                    source_job_id, source_key = initial_id, "placement"
+                    source_job_id, source_key = initial_id, placement_key
                 if task.input.request_id != budget.logical_call_id:
                     task = task.model_copy(update={"input": task.input.model_copy(update={"request_id": budget.logical_call_id})})
             payload = {**(metadata or {}), "ask": task.model_dump(mode="json")}
@@ -579,7 +580,7 @@ class JobStore(Repository):
 
     def _resolve_source(
         self, task: StandaloneAskInput, flow: Flow | None, batch_id: int | None, initial_id: int | None,
-        validation: Literal["text", "review"],
+        validation: Literal["text", "review"], placement_key: str,
     ) -> ExecutionBudget | Job:
         """Reuse the original logical request across scans and restarts."""
         tx = self._db
@@ -599,11 +600,16 @@ class JobStore(Repository):
                     or not flow.accepts(JobKind.ASK)):
                 raise AskError(AskFailure(code="cancelled"))
             linked = tx.one(
-                "SELECT * FROM jobs WHERE source_job_id=%s AND source_key='placement'",
-                (initial_id,), model=Job,
+                "SELECT * FROM jobs WHERE source_job_id=%s AND source_key=%s",
+                (initial_id, placement_key), model=Job,
             )
             if linked is not None:
                 return linked
+            # A resource report can arrive after classification-only inference.
+            # Keep this new assessment pending even if the reporter disconnects.
+            placement = (initial.payload or {})["placement"]
+            if placement_key == "placement" and placement.get("classification_only"):
+                tx.exec("UPDATE jobs SET payload=payload #- '{placement,classification_only}' WHERE id=%s", (initial_id,))
         previous = None
         batch = None
         if batch_id is not None:
@@ -779,7 +785,7 @@ class JobStore(Repository):
 
     def recover_locked(
         self, job: Job, flow: Flow | None, *, now: datetime, has_pending_stop: bool = False,
-        disconnected: bool = False, deadline: datetime | None = None,
+        disconnected: bool = False, deadline: datetime | None = None, provider_available: bool | None = None,
     ) -> JobState | None:
         """Recover one locked claim. Never overwrite an inbox or free an unconfirmed writer."""
         if not disconnected and job.budget is not None and job.state is JobState.RUNNING:
@@ -788,7 +794,9 @@ class JobStore(Repository):
                 " AND status IN ('online','busy')",
                 (job.assigned_worker_id, job.budget.assignment_epoch),
             )
-        action = decide_job_recovery(job, now, disconnected=disconnected, has_pending_stop=has_pending_stop)
+        action = decide_job_recovery(
+            job, now, disconnected=disconnected, has_pending_stop=has_pending_stop, provider_available=provider_available,
+        )
         if action is RecoveryAction.FENCE and deadline is not None:
             self._db.exec(
                 "UPDATE jobs SET recovery_deadline=COALESCE(recovery_deadline,%s),updated_at=%s"
@@ -796,6 +804,12 @@ class JobStore(Repository):
             )
         if action is RecoveryAction.LOST:
             return self.settle_locked(job, AskFailure(code="connection_closed"), flow=flow)
+        if action is RecoveryAction.UNAVAILABLE:
+            return self.settle_locked(job, AskFailure(code="unavailable"), flow=flow)
+        if action in (RecoveryAction.START_PROVIDER_GRACE, RecoveryAction.CLEAR_PROVIDER_GRACE):
+            expires = now + self._db.recovery_grace if action is RecoveryAction.START_PROVIDER_GRACE else None
+            self._db.exec("UPDATE jobs SET recovery_deadline=%s WHERE id=%s", (expires, job.id))
+            return self.check_cancellation(job, flow=flow)
         if action is RecoveryAction.CHECK_CANCEL:
             return self.check_cancellation(job, flow=flow)
         if action is RecoveryAction.REQUEUE:

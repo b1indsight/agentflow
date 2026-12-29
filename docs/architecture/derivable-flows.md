@@ -25,6 +25,8 @@
 
 ### 启动依赖与父子归属
 
+创建子 Flow 时，[调用方](../../app/controler/workers/flow/service.py)在持锁事务内传递自己的基础优先级。普通派生和 fork 都按直接父级定级，来源 Flow 和启动依赖不参与定级。子级的落选次数从零开始，资源需求独立评估。见[交叉 fork 测试](../../tests/test_lossy_flow_fork.py)。
+
 父子列表不约束顺序。`depends_on` 只能在创建新任务时一次指定，目标须已存在、同仓库同安装、非历史只读，允许不同父级。调用方传入严格正整数 ID。控制端在插入前检查重复项和目标可见性，只有新节点能指向已有节点。启动依赖保存在新 Flow 自身的字符串数组中，重开时原样保留。A 从 B 分叉出 C 时，C 登记为 A 的子项，沿用 B 的原始检出规则，无需等待 A 或 B 完成。通过 `search_flows` 查询 `child_flow_ids`、`depends_on` 和 `start_wait`，具体操作见[首次启动走查](../feature-walkthroughs/first-delivery.md#提前创建有前置依赖的-flow)。
 
 主动取消沿 `depends_on` 从前置走向下游，跨父级也生效。已归档、正在收尾或已首次放行的节点截断该路径。多前置只需其中一个被主动取消，菱形汇合处只归档一次。默认归档时，只有父子关系的任务保持原状。单独重开上游不恢复下游。详见[取消与重新开工](../feature-walkthroughs/continuation.md#任务还在等待首次启动)。
