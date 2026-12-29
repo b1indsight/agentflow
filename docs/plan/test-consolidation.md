@@ -8,7 +8,45 @@
 
 文件按被验证的操作归组。只有入口、触发条件和预期结果都相同，才把重复用例收成一个。相同准备步骤可以共用，不同的失败时机仍要能单独复现。
 
-例如，读取分支时，HTTP 状态决定是否重试，成功响应中的 SHA 长度影响[分支解析](../../app/github/repositories.py)。两项判断发生在不同阶段，因此用两组输入覆盖它们。
+### 精简哪些用例
+
+这次只调整后端测试。每条非法输入只触发一项校验。格式差异在校验模块直接测试，避免为同一结果反复创建任务、写数据库和调用 Git。
+
+| 场景 | 可以合并的部分 | 必须保留的检查 |
+| --- | --- | --- |
+| [Worker 消息](../../tests/test_protocol.py) | 固定的旧整数版本和上一版本都触发版本不匹配。旧浮点版本与当前版本的浮点写法都触发类型错误。停止请求有无 `flow_id` 时，漏传 `request_id` 的错误相同。 | 保留相邻新旧版本、当前版本的浮点和字符串形式。停止请求保留两种合法身份、缺失与空请求编号、非法分配身份和消息方向。历史回执继续由[持久化解码测试](../../tests/test_receipts.py)覆盖。 |
+| [首次编码与命名](../../tests/test_coordinator.py) | 四种任务前缀均由测试直接返回 `feat/remove-login`，无法验证模型如何生成分支名。保留含作用域和破坏性变更标记的 `feat(auth)!: remove login` 走完整流程。 | 原文传给 Ask，答复前不能派发编码，答复后标题和分支一致，分支通过 Git 检查。长度上限、近似保留前缀等输入交给[命名规则](../../app/domain/branches.py)直接验证。数据库仍覆盖成功、非法标题、非法分支、任务失败、取消、写入中断回滚和重放。 |
+| [首轮编码失败](../../tests/test_coordinator.py) | [失败处理](../../app/controler/workflow/initial.py)在读取交付记录前就生成诊断。将每条诊断与一种 PR 状态配对，选同一条诊断在有、无 PR 时各运行一次。 | 保留工作区、推送、两种执行超时、缺少阶段或详情的示例。核对错误正文、活动显示、Flow 阻塞和没有 GitHub 副作用。已请求开 PR 后失败仍单独验证。 |
+| [Worker 配置](../../tests/test_config.py) | 显式传入 `true` 与默认值相同，即使环境变量被忽略也会通过。改为检查默认开启和显式关闭，凭据拒绝只在专门的凭据用例中验证。 | 保留大小写混用、空值不能掩盖凭据、错误消息与子进程环境不泄漏凭据。[运行时测试](../../tests/test_worker_runtime.py)继续检查旧隔离设置不能恢复已关闭的推理权限。 |
+
+### 验收示例
+
+在[协议测试](../../tests/test_protocol.py)中，用同一条有效消息分别改变确认标记的类型和字段配对。现有输入在传入 `1` 或 `"true"` 时还缺少 `ack_id`。如果解析器开始把它们转换成布尔值，配对检查仍会报错，原测试就发现不了类型约束被放宽。
+
+```python
+payload = [call("server.execution_started", IDENTITY)]
+ack_id = "c" * 32
+messages.parse_worker_message(json.dumps(message(payload, ack=True, ack_id=ack_id)))
+for value in (1, "true"):
+    with pytest.raises(ValidationError):
+        messages.parse_worker_message(json.dumps(message(payload, ack=value, ack_id=ack_id)))
+```
+
+第一条消息应通过，后两条应在 `ack` 字段被拒绝。另用布尔值检查缺少确认编号和多传确认编号。验收时若临时允许类型转换，两个类型用例都应失败。
+
+对照[首次交付走查](../feature-walkthroughs/first-delivery.md)，在真实 PostgreSQL 事务中让标题写入中断。重试前应看不到标题、交付记录或结果应用时间。再次应用同一答复后，编码任务使用答复中的分支，命名任务仍只有一项。精简前后按上表核对场景归属，数据库执行次数应减少。
+
+### 检查边界与取舍
+
+[消息解析器](../../app/contracts/protocol/messages.py)负责当前协议，[协调器的结果处理](../../app/controler/workflow/results.py)负责应用命名结果，[Worker 配置](../../app/worker/config.py)负责读取环境变量。沿用[现有模块边界](../architecture/components.md#包依赖边界)，不改接口、状态转换、存储格式或用户操作流程。
+
+[GitHub 架构检查](../../tests/test_github_architecture.py)和[包边界检查](../../tests/test_boundaries.py)都禁止 GitHub 客户端依赖控制端、持久层和领域层。将这三项检查归到包边界测试，同时覆盖 `TYPE_CHECKING` 内的导入。其他包的类型依赖规则保持原样。直接删除整个架构测试会丢失 Webhook、调度器和同步服务的调用限制，这些检查继续保留。
+
+只按报错文本去重会把不同阶段的失败混在一起。将所有输入都放在数据库里重放，又会让格式测试依赖完整的任务环境。如果以后 PR 状态参与诊断选择，应为受影响的组合恢复独立测试。
+
+### 重试和重放为什么要分别检查
+
+读取分支时，HTTP 状态决定是否重试，成功响应中的 SHA 长度影响[分支解析](../../app/github/repositories.py)。两项判断发生在不同阶段，因此用两组输入覆盖它们。
 
 | 首次响应 | 重试成功后 | 重放同一调用后 |
 | --- | --- | --- |
