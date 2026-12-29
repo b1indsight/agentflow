@@ -606,22 +606,22 @@ def test_legacy_codex_app_server_config_and_record_normalize_to_codex(tmp_path, 
     assert record.coding_agent == "codex"
 
 
-async def test_serve_connection_enforces_root_lock_and_environment_checks(tmp_path, monkeypatch):
+async def test_run_enforces_root_lock_and_environment_checks(tmp_path, monkeypatch):
     # Direct connection entry must not bypass root-lock ownership or control-secret isolation.
-    from app.worker.errors import WorkerStartupError
     from app.worker.transport.client import WebSocketTransport
 
     runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="worker"))
-    with pytest.raises(WorkerStartupError, match="worker root lock must be held"):
-        await runtime._serve_connection(WebSocketTransport(ScriptedConnection()))
-
-    runtime.root_lock.acquire()
+    other = WorkerRootLock(tmp_path, "worker")
+    other.acquire()
     try:
-        monkeypatch.setenv("GH_TOKEN", "leaked-control-secret")
-        with pytest.raises(RuntimeError, match="control-plane secrets"):
-            await runtime._serve_connection(WebSocketTransport(ScriptedConnection()))
+        with pytest.raises(RuntimeError, match="already in use"):
+            await runtime.run(WebSocketTransport(ScriptedConnection()))
     finally:
-        runtime.root_lock.release()
+        other.release()
+
+    monkeypatch.setenv("GH_TOKEN", "leaked-control-secret")
+    with pytest.raises(RuntimeError, match="control-plane secrets"):
+        await runtime.run(WebSocketTransport(ScriptedConnection()))
 
 
 async def test_shield_join_handles_prior_pending_and_inflight_cancellations():

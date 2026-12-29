@@ -17,12 +17,13 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
+from app.persistence.github_sync import PR_SOURCE
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
 from tests.flow_fixtures import apply_flow_event, bind_open_pr, sql_one
 from tests.github import AsyncEndpoint, RecordingGitHub, record_call, rest_client
 from tests.github import github_settings as settings
-from tests.sync_fixtures import drain_sync, status
+from tests.sync_fixtures import drain_sync, due_checks, status
 from tests.test_merge import (
     merge_flow as merge_flow,  # noqa: PLC0414 - fixture re-export
 )
@@ -256,8 +257,8 @@ async def test_polling_is_bounded_and_one_error_does_not_starve_later_flows(stor
         bind_open_pr(store, flow, f"flow/{flow.id}", 20 + i)
     github = GitHub(gh.GitHubError(gh.GitHubErrorKind.TRANSIENT, "status"))
     poller = subject(store, github, batch_size=2)
-    assert store.reconcile.seed(2) == 2
-    assert len(store.reconcile.due(4)) == 2
+    assert store.reconcile.discover(PR_SOURCE, 2) == 2
+    assert len(due_checks(store.database, PR_SOURCE, 4)) == 2
     await drain_sync(poller)
     assert len(github.resource_calls) == 4
     assert {(call["installation_id"], call["repo"], call["number"])

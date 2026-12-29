@@ -19,7 +19,7 @@ from app.worker.workspace.credentials import (
 )
 from app.worker.workspace.vcs import VcsVerificationError
 from tests.async_helpers import managed_tasks, wait_signal
-from tests.fakes import CODEX_HANDSHAKE, FakeProcess
+from tests.fakes import CODEX_HANDSHAKE, BlockedProcess
 from tests.test_conversation_history import SESSION
 
 
@@ -150,7 +150,7 @@ async def test_expired_wrapper_refuses_to_exec_and_cancel_reaps_before_cleanup(t
 
     async def spawn(*args, **kwargs):
         seen.append(Path(kwargs["env"]["GH_CONFIG_DIR"]))
-        return FakeProcess(returncode=None, block_on=entered, on_wait=check_private_files)
+        return BlockedProcess(entered, check_private_files)
 
     monkeypatch.setattr("app.worker.agents.cli_process.asyncio.create_subprocess_exec", spawn)
     monkeypatch.setattr("app.worker.agents.cli_process.os.killpg", lambda *_: None)

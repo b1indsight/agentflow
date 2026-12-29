@@ -9,7 +9,9 @@ from app.controler.github_sync.ci import CIService, queue_ci_revision
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobKind, JobState
+from app.persistence.github_sync import CI, DISCUSSIONS
 from tests.github import AsyncEndpoint, install_client
+from tests.sync_fixtures import due_checks
 from tests.test_coordinator import apply_result, start_coding
 from tests.test_revision_delivery import verified_result
 from tests.webhook_fixtures import consumer
@@ -36,7 +38,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     endpoint = AsyncEndpoint(checks_page(pr, nodes))
     install_client(monkeypatch, lambda *a, **kw: SimpleNamespace(async_graphql=endpoint))
     scanner = CIService(github, database=store.database, settle_seconds=0)
-    store.reconcile.feedback_seed(64)
+    store.reconcile.discover(DISCUSSIONS + CI, 64)
     check = store.reconcile.feedback_get(flow.id, "ci")
     await scanner.handle(check)
     query, _ = endpoint.calls[0][0]
@@ -47,7 +49,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
         "state": "success", "description": "failure", "sender": {"type": "Bot"},
     }, "success-digest")
     assert consumer(store).sweep() == 1
-    assert "ci" not in {c.source for c in store.reconcile.feedback_due(64)}
+    assert "ci" not in {c.source for c in due_checks(store.database, DISCUSSIONS + CI)}
     assert not any(j.continues_pr for j in store.jobs.list_jobs(flow.id))
 
     url = "https://github.com/owner/repo/runs/42"
@@ -61,7 +63,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
         "check_run": {"id": 42, "head_sha": pr.head_sha, "conclusion": "failure"},
     }, "digest")
     assert consumer(store).sweep() == 1
-    due = [c for c in store.reconcile.feedback_due(64) if c.source == "ci"]
+    due = [c for c in due_checks(store.database, DISCUSSIONS + CI) if c.source == "ci"]
     assert len(due) == 1
     await scanner.handle(due[0])
     job = JobSchedulingService(store.database).assign_job("worker-a", "revision", "epoch")
@@ -143,7 +145,7 @@ async def test_cancelled_check_on_current_head(store, completed_open_initial, mo
     endpoint = AsyncEndpoint(page)
     install_client(monkeypatch, lambda *a, **kw: SimpleNamespace(async_graphql=endpoint))
     scanner = CIService(github, database=store.database, settle_seconds=0)
-    store.reconcile.feedback_seed(64)
+    store.reconcile.discover(DISCUSSIONS + CI, 64)
     check = store.reconcile.feedback_get(flow.id, "ci")
     if scenario != "poll":
         original = nodes.pop()
@@ -155,7 +157,7 @@ async def test_cancelled_check_on_current_head(store, completed_open_initial, mo
             store.webhooks.receive(delivery, "check_run", payload, "digest")
         assert consumer(store).sweep() == 2
         assert not any(job.continues_pr for job in store.jobs.list_jobs(flow.id))
-        assert "ci" in {row.source for row in store.reconcile.feedback_due(64)}
+        assert "ci" in {row.source for row in due_checks(store.database, DISCUSSIONS + CI)}
     target = page["repository"]["pullRequest"]["headRef"]["target"]
     if scenario == "rerun-success":
         target["statusCheckRollup"]["state"] = "SUCCESS"
@@ -190,7 +192,7 @@ async def test_cancelled_run_discarded_when_head_moves_between_pages(store, comp
 
     install_client(monkeypatch, lambda *a, **kw: SimpleNamespace(async_graphql=graphql))
     scanner = CIService(github, database=store.database, settle_seconds=0)
-    store.reconcile.feedback_seed(64)
+    store.reconcile.discover(DISCUSSIONS + CI, 64)
     await scanner.handle(store.reconcile.feedback_get(flow.id, "ci"))
     assert cursors == [None, "second"]
     assert not any(job.continues_pr for job in store.jobs.list_jobs(flow.id))

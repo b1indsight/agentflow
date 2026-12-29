@@ -23,7 +23,7 @@ from app.domain.ask import InferenceCapability, StandaloneAskInput, StandaloneAs
 from app.domain.models import Job, WorkspaceInventory
 from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerExecution
-from app.worker.runtime import WebSocketTransport, WorkerRuntime
+from app.worker.runtime import WebSocketTransport, WorkerRuntime, validate_worker_environment
 from tests.fakes import Socket
 from tests.wire import default_inventory as inventory
 from tests.wire import register_message
@@ -122,12 +122,14 @@ async def worker_runtime(*, execution: WorkerExecution, worker_token="test", rea
 
 
 async def run_worker(runtime, connection):
+    validate_worker_environment(runtime.settings)
     acquired = False
     if runtime.settings.execute and not runtime.root_lock.locked:
         runtime.root_lock.acquire()
         acquired = True
     try:
-        await runtime._serve_connection(WebSocketTransport(connection))
+        runtime.initialize()
+        await runtime.transport.serve(WebSocketTransport(connection), runtime._build_callbacks)
     finally:
         if acquired:
             runtime.root_lock.release()

@@ -16,11 +16,11 @@ from app.domain.flow_policy import FlowEvent
 from app.github.models import threads as thread_api
 from app.github.queries import ThreadScanState
 from app.github.webhooks import normalize_webhook
-from app.persistence.github_sync import DISCUSSIONS, ReconcileStore
+from app.persistence.github_sync import CI, DISCUSSIONS, PR_SOURCE, ReconcileStore
 from app.persistence.store import Store
 from tests import github as github_fakes
 from tests.flow_fixtures import apply_flow_event, bind_open_pr, sql_exec, sql_one
-from tests.sync_fixtures import drain_sync
+from tests.sync_fixtures import drain_sync, due_checks
 from tests.test_review_batches import batch_for, claim, feedback, ingest, run_triage, settle
 from tests.test_review_resolution import human, snapshot
 
@@ -115,18 +115,18 @@ async def test_direct_feedback_skips_issue_seed_and_stale_issue_check_but_keeps_
     for i, source in enumerate(("pr_comments", "reviews")):
         github.pages[source, None] = page(clock, 101 + i)
     reconciler = feedback_service(store, github)
-    reconciler.reconcile_store.feedback_seed(64)
+    reconciler.reconcile_store.discover(DISCUSSIONS + CI, 64)
     # The due PR check shares github_sync_state and must stay with the PR reconciler.
     reconciler.reconcile_store.hint(flow.id)
-    checks = reconciler.reconcile_store.feedback_due(64)
+    checks = due_checks(store.database, DISCUSSIONS + CI)
     assert {check.source for check in checks} == {"pr_comments", "reviews", "threads"}
-    assert [check.flow_id for check in reconciler.reconcile_store.due(64)] == [flow.id]
+    assert [check.flow_id for check in due_checks(store.database, PR_SOURCE, 64)] == [flow.id]
     sql_exec(store, "INSERT INTO github_sync_state(flow_id,source,next_at) VALUES(%s,'issue_comments',%s)",
                        (flow.id, store.now()))
     stale = reconciler.reconcile_store.feedback_get(flow.id, "issue_comments")
     await reconciler.handle(stale)
     assert github.calls == []
-    assert "issue_comments" not in {check.source for check in reconciler.reconcile_store.feedback_due(64)}
+    assert "issue_comments" not in {check.source for check in due_checks(store.database, DISCUSSIONS + CI)}
     await drain_sync(reconciler)
     assert {(number, source) for number, source, _ in github.calls} == {(17, "pr_comments"), (17, "reviews")}
     assert {item.github_id for item in store.reviews.pending(flow.id)} == {101, 102}
@@ -531,10 +531,10 @@ async def test_late_page_neither_advances_nor_delays_new_attempt(store, service,
         assert delivery is not None
         delivery.pr_number, delivery.state = 29, models.DeliveryState.OPEN
         store.attempts.update_delivery(delivery)
-        store.reconcile.feedback_seed(64)
+        store.reconcile.discover(DISCUSSIONS + CI, 64)
 
     github.before_return = start_new_attempt
-    store.reconcile.feedback_seed(64)
+    store.reconcile.discover(DISCUSSIONS + CI, 64)
     check = store.reconcile.feedback_get(review_flow.id, "threads")
     reconciler = feedback_service(store, github)
     await reconciler.handle(check)

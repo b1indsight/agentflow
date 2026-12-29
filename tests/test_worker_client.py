@@ -100,17 +100,13 @@ async def test_stop_during_dial_skips_registration(owner, monkeypatch):
 
     monkeypatch.setattr("app.worker.transport.client.connect", connect)
     client = await worker_runtime(worker_token="test", execution=owner)
-    client.root_lock.acquire()
-    try:
-        async with managed_tasks(client._run_connections()) as (running,):
-            try:
-                await wait_signal(dialing, running)
-                client.stop()
-            finally:
-                release.set()
-            await asyncio.wait_for(running, 1)
-    finally:
-        client.root_lock.release()
+    async with managed_tasks(client.run()) as (running,):
+        try:
+            await wait_signal(dialing, running)
+            client.stop()
+        finally:
+            release.set()
+        await asyncio.wait_for(running, 1)
     assert connection.sent == []
     recovery.assert_not_called()
     result.assert_not_called()
@@ -348,7 +344,7 @@ async def test_replacing_connection_preserves_running_executor_and_renews_lease(
     monkeypatch.setattr("app.worker.transport.client.connect", connect)
     client.root_lock.acquire()
     try:
-        async with managed_tasks(client._run_connections()) as (running,):
+        async with managed_tasks(client._start_transport(None)) as (running,):
             await wait_signal(executor.started, running)
             await asyncio.wait_for(disconnected.wait(), 1)
         client.root_lock.release()

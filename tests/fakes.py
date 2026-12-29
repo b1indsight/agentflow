@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import sys
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
+from io import BytesIO
 from typing import Any
 
 from fastapi import WebSocketDisconnect
@@ -124,13 +125,13 @@ class QueueConnection:
 
 def queue_pair(
     worker_id: str = "worker-1", *, token: str = "worker-secret",
-    headers: Mapping[str, str] | None = None, socket_on_send: Hook | None = None,
+    socket_on_send: Hook | None = None,
     conn_on_send: Hook | None = None, conn_after_send: Hook | None = None,
     conn_on_recv: Hook | None = None, close_error: bool = False,
 ) -> tuple[Socket, QueueConnection]:
     w2s, s2w = asyncio.Queue[Any](), asyncio.Queue[Any]()
     return (
-        Socket(w2s, s2w, worker_id, token=token, headers=headers,
+        Socket(w2s, s2w, worker_id, token=token,
                after_send=socket_on_send, close_error=close_error),
         QueueConnection(w2s, s2w, on_send=conn_on_send,
                         after_send=conn_after_send, on_recv=conn_on_recv),
@@ -370,50 +371,33 @@ def pipe(data: bytes = b"") -> asyncio.StreamReader:
     return reader
 
 
-class _FakeStdin:
-    def __init__(self) -> None:
-        self._closed = False
-
-    def write(self, _data: bytes) -> None:
-        pass
+class _FakeStdin(BytesIO):
+    """Expose the stream writer close check used by the Codex RPC client."""
 
     def is_closing(self) -> bool:
-        return self._closed
-
-    def close(self) -> None:
-        self._closed = True
-
-    async def drain(self) -> None:
-        pass
-
-    async def wait_closed(self) -> None:
-        pass
+        return self.closed
 
 
-class FakeProcess:
-    """Minimal asyncio subprocess fake supporting piped output or blocking reads."""
+class BlockedProcess:
+    """Keep the process alive until cancellation, then check the cleanup order."""
 
-    def __init__(
-        self, stdout: bytes | Any = b"", stderr: bytes | Any = b"", *,
-        returncode: int | None = 0, pid: int = 999999999,
-        block_on: asyncio.Event | None = None, on_wait: Hook | None = None,
-    ) -> None:
-        self.pid, self.returncode, self._on_wait = pid, returncode, on_wait
-        self.stdin: Any = _FakeStdin()
-        if block_on is not None:
-            async def _read(_size: int = -1) -> bytes:
-                # The initial read blocks until cancelled. Cleanup then drains to EOF.
-                if not block_on.is_set():
-                    block_on.set()
-                    await asyncio.Future()
-                return b""
-            stream = type("_Stream", (), {"read": staticmethod(_read)})()
-            self.stdout: Any = stream
-            self.stderr: Any = stream if stderr == b"" else pipe(stderr)
-        else:
-            self.stdout = pipe(stdout) if isinstance(stdout, bytes) else stdout
-            self.stderr = pipe(stderr) if isinstance(stderr, bytes) else stderr
+    pid = 999999999
+    returncode = None
 
-    async def wait(self) -> int | None:
-        await _call(self._on_wait)
-        return self.returncode
+    def __init__(self, entered: asyncio.Event, on_wait: Callable[[], None]) -> None:
+        self._entered = entered
+        self._on_wait = on_wait
+
+        self.stdin = _FakeStdin()
+        self.stdout = self.stderr = self
+
+    async def read(self, size: int = -1) -> bytes:
+        # The initial read blocks until cancelled. Cleanup then drains to EOF.
+        if not self._entered.is_set():
+            self._entered.set()
+            await asyncio.Future()
+
+        return b""
+
+    async def wait(self) -> None:
+        self._on_wait()

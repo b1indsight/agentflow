@@ -144,13 +144,13 @@ def remote_flow(
         worker.root_lock.release()
 
 
-async def connect_caller(stack, server, root, monkeypatch, start):
+def prepare_caller(stack, root, monkeypatch, start) -> WorkerRuntime:
     caller = WorkerRuntime(worker_settings(root, worker_id="worker-2"))
     caller.root_lock.acquire()
     stack.callback(caller.root_lock.release)
     caller.initialize()
     monkeypatch.setattr(caller._agents["codex"], "start", start)
-    await stack.enter_async_context(remote_connection(server, caller))
+    return caller
 
 
 @asynccontextmanager

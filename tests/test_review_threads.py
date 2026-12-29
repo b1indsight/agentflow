@@ -159,11 +159,12 @@ async def test_reply_uses_root_rest_endpoint_and_exact_app_marker(pr, monkeypatc
 async def test_resolve_returns_new_immutable_evidence_without_an_extra_read(pr, monkeypatch):
     # A confirmed mutation changes only resolved; old comments and their observation stay fixed.
     calls = []
-    graphql = github_fakes.graphql_router(
-        ("threadId", {"resolveReviewThread": {"thread": {"id": "T1", "isResolved": True}}}),
-        default={"node": thread()},
-        on_call=lambda _q, variables: calls.append(variables),
-    )
+
+    async def graphql(query, variables):
+        calls.append(variables)
+        if "threadId" in variables:
+            return {"resolveReviewThread": {"thread": {"id": "T1", "isResolved": True}}}
+        return {"node": thread()}
 
     github_fakes.install_client(monkeypatch, lambda _, **kwargs: SimpleNamespace(async_graphql=graphql))
     bound = github.ReviewThread(pr, "T1")

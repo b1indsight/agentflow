@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
-from copy import deepcopy
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import httpx
 from githubkit import AppAuthStrategy, GitHub
@@ -17,9 +16,6 @@ from app import github
 from app.controler.config import ServerSettings
 from app.github import repositories as repo_api
 from tests.review_memory import review_context
-
-if TYPE_CHECKING:
-    from githubkit_schemas.latest.models import DiffEntry, PullRequestReviewComment
 
 # Mixed control/SDK cases call the particular native operation explicitly.
 NATIVE_ISSUE_COMMENT = github.Issue.comment
@@ -90,12 +86,10 @@ async def record_fetch_ref(
     return github.RemoteRef(branch=branch, sha="abc123")
 
 
-class RecordingRepository(github.Repository):
-    """Repository operations with production signatures and real parent identities."""
-
-    async def compare_commits(self, base: str, head: str) -> bool:
-        record_call(self, "compare_commits")
-        return True
+# Repository operations with production signatures and real parent identities.
+async def record_compare_commits(repo: github.Repository, base: str, head: str) -> bool:
+    record_call(repo, "compare_commits")
+    return True
 
 
 async def record_find_pull_request_by_head(repo: github.Repository, branch: str) -> github.PullRequest | None:
@@ -114,83 +108,77 @@ async def record_open_pull_request(repo: github.Repository, head: str, base: str
     return state.pull_request
 
 
-class RecordingIssue(github.Issue):
-    """Issue reads and the comment/label operations shared with pull requests."""
-
-    async def refetch(self) -> github.Issue:
-        record_call(self.repository, "fetch_issue", number=self.number)
-        return github.Issue(self.repository, self.number, title="Real issue", body="Real body", state="open")
-
-    async def comment(self, body: str) -> int:
-        state = record_call(self.repository, "comment", number=self.number)
-        state.comment_bodies.append(body)
-        state.comments.append(body.split("\n\n<!-- flowtool:effect:")[0])
-        return len(state.comment_bodies)
-
-    async def find_comment(self, marker: str) -> int | None:
-        state = record_call(self.repository, "find_comment", number=self.number)
-        return next((index + 1 for index, body in enumerate(state.comment_bodies)
-                     if marker in body), None)
-
-    async def fetch_labels(self) -> list[str]:
-        state = record_call(self.repository, "fetch_labels", number=self.number)
-        return state.labels[-1] if state.labels else []
-
-    async def add_label(self, label: str) -> None:
-        state = record_call(self.repository, "add_label", number=self.number)
-        state.labels.append([*await self.fetch_labels(), label])
-
-    async def remove_label(self, label: str) -> None:
-        state = record_call(self.repository, "remove_label", number=self.number)
-        state.labels.append([item for item in await self.fetch_labels()
-                             if item.casefold() != label.casefold()])
-
-    async def fetch_comments(self, *, cursor: str | None = None, limit: int = 50) -> github.Batch[github.RemoteFeedback]:
-        record_call(self.repository, "list_issue_comments_page", number=self.number)
-        return github.Batch[github.RemoteFeedback]()
+# Issue reads and the comment/label operations shared with pull requests.
+async def record_issue_refetch(issue: github.Issue) -> github.Issue:
+    record_call(issue.repository, "fetch_issue", number=issue.number)
+    return github.Issue(issue.repository, issue.number, title="Real issue", body="Real body", state="open")
 
 
-class RecordingPullRequest(github.PullRequest):
-    """PR observations and writes; ordinary Issue endpoints are installed separately."""
+async def record_issue_comment(issue: github.Issue | github.PullRequest, body: str) -> int:
+    state = record_call(issue.repository, "comment", number=issue.number)
+    state.comment_bodies.append(body)
+    state.comments.append(body.split("\n\n<!-- flowtool:effect:")[0])
+    return len(state.comment_bodies)
 
-    async def refetch(self) -> github.PullRequest:
-        state = record_call(self.repository, "fetch_pull_request", number=self.number)
-        pr = review_context().pull_request
-        assert pr is not None
-        details = pr.model_dump(exclude_unset=True)
-        if state.pull_request is not None:
-            details.update(state.pull_request.model_dump(exclude_unset=True))
-        return github.PullRequest(self.repository, **(details | {
-            "number": self.number, "repo": self.repository.full_name,
-        }))
 
-    async def fetch_reviewers(self, *, since: datetime) -> set[str]:
-        state = record_call(self.repository, "fetch_reviewers", number=self.number)
-        return set(state.review_requests[-1]) if state.review_requests else set()
+async def record_issue_find_comment(issue: github.Issue | github.PullRequest, marker: str) -> int | None:
+    state = record_call(issue.repository, "find_comment", number=issue.number)
+    return next((index + 1 for index, body in enumerate(state.comment_bodies)
+                 if marker in body), None)
 
-    async def request_reviewers(self, reviewers: list[str]) -> None:
-        state = record_call(self.repository, "request_reviewers", number=self.number)
-        state.review_requests.append(reviewers)
 
-    async def fetch_comments(self, *, cursor: str | None = None, limit: int = 50) -> github.Batch[github.RemoteFeedback]:
-        record_call(self.repository, "list_pr_comments_page", number=self.number)
-        return github.Batch[github.RemoteFeedback]()
+async def record_issue_fetch_labels(issue: github.Issue | github.PullRequest) -> list[str]:
+    state = record_call(issue.repository, "fetch_labels", number=issue.number)
+    return state.labels[-1] if state.labels else []
 
-    async def fetch_reviews(self, *, cursor: str | None = None, limit: int = 50) -> github.Batch[github.RemoteFeedback]:
-        record_call(self.repository, "fetch_reviews", number=self.number)
-        return github.Batch[github.RemoteFeedback]()
 
-    async def list_files(self) -> AsyncIterator[DiffEntry]:
-        record_call(self.repository, "list_files", number=self.number)
-        items: tuple[DiffEntry, ...] = ()
-        for item in items:
-            yield item
+async def record_issue_add_label(issue: github.Issue | github.PullRequest, label: str) -> None:
+    state = record_call(issue.repository, "add_label", number=issue.number)
+    state.labels.append([*await issue.fetch_labels(), label])
 
-    async def list_review_comments(self) -> AsyncIterator[PullRequestReviewComment]:
-        record_call(self.repository, "list_review_comments", number=self.number)
-        items: tuple[PullRequestReviewComment, ...] = ()
-        for item in items:
-            yield item
+
+async def record_issue_fetch_comments(
+    issue: github.Issue, *, cursor: str | None = None, limit: int = 50,
+) -> github.Batch[github.RemoteFeedback]:
+    record_call(issue.repository, "list_issue_comments_page", number=issue.number)
+    return github.Batch[github.RemoteFeedback]()
+
+
+# PR observations and writes; ordinary Issue endpoints are installed separately.
+async def record_pr_refetch(pr: github.PullRequest) -> github.PullRequest:
+    state = record_call(pr.repository, "fetch_pull_request", number=pr.number)
+    template = review_context().pull_request
+    assert template is not None
+    details = template.model_dump(exclude_unset=True)
+    if state.pull_request is not None:
+        details.update(state.pull_request.model_dump(exclude_unset=True))
+    return github.PullRequest(pr.repository, **(details | {
+        "number": pr.number, "repo": pr.repository.full_name,
+    }))
+
+
+async def record_pr_fetch_reviewers(pr: github.PullRequest, *, since: datetime) -> set[str]:
+    state = record_call(pr.repository, "fetch_reviewers", number=pr.number)
+    return set(state.review_requests[-1]) if state.review_requests else set()
+
+
+async def record_pr_request_reviewers(pr: github.PullRequest, reviewers: list[str]) -> None:
+    state = record_call(pr.repository, "request_reviewers", number=pr.number)
+    state.review_requests.append(reviewers)
+
+
+async def record_pr_fetch_comments(
+    pr: github.PullRequest, *, cursor: str | None = None, limit: int = 50,
+) -> github.Batch[github.RemoteFeedback]:
+    record_call(pr.repository, "list_pr_comments_page", number=pr.number)
+    return github.Batch[github.RemoteFeedback]()
+
+
+async def record_pr_fetch_reviews(
+    pr: github.PullRequest, *, cursor: str | None = None, limit: int = 50,
+) -> github.Batch[github.RemoteFeedback]:
+    record_call(pr.repository, "fetch_reviews", number=pr.number)
+    return github.Batch[github.RemoteFeedback]()
 
 
 async def record_list_review_threads(pr: github.PullRequest) -> github.ReviewThreads:
@@ -209,64 +197,52 @@ async def record_fetch_threads(
     return github.Batch[github.ReviewThread](items=tuple(state.threads))
 
 
-class RecordingReviewThread(github.ReviewThread):
-    """Thread observations and confirmed writes without extra identity lookups."""
-
-    async def fetch_comments(
-        self, *, cursor: str | None = None, limit: int = 20, include_diff_hunk: bool = False,
-    ) -> github.Batch[github.ReviewComment]:
-        record_call(self.pull_request.repository, "fetch_thread_comments", number=self.pull_request.number,
-                    thread_id=self.thread_id)
-        return github.Batch[github.ReviewComment]()
-
-    async def refetch(self) -> github.ReviewThread:
-        pr = self.pull_request
-        state = record_call(pr.repository, "fetch_review_thread", number=pr.number,
-                            thread_id=self.thread_id)
-        observed = next((thread for thread in state.threads
-                         if thread.thread_id == self.thread_id), None)
-        if observed is None:
-            return github.ReviewThread(
-                pr, self.thread_id, root_comment_id=self.root_comment_id,
-                comments=github.Batch[github.ReviewComment](), complete=False, fetched_at=datetime.now(UTC),
-                limitations=("thread:missing-node",),
-            )
+# Thread observations and confirmed writes without extra identity lookups.
+async def record_thread_refetch(resource: github.ReviewThread) -> github.ReviewThread:
+    pr = resource.pull_request
+    state = record_call(pr.repository, "fetch_review_thread", number=pr.number,
+                        thread_id=resource.thread_id)
+    observed = next((thread for thread in state.threads
+                     if thread.thread_id == resource.thread_id), None)
+    if observed is None:
         return github.ReviewThread(
-            pr, self.thread_id, root_comment_id=self.root_comment_id,
-            **(observed.model_dump(exclude={"thread_id"}, exclude_unset=True) | {
-                "fetched_at": datetime.now(UTC), "limitations": (),
-            }),
+            pr, resource.thread_id, root_comment_id=resource.root_comment_id,
+            comments=github.Batch[github.ReviewComment](), complete=False, fetched_at=datetime.now(UTC),
+            limitations=("thread:missing-node",),
         )
+    return github.ReviewThread(
+        pr, resource.thread_id, root_comment_id=resource.root_comment_id,
+        **(observed.model_dump(exclude={"thread_id"}, exclude_unset=True) | {
+            "fetched_at": datetime.now(UTC), "limitations": (),
+        }),
+    )
 
-    async def find_reply(self, marker: str) -> int | None:
-        pr = self.pull_request
-        state = record_call(pr.repository, "find_review_reply", number=pr.number,
-                            thread_id=self.thread_id)
-        return next((index + 1 for index, body in enumerate(state.thread_replies)
-                     if marker in body.splitlines()), None)
 
-    async def reply(self, body: str) -> int:
-        if self.root_comment_id is None:
-            raise ValueError("reply requires a known root comment database ID")
-        pr = self.pull_request
-        state = record_call(pr.repository, "reply_review_thread", number=pr.number,
-                            thread_id=self.thread_id)
-        state.thread_replies.append(body)
-        return len(state.thread_replies)
+async def record_thread_find_reply(resource: github.ReviewThread, marker: str) -> int | None:
+    pr = resource.pull_request
+    state = record_call(pr.repository, "find_review_reply", number=pr.number,
+                        thread_id=resource.thread_id)
+    return next((index + 1 for index, body in enumerate(state.thread_replies)
+                 if marker in body.splitlines()), None)
 
-    async def fetch_resolution(self) -> bool:
-        pr = self.pull_request
-        record_call(pr.repository, "fetch_thread_resolution", number=pr.number,
-                    thread_id=self.thread_id)
-        return False
 
-    async def resolve(self) -> github.ReviewThread:
-        pr = self.pull_request
-        state = record_call(pr.repository, "resolve_review_thread", number=pr.number,
-                            thread_id=self.thread_id)
-        state.threads = [thread.model_copy(update={"resolved": True})
-                         if thread.thread_id == self.thread_id else thread for thread in state.threads]
-        return self.model_copy(update={"resolved": True})
+async def record_thread_reply(resource: github.ReviewThread, body: str) -> int:
+    if resource.root_comment_id is None:
+        raise ValueError("reply requires a known root comment database ID")
+    pr = resource.pull_request
+    state = record_call(pr.repository, "reply_review_thread", number=pr.number,
+                        thread_id=resource.thread_id)
+    state.thread_replies.append(body)
+    return len(state.thread_replies)
+
+
+async def record_thread_resolve(resource: github.ReviewThread) -> github.ReviewThread:
+    pr = resource.pull_request
+    state = record_call(pr.repository, "resolve_review_thread", number=pr.number,
+                        thread_id=resource.thread_id)
+    state.threads = [thread.model_copy(update={"resolved": True})
+                     if thread.thread_id == resource.thread_id else thread for thread in state.threads]
+    return resource.model_copy(update={"resolved": True})
 
 
 class AsyncEndpoint:
@@ -311,10 +287,9 @@ def app_client(monkeypatch: Any, factory: Any) -> None:
     monkeypatch.setattr(github.GitHubApp, "_client", lambda self, **kwargs: factory(**kwargs))
 
 
-def patch_bot_app(monkeypatch: Any, *, slug: str = "agentflow-bot", app_id: int = 123) -> AsyncEndpoint:
-    get_app = AsyncEndpoint(response(SimpleNamespace(id=app_id, slug=slug)))
+def patch_bot_app(monkeypatch: Any) -> None:
+    get_app = AsyncEndpoint(response(SimpleNamespace(id=123, slug="agentflow-bot")))
     app_client(monkeypatch, lambda **kwargs: rest_client(apps={"async_get_authenticated": get_app}))
-    return get_app
 
 
 def json_transport(handler: Callable[[httpx.Request], Any]) -> httpx.MockTransport:
@@ -360,12 +335,11 @@ def graphql_comment(
 
 def graphql_thread(
     identifier: str = "T1", comments: Sequence[Any] | None = None, cursor: str | None = None, *,
-    path: str = "app.py", pr_number: int = 17, repo: str = "owner/repo",
-    resolved: bool = False, outdated: bool = False,
+    resolved: bool = False,
 ) -> dict[str, Any]:
     return {
-        "id": identifier, "path": path, "isResolved": resolved, "isOutdated": outdated,
-        "pullRequest": {"number": pr_number, "repository": {"nameWithOwner": repo}},
+        "id": identifier, "path": "app.py", "isResolved": resolved, "isOutdated": False,
+        "pullRequest": {"number": 17, "repository": {"nameWithOwner": "owner/repo"}},
         "comments": graphql_connection(comments or (), cursor),
     }
 
@@ -380,25 +354,3 @@ def thread_node(thread="T1", number=1, *, following=None):
 
 def thread_page(*threads, following=None):
     return {"repository": {"pullRequest": {"reviewThreads": graphql_connection(threads, following)}}}
-
-
-def graphql_router(
-    *routes: tuple[str | Callable[[str, dict[str, Any]], bool], Any],
-    default: Any = None,
-    on_call: Callable[[str, dict[str, Any]], Any] | None = None,
-) -> Callable[[str, dict[str, Any]], Awaitable[Any]]:
-    async def graphql(query: str, variables: dict[str, Any]) -> Any:
-        if on_call is not None:
-            on_call(query, variables)
-        for match, target in routes:
-            hit = match(query, variables) if callable(match) else (match in query or match in variables)
-            if hit:
-                if isinstance(target, BaseException):
-                    raise target
-                return target(query, variables) if callable(target) else deepcopy(target)
-        if isinstance(default, BaseException):
-            raise default
-        if default is not None:
-            return default(query, variables) if callable(default) else deepcopy(default)
-        raise AssertionError(f"unexpected graphql query: {query[:60]}")
-    return graphql

@@ -18,6 +18,7 @@ from app.github import GitHubError, GitHubErrorKind
 from app.github.webhooks import normalize_webhook
 from app.persistence.database import Database
 from app.persistence.flows import FlowQuotaExceeded, FlowQuotaIsolationError
+from app.persistence.github_sync import CI, DISCUSSIONS
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
 from tests.flow_fixtures import PNG_IMAGE, apply_flow_event, bind_open_pr, enqueue_job, sql_all
@@ -326,7 +327,7 @@ def test_retry_rolls_back_with_real_database(store: Store, service, monkeypatch,
     if command == "resume":
         enqueue_job(store, flow.id, models.JobKind.INITIAL)
         bind_open_pr(store, flow, flow.initial_branch, 17)
-        store.reconcile.feedback_seed(10)
+        store.reconcile.discover(DISCUSSIONS + CI, 10)
         store.reconcile.hint(flow.id)
         service.cancel(flow)
 

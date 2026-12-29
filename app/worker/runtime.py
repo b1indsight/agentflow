@@ -307,21 +307,6 @@ class WorkerRuntime:
         cleanup.push_async_callback(state.aclose)
         return callbacks
 
-    async def _serve_connection(self, transport: Transport) -> None:
-        """Internal single-connection entry enforcing runtime environment and root-lock checks."""
-        validate_worker_environment(self.settings)
-        if self.settings.execute and not self.root_lock.locked:
-            raise WorkerStartupError("worker root lock must be held before serving a connection")
-        self._initialize_for_connection()
-        await self.transport.serve(transport, self._build_callbacks)
-
-    async def _run_connections(self, transport: Transport | None = None) -> None:
-        """Internal reconnect loop entry enforcing runtime environment and root-lock checks."""
-        validate_worker_environment(self.settings)
-        if (self.settings.execute or transport is None) and not self.root_lock.locked:
-            raise WorkerStartupError("worker root lock must be held before serving a connection")
-        await self._start_transport(transport)
-
     @cached_property
     def coding_agent(self) -> CodingAgent:
         return self._agents[self.settings.coding_agent]

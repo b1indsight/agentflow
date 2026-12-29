@@ -8,6 +8,7 @@ from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from psycopg import sql
@@ -138,21 +139,35 @@ def recording_resources(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(repo_api, "fetch_repository", github_fakes.record_fetch_repository)
     monkeypatch.setattr(repo_api, "fetch_ref", github_fakes.record_fetch_ref)
     monkeypatch.setattr(Installation, "create_push_capability", github_fakes.record_create_push_capability)
-    monkeypatch.setattr(Repository, "compare_commits", github_fakes.RecordingRepository.compare_commits)
+    monkeypatch.setattr(Repository, "compare_commits", github_fakes.record_compare_commits)
     monkeypatch.setattr(pr_api, "find_pull_request_by_head", github_fakes.record_find_pull_request_by_head)
     monkeypatch.setattr(pr_api, "open_pull_request", github_fakes.record_open_pull_request)
     monkeypatch.setattr(thread_api, "list_review_threads", github_fakes.record_list_review_threads)
     monkeypatch.setattr(thread_api, "fetch_threads", github_fakes.record_fetch_threads)
+
     for resource in (Issue, PullRequest):
-        for method in ("comment", "find_comment", "fetch_labels", "add_label", "remove_label"):
-            monkeypatch.setattr(resource, method, getattr(github_fakes.RecordingIssue, method))
-    for method in ("refetch", "fetch_comments"):
-        monkeypatch.setattr(Issue, method, getattr(github_fakes.RecordingIssue, method))
-    for method in ("refetch", "fetch_reviewers", "request_reviewers", "fetch_comments",
-                   "fetch_reviews", "list_files", "list_review_comments"):
-        monkeypatch.setattr(PullRequest, method, getattr(github_fakes.RecordingPullRequest, method))
-    for method in ("fetch_comments", "refetch", "find_reply", "reply", "fetch_resolution", "resolve"):
-        monkeypatch.setattr(ReviewThread, method, getattr(github_fakes.RecordingReviewThread, method))
+        monkeypatch.setattr(resource, "comment", github_fakes.record_issue_comment)
+        monkeypatch.setattr(resource, "find_comment", github_fakes.record_issue_find_comment)
+        monkeypatch.setattr(resource, "fetch_labels", github_fakes.record_issue_fetch_labels)
+        monkeypatch.setattr(resource, "add_label", github_fakes.record_issue_add_label)
+    monkeypatch.setattr(Issue, "refetch", github_fakes.record_issue_refetch)
+    monkeypatch.setattr(Issue, "fetch_comments", github_fakes.record_issue_fetch_comments)
+    monkeypatch.setattr(PullRequest, "refetch", github_fakes.record_pr_refetch)
+    monkeypatch.setattr(PullRequest, "fetch_reviewers", github_fakes.record_pr_fetch_reviewers)
+    monkeypatch.setattr(PullRequest, "request_reviewers", github_fakes.record_pr_request_reviewers)
+    monkeypatch.setattr(PullRequest, "fetch_comments", github_fakes.record_pr_fetch_comments)
+    monkeypatch.setattr(PullRequest, "fetch_reviews", github_fakes.record_pr_fetch_reviews)
+    monkeypatch.setattr(ReviewThread, "refetch", github_fakes.record_thread_refetch)
+    monkeypatch.setattr(ReviewThread, "find_reply", github_fakes.record_thread_find_reply)
+    monkeypatch.setattr(ReviewThread, "reply", github_fakes.record_thread_reply)
+    monkeypatch.setattr(ReviewThread, "resolve", github_fakes.record_thread_resolve)
+
+    for target, method in (
+        (Issue, "remove_label"), (PullRequest, "remove_label"),
+        (PullRequest, "list_files"), (PullRequest, "list_review_comments"),
+        (ReviewThread, "fetch_comments"), (ReviewThread, "fetch_resolution"),
+    ):
+        monkeypatch.setattr(target, method, Mock(side_effect=AssertionError(f"unexpected {target.__name__}.{method}")))
 
 
 @pytest.fixture(scope="session")

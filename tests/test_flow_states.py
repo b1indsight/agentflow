@@ -8,6 +8,7 @@ from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import FlowState, ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
 from app.github.webhooks import normalize_webhook
+from app.persistence.github_sync import CI, DISCUSSIONS
 from tests.flow_fixtures import bind_open_pr, sql_one
 from tests.github import RecordingGitHub
 from tests.test_coordinator import claim_coding, coordinator
@@ -127,7 +128,7 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store, service):
         settle_seconds=0,
         submit_grace_seconds=0,
     )
-    store.reconcile.feedback_seed(10)
+    store.reconcile.discover(DISCUSSIONS + CI, 10)
     store.reconcile.hint(flow.id)
     assert store.reviews.pending(flow.id)
     assert store.reconcile.feedback_get(flow.id, "reviews") is not None

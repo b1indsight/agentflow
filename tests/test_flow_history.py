@@ -16,7 +16,7 @@ from tests.async_helpers import managed_tasks
 from tests.fakes import CODEX_HANDSHAKE
 from tests.flow_fixtures import publish_history_page, request_stop
 from tests.test_conversation_history import SESSION, import_attempt, message, response_item, rollout
-from tests.test_remote_e2e import connect_caller, remote_connection
+from tests.test_remote_e2e import prepare_caller, remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_workspace_dispatch import wait_until
 from tests.worker_fixtures import call_mcp
@@ -77,7 +77,8 @@ assert not sys.stdin.read()
             root = tmp_path / "caller"
             coding_seed(tmp_path / "second", root, "remote")
             monkeypatch.setenv("CODEX_HOME", str(tmp_path / "other-home"))
-            await connect_caller(stack, server, root, monkeypatch, run)
+            caller = prepare_caller(stack, root, monkeypatch, run)
+            await stack.enter_async_context(remote_connection(server, caller))
         other = ControlService(database=store.database).create_flow("owner/repo", 9, 42, base_branch="trunk")
         context = await asyncio.wait_for(contexts.get(), 10)
         assert (store.flows.get_flow_execution(other.id).worker_id != worker.worker_id) == separate

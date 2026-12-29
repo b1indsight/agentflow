@@ -26,10 +26,12 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind
 from app.persistence import metrics as database_metrics
 from app.persistence.activity import ActivityStore
+from app.persistence.github_sync import PR_SOURCE
 from app.persistence.metrics import read_snapshot
 from app.telemetry.logging import configure_logging
 from app.telemetry.metrics import Metrics
 from tests.flow_fixtures import enqueue_job, sql_exec
+from tests.sync_fixtures import due_checks
 from tests.workspace_fixtures import register_worker
 
 
@@ -285,7 +287,7 @@ def test_reconcile_metrics_match_scheduler_eligibility(store, service, postgresq
         sql_exec(store, "UPDATE github_sync_state SET next_at=now()-(%s * interval '1 second')"
                      " WHERE flow_id=%s AND source='pull_request'",
                      (60 if number <= 2 else 3600, flow.id))
-    due = store.reconcile.due(100)
+    due = due_checks(store.database, PR_SOURCE, 100)
     assert len(due) == 2  # Archived PRs still need evidence; merged/no-PR do not.
     metrics = read_snapshot(postgresql_url)
     assert next(s.value for s in metrics.samples if s.family == 'reconcile_due') == len(due)

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
-from typing import Literal
 
 from pydantic import SecretStr
 
@@ -32,12 +31,11 @@ def worker_message(*items: messages.WorkerPayload, epoch: str = "epoch-1") -> me
 
 def registered(
     epoch: str = "epoch-1", *, recovery: execution.RecoveryDecision | None = None,
-    recoveries: list[execution.RecoveryDecision] | None = None, interval: float = 60, ready: bool = True,
+    interval: float = 60,
 ) -> messages.Registered:
-    items = list(recoveries) if recoveries is not None else ([recovery] if recovery else [])
     return messages.Registered(
         **common.message_header(epoch), control="registered", payload=[],
-        heartbeat_interval=interval, recoveries=items, ready=ready,
+        heartbeat_interval=interval, recoveries=[recovery] if recovery else [], ready=True,
     )
 
 
@@ -57,18 +55,19 @@ def register_message(
 
 def assignment_args(
     *, job_id: int = 5, flow_id: int = 3, assignment_token: str = "assignment-1",
-    workspace: str = "a" * 32, generation: int = 1, repo: str = "owner/repo",
+    workspace: str = "a" * 32, generation: int = 1,
     issue_number: int = 8, attempt_id: int = 7, task_content: str = "Issue\n\nBody",
-    branch: str = "flow/issue-8", base_branch: str = "main", task: execution.ExecutionTask | None = None,
-    with_secret: bool = True, secret: PushCapability | None = None,
+    branch: str = "flow/issue-8", task: execution.ExecutionTask | None = None,
+    with_secret: bool = True,
 ) -> execution.AssignmentArguments:
     task = task or execution.CodingTask(
-        flow_id=flow_id, attempt_id=attempt_id, repo=repo, issue_number=issue_number,
-        task_content=task_content, branch=branch, base_branch=base_branch,
+        flow_id=flow_id, attempt_id=attempt_id, repo="owner/repo", issue_number=issue_number,
+        task_content=task_content, branch=branch, base_branch="main",
     )
-    if secret is None and with_secret:
+    secret = None
+    if with_secret:
         secret = PushCapability(
-            token=SecretStr("push-secret"), repository=repo,
+            token=SecretStr("push-secret"), repository="owner/repo",
             expires_at=datetime.now(UTC) + timedelta(minutes=5),
             bot_login="agentflow[bot]", bot_user_id=7654321,
         )
@@ -92,15 +91,12 @@ def assignment_message(work: execution.AssignmentArguments, epoch: str = "epoch-
     ), epoch=epoch)
 
 
-def accepted_message(
-    call: execution.AcceptResultRequest, epoch: str = "epoch-1", *,
-    state: Literal["done", "failed"] = "done",
-) -> messages.ServerMessage:
+def accepted_message(call: execution.AcceptResultRequest, epoch: str = "epoch-1") -> messages.ServerMessage:
     arg = call.arguments
     return server_message(execution.AcceptResultResponse(
         **common.result_header(call.message_id), method="server.accept_result",
         result=execution.ResultAcceptance(
-            job_id=arg.job_id, assignment_token=arg.assignment_token, state=state,
+            job_id=arg.job_id, assignment_token=arg.assignment_token, state="done",
         ),
     ), epoch=epoch)
 
