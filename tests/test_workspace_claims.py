@@ -522,7 +522,7 @@ def test_missing_or_wrong_workspace_rejects_every_assignment_api(store: Store, c
 def test_mixed_jobs_use_creation_order_and_independent_capacity(store: Store, workspace_first: bool) -> None:
     connect(store, "a", execution_limit=1)
     provision(store, "a")
-    assert store.workers.worker_ready("a", "epoch", ask.InferenceCapability(adapter_version="test"))
+    assert store.workers.worker_ready("a", "epoch", ask.InferenceCapability(adapter_version="test", formats=frozenset({"text"})))
     if workspace_first:
         queued(store)
     store.jobs.enqueue_ask(AskTask(input=ask.StandaloneAskInput(
@@ -545,7 +545,7 @@ def test_mixed_jobs_use_creation_order_and_independent_capacity(store: Store, wo
 def test_slot_upgrade_preserves_both_claims_and_review_link(store: Store, postgresql_url: str) -> None:
     connect(store, "a")
     provision(store, "a")
-    assert store.workers.worker_ready("a", "epoch", ask.InferenceCapability(adapter_version="test"))
+    assert store.workers.worker_ready("a", "epoch", ask.InferenceCapability(adapter_version="test", formats=frozenset({"text"})))
     initial = queued(store)
     flow = required(store.flows.get_flow(initial.required_flow_id))
     batch = store.reviews.create_batch(flow, trigger="discussion", feedback=[])
@@ -596,7 +596,7 @@ def test_standalone_ask_uses_one_default_slot_with_local_preference(store: Store
     for i in range(3):
         provision(store, "a", i)
     for worker in ("a", ask.LOCAL_BUB_WORKER_ID):
-        assert store.workers.worker_ready(worker, "epoch", ask.InferenceCapability(adapter_version="test"))
+        assert store.workers.worker_ready(worker, "epoch", ask.InferenceCapability(adapter_version="test", formats=frozenset({"text"})))
     queued(store)
     claim(store)
     first = store.jobs.enqueue_ask(AskTask(input=ask.StandaloneAskInput(messages=[ask.AskMessage(role="user", content="one")])))
@@ -861,3 +861,36 @@ def test_assign_coding_locks_job_once_without_redundant_reads(store: Store, monk
     assert (continued.workspace, continued.generation) == (item.workspace, item.generation)
     assert counts == {"lock_job": 1, "get_job": 0, "get_flow_execution": 0}
     assert store.flows.verify(flow_id) == {}
+
+
+def test_rebinding_precedes_later_deployment_without_aging(store: Store) -> None:
+    # A released execution still proves the Flow already had its first workspace.
+    connect(store, "a")
+    provision(store, "a")
+    first = queued(store)
+    store.flows.classify(first.required_flow_id, models.FlowPriority.RESEARCH)
+    finish(store, claim(store))
+    assert store.flows.release_flow_execution(first.required_flow_id)
+    retry = enqueue_job(store, first.required_flow_id, models.JobKind.INITIAL)
+    urgent = queued(store, 2)
+    store.flows.classify(urgent.required_flow_id, models.FlowPriority.DEPLOY)
+    assert claim(store, token="again").id == retry.id
+    assert required(store.flows.get_flow(urgent.required_flow_id)).scheduling_misses == 0
+
+
+def test_simultaneous_first_claim_counts_one_miss(store: Store) -> None:
+    # Two polls see the same last slot. Only the committed claim ages its competitor.
+    connect(store, "a", execution_limit=1)
+    provision(store, "a")
+    study, release = queued(store), queued(store, 2)
+    store.flows.classify(study.required_flow_id, models.FlowPriority.RESEARCH)
+    store.flows.classify(release.required_flow_id, models.FlowPriority.DEPLOY)
+    barrier = Barrier(2)
+
+    def compete(token: str) -> models.Job | None:
+        barrier.wait(timeout=5)
+        return JobSchedulingService(store.database).assign_job("a", token, "epoch")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert [j.id for j in pool.map(compete, ("one", "two")) if j] == [release.id]
+    assert required(store.flows.get_flow(study.required_flow_id)).scheduling_misses == 1

@@ -77,6 +77,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from "./components/ui/tabs";
 import {
   type ActivityRefresh,
   CONVERSATION_CACHE_FLOWS,
+  ConversationJobFinished,
   useConversation,
   useConversationCached,
 } from "./useConversation";
@@ -2400,6 +2401,14 @@ export default function App() {
     },
     [boardStarted],
   );
+  const pendingConversation = useRef<number | null>(null);
+  const [finishedJob, setFinishedJob] = useState<{ flowId: number } | null>(
+    null,
+  );
+  useLayoutEffect(() => {
+    pendingConversation.current = null;
+    setFinishedJob(null);
+  }, [current.id, current.tab]);
   const pendingDetail = useRef<number | null>(null);
   useEffect(() => {
     pendingDetail.current = null;
@@ -2533,6 +2542,9 @@ export default function App() {
     }
   });
   const openFlowId = useEffectEvent(() => current.id);
+  const openConversationId = useEffectEvent(() =>
+    current.tab === "conversation" ? current.id : null,
+  );
   const isWaitingFor = useEffectEvent((id: number) => {
     const open = current.id === null ? undefined : updates.get(current.id);
     return (
@@ -2564,6 +2576,10 @@ export default function App() {
         pendingDetail.current === openFlowId()
       )
         refreshDetail();
+      const flowId = pendingConversation.current;
+      pendingConversation.current = null;
+      if (flowId !== null && flowId === openConversationId())
+        setFinishedJob({ flowId });
       if (!invalidated.size) return;
       if (boardRequests.current.size || creating.current) return schedule();
       refreshBoard(invalidated);
@@ -2600,8 +2616,12 @@ export default function App() {
             invalidated.add(undefined);
             return flush();
           }
-          // The initial stream can fail after delivering a detail change but before ready.
-          if (pendingDetail.current === null) cancelPending();
+          // A stream can fail after a detail or job event but before ready.
+          if (
+            pendingDetail.current === null &&
+            pendingConversation.current === null
+          )
+            cancelPending();
           load();
         },
         invalidateList: (id) => {
@@ -2611,6 +2631,11 @@ export default function App() {
           )
             return;
           invalidated.add(id);
+          schedule();
+        },
+        onJobFinished: (id) => {
+          if (id !== openConversationId()) return;
+          pendingConversation.current = id;
           schedule();
         },
         onUsage: setUsageSnapshot,
@@ -2820,20 +2845,22 @@ export default function App() {
         onBack={() => (location.hash = "board")}
       />
       {current.settings ? null : current.id ? (
-        <Detail
-          actions={actions}
-          id={current.id}
-          summary={updates.get(current.id)}
-          status={statuses.get(current.id)}
-          tab={current.tab}
-          columns={columns}
-          counts={counts}
-          load={load}
-          refresh={refresh}
-          detailRevision={detailRevision}
-          onChanged={(detail) => updateSummary(flowSummary(detail))}
-          onBack={() => (location.hash = "board")}
-        />
+        <ConversationJobFinished value={finishedJob}>
+          <Detail
+            actions={actions}
+            id={current.id}
+            summary={updates.get(current.id)}
+            status={statuses.get(current.id)}
+            tab={current.tab}
+            columns={columns}
+            counts={counts}
+            load={load}
+            refresh={refresh}
+            detailRevision={detailRevision}
+            onChanged={(detail) => updateSummary(flowSummary(detail))}
+            onBack={() => (location.hash = "board")}
+          />
+        </ConversationJobFinished>
       ) : (
         <Board
           columns={columns}

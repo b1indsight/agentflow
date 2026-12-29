@@ -18,15 +18,27 @@ class RecoveryAction(StrEnum):
     FENCE = "fence"
     LOST = "lost"
     CHECK_CANCEL = "check_cancel"
+    START_PROVIDER_GRACE = "start_provider_grace"
+    CLEAR_PROVIDER_GRACE = "clear_provider_grace"
+    UNAVAILABLE = "unavailable"
 
 
 def decide_job_recovery(
-    job: Job, now: datetime, *, disconnected: bool, has_pending_stop: bool,
+    job: Job, now: datetime, *, disconnected: bool, has_pending_stop: bool, provider_available: bool | None = None,
 ) -> RecoveryAction:
     """Choose one recovery action under the same receipt and ownership rules."""
     if job.result_received_at is not None and job.result_applied_at is None:
         return RecoveryAction.KEEP
     if not job.uses_workspace:
+        # Only queued assessments have a provider observation. A compatible
+        # provider resets the outage window even while its slot is occupied.
+        if job.state is JobState.QUEUED and provider_available is not None:
+            if provider_available:
+                return RecoveryAction.CLEAR_PROVIDER_GRACE if job.recovery_deadline is not None else RecoveryAction.CHECK_CANCEL
+            if job.recovery_deadline is None:
+                return RecoveryAction.START_PROVIDER_GRACE
+            if now >= job.recovery_deadline:
+                return RecoveryAction.UNAVAILABLE
         return RecoveryAction.LOST if disconnected and job.state is JobState.RUNNING else RecoveryAction.CHECK_CANCEL
     may_have_executed = job.started_at is not None or job.dispatch_authorized_at is not None
     if disconnected:

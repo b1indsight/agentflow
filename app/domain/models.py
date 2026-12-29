@@ -46,6 +46,22 @@ from app.github.apps import PushCapability
 # --------------------------------------------------------------------------- 枚举
 
 
+class FlowPriority(StrEnum):
+    """Base classes in ascending scheduling order."""
+
+    RESEARCH = "research"
+    DOCS = "docs"
+    REFACTOR = "refactor"
+    FEAT = "feat"
+    FIX = "fix"
+    DEPLOY = "deploy"
+
+    @classmethod
+    def for_first_binding(cls, priority: str | None) -> FlowPriority:
+        """Resolve a new Flow's base value when classification is unavailable."""
+        return cls(priority) if priority is not None else cls.FEAT
+
+
 class FlowState(StrEnum):
     """Authoritative business stage; finalizing shares running's board group."""
 
@@ -139,6 +155,8 @@ class Flow(BaseModel):
     """Stable task lifecycle with either live Issue input or persisted direct content."""
 
     id: int
+    priority: FlowPriority | None = None
+    scheduling_misses: int = 0
     child_flow_ids: list[int] = Field(default_factory=lambda data: [data["id"]])
     # PostgreSQL stores decimal strings. Flow IDs are integers throughout the domain.
     depends_on: list[int] = Field(default_factory=list)

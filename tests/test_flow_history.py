@@ -79,7 +79,9 @@ assert not sys.stdin.read()
             monkeypatch.setenv("CODEX_HOME", str(tmp_path / "other-home"))
             caller = prepare_caller(stack, root, monkeypatch, run)
             await stack.enter_async_context(remote_connection(server, caller))
-        other = ControlService(database=store.database).create_flow("owner/repo", 9, 42, base_branch="trunk")
+        other = ControlService(database=store.database).flow_service.create_flow(
+            "owner/repo", 9, 42, base_branch="trunk", priority=target.priority,
+        )
         context = await asyncio.wait_for(contexts.get(), 10)
         assert (store.flows.get_flow_execution(other.id).worker_id != worker.worker_id) == separate
         client = await stack.enter_async_context(httpx.AsyncClient(trust_env=False))
