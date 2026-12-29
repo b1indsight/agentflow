@@ -11,15 +11,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.contracts.protocol.execution import ExecutionStopped
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState, utcnow
 from app.live_smoke import GitHubProbe, Pull, SmokeError, SmokeSession
 from app.persistence.activity import ActivityStore
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import bind_open_pr, enqueue_job
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
-from tests.workspace_fixtures import register_worker, report_settled
+from tests.workspace_fixtures import confirm_stop, register_worker, report_settled
 
 
 class FakeGitHub:
@@ -114,9 +113,7 @@ def test_observe_reads_without_creating_work_and_does_not_claim_partial_success(
     gh = FakeGitHub()
     gh.issue = 7
     flow = store.flows.create_flow("owner/smoke", 7, 42)
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
-    delivery.state, delivery.pr_number, delivery.head_sha = DeliveryState.OPEN, 8, "a"*40
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, flow, "flow/7", 8, head="a"*40)
     probe = GitHubProbe()
     remote = Pull(number=8, merged=False, head={"sha": "a"*40, "ref": "flow/7",
                   "repo": {"full_name": "owner/smoke"}}, base={"sha": "b"*40, "ref": "main",
@@ -150,9 +147,7 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
     flow = store.flows.create_flow("owner/smoke", 7, 42)
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
-    delivery.state, delivery.pr_number = DeliveryState.OPEN, 8
-    store.attempts.update_delivery(delivery)
+    delivery = bind_open_pr(store, flow, "flow/7", 8)
     register_worker(store, "worker-1", repo=flow.repo)
     initial = enqueue_job(store, flow.id, JobKind.INITIAL)
     assert JobSchedulingService(store.database).assign_job("worker-1", "initial").id == initial.id
@@ -192,11 +187,7 @@ async def test_core_pass_requires_three_verified_heads_and_matching_merge(
                 # The full smoke still requires resource settlement after business archival.
                 assert not observe(smoke, probe, store, "actual-revision").core_passed
                 stop, = store.stops.pending_for_worker("worker-1")
-                assert store.stops.confirm(
-                    "worker-1",
-                    ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"),
-                    "",
-                )
+                assert confirm_stop(store, "worker-1", stop, "")
                 report_settled(store, initial.id, stopped=True)
             result = observe(smoke, probe, store, "actual-revision")
             assert result.core_passed == (letter == "c")

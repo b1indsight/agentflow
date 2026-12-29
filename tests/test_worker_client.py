@@ -11,7 +11,7 @@ from app.contracts.conversation import HistoryPage
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import call_header
 from app.contracts.protocol.messages import Heartbeat, Register, parse_worker_message
-from app.contracts.protocol.queries import ConversationQuery, ConversationResult, HistoryArguments
+from app.contracts.protocol.queries import ConversationResult
 from app.contracts.protocol.tools import FlowToolRequest
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import JobState, VcsKind
@@ -748,9 +748,7 @@ async def test_tool_cancelled_while_history_holds_driver_is_not_sent(journal):
                     ),
                 ).model_dump_json()
             )
-            query = ConversationQuery(
-                **call_header(), method="worker.history", arguments=HistoryArguments(session_id=SESSION)
-            )
+            query = wire.history_query(SESSION)
             await connection.incoming.put(wire.server_message(query, epoch="new").model_dump_json())
             await asyncio.wait_for(write_started.wait(), 1)
             call_ready.set()

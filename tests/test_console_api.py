@@ -57,9 +57,11 @@ from app.persistence.database import ControllerListener
 from app.telemetry.metrics import Metrics
 from tests.access import AccessIssuer
 from tests.flow_fixtures import (
+    EVENT_FOR_STATE,
     PNG_IMAGE,
     activity_record,
     apply_flow_event,
+    bind_open_pr,
     enqueue_job,
     later,
     publish_activity,
@@ -874,10 +876,7 @@ def flow_ready_for_agent_task(store, issue_flow):
     assert JobSchedulingService(store.database).assign_job("worker-1", "token", "epoch") is not None
     assert store.assignments.finish_assignment(initial.id, "worker-1", "token", JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
-    delivery = store.attempts.bind_delivery(issue_flow.required_attempt_id, "flow/7")
-    delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
-    delivery.head_sha, delivery.base_branch = "abc123", "main"
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, issue_flow, "flow/7", 17, head="abc123", base="main")
     return apply_flow_event(store, issue_flow, FlowEvent.DELIVERY_APPLIED)
 
 
@@ -1335,9 +1334,7 @@ def test_archive_refuses_empty_success_or_unmerged_pr_without_changes(headers, i
     console = ConsoleStore(store.database)
     for summary in ("", "   ", "PR has not merged"):
         if summary.strip():
-            delivery = store.attempts.bind_delivery(issue_flow.required_attempt_id, "flow/7")
-            delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-            store.attempts.update_delivery(delivery)
+            bind_open_pr(store, issue_flow, "flow/7", 17)
         before = console.detail(issue_flow.id)
         response = client.post(
             f"/api/flows/{issue_flow.id}/archive",
@@ -1524,12 +1521,7 @@ def test_detail_explains_execution_facts_without_exposing_internal_errors(
             )
             issue_flow.archive_summary = "Requested round completion"
         if state is not FlowState.QUEUED:
-            store.flows.using(context.database).transition(issue_flow, {
-                FlowState.RUNNING: FlowEvent.JOB_CLAIMED,
-                FlowState.REVIEW: FlowEvent.DELIVERY_APPLIED,
-                FlowState.BLOCKED: FlowEvent.RESULT_FAILED,
-                FlowState.FINALIZING: FlowEvent.FINALIZATION_REQUESTED,
-            }[state])
+            store.flows.using(context.database).transition(issue_flow, EVENT_FOR_STATE[state])
     response = client.get(f"/api/flows/{issue_flow.id}", headers=headers)
     assert response.status_code == 200
     body = response.json()
@@ -1564,12 +1556,7 @@ def test_explicit_refresh_retries_stopped_sources_in_every_lifecycle(client, iss
             issue_flow = context.flow
             if state is FlowState.FINALIZING:
                 issue_flow.archive_reason = ArchiveReason.ABANDONED
-            store.flows.using(context.database).transition(issue_flow, {
-                FlowState.RUNNING: FlowEvent.JOB_CLAIMED,
-                FlowState.REVIEW: FlowEvent.DELIVERY_APPLIED,
-                FlowState.BLOCKED: FlowEvent.RESULT_FAILED,
-                FlowState.FINALIZING: FlowEvent.FINALIZATION_REQUESTED,
-            }[state])
+            store.flows.using(context.database).transition(issue_flow, EVENT_FOR_STATE[state])
     sync = ConsoleSyncStore(store._db)
 
     def stopped_sources():
@@ -1920,9 +1907,7 @@ def test_archive_creation_tree(headers, client, store, service, console_runtime,
     store.flows.set_child_flow_ids(middle.id, [leaf.id])
     store.flows.set_child_flow_ids(leaf.id, [root.id])
     service.cancel(middle)
-    delivery = store.attempts.bind_delivery(leaf.required_attempt_id, "flow/leaf")
-    delivery.state, delivery.pr_number = DeliveryState.OPEN, 88
-    store.attempts.update_delivery(delivery)
+    delivery = bind_open_pr(store, leaf, "flow/leaf", 88)
     path = f"/api/flows/{root.id}/archive"
     body = {"expected_attempt_id": root.required_attempt_id}
     notified = []

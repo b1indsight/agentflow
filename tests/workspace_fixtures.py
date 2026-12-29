@@ -3,8 +3,10 @@
 from uuid import NAMESPACE_URL, uuid5
 
 from app.contracts.protocol.common import PROTOCOL_VERSION
+from app.contracts.protocol.execution import ExecutionStopped
 from app.domain.models import CodingBackend, WorkerRecord, WorkspaceInventory
 from app.persistence.database import required
+from app.persistence.stops import StopIntent
 from app.persistence.store import Store
 
 
@@ -45,3 +47,8 @@ def report_settled(store: Store, job_id: int, *, epoch: str = "", stopped: bool 
         workspace=job.workspace, repository=flow.repo, generation=job.generation,
         flow_id=None if stopped else flow.id,
     ))
+
+
+def confirm_stop(store: Store, worker: str, stop: StopIntent, epoch: str, *, nonce: str = "owned") -> bool:
+    receipt = ExecutionStopped(**stop.fence().model_dump(), execution_nonce=nonce)
+    return store.stops.confirm(worker, receipt, epoch)

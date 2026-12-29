@@ -7,7 +7,7 @@ import pytest
 from app.contracts.console import ConsoleFailure
 from app.domain.models import ArchiveReason
 from app.persistence.console import ConsoleStore
-from tests.flow_fixtures import activity_record, later, publish_activity
+from tests.flow_fixtures import activity_record, later, publish_activity, sql_one
 
 MARKER = "<!-- flowtool:effect:" + "a" * 64 + " -->"
 
@@ -149,11 +149,9 @@ def test_coding_summary_display_preserves_archives_paging_and_version_comparison
     assert text == display
     assert not publish_activity(activity, flow, original)  # A repeated Worker scan reuses the same record.
     assert activity.versions(flow.id, item.key).items == page.items
-    with store._db.connection() as connection:
-        row = connection.execute(
-            "SELECT body FROM console_activity WHERE flow_id=%s AND key=%s AND version=%s",
-            (flow.id, item.key, item.version),
-        ).fetchone()
+    row = sql_one(store,
+                  "SELECT body FROM console_activity WHERE flow_id=%s AND key=%s AND version=%s",
+                  (flow.id, item.key, item.version))
     assert row["body"] == ""
 
     # Envelope formatting/backend changes do not make an unchanged summary look edited.

@@ -21,7 +21,7 @@ from app.persistence.console import ConsoleStore
 from app.persistence.database import required
 from app.persistence.store import Store
 from scripts.migrate_ask import migrate
-from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec
+from tests.flow_fixtures import apply_flow_event, enqueue_job, request_stop, sql_exec
 
 
 def identity(name: str) -> str:
@@ -412,9 +412,7 @@ def test_stop_receipt_clears_exact_claim_before_cleanup_without_touching_sibling
     for job in jobs:
         assert job.assignment_token is not None
         assert store.assignments.authorize_dispatch(job.id, "a", job.assignment_token, "epoch")
-        with store.transaction() as tx:
-            tx.lock_workflow(job.required_flow_id)
-            tx.stops.request(job.required_flow_id)
+        request_stop(store, job.required_flow_id)
     intents = store.stops.pending_for_worker("a")
     assert len(intents) == 2
     provision(store, "a", repo="owner/other")
@@ -804,9 +802,7 @@ def test_stop_pending_blocks_idle_binding_until_confirmation(store: Store) -> No
     assert store.assignments.authorize_dispatch(first.id, "a", "token", "epoch")
     finish(store, first)
     pending = enqueue_job(store, flow_id, models.JobKind.CODING)
-    with store.transaction() as tx:
-        tx.lock_workflow(flow_id)
-        tx.stops.request(flow_id)
+    request_stop(store, flow_id)
     assert evaluate(store.assignments.scheduling_snapshot([flow_id]))[flow_id].summary.reason == "stop_pending"
     assert not store.assignments.workspace_demand("a", "epoch")
     assert JobSchedulingService(store.database).assign_job("a", "early", "epoch") is None

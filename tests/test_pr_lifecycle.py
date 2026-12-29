@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from app import github as gh
-from app.contracts.protocol.execution import CodingResult, ExecutionStopped, Succeeded
+from app.contracts.protocol.execution import CodingResult, Succeeded
 from app.contracts.result_models import ResultPending
 from app.controler.github_sync.pull_requests import PullRequestService
 from app.controler.workflow.job_scheduling import JobSchedulingService
@@ -23,9 +23,9 @@ from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.assignments import AssignmentStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_one
+from tests.flow_fixtures import apply_flow_event, enqueue_job, pause_current_delivery, sql_one
 from tests.github import RecordingGitHub, record_call
-from tests.test_coordinator import coordinator
+from tests.test_coordinator import coordinator, start_coding
 from tests.test_review_batches import batch_for, feedback, ingest, settle
 from tests.test_revision_delivery import verified_result
 from tests.test_revision_recovery import accept
@@ -38,7 +38,7 @@ from tests.test_revision_recovery import (
 from tests.test_workflow_transactions import accepted_coding
 from tests.webhook_fixtures import DeliveryFixture
 from tests.worker_fixtures import server_callbacks
-from tests.workspace_fixtures import register_worker, report_settled
+from tests.workspace_fixtures import confirm_stop, register_worker, report_settled
 
 
 @pytest.fixture
@@ -109,14 +109,7 @@ async def test_closed_binding_waits_for_started_executor_stop_before_reuse(
     if started:
         assert store.flows.get_flow_execution(flow.id).released_at is None
         stop, = store.stops.pending_for_worker("worker")
-        assert store.stops.confirm(
-            "worker",
-            ExecutionStopped(
-                **stop.fence().model_dump(),
-                execution_nonce="owned",
-            ),
-            "new-epoch",
-        )
+        assert confirm_stop(store, "worker", stop, "new-epoch")
         report_settled(store, stop.job_id, epoch="new-epoch", stopped=True)
     assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
     assert store.flows.get_flow_execution(flow.id).released_at is not None
@@ -127,9 +120,7 @@ async def test_closed_binding_waits_for_started_executor_stop_before_reuse(
 async def test_closed_missing_journal_preserves_late_result_and_reopen(store, pending_revision, monkeypatch, server_runtime):
     flow, job, task, github, subject = pending_revision
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
-        pause_delivery(tx.attempts.get_delivery(flow.id), attempts=tx.attempts, assignments=tx.assignments)
+    pause_current_delivery(store, flow.id)
     store.workers.worker_disconnected("worker-a", "disconnected during closed PR", "epoch")
     register_worker(store, "worker-a", repo=flow.repo, epoch="restart")
     runtime = server_runtime(github=github, clock=store.now)
@@ -409,11 +400,7 @@ async def test_close_during_capability_preparation_never_dispatches(store, pendi
 
     async def close_before_return(installation, full_name):
         secret = await original(installation, full_name)
-        with store.transaction() as tx:
-            tx.lock_workflow(flow.id)
-            pause_delivery(
-                tx.attempts.get_delivery(flow.id), attempts=tx.attempts, assignments=tx.assignments
-            )
+        pause_current_delivery(store, flow.id)
         return secret
 
     monkeypatch.setattr(gh.Installation, "create_push_capability", close_before_return)
@@ -429,8 +416,7 @@ async def test_inflight_revision_is_acknowledged_without_reopening_closed_delive
     store, pending_revision, monkeypatch
 ):
     flow, job, task, github, subject = pending_revision
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_coding(store, subject, job, task.attempt_id, "token")
     github.sha = "revision"
     remote = GitHub(flow, head_sha="revision")
     async def observe_remote(pr):
@@ -468,11 +454,7 @@ async def test_close_after_comment_dispatch_recovers_only_the_existing_marker(st
 
     async def close_and_lose_response(issue, body):
         await original(issue, body)
-        with store.transaction() as tx:
-            tx.lock_workflow(job.flow_id)
-            pause_delivery(
-                tx.attempts.get_delivery(job.flow_id), attempts=tx.attempts, assignments=tx.assignments
-            )
+        pause_current_delivery(store, job.flow_id)
         raise gh.GitHubError(gh.GitHubErrorKind.TRANSIENT, "comment")
 
     monkeypatch.setattr(gh.Issue, "comment", close_and_lose_response)

@@ -16,7 +16,7 @@ from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import JobKind, WorkspaceInventory
 from app.github import Installation
 from app.persistence.assignments import PushCredentialScope
-from tests.flow_fixtures import enqueue_job, sql_exec
+from tests.flow_fixtures import enqueue_job, request_stop, sql_exec
 from tests.github import record_create_push_capability
 from tests.worker_fixtures import bind_recovered_job, server_callbacks
 
@@ -114,9 +114,7 @@ async def test_revocation_during_signing_withholds_token(store, prepared_initial
         # connection and local execution, neither of which can authorize delivery.
         capability = await record_create_push_capability(installation, repo)
         if race == "stop":
-            with store.transaction() as tx:
-                tx.lock_workflow(flow.id)
-                tx.stops.request(flow.id)
+            request_stop(store, flow.id)
         elif race == "terminal":
             failed = Failed(job_id=job.id, assignment_token="token", error="stopped")
             assert store.assignments.record_assignment_result(job.id, "worker-a", "token", "epoch", failed) == "pending"
@@ -218,9 +216,7 @@ async def test_slow_signer_does_not_block_sibling_heartbeat_renewal_or_stop(
             busy = await receive_item()
             assert busy.reply_to == duplicate["payload"][0]["message_id"]
             assert busy.error == "push credential renewal busy"
-            with store.transaction() as tx:
-                tx.lock_workflow(flow.id)
-                tx.stops.request(flow.id)
+            request_stop(store, flow.id)
             session.wake()
             stop = await receive_item()
             assert stop.method == "worker.stop" and stop.arguments.job_id == first.id

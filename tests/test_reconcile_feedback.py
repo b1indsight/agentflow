@@ -19,7 +19,7 @@ from app.github.webhooks import normalize_webhook
 from app.persistence.github_sync import DISCUSSIONS, ReconcileStore
 from app.persistence.store import Store
 from tests import github as github_fakes
-from tests.flow_fixtures import apply_flow_event, sql_exec, sql_one
+from tests.flow_fixtures import apply_flow_event, bind_open_pr, sql_exec, sql_one
 from tests.sync_fixtures import drain_sync
 from tests.test_review_batches import batch_for, claim, feedback, ingest, run_triage, settle
 from tests.test_review_resolution import human, snapshot
@@ -109,9 +109,7 @@ async def test_direct_feedback_skips_issue_seed_and_stale_issue_check_but_keeps_
     # A stale or manually inserted Issue scan must also be inert, not just absent from new seeds.
     flow = store.flows.create_flow("owner/repo", None, 42, task_content="Direct")
     flow = apply_flow_event(store, flow, FlowEvent.DELIVERY_APPLIED)
-    delivery = store.attempts.bind_delivery(flow.current_attempt_id, flow.initial_branch)
-    delivery.pr_number, delivery.state = 17, models.DeliveryState.OPEN
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, flow, flow.initial_branch, 17)
     clock = SimpleNamespace(now=store.now())
     github = GitHub()
     for i, source in enumerate(("pr_comments", "reviews")):

@@ -19,7 +19,7 @@ from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event, sql_one
+from tests.flow_fixtures import apply_flow_event, bind_open_pr, sql_one
 from tests.github import AsyncEndpoint, RecordingGitHub, record_call, rest_client
 from tests.github import github_settings as settings
 from tests.sync_fixtures import drain_sync, status
@@ -253,9 +253,7 @@ async def test_historical_archived_flow_corrects_prearchive_merge_without_reacti
 async def test_polling_is_bounded_and_one_error_does_not_starve_later_flows(store, merge_flow, polling_resources):
     for i in range(3):
         flow = store.flows.create_flow(f"owner/repo-{i}", 100 + i, 43 + i)
-        delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
-        delivery.pr_number, delivery.state = 20 + i, DeliveryState.OPEN
-        store.attempts.update_delivery(delivery)
+        bind_open_pr(store, flow, f"flow/{flow.id}", 20 + i)
     github = GitHub(gh.GitHubError(gh.GitHubErrorKind.TRANSIENT, "status"))
     poller = subject(store, github, batch_size=2)
     assert store.reconcile.seed(2) == 2
@@ -296,9 +294,7 @@ async def test_status_adapter_reads_by_number_and_keeps_merge_sha(tmp_path, monk
 async def test_reconcile_concurrency_and_shutdown_are_bounded(store, merge_flow, polling_resources, monkeypatch):
     for i in range(2):
         flow = store.flows.create_flow("owner/repo", 100 + i, 42)
-        delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
-        delivery.pr_number, delivery.state = 20 + i, DeliveryState.OPEN
-        store.attempts.update_delivery(delivery)
+        bind_open_pr(store, flow, f"flow/{flow.id}", 20 + i)
     started, release = asyncio.Event(), asyncio.Event()
     active = set()
 

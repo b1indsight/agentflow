@@ -12,15 +12,14 @@ from app.contracts.conversation import ConversationFailure
 from app.controler.workflow.service import ControlService
 from app.domain.models import JobState
 from app.worker.agents.codex import CodexAgent
-from app.worker.runtime import WorkerRuntime
 from tests.async_helpers import managed_tasks
-from tests.fakes import CODEX_HANDSHAKE, queue_pair
-from tests.flow_fixtures import publish_history_page
+from tests.fakes import CODEX_HANDSHAKE
+from tests.flow_fixtures import publish_history_page, request_stop
 from tests.test_conversation_history import SESSION, import_attempt, message, response_item, rollout
-from tests.test_remote_e2e import remote_connection
+from tests.test_remote_e2e import connect_caller, remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_workspace_dispatch import wait_until
-from tests.worker_fixtures import call_mcp, run_worker, serve_socket, worker_settings
+from tests.worker_fixtures import call_mcp
 
 
 @pytest.mark.parametrize("separate", [True, False], ids=["two-workers", "same-worker"])
@@ -65,10 +64,8 @@ assert not sys.stdin.read()
     monkeypatch.setattr(agent, "start", run)
     async with AsyncExitStack() as stack:
         if separate:
-            socket, conn = queue_pair(worker.worker_id)
-            link = AsyncExitStack()
-            await stack.enter_async_context(link)
-            await link.enter_async_context(managed_tasks(serve_socket(server, socket), run_worker(worker, conn)))
+            link = await stack.enter_async_context(AsyncExitStack())
+            await link.enter_async_context(remote_connection(server, worker, shutdown=False))
         else:
             await stack.enter_async_context(remote_connection(server, worker))
         original = await asyncio.wait_for(contexts.get(), 10)
@@ -80,12 +77,7 @@ assert not sys.stdin.read()
             root = tmp_path / "caller"
             coding_seed(tmp_path / "second", root, "remote")
             monkeypatch.setenv("CODEX_HOME", str(tmp_path / "other-home"))
-            caller = WorkerRuntime(worker_settings(root, worker_id="worker-2"))
-            caller.root_lock.acquire()
-            stack.callback(caller.root_lock.release)
-            caller.initialize()
-            monkeypatch.setattr(caller._agents["codex"], "start", run)
-            await stack.enter_async_context(remote_connection(server, caller))
+            await connect_caller(stack, server, root, monkeypatch, run)
         other = ControlService(database=store.database).create_flow("owner/repo", 9, 42, base_branch="trunk")
         context = await asyncio.wait_for(contexts.get(), 10)
         assert (store.flows.get_flow_execution(other.id).worker_id != worker.worker_id) == separate
@@ -252,9 +244,7 @@ async def test_history_revoked_while_waiting_to_send(store, prepared_initial, se
             if race == "removed":
                 worker.dispatch.remove(entry.flow_id, entry)
             else:
-                with store.transaction() as tx:
-                    tx.lock_workflow(flow.id)
-                    tx.stops.request(flow.id)
+                request_stop(store, flow.id)
         await reply
     sent = worker.session._transport.sent
     result, = parse_server_message(sent.get_nowait()).payload
@@ -322,9 +312,7 @@ async def test_history_requires_live_caller_and_pinned_target(store, prepared_in
             await read(flow.id)
 
     def stop_during_read(*_):
-        with store.transaction() as tx:
-            tx.lock_workflow(flow.id)
-            tx.stops.request(flow.id)
+        request_stop(store, flow.id)
         return page
 
     archive.page.side_effect = stop_during_read

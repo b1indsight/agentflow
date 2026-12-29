@@ -28,7 +28,7 @@ from app.persistence.store import Store
 from app.worker import resources
 from tests import github as github_fakes
 from tests.database_fixtures import reset_schema, reset_sql, temporary_schema
-from tests.flow_fixtures import enqueue_job, open_flow
+from tests.flow_fixtures import bind_open_pr, enqueue_job, open_flow
 from tests.github import RecordingGitHub
 from tests.worker_cpu import fixed_cpu
 from tests.workspace_fixtures import register_worker, report_settled
@@ -289,10 +289,7 @@ def delivered_revision_flow(store):
     assert JobSchedulingService(store.database).assign_job("worker-a", "initial", "epoch") is not None
     assert store.assignments.finish_assignment(initial.id, "worker-a", "initial", models.JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
-    delivery.pr_number, delivery.state = 17, models.DeliveryState.OPEN
-    delivery.head_sha, delivery.base_branch = "baseline", "main"
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, flow, "flow/1", 17, head="baseline", base="main")
     return flow
 
 
@@ -302,16 +299,15 @@ def initial_body():
 
 
 @pytest.fixture
-async def prepared_initial(store: Store, recording_resources: None, request, initial_body):
+async def prepared_initial(store: Store, service, recording_resources: None, request, initial_body):
     """Reuse the INITIAL workflow up to its prepared tool receipt, before terminal acceptance."""
     from app.contracts.protocol.common import call_header
     from app.contracts.protocol.execution import CodingResult, CodingTask
     from app.contracts.protocol.tools import FlowToolArguments, FlowToolRequest
-    from app.controler.workflow.service import ControlService
-    from tests.test_coordinator import claim_coding, coordinator
+    from tests.test_coordinator import claim_coding, coordinator, start_coding
 
     content = getattr(request, "param", None)
-    flow = ControlService(database=store.database).create_flow(
+    flow = service.create_flow(
         "owner/repo", None if content is not None else 8, 42, task_content=content, base_branch="trunk",
     )
     assert flow is not None
@@ -323,8 +319,7 @@ async def prepared_initial(store: Store, recording_resources: None, request, ini
     task = subject.load_coding_task(job)
     assert isinstance(task, CodingTask)
     github.refs[task.branch] = "abc123"
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_coding(store, subject, job, task.attempt_id, "token")
     request = FlowToolRequest(
         **call_header(), method="flow.open_pr",
         arguments=FlowToolArguments(

@@ -15,7 +15,7 @@ from app.github.console import Observation
 from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.store import Store
-from tests.flow_fixtures import sql_all, sql_exec
+from tests.flow_fixtures import bind_open_pr, sql_all, sql_exec
 from tests.webhook_fixtures import DeliveryFixture
 from tests.workspace_fixtures import register_worker
 
@@ -38,9 +38,7 @@ def store(postgresql_url):
 def archived(store):
     service = ControlService(database=store.database)
     flow = service.create_flow("owner/repo", 7, 42)
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
-    delivery.pr_number, delivery.state = MERGE.number, DeliveryState.OPEN
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, flow, flow.initial_branch, MERGE.number)
     service.cancel(flow)
     return store.flows.get_flow(flow.id)
 

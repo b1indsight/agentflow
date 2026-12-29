@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import SecretStr
 
-from app.contracts.protocol import common, execution, messages
+from app.contracts.protocol import common, execution, messages, queries
 from app.contracts.protocol.tools import FlowToolRequest, FlowToolResponse
 from app.domain.ask import InferenceCapability
 from app.domain.delivery_models import DeliveryReceipt
@@ -78,6 +78,13 @@ def assignment_args(
     )
 
 
+def history_query(session_id: str, *, attempt_id: int | None = None, cursor: str | None = None) -> queries.ConversationQuery:
+    return queries.ConversationQuery(
+        **common.call_header(), method="worker.history",
+        arguments=queries.HistoryArguments(session_id=session_id, attempt_id=attempt_id, cursor=cursor),
+    )
+
+
 def assignment_message(work: execution.AssignmentArguments, epoch: str = "epoch-1") -> messages.ServerMessage:
     return server_message(execution.ExecuteRequest(
         **common.call_header(execution.execution_call_id(work.job_id, work.assignment_token)),
@@ -120,6 +127,26 @@ def heartbeat_message(
     return messages.Heartbeat(
         **common.message_header(epoch), control="heartbeat", payload=list(items),
         job_id=job_id, assignment_token=assignment_token,
+    )
+
+
+def stop_message(fence: common.StopArguments, epoch: str = "epoch-1") -> messages.ServerMessage:
+    return server_message(execution.StopExecution(
+        **common.call_header(execution.stop_call_id(fence)), method="worker.stop", arguments=fence,
+    ), epoch=epoch)
+
+
+def stop_result(receipt: execution.ExecutionStopped | execution.MissingExecution) -> execution.StopResult:
+    return execution.StopResult(
+        **common.result_header(execution.stop_call_id(receipt), execution.stop_receipt_id(receipt)),
+        method="worker.stop", result=receipt,
+    )
+
+
+def accept_stop(fence: common.StopArguments, result: execution.StopResult) -> execution.AcceptStop:
+    return execution.AcceptStop(
+        **common.call_header(execution.accept_stop_id(result.message_id)), method="server.accept_stop",
+        arguments=execution.AcceptStopArguments(**fence.model_dump(), receipt_id=result.message_id),
     )
 
 

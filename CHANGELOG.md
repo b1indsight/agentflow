@@ -10,7 +10,7 @@
 
 ## Unreleased
 
-- 后端测试复用 Flow、工作区、Worker 连接和会话夹具，移除重复的消息构造和执行器包装。
+- 后端测试复用 Flow、PR 交付、Webhook、工作区和 Worker 连接夹具，共用恢复注册和停止回执的构造逻辑，移除重复的执行器包装。
 
 - 网页、MCP 和 Fork 共用控制面历史查询服务。MCP 和 Fork 只读已提交的 JSONL 快照，归档未就绪时立即报告 `history_unavailable`。同步任务仅由后台循环领取。MCP 和 Fork 在同一快照内复用一次查询得到的索引，超过 32,000 条时返回 `history_limit`。
 

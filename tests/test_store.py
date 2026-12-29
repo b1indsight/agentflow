@@ -190,8 +190,7 @@ def test_startup_preserves_legacy_binding_identity(store, service):
 @pytest.mark.isolated_schema
 def test_upgrade_preserves_attempts_without_model_overrides(store, service):
     flow = service.create_flow("owner/repo", 7, 42, coding_agent="amp")
-    with store.connection() as conn:
-        conn.execute("ALTER TABLE attempts DROP COLUMN coding_model")
+    sql_exec(store, "ALTER TABLE attempts DROP COLUMN coding_model")
     store.init_db()
     attempt = store.attempts.get_current_attempt(flow)
     assert (attempt.coding_agent, attempt.coding_model) == ("amp", None)
@@ -502,25 +501,21 @@ def test_flow_binding_delivery_and_tool_ledger_round_trip(store: Store) -> None:
     store.attempts.update_delivery(delivery)
     assert store.attempts.get_delivery(flow.id).state is DeliveryState.NONE  # type: ignore[union-attr]
 
-    call, created = store.tool_calls.reserve(
-        call_id="call-a",
-        flow_id=flow.id,
-        attempt_id=attempt.id,
-        job_id=job.id,
-        name="flow.open_pr",
-        arguments={"title": "Fix", "body": "Done"},
-    )
+    def reserve():
+        return store.tool_calls.reserve(
+            call_id="call-a",
+            flow_id=flow.id,
+            attempt_id=attempt.id,
+            job_id=job.id,
+            name="flow.open_pr",
+            arguments={"title": "Fix", "body": "Done"},
+        )
+
+    call, created = reserve()
     assert created is True
     assert call.response is None
     store.tool_calls.complete("call-a", OpenedDelivery(pr_number=7, url="https://github.com/owner/repo/pull/17", head_sha="abc", delivery_version=1))
-    replay, created = store.tool_calls.reserve(
-        call_id="call-a",
-        flow_id=flow.id,
-        attempt_id=attempt.id,
-        job_id=job.id,
-        name="flow.open_pr",
-        arguments={"title": "Fix", "body": "Done"},
-    )
+    replay, created = reserve()
     assert created is False
     assert replay.response == OpenedDelivery(pr_number=7, url="https://github.com/owner/repo/pull/17", head_sha="abc", delivery_version=1)
 

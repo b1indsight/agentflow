@@ -14,7 +14,6 @@ from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.contracts.protocol.common import call_header, message_header
 from app.contracts.protocol.messages import WorkerMessage
 from app.contracts.protocol.queries import FileRegister
-from app.controler.http.api import create_app
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.transport import serve_worker
 from app.worker.agents.amp import AmpAttachment, AmpCodingAgent, AmpProcessResult
@@ -47,10 +46,7 @@ async def connected_files(server_runtime, root):
     ))
     client = asyncio.create_task(run_worker(worker, connection))
     issuer = AccessIssuer()
-    await runtime.access.close()
-    runtime.access = issuer.auth
-    app = create_app(runtime)
-    app.state.runtime = runtime
+    app = await issuer.install(runtime)
     try:
         await wait_until(lambda: worker.connected)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",

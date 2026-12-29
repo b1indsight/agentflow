@@ -39,7 +39,7 @@ from app.worker.workspace.workspaces import RepositoryWorkspaces
 from tests.flow_fixtures import sql_all, sql_exec
 from tests.github import NATIVE_PULL_REQUEST_REFETCH, AsyncEndpoint, install_client, rest_client
 from tests.review_memory import judge_decision
-from tests.test_coordinator import apply_result
+from tests.test_coordinator import apply_result, start_coding
 from tests.test_review_context import pr_data
 from tests.test_review_resolution import feedback, human, snapshot
 from tests.test_vcs import _git, _jj
@@ -572,8 +572,7 @@ async def revision_control(store, completed_open_initial, revision_feedback, req
     task = await subject.prepare(job)
     assert isinstance(task, CodingTask)
     assert task.purpose == purpose
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "revision-token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_coding(store, subject, job, task.attempt_id, "revision-token")
     github.comments.clear()
     github.comment_bodies.clear()
     github.review_requests.clear()

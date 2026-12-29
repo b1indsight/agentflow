@@ -31,11 +31,11 @@ from app.worker.workspace.credentials import push_redactions
 from app.worker.workspace.vcs import VcsOutcome, VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceBinding
 from tests.async_helpers import managed_tasks, wait_signal
-from tests.flow_fixtures import enqueue_job, sql_exec
+from tests.flow_fixtures import enqueue_job, request_stop, sql_exec
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assignment_secret
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_claims import claim as claim_job
-from tests.test_workspace_claims import connect, finish, provision, queued
+from tests.test_workspace_claims import claimed_workspace, connect, finish, provision, queued
 from tests.wire import assignment_args, tool_response_message
 from tests.worker_storage import journal_json, manifest_json, prepare_workspace
 
@@ -511,9 +511,7 @@ def test_archived_stop_settlement_reuses_only_exact_cleaned_generation(store, mo
     job, sibling = claim_job(store), claim_job(store, token="sibling")
     assert store.assignments.authorize_dispatch(job.id, "a", "token", "epoch")
     finish(store, job)
-    with store.transaction() as tx:
-        tx.lock_workflow(job.flow_id)
-        tx.stops.request(job.flow_id)
+    request_stop(store, job.flow_id)
     flow = merged_business(store, job.flow_id)
     intent = store.stops.pending_for_worker("a")[0]
     receipt = execution.ExecutionStopped(**intent.fence().model_dump(), execution_nonce="original-cleanup")
@@ -564,14 +562,9 @@ def test_archived_stop_settlement_reuses_only_exact_cleaned_generation(store, mo
 def test_only_local_merge_notice_is_independent_of_resource_settlement(store, mismatch):
     # Notification delivery may remain uncertain while the original stop finishes;
     # a lookalike remote result must keep its ordinary resource preconditions.
-    connect(store, "a")
-    item = provision(store, "a")
-    queued(store)
-    job = claim_job(store)
+    job, item = claimed_workspace(store)
     assert store.assignments.authorize_dispatch(job.id, "a", "token", "epoch")
-    with store.transaction() as tx:
-        tx.lock_workflow(job.flow_id)
-        tx.stops.request(job.flow_id)
+    request_stop(store, job.flow_id)
     flow = merged_business(store, job.flow_id)
     notice = enqueue_job(store, flow.id, models.JobKind.ARCHIVE)
     payload = {"version": 3, "source": "control", "terminal": {
@@ -603,10 +596,7 @@ def test_only_local_merge_notice_is_independent_of_resource_settlement(store, mi
 
 @pytest.mark.parametrize("started", [False, True])
 def test_archived_coding_cannot_resume_or_supply_cleanup_evidence(store, started):
-    connect(store, "a")
-    item = provision(store, "a")
-    queued(store)
-    job = claim_job(store)
+    job, item = claimed_workspace(store)
     attempt = store.flows.get_flow(job.flow_id).current_attempt_id
     assert store.assignments.authorize_dispatch(job.id, "a", "token", "epoch")
     if started:

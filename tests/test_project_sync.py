@@ -13,7 +13,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from typer.testing import CliRunner
 
 from app import cli, github
-from app.contracts.protocol.execution import ExecutionStopped
 from app.contracts.result_models import ResultPending
 from app.controler.github_sync.projects import ProjectSync
 from app.controler.workflow.job_scheduling import JobSchedulingService
@@ -22,14 +21,14 @@ from app.domain.flow_policy import FlowEvent
 from app.github.projects import ProjectStatus
 from app.persistence.activity import ActivityStore
 from app.persistence.store import Store
-from tests.flow_fixtures import enqueue_job, sql_exec, sql_one
+from tests.flow_fixtures import EVENT_FOR_STATE, enqueue_job, sql_exec, sql_one
 from tests.github import RecordingGitHub
 from tests.github import github_settings as settings
 from tests.test_coordinator import coordinator
 from tests.test_github_projects import config, item, page
 from tests.test_merge import route_merge
 from tests.test_workflow_transactions import accepted_coding
-from tests.workspace_fixtures import register_worker
+from tests.workspace_fixtures import confirm_stop, register_worker
 
 
 class RemoteProject(github.Project):
@@ -215,13 +214,7 @@ async def test_projects_maps_flow_phase_without_inference_from_delivery(
         with store.flows.locked(flow.id) as context:
             flow = context.flow
             flow.archive_reason = reason
-            store.flows.using(context.database).transition(flow, {
-                models.FlowState.QUEUED: FlowEvent.JOB_ENQUEUED,
-                models.FlowState.RUNNING: FlowEvent.JOB_CLAIMED,
-                models.FlowState.REVIEW: FlowEvent.DELIVERY_APPLIED,
-                models.FlowState.BLOCKED: FlowEvent.RESULT_FAILED,
-                models.FlowState.FINALIZING: FlowEvent.FINALIZATION_REQUESTED,
-            }[flow_state])
+            store.flows.using(context.database).transition(flow, EVENT_FOR_STATE[flow_state])
     clock.now += timedelta(seconds=31)
     await converge(sync)
     assert store.flows.get_flow(flow.id).state is flow_state
@@ -537,9 +530,7 @@ async def test_archive_ack_and_worker_release_succeed_while_projects_are_offline
     await sync.sweep()
     assert state(store).failures == 1
     stop, = store.stops.pending_for_worker("worker-a")
-    assert store.stops.confirm(
-        "worker-a", ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"), "epoch-a",
-    )
+    assert confirm_stop(store, "worker-a", stop, "epoch-a")
     assert await subject.results.apply(job.id) is models.JobState.DONE
     assert store.flows.get_flow_execution(flow.id).released_at is not None
     assert store.jobs.get_job(job.id).result_applied_at is not None

@@ -79,6 +79,11 @@ def coordinator(store: Store, github: GitHubApp) -> CoordinatorFixture:
     return subject
 
 
+def start_coding(store, subject, job, attempt_id, token, *, worker="worker-a"):
+    assert store.assignments.start_assignment(job.id, attempt_id, worker, token, "epoch")
+    subject.mark_started(job, worker)
+
+
 async def finish_initial(store, subject, *, worker="worker-a", epoch="epoch"):
     """Finish worker initialization before claiming the derived coding assignment."""
     from app.contracts.protocol.execution import WorkspaceInitResult, WorkspaceInitTask

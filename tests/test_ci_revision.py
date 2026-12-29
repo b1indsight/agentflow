@@ -10,7 +10,7 @@ from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobKind, JobState
 from tests.github import AsyncEndpoint, install_client
-from tests.test_coordinator import apply_result
+from tests.test_coordinator import apply_result, start_coding
 from tests.test_revision_delivery import verified_result
 from tests.webhook_fixtures import consumer
 from tests.workspace_fixtures import report_settled
@@ -98,8 +98,7 @@ async def test_ci_failure_reaches_worker_only_for_current_head(
     assert await subject.prepare(store.jobs.get_job(job.id)) == replay
     queued = store.jobs.list_jobs(flow.id)[-1]
     assert queued.payload["instruction"] == "Later message" and queued.id != job.id
-    assert store.assignments.start_assignment(job.id, replay.attempt_id, "worker-a", "revision", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_coding(store, subject, job, replay.attempt_id, "revision")
     assert await apply_result(subject, job, verified_result(replay)) is JobState.DONE
     # A controller restart can observe the very same failed run after the agent finished.
     await scanner.handle(check)
@@ -115,8 +114,7 @@ async def test_manual_ci_retry_after_head_change_preserves_separate_browser_job(
     job = JobSchedulingService(store.database).assign_job("worker-a", "revision", "epoch")
     task = await subject.prepare(job)
     assert isinstance(task, CodingTask)
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "revision", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_coding(store, subject, job, task.attempt_id, "revision")
     note = "Finish the push."
     service.append_agent_task(flow.id, note, "retry-note")
     failed = verified_result(task, exit_code=1, failure_stage="push", failure_detail="Push interrupted")

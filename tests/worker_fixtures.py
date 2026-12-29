@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
 from pydantic import SecretStr
 
+from app.communication.dispatch import Dispatcher
 from app.communication.session import Session
 from app.contracts.protocol.execution import RecoveryDescriptor
 from app.contracts.protocol.messages import Register
@@ -160,8 +162,34 @@ def server_callbacks(runtime, worker_id, epoch):
     )
 
 
-def recovery_registration(store, job, recovery: RecoveryDescriptor | None) -> Register:
+async def open_coding_session(runtime, *, inventory_complete=True):
+    callbacks = server_callbacks(runtime, "worker-1", "epoch")
+    callbacks.session.send = AsyncMock(return_value=True)
+    callbacks.bind(Dispatcher())
+    callbacks.routes.freeze()
+    callbacks.register.inventory_complete = inventory_complete
+    callbacks.on_published()
+    await callbacks.on_opened()
+    return callbacks
+
+
+async def prepare_and_poll(callbacks: ServerCallbacks) -> None:
+    await callbacks.routes.prepare()
+    await callbacks.poll()
+
+
+def recovery_registration(
+    store, job, *, state: Literal["started", "succeeded", "failed"] | None = None,
+    assignment_token: str | None = None, executor_active: bool = False, result_digest: str | None = None,
+) -> Register:
     """Report the same concrete locations and binding selected by the real repository."""
+    recovery = None
+    if state is not None:
+        token = job.assignment_token if assignment_token is None else assignment_token
+        recovery = RecoveryDescriptor(
+            job_id=job.id, assignment_token=token, state=state,
+            executor_active=executor_active, result_digest=result_digest,
+        )
     bindings = {
         item.workspace: item for item in store.flows.get_worker_executions(job.assigned_worker_id)
     }

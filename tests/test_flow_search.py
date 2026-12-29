@@ -15,7 +15,7 @@ from app.controler.workers.flow.service import FlowToolService
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
-from tests.flow_fixtures import enqueue_job, sql_exec
+from tests.flow_fixtures import enqueue_job, request_stop, sql_exec
 from tests.wire import worker_message
 from tests.worker_fixtures import bind_recovered_job, server_callbacks
 
@@ -116,9 +116,7 @@ async def test_control_search_derives_scope_and_rejects_expired_authority(
     assert stale.error and stale.page is None
     # Binding another connection must not replace the first connection's epoch.
     assert (await call()).page == page
-    with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
-        tx.stops.request(flow.id)
+    request_stop(store, flow.id)
     assert store.stops.has_pending(flow.id)
     stopped = await call()
     assert stopped.error and stopped.page is None
@@ -221,9 +219,7 @@ async def test_create_flow_rechecks_assignment_after_model_discovery(store, prep
 
     async def stop_during_discovery(*args):
         # The owner can stop the source while the worker is still listing models.
-        with store.transaction() as tx:
-            tx.lock_workflow(source.id)
-            tx.stops.request(source.id)
+        request_stop(store, source.id)
         return ["amp"]
 
     monkeypatch.setattr("app.controler.runtime.matching_backends", stop_during_discovery)
@@ -246,9 +242,7 @@ async def test_fork_rechecks_authority_before_returning_excerpts(store, prepared
     store.attempts.update_attempt(attempt)
 
     def read_and_stop(*args):
-        with store.transaction() as tx:
-            tx.lock_workflow(source.id)
-            tx.stops.request(source.id)
+        request_stop(store, source.id)
         return HistoryPage(session_id=SESSION, items=[
             HistoryItem(id=f"{SESSION}:{index}", role="user", kind="message", content={"text": "CSV"})
             for index in (1, 2)

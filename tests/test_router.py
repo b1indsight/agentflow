@@ -4,12 +4,12 @@ import pytest
 from app.controler.config import ServerSettings
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.job_scheduling import JobSchedulingService
-from app.domain.models import ArchiveReason, DeliveryState, FlowState
+from app.domain.models import ArchiveReason, FlowState
 from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.console_sync import ConsoleSyncStore
 from app.persistence.store import Store
-from tests.flow_fixtures import sql_exec
+from tests.flow_fixtures import bind_open_pr, sql_exec
 from tests.webhook_fixtures import DeliveryFixture, issue_event
 from tests.workspace_fixtures import register_worker
 
@@ -125,9 +125,7 @@ def test_late_pr_events_cannot_reach_history_or_replacement(router, store, servi
     # PR conversation commands arrive as issue_comment. A missed PR lookup must
     # not be retried against an active Issue, even if its number would match.
     old = store.flows.create_flow("owner/repo", 7, 42)
-    delivery = store.attempts.bind_delivery(old.required_attempt_id, old.initial_branch)
-    delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, old, old.initial_branch, 17)
     service.cancel(old)
     sql_exec(store, "UPDATE flows SET history_only=true,is_issue_owner=false WHERE id=%s", (old.id,))
     current = store.flows.create_flow(old.repo, 7, 42)
@@ -159,10 +157,7 @@ async def test_review_comment_targets_current_attempt(
     router: DeliveryFixture, store: Store, monkeypatch, author: str,
 ) -> None:
     flow = store.flows.create_flow("owner/repo", 7, installation_id=42)
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
-    delivery.pr_number = 17
-    delivery.state = DeliveryState.OPEN
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, flow, f"flow/{flow.id}", 17)
 
     payload = {
         "action": "created",

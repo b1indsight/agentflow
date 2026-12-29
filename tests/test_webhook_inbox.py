@@ -13,7 +13,6 @@ from types import SimpleNamespace
 import pytest
 from psycopg import OperationalError
 
-from app.controler.events.webhooks import WebhookConsumer
 from app.controler.github_sync import issues
 from app.controler.workflow.service import ControlService
 from app.domain.models import DeliveryState, FlowState
@@ -25,10 +24,10 @@ from app.persistence.webhooks import DeliveryConflict, WebhookStore
 from app.persistence.workers import SettingsStore, TextSetting
 from app.plugins import get_plugin_manager
 from app.plugins.hookspecs import hookimpl
-from tests.flow_fixtures import sql_all, sql_exec, sql_one
-from tests.github import RecordingGitHub, app_client, response, rest_client
+from tests.flow_fixtures import bind_open_pr, sql_all, sql_exec, sql_one
+from tests.github import app_client, response, rest_client
 from tests.github import github_settings as app_settings
-from tests.webhook_fixtures import consumer, payload, receive, settings
+from tests.webhook_fixtures import consumer, payload, receive
 
 pytestmark = pytest.mark.usefixtures("current_issue_labels")
 
@@ -271,24 +270,12 @@ def test_failed_completion_rolls_back_business_and_notifications(store, service,
         raise OperationalError("connection lost at completion")
 
     monkeypatch.setattr(WebhookStore, "complete", unavailable)
-    WebhookConsumer(
-        settings(),
-        RecordingGitHub(),
-        database=store.database,
-        plugins=service.plugins,
-        request_skill_sync=lambda: None,
-    ).sweep()
+    consumer(store, plugins=service.plugins).sweep()
     assert store.flows.get_active_flow("owner/repo", 7) is None
 
 
 def test_webhook_transaction_does_not_rebind_the_root_service(store, service):
-    worker = WebhookConsumer(
-        settings(),
-        RecordingGitHub(),
-        database=store.database,
-        plugins=service.plugins,
-        request_skill_sync=lambda: None,
-    )
+    worker = consumer(store, plugins=service.plugins)
     receive(store.webhooks)
     assert worker.sweep() == 1
     flow = service.create_flow("owner/repo", 8, 42)
@@ -418,10 +405,7 @@ def test_distinct_receipt_waits_for_older_repository_transaction(store: Store) -
 def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, action, current_issue_labels):
     current_issue_labels.clear()
     flow = store.flows.create_flow("owner/repo", 7, 42)
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
-    delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-    delivery.head_sha = "b" * 40
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, flow, "flow/7", 17, head="b" * 40)
     body = payload()
     body.update(action=action, pull_request={"number": 17, "merged": True,
                 "merged_at": "2026-09-18T01:00:00Z", "merge_commit_sha": "a" * 40})
@@ -446,13 +430,7 @@ def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, ac
 
     plugins = get_plugin_manager()
     plugins.register(MergeObserver())
-    worker = WebhookConsumer(
-        settings(),
-        RecordingGitHub(),
-        database=store.database,
-        plugins=plugins,
-        request_skill_sync=lambda: None,
-    )
+    worker = consumer(store, plugins=plugins)
 
     def unavailable(*args):
         raise OperationalError("connection lost at completion")

@@ -273,6 +273,15 @@ def isolated_worker_environment(monkeypatch):
             monkeypatch.delenv(key)
 
 
+def inference_runtime(root, allowed, *, execute=True):
+    runtime = WorkerRuntime(worker_settings(
+        root, worker_id="worker", worker_token="secret", execute=execute,
+        serve_ws_url="wss://control.example/connect", allowed_coding_agents=allowed,
+    ))
+    runtime.initialize()
+    return runtime
+
+
 @pytest.mark.parametrize("backend,expected,model_id", [
     ("codex", CodexAgent, "gpt-6-fast"),
     ("amp", AmpCodingAgent, "openai/gpt-6-fast"),
@@ -283,11 +292,7 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
 ):
     # Inference and coding can overlap: inference must never reconfigure their shared agent.
     allowed = tuple(name for name in ("codex", "amp", "agy") if name >= backend)
-    runtime = WorkerRuntime(worker_settings(
-        tmp_path, worker_id="worker", worker_token="secret",
-        serve_ws_url="wss://control.example/connect", allowed_coding_agents=allowed,
-    ))
-    runtime.initialize()
+    runtime = inference_runtime(tmp_path, allowed)
     agent = runtime._agents[backend]
     original_fields = vars(agent).copy()
     assert runtime._create_execution(3).executor.code_agent is agent
@@ -356,11 +361,7 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
 async def test_runtime_inference_routes_requested_backend_and_rejects_unauthorized(
     tmp_path, monkeypatch, execute, isolated_worker_environment,
 ):
-    runtime = WorkerRuntime(worker_settings(
-        tmp_path, worker_id="worker", worker_token="secret", execute=execute,
-        serve_ws_url="wss://control.example/connect", allowed_coding_agents=("agy", "codex"),
-    ))
-    runtime.initialize()
+    runtime = inference_runtime(tmp_path, ("agy", "codex"), execute=execute)
     seen: list[tuple[str, str | None, str | None]] = []
 
     async def start(self, prompt, cwd, *, output_schema=None, context=None, model=None,

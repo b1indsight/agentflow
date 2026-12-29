@@ -3,7 +3,6 @@ from unittest.mock import AsyncMock
 
 import httpx
 
-from app.controler.http.api import create_app
 from app.worker.runtime import WorkerRuntime
 from tests.access import AccessIssuer
 from tests.test_remote_e2e import remote_connection
@@ -21,10 +20,7 @@ async def test_catalog_unions_live_workers_and_survives_partial_failure(server_r
 
     runtime = server_runtime()
     issuer = AccessIssuer()
-    await runtime.access.close()
-    runtime.access = issuer.auth
-    app = create_app(runtime)
-    app.state.runtime = runtime
+    app = await issuer.install(runtime)
     path = "/api/settings/model-catalog"
     async with AsyncExitStack() as stack:
         http = await stack.enter_async_context(httpx.AsyncClient(

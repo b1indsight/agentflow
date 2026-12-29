@@ -16,11 +16,13 @@ from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.persistence.session_archives import SessionArchiveStore
 from tests.flow_fixtures import (
+    EVENT_FOR_STATE,
     activity_record,
     apply_flow_event,
     enqueue_job,
     later,
     publish_activity,
+    sql_exec,
 )
 from tests.test_cancel_drain import running
 from tests.workspace_fixtures import register_worker
@@ -144,8 +146,7 @@ def test_current_projection_and_history_rollback_with_facts(store, activity, flo
     assert activity.history(flow.id, flow.required_attempt_id) == history_before
     flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
     assert console.detail(flow.id).phase == "blocked"
-    with store._db.connection() as connection:
-        connection.execute("UPDATE console_flows SET facts='{}' WHERE flow_id=%s", (flow.id,))
+    sql_exec(store, "UPDATE console_flows SET facts='{}' WHERE flow_id=%s", (flow.id,))
     console.rebuild(flow.id)
     assert console.detail(flow.id).lifecycle is FlowState.BLOCKED
 
@@ -200,12 +201,7 @@ def test_delivery_facts_cannot_override_flow_phase_or_issue_ownership(
             if state is FlowState.FINALIZING:
                 flow.archive_reason = ArchiveReason.SUCCEEDED
                 flow.archive_summary = "Awaiting cleanup"
-            store.flows.using(context.database).transition(flow, {
-                FlowState.RUNNING: FlowEvent.JOB_CLAIMED,
-                FlowState.REVIEW: FlowEvent.DELIVERY_APPLIED,
-                FlowState.BLOCKED: FlowEvent.RESULT_FAILED,
-                FlowState.FINALIZING: FlowEvent.FINALIZATION_REQUESTED,
-            }[state])
+            store.flows.using(context.database).transition(flow, EVENT_FOR_STATE[state])
     console = ConsoleStore(store._db)
     before = console.detail(flow.id)
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")

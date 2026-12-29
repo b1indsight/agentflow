@@ -40,7 +40,7 @@ from app.worker.transport.workspace import WorkerWorkspaceCallbacks
 from app.worker.workspace.vcs_cmd import run_vcs
 from tests import fakes, wire, worker_fixtures
 from tests.async_helpers import managed_tasks
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import enqueue_job, request_stop
 from tests.github import RecordingGitHub
 from tests.test_vcs import _git
 from tests.test_worker_executor import RecordingAgent
@@ -58,6 +58,13 @@ def root(tmp_path, fast_server_poll, offline_gh):
     return root
 
 
+async def poll_peers(server, worker):
+    for task in (server, worker):
+        if task.done():
+            task.result()
+    await asyncio.sleep(0.01)
+
+
 def assignment():
     return wire.assignment_args(
         job_id=1, flow_id=1, assignment_token="token", issue_number=1,
@@ -67,10 +74,7 @@ def assignment():
 
 def _ack_connection(request: StopArguments, *, lost: bool = False, epoch: str = "epoch") -> fakes.ScriptedConnection:
     async def script(conn: fakes.ScriptedConnection):
-        yield wire.server_message(
-            execution_rpc.StopExecution(**call_header(execution_rpc.stop_call_id(request)), method="worker.stop", arguments=request),
-            epoch=epoch,
-        )
+        yield wire.stop_message(request, epoch=epoch)
         await conn.stop_ready.wait()
         if lost:
             yield ConnectionError("ack lost")
@@ -204,9 +208,7 @@ async def test_stop_and_result_acknowledgements_overlap(tmp_path, result_first):
     async def script(conn):
         yield wire.registered()
         await conn.result_ready.wait()
-        yield wire.server_message(execution_rpc.StopExecution(
-            **call_header(execution_rpc.stop_call_id(fence)), method="worker.stop", arguments=fence,
-        ))
+        yield wire.stop_message(fence)
         await conn.stop_ready.wait()
         request = next(i for i in conn.sent_items() if isinstance(i, execution_rpc.AcceptStop))
         stop_ack = wire.server_message(execution_rpc.StopAccepted(
@@ -272,9 +274,7 @@ async def test_result_ack_during_another_jobs_stop_send_preserves_both_routes(tm
         await callbacks.send_terminal(record.terminal, None)
         fences[job] = StopArguments(job_id=job, flow_id=job, assignment_token=record.assignment_token,
                                 request_id=f"cancel-{job}")
-        await routes.route(wire.server_message(execution_rpc.StopExecution(
-            **call_header(execution_rpc.stop_call_id(fences[job])), method="worker.stop", arguments=fences[job],
-        ))).run()
+        await routes.route(wire.stop_message(fences[job])).run()
 
     observers = [job.stop[1] for job in callbacks._jobs.values()]
     try:
@@ -336,9 +336,7 @@ async def test_missing_or_unreadable_process_record_keeps_connection_alive(tmp_p
 
     # The server expects traffic even if a pending stop is the only assignment.
     async def script(conn):
-        yield wire.server_message(execution_rpc.StopExecution(
-            **call_header(execution_rpc.stop_call_id(request)), method="worker.stop", arguments=request,
-        ))
+        yield wire.stop_message(request)
         yield wire.registered(interval=0.02)
         await heartbeat.wait()
 
@@ -388,9 +386,7 @@ async def test_stop_probe_failure_retries_while_another_workspace_finishes(tmp_p
     monkeypatch.setattr(os, "killpg", lambda group, sig: None)
 
     async def script(conn):
-        yield wire.server_message(execution_rpc.StopExecution(
-            **call_header(execution_rpc.stop_call_id(request)), method="worker.stop", arguments=request,
-        ))
+        yield wire.stop_message(request)
         yield wire.registered(interval=0.02)
         await retrying.wait()
         started_at.assert_called_once_with(123)
@@ -600,21 +596,13 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
                     started.clear()
                     handler.gateway.wake_all()
                     while not started.is_set():
-                        if server.done():
-                            server.result()
-                        if worker.done():
-                            worker.result()
-                        await asyncio.sleep(0.01)
+                        await poll_peers(server, worker)
                     binding = session.load().workspace
                     path = pool.get(binding).path
                     allocations.append((binding, path.stat().st_ino))
                     service.cancel(flow)
                     while not session.load().acknowledged:
-                        if server.done():
-                            server.result()
-                        if worker.done():
-                            worker.result()
-                        await asyncio.sleep(0.01)
+                        await poll_peers(server, worker)
                     assert (path / ".venv/cache").read_text() == "cancelled ignored cache"
                     assert store.stops.pending_for_worker("worker-1") == []
             previous = allocations[-1][0]
@@ -640,9 +628,7 @@ async def test_repeated_stopped_receipt_publishes_one_detail_update(store, prepa
     entry = callbacks.dispatch.ensure(stop.flow_id, stop.job_id, stop.assignment_token)
     entry.stopping(stop)
     receipt = execution_rpc.ExecutionStopped(**stop.fence().model_dump(), execution_nonce="actual-executor")
-    result = execution_rpc.StopResult(
-        **result_header(execution_rpc.stop_call_id(stop.fence()), execution_rpc.stop_receipt_id(receipt)), method="worker.stop", result=receipt,
-    )
+    result = wire.stop_result(receipt)
     message = wire.worker_message(result, epoch="epoch")
     with psycopg.connect(store.database_url, autocommit=True) as listener:
         channel, = listener.execute("SELECT 'console_flow_' || md5(current_schema())").fetchone()
@@ -683,22 +669,13 @@ async def test_stopping_consumes_a_and_requires_real_r_before_b(
     service.cancel(flow)
     intent, = store.stops.pending_for_worker("worker-a")
     receipt = execution_rpc.ExecutionStopped(**intent.fence().model_dump(), execution_nonce="actual-executor")
-    result = execution_rpc.StopResult(
-        **result_header(execution_rpc.stop_call_id(intent.fence()), execution_rpc.stop_receipt_id(receipt)),
-        method="worker.stop",
-        result=receipt,
-    )
-    accept = execution_rpc.AcceptStop(
-        **call_header(execution_rpc.accept_stop_id(result.message_id)),
-        method="server.accept_stop",
-        arguments=execution_rpc.AcceptStopArguments(**intent.fence().model_dump(), receipt_id=result.message_id),
-    )
+    result = wire.stop_result(receipt)
+    accept = wire.accept_stop(intent.fence(), result)
     terminal_result, terminal_accept = wire.terminal_items(terminal)
-    registration = worker_fixtures.recovery_registration(store, job, execution_rpc.RecoveryDescriptor(
-        job_id=job.id, assignment_token=job.assignment_token,
-        state="succeeded" if delivery == "effects_pending" else "failed",
+    registration = worker_fixtures.recovery_registration(
+        store, job, state="succeeded" if delivery == "effects_pending" else "failed",
         result_digest=execution_rpc.terminal_digest(terminal),
-    ))
+    )
 
     async def stopping_script(sock: fakes.ScriptedSocket):
         yield registration
@@ -839,19 +816,13 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
             await started.wait()
             if merged:
                 # The merge business transaction commits before the worker has stopped.
-                with store.transaction() as tx:
-                    tx.lock_workflow(flows[0].id)
-                    tx.stops.request(flows[0].id)
+                request_stop(store, flows[0].id)
                 merged_business(store, flows[0].id)
                 handler.gateway.wake_all()
             else:
                 service.cancel(flows[0])
             while len(executed) < 2:
-                if server.done():
-                    server.result()
-                if worker.done():
-                    worker.result()
-                await asyncio.sleep(0.01)
+                await poll_peers(server, worker)
         assert not session.load().acknowledged
         successor_id = next(j.id for j in store.jobs.list_jobs(flows[1].id) if j.kind is JobKind.CODING)
         assert store.jobs.get_job(successor_id).started_at is not None
@@ -865,11 +836,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
         async with connect(lose_ack=False) as (server, worker):
             async with asyncio.timeout(5):
                 while not session.load().acknowledged or not client.connected:
-                    if server.done():
-                        server.result()
-                    if worker.done():
-                        worker.result()
-                    await asyncio.sleep(0.01)
+                    await poll_peers(server, worker)
             successor = store.jobs.get_job(successor_id)
             assert successor.started_at is not None and executed == [f.id for f in flows]
             assert session.load().acknowledged and successor_dispatched.is_set()

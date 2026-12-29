@@ -30,6 +30,19 @@ from tests.workspace_fixtures import register_worker, report_settled
 pytestmark = pytest.mark.usefixtures("recording_resources")
 
 
+def failed_items(args, error):
+    return wire.terminal_items(
+        execution.Failed(job_id=args.job_id, assignment_token=args.assignment_token, error=error)
+    )
+
+
+async def initialized_claim(callbacks):
+    claims = callbacks.coordinator.claims[callbacks.worker_id, callbacks.epoch]
+    (token, (job, initializing)), = claims.pending.items()
+    await initializing
+    return token, job
+
+
 @pytest.fixture
 def queued_coding(store):
     # These scripted peers exercise a coding dispatch after workspace initialization.
@@ -84,13 +97,7 @@ async def test_registration_gates_dispatch_until_the_current_epoch_finishes(
 ):
     _, job = queued_coding
     runtime = server_runtime()
-    callbacks = worker_fixtures.server_callbacks(runtime, "worker-1", "epoch")
-    callbacks.session.send = AsyncMock(return_value=True)
-    callbacks.bind(Dispatcher())
-    callbacks.routes.freeze()
-    callbacks.register.inventory_complete = False
-    callbacks.on_published()
-    await callbacks.on_opened()
+    callbacks = await worker_fixtures.open_coding_session(runtime, inventory_complete=False)
 
     # The workspace is known, but a later page can still contain execution journals.
     assert callbacks.session.send.await_args.args[0].ready is False
@@ -132,17 +139,12 @@ async def test_claim_and_start_advance_the_overview_version(store, queued_coding
     callbacks.routes.freeze()
     console = ConsoleStore(store.database)
     queued = console.detail(flow.id)
-    await callbacks.routes.prepare()
-    await callbacks.poll()
+    await worker_fixtures.prepare_and_poll(callbacks)
     claimed = console.detail(flow.id)
     assert claimed.state_version > queued.state_version
     assert claimed.action == "coding:running" and "等待 Worker 确认开始" in claimed.reason
-    (token, (job, initializing)), = (
-        callbacks.coordinator.claims[callbacks.worker_id, callbacks.epoch].pending.items()
-    )
-    await initializing
-    await callbacks.routes.prepare()
-    await callbacks.poll()
+    token, job = await initialized_claim(callbacks)
+    await worker_fixtures.prepare_and_poll(callbacks)
     started = wire.started_item(job.id, token)
     await callbacks.on_started(started, wire.worker_message(started, epoch="epoch"))
     executing = console.detail(flow.id)
@@ -154,16 +156,10 @@ async def test_queue_head_drops_a_superseded_claim_without_sending_or_closing(
     store, queued_coding, server_runtime
 ):
     runtime = server_runtime()
-    callbacks = worker_fixtures.server_callbacks(runtime, "worker-1", "epoch")
-    callbacks.session.send = AsyncMock(return_value=True)
-    callbacks.bind(Dispatcher())
-    callbacks.routes.freeze()
-    callbacks.on_published()
-    await callbacks.on_opened()
+    callbacks = await worker_fixtures.open_coding_session(runtime)
     try:
         await callbacks.routes.prepare()
-        (token, (job, initializing)), = runtime.coordinator.claims["worker-1", "epoch"].pending.items()
-        await initializing
+        token, job = await initialized_claim(callbacks)
         assert callbacks.waiting_jobs() == (job,)
         # The initialized job reaches its head after another scheduler reclaimed it.
         assert store.assignments.requeue_assignment(job.id, "worker-1", token, "epoch")
@@ -359,13 +355,7 @@ async def test_reconnect_retires_unstarted_job_without_worker_ack(store, server_
 
 async def test_gateway_resumes_started_assignment_under_a_new_epoch(store, server_runtime):
     job, _ = accepted_coding(store, receive=False)
-    registration = worker_fixtures.recovery_registration(
-        store,
-        job,
-        execution.RecoveryDescriptor(
-            job_id=job.id, assignment_token=job.assignment_token, state="started", executor_active=True
-        ),
-    )
+    registration = worker_fixtures.recovery_registration(store, job, state="started", executor_active=True)
 
     async def script(sock: ScriptedSocket):
         yield registration
@@ -543,9 +533,7 @@ async def test_control_and_payload_keep_order_and_trailing_acceptance(
         started = wire.started_item(args.job_id, args.assignment_token)
         if batch in {"heartbeat", "wrong_epoch", "ack"}:
             yield wire.worker_message(started, epoch=epoch)
-        terminal, accept = wire.terminal_items(
-            execution.Failed(job_id=args.job_id, assignment_token=args.assignment_token, error="executor exited")
-        )
+        terminal, accept = failed_items(args, "executor exited")
         if batch in {"heartbeat", "wrong_epoch"}:
             history = ConversationResult(
                 **common.result_header("1" * 32), method="worker.history", error="query_busy"
@@ -607,9 +595,7 @@ async def test_terminal_waits_for_actual_acceptance_write_before_retiring_assign
         await sock.assignment_sent.wait()
         args, epoch = sock.assignment()
         yield wire.worker_message(wire.started_item(args.job_id, args.assignment_token), epoch=epoch)
-        terminal, accept = wire.terminal_items(
-            execution.Failed(job_id=args.job_id, assignment_token=args.assignment_token, error="executor exited")
-        )
+        terminal, accept = failed_items(args, "executor exited")
         yield wire.worker_message(terminal, epoch=epoch)
         await applied.wait()
         assert {(e.job_id, e.token) for e in callbacks[0].dispatch.executions()} == {(args.job_id, args.assignment_token)}
@@ -647,9 +633,7 @@ async def test_result_identities_and_durable_inbox_are_required(
         await sock.assignment_sent.wait()
         args, epoch = sock.assignment()
         yield wire.worker_message(wire.started_item(args.job_id, args.assignment_token), epoch=epoch)
-        terminal, accept = wire.terminal_items(
-            execution.Failed(job_id=args.job_id, assignment_token=args.assignment_token, error="failed")
-        )
+        terminal, accept = failed_items(args, "failed")
         if defect == "execution_id":
             terminal.reply_to = "1" * 32
         elif defect == "terminal_id":
@@ -688,14 +672,7 @@ async def test_registration_only_answers_actual_committed_acceptance(
         await subject.results.apply(job.id)
     _, accept = wire.terminal_items(terminal)
     initial = worker_fixtures.recovery_registration(
-        store,
-        job,
-        execution.RecoveryDescriptor(
-            job_id=job.id,
-            assignment_token=job.assignment_token,
-            state="failed",
-            result_digest=execution.terminal_digest(terminal),
-        ),
+        store, job, state="failed", result_digest=execution.terminal_digest(terminal),
     )
     # A recovered execution may finish confirming its result before the final inventory page.
     initial.inventory_complete = last_page
@@ -748,16 +725,14 @@ async def test_duplicate_prior_job_result_does_not_retire_current_assignment(
     report_settled(store, previous.id, epoch="epoch")
     assert service.retry(flow)
     following = next(job for job in store.jobs.list_jobs(flow.id) if job.state is JobState.QUEUED)
-    registration = worker_fixtures.recovery_registration(store, previous, None)
+    registration = worker_fixtures.recovery_registration(store, previous)
 
     async def script(sock: ScriptedSocket):
         yield registration
         await sock.assignment_sent.wait()
         args, epoch = sock.assignment()
         yield wire.worker_message(wire.started_item(args.job_id, args.assignment_token), epoch=epoch)
-        new_t, new_a = wire.terminal_items(
-            execution.Failed(job_id=args.job_id, assignment_token=args.assignment_token, error="new failure")
-        )
+        new_t, new_a = failed_items(args, "new failure")
         yield wire.worker_message(old_t, old_a, new_t, new_a, epoch=epoch)
 
     socket = ScriptedSocket(worker_id="worker-a", registration=registration, script=script)
@@ -781,22 +756,11 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(
         return from_job(job, task, **settings)
 
     monkeypatch.setattr(execution.ExecuteRequest, "from_job", staticmethod(build))
-    callbacks = worker_fixtures.server_callbacks(server_runtime(), "worker-1", "epoch")
-    callbacks.session.send = AsyncMock(return_value=True)
-    routes = Dispatcher[messages.WorkerMessageUnion]()
-    callbacks.bind(routes)
-    routes.freeze()
-    callbacks.on_published()
-    await callbacks.on_opened()
-    await callbacks.routes.prepare()
-    await callbacks.poll()
-    (token, (job, initializing)), = (
-        callbacks.coordinator.claims[callbacks.worker_id, callbacks.epoch].pending.items()
-    )
-    await initializing
+    callbacks = await worker_fixtures.open_coding_session(server_runtime())
+    await worker_fixtures.prepare_and_poll(callbacks)
+    token, job = await initialized_claim(callbacks)
     assert built == []
-    await callbacks.routes.prepare()
-    await callbacks.poll()
+    await worker_fixtures.prepare_and_poll(callbacks)
     started = wire.started_item(job.id, token)
     await callbacks.on_started(started, wire.worker_message(started, epoch="epoch"))
     terminal, accept = wire.terminal_items(execution.Failed(job_id=job.id, assignment_token=token, error="failed"))
@@ -804,15 +768,10 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(
     assert required(store.jobs.get_job(job.id)).result_applied_at is not None
     assert service.retry(queued_coding[0])
     report_settled(store, job.id, epoch="epoch")
-    await callbacks.routes.prepare()
-    await callbacks.poll()
-    (following_token, (following, initializing)), = (
-        callbacks.coordinator.claims[callbacks.worker_id, callbacks.epoch].pending.items()
-    )
-    await initializing
+    await worker_fixtures.prepare_and_poll(callbacks)
+    following_token, following = await initialized_claim(callbacks)
     try:
-        await callbacks.routes.prepare()
-        await callbacks.poll()
+        await worker_fixtures.prepare_and_poll(callbacks)
         assert (
             following_token not in callbacks.coordinator.claims[callbacks.worker_id, callbacks.epoch].pending
             and required(callbacks.dispatch.get(following.id, following_token)).inputs is not None
@@ -820,8 +779,7 @@ async def test_split_result_acceptance_orders_same_flow_successor_after_ack(
         assert required(store.jobs.get_job(following.id)).dispatch_authorized_at is None
         assert built == [job.id]  # The initialized successor is queued without a wire call.
         await callbacks.on_accept_result(accept, wire.worker_message(accept, epoch="epoch"))
-        await callbacks.routes.prepare()
-        await callbacks.poll()
+        await worker_fixtures.prepare_and_poll(callbacks)
         sent = [item for call in callbacks.session.send.call_args_list for item in call.args[0].payload]
         assert [type(item) for item in sent] == [execution.ExecuteRequest, execution.AcceptResultResponse, execution.ExecuteRequest]
         assert built == [job.id, following.id]
@@ -879,11 +837,7 @@ async def test_recovery_rejection_is_correlated_to_register_before_registered(
     _, _, _, request, _ = completed_open_initial
     job = required(store.jobs.get_job(request.arguments.job_id))
     initial = worker_fixtures.recovery_registration(
-        store,
-        job,
-        execution.RecoveryDescriptor(
-            job_id=job.id, assignment_token="stale", state="started", executor_active=True
-        ),
+        store, job, assignment_token="stale", state="started", executor_active=True,
     )
     socket = ScriptedSocket(worker_id="worker-a", incoming=[initial])
     await worker_fixtures.serve_socket(server_runtime(), socket, worker_id="worker-a")

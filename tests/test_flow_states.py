@@ -5,10 +5,12 @@ from datetime import timedelta
 import pytest
 
 from app.controler.workflow.job_scheduling import JobSchedulingService
-from app.domain.models import DeliveryState, FlowState, ReviewItemKind
+from app.domain.models import FlowState, ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
 from app.github.webhooks import normalize_webhook
-from tests.flow_fixtures import sql_one
+from tests.flow_fixtures import bind_open_pr, sql_one
+from tests.github import RecordingGitHub
+from tests.test_coordinator import claim_coding, coordinator
 from tests.worker_storage import prepare_workspace
 
 
@@ -109,9 +111,7 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store, service):
     flow = service.create_flow("owner/repo", 7, 42)
     # Attempt identities are globally allocated, not contiguous execution numbers.
     store.flows.create_flow("owner/other", 7, 42)
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "feat/remove-login")
-    delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-    store.attempts.update_delivery(delivery)
+    delivery = bind_open_pr(store, flow, "feat/remove-login", 17)
     store.reviews.ingest(
         flow.id,
         normalize_webhook("pull_request_review", "old-feedback", {}),
@@ -145,8 +145,6 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store, service):
 async def test_resume_before_first_delivery_still_requires_worker_naming(store, service, recording_resources):
     # A task abandoned before preparation has no branch for resume to reset.
     from app.contracts.protocol.execution import CodingTask
-    from tests.github import RecordingGitHub
-    from tests.test_coordinator import claim_coding, coordinator
     from tests.workspace_fixtures import register_worker
 
     flow = service.create_flow("owner/repo", 8, 42)
@@ -154,8 +152,7 @@ async def test_resume_before_first_delivery_still_requires_worker_naming(store, 
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
     assert resumed.current_attempt_id != flow.current_attempt_id and store.attempts.get_delivery(flow.id) is None
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
-    github = RecordingGitHub(refs={})
-    subject = coordinator(store, github)
+    subject = coordinator(store, RecordingGitHub(refs={}))
     coding = await claim_coding(store, subject)
     task = subject.load_coding_task(coding)
     assert isinstance(task, CodingTask) and task.branch == f"feat/implement-task-attempt-{resumed.current_attempt_id}"
@@ -176,8 +173,6 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     from app.worker.execution.lifecycle import WorkerExecution
     from app.worker.state.execution import ExecutionState
     from app.worker.workspace.workspaces import RepositoryWorkspaces
-    from tests.github import RecordingGitHub
-    from tests.test_coordinator import claim_coding, coordinator
     from tests.test_vcs import _git
     from tests.test_worker_executor import RecordingAgent
     from tests.test_worker_workspaces import managed_seed
@@ -195,8 +190,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     await pool.provision(flow.repo)
     for item in pool.inventory():
         assert store.workers.report_workspace("worker-a", "epoch", item)
-    github = RecordingGitHub(refs={})
-    subject = coordinator(store, github)
+    subject = coordinator(store, RecordingGitHub(refs={}))
     job = await claim_coding(store, subject, token="first")
     task = subject.load_coding_task(job)
     assert isinstance(task, CodingTask)

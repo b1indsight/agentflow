@@ -20,7 +20,7 @@ from app.persistence.database import Database
 from app.persistence.flows import FlowQuotaExceeded, FlowQuotaIsolationError
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
-from tests.flow_fixtures import PNG_IMAGE, apply_flow_event, enqueue_job, sql_all
+from tests.flow_fixtures import PNG_IMAGE, apply_flow_event, bind_open_pr, enqueue_job, sql_all
 from tests.github import RecordingGitHub
 from tests.review_memory import review_context
 from tests.test_coordinator import coordinator
@@ -325,9 +325,7 @@ def test_retry_rolls_back_with_real_database(store: Store, service, monkeypatch,
     flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
     if command == "resume":
         enqueue_job(store, flow.id, models.JobKind.INITIAL)
-        delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
-        delivery.state, delivery.pr_number = models.DeliveryState.OPEN, 17
-        store.attempts.update_delivery(delivery)
+        bind_open_pr(store, flow, flow.initial_branch, 17)
         store.reconcile.feedback_seed(10)
         store.reconcile.hint(flow.id)
         service.cancel(flow)
@@ -406,10 +404,7 @@ def bound_review_flow(store: Store):
     assert attempt is not None
     attempt.codex_session_id = "session"
     store.attempts.update_attempt(attempt)
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
-    delivery.state, delivery.base_branch, delivery.pr_number = models.DeliveryState.OPEN, "trunk", 17
-    delivery.head_sha = "abc123"
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, flow, f"flow/{flow.id}", 17, base="trunk", head="abc123")
     initial = enqueue_job(store, flow.id, models.JobKind.INITIAL)
     assert JobSchedulingService(store.database).assign_job("worker-a", "initial-token", "epoch-a") is not None
     # The fixture supplies the delivery directly; no INITIAL process was dispatched.
