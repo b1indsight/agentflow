@@ -1433,7 +1433,7 @@ const inferenceNotice: InferenceNotice = {
   next_condition: "批次等待处理已保存的推理结果，同一评审上下文不会自动重试。",
 };
 
-test("unified inference jobs show claim counts and queued zero", async ({
+test("standalone and workspace ask jobs show claim counts and queued zero", async ({
   page,
   ui,
 }) => {
@@ -1446,9 +1446,10 @@ test("unified inference jobs show claim counts and queued zero", async ({
         flow_id: 42,
         attempt_id: 73,
         attempt: state === "queued" ? 0 : state === "failed" ? 3 : 1,
-        kind: "inference",
+        kind: "ask",
+        coding_agent: state === "done" ? "codex" : null,
         state,
-        worker_id: state === "queued" ? null : "__local_bub__",
+        worker_id: state === "queued" ? null : "worker-1",
         started_at: null,
         updated_at: now,
         created_at: now,
@@ -1461,10 +1462,10 @@ test("unified inference jobs show claim counts and queued zero", async ({
   const jobs = page.locator(".timeline-item");
   await expect(jobs).toHaveCount(4);
   await expect(jobs.locator("strong")).toHaveText([
-    "推理 · 领取次数 0",
-    "推理 · 领取次数 1",
-    "推理 · 领取次数 3",
-    "推理 · 领取次数 1",
+    "ask · 领取次数 0",
+    "ask · 领取次数 1",
+    "ask · 领取次数 3",
+    "ask · 领取次数 1",
   ]);
   await expect(jobs.locator(".badge")).toHaveText([
     "queued",
