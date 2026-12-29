@@ -17,13 +17,14 @@ from app.controler.workflow.creation import FlowService
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
-from app.persistence.flows import FlowReadScope
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.wire import worker_message
 from tests.worker_fixtures import bind_recovered_job, server_callbacks
 
 
 def test_repository_scope_covers_rows_counts_watermark_and_cursor(store):
+    from app.persistence.flows import FlowReadScope
+
     # Matching terms and a newer out-of-scope ID catch leakage in all three SQL reads.
     ids = []
     others = []
