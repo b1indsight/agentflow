@@ -20,7 +20,7 @@ from app.contracts.protocol.workspace import SkillRepositorySource
 from app.contracts.receipts import decode_result_inbox
 from app.controler.console.events import FlowEventStream
 from app.controler.http.api import create_app
-from app.controler.workflow.service import ControlService
+from app.controler.workflow.creation import FlowService
 from app.domain import models
 from app.github import GitHubError, GitHubErrorKind, Installation, RemoteRef
 from app.github import repositories as repo_api
@@ -51,14 +51,18 @@ from tests.worker_fixtures import (
 )
 
 
+def create_remote_flow(store, issue, repo="owner/repo", *, priority=models.FlowPriority.FEAT):
+    """Connection-only tests have no assessment loop, so start with a classified root."""
+    return required(FlowService(store.database).create_flow(repo, issue, 42, base_branch="trunk", priority=priority))
+
+
 @pytest.fixture
 def remote_flow(
     store, tmp_path, monkeypatch, recording_resources, server_runtime, request, coding_seed, fast_server_poll, offline_gh,
 ):
     """Use the normal coordinator/executor; only GitHub and the coding agent are scripted."""
-    flow = required(ControlService(database=store.database).create_flow("owner/repo", 8, 42, base_branch="trunk"))
-    # The connection-only fixture has no placement loop. Simulate a legacy fleet
-    # unless a test explicitly supplies observations and starts assessment.
+    backend = getattr(request, "param", "codex")
+    flow = create_remote_flow(store, 8, priority=models.FlowPriority.FEAT if backend else None)
     monkeypatch.setattr("app.worker.transport.workspace.sample", lambda root: None)
     github = RecordingGitHub()
     server = server_runtime(github=github)
@@ -129,7 +133,7 @@ def remote_flow(
     agent = Agent()
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
     worker = WorkerRuntime(
-        worker_settings(root, allowed_coding_agents=(getattr(request, "param", "codex"),))
+        worker_settings(root, allowed_coding_agents=(backend or "codex",))
     )
     # Script coding on the shared backend instance while keeping native history reads real.
     monkeypatch.setattr(agent, "read_history", worker._agents[worker.settings.coding_agent].read_history)
@@ -313,7 +317,7 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, service, r
         await wait_until(lambda: not store.stops.pending_for_worker("worker-1"))
         assert required(store.jobs.get_job(intent.job_id)).started_at is None
         assert required(store.flows.get_flow_execution(flow.id)).released_at is not None
-        other = required(control.create_flow("owner/repo", 9, 42, base_branch="trunk"))
+        other = create_remote_flow(store, 9)
         await wait_until(lambda: any(j.kind.value == "initial" and j.started_at for j in store.jobs.list_jobs(other.id)))
         assert [stop.model_dump() for stop in stops] == [intent.fence().model_dump()]
 

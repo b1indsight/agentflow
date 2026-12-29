@@ -1,7 +1,10 @@
 """Match queued jobs to workspace and default slots under lock."""
 
+from collections.abc import Iterable
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
+from datetime import datetime
+from itertools import groupby
 
 from app.contracts.protocol.execution import AskTask, execution_call_id
 from app.domain.ask import AskInvocation, StandaloneAskInput
@@ -10,10 +13,10 @@ from app.domain.job_policy import (
     resolve_inference_backend,
 )
 from app.domain.models import Flow, Job, WorkerRecord
-from app.domain.scheduling.policy import evaluate, select_slot
-from app.persistence.assignments import AssignmentStore, WorkspaceCandidate
+from app.domain.scheduling.policy import evaluate, first_binding_rank, select_slot
+from app.persistence.assignments import AssignmentStore, JobCandidate, WorkspaceCandidate
 from app.persistence.database import Database, required
-from app.persistence.flows import AttemptStore
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 
 
@@ -24,6 +27,17 @@ class Placement:
     job: Job
     workspace: str
     generation: int
+
+
+@dataclass(frozen=True)
+class WorkspaceOffer:
+    flow: Flow
+    job: Job
+    slot: WorkspaceCandidate
+
+    @property
+    def rank(self) -> tuple[int, int, datetime, int]:
+        return (*first_binding_rank(self.flow.priority, self.flow.scheduling_misses), self.job.created_at, self.job.id)
 
 
 class JobSchedulingService:
@@ -49,28 +63,59 @@ class JobSchedulingService:
             candidates, workers = assignments.candidates(
                 worker_id, connection_epoch, now, execute=execute, allow_default=blocked_flows is not None,
             )
-            unbound = {c.flow_id for c in candidates if c.workspace is not None and c.bound_flow is None
-                       and c.flow_id is not None}
-            eligible = {
-                flow_id for flow_id, status in evaluate(assignments.scheduling_snapshot(list(unbound))).items()
-                if status.permits(worker_id)
-            } if unbound else set()
-            for candidate in candidates:
-                if (candidate.workspace is not None and candidate.bound_flow is None
-                        and candidate.flow_id not in eligible):
+            # Only consecutive first bindings may trade places. All other jobs keep their FIFO turns.
+            for first_binding, group in groupby(candidates, key=lambda candidate: candidate.first_binding):
+                if first_binding:
+                    winner = self._bind_first(tx, group, worker_id, connection_epoch, now)
+                    if winner is not None:
+                        return assignments.claim_job(
+                            winner.job, worker_id, token, connection_epoch, winner.slot.workspace,
+                            winner.slot.generation, flow=winner.flow,
+                        )
                     continue
-                locked = assignments.lock_candidate(worker_id, connection_epoch, now, candidate)
-                if locked is None:
-                    continue
-                flow, job, row = locked
-                selected = self._place(
-                    tx, job, flow, row, workers, worker_id, connection_epoch, token, blocked_flows or frozenset(),
-                )
-                if selected is None:
-                    continue
-                return assignments.claim_job(
-                    selected.job, worker_id, token, connection_epoch, selected.workspace, selected.generation, flow=flow,
-                )
+                for candidate in group:
+                    locked = assignments.lock_candidate(worker_id, connection_epoch, now, candidate)
+                    if locked is None:
+                        continue
+                    flow, job, slot = locked
+                    selected = self._place(
+                        tx, job, flow, slot, workers, worker_id, connection_epoch, token, blocked_flows or frozenset(),
+                    )
+                    if selected is None:
+                        continue
+                    return assignments.claim_job(
+                        selected.job, worker_id, token, connection_epoch, selected.workspace, selected.generation,
+                        flow=flow,
+                    )
+        return None
+
+    @staticmethod
+    def _bind_first(
+        tx: Database, candidates: Iterable[JobCandidate],
+        worker: str, epoch: str, now: datetime,
+    ) -> WorkspaceOffer | None:
+        """Recheck one head per Flow before the winning binding consumes capacity."""
+        assignments = AssignmentStore(tx)
+        heads: dict[int, WorkspaceOffer] = {}
+        for candidate in candidates:
+            locked = assignments.lock_candidate(worker, epoch, now, candidate)
+            if locked is None:
+                continue
+            flow, job, slot = locked
+            assert flow is not None and slot is not None and slot.first_binding
+            heads[flow.id] = WorkspaceOffer(flow, job, slot)
+        if not heads:
+            return None
+        statuses = evaluate(assignments.scheduling_snapshot(list(heads)))
+        eligible = {
+            key: offer for key, offer in heads.items()
+            if (status := statuses.get(key)) is not None and status.job_id == offer.job.id and status.permits(worker)
+        }
+        while eligible:
+            winner = eligible.pop(min(eligible, key=lambda key: eligible[key].rank))
+            if assignments.bind_workspace(winner.flow, winner.slot, worker, now):
+                FlowStore(tx).record_first_binding(winner.flow, list(eligible))
+                return winner
         return None
 
     @staticmethod

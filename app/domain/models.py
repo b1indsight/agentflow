@@ -135,6 +135,17 @@ class CodingModelSettings(BaseModel):
         return self.models.get("codex" if backend == "codex-app-server" else backend)
 
 
+class FlowPriority(StrEnum):
+    """Base scheduling classes, ordered from highest to lowest priority."""
+
+    DEPLOY = "deploy"
+    FIX = "fix"
+    FEAT = "feat"
+    REFACTOR = "refactor"
+    DOCS = "docs"
+    RESEARCH = "research"
+
+
 class Flow(BaseModel):
     """Stable task lifecycle with either live Issue input or persisted direct content."""
 
@@ -148,6 +159,8 @@ class Flow(BaseModel):
     task_content: str | None = None
     title: str | None = None
     title_job_id: int | None = None
+    priority: FlowPriority | None = None
+    scheduling_misses: int = Field(default=0, ge=0)
     history_only: bool = False
     state: FlowState
     installation_id: int | None = None
@@ -227,6 +240,20 @@ class FlowToolCall(BaseModel):
 WORKSPACE_KINDS = (JobKind.INITIAL, JobKind.ASK, JobKind.CODING)
 
 
+class PlacementSource(StrEnum):
+    """Stable source keys for the two independent assessments of an INITIAL."""
+
+    INITIAL = "placement"
+    RESOURCES = "placement_resources"
+
+    @property
+    def retry_key(self) -> str:
+        return f"{self.value}_retry"
+
+
+PLACEMENT_KEYS = frozenset(key for stage in PlacementSource for key in (stage.value, stage.retry_key))
+
+
 class Job(BaseModel):
     id: int
     flow_id: int | None
@@ -284,6 +311,14 @@ class Job(BaseModel):
         """Read the input frozen for this INITIAL and its derived tasks."""
         placement = (self.payload or {}).get("placement")
         return placement.get("content") if placement else None
+
+    @property
+    def placement_source(self) -> PlacementSource:
+        """A completed classification may need a distinct resource Ask before binding."""
+        placement = (self.payload or {}).get("placement", {})
+        if placement.get("priority_only") and "demand" in placement:
+            return PlacementSource.RESOURCES
+        return PlacementSource.INITIAL
 
     @property
     def coding_purpose(self) -> CodingPurpose | None:

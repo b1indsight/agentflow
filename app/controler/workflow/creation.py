@@ -6,7 +6,7 @@ from loguru import logger
 from app.contracts.input_images import attach_refs
 from app.contracts.turn import TurnContext
 from app.controler.workflow.attempts import AttemptService
-from app.domain.models import CodingBackend, Flow
+from app.domain.models import CodingBackend, Flow, FlowPriority
 from app.persistence.activity import AgentInputStore
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore
@@ -19,7 +19,7 @@ class FlowService:
     def create_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None,
         *, turn: TurnContext | None = None, base_branch: str | None = None, base_sha: str | None = None,
-        depends_on: list[int] | None = None,
+        depends_on: list[int] | None = None, priority: FlowPriority | None = None,
         task_content: str | None = None, images: list[str] | None = None,
         coding_agent: CodingBackend | None = None, coding_model: str | None = None,
     ) -> Flow | None:
@@ -37,7 +37,7 @@ class FlowService:
                 task_content = attach_refs(task_content, images)
             flow = flows.insert_flow(
                 repo, issue_number, installation_id, task_content=task_content,
-                base_branch=base_branch, depends_on=depends_on,
+                base_branch=base_branch, depends_on=depends_on, priority=priority,
             )
             if images:
                 AgentInputStore(tx).save_images(flow.id, images)

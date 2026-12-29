@@ -16,6 +16,20 @@
 
 在同一台 Worker 分配两个不同目录，同时运行 Amp 和 Codex。分别核对两条 Flow 的模型、工作目录和最终会话 ID。Codex 首次报告的会话只应出现在对应 Job，查看另一条 Flow 时不应看到该会话或用量。完成后检查本地执行表，每次调用只追加一条明细。见[并发隔离测试](../../tests/test_workspace_inventory.py)和[存储演练](recovery.md#核对本地升级与结果确认)。
 
+## 验证优先级和等待提级
+
+让一台 Worker 只保留一个执行名额，按[示例](../plan/flow-priority-scheduling-and-aging.md#验收示例)先提交供应商调研，再提交生产部署。等推理完成，检查控制台详情接口的 `priority` 分别为 `research` 和 `deploy`。调研指非代码调研。排查登录回归归 `fix`，单独梳理现有代码归 `refactor`，为新功能调查代码跟随 `feat`。
+
+两项都能在该机执行时，先领部署。每次完成部署、释放绑定，再加入新的部署。调研连续落选 15 次后，第 16 次应先于新部署获选。详情仍显示基础值 `research`。只与文档竞争时，连续落选 3 次即可追平，下一次先领调研。见[持续竞争测试](../../tests/test_resource_placement.py)和[并发领取及回滚测试](../../tests/test_workspace_claims.py)。
+
+验证混合队列时，在调研和部署之间插入一条独立 Ask。让同一台 Worker 能承接这三项任务，连续领取的顺序应为调研、独立 Ask、部署。若调研已经绑定，先排队的编码任务也应先于新来的部署执行。释放后重新绑定同样按原队列顺序领取，这两种情况都不增加部署的落选次数。再让仅支持小于 4096 字节输出的 Worker 提供 JSON 推理，确认新建的根 Flow 按 `feat` 继续调度。见[混合队列测试](../../tests/test_workspace_claims.py)和[推理降级测试](../../tests/test_resource_placement.py)。
+
+验证重启恢复时，先让推理 Worker 给需要 CUDA 的修复任务定级，再让 CPU Worker 上报资源。分别在资源补评排队时、领取后尚未授权派发时重启控制端。在租约到期前恢复，首次巡检时保持推理 Worker 离线，确认原补评仍在排队。恢复期内重新连接推理 Worker，原补评应能直接领取。返回 CUDA 约束后，只有满足该约束的设备能接手任务。若一直没有兼容 Worker，恢复期结束后补评应降级。见[补评与重连测试](../../tests/test_resource_placement.py)。
+
+再让控制端停机超过领取租约。原补评应以超时结算，重启后可看到一个新请求 `placement_resources_retry`。重复扫描或再次重启，确认仍只有这一次重试。让推理 Worker 回来并返回 CUDA 约束，确认 CPU Worker 无法领取，原优先级不变。如果重试也失败，应按中档降级。见[租约过期与重试测试](../../tests/test_resource_placement.py)。
+
+让资源补评返回 `rate_limited` 和 `retry_after_seconds=30`。结算 10 秒后重启控制端，第 29 秒扫描时仍应等待。第 30 秒同时触发两次扫描，确认只新增一个重试 Job。另起一次补评，让推理方单独返回 `cancelled`，确认 Flow 保留原优先级，按中档资源需求继续调度。见[限流及取消测试](../../tests/test_resource_placement.py)。
+
 ## 确认全局剩余名额
 
 在控制端运行 `agentflow flow quota`。若显示 `unarchived=19 limit=20`，所有用户、Agent、仓库和 Worker 合计还能创建或重开一个任务。等待依赖、排队、运行、等待输入、评审、阻塞和收尾都占名额。管理员可用 `agentflow flow quota --limit 30` 设置正整数上限。降低上限不会中断已有任务。

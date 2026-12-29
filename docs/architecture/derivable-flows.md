@@ -6,6 +6,8 @@
 
 假设一个 Flow 正在修改解析器，想让另一个 Flow 准备兼容性样例。可以先推送当前工作分支，再调用 `create_flow(task_content="为旧格式准备兼容性样例")`。如果返回 `flow_id=42`，可以接着调用 `send_coding_command(flow_id=42, instruction="补充空文件样例")`。第一次返回确认任务已创建，第二次返回确认追加指令已入队。
 
+[`create_flow` 和 `fork_flow`](../../app/controler/workers/flow/service.py) 在建立父子关系的同一事务中复制调用方的基础 `priority`。即使 fork 读取另一条 Flow 的历史，子任务仍继承调用方的等级。启动依赖不传递优先级。每个子任务从零次落选开始，资源需求独立评估。见[跨来源派生测试](../../tests/test_lossy_flow_fork.py)。
+
 | 工具 | 可用时机 | 范围和行为 |
 |---|---|---|
 | [`create_flow`](../../app/controler/workers/flow/service.py#L174) | 首次编码或修改已有 PR | 在当前仓库创建子 Flow，`depends_on` 可指定必须先完成的 Flow。默认从来源 Flow 的工作分支开始，也可指定 `base_branch`。新工作分支名由模型根据新任务生成。 |

@@ -25,6 +25,7 @@ from app.domain.models import (
     AgentModelSettings,
     ArchiveReason,
     CodingBackend,
+    FlowPriority,
     FlowState,
     WorkspaceDiff,
     shared_model_settings,
@@ -215,6 +216,8 @@ class SchedulingAlert(ConsoleModel):
 
 
 class FlowSummary(ConsoleModel):
+    # Legacy cards omit this field. An explicit null still means classification is pending.
+    priority: FlowPriority | None = FlowPriority.RESEARCH
     scheduling_blocked: bool = False
     child_flow_ids: list[int] = Field(default_factory=list)
     depends_on: list[int] = Field(default_factory=list)

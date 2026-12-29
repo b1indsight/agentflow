@@ -121,11 +121,15 @@ def test_child_flow_ids_survive_upgrade_and_restart(store):
     sql_exec(store, "UPDATE flows SET child_flow_id=%s WHERE id=%s", (first.id, parent.id))
     sql_exec(store, "CREATE OR REPLACE FUNCTION console_refresh(identity bigint, baseline boolean DEFAULT false)"
                     " RETURNS void AS $$ BEGIN RETURN; END; $$ LANGUAGE plpgsql")
-    sql_exec(store, "ALTER TABLE flows DROP COLUMN child_flow_ids, DROP COLUMN depends_on")
+    sql_exec(store, "ALTER TABLE flows DROP COLUMN child_flow_ids, DROP COLUMN depends_on, DROP COLUMN priority")
+    sql_exec(store, "ALTER TABLE flows DROP COLUMN scheduling_misses")
     sql_exec(store, "DROP INDEX ix_jobs_flow_kind")
     store.init_db()
     assert store.database.scalar(flow_kind_index)
     assert [job.id for job in store.jobs.list_jobs(first.id)] == [initial.id]
+    assert store.flows.get_flow(first.id).scheduling_misses == 0
+    assert store.flows.get_flow(first.id).priority == "research"
+    assert store.flows.get_flow(second.id).priority is None
     assert store.flows.get_flow(parent.id).depends_on == []
     assert store.flows.get_flow(parent.id).child_flow_ids == [first.id]
     assert store.flows.get_flow(first.id).child_flow_ids == [first.id]
@@ -139,6 +143,28 @@ def test_child_flow_ids_survive_upgrade_and_restart(store):
     store.init_db()
     assert store.flows.get_flow(parent.id).child_flow_ids == [second.id, first.id]
     assert store.flows.set_child_flow_ids(parent.id, []).child_flow_ids == []
+
+
+@pytest.mark.isolated_schema
+def test_historical_card_defaults_to_lowest_priority_without_refresh(store, service):
+    # Both imported history and ordinary completed cards can predate classification.
+    flow = store.flows.create_flow("owner/repo", 1, 42)
+    service.cancel(flow)
+    sql_exec(store, "UPDATE flows SET history_only=true WHERE id=%s", (flow.id,))
+    service.cancel(store.flows.create_flow("owner/repo", 2, 42))
+    sql_exec(store, "UPDATE console_flows SET facts=facts-'priority'")
+    sql_exec(store, "ALTER TABLE flows DROP COLUMN priority")
+    snapshot = "SELECT facts,state_version,activity_version FROM console_flows ORDER BY flow_id"
+    before = store.database.all(snapshot)
+    store.init_db()
+    store.init_db()
+    console = ConsoleStore(store.database)
+    assert console.detail(flow.id).priority == "research"
+    assert [item.priority for item in console.flows().items] == ["research", "research"]
+    sql_exec(store, "SELECT console_refresh(%s)", (flow.id,))
+    assert store.database.all(snapshot) == before
+    pending = store.flows.create_flow("owner/repo", 3, 42)
+    assert console.detail(pending.id).priority is None
 
 
 def test_historical_flow_rejects_child_changes(store, service):

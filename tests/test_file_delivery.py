@@ -12,12 +12,11 @@ from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.contracts.protocol.execution import CodingTask
 from app.contracts.protocol.tools import ShareFile, ShareOutcome
 from app.controler.config import FileShareRule, ServerSettings
-from app.controler.workflow.service import ControlService
 from app.persistence.console import FileLinkStore
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from app.worker.transfer import WorkerFileService, WorkspaceAccess
-from tests.test_remote_e2e import remote_connection
+from tests.test_remote_e2e import create_remote_flow, remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_worker_workspaces import acquire, seeded_pool
 from tests.worker_fixtures import call_mcp, worker_settings
@@ -55,8 +54,7 @@ async def test_file_delivery(store, remote_flow, tmp_path, coding_seed, monkeypa
             monkeypatch.setattr(caller._agents["codex"], "start", run)
             await stack.enter_async_context(remote_connection(server, caller))
         target_repo = "owner/frontend" if cross_repo else "owner/repo"
-        control = ControlService(database=store.database)
-        other = control.create_flow(target_repo, 9, 42, base_branch="trunk")
+        other = create_remote_flow(store, 9, target_repo)
         receiver, destination = await asyncio.wait_for(endpoints.get(), 15)
         assert (store.flows.get_flow_execution(other.id).worker_id != worker.worker_id) == separate
         client = await stack.enter_async_context(httpx.AsyncClient(trust_env=False, timeout=15))

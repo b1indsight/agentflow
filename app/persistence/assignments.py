@@ -27,11 +27,14 @@ from app.domain.ask import AskFailure
 from app.domain.attempts import SUPERSEDING_DELIVERY_STATES
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
+    PLACEMENT_KEYS,
     CodingBackend,
     Flow,
+    FlowPriority,
     Job,
     JobKind,
     JobState,
+    PlacementSource,
     WorkerRecord,
 )
 from app.domain.recovery_policy import (
@@ -118,18 +121,25 @@ _EXECUTION_USED = """(
       AND active.current_job_id IS NOT NULL
 )"""
 
-# Fleets without resource reports or a JSON-capable provider can claim immediately.
-_NEEDS_ASSESSMENT = """
-j.kind='initial' AND j.payload->'placement'->'demand' IS NULL AND (j.payload->'placement' IS NOT NULL OR (
-    EXISTS (SELECT FROM workers WHERE repository IS NULL AND execute
-            AND resources IS NOT NULL AND status IN ('online','busy'))
-    AND EXISTS (SELECT FROM workers WHERE repository IS NULL AND NOT draining
-            AND status IN ('online','busy') AND inference->'formats' ? 'json')
-))
+_HAS_RESOURCES = """EXISTS (SELECT FROM workers WHERE repository IS NULL AND execute
+            AND resources IS NOT NULL AND status IN ('online','busy'))"""
+
+# Unclassified roots still need a decision on fleets without resource reports.
+_NEEDS_ASSESSMENT = f"""
+j.kind='initial' AND j.payload->'placement'->>'demand' IS NULL AND (
+    (j.payload->'placement' IS NOT NULL AND j.payload->'placement'->'demand' IS NULL)
+    OR EXISTS (SELECT FROM jobs followup WHERE followup.source_job_id=j.id
+               AND followup.source_key='{PlacementSource.RESOURCES}')
+    OR ((f.priority IS NULL OR {_HAS_RESOURCES})
+        AND EXISTS (SELECT FROM workers WHERE repository IS NULL AND NOT draining
+                    AND status IN ('online','busy') AND inference->'formats' ? 'json'))
+)
 """
 
 _CODING_SQL = (
     "SELECT j.id,j.flow_id,slot.workspace,slot.generation,bound.flow_id AS bound_flow"
+    # Released bindings remain in flow_executions and must not re-enter priority scheduling.
+    ", NOT EXISTS (SELECT FROM flow_executions prior WHERE prior.flow_id=f.id) AS first_binding"
     f", CASE WHEN a.coding_agent IS NULL THEN {_SELECTED_AGENT} END AS pin_agent"
     " FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id"
     " JOIN workers owner ON owner.worker_id=%s AND owner.repository IS NULL"
@@ -220,6 +230,7 @@ class WorkspaceCandidate:
     workspace: str
     generation: int
     bound_flow: int | None
+    first_binding: bool
     pin_agent: CodingBackend | None
 
 
@@ -228,7 +239,7 @@ class JobCandidate:
     id: int
     flow_id: int | None
     workspace: str | None
-    bound_flow: int | None
+    first_binding: bool
 
 
 class AssignmentStore(Repository):
@@ -276,31 +287,43 @@ class AssignmentStore(Repository):
         return self._db.one(
             "UPDATE jobs SET state='failed',last_error='Placement reassessment requested',updated_at=%s"
             " WHERE flow_id=%s AND attempt_id=%s AND kind='initial' AND state='queued'"
-            " AND payload->'placement'->'demand' IS NOT NULL AND attempt=0"
+            " AND payload->'placement'->>'demand' IS NOT NULL AND attempt=0"
             " AND NOT EXISTS (SELECT FROM flow_executions b WHERE b.flow_id=jobs.flow_id"
             " AND b.released_at IS NULL) RETURNING *",
             (self._db.now(), flow.id, flow.required_attempt_id), model=Job,
         )
 
-    def freeze_assessment(self, initial: Job, content: str) -> bool:
-        return self._db.exec(
-            "UPDATE jobs SET payload=COALESCE(payload,'{}'::jsonb) || %s,"
+    def freeze_assessment(self, initial: Job, content: str) -> Job | None:
+        """Freeze both the input and the scope of this Ask across fleet changes and restarts."""
+        return self._db.one(
+            "UPDATE jobs SET payload=COALESCE(payload,'{}'::jsonb) || jsonb_build_object('placement',"
+            f" jsonb_build_object('content',%s::text,'priority_only',NOT {_HAS_RESOURCES})),"
             " prepare_failures=0,prepare_first_failed_at=NULL,"
             " prepare_next_at=NULL,prepare_last_error=NULL,last_error=NULL"
             " WHERE id=%s AND prepare_failures=%s AND state='queued' AND kind='initial'"
-            " AND payload->'placement' IS NULL AND " + _ASSIGNMENT_FLOW,
-            (Jsonb({"placement": {"content": content}}), initial.id, initial.prepare_failures),
-        ) == 1
+            " AND payload->'placement' IS NULL AND " + _ASSIGNMENT_FLOW + " RETURNING *",
+            (content, initial.id, initial.prepare_failures), model=Job,
+        )
 
-    def finish_assessment(self, job_id: int, demand: SchedulingDemand, *, degraded: bool) -> None:
+    def finish_assessment(
+        self, initial: Job, demand: SchedulingDemand | None, *, priority: FlowPriority, degraded: bool,
+    ) -> None:
+        """Commit classification and demand together only for a still-current INITIAL."""
         with self._db.transaction() as tx:
+            flow = tx.lock_workflow(initial.required_flow_id)
+            if flow is None or flow.current_attempt_id != initial.attempt_id:
+                return
+            # JSON null marks a completed priority-only assessment, distinct from a missing key.
+            result = {"demand": demand.model_dump() if demand else None, "degraded": degraded}
             changed = tx.exec(
                 "UPDATE jobs SET payload=jsonb_set(payload,'{placement}',(payload->'placement') || %s)"
-                " WHERE id=%s AND state='queued' AND kind='initial' AND payload->'placement'->'demand' IS NULL"
+                " WHERE id=%s AND state='queued' AND kind='initial'"
+                " AND payload->'placement'->'demand' IS NOT DISTINCT FROM %s::jsonb"
                 " AND payload->'placement'->>'content' IS NOT NULL AND " + _ASSIGNMENT_FLOW,
-                (Jsonb({"demand": demand.model_dump(), "degraded": degraded}), job_id),
+                (Jsonb(result), initial.id, Jsonb(None) if initial.placement_source is PlacementSource.RESOURCES else None),
             )
             if changed:
+                FlowStore(tx).set_initial_priority(flow.id, priority)
                 # INITIAL is already queued, so the normal enqueue trigger will not fire.
                 tx.exec("SELECT pg_notify('dispatch_' || md5(current_schema()), '')")
 
@@ -311,7 +334,8 @@ class AssignmentStore(Repository):
             WHERE j.kind='initial' AND j.state='queued' AND {_PENDING_JOB}
               AND NOT EXISTS (SELECT FROM flow_executions b WHERE b.flow_id=f.id AND b.released_at IS NULL)
               AND NOT EXISTS (SELECT FROM jobs call WHERE call.source_job_id=j.id
-                              AND call.source_key='placement' AND call.state IN ('queued','running'))
+                              AND call.source_key IN {enum_values_sql(PLACEMENT_KEYS)}
+                              AND call.state IN ('queued','running'))
               AND {_NEEDS_ASSESSMENT} AND ({_JOB_WAIT}) IS NULL ORDER BY j.id
         """, (self._db.now(),), model=Job)
 
@@ -397,11 +421,12 @@ class AssignmentStore(Repository):
         ) if allow_default else []
         available = any(w.worker_id == worker_id and w.connection_epoch == epoch for w in workers)
         rows = self._db.all(
-            "SELECT q.id,q.flow_id,q.workspace,q.bound_flow FROM ("
-            " SELECT id,flow_id,workspace,bound_flow FROM (" + _CODING_SQL + ") slots WHERE %s"
-            " UNION ALL SELECT id,flow_id,NULL,NULL FROM jobs WHERE %s AND state='queued'"
+            "SELECT q.* FROM ("
+            " (SELECT DISTINCT ON (s.flow_id) s.id,s.flow_id,s.workspace,s.first_binding FROM (" + _CODING_SQL + ") s"
+            " JOIN jobs head ON head.id=s.id WHERE %s ORDER BY s.flow_id,head.created_at,s.id,s.workspace)"
+            " UNION ALL SELECT id,flow_id,NULL,FALSE FROM jobs WHERE %s AND state='queued'"
             f" AND budget IS NOT NULL AND {WRITABLE_JOB_SQL}"
-            ") q JOIN jobs j ON j.id=q.id ORDER BY j.created_at,q.id,q.workspace",
+            ") q JOIN jobs j ON j.id=q.id ORDER BY j.created_at,q.id",
             (worker_id, epoch, now, execute, available), row_factory=class_row(JobCandidate),
         )
         return rows, workers
@@ -418,7 +443,7 @@ class AssignmentStore(Repository):
             )
             if flow is None:
                 return None
-        job = self._db.lock_job(candidate.id)
+        job = self._db.lock_job(candidate.id, skip_locked=candidate.workspace is not None)
         if (job is None or job.state is not JobState.QUEUED or job.flow_id != candidate.flow_id
                 or job.uses_workspace != (candidate.workspace is not None)):
             return None
@@ -429,7 +454,7 @@ class AssignmentStore(Repository):
                 (worker_id, epoch, now, candidate.id, candidate.workspace),
                 row_factory=class_row(WorkspaceCandidate),
             )
-            if row is None:
+            if row is None or row.first_binding != candidate.first_binding:
                 return None
         return flow, job, row
 
