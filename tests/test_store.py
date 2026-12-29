@@ -108,6 +108,27 @@ def test_activity_indexes_on_bootstrap_and_upgrade(store):
 
 
 @pytest.mark.isolated_schema
+def test_upgrade_moves_only_first_binding_waits_to_flows(store):
+    # An installation running the earlier priority schema may already have aged INITIALs.
+    waiting, released = [store.flows.create_flow("owner/repo", n, 42) for n in (1, 2)]
+    for flow in (waiting, released):
+        enqueue_job(store, flow.id, JobKind.INITIAL)
+    sql_exec(store, "ALTER TABLE flows DROP COLUMN scheduling_misses")
+    sql_exec(store, "ALTER TABLE jobs ADD COLUMN scheduling_misses BIGINT NOT NULL DEFAULT 6,"
+                    " ADD COLUMN workspace_turn_id BIGINT")
+    sql_exec(store, "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,released_at)"
+                    " VALUES (%s,'old',%s,1,now(),now())", (released.id, "a" * 32))
+    store.init_db()
+    store.init_db()
+    assert store.flows.get_flow(waiting.id).scheduling_misses == 6
+    assert store.flows.get_flow(released.id).scheduling_misses == 0
+    assert not store.database.exists(
+        "SELECT FROM pg_attribute WHERE attrelid='jobs'::regclass AND NOT attisdropped"
+        " AND attname IN ('scheduling_misses','workspace_turn_id')"
+    )
+
+
+@pytest.mark.isolated_schema
 def test_child_flow_ids_survive_upgrade_and_restart(store):
     flow_kind_index = (
         "SELECT NOT indisunique AND indpred IS NULL AND indnkeyatts=2"
@@ -122,11 +143,12 @@ def test_child_flow_ids_survive_upgrade_and_restart(store):
     sql_exec(store, "CREATE OR REPLACE FUNCTION console_refresh(identity bigint, baseline boolean DEFAULT false)"
                     " RETURNS void AS $$ BEGIN RETURN; END; $$ LANGUAGE plpgsql")
     sql_exec(store, "ALTER TABLE flows DROP COLUMN child_flow_ids, DROP COLUMN depends_on, DROP COLUMN priority")
-    sql_exec(store, "ALTER TABLE jobs DROP COLUMN scheduling_misses")
+    sql_exec(store, "ALTER TABLE flows DROP COLUMN scheduling_misses")
     sql_exec(store, "DROP INDEX ix_jobs_flow_kind")
     store.init_db()
     assert store.database.scalar(flow_kind_index)
-    assert [(job.id, job.scheduling_misses) for job in store.jobs.list_jobs(first.id)] == [(initial.id, 0)]
+    assert [job.id for job in store.jobs.list_jobs(first.id)] == [initial.id]
+    assert store.flows.get_flow(first.id).scheduling_misses == 0
     assert store.flows.get_flow(first.id).priority == "research"
     assert store.flows.get_flow(second.id).priority is None
     assert store.flows.get_flow(parent.id).depends_on == []

@@ -22,7 +22,7 @@
 
 两项都能在该机执行时，先领部署。每次完成部署、释放绑定，再加入新的部署。调研连续落选 15 次后，第 16 次应先于新部署获选。详情仍显示基础值 `research`。只与文档竞争时，连续落选 3 次即可追平，下一次先领调研。见[持续竞争测试](../../tests/test_resource_placement.py)和[并发领取及回滚测试](../../tests/test_workspace_claims.py)。
 
-验证混合队列时，在调研和部署之间插入一条独立 Ask。让同一台 Worker 能承接这三项任务，连续领取的顺序应为部署、独立 Ask、调研。再让仅支持小于 4096 字节输出的 Worker 提供 JSON 推理，确认新建的根 Flow 按 `feat` 继续调度。见[混合队列测试](../../tests/test_workspace_claims.py)和[推理降级测试](../../tests/test_resource_placement.py)。
+验证混合队列时，在调研和部署之间插入一条独立 Ask。让同一台 Worker 能承接这三项任务，连续领取的顺序应为调研、独立 Ask、部署。若调研已经绑定，先排队的编码任务也应先于新来的部署执行。释放后重新绑定同样按原队列顺序领取，这两种情况都不增加部署的落选次数。再让仅支持小于 4096 字节输出的 Worker 提供 JSON 推理，确认新建的根 Flow 按 `feat` 继续调度。见[混合队列测试](../../tests/test_workspace_claims.py)和[推理降级测试](../../tests/test_resource_placement.py)。
 
 验证重启恢复时，先让推理 Worker 给需要 CUDA 的修复任务定级，再让 CPU Worker 上报资源。分别在资源补评排队时、领取后尚未授权派发时重启控制端。在租约到期前恢复，首次巡检时保持推理 Worker 离线，确认原补评仍在排队。恢复期内重新连接推理 Worker，原补评应能直接领取。返回 CUDA 约束后，只有满足该约束的设备能接手任务。若一直没有兼容 Worker，恢复期结束后补评应降级。见[补评与重连测试](../../tests/test_resource_placement.py)。
 

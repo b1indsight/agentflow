@@ -138,6 +138,8 @@ j.kind='initial' AND j.payload->'placement'->>'demand' IS NULL AND (
 
 _CODING_SQL = (
     "SELECT j.id,j.flow_id,slot.workspace,slot.generation,bound.flow_id AS bound_flow"
+    # Released bindings remain in flow_executions and must not re-enter priority scheduling.
+    ", NOT EXISTS (SELECT FROM flow_executions prior WHERE prior.flow_id=f.id) AS first_binding"
     f", CASE WHEN a.coding_agent IS NULL THEN {_SELECTED_AGENT} END AS pin_agent"
     " FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id"
     " JOIN workers owner ON owner.worker_id=%s AND owner.repository IS NULL"
@@ -228,6 +230,7 @@ class WorkspaceCandidate:
     workspace: str
     generation: int
     bound_flow: int | None
+    first_binding: bool
     pin_agent: CodingBackend | None
 
 
@@ -236,6 +239,7 @@ class JobCandidate:
     id: int
     flow_id: int | None
     workspace: str | None
+    first_binding: bool
 
 
 class AssignmentStore(Repository):
@@ -417,14 +421,12 @@ class AssignmentStore(Repository):
         ) if allow_default else []
         available = any(w.worker_id == worker_id and w.connection_epoch == epoch for w in workers)
         rows = self._db.all(
-            "SELECT q.id,q.flow_id,q.workspace FROM ("
-            # Pick each Flow's oldest job before sorting by donated workspace turns.
-            " (SELECT DISTINCT ON (s.flow_id) s.id,s.flow_id,s.workspace FROM (" + _CODING_SQL + ") s"
+            "SELECT q.* FROM ("
+            " (SELECT DISTINCT ON (s.flow_id) s.id,s.flow_id,s.workspace,s.first_binding FROM (" + _CODING_SQL + ") s"
             " JOIN jobs head ON head.id=s.id WHERE %s ORDER BY s.flow_id,head.created_at,s.id,s.workspace)"
-            " UNION ALL SELECT id,flow_id,NULL FROM jobs WHERE %s AND state='queued'"
+            " UNION ALL SELECT id,flow_id,NULL,FALSE FROM jobs WHERE %s AND state='queued'"
             f" AND budget IS NOT NULL AND {WRITABLE_JOB_SQL}"
-            ") q JOIN jobs j ON j.id=q.id JOIN jobs turn ON turn.id=COALESCE(j.workspace_turn_id,j.id)"
-            " ORDER BY turn.created_at,turn.id",
+            ") q JOIN jobs j ON j.id=q.id ORDER BY j.created_at,q.id",
             (worker_id, epoch, now, execute, available), row_factory=class_row(JobCandidate),
         )
         return rows, workers
@@ -452,7 +454,7 @@ class AssignmentStore(Repository):
                 (worker_id, epoch, now, candidate.id, candidate.workspace),
                 row_factory=class_row(WorkspaceCandidate),
             )
-            if row is None:
+            if row is None or row.first_binding != candidate.first_binding:
                 return None
         return flow, job, row
 
@@ -479,16 +481,6 @@ class AssignmentStore(Repository):
             )
         return True
 
-    def record_misses(self, job_ids: list[int], *, displaced: int, winner: Job) -> None:
-        """Transfer the winner's later turn to the displaced head, preserving intervening Ask slots."""
-        if job_ids:
-            self._db.exec(
-                "UPDATE jobs SET scheduling_misses=scheduling_misses+1,"
-                " workspace_turn_id=CASE WHEN id=%s THEN %s ELSE workspace_turn_id END"
-                " WHERE id=ANY(%s) AND state='queued'",
-                (displaced, winner.workspace_turn_id or winner.id, job_ids),
-            )
-
     def claim_job(
         self,
         job: Job,
@@ -506,8 +498,7 @@ class AssignmentStore(Repository):
         now = self._db.now()
         budget = job.budget
         assigned = self._db.one(
-            "UPDATE jobs SET state='running',scheduling_misses=0,workspace_turn_id=NULL,"
-            " assigned_worker_id=%s,assignment_token=%s,"
+            "UPDATE jobs SET state='running',assigned_worker_id=%s,assignment_token=%s,"
             " workspace=%s,generation=%s,"
             " started_at=NULL,observed_session_id=NULL,dispatch_authorized_at=NULL,last_error=NULL,attempt=attempt+1,"
             " heartbeat_at=%s,lease_expires_at=%s,recovery_deadline=NULL,result_payload=NULL,"
@@ -528,12 +519,8 @@ class AssignmentStore(Repository):
         if claimed != 1:
             raise ValueError("assignment lost its locked workspace generation")
         if job.uses_workspace:
-            owner = required(flow)
-            WaitStore(self._db).resume(owner.required_attempt_id)
-            flows = FlowStore(self._db)
-            if owner.priority is None:
-                flows.set_initial_priority(owner.id, FlowPriority.FEAT)
-            flows.transition(owner, FlowEvent.JOB_CLAIMED, now=now)
+            WaitStore(self._db).resume(required(flow).required_attempt_id)
+            FlowStore(self._db).transition(required(flow), FlowEvent.JOB_CLAIMED, now=now)
         return required(assigned)
 
     def _workspace_job(self, job_id: int) -> Job | None:

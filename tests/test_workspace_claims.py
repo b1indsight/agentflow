@@ -210,20 +210,12 @@ def test_workspace_priority_precedes_fifo(store: Store, higher: str, lower: str)
     assert claim(store).id == second.id
 
 
-def test_last_execution_slot_is_shared_by_bound_and_new_jobs(store: Store) -> None:
-    connect(store, "a", execution_limit=1)
-    provision(store, "a")
-    queued(store)
-    first = claim(store)
-    finish(store, first)
-    revision = enqueue_job(store, first.required_flow_id, models.JobKind.CODING)
-    provision(store, "a", repo="owner/other")
-    other = queued(store, 2, "owner/other").required_flow_id
+def _claim_last_slot(store: Store, expected: models.Job, waiting: int) -> None:
+    """Exercise rollback and two competing polls for the last execution slot."""
     with pytest.raises(RuntimeError, match="rollback"), store.transaction() as tx:
-        assert claim(tx).id == revision.id
+        assert claim(tx).id == expected.id
         raise RuntimeError("rollback")
-    waiting, = store.jobs.list_jobs(other)
-    assert waiting.scheduling_misses == 0
+    assert required(store.flows.get_flow(waiting)).scheduling_misses == 0
     barrier = Barrier(2)
 
     def compete(token: str) -> models.Job | None:
@@ -232,15 +224,54 @@ def test_last_execution_slot_is_shared_by_bound_and_new_jobs(store: Store) -> No
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         winner, = [job for job in pool.map(compete, ("one", "two")) if job is not None]
-    assert winner.id == revision.id
+    assert winner.id == expected.id
+
+
+def test_last_execution_slot_is_shared_by_bound_and_new_jobs(store: Store) -> None:
+    connect(store, "a", execution_limit=1)
+    provision(store, "a")
+    study = queued(store)
+    store.flows.set_initial_priority(study.required_flow_id, models.FlowPriority.RESEARCH)
+    first = claim(store)
+    finish(store, first)
+    revision = enqueue_job(store, first.required_flow_id, models.JobKind.CODING)
+    provision(store, "a", repo="owner/other")
+    other = queued(store, 2, "owner/other").required_flow_id
+    store.flows.set_initial_priority(other, models.FlowPriority.DEPLOY)
+    _claim_last_slot(store, revision, other)
     assert store.flows.get_flow_execution(other) is None
-    waiting, = store.jobs.list_jobs(other)
-    assert waiting.scheduling_misses == 1
+    assert required(store.flows.get_flow(other)).scheduling_misses == 0
     assert evaluate(store.assignments.scheduling_snapshot([other]))[other].summary.reason == "worker_full"
     connect(store, "b", execution_limit=1)
     provision(store, "b", repo="owner/other")
     assert evaluate(store.assignments.scheduling_snapshot([other]))[other].summary.state == "ready"
     assert claim(store, "b").required_flow_id == other
+
+
+def test_released_flow_rebinds_in_fifo_order(store: Store) -> None:
+    # A released execution still proves this Flow has already had its first binding.
+    connect(store, "a")
+    provision(store, "a")
+    study = queued(store)
+    store.flows.set_initial_priority(study.required_flow_id, models.FlowPriority.RESEARCH)
+    finish(store, claim(store))
+    assert store.flows.release_flow_execution(study.required_flow_id)
+    provision(store, "a", 1)
+    retry = enqueue_job(store, study.required_flow_id, models.JobKind.INITIAL)
+    release = queued(store, 2)
+    store.flows.set_initial_priority(release.required_flow_id, models.FlowPriority.DEPLOY)
+    assert claim(store).id == retry.id
+    assert required(store.flows.get_flow(release.required_flow_id)).scheduling_misses == 0
+
+
+def test_first_binding_counts_one_loss_only_on_commit(store: Store) -> None:
+    connect(store, "a", execution_limit=1)
+    provision(store, "a")
+    study, release = queued(store), queued(store, 2)
+    store.flows.set_initial_priority(study.required_flow_id, models.FlowPriority.RESEARCH)
+    store.flows.set_initial_priority(release.required_flow_id, models.FlowPriority.DEPLOY)
+    _claim_last_slot(store, release, study.required_flow_id)
+    assert required(store.flows.get_flow(study.required_flow_id)).scheduling_misses == 1
 
 
 def test_rolled_back_claim_leaves_both_workers_eligible(store: Store) -> None:
@@ -572,7 +603,7 @@ def test_mixed_jobs_use_creation_order_and_independent_capacity(store: Store, wo
     scheduler = JobSchedulingService(store.database)
     first = required(scheduler.assign_job("a", "one", "epoch", blocked_flows=frozenset()))
     if not workspace_first:
-        assert required(store.jobs.get_job(waiting.id)).scheduling_misses == 0
+        assert required(store.flows.get_flow(waiting.required_flow_id)).scheduling_misses == 0
     second = required(scheduler.assign_job("a", "two", "epoch", blocked_flows=frozenset()))
     assert first.id < second.id
     assert first.uses_workspace is workspace_first
@@ -582,7 +613,7 @@ def test_mixed_jobs_use_creation_order_and_independent_capacity(store: Store, wo
 
 @pytest.mark.parametrize("ask_first", [False, True])
 def test_priority_preserves_standalone_ask_turn(store, monkeypatch, ask_first):
-    # A later deployment takes the research slot, not the independent Ask's next turn.
+    # An independent Ask separates first-binding candidates in the shared FIFO.
     from app.persistence.assignments import AssignmentStore
 
     connect(store, "a", execution_limit=2)
@@ -599,7 +630,7 @@ def test_priority_preserves_standalone_ask_turn(store, monkeypatch, ask_first):
     store.flows.set_initial_priority(release.flow_id, models.FlowPriority.DEPLOY)
     scheduler = JobSchedulingService(store.database)
     if not ask_first:
-        assert scheduler.assign_job("a", "first", "epoch", blocked_flows=frozenset()).id == release.id
+        assert scheduler.assign_job("a", "first", "epoch", blocked_flows=frozenset()).id == study.id
 
     def unexpected(*args):
         pytest.fail("standalone Ask should not lock or evaluate workspace offers")
@@ -608,7 +639,7 @@ def test_priority_preserves_standalone_ask_turn(store, monkeypatch, ask_first):
         monkeypatch.setattr(AssignmentStore, "scheduling_snapshot", unexpected)
     assert scheduler.assign_job("a", "ask", "epoch", blocked_flows=frozenset()).id == question.id
     if not ask_first:
-        assert claim(store).id == study.id
+        assert claim(store).id == release.id
 
 
 @pytest.mark.isolated_schema

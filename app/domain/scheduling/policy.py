@@ -9,7 +9,7 @@ from app.domain.scheduling.models import Scheduling, SchedulingSnapshot, WorkerC
 from app.domain.scheduling.resources import DEFAULT_DEMAND, reservation_total, resource_fit
 
 
-def workspace_rank(priority: FlowPriority | None, misses: int) -> tuple[int, int]:
+def first_binding_rank(priority: FlowPriority | None, misses: int) -> tuple[int, int]:
     """Lower ranks win. Break ties by the original job queue order."""
     base = list(FlowPriority).index(priority or FlowPriority.FEAT)
     return max(0, base - misses // 3), -misses

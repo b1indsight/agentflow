@@ -160,6 +160,7 @@ class Flow(BaseModel):
     title: str | None = None
     title_job_id: int | None = None
     priority: FlowPriority | None = None
+    scheduling_misses: int = Field(default=0, ge=0)
     history_only: bool = False
     state: FlowState
     installation_id: int | None = None
@@ -261,8 +262,6 @@ class Job(BaseModel):
     state: JobState
     budget: ExecutionBudget | None = None
     failure_consumed: bool = False
-    scheduling_misses: int = Field(default=0, ge=0)
-    workspace_turn_id: int | None = None
     attempt: int = 0
     heartbeat_at: datetime | None = None
     target_worker_id: str | None = None

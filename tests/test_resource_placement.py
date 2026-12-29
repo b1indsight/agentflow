@@ -64,16 +64,17 @@ async def test_inferred_priority_ages_only_on_successful_workspace_claims(
     for index in range(losses + 1):
         other = service.create_flow("owner/repo", None, 42, task_content=competitor)
         await placement.scan()
-        # A fresh scheduler must recover the count from the original queued job.
+        # A fresh scheduler must recover the count from the waiting Flow.
         scheduler = JobSchedulingService(store.database)
         winner = scheduler.assign_job("a", f"claim-{index}", "epoch")
         if index == losses:
-            assert winner.id == initial.id and winner.scheduling_misses == 0
+            assert winner.id == initial.id
+            assert store.flows.get_flow(study.id).scheduling_misses == 0
             assert store.flows.get_flow(study.id).priority == "research"
             break
         assert winner.flow_id == other.id
         assert scheduler.assign_job("a", "full", "epoch") is None
-        assert store.jobs.get_job(initial.id).scheduling_misses == index + 1
+        assert store.flows.get_flow(study.id).scheduling_misses == index + 1
         finish(store, winner)
         assert store.flows.release_flow_execution(other.id)
 
@@ -412,7 +413,7 @@ async def test_first_start_waits_for_inference_and_matching_device(
     )
     store.assignments.finish_assessment(mac_job, demand, priority=FlowPriority.DOCS, degraded=False)
     assert claim("a", "mac", "epoch").id == mac_job.id
-    assert store.jobs.latest_initial(flow.required_attempt_id).scheduling_misses == 0
+    assert store.flows.get_flow(flow.id).scheduling_misses == 0
     assert store.flows.get_flow(flow.id).priority == FlowPriority.FEAT
     assert claim("c", "lower-score", "epoch") is None
     if recover:
@@ -824,5 +825,5 @@ def test_placement_does_not_extend_jobs_schema(store):
     store.init_db()
     assert not store.database.exists(
         "SELECT FROM pg_attribute WHERE attrelid='jobs'::regclass AND NOT attisdropped"
-        " AND attname IN ('assessment', 'demand', 'placed_at', 'resource_score')"
+        " AND attname IN ('assessment', 'demand', 'placed_at', 'resource_score', 'scheduling_misses', 'workspace_turn_id')"
     )

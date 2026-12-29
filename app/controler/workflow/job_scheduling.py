@@ -1,8 +1,10 @@
 """Match queued jobs to workspace and default slots under lock."""
 
+from collections.abc import Iterable
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime
+from itertools import groupby
 
 from app.contracts.protocol.execution import AskTask, execution_call_id
 from app.domain.ask import AskInvocation, StandaloneAskInput
@@ -11,10 +13,10 @@ from app.domain.job_policy import (
     resolve_inference_backend,
 )
 from app.domain.models import Flow, Job, WorkerRecord
-from app.domain.scheduling.policy import evaluate, select_slot, workspace_rank
+from app.domain.scheduling.policy import evaluate, first_binding_rank, select_slot
 from app.persistence.assignments import AssignmentStore, JobCandidate, WorkspaceCandidate
 from app.persistence.database import Database, required
-from app.persistence.flows import AttemptStore
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 
 
@@ -35,8 +37,7 @@ class WorkspaceOffer:
 
     @property
     def rank(self) -> tuple[int, int, datetime, int]:
-        # Turn transfers affect slot order only. Equal ranks still use original FIFO.
-        return (*workspace_rank(self.flow.priority, self.job.scheduling_misses), self.job.created_at, self.job.id)
+        return (*first_binding_rank(self.flow.priority, self.flow.scheduling_misses), self.job.created_at, self.job.id)
 
 
 class JobSchedulingService:
@@ -62,36 +63,26 @@ class JobSchedulingService:
             candidates, workers = assignments.candidates(
                 worker_id, connection_epoch, now, execute=execute, allow_default=blocked_flows is not None,
             )
-            offers = None
-            for candidate in candidates:
-                if candidate.workspace is not None:
-                    # Compete at the first eligible workspace position. Independent
-                    # Ask slots retain their place in the shared queue.
-                    if offers is None:
-                        offers = self._workspace_offers(assignments, candidates, worker_id, connection_epoch, now)
-                    if candidate.id not in offers:
-                        continue
-                    while offers:
-                        displaced = next(iter(offers))
-                        best = min(offers, key=lambda key: offers[key].rank)
-                        winner = offers.pop(best)
-                        slot = winner.slot
-                        if not assignments.bind_workspace(winner.flow, slot, worker_id, now):
-                            continue
-                        assignments.record_misses(list(offers), displaced=displaced, winner=winner.job)
+            # Only consecutive first bindings may trade places. All other jobs keep their FIFO turns.
+            for first_binding, group in groupby(candidates, key=lambda candidate: candidate.first_binding):
+                if first_binding:
+                    winner = self._bind_first(tx, group, worker_id, connection_epoch, now)
+                    if winner is not None:
                         return assignments.claim_job(
-                            winner.job, worker_id, token, connection_epoch, slot.workspace, slot.generation,
-                            flow=winner.flow,
+                            winner.job, worker_id, token, connection_epoch, winner.slot.workspace,
+                            winner.slot.generation, flow=winner.flow,
                         )
                     continue
-                locked = assignments.lock_candidate(worker_id, connection_epoch, now, candidate)
-                if locked is None:
-                    continue
-                flow, job, _ = locked
-                selected = self._place_ask(
-                    tx, job, flow, workers, worker_id, connection_epoch, token, blocked_flows or frozenset(),
-                )
-                if selected is not None:
+                for candidate in group:
+                    locked = assignments.lock_candidate(worker_id, connection_epoch, now, candidate)
+                    if locked is None:
+                        continue
+                    flow, job, slot = locked
+                    selected = self._place(
+                        tx, job, flow, slot, workers, worker_id, connection_epoch, token, blocked_flows or frozenset(),
+                    )
+                    if selected is None:
+                        continue
                     return assignments.claim_job(
                         selected.job, worker_id, token, connection_epoch, selected.workspace, selected.generation,
                         flow=flow,
@@ -99,37 +90,54 @@ class JobSchedulingService:
         return None
 
     @staticmethod
-    def _workspace_offers(
-        assignments: AssignmentStore, candidates: list[JobCandidate], worker: str, epoch: str, now: datetime,
-    ) -> dict[int, WorkspaceOffer]:
-        """Collect one locked head per Flow before a binding consumes capacity."""
+    def _bind_first(
+        tx: Database, candidates: Iterable[JobCandidate],
+        worker: str, epoch: str, now: datetime,
+    ) -> WorkspaceOffer | None:
+        """Recheck one head per Flow before the winning binding consumes capacity."""
+        assignments = AssignmentStore(tx)
         heads: dict[int, WorkspaceOffer] = {}
         for candidate in candidates:
-            if candidate.workspace is None:
-                continue
             locked = assignments.lock_candidate(worker, epoch, now, candidate)
             if locked is None:
                 continue
             flow, job, slot = locked
-            assert flow is not None and slot is not None
+            assert flow is not None and slot is not None and slot.first_binding
             heads[flow.id] = WorkspaceOffer(flow, job, slot)
-        unbound = [key for key, offer in heads.items() if offer.slot.bound_flow is None]
-        statuses = evaluate(assignments.scheduling_snapshot(unbound)) if unbound else {}
-        return {
-            offer.job.id: offer for key, offer in heads.items()
-            if offer.slot.bound_flow is not None or (
-                (status := statuses.get(key)) is not None and status.job_id == offer.job.id and status.permits(worker)
-            )
+        if not heads:
+            return None
+        statuses = evaluate(assignments.scheduling_snapshot(list(heads)))
+        eligible = {
+            key: offer for key, offer in heads.items()
+            if (status := statuses.get(key)) is not None and status.job_id == offer.job.id and status.permits(worker)
         }
+        while eligible:
+            winner = eligible.pop(min(eligible, key=lambda key: eligible[key].rank))
+            if assignments.bind_workspace(winner.flow, winner.slot, worker, now):
+                FlowStore(tx).record_first_binding(winner.flow, list(eligible))
+                return winner
+        return None
 
     @staticmethod
-    def _place_ask(
-        tx: Database, job: Job, flow: Flow | None, available: list[WorkerRecord],
-        worker_id: str, connection_epoch: str, token: str, blocked_flows: AbstractSet[tuple[str, str, int]],
+    def _place(
+        tx: Database, job: Job, flow: Flow | None, row: WorkspaceCandidate | None,
+        available: list[WorkerRecord], worker_id: str, connection_epoch: str, token: str,
+        blocked_flows: AbstractSet[tuple[str, str, int]],
     ) -> Placement | None:
-        """Resolve a standalone Ask against the available default slots."""
+        """Recheck the locked candidate and return its concrete slot and frozen inputs."""
         if JobStore(tx).check_cancellation(job, flow=flow) is not None:
             return None
+        if row is not None:
+            assert flow is not None
+            assignments = AssignmentStore(tx)
+            if row.bound_flow is None:
+                status = evaluate(assignments.scheduling_snapshot([flow.id])).get(flow.id)
+                if status is None or status.job_id != job.id or not status.permits(worker_id):
+                    return None
+            if not assignments.bind_workspace(flow, row, worker_id, tx.now()):
+                return None
+            return Placement(job, row.workspace, row.generation)
+
         attempts = AttemptStore(tx)
         call = required(job.budget)
         task = AskTask.from_job(job)

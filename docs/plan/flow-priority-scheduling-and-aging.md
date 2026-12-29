@@ -2,7 +2,7 @@
 
 同一台 Worker 只有一个空闲执行名额时，当前[领取队列](../../app/persistence/assignments.py#L389-L407)按 Job 创建时间、ID 和目录排序。先排队的调研可以挡住后来的部署。计划让控制端在首次分配前推断 Flow 的基础优先级，派生时沿用父级的判断。持续有部署到来时，已经能执行的调研也应有机会运行。
 
-优先级只决定工作区名额给谁。保持启动依赖、选机、仓库配额、工作区绑定和运行中任务不变。用户和 Agent 无需填写优先级。
+只有从未绑定过工作区的 Flow 竞争首次绑定时才比较优先级。保持启动依赖、选机、仓库配额、工作区绑定和运行中任务不变。用户和 Agent 无需填写优先级。
 
 ## 验收示例
 
@@ -24,8 +24,8 @@ print(first.flow_id)
 
 用可控推理结果分别返回 `research` 和 `deploy`，两者资源需求相同。当前会打印 `study.id`，预期打印 `release.id`。重新读取两个 Flow，基础优先级分别为 `research` 和 `deploy`。再验证以下场景。
 
-1. **持续竞争**。每次部署完成后释放绑定，再让一个新的部署与原调研竞争。计入第一次领取，调研连续落选 3 次后按 `docs` 竞争，15 次后到达 `deploy`。第 16 次即使有新部署，仍应先领调研。领取后基础值仍为 `research`，下一轮工作从原级开始。中途重启控制端不丢次数。
-2. **有效机会**。两个空目录只计一次。满额轮询、平台不匹配、等待依赖、独立 Ask 领取和事务回滚均不增加次数。按[并发领取场景](../../tests/test_workspace_claims.py)同时抢最后一个名额，只有一次成功和一次落选记账。同级且落选次数相同时先领较早排队的 Job。
+1. **持续竞争**。每次部署完成后释放绑定，再让一个新的部署与原调研竞争。计入第一次领取，调研连续落选 3 次后按 `docs` 竞争，15 次后到达 `deploy`。第 16 次即使有新部署，仍应先领调研。首次绑定后基础值仍为 `research`，落选次数清零，后续工作沿用原队列顺序。中途重启控制端不丢次数。
+2. **有效机会**。两个空目录只计一次。满额轮询、平台不匹配、等待依赖、独立 Ask 领取和事务回滚均不增加次数。按[并发领取场景](../../tests/test_workspace_claims.py)同时抢最后一个名额，只有一次成功和一次落选记账。同级且落选次数相同时先领较早排队的 INITIAL。若调研已绑定，先排队的编码 Job 仍先于新部署执行。释放后重新绑定也不参与提级。
 3. **派生与分类**。让上面的调研通过 `create_flow` 派生修复任务，再由子任务通过 `fork_flow` 派生部署任务。两个后代均从 `research` 开始。独立提交“排查登录回归的代码路径”应为 `fix`，提交“梳理现有模块调用关系”应为 `refactor`。验证六类相邻优先级时每组使用新队列，避免之前的等待影响结果。
 
 ## 跨模块契约与行为
@@ -49,14 +49,14 @@ print(first.flow_id)
 - [评估落库](../../app/persistence/assignments.py)只接受当前 Attempt 仍在排队的 INITIAL，在同一事务中完成评估和定级。无推理时在首次领取事务确定默认值。复用[已有请求关联](../../app/persistence/jobs.py)，重启不重复发问，过期结果不能改写定级。重试和重开保留已确定的基础值，仍可重新评估资源。
 - [派生入口](../../app/controler/workers/flow/service.py#L240-L288)在创建事务中从锁定的调用方取基础值，经 `FlowService.create_flow(..., priority=...)` 传给 `FlowStore.insert_flow`。普通派生和 [fork](../../tests/test_lossy_flow_fork.py) 都使用直接父级，fork 选取的历史来源和 `depends_on` 不提供优先级。子 Flow 独立评估资源，不能覆盖继承值。
 
-### 一次成功领取才产生一次竞争结果
+### 优先级只影响首次绑定
 
-[调度领域层](../../app/domain/scheduling/policy.py)负责等级顺序、提级和同级比较。[领取服务](../../app/controler/workflow/job_scheduling.py)保持 `assign_job` 接口，先确定本次 Worker 可执行的各 Flow 队首工作区 Job，再比较优先级。覆盖 INITIAL、工作区准备 Ask 和 CODING，保留同一 Flow 内的顺序。独立 Ask 使用默认槽，保留原队列位置和选机规则。领取后的[派发队列](../../app/controler/workers/dispatch_queue.py)继续按资源轮转。
+[领取服务](../../app/controler/workflow/job_scheduling.py)使用 [AssignmentStore](../../app/persistence/assignments.py) 的候选队列。只有从未产生过 `flow_executions` 记录的 Flow 才参与首次绑定竞争。独立 Ask、已绑定任务和释放后的重新绑定保留原排队顺序，优先级只在连续的首次绑定候选中生效。每个 Flow 只取一个可执行的 INITIAL。
 
-- 在当前排队 Job 上持久化非负整数 `scheduling_misses`，新旧记录初始为 0。每落选 3 次临时升一级，最高为 `deploy`。有效等级相同时，落选次数多的先领，再按创建时间和 Job ID 排序。达到最高级后仍保留次数，防止反复入队的旧高优先级任务持续占先。
-- [AssignmentStore](../../app/persistence/assignments.py)按 Worker、Flow、Job 的锁序复核候选，保持现有绑定、容量、取消和连接代次检查。以占用名额前的可领取集合为准。成功领取时在同一事务清零获选 Job，给其他仍符合条件的 Flow 各自的队首 Job 加一次。多个目录去重，跳过锁冲突、已取消或失效的候选。没有成功领取就不改计数。取消或替换 Job 时结束该次等待。
-- 实施时同步[组件职责](../architecture/components.md)、[派生规则](../architecture/derivable-flows.md)和[首次交付演练](../feature-walkthroughs/first-delivery.md)，将上述例子链接到对应的行为测试。
+[调度策略](../../app/domain/scheduling/policy.py)以基础等级和 `flows.scheduling_misses` 计算临时等级。每落选 3 次升一级，最高为 `deploy`。同级时按落选次数从多到少，再按排队时间和 Job ID 排序。计数从 0 开始，派生任务只继承基础等级。Job 不保存优先级、计数或队列位置。升级旧版优先级表结构时，仅转移未绑定 Flow 当前 Attempt 中排队的 INITIAL 的落选次数，移除 Job 上的两个旧字段。
+
+[FlowStore](../../app/persistence/flows.py)在首次绑定成功的事务内清零获选 Flow 的计数，给其余可绑定的竞争者各加一次。继续按 Worker、Flow、Job 的顺序加锁，排除锁冲突、已取消或不符合选机条件的候选。没有首次绑定就不记账。详见[组件职责](../architecture/components.md)、[派生规则](../architecture/derivable-flows.md)和[首次交付演练](../feature-walkthroughs/first-delivery.md)。
 
 ## 取舍
 
-纯 FIFO 无法让紧急部署先行。固定等级在部署持续到达时会让调研无限期等待。按轮询次数提级会让机器数量和空轮询频率影响结果。按成功领取记账会增加竞争时的数据库写入，换来可重启、可复现的等待顺序。选择每 3 次升一级，让相邻类别在少量竞争后即可追平。将临时等级写回 Flow 会让一次等待永久影响后续轮次和子任务，因此计数只属于本次排队。
+纯 FIFO 无法让紧急部署先行。固定等级在部署持续到达时会让调研无限期等待。按轮询次数提级会让机器数量和空轮询频率影响结果。按成功领取记账会增加竞争时的数据库写入，换来可重启、可复现的等待顺序。选择每 3 次升一级，让相邻类别在少量竞争后即可追平。落选次数独立于基础优先级，首次绑定前更换 INITIAL 也保留等待进度。

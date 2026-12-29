@@ -95,15 +95,15 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 共享 skill 由工作端后台同步，使用来源仓库单独的只读授权。`INITIAL` 阶段取当前来源最近成功发布的本地快照，固定该槽位的快照引用并立即链接不冲突的常驻项；随后同一工作区执行只读 `ASK` 准备作业（使用当前后端的工具模型设置，无推送凭据与 MCP），在同一回合内原地完成分支命名与可选 skill 选择并在本地建软链（已有分支且无可选 skill 时零模型调用短路）；`CODING` 阶段直接沿用已建好的链接，不再安装 skill 或调用选 skill 模型。同步时依据工作区链接、槽位固定引用和正在进行的安装回收旧版，至少保留一份快照，见[安装与回收逻辑](../../app/worker/workspace/skill.py)。
 
-独立 Ask 可判断 PR 评审评论是在提问还是要求修改，无需占用原 Flow 的代码目录。[调度器](../../app/controler/workflow/job_scheduling.py)将这些 Ask 和工作区任务放在同一候选列表中。独立 Ask 保持原先的排队位置，工作区候选按下述规则竞争执行名额。符合条件时优先使用控制端托管的 bub 推理 worker，也可以由支持推理的 Agent Worker（含仅执行推理的原生 Worker）在独立会话中完成；Agent Worker 优先按该 Flow 当前 Attempt 的 `coding_agent` 选后端并读取对应工具模型设置，缺失或未授权时回退到 Worker 排名第一的后端。如何由判断变成下一轮编码，见[评审循环](review-loop.md)。
+独立 Ask 可判断 PR 评审评论是在提问还是要求修改，无需占用原 Flow 的代码目录。[调度器](../../app/controler/workflow/job_scheduling.py)将这些 Ask 和工作区任务放在同一候选列表中。独立 Ask 和已有绑定历史的 Flow 保持原先的排队位置，只有首次绑定的候选按下述规则竞争。符合条件时优先使用控制端托管的 bub 推理 worker，也可以由支持推理的 Agent Worker（含仅执行推理的原生 Worker）在独立会话中完成；Agent Worker 优先按该 Flow 当前 Attempt 的 `coding_agent` 选后端并读取对应工具模型设置，缺失或未授权时回退到 Worker 排名第一的后端。如何由判断变成下一轮编码，见[评审循环](review-loop.md)。
 
 ### 多个 Flow 同时能执行时先领哪一个
 
 [首次评估](../../app/controler/workflow/placement.py)用冻结的任务输入判断主要交付目标。根 Flow 的分类与资源需求共用一次结构化 Ask，分别校验。没有资源上报时先分类。若绑定前收到资源上报，控制端复用原文补评资源需求。无兼容推理能力或重试后仍缺少有效分类时按 `feat` 处理。[FlowStore](../../app/persistence/flows.py)只填充尚未确定的 `priority`。重试、重开或重新评估资源都保留基础值。控制台列表和详情通过同名字段返回它，旧卡片缺少字段时按最低档 `research` 展示，无需升级时逐条刷新。新任务的显式空值仍表示等待定级。
 
-[领取服务](../../app/controler/workflow/job_scheduling.py)在 Worker 锁下复查连接、绑定和容量，按 Flow 取可执行的工作区队首，未绑定的 INITIAL 还要通过选机检查。[领域策略](../../app/domain/scheduling/policy.py)按 `deploy > fix > feat > refactor > docs > research` 比较基础等级，每落选 3 次临时升一级。最高为 `deploy`。同级时先比较落选次数，再按排队时间和 Job ID 先后领取。
+[分配存储](../../app/persistence/assignments.py)用 `flow_executions` 判断绑定历史。连已释放的记录也算一次绑定。独立 Ask、已绑定的工作区任务和重新绑定都按原队列顺序领取。[领取服务](../../app/controler/workflow/job_scheduling.py)只在连续的首次绑定候选中复核选机资格并比较优先级，每个 Flow 只占一个位置。
 
-[分配存储](../../app/persistence/assignments.py)在同一事务中清零获选 Job 的 `scheduling_misses`，其他可领取的 Flow 各给队首 Job 加一次。如果排在后面的任务先获选，原队首通过 `workspace_turn_id` 接替它的位置，中间的独立 Ask 保持原位。队首独立 Ask 能直接领取时，调度器跳过工作区候选的加锁和复查。多个目录只计一次，空轮询、独立 Ask 领取和事务回滚不计数。已经运行的任务继续执行。见[竞争演练](../feature-walkthroughs/first-delivery.md#验证优先级和等待提级)。
+[领域策略](../../app/domain/scheduling/policy.py)按 `deploy > fix > feat > refactor > docs > research` 排序。每落选 3 次临时升一级，最高为 `deploy`。同级时先比较落选次数，再按排队时间和 Job ID 先后领取。[FlowStore](../../app/persistence/flows.py)在首次绑定事务中清零获选 Flow 的 `scheduling_misses`，其余合格竞争者各加一次。空轮询、独立 Ask 领取、后续任务和回滚都不计数。见[竞争演练](../feature-walkthroughs/first-delivery.md#验证优先级和等待提级)。
 
 ### 编码尚未退出时，其他 Flow 如何读取进度？
 

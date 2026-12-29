@@ -336,6 +336,15 @@ class FlowStore(Repository):
         """Keep inherited and previously assessed priorities across attempts."""
         self._db.exec("UPDATE flows SET priority=%s WHERE id=%s AND priority IS NULL", (priority, flow_id))
 
+    def record_first_binding(self, winner: Flow, waiting: list[int]) -> None:
+        """Age the other locked Flow candidates only when a first binding succeeds."""
+        if waiting:
+            self._db.exec("UPDATE flows SET scheduling_misses=scheduling_misses+1 WHERE id=ANY(%s)", (waiting,))
+        if winner.priority is None:
+            self.set_initial_priority(winner.id, FlowPriority.FEAT)
+        if winner.scheduling_misses:
+            self._db.exec("UPDATE flows SET scheduling_misses=0 WHERE id=%s", (winner.id,))
+
     def select_attempt(self, flow: Flow, attempt: Attempt, *, turn: TurnContext | None = None) -> Flow:
         """Select the new Attempt and append its creation or reopen fact under the same lock."""
         if self._db._bound_connection is None:
