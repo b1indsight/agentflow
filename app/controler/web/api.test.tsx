@@ -50,6 +50,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   let snapshots = 0;
   const invalidations: (number | undefined)[] = [];
   const statuses: number[] = [];
+  const finished: number[] = [];
   const usage: (number | undefined)[] = [];
   const totals: (number | undefined)[] = [];
   const reads: string[] = [];
@@ -70,6 +71,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
       void getFlow(open!, undefined, false);
     },
     applyStatus: (id) => statuses.push(id),
+    onJobFinished: (id) => finished.push(id),
   });
   const send = (type: string, id: number, payload: object) =>
     events.dispatchEvent(
@@ -124,6 +126,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
   }
   // A restarted controller has no snapshots. Forget readings from the old stream.
   events.dispatchEvent(new MessageEvent("ready", { data: "{}" }));
+  assert.deepEqual(finished, [42]);
   assert.deepEqual(usage, [5, 5, 5, 5, undefined]);
   assert.deepEqual(totals, [10, 10, 10, 20, undefined]);
   assert.deepEqual(reads, [

@@ -2,6 +2,8 @@
 
 网页会话页通过 [`GET /api/flows/{flow_id}/activity`](../../app/controler/http/console.py) 读取已发布的活动，包括 Worker 消息、工具摘要和 GitHub 讨论。请求加上 `refresh=true` 会安排后台同步，当前响应仍返回本地已有的快照。Worker 离线时已保存的活动仍可读。详见[会话走查](../feature-walkthroughs/conversation.md)。
 
+[SSE 订阅](../../app/controler/web/api.ts)将 Job 完成事件中的 Flow ID 交给 [App](../../app/controler/web/App.tsx)。App 只为当前打开的会话合并通知。[会话读取模块](../../app/controler/web/useConversation.ts)等在途读取结束，从已读游标续读本地快照，并按 Worker 同步状态决定是否补读。该路径不请求来源同步，详见[控制台读取说明](../../app/controler/web/README.md#为什么刷新一次会出现一串-activity-请求)。
+
 ## 控制面如何保存历史？
 
 Flow 状态变化、活动绑定的 Worker 重连或手动刷新会触发[后台同步](../../app/controler/console/sync.py)。控制面主动查询 Worker，每页最多 50 条，无需打开网页。已有 JSONL 查询游标的 Flow 继续增量同步，旧版摘要游标从头补读。已离线或已丢失的源记录无法凭活动摘要恢复。

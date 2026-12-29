@@ -4086,6 +4086,175 @@ test("thread replies and body continuation use the pinned snapshot and Unicode o
   await shot(page, "console-mobile", { fullPage: true });
 });
 
+/** Send completion events over the page's shared stream with deterministic batching. */
+async function openJobConversation(page: Page) {
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 5000));
+  await page.addInitScript(() => {
+    window.EventSource = class extends EventSource {
+      constructor(url: string | URL) {
+        super(url);
+        window.addEventListener("finish-job", (event) => {
+          this.dispatchEvent(
+            new MessageEvent("flow.job.finished.v2", {
+              data: JSON.stringify((event as CustomEvent).detail),
+            }),
+          );
+        });
+      }
+    };
+  });
+  await page.goto("/#flow/42/conversation", { waitUntil: "networkidle" });
+  await expect(page.locator(".refresh-boundary")).toBeEnabled();
+  return (flow_id: number, state = "done") =>
+    page.evaluate(
+      (detail) =>
+        window.dispatchEvent(new CustomEvent("finish-job", { detail })),
+      {
+        flow_id,
+        payload: { job_id: 71, kind: "coding", state, status: null },
+      },
+    );
+}
+
+test("job completion appends committed history and catches up with a delayed worker", async ({
+  page,
+  ui,
+}) => {
+  // The completion can arrive before the background worker publishes its final page.
+  const reads: URLSearchParams[] = [];
+  const reply = workerMsg("reply", "已完成任务");
+  await mockActivity(page, (url) => {
+    if (!url.searchParams.has("cursor"))
+      return activityPage([activity], 0, 1, 605);
+    reads.push(url.searchParams);
+    if (reads.length === 1)
+      return {
+        ...activityPage([], 1, 1, 606),
+        sources: [sourceStatus("worker", "syncing")],
+      };
+    return activityPage([reply], 1, 2, 607);
+  });
+  const finish = await openJobConversation(page);
+  const draft = page.getByRole("textbox", { name: "补充要求" });
+  await draft.fill("保留草稿");
+  await finish(43);
+  await page.clock.runFor(2000);
+  expect(reads).toHaveLength(0);
+  await finish(42);
+  await page.clock.runFor(1000);
+  await finish(42);
+  await page.clock.runFor(1000);
+  await expect.poll(() => reads.length).toBe(1);
+  await expect(page.locator(".refresh-boundary")).toBeEnabled();
+  await page.clock.runFor(2000);
+  await expect(ui.exactText(reply.body)).toBeVisible();
+  await expect(ui.exactText(activity.body)).toBeVisible();
+  await expect(draft).toHaveValue("保留草稿");
+  await page.clock.runFor(5000);
+  expect(reads.map((query) => Object.fromEntries(query))).toEqual([
+    { cursor: "1", since: "605", limit: "20" },
+    { cursor: "1", since: "606", limit: "20" },
+  ]);
+});
+
+test("a failed job waits for the manual read and stops checking a pending worker", async ({
+  page,
+  ui,
+}) => {
+  const { promise: pending, resolve: hold } = deferred<Route>();
+  const failure = workerMsg("failed", "任务执行失败");
+  let tails = 0;
+  await mockActivity(page, (url) => {
+    if (!url.searchParams.has("cursor")) return activityPage([activity]);
+    tails++;
+    return {
+      ...activityPage(tails === 1 ? [failure] : [], cursorOffset(url), 2),
+      sources: [sourceStatus("worker", "pending")],
+    };
+  });
+  const finish = await openJobConversation(page);
+  await page.route("**/api/flows/42/activity?**", hold, { times: 1 });
+  await page.locator(".refresh-boundary").click();
+  const manual = await pending;
+  await finish(42, "failed");
+  await page.clock.runFor(2000);
+  expect(tails).toBe(0);
+  // The tab can go into the background while a completion waits for a slow read.
+  const setHidden = (hidden: boolean) =>
+    page.evaluate((hidden) => {
+      Object.defineProperty(document, "hidden", {
+        configurable: true,
+        value: hidden,
+      });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+  await setHidden(true);
+  await manual.fulfill({ json: activityPage([], 1, 1) });
+  await expect(page.locator(".refresh-boundary")).toBeEnabled();
+  await page.clock.runFor(2000);
+  expect(tails).toBe(0);
+  await setHidden(false);
+  await expect(ui.exactText(failure.body)).toBeVisible();
+  for (let i = 2; i <= 3; i++) {
+    await page.clock.runFor(2000);
+    await expect.poll(() => tails).toBe(i);
+    await expect(page.locator(".refresh-boundary")).toBeEnabled();
+  }
+  await page.clock.runFor(6000);
+  await expect(page.locator(".refresh-boundary")).toBeEnabled();
+  expect(tails).toBe(3);
+});
+
+test("job completion keeps history readable when the tail request fails", async ({
+  page,
+  ui,
+}) => {
+  const reply = workerMsg("reply", "重试后可见");
+  await mockActivity(page, (url) =>
+    url.searchParams.has("cursor")
+      ? activityPage([reply], 1, 2)
+      : activityPage([activity]),
+  );
+  const finish = await openJobConversation(page);
+  await page.route(
+    "**/api/flows/42/activity?**",
+    (route) => route.fulfill({ status: 502 }),
+    { times: 1 },
+  );
+  await finish(42);
+  await page.clock.runFor(2000);
+  const retry = ui.button("读取失败：请求失败 (502)（重试）");
+  await expect(retry).toBeVisible();
+  await expect(ui.exactText(activity.body)).toBeVisible();
+  await page.clock.runFor(6000);
+  await retry.click();
+  await expect(ui.exactText(reply.body)).toBeVisible();
+});
+
+test("switching Flows drops a pending job completion", async ({ page, ui }) => {
+  await mockFlows(page, () => [flowDetail, flowItem({ id: 43 })]);
+  const reads: string[] = [];
+  await mockJson(page, /\/api\/flows\/\d+\/activity\?/, (url) => {
+    reads.push(url.pathname);
+    return activityPage([activityItem({ body: url.pathname })]);
+  });
+  const finish = await openJobConversation(page);
+  await finish(42);
+  await page.evaluate(() => {
+    location.hash = "flow/43/conversation";
+  });
+  await expect(ui.exactText("/api/flows/43/activity")).toBeVisible();
+  reads.length = 0;
+  await page.clock.runFor(4000);
+  await page.evaluate(() => {
+    location.hash = "flow/42/conversation";
+  });
+  await expect(ui.exactText("/api/flows/42/activity")).toBeVisible();
+  await page.clock.runFor(2000);
+  expect(reads).toEqual([]);
+});
+
 test("empty conversations stay cached until explicit refresh or page reload", async ({
   page,
   ui,
