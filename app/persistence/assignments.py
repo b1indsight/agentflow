@@ -328,7 +328,8 @@ class AssignmentStore(Repository):
             WHERE j.kind='initial' AND j.state='queued' AND {_PENDING_JOB}
               AND NOT EXISTS (SELECT FROM flow_executions b WHERE b.flow_id=f.id AND b.released_at IS NULL)
               AND NOT EXISTS (SELECT FROM jobs call WHERE call.source_job_id=j.id
-                              AND call.source_key IN ('placement','placement_resources') AND call.state='running')
+                              AND call.source_key IN ('placement','placement_resources')
+                              AND call.state IN ('queued','running'))
               AND {_NEEDS_ASSESSMENT} AND ({_JOB_WAIT}) IS NULL ORDER BY j.id
         """, (self._db.now(),), model=Job)
 

@@ -608,16 +608,10 @@ class JobStore(Repository):
                     or not flow.accepts(JobKind.ASK)):
                 raise AskError(AskFailure(code="cancelled"))
             linked = tx.one(
-                "SELECT * FROM jobs WHERE source_job_id=%s AND source_key=%s FOR UPDATE",
+                "SELECT * FROM jobs WHERE source_job_id=%s AND source_key=%s",
                 (initial.id, initial.placement_source), model=Job,
             )
             if linked is not None:
-                if linked.state is JobState.QUEUED:
-                    frozen = AskTask.from_job(linked).input
-                    assert isinstance(frozen, StandaloneAskInput)
-                    if not self._can_assess(frozen):
-                        self.settle_locked(linked, AskFailure(code="unavailable"), flow=flow)
-                        return required(self.get_job(linked.id))
                 return linked
         previous = None
         batch = None
@@ -794,6 +788,22 @@ class JobStore(Repository):
                 if job.state is JobState.QUEUED:
                     jobs.settle_locked(job, failure, flow=locked_flow)
 
+    def _recover_queued_assessment(self, job: Job, flow: Flow | None, now: datetime) -> JobState | None:
+        """Count one continuous provider outage, including across controller restarts."""
+        task = AskTask.from_job(job).input
+        assert isinstance(task, StandaloneAskInput)
+        if self._can_assess(task):
+            # A busy provider still ends the outage, even before it claims this Ask.
+            if job.recovery_deadline is not None:
+                self._db.exec("UPDATE jobs SET recovery_deadline=NULL WHERE id=%s", (job.id,))
+        elif job.recovery_deadline is None:
+            self._db.exec(
+                "UPDATE jobs SET recovery_deadline=%s WHERE id=%s", (now + self._db.recovery_grace, job.id),
+            )
+        elif now >= job.recovery_deadline:
+            return self.settle_locked(job, AskFailure(code="unavailable"), flow=flow)
+        return None
+
     def recover_locked(
         self, job: Job, flow: Flow | None, *, now: datetime, has_pending_stop: bool = False,
         disconnected: bool = False, deadline: datetime | None = None,
@@ -814,7 +824,10 @@ class JobStore(Repository):
         if action is RecoveryAction.LOST:
             return self.settle_locked(job, AskFailure(code="connection_closed"), flow=flow)
         if action is RecoveryAction.CHECK_CANCEL:
-            return self.check_cancellation(job, flow=flow)
+            state = self.check_cancellation(job, flow=flow)
+            if state is None and job.state is JobState.QUEUED and job.source_key in ("placement", "placement_resources"):
+                return self._recover_queued_assessment(job, flow, now)
+            return state
         if action is RecoveryAction.REQUEUE:
             self._db.exec(
                 "UPDATE jobs SET state='queued',assigned_worker_id=NULL,assignment_token=NULL,"

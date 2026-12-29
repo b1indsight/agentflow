@@ -127,7 +127,7 @@ def test_child_flow_ids_survive_upgrade_and_restart(store):
     store.init_db()
     assert store.database.scalar(flow_kind_index)
     assert [(job.id, job.scheduling_misses) for job in store.jobs.list_jobs(first.id)] == [(initial.id, 0)]
-    assert store.flows.get_flow(first.id).priority == "feat"
+    assert store.flows.get_flow(first.id).priority == "research"
     assert store.flows.get_flow(second.id).priority is None
     assert store.flows.get_flow(parent.id).depends_on == []
     assert store.flows.get_flow(parent.id).child_flow_ids == [first.id]
@@ -145,18 +145,39 @@ def test_child_flow_ids_survive_upgrade_and_restart(store):
 
 
 @pytest.mark.isolated_schema
-def test_historical_card_backfills_priority_without_activity(store, service):
-    # History-only cards retain their last publication when the live schema is upgraded.
+@pytest.mark.parametrize("has_priority", [False, True])
+def test_historical_card_defaults_to_lowest_priority_without_refresh(store, service, has_priority):
+    # Both imported history and ordinary completed cards can predate classification.
     flow = store.flows.create_flow("owner/repo", 1, 42)
     service.cancel(flow)
     sql_exec(store, "UPDATE flows SET history_only=true WHERE id=%s", (flow.id,))
+    service.cancel(store.flows.create_flow("owner/repo", 2, 42))
     sql_exec(store, "UPDATE console_flows SET facts=facts-'priority'")
-    sql_exec(store, "ALTER TABLE flows DROP COLUMN priority")
-    before = store.database.scalar("SELECT activity_version FROM console_flows")
+    if has_priority:
+        # The previous function rewrote frozen cards even after both columns were installed.
+        sql_exec(store, """
+            CREATE OR REPLACE FUNCTION console_refresh(identity bigint, baseline boolean DEFAULT false)
+            RETURNS void AS $$
+            DECLARE history_priority TEXT;
+            BEGIN
+              SELECT priority INTO history_priority FROM flows WHERE id=identity;
+              UPDATE console_flows SET facts=facts || jsonb_build_object('priority',history_priority)
+              WHERE flow_id=identity;
+            END; $$ LANGUAGE plpgsql
+        """)
+    else:
+        sql_exec(store, "ALTER TABLE flows DROP COLUMN priority")
+    snapshot = "SELECT facts,state_version,activity_version FROM console_flows ORDER BY flow_id"
+    before = store.database.all(snapshot)
     store.init_db()
     store.init_db()
-    assert ConsoleStore(store.database).detail(flow.id).priority == "feat"
-    assert store.database.scalar("SELECT activity_version FROM console_flows") == before
+    console = ConsoleStore(store.database)
+    assert console.detail(flow.id).priority == "research"
+    assert [item.priority for item in console.flows().items] == ["research", "research"]
+    sql_exec(store, "SELECT console_refresh(%s)", (flow.id,))
+    assert store.database.all(snapshot) == before
+    pending = store.flows.create_flow("owner/repo", 3, 42)
+    assert console.detail(pending.id).priority is None
 
 
 def test_historical_flow_rejects_child_changes(store, service):

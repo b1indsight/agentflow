@@ -450,7 +450,7 @@ COLUMN_ADDITIONS = {
         WHERE child_flow_id IS NOT NULL AND child_flow_ids IS NULL;
     """,
     ("flows", "priority"): """
-        ALTER TABLE flows ADD COLUMN IF NOT EXISTS priority TEXT DEFAULT 'feat'
+        ALTER TABLE flows ADD COLUMN IF NOT EXISTS priority TEXT DEFAULT 'research'
           CHECK (priority IN ('deploy','fix','feat','refactor','docs','research'));
         ALTER TABLE flows ALTER COLUMN priority DROP DEFAULT;
         -- Only unstarted roots may still need classification. Existing children

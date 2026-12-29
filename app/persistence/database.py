@@ -254,16 +254,15 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
     for probe, ddl in _SCHEMA_PROBES:
         if connection.execute(probe).fetchone():
             updates.extend(ddl)
-    # Publish a single card version when the facts view also needs upgrading.
-    if ("flows", "priority") not in columns or connection.execute(
+    # Existing cards default to the lowest priority on read. Publish real values on the next change.
+    if ("flows", "priority") not in columns or ("flows", "depends_on") not in columns or connection.execute(
         "SELECT 1 WHERE strpos(pg_get_functiondef('console_refresh(bigint,boolean)'::regprocedure),"
-        " 'history_priority') = 0"
+        " 'history_priority') > 0"
     ).fetchone():
-        updates.extend((CONSOLE_REFRESH, "SELECT console_refresh(id) FROM flows ORDER BY id"))
-    elif ("flows", "depends_on") not in columns:
-        updates.extend((CONSOLE_REFRESH,
-                        ("SELECT console_refresh(id) FROM flows WHERE NOT history_only"
-                         " AND child_flow_ids IS NOT NULL ORDER BY id")))
+        updates.append(CONSOLE_REFRESH)
+    if ("flows", "depends_on") not in columns:
+        updates.append("SELECT console_refresh(id) FROM flows WHERE NOT history_only"
+                       " AND child_flow_ids IS NOT NULL ORDER BY id")
     return updates
 
 

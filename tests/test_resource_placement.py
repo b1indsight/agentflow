@@ -6,11 +6,12 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from app.contracts.protocol.execution import AskTask, WorkspaceInitResult
+from app.contracts.protocol.execution import AskResult, AskTask, WorkspaceInitResult
 from app.controler.config import ServerSettings
 from app.controler.workflow.ask import AskJobs
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.placement import PlacementService
+from app.controler.workflow.service import ControlService
 from app.domain.ask import (
     AskMessage,
     InferenceCapability,
@@ -75,7 +76,7 @@ async def test_inferred_priority_ages_only_on_successful_workspace_claims(
 
 
 @pytest.mark.parametrize("disconnect", [False, True])
-async def test_classification_without_compatible_provider_releases_initial(store, service, disconnect):
+async def test_classification_without_compatible_provider_releases_initial(store, service, clock, disconnect):
     # JSON alone is insufficient. An unclaimed Ask has no execution timeout.
     connect(store, "a")
     provision(store, "a")
@@ -88,41 +89,80 @@ async def test_classification_without_compatible_provider_releases_initial(store
     if disconnect:
         assert any(job.budget and job.state == JobState.QUEUED for job in store.jobs.list_jobs(flow.id))
         store.workers.worker_disconnected("provider", connection_epoch="epoch")
+        assert store.assignments.sweep_expired_assignments() == (0, 0)
+        clock.now += store.database.recovery_grace
+        assert store.assignments.sweep_expired_assignments() == (0, 1)
         await placement.scan()
     assert store.flows.get_flow(flow.id).priority == FlowPriority.FEAT
     assert not any(job.budget and job.state == JobState.QUEUED for job in store.jobs.list_jobs(flow.id))
     assert JobSchedulingService(store.database).assign_job("a", "claim", "epoch").flow_id == flow.id
 
 
-async def test_late_resources_assess_frozen_input_without_reclassifying(store, service, monkeypatch):
-    # An inference worker can finish classification before the first execution worker registers.
-    connect(store, "provider")
-    store.workers.worker_ready("provider", "epoch", InferenceCapability(adapter_version="mock"))
-    flow = service.create_flow("owner/repo", None, 42, task_content="Fix training on CUDA")
-    placement = PlacementService(store.database, RecordingGitHub(), ServerSettings(database_url="test"))
-    requests = []
+async def _answer_placement(store, github, flow, source, text, epoch="epoch"):
+    job = JobSchedulingService(store.database).assign_job(
+        "provider", source, epoch, execute=False, blocked_flows=frozenset(),
+    )
+    assert job.source_key == source
+    task = AskTask.from_job(job).invocation_input(job)
+    assert task.messages[-1].content == flow.task_content
+    assert ("priority" in task.output_schema["properties"]) == (source == "placement")
+    assert store.assignments.authorize_dispatch(job.id, "provider", source, epoch)
+    assert store.assignments.start_assignment(job.id, job.attempt_id, "provider", source, epoch)
+    answer = await StubStandaloneAsk(text).ask(task)
+    assert await apply_result(coordinator(store, github), job, AskResult(output=answer)) == JobState.DONE
+    return job.id
 
-    async def infer(self, task):
-        assert task.messages[-1].content == flow.task_content
-        requests.append(task)
-        if len(requests) == 1:
-            return await StubStandaloneAsk('{"priority":"fix"}').ask(task)
-        assert "priority" not in task.output_schema["properties"]
-        return await StubStandaloneAsk(
-            '{"tier":"small","hard_constraints":{"gpu_backend":"cuda"},"evidence":["CUDA"]}'
-        ).ask(task)
 
-    monkeypatch.setattr(AskJobs, "ask", infer)
-    await placement.scan()
-    assert store.flows.get_flow(flow.id).priority == FlowPriority.FIX
+def _connect_cpu(store):
     connect(store, "cpu")
     provision(store, "cpu")
     store.workers.report_resources("cpu", "epoch", machine(0).model_copy(update={"gpus": []}))
+
+
+@pytest.fixture
+async def queued_resource_followup(store, service):
+    # The inference provider can finish classification before any execution worker registers.
+    connect(store, "provider")
+    capability = StubStandaloneAsk().inference_capability()
+    store.workers.worker_ready("provider", "epoch", capability)
+    flow = service.create_flow("owner/repo", None, 42, task_content="Fix training on CUDA")
+    github = RecordingGitHub()
+    placement = PlacementService(store.database, github, ServerSettings(database_url="test"))
+    await placement.scan()
+    await _answer_placement(store, github, flow, "placement", '{"priority":"fix"}')
+    await placement.scan()
+    assert store.flows.get_flow(flow.id).priority == FlowPriority.FIX
+    _connect_cpu(store)
+    assert JobSchedulingService(store.database).assign_job("cpu", "early", "epoch") is None
+    await placement.scan()
+    followup, = [job for job in store.jobs.list_jobs(flow.id) if job.source_key == "placement_resources"]
+    return github, placement, flow, followup
+
+
+@pytest.mark.parametrize("restart", [None, "queued", "reserved"])
+async def test_late_resources_assess_frozen_input_without_reclassifying(store, queued_resource_followup, restart):
+    github, placement, flow, followup = queued_resource_followup
     claim = JobSchedulingService(store.database).assign_job
-    assert claim("cpu", "early", "epoch") is None
+    epoch = "epoch"
+    if restart:
+        # A controller can stop between claim and dispatch authorization.
+        if restart == "reserved":
+            assert claim("provider", "lost", epoch, execute=False, blocked_flows=frozenset()).id == followup.id
+        store.workers.recover_abandoned_assignments()
+        await placement.scan()
+        assert store.assignments.sweep_expired_assignments() == (0, 0)
+        assert store.jobs.get_job(followup.id).state == JobState.QUEUED
+        epoch = "reconnected"
+        connect(store, "provider", epoch=epoch)
+        store.workers.worker_ready("provider", epoch, StubStandaloneAsk().inference_capability())
+        _connect_cpu(store)
     await placement.scan()
+    assert await _answer_placement(
+        store, github, flow, "placement_resources",
+        '{"tier":"small","hard_constraints":{"gpu_backend":"cuda"},"evidence":["CUDA"]}', epoch,
+    ) == followup.id
     await placement.scan()
-    assert len(requests) == 2 and requests[0].request_id != requests[1].request_id
+    assert len(store.jobs.list_jobs(flow.id)) == 3
     assert claim("cpu", "wrong", "epoch") is None
     assert store.flows.get_flow(flow.id).priority == FlowPriority.FIX
     assert evaluate(store.assignments.scheduling_snapshot([flow.id]))[flow.id].summary.can_reassess
@@ -130,6 +170,53 @@ async def test_late_resources_assess_frozen_input_without_reclassifying(store, s
     provision(store, "gpu")
     store.workers.report_resources("gpu", "epoch", machine(12))
     assert claim("gpu", "ok", "epoch").flow_id == flow.id
+
+
+async def test_startup_does_not_lock_queued_resource_followup_during_cancel(store, queued_resource_followup):
+    # Cancellation owns the Flow and its published card before it can retire the queued Ask.
+    _, _, flow, followup = queued_resource_followup
+    with store.transaction() as cancelling:
+        cancelling.lock_workflow(flow.id)
+        cancelling.database.exec("SELECT 1 FROM console_flows WHERE flow_id=%s FOR UPDATE", (flow.id,))
+        with store.transaction() as startup:
+            startup.database.exec("SET LOCAL lock_timeout='500ms'")
+            startup.workers.recover_abandoned_assignments()
+        ControlService(database=cancelling.database).cancel(flow)
+    assert store.jobs.get_job(followup.id).state == JobState.FAILED
+
+
+async def test_queued_resource_followup_loses_provider(store, clock, queued_resource_followup):
+    # Repeated restarts during a single outage must not extend the recovery window.
+    _, placement, flow, followup = queued_resource_followup
+    sweep = store.assignments.sweep_expired_assignments
+    store.workers.recover_abandoned_assignments()
+    assert sweep() == (0, 0)
+    clock.now += store.database.recovery_grace - timedelta(seconds=1)
+    await placement.scan()
+    assert store.jobs.get_job(followup.id).state == JobState.QUEUED
+    store.workers.recover_abandoned_assignments()
+    clock.now += timedelta(seconds=1)
+    assert sweep() == (0, 1)
+    await placement.scan()
+    assert store.jobs.get_job(followup.id).state == JobState.FAILED
+    assert store.flows.get_flow(flow.id).priority == FlowPriority.FIX
+    assert not store.assignments.pending_assessments()
+
+
+async def test_queued_resource_followup_survives_separate_outages(store, clock, queued_resource_followup):
+    # A compatible provider can return without immediately claiming the waiting Ask.
+    _, placement, _, followup = queued_resource_followup
+    sweep = store.assignments.sweep_expired_assignments
+    store.workers.recover_abandoned_assignments()
+    sweep()
+    connect(store, "provider", epoch="back")
+    store.workers.worker_ready("provider", "back", StubStandaloneAsk().inference_capability())
+    clock.now += store.database.recovery_grace
+    assert sweep() == (0, 0)
+    store.workers.recover_abandoned_assignments()
+    await placement.scan()
+    assert sweep() == (0, 0)
+    assert store.jobs.get_job(followup.id).state == JobState.QUEUED
 
 
 def machine(vram, cores=8, os="linux"):

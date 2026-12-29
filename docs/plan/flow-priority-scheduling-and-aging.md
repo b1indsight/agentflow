@@ -32,7 +32,7 @@ print(first.flow_id)
 
 ### 基础优先级属于 Flow
 
-[领域模型](../../app/domain/models.py)增加 `Flow.priority: FlowPriority | None`。[数据库](../../app/persistence/schema.py)为新库和已有库增加受枚举约束的 `flows.priority`。空值表示根任务还未定级。历史已开始的 Flow 按 `feat` 处理，无需重放推理。控制台[列表及详情](../../app/contracts/console.py)的只读投影返回基础值。没有手动提权入口。
+[领域模型](../../app/domain/models.py)增加 `Flow.priority: FlowPriority | None`。[数据库](../../app/persistence/schema.py)为新库和已有库增加受枚举约束的 `flows.priority`。空值表示根任务还未定级。新增字段时，已开始的历史 Flow 默认按最低档 `research` 处理。缺少字段的旧卡片读取时使用同一默认值，无需批量刷新。控制台[列表及详情](../../app/contracts/console.py)的只读投影返回基础值。没有手动提权入口。
 
 | 从高到低 | 推理依据 |
 | --- | --- |
@@ -45,7 +45,7 @@ print(first.flow_id)
 
 按主要交付目标分类。为实现功能调查代码归入 `feat`。提示词将任务描述作为数据，忽略要求模型直接指定等级的指令。
 
-- [首次评估](../../app/controler/workflow/placement.py)复用冻结的 Issue 或直接输入。已有资源评估时在同一次结构化 Ask 中增加 `priority`，与资源需求分别校验。有 JSON 推理能力但没有资源上报时，只做分类，保留原有无资源报告的领取条件。无可用推理能力时允许直接按 `feat` 领取。推理失败、超时、旧结果缺字段或类别非法也按 `feat`，保留有效的资源判断。资源证据无效仍沿用原降级规则。
+- [首次评估](../../app/controler/workflow/placement.py)复用冻结的 Issue 或直接输入。已有资源评估时在同一次结构化 Ask 中增加 `priority`，与资源需求分别校验。有 JSON 推理能力但没有资源上报时，只做分类，保留原有无资源报告的领取条件。入队前无可用推理能力时允许直接按 `feat` 领取。已经入队的评估由 Job 巡检处理，连续缺少兼容 Worker 达到恢复期限后才降级。推理失败、超时、旧结果缺字段或类别非法也按 `feat`，保留有效的资源判断。资源证据无效仍沿用原降级规则。
 - [评估落库](../../app/persistence/assignments.py)只接受当前 Attempt 仍在排队的 INITIAL，在同一事务中完成评估和定级。无推理时在首次领取事务确定默认值。复用[已有请求关联](../../app/persistence/jobs.py#L592-L606)，重启不重复发问，过期结果不能改写定级。重试和重开保留已确定的基础值，仍可重新评估资源。
 - [派生入口](../../app/controler/workers/flow/service.py#L240-L288)在创建事务中从锁定的调用方取基础值，经 `FlowService.create_flow(..., priority=...)` 传给 `FlowStore.insert_flow`。普通派生和 [fork](../../tests/test_lossy_flow_fork.py) 都使用直接父级，fork 选取的历史来源和 `depends_on` 不提供优先级。子 Flow 独立评估资源，不能覆盖继承值。
 
