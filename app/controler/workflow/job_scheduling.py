@@ -10,10 +10,10 @@ from app.domain.job_policy import (
     resolve_inference_backend,
 )
 from app.domain.models import Flow, Job, WorkerRecord
-from app.domain.scheduling.policy import evaluate, select_slot
+from app.domain.scheduling.policy import allocate, evaluate, select_slot
 from app.persistence.assignments import AssignmentStore, WorkspaceCandidate
 from app.persistence.database import Database, required
-from app.persistence.flows import AttemptStore
+from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.jobs import JobStore
 
 
@@ -46,28 +46,34 @@ class JobSchedulingService:
             tx.lock_workers()
             assignments = AssignmentStore(tx)
             now = tx.now()
+            # Worker and competitor locks fence the entire allocation. Only now
+            # project it onto this connection's concrete directories and Ask slot.
+            queue = assignments.first_bindings(now) if execute else []
+            allocation = allocate(queue, assignments.scheduling_snapshot([f.flow_id for f in queue]))
+            award = allocation.first.get(worker_id)
+            first_job = award.job_id if award else None
             candidates, workers = assignments.candidates(
                 worker_id, connection_epoch, now, execute=execute, allow_default=blocked_flows is not None,
+                first_job=first_job,
             )
-            unbound = {c.flow_id for c in candidates if c.workspace is not None and c.bound_flow is None
-                       and c.flow_id is not None}
-            eligible = {
-                flow_id for flow_id, status in evaluate(assignments.scheduling_snapshot(list(unbound))).items()
-                if status.permits(worker_id)
-            } if unbound else set()
             for candidate in candidates:
-                if (candidate.workspace is not None and candidate.bound_flow is None
-                        and candidate.flow_id not in eligible):
-                    continue
                 locked = assignments.lock_candidate(worker_id, connection_epoch, now, candidate)
                 if locked is None:
                     continue
                 flow, job, row = locked
+                if row is not None and row.bound_flow is None and job.id != first_job:
+                    status = evaluate(assignments.scheduling_snapshot([row.flow_id])).get(row.flow_id)
+                    if status is None or status.job_id != job.id or not status.permits(worker_id):
+                        continue
                 selected = self._place(
                     tx, job, flow, row, workers, worker_id, connection_epoch, token, blocked_flows or frozenset(),
                 )
                 if selected is None:
                     continue
+                if award and job.id == award.job_id:
+                    FlowStore(tx).record_first_binding(
+                        job.required_flow_id, award.priority, allocation.missed.get(worker_id, []),
+                    )
                 return assignments.claim_job(
                     selected.job, worker_id, token, connection_epoch, selected.workspace, selected.generation, flow=flow,
                 )
@@ -85,10 +91,6 @@ class JobSchedulingService:
         if row is not None:
             assert flow is not None
             assignments = AssignmentStore(tx)
-            if row.bound_flow is None:
-                status = evaluate(assignments.scheduling_snapshot([flow.id])).get(flow.id)
-                if status is None or status.job_id != job.id or not status.permits(worker_id):
-                    return None
             if not assignments.bind_workspace(flow, row, worker_id, tx.now()):
                 return None
             return Placement(job, row.workspace, row.generation)

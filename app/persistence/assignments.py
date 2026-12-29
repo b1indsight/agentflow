@@ -13,6 +13,7 @@ from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
 from app.contracts.protocol.execution import (
+    AskTask,
     CodingResult,
     Failed,
     Succeeded,
@@ -23,12 +24,13 @@ from app.contracts.protocol.execution import (
     terminal_digest,
 )
 from app.contracts.receipts import ResultInbox
-from app.domain.ask import AskFailure
+from app.domain.ask import AskFailure, InferenceCapability, StandaloneAskInput
 from app.domain.attempts import SUPERSEDING_DELIVERY_STATES
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
     CodingBackend,
     Flow,
+    FlowPriority,
     Job,
     JobKind,
     JobState,
@@ -39,6 +41,7 @@ from app.domain.recovery_policy import (
     decide_preparation_retry,
 )
 from app.domain.scheduling.models import (
+    FirstBinding,
     Placement,
     SchedulingSnapshot,
     WorkerCapacity,
@@ -118,15 +121,24 @@ _EXECUTION_USED = """(
       AND active.current_job_id IS NOT NULL
 )"""
 
-# Fleets without resource reports or a JSON-capable provider can claim immediately.
-_NEEDS_ASSESSMENT = """
-j.kind='initial' AND j.payload->'placement'->'demand' IS NULL AND (j.payload->'placement' IS NOT NULL OR (
-    EXISTS (SELECT FROM workers WHERE repository IS NULL AND execute
-            AND resources IS NOT NULL AND status IN ('online','busy'))
-    AND EXISTS (SELECT FROM workers WHERE repository IS NULL AND NOT draining
-            AND status IN ('online','busy') AND inference->'formats' ? 'json')
-))
+_INFERENCE_SLOTS = (
+    " FROM workers WHERE repository IS NULL AND status IN ('online','busy') AND NOT draining"
+    " AND inventory_epoch=connection_epoch AND inference IS NOT NULL"
+)
+_RESOURCE_REPORTS = """EXISTS (SELECT FROM workers WHERE repository IS NULL AND execute
+    AND resources IS NOT NULL AND status IN ('online','busy'))"""
+_INFERENCE = """EXISTS (SELECT FROM workers WHERE repository IS NULL AND NOT draining
+    AND status IN ('online','busy') AND inference->'formats' ? 'json')"""
+# Once input is frozen an outstanding Ask remains a barrier even on disconnect.
+_NEEDS_ASSESSMENT = f"""
+j.kind='initial' AND j.payload->'placement'->'demand' IS NULL AND (
+    (j.payload->'placement' IS NOT NULL AND (f.priority IS NULL OR
+        NOT COALESCE((j.payload->'placement'->>'classification_only')::boolean,FALSE)))
+    OR ({_INFERENCE} AND ({_RESOURCE_REPORTS} OR
+        (f.priority IS NULL AND NOT EXISTS (SELECT FROM flow_executions x WHERE x.flow_id=f.id))))
+)
 """
+
 
 _CODING_SQL = (
     "SELECT j.id,j.flow_id,slot.workspace,slot.generation,bound.flow_id AS bound_flow"
@@ -224,11 +236,21 @@ class WorkspaceCandidate:
 
 
 @dataclass(frozen=True)
+class PendingAssessment:
+    """Input and scheduling facts read together for one assessment scan."""
+
+    initial: Job
+    priority: FlowPriority | None
+    previously_bound: bool
+    task_content: str | None
+    resource_reports: bool
+
+
+@dataclass(frozen=True)
 class JobCandidate:
     id: int
     flow_id: int | None
     workspace: str | None
-    bound_flow: int | None
 
 
 class AssignmentStore(Repository):
@@ -282,38 +304,82 @@ class AssignmentStore(Repository):
             (self._db.now(), flow.id, flow.required_attempt_id), model=Job,
         )
 
-    def freeze_assessment(self, initial: Job, content: str) -> bool:
-        return self._db.exec(
-            "UPDATE jobs SET payload=COALESCE(payload,'{}'::jsonb) || %s,"
-            " prepare_failures=0,prepare_first_failed_at=NULL,"
-            " prepare_next_at=NULL,prepare_last_error=NULL,last_error=NULL"
-            " WHERE id=%s AND prepare_failures=%s AND state='queued' AND kind='initial'"
-            " AND payload->'placement' IS NULL AND " + _ASSIGNMENT_FLOW,
-            (Jsonb({"placement": {"content": content}}), initial.id, initial.prepare_failures),
-        ) == 1
-
-    def finish_assessment(self, job_id: int, demand: SchedulingDemand, *, degraded: bool) -> None:
-        with self._db.transaction() as tx:
-            changed = tx.exec(
-                "UPDATE jobs SET payload=jsonb_set(payload,'{placement}',(payload->'placement') || %s)"
-                " WHERE id=%s AND state='queued' AND kind='initial' AND payload->'placement'->'demand' IS NULL"
-                " AND payload->'placement'->>'content' IS NOT NULL AND " + _ASSIGNMENT_FLOW,
-                (Jsonb({"demand": demand.model_dump(), "degraded": degraded}), job_id),
+    def freeze_assessment(self, initial: Job, content: str, *, classification_only: bool = False) -> bool:
+        """Lock the Flow before freezing so a first-binding poll cannot rank stale input."""
+        placement = {"content": content, "classification_only": classification_only}
+        return self._db.exec("""
+            WITH owner AS (
+                SELECT id,current_attempt_id FROM flows WHERE id=%s AND state<>'archived' FOR NO KEY UPDATE
             )
-            if changed:
-                # INITIAL is already queued, so the normal enqueue trigger will not fire.
-                tx.exec("SELECT pg_notify('dispatch_' || md5(current_schema()), '')")
+            UPDATE jobs j SET payload=COALESCE(payload,'{}'::jsonb) || %s,
+                prepare_failures=0,prepare_first_failed_at=NULL,
+                prepare_next_at=NULL,prepare_last_error=NULL,last_error=NULL
+            FROM owner WHERE j.flow_id=owner.id AND j.attempt_id=owner.current_attempt_id
+              AND j.id=%s AND prepare_failures=%s AND j.state='queued' AND j.kind='initial'
+              AND payload->'placement' IS NULL
+        """, (initial.required_flow_id, Jsonb({"placement": placement}), initial.id, initial.prepare_failures)) == 1
 
-    def pending_assessments(self) -> list[Job]:
-        return self._db.all(f"""
-            SELECT j.* FROM jobs j
-            JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id
+    def finish_assessment(
+        self, job_id: int, demand: SchedulingDemand | None, *, degraded: bool, priority: FlowPriority | None = None,
+    ) -> None:
+        """Publish validated fields together, ignoring superseded or already claimed INITIALs."""
+        with self._db.transaction() as tx:
+            owner = tx.scalar("SELECT flow_id FROM jobs WHERE id=%s", (job_id,))
+            if owner is None or (flow := tx.lock_workflow(owner)) is None:
+                return
+            initial = tx.lock_job(job_id)
+            if (initial is None or initial.kind is not JobKind.INITIAL or initial.state is not JobState.QUEUED
+                    or initial.placement_content is None or not AssignmentStore(tx)._accepts_assignment(initial, flow)
+                    or tx.exists("SELECT FROM flow_executions WHERE flow_id=%s AND released_at IS NULL", (flow.id,))):
+                return
+            if demand is not None:
+                tx.exec(
+                    "UPDATE jobs SET payload=jsonb_set(payload,'{placement}',(payload->'placement') || %s)"
+                    " WHERE id=%s AND payload->'placement'->'demand' IS NULL",
+                    (Jsonb({"demand": demand.model_dump(), "degraded": degraded}), job_id),
+                )
+            if priority is not None and flow.priority is None:
+                FlowStore(tx).classify(flow.id, priority)
+            # INITIAL is already queued, so the normal enqueue trigger will not fire.
+            tx.exec("SELECT pg_notify('dispatch_' || md5(current_schema()), '')")
+
+    def pending_assessments(self) -> list[PendingAssessment]:
+        rows = self._db.all(f"""
+            SELECT j.*,f.priority,b.flow_id IS NOT NULL AS previously_bound,
+                   CASE WHEN j.payload->'placement' IS NULL THEN f.task_content END AS task_content,
+                   {_RESOURCE_REPORTS} AS resource_reports
+            FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id
+            LEFT JOIN flow_executions b ON b.flow_id=f.id
             WHERE j.kind='initial' AND j.state='queued' AND {_PENDING_JOB}
-              AND NOT EXISTS (SELECT FROM flow_executions b WHERE b.flow_id=f.id AND b.released_at IS NULL)
+              AND (b.flow_id IS NULL OR b.released_at IS NOT NULL)
               AND NOT EXISTS (SELECT FROM jobs call WHERE call.source_job_id=j.id
-                              AND call.source_key='placement' AND call.state IN ('queued','running'))
+                              AND call.budget IS NOT NULL AND call.state IN ('queued','running'))
               AND {_NEEDS_ASSESSMENT} AND ({_JOB_WAIT}) IS NULL ORDER BY j.id
-        """, (self._db.now(),), model=Job)
+        """, (self._db.now(),))
+        return [
+            PendingAssessment(
+                Job.model_validate(r), FlowPriority(r["priority"]) if r["priority"] else None,
+                r["previously_bound"], r["task_content"], r["resource_reports"],
+            )
+            for r in rows
+        ]
+
+    def first_bindings(self, now: datetime) -> list[FirstBinding]:
+        """Lock competitors across all repositories before reading capacity or locking Jobs."""
+        rows = self._db.all(f"""
+            SELECT f.id,f.repo,f.priority,f.scheduling_misses
+            FROM flows f JOIN jobs j ON j.flow_id=f.id JOIN attempts a ON a.id=j.attempt_id
+            WHERE j.kind='initial' AND j.state='queued' AND {_PENDING_JOB}
+              AND NOT EXISTS (SELECT FROM flow_executions x WHERE x.flow_id=f.id)
+              AND ({_JOB_WAIT}) IS NULL AND NOT ({_NEEDS_ASSESSMENT})
+            ORDER BY j.created_at,j.id FOR NO KEY UPDATE OF f SKIP LOCKED
+        """, (now,))
+        # Multiple queued jobs must never reserve multiple slots for one Flow.
+        return list(dict.fromkeys(
+            FirstBinding(
+                r["id"], r["repo"], FlowPriority.for_first_binding(r["priority"]), r["scheduling_misses"],
+            ) for r in rows
+        ))
 
     def scheduling_snapshot(self, flow_ids: list[int]) -> SchedulingSnapshot:
         """Decode one SQL snapshot without ranking workers or taking dispatch locks."""
@@ -387,22 +453,22 @@ class AssignmentStore(Repository):
         )}
 
     def candidates(
-        self, worker_id: str, epoch: str, now: datetime, *, execute: bool, allow_default: bool,
+        self, worker_id: str, epoch: str, now: datetime, *, execute: bool, allow_default: bool, first_job: int | None,
     ) -> tuple[list[JobCandidate], list[WorkerRecord]]:
         """One ordered queue across eligible resources. Recheck ownership under locks before binding."""
         workers = self._db.all(
-            "SELECT * FROM workers WHERE repository IS NULL AND status IN ('online','busy') AND NOT draining"
-            " AND inventory_epoch=connection_epoch AND inference IS NOT NULL AND current_job_id IS NULL"
+            "SELECT *" + _INFERENCE_SLOTS + " AND current_job_id IS NULL"
             " ORDER BY last_assigned_at NULLS FIRST,worker_id", model=WorkerRecord,
         ) if allow_default else []
         available = any(w.worker_id == worker_id and w.connection_epoch == epoch for w in workers)
         rows = self._db.all(
-            "SELECT q.id,q.flow_id,q.workspace,q.bound_flow FROM ("
-            " SELECT id,flow_id,workspace,bound_flow FROM (" + _CODING_SQL + ") slots WHERE %s"
-            " UNION ALL SELECT id,flow_id,NULL,NULL FROM jobs WHERE %s AND state='queued'"
+            "SELECT q.id,q.flow_id,q.workspace FROM ("
+            " SELECT id,flow_id,workspace FROM (" + _CODING_SQL + ") slots WHERE %s"
+            " AND (id=%s OR EXISTS (SELECT FROM flow_executions x WHERE x.flow_id=slots.flow_id))"
+            " UNION ALL SELECT id,flow_id,NULL FROM jobs WHERE %s AND state='queued'"
             f" AND budget IS NOT NULL AND {WRITABLE_JOB_SQL}"
             ") q JOIN jobs j ON j.id=q.id ORDER BY j.created_at,q.id,q.workspace",
-            (worker_id, epoch, now, execute, available), row_factory=class_row(JobCandidate),
+            (worker_id, epoch, now, execute, first_job, available), row_factory=class_row(JobCandidate),
         )
         return rows, workers
 
@@ -954,10 +1020,23 @@ class AssignmentStore(Repository):
             )
             resumed: set[int] = set()
             blocked: set[int] = set()
+            providers: list[InferenceCapability] | None = None
             for row in candidates:
                 job = Job.model_validate(row)
                 flow = flows.get(job.flow_id) if job.flow_id is not None else None
-                state = jobs.recover_locked(job, flow, now=now, has_pending_stop=row["has_pending_stop"])
+                available = None
+                if job.state is JobState.QUEUED and job.budget is not None and job.source_job_id is not None:
+                    if providers is None:
+                        providers = [
+                            InferenceCapability.model_validate(w["inference"])
+                            for w in tx.all("SELECT inference" + _INFERENCE_SLOTS)
+                        ]
+                    request = AskTask.from_job(job).input
+                    assert isinstance(request, StandaloneAskInput)
+                    available = any(provider.supports(request) for provider in providers)
+                state = jobs.recover_locked(
+                    job, flow, now=now, has_pending_stop=row["has_pending_stop"], provider_available=available,
+                )
                 if state is JobState.QUEUED and job.state is JobState.RUNNING:
                     requeued += 1
                     if job.uses_workspace:

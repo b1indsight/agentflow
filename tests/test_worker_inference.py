@@ -24,7 +24,7 @@ from app.controler.workflow.ask import AskJobs, JobPending
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.preparation import ExecutionInputs
 from app.domain import ask
-from app.domain.models import CodingExecutionResult, JobKind, JobState
+from app.domain.models import CodingExecutionResult, FlowPriority, JobKind, JobState
 from app.github import Batch, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
 from app.persistence.console import ConsoleStore
@@ -623,6 +623,7 @@ async def test_completed_standalone_ask_heartbeat_skips_renewal_but_dispatches_p
         await outgoing.put(wire.worker_message(wire.started_item(first.id, first_call.arguments.assignment_token), answer(first_call), epoch=epoch).model_dump_json())
         await settled(store, first, JobState.DONE)
 
+        store.flows.classify(flow.id, FlowPriority.FEAT)
         coding = enqueue_job(store, flow.id, JobKind.INITIAL)
         server.gateway.wake_all()
         call = await next_call(ExecuteRequest)

@@ -32,7 +32,9 @@ class AskJobs:
     """
 
     def __init__(self, database: Database, *,
-                 flow_id: int | None = None, batch_id: int | None = None, initial_id: int | None = None) -> None:
+                 flow_id: int | None = None, batch_id: int | None = None,
+                 initial_id: int | None = None, placement_key: str = "placement") -> None:
+        self.placement_key = placement_key
         self.jobs = JobStore(database)
         self.flow_id, self.batch_id = flow_id, batch_id
         self.initial_id = initial_id
@@ -40,11 +42,14 @@ class AskJobs:
     async def ask(self, task: StandaloneAskInput, *, wait: bool = False) -> StandaloneAskOutput:
         job = await database_work(
             self.jobs.enqueue_ask, AskTask(input=task), flow_id=self.flow_id, batch_id=self.batch_id, initial_id=self.initial_id,
-            validation="review" if self.batch_id is not None else "text",
+            placement_key=self.placement_key, validation="review" if self.batch_id is not None else "text",
         )
         try:
             job = await self.resolve(job, wait=wait)
         except psycopg.Error as exc:
+            if self.initial_id is not None:
+                # A failed database read must replay the same assessment on the next scan.
+                raise
             raise AskError(AskFailure(code="connection_closed")) from exc
         state = job.budget
         assert state is not None
@@ -52,9 +57,8 @@ class AskJobs:
             summary = state.summary
             if summary is None:
                 raise AskError(AskFailure(code="cancelled"))
-            raise AskError(
-                AskFailure(code=summary.last_failure_code), backend=summary.backend, settled=True,
-            )
+            failure = state.failures[-1] if state.failures else AskFailure(code=summary.last_failure_code)
+            raise AskError(failure, backend=summary.backend, settled=True, finished_at=summary.finished_at)
         result = self.jobs.read_answer(job)
         assert isinstance(result, StandaloneAskOutput)
         return result
