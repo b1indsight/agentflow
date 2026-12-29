@@ -335,6 +335,22 @@ class StubExecutor:
             raise
 
 
+# Scripted CLI processes share the handshake but control their own turn timing and output.
+CODEX_HANDSHAKE = """
+def read(method):
+    msg = json.loads(input())
+    assert msg["method"] == method
+    return msg["params"]
+
+def send(**msg):
+    print(json.dumps(msg), flush=True)
+
+read("initialize")
+send(id=1, result={})
+read("initialized")
+"""
+
+
 def python_cli(monkeypatch, binary, script):
     """Run a scripted CLI through the current interpreter with real pipes and process groups."""
     spawn = asyncio.create_subprocess_exec

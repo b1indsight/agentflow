@@ -19,7 +19,7 @@ from app.worker.workspace.credentials import (
 )
 from app.worker.workspace.vcs import VcsVerificationError
 from tests.async_helpers import managed_tasks, wait_signal
-from tests.fakes import FakeProcess
+from tests.fakes import CODEX_HANDSHAKE, FakeProcess
 from tests.test_conversation_history import SESSION
 
 
@@ -83,13 +83,7 @@ sys.exit(7)
     gh.chmod(0o700)
     codex = binaries / "codex"
     codex.write_text(f"#!{sys.executable}\n" + f'''import json, os, pathlib, subprocess, sys
-def read(method):
-    msg = json.loads(input())
-    assert msg['method'] == method
-def send(**msg):
-    print(json.dumps(msg), flush=True)
-read('initialize'); send(id=1, result={{}})
-read('initialized')
+{CODEX_HANDSHAKE}
 read('thread/resume' if {resume!r} else 'thread/start')
 send(id=2, result={{'thread': {{'id': {SESSION!r}}}}})
 read('turn/start'); send(id=3, result={{'turn': {{'id': 't'}}}})

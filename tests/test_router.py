@@ -100,27 +100,25 @@ async def test_unlabel_and_stop_comment_cancel_active_flow(
 
 
 @pytest.mark.parametrize(("sender", "author"), [("mallory", "mallory"), ("alice", "mallory"), ("mallory", "alice")])
-def test_unauthorized_stop_cannot_cancel_dependency_chain(router, store, sender, author):
+def test_unauthorized_stop_cannot_cancel_dependency_chain(router, store, sender, author, issue_flow):
     # A public Issue comment can otherwise retire even tasks without an Issue.
-    root = store.flows.create_flow("owner/repo", 7, 42)
     child = FlowService(store.database).create_flow(
-        root.repo, None, 42, task_content="wait", depends_on=[root.id],
+        issue_flow.repo, None, 42, task_content="wait", depends_on=[issue_flow.id],
     )
     payload = issue_event(action="created", sender=sender)
     payload["comment"] = {"id": 77, "body": "/flow stop", "user": {"login": author}}
     router.dispatch(normalize_webhook("issue_comment", "unauthorized-stop", payload))
     assert store.webhooks.event_seen("unauthorized-stop")
-    assert store.flows.get_flow(root.id) == root
+    assert store.flows.get_flow(issue_flow.id) == issue_flow
     assert store.flows.get_flow(child.id) == child
 
 
 @pytest.mark.parametrize("body", ["/fl\u200bow stop", "/flow<!-- hidden -->stop"])
-def test_cleaning_an_authorized_comment_cannot_create_a_command(router, store, body):
-    root = store.flows.create_flow("owner/repo", 7, 42)
+def test_cleaning_an_authorized_comment_cannot_create_a_command(router, store, body, issue_flow):
     payload = issue_event(action="created", sender="alice")
     payload["comment"] = {"id": 77, "body": body, "user": {"login": "alice"}}
     router.dispatch(normalize_webhook("issue_comment", "hidden-stop", payload))
-    assert store.flows.get_flow(root.id) == root
+    assert store.flows.get_flow(issue_flow.id) == issue_flow
 
 
 def test_late_pr_events_cannot_reach_history_or_replacement(router, store, service):

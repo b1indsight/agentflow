@@ -147,6 +147,19 @@ def test_legacy_inventory_conflicts_prevent_publication(tmp_path: Path, conflict
     assert not (tmp_path / "worker.sqlite3").exists()
 
 
+def assert_receipt_upgrade(tmp_path, state, assignment, receipt, digest, acknowledged):
+    if not acknowledged:
+        with pytest.raises(ExecutionStateError, match="invalid worker journal"):
+            ExecutionState.scan(tmp_path)
+        return
+    assert ExecutionState.scan(tmp_path) == [3]
+    record = state.load()
+    assert record.terminal is None and record.acknowledged_terminal == receipt and record.result_digest == digest
+    with pytest.raises(ExecutionStateError, match="settled assignment"):
+        state.record_received(assignment)
+    assert state.record_received(assignment_args(job_id=6)).job_id == 6
+
+
 @pytest.mark.parametrize("kind", ["coding", "revision"])
 @pytest.mark.parametrize("acknowledged", [True, False])
 def test_upgrade_only_retires_acknowledged_v42_receipts(tmp_path, kind, acknowledged):
@@ -166,16 +179,7 @@ def test_upgrade_only_retires_acknowledged_v42_receipts(tmp_path, kind, acknowle
         db.execute("PRAGMA user_version=3")
         db.execute("UPDATE executions SET state='succeeded',terminal=?,result_digest=?,acknowledged=?",
                    (json.dumps(receipt), digest, acknowledged))
-    if not acknowledged:
-        with pytest.raises(ExecutionStateError, match="invalid worker journal"):
-            ExecutionState.scan(tmp_path)
-        return
-    assert ExecutionState.scan(tmp_path) == [3]
-    record = state.load()
-    assert record.terminal is None and record.acknowledged_terminal == receipt and record.result_digest == digest
-    with pytest.raises(ExecutionStateError, match="settled assignment"):
-        state.record_received(assignment)
-    assert state.record_received(assignment_args(job_id=6)).job_id == 6
+    assert_receipt_upgrade(tmp_path, state, assignment, receipt, digest, acknowledged)
 
 
 @pytest.mark.parametrize("acknowledged", [True, False])
@@ -199,16 +203,7 @@ def test_worker_startup_with_pre_v70_ask_receipt(tmp_path, acknowledged, version
         db.execute("UPDATE executions SET state='succeeded',terminal=?,result_digest=?,acknowledged=?",
                    (json.dumps(receipt), digest, acknowledged))
 
-    if not acknowledged:
-        with pytest.raises(ExecutionStateError, match="invalid worker journal"):
-            ExecutionState.scan(tmp_path)
-        return
-    assert ExecutionState.scan(tmp_path) == [3]
-    record = state.load()
-    assert record.terminal is None and record.acknowledged_terminal == receipt and record.result_digest == digest
-    with pytest.raises(ExecutionStateError, match="settled assignment"):
-        state.record_received(assignment)
-    assert state.record_received(assignment_args(job_id=6)).job_id == 6
+    assert_receipt_upgrade(tmp_path, state, assignment, receipt, digest, acknowledged)
 
 
 def test_import_repository_before_slot_selection(tmp_path: Path) -> None:

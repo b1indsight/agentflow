@@ -386,11 +386,10 @@ def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_th
     assert store.flows.get_active_flow(flow.repo, flow.issue_number) is None
 
 
-def test_late_description_cannot_regress_current_title_after_unchanged_newer_observation(store, activity):
-    flow = store.flows.create_flow("owner/repo", 7, 42)
-    item = activity_record(flow, "description:7", "issue.description", "description", "owner", title="A")
-    activity.append(flow.id, item)
-    activity.append(flow.id, later(item, 3))
-    activity.append(flow.id, later(item, 2, title="B"))
-    assert ConsoleStore(store._db).detail(flow.id).title == "A"
-    assert activity.versions(flow.id, item.key).total == 3
+def test_late_description_cannot_regress_current_title_after_unchanged_newer_observation(store, activity, issue_flow):
+    item = activity_record(issue_flow, "description:7", "issue.description", "description", "owner", title="A")
+    activity.append(issue_flow.id, item)
+    activity.append(issue_flow.id, later(item, 3))
+    activity.append(issue_flow.id, later(item, 2, title="B"))
+    assert ConsoleStore(store._db).detail(issue_flow.id).title == "A"
+    assert activity.versions(issue_flow.id, item.key).total == 3

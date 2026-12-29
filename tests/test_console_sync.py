@@ -483,10 +483,9 @@ async def test_legacy_availability_limitations_force_a_fresh_scan_and_clear(
 
 
 async def test_shutdown_during_failed_batch_waits_for_real_database_threads(
-    store: Store, monkeypatch: pytest.MonkeyPatch
+    store: Store, monkeypatch: pytest.MonkeyPatch, issue_flow
 ) -> None:
     # Failure starts cancellation cleanup; shutdown must not cancel that drain again.
-    store.flows.create_flow("owner/repo", 7, 42)
     sync = ConsoleSynchronizer(Mock(), Mock(), database=store._db)
     claim = sync.store.claim()
     assert claim is not None
@@ -557,9 +556,8 @@ async def test_shutdown_during_failed_batch_waits_for_real_database_threads(
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_batch_drains_siblings_before_retry_or_shutdown(store, monkeypatch, cancel):
+async def test_batch_drains_siblings_before_retry_or_shutdown(store, monkeypatch, cancel, issue_flow):
     # A failed page or shutdown must not leave siblings holding DB capacity.
-    store.flows.create_flow("owner/repo", 7, 42)
     sync = ConsoleSynchronizer(Mock(), Mock(), database=store._db)
     claim = sync.store.claim()
     assert claim is not None

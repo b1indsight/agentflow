@@ -3,6 +3,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from threading import Barrier
 from uuid import uuid4
 
@@ -579,17 +580,12 @@ def test_result_inbox_deduplicates_and_rejects_conflicting_payloads(store: Store
         result=execution_rpc.WorkspaceInitResult(),
     )
 
+    record = partial(store.assignments.record_assignment_result, job.id, "worker-1", "token-1")
     # A coding receipt cannot complete the workspace job or enqueue its successor.
     wrong = terminal.model_copy(update={"result": execution_rpc.InitialTaskResult(session_id=None, last_message="", exit_code=0)})
-    assert store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-1", wrong) == "rejected"
-    assert (
-        store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-1", terminal)
-        == "pending"
-    )
-    assert (
-        store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-1", terminal)
-        == "pending"
-    )
+    assert record("epoch-1", wrong) == "rejected"
+    assert record("epoch-1", terminal) == "pending"
+    assert record("epoch-1", terminal) == "pending"
     persisted = store.jobs.get_job(job.id)
     assert persisted is not None
     assert persisted.result_payload == ResultInbox(source="worker", terminal=terminal).model_dump(
@@ -597,35 +593,14 @@ def test_result_inbox_deduplicates_and_rejects_conflicting_payloads(store: Store
     )
     assert persisted.result_digest == execution_rpc.terminal_digest(terminal)
     conflict = execution_rpc.Failed(job_id=job.id, assignment_token="token-1", error="different outcome")
-    assert (
-        store.assignments.record_assignment_result(
-            job.id,
-            "worker-1",
-            "token-1",
-            "epoch-1",
-            conflict,
-        )
-        == "conflict"
-    )
+    assert record("epoch-1", conflict) == "conflict"
     with pytest.raises(ValueError, match="assignment"):
-        store.assignments.record_assignment_result(
-            job.id,
-            "worker-1",
-            "token-1",
-            "epoch-1",
-            terminal.model_copy(update={"job_id": job.id + 1}),
-        )
+        record("epoch-1", terminal.model_copy(update={"job_id": job.id + 1}))
     assert [pending.id for pending in store.jobs.list_unapplied_results()] == [job.id]
     assert store.jobs.complete_persisted_result(job.id, JobState.DONE)
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-2")
-    assert (
-        store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-1", terminal)
-        == "rejected"
-    )
-    assert (
-        store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-2", terminal)
-        == "applied"
-    )
+    assert record("epoch-1", terminal) == "rejected"
+    assert record("epoch-2", terminal) == "applied"
 
 
 def test_startup_preserves_assignments_for_lease_recovery(store: Store, service) -> None:

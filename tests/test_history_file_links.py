@@ -11,7 +11,6 @@ from unittest.mock import AsyncMock, Mock
 from urllib.parse import quote
 
 import pytest
-from pydantic import SecretStr
 
 from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
@@ -20,12 +19,10 @@ from app.contracts.turn_content import render_turn_message
 from app.domain.models import WorkspaceBinding
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
-from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
 from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.codex.history import CodexHistory, CodexRollouts
 from app.worker.agents.history_links import MAX_LINKED_PAGE_BYTES
 from app.worker.agents.history_store import HistoryRecovery, HistoryStore
-from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import transaction
 from tests.flow_fixtures import PNG_IMAGE
@@ -36,12 +33,14 @@ from tests.test_conversation_history import (
     message,
     response_item,
     rollout,
+    stub_amp_export,
 )
 from tests.test_file_links import connected_files
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_worker_workspaces import acquire, managed_seed
 from tests.test_workspace_dispatch import wait_until
+from tests.worker_fixtures import worker_settings
 from tests.worker_storage import legacy_executions
 
 LINK = "/api/files/" + "a" * 32
@@ -50,11 +49,7 @@ LINK = "/api/files/" + "a" * 32
 @pytest.fixture
 def worker(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
-    return WorkerRuntime(WorkerSettings(
-        worker_id="worker-1", worker_token=SecretStr("worker-secret"),
-        serve_ws_url="wss://unused", worker_root=tmp_path / "worker",
-        trusted_host_execution=False,
-    ))
+    return WorkerRuntime(worker_settings(tmp_path / "worker", trusted_host_execution=False))
 
 
 @pytest.mark.parametrize("kind,signature", [
@@ -304,16 +299,12 @@ async def test_amp_repeat_and_next_page_keep_native_cursor_and_cache(worker, mon
     # Browsing old Amp sessions must work on a Codex worker with no current assignment.
     assert worker.executions == {}
     first_text = "[报告](/tmp/report%23draft.md)"
-    payload = {"id": AMP_SESSION, "messages": [
+
+    stub_amp_export(monkeypatch, [
         {"protocolMessageID": "one", "role": "assistant", "content": [{"type": "text", "text": first_text}]},
         {"protocolMessageID": "two", "role": "user", "content": [{"type": "text", "text": "second"}]},
-    ]}
+    ])
 
-    async def export(*args, **kwargs):
-        kwargs["stream_stdout"](json.dumps(payload).encode())
-        return AmpProcessResult(stdout=b"", stderr=b"", exit_code=0)
-
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
     monkeypatch.setattr(worker, "register_file", AsyncMock(return_value=LINK))
     query = HistoryQuery(session_id=AMP_SESSION, limit=1)
     readonly = query.model_copy(update={"read_only": True})
@@ -341,19 +332,15 @@ async def test_private_amp_images_register_without_downloading_or_trusting_sourc
     sentinel.write_text("not an image")
     full = url + "#amp-media-source=" + quote(sentinel.as_uri(), safe="")
     text = f'![截图](<{full}> "标题")\n\n[图片][ref]\n\n[ref]: <{url}>\n\n`![代码]({full})`'
-    payload = {"id": AMP_SESSION, "messages": [
-        {"protocolMessageID": "one", "role": "assistant", "content": [{"type": "text", "text": text}]},
-    ]}
 
-    async def export(*args, **kwargs):
-        kwargs["stream_stdout"](json.dumps(payload).encode())
-        return AmpProcessResult(stdout=b"", stderr=b"", exit_code=0)
+    stub_amp_export(monkeypatch, [
+        {"protocolMessageID": "one", "role": "assistant", "content": [{"type": "text", "text": text}]},
+    ])
 
     async def register(source, backend):
         assert source == url and backend == "amp"
         return LINK
 
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
     monkeypatch.setattr(worker, "register_file", register)
     if history_backend == "codex":
         await import_attempt(worker, rollout(tmp_path / "codex", [message("assistant", text)]))

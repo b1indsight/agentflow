@@ -14,7 +14,7 @@ from app.domain.models import JobState
 from app.worker.agents.codex import CodexAgent
 from app.worker.runtime import WorkerRuntime
 from tests.async_helpers import managed_tasks
-from tests.fakes import queue_pair
+from tests.fakes import CODEX_HANDSHAKE, queue_pair
 from tests.flow_fixtures import publish_history_page
 from tests.test_conversation_history import SESSION, import_attempt, message, response_item, rollout
 from tests.test_remote_e2e import remote_connection
@@ -34,13 +34,7 @@ root = Path(__file__).parent
 def wait(name):
     while not (root / name).exists():
         time.sleep(0.01)
-def read(method):
-    msg = json.loads(input())
-    assert msg["method"] == method
-def send(**msg):
-    print(json.dumps(msg), flush=True)
-read("initialize"); send(id=1, result={{}})
-read("initialized")
+{CODEX_HANDSHAKE}
 read("thread/start")
 print('{{"id":2,"result":{{"thread":{{"id":"', end='', flush=True)
 (root / 'running').touch()

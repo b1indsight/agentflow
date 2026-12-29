@@ -92,6 +92,19 @@ def archive_resources(recording_resources, monkeypatch):
     monkeypatch.setattr(Issue, "comment", comment)
 
 
+def reject_pr_comments(monkeypatch):
+    comment = Issue.comment
+
+    async def forbidden(issue, body):
+        if issue.number == 17:
+            raise GitHubError(GitHubErrorKind.PERMISSION, "comment", status_code=403,
+                              request_rejected=True)
+        return await comment(issue, body)
+
+    monkeypatch.setattr(Issue, "comment", forbidden)
+    return comment
+
+
 async def pending_archive(store):
     execution, _ = accepted_coding(store, receive=False)
     flow = store.flows.get_flow(execution.flow_id)
@@ -156,15 +169,8 @@ async def test_merge_notice_survives_permission_failure_without_worker(
     job = store.jobs.list_jobs(merge_flow.id)[-1]
     github = ArchiveGitHub()
     subject = coordinator(store, github)
-    comment = Issue.comment
+    comment = reject_pr_comments(monkeypatch)
 
-    async def forbidden(issue, body):
-        if issue.number == 17:
-            raise GitHubError(GitHubErrorKind.PERMISSION, "comment", status_code=403,
-                              request_rejected=True)
-        return await comment(issue, body)
-
-    monkeypatch.setattr(Issue, "comment", forbidden)
     with pytest.raises(ResultPending):
         await subject.results.apply(job.id)
     archived = store.flows.get_flow(merge_flow.id)
@@ -288,15 +294,8 @@ async def test_archive_publishes_stable_status_and_replay_does_not_backfill(stor
 
 async def test_permanent_archive_write_failure_retries_only_frozen_missing_effects(store, service, monkeypatch, archive_resources):
     flow, job, result, github, subject = await pending_archive(store)
-    comment = Issue.comment
+    comment = reject_pr_comments(monkeypatch)
 
-    async def forbidden(issue, body):
-        if issue.number == 17:
-            raise GitHubError(GitHubErrorKind.PERMISSION, "comment", status_code=403,
-                              request_rejected=True)
-        return await comment(issue, body)
-
-    monkeypatch.setattr(Issue, "comment", forbidden)
     with pytest.raises(ResultPending):
         await subject.results.apply(job.id)
     plan = store.results.get_plan(job.id)

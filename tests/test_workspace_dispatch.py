@@ -144,8 +144,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
         assert worker.workspaces.inference_path.is_dir()
         peers = Gateway[wire_messages.WorkerMessageUnion, wire_messages.ServerMessageUnion]()
         host_transport, worker_transport = in_process_transport_pair()
-        github = RecordingGitHub()
-        github.refs = {}
+        github = RecordingGitHub(refs={})
         host, state = _make_host(store, peers, coordinator(store, github))
         host_task = asyncio.create_task(host(host_transport))
         worker_task = asyncio.create_task(worker._serve_connection(worker_transport))
@@ -254,8 +253,7 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
             await send(raw)
 
         monkeypatch.setattr(worker_transport, "send_text", record_message)
-        github = RecordingGitHub()
-        github.refs = {}
+        github = RecordingGitHub(refs={})
 
         def patch_demand(cb):
             if failure == "filesystem_error":

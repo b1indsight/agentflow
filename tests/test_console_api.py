@@ -864,22 +864,21 @@ def test_console_and_every_public_read_require_owner_before_io(console_runtime, 
 
 
 @pytest.fixture
-def flow_ready_for_agent_task(store):
-    flow = store.flows.create_flow("owner/repo", 7, 42)
-    attempt = store.attempts.get_current_attempt(flow)
+def flow_ready_for_agent_task(store, issue_flow):
+    attempt = store.attempts.get_current_attempt(issue_flow)
     assert attempt is not None
     attempt.codex_session_id = "original-session"
     store.attempts.update_attempt(attempt)
-    register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
-    initial = enqueue_job(store, flow.id, JobKind.INITIAL)
+    register_worker(store, "worker-1", repo=issue_flow.repo, epoch="epoch")
+    initial = enqueue_job(store, issue_flow.id, JobKind.INITIAL)
     assert JobSchedulingService(store.database).assign_job("worker-1", "token", "epoch") is not None
     assert store.assignments.finish_assignment(initial.id, "worker-1", "token", JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
+    delivery = store.attempts.bind_delivery(issue_flow.required_attempt_id, "flow/7")
     delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
     delivery.head_sha, delivery.base_branch = "abc123", "main"
     store.attempts.update_delivery(delivery)
-    return apply_flow_event(store, flow, FlowEvent.DELIVERY_APPLIED)
+    return apply_flow_event(store, issue_flow, FlowEvent.DELIVERY_APPLIED)
 
 
 @pytest.mark.parametrize("images,questions", [([], []), ([PNG_IMAGE], ["Which shortcut?"])])
@@ -1022,8 +1021,7 @@ async def test_early_messages_own_distinct_jobs_before_first_session(store, serv
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
     from tests.test_coordinator import claim_coding
 
-    github = RecordingGitHub()
-    github.refs = {}
+    github = RecordingGitHub(refs={})
     subject = coordinator(store, github)
     job = await claim_coding(store, subject, worker="worker-1")
     first = subject.load_coding_task(job)

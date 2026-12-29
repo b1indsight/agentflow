@@ -179,8 +179,7 @@ async def test_issue_input_frozen_before_inference_reaches_coding(store, service
     provision(store, "worker-a")
     store.workers.report_resources("worker-a", "epoch", machine(12))
     store.workers.worker_ready("worker-a", "epoch", InferenceCapability(adapter_version="mock"))
-    github = RecordingGitHub()
-    github.refs = {}
+    github = RecordingGitHub(refs={})
     subject = coordinator(store, github)
     placement = PlacementService(store.database, github, subject.settings)
     reads = []

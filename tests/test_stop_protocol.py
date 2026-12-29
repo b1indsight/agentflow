@@ -564,8 +564,7 @@ async def test_gateway_and_worker_cancel_over_duplex_protocol(
             started.set()
             await asyncio.Event().wait()
 
-    github = RecordingGitHub()
-    github.refs = {}
+    github = RecordingGitHub(refs={})
     handler = server_runtime(github=github, settings={"worker_heartbeat_interval": 0.01})
     monkeypatch.setattr("app.worker.runtime.CodexAgent", lambda **kwargs: Agent())
     client = WorkerRuntime(worker_fixtures.worker_settings(root, worker_repo_workspace_limit=2 if overflow else 1))
@@ -788,8 +787,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
             started.set()
             await asyncio.Event().wait()
 
-    github = RecordingGitHub()
-    github.refs = {}
+    github = RecordingGitHub(refs={})
     handler = server_runtime(github=github, settings={"worker_heartbeat_interval": 0.01})
     monkeypatch.setattr("app.worker.runtime.CodexAgent", lambda **kwargs: Agent())
     client = WorkerRuntime(worker_fixtures.worker_settings(root, worker_repo_workspace_limit=1))
