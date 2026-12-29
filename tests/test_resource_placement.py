@@ -28,6 +28,7 @@ from app.domain.scheduling.resources import (
     resource_fit,
 )
 from app.github import GitHubError, GitHubErrorKind, Issue
+from tests.flow_fixtures import commit_result
 from tests.github import RecordingGitHub
 from tests.test_coordinator import apply_result, coordinator, finish_naming_and_claim
 from tests.test_remote_e2e import remote_connection
@@ -677,7 +678,7 @@ async def test_placement_retry_uses_saved_failure_time(store, service, monkeypat
         assert store.assignments.start_assignment(call.id, call.attempt_id, "a", token, "epoch")
         result = Failed(job_id=call.id, assignment_token=token, error=AskFailure(code="rate_limited", retry_after_seconds=30))
         assert store.assignments.record_assignment_result(call.id, "a", token, "epoch", result) == "pending"
-        assert store.jobs.complete_persisted_result(call.id, JobState.FAILED)
+        assert commit_result(store, call.id, JobState.FAILED)
         await scan()
         if token == "first":
             now += timedelta(seconds=29)

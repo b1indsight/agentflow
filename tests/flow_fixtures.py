@@ -7,7 +7,7 @@ from app.contracts.conversation import HistoryItem
 from app.controler.workflow.attempts import AttemptService
 from app.controler.workflow.lifecycle import pause_delivery
 from app.domain.flow_policy import FlowEvent
-from app.domain.models import DeliveryState, Flow, FlowDelivery, FlowState, Job, JobKind
+from app.domain.models import DeliveryState, Flow, FlowDelivery, FlowState, Job, JobKind, JobState
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import required
@@ -73,6 +73,12 @@ def enqueue_job(store: Store, flow_id: int, kind: JobKind, payload: dict | None 
         if kind is JobKind.INITIAL:
             return AttemptService(context.database).enqueue_initial(flow, payload)
         return store.jobs.using(context.database).enqueue_job(flow, kind, payload)
+
+
+def commit_result(store: Store, job_id: int, state: JobState) -> bool:
+    with store.transaction() as tx:
+        locked = tx.jobs.lock_assignment(job_id)
+        return locked is not None and tx.jobs.complete_locked_result(*locked, state=state)
 
 
 def sql_exec(store: Store, query: Any, params: Any = None) -> None:

@@ -20,7 +20,7 @@ from app.persistence.activity import ActivityStore
 from app.persistence.github_sync import PR_SOURCE
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event, bind_open_pr, sql_one
+from tests.flow_fixtures import apply_flow_event, bind_open_pr, commit_result, sql_one
 from tests.github import AsyncEndpoint, RecordingGitHub, record_call, rest_client
 from tests.github import github_settings as settings
 from tests.sync_fixtures import drain_sync, due_checks, status
@@ -87,7 +87,7 @@ async def test_persisted_merged_backlog_archives_without_new_webhook_or_binding(
     merge_flow = apply_flow_event(store, merge_flow, FlowEvent.RESULT_FAILED)
     running, _ = accepted_coding(store)
     released = store.flows.get_flow(running.flow_id)
-    assert store.jobs.complete_persisted_result(running.id, JobState.DONE)
+    assert commit_result(store, running.id, JobState.DONE)
     assert store.flows.release_flow_execution(released.id)
     with store.flows.locked(released.id) as context:
         released = context.flow

@@ -25,7 +25,7 @@ from app.persistence.console import ConsoleStore
 from app.persistence.database import Database
 from app.persistence.store import Store
 from tests.database_fixtures import reset_schema, reset_sql, temporary_schema
-from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec, sql_one
+from tests.flow_fixtures import apply_flow_event, commit_result, enqueue_job, sql_exec, sql_one
 from tests.workspace_fixtures import register_worker, report_settled
 
 
@@ -592,7 +592,7 @@ def test_result_inbox_deduplicates_and_rejects_conflicting_payloads(store: Store
     with pytest.raises(ValueError, match="assignment"):
         record("epoch-1", terminal.model_copy(update={"job_id": job.id + 1}))
     assert [pending.id for pending in store.jobs.list_unapplied_results()] == [job.id]
-    assert store.jobs.complete_persisted_result(job.id, JobState.DONE)
+    assert commit_result(store, job.id, JobState.DONE)
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-2")
     assert record("epoch-1", terminal) == "rejected"
     assert record("epoch-2", terminal) == "applied"
@@ -1018,7 +1018,7 @@ def test_stop_confirmation_replays_real_receipt_without_rewriting_known_digest(
     assert not store.stops.confirm("worker", receipt, "epoch-1")
     assert store.stops.receipt_request("worker", intent.request_id).receipt_digest == expected
     assert store.flows.get_flow_execution(flow.id).released_at is None
-    assert store.jobs.complete_persisted_result(job.id, JobState.FAILED)
+    assert commit_result(store, job.id, JobState.FAILED)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch-2")
     assert not store.stops.confirm("worker", receipt, "epoch-1")
     assert store.stops.confirm("worker", receipt, "epoch-2")

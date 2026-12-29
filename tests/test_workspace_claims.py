@@ -21,7 +21,7 @@ from app.persistence.console import ConsoleStore
 from app.persistence.database import required
 from app.persistence.store import Store
 from scripts.migrate_ask import migrate
-from tests.flow_fixtures import apply_flow_event, enqueue_job, request_stop, sql_exec
+from tests.flow_fixtures import apply_flow_event, commit_result, enqueue_job, request_stop, sql_exec
 
 
 def identity(name: str) -> str:
@@ -75,7 +75,7 @@ def finish(store: Store, job: models.Job) -> None:
     assert job.assigned_worker_id is not None and job.assignment_token is not None
     terminal = Failed(job_id=job.id, assignment_token=job.assignment_token, error="test outcome")
     assert store.assignments.record_assignment_result(job.id, job.assigned_worker_id, job.assignment_token, "epoch", terminal) == "pending"
-    assert store.jobs.complete_persisted_result(job.id, models.JobState.FAILED)
+    assert commit_result(store, job.id, models.JobState.FAILED)
 
 
 def test_demand_never_claims_without_registered_inventory(store: Store) -> None:
@@ -381,7 +381,7 @@ def test_recovery_before_inventory_page_uses_existing_durable_fence(store: Store
         job.id, "a", "token", "new", Failed(job_id=job.id, assignment_token="token", error="done"),
     ) == "pending"
     assert JobSchedulingService(store.database).assign_job("a", "another", "new") is None
-    assert store.jobs.complete_persisted_result(job.id, models.JobState.FAILED)
+    assert commit_result(store, job.id, models.JobState.FAILED)
     assert claim(store, token="after", epoch="new").workspace == identity("a:owner/other:0")
 
 
@@ -490,7 +490,7 @@ def test_started_control_failure_retains_unknown_writer_claim(store: Store) -> N
     assert attempt is not None
     assert store.assignments.start_assignment(job.id, attempt, "a", "token", "epoch")
     store.jobs.record_control_result(job, Failed(job_id=job.id, assignment_token="token", error="lost"), "lost")
-    assert store.jobs.complete_persisted_result(job.id, models.JobState.FAILED)
+    assert commit_result(store, job.id, models.JobState.FAILED)
     enqueue_job(store, job.required_flow_id, models.JobKind.CODING)
     assert not store.flows.release_flow_execution(job.required_flow_id)
     assert JobSchedulingService(store.database).assign_job("a", "unsafe", "epoch") is None

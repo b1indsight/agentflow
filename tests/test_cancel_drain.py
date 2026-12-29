@@ -11,7 +11,7 @@ from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, 
 from app.github import PullRequest
 from app.plugins import get_plugin_manager
 from app.plugins.hookspecs import hookimpl
-from tests.flow_fixtures import bind_open_pr, enqueue_job, sql_exec
+from tests.flow_fixtures import bind_open_pr, commit_result, enqueue_job, sql_exec
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
 from tests.test_merge import route_merge
@@ -178,7 +178,7 @@ def test_stopped_writer_does_not_block_its_pending_terminal_application(store, s
     assert [s.state for s in store.stops.pending_for_worker("w")] == ["stopped"]
     assert all(w.current_job_id is None for w in store.workers.list_workspaces("w"))
     assert store.flows.get_flow_execution(flow.id).released_at is None
-    assert store.jobs.complete_persisted_result(job.id, JobState.FAILED)
+    assert commit_result(store, job.id, JobState.FAILED)
     assert store.stops.confirm("w", receipt, "epoch")
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
 

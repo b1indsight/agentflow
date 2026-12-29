@@ -430,18 +430,6 @@ class JobStore(Repository):
                     FlowStore(self._db).try_archive(job.flow_id)
         return state
 
-    def complete_persisted_result(
-        self, job_id: int, state: JobState, *, failure: AskFailure | None = None,
-    ) -> bool:
-        """Fence both types of result by the same locked assignment and unapplied inbox."""
-        with self._db.transaction() as tx:
-            jobs = JobStore(tx)
-            locked = jobs.lock_assignment(job_id)
-            if locked is None:
-                return False
-            job, flow = locked
-            return jobs.complete_locked_result(job, flow, state, failure=failure)
-
     def complete_locked_result(
         self, job: Job, flow: Flow | None, state: JobState, *, failure: AskFailure | None = None,
     ) -> bool:
