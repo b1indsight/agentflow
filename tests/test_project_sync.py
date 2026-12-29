@@ -13,7 +13,6 @@ from pydantic import BaseModel, ConfigDict, Field
 from typer.testing import CliRunner
 
 from app import cli, github
-from app.contracts.protocol.execution import ExecutionStopped
 from app.contracts.result_models import ResultPending
 from app.controler.github_sync.projects import ProjectSync
 from app.controler.workflow.job_scheduling import JobSchedulingService
@@ -22,14 +21,14 @@ from app.domain.flow_policy import FlowEvent
 from app.github.projects import ProjectStatus
 from app.persistence.activity import ActivityStore
 from app.persistence.store import Store
-from tests.flow_fixtures import enqueue_job, sql_exec, sql_one
+from tests.flow_fixtures import EVENT_FOR_STATE, enqueue_job, sql_exec, sql_one
 from tests.github import RecordingGitHub
 from tests.github import github_settings as settings
 from tests.test_coordinator import coordinator
 from tests.test_github_projects import config, item, page
 from tests.test_merge import route_merge
 from tests.test_workflow_transactions import accepted_coding
-from tests.workspace_fixtures import register_worker
+from tests.workspace_fixtures import confirm_stop, register_worker
 
 
 class RemoteProject(github.Project):
@@ -215,13 +214,7 @@ async def test_projects_maps_flow_phase_without_inference_from_delivery(
         with store.flows.locked(flow.id) as context:
             flow = context.flow
             flow.archive_reason = reason
-            store.flows.using(context.database).transition(flow, {
-                models.FlowState.QUEUED: FlowEvent.JOB_ENQUEUED,
-                models.FlowState.RUNNING: FlowEvent.JOB_CLAIMED,
-                models.FlowState.REVIEW: FlowEvent.DELIVERY_APPLIED,
-                models.FlowState.BLOCKED: FlowEvent.RESULT_FAILED,
-                models.FlowState.FINALIZING: FlowEvent.FINALIZATION_REQUESTED,
-            }[flow_state])
+            store.flows.using(context.database).transition(flow, EVENT_FOR_STATE[flow_state])
     clock.now += timedelta(seconds=31)
     await converge(sync)
     assert store.flows.get_flow(flow.id).state is flow_state
@@ -256,7 +249,7 @@ async def test_lost_response_restart_reads_before_another_write(store, projectio
     assert before.failures == 1 and before.synced_version < before.desired_version
     remote.failure = None
     clock.now += timedelta(seconds=61)
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as reopened:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as reopened:
         await converge(
             ProjectSync(
                 configs,
@@ -396,7 +389,7 @@ async def test_discovered_archived_card_recovers_after_restore_and_restart(store
     assert not state(store).add_started
     # Restoring the card is a human action; retry resumes the saved item without another add.
     remote.item = remote.item.model_copy(update={"archived": False})
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as reopened:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as reopened:
         reopened.projects.retry(flow.repo)
         await ProjectSync(
             configs, sync.github, database=reopened.database,
@@ -478,7 +471,7 @@ async def test_definite_add_rejection_can_retry_after_restart(store, projection,
     pending = state(store)
     assert not pending.add_started and pending.item_id is None and len(calls) == 1
     assert pending.blocked is (status != 429)
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as restarted:
         resumed = ProjectSync(
             configs, sync.github, database=restarted.database,
         )
@@ -537,9 +530,7 @@ async def test_archive_ack_and_worker_release_succeed_while_projects_are_offline
     await sync.sweep()
     assert state(store).failures == 1
     stop, = store.stops.pending_for_worker("worker-a")
-    assert store.stops.confirm(
-        "worker-a", ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"), "epoch-a",
-    )
+    assert confirm_stop(store, "worker-a", stop, "epoch-a")
     assert await subject.results.apply(job.id) is models.JobState.DONE
     assert store.flows.get_flow_execution(flow.id).released_at is not None
     assert store.jobs.get_job(job.id).result_applied_at is not None
@@ -643,7 +634,7 @@ async def test_merged_executor_recovery_preserves_done_projection(
     assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
     assert state(store).desired_status is ProjectStatus.DONE
     # Executor recovery cannot replace the committed business conclusion.
-    later = store.now() + timedelta(hours=1)
+    later = store.database.now() + timedelta(hours=1)
     monkeypatch.setattr(store._db, "_clock", lambda: later)
     store.assignments.sweep_expired_assignments()
     assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
@@ -661,7 +652,7 @@ async def test_pending_archive_notice_is_done_despite_old_recovery_deadline(
     job = store.jobs.list_jobs(flow.id)[-1]
     subject = coordinator(store, RecordingGitHub())
     # The retained deadline cannot change archival while its local notice is pending.
-    sql_exec(store, "UPDATE jobs SET recovery_deadline=%s WHERE id=%s", (store.now(), job.id))
+    sql_exec(store, "UPDATE jobs SET recovery_deadline=%s WHERE id=%s", (store.database.now(), job.id))
 
     async def delayed(plan):
         raise ResultPending("notification backoff")

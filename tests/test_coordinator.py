@@ -13,18 +13,19 @@ from app.controler.workers.flow import FlowToolService
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.job_scheduling import JobSchedulingService
+from app.controler.workflow.preparation import ExecutionInputs
 from app.controler.workflow.results import ResultApplication
-from app.controler.workflow.service import ControlService
 from app.domain.branches import is_valid_branch_slug
 from app.domain.models import AgentModelSettings, DeliveryState, FlowState, Job, JobKind, JobState
 from app.github import GitHubApp
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.persistence.store import Store
+from app.persistence.workers import SettingsStore
 from app.plugins import get_plugin_manager
 from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub
-from tests.workspace_fixtures import register_worker
+from tests.workspace_fixtures import register_worker, report_settled
 
 pytestmark = pytest.mark.usefixtures("recording_resources")
 
@@ -78,10 +79,14 @@ def coordinator(store: Store, github: GitHubApp) -> CoordinatorFixture:
     return subject
 
 
+def start_coding(store, subject, job, attempt_id, token, *, worker="worker-a"):
+    assert store.assignments.start_assignment(job.id, attempt_id, worker, token, "epoch")
+    subject.mark_started(job, worker)
+
+
 async def finish_initial(store, subject, *, worker="worker-a", epoch="epoch"):
     """Finish worker initialization before claiming the derived coding assignment."""
     from app.contracts.protocol.execution import WorkspaceInitResult, WorkspaceInitTask
-    from tests.workspace_fixtures import report_settled
 
     initial = JobSchedulingService(store.database).assign_job(worker, "init-token", epoch)
     task = WorkspaceInitTask.model_validate(initial.payload["workspace_init"])
@@ -103,10 +108,9 @@ def ask_receipt(title=None, branch_slug=None):
 
 
 async def finish_naming_and_claim(store, subject, initial, worker, token, epoch, *, branch=None):
-    from tests.workspace_fixtures import report_settled
-
     flow = subject.flows.get_flow(initial.flow_id)
     has_delivery = subject.attempts.get_delivery(flow.id) is not None
+
     ask = subject.scheduler.assign_job(worker, "ask", epoch)
     assert ask is not None and ask.kind is JobKind.ASK
     task = execution.AskTask.model_validate(ask.payload["ask"])
@@ -129,16 +133,13 @@ async def finish_naming_and_claim(store, subject, initial, worker, token, epoch,
 
 async def test_initial_freezes_flow_base_and_fetches_full_issue_for_naming_and_coding(store, service, monkeypatch):
     from app.contracts.protocol.execution import WorkspaceInitResult
-    from app.controler.workflow.preparation import ExecutionInputs
     from app.github import Issue
-    from tests.workspace_fixtures import report_settled
 
     flow = service.create_flow("owner/repo", 8, 42, base_branch="stable")
     initial, = store.jobs.list_jobs(flow.id)
     assert initial.payload["workspace_init"]["base_branch"] == store.flows.get_flow(flow.id).base_branch == "stable"
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
-    github = RecordingGitHub()
-    github.refs = {}
+    github = RecordingGitHub(refs={})
     subject = coordinator(store, github)
     initial = JobSchedulingService(store.database).assign_job("worker-a", "init-token", "epoch")
     assignment = await subject.initialize_execution(initial, "worker-a", "init-token", "epoch")
@@ -173,14 +174,11 @@ async def test_initial_freezes_flow_base_and_fetches_full_issue_for_naming_and_c
     ("codex", "codex-selected", "ultra"), ("amp", "openai/gpt-6.1-sol", "low"), ("agy", "gemini-4-neon", "high"),
 ])
 async def test_assignment_selects_coding_default_without_inference_capability(store, service, agent_type, expected, effort):
-    from app.controler.workflow.preparation import ExecutionInputs
-    from app.persistence.workers import SettingsStore
-
     flow = service.create_flow("owner/repo", 8, 42, coding_agent=agent_type)
     allowed = None if agent_type == "codex" else ["codex", agent_type]
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch", allowed_coding_agents=allowed)
-    github = RecordingGitHub()
-    github.refs = {}
+
+    github = RecordingGitHub(refs={})
     subject = coordinator(store, github)
     job = await claim_coding(store, subject)
     subject.load_coding_task(job)
@@ -219,14 +217,12 @@ async def test_assignment_selects_coding_default_without_inference_capability(st
 async def test_initial_waits_for_title_and_branch_from_one_ask(store, service, task_content, branch_slug):
     # An async title used to arrive after coding had already started on an ID branch.
     from app.domain.branches import BRANCH_SLUG_SHAPE
-    from tests.workspace_fixtures import report_settled
 
     flow = service.create_flow(
         "owner/repo", None, 42, task_content=task_content,
     )
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
-    github = RecordingGitHub()
-    github.refs = {}
+    github = RecordingGitHub(refs={})
     subject = coordinator(store, github)
     await finish_initial(store, subject)
     assert all(j.kind is not JobKind.CODING for j in store.jobs.list_jobs(flow.id))
@@ -309,11 +305,10 @@ async def test_issue_edits_do_not_change_queued_coding_input(store, prepared_ini
 
 
 @pytest.fixture
-async def pending_naming(store):
-    flow = ControlService(database=store.database).create_flow("owner/repo", 8, 42)
+async def pending_naming(store, service):
+    flow = service.create_flow("owner/repo", 8, 42)
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
-    github = RecordingGitHub()
-    github.refs = {}
+    github = RecordingGitHub(refs={})
     subject = coordinator(store, github)
     await finish_initial(store, subject)
     flow = store.flows.get_flow(flow.id)
@@ -345,7 +340,6 @@ def test_reserved_or_malformed_branch_slugs(slug):
 ])
 async def test_title_is_inferred_once_and_replayed_atomically(store, service, pending_naming, monkeypatch, reply, cancelled, expected):
     # Recover the branch from the same Ask result after title application, before delivery exists.
-    from tests.workspace_fixtures import report_settled
 
     flow, subject, title_job = pending_naming
     assert title_job is not None and title_job.kind is JobKind.ASK
@@ -399,7 +393,6 @@ async def test_title_is_inferred_once_and_replayed_atomically(store, service, pe
 
 @pytest.mark.parametrize("workspace_first", [True, False])
 async def test_ask_modes_share_inbox_and_release_only_their_own_slot(store, pending_naming, workspace_first):
-
     from app.contracts.receipts import decode_result_inbox
     from app.controler.workflow.ask import AskJobs, JobPending
     from app.domain.ask import (
@@ -414,6 +407,7 @@ async def test_ask_modes_share_inbox_and_release_only_their_own_slot(store, pend
     model = store.jobs.enqueue_ask(AskTask(input=StandaloneAskInput(messages=[AskMessage(role="user", content="Summarize")])))
     caller = AskJobs(store.database)
     scheduler = JobSchedulingService(store.database)
+
     for job, token in ((naming, "workspace"), (model, "model")):
         with pytest.raises(JobPending):
             await caller.resolve(job, wait=False)
@@ -471,10 +465,9 @@ async def test_title_enqueue_failure_blocks_coding_without_an_id_fallback(store,
 
 
 async def test_failed_ask_blocks_flow_and_retry_reuses_workspace_without_reinitializing(store, service, pending_naming):
-    from tests.workspace_fixtures import report_settled
-
     flow, subject, ask = pending_naming
     assigned = JobSchedulingService(store.database).assign_job("worker-a", "ask-fail", "epoch")
+
     assert assigned is not None and assigned.id == ask.id
     assert store.assignments.start_assignment(assigned.id, flow.required_attempt_id, "worker-a", "ask-fail", "epoch")
     failed = execution.Failed(job_id=assigned.id, assignment_token="ask-fail", error="ask timed out")
@@ -559,10 +552,10 @@ async def test_recovery_applies_unassigned_control_failure_without_rewriting_inb
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
     terminal = execution.Failed(job_id=job.id, assignment_token="control", error="preparation failed")
     with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
-        locked = tx.lock_job(job.id)
+        tx.database.lock_workflow(flow.id)
+        locked = tx.database.lock_job(job.id)
         assert locked is not None
-        with tx.connection() as connection:
+        with tx.database.connection() as connection:
             connection.execute("UPDATE jobs SET state='running' WHERE id=%s", (job.id,))
         tx.jobs.record_control_result(locked, terminal, terminal.error)
     accepted = store.jobs.get_job(job.id)
@@ -584,13 +577,10 @@ async def test_recovery_applies_unassigned_control_failure_without_rewriting_inb
 
 @pytest.mark.parametrize("override", [None, "custom-model"])
 async def test_ask_job_uses_utility_model_without_push_secret(store, service, override):
-    from app.controler.workflow.preparation import ExecutionInputs
-    from app.persistence.workers import SettingsStore
-    from tests.workspace_fixtures import report_settled
-
     flow = service.create_flow(
         "owner/repo", None, 42, task_content="Migrate orders", coding_agent="codex", coding_model=override,
     )
+
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch", allowed_coding_agents=["agy", "codex"])
     SettingsStore(store.database).update(
         {
@@ -599,8 +589,7 @@ async def test_ask_job_uses_utility_model_without_push_secret(store, service, ov
             ),
         }, expected_revision=0,
     )
-    github = RecordingGitHub()
-    github.refs = {}
+    github = RecordingGitHub(refs={})
     subject = coordinator(store, github)
     await finish_initial(store, subject)
 
@@ -624,16 +613,14 @@ async def test_ask_job_uses_utility_model_without_push_secret(store, service, ov
 
 
 async def test_existing_branch_ask_ignores_naming_result_and_preserves_title_and_branch(store, service):
-    from tests.workspace_fixtures import report_settled
-
     flow = service.create_flow("owner/repo", None, 42, task_content="Fix checkout")
+
     with store.transaction() as tx:
         tx.flows.set_title_job(flow.id, tx.jobs.list_jobs(flow.id)[0].id)
         tx.flows.set_title(flow.id, tx.jobs.list_jobs(flow.id)[0].id, "Original title")
         tx.attempts.bind_delivery(flow.required_attempt_id, "fix/original-attempt-2")
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
-    github = RecordingGitHub()
-    github.refs = {}
+    github = RecordingGitHub(refs={})
     subject = coordinator(store, github)
     await finish_initial(store, subject)
 
@@ -654,13 +641,12 @@ async def test_existing_branch_ask_ignores_naming_result_and_preserves_title_and
 
 
 async def _run_ask(store, subject, token, slug, *, expected_unavailable):
-    from tests.workspace_fixtures import report_settled
-
     ask = JobSchedulingService(store.database).assign_job("worker-a", token, "epoch")
     assert ask is not None and ask.kind is JobKind.ASK
     task = execution.AskTask.model_validate(ask.payload["ask"])
     assert task.input.unavailable_branches == expected_unavailable
     assert store.assignments.start_assignment(ask.id, task.attempt_id, "worker-a", token, "epoch")
+
     state = await apply_result(subject, ask, ask_receipt(title="Fix", branch_slug=slug))
     report_settled(store, ask.id, epoch="epoch")
     return ask, state

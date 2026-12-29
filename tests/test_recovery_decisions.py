@@ -12,7 +12,7 @@ from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import FlowState, Job, JobKind, JobState
 from app.domain.recovery_policy import decide_preparation_retry
 from app.github import GitHubError, GitHubErrorKind
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.workspace_fixtures import register_worker, report_settled
 
 NOW = datetime(2026, 9, 29, tzinfo=UTC)
@@ -28,11 +28,8 @@ def expiring(store, *, started=False):
     assert JobSchedulingService(store.database).assign_job("w", "token", "epoch").id == job.id
     if started:
         assert store.assignments.start_assignment(job.id, attempt.id, "w", "token", "epoch")
-    with store.connection() as connection:
-        connection.execute(
-            "UPDATE jobs SET lease_expires_at=%s,recovery_deadline=%s WHERE id=%s",
-            (NOW, NOW, job.id),
-        )
+    sql_exec(store, "UPDATE jobs SET lease_expires_at=%s,recovery_deadline=%s WHERE id=%s",
+             (NOW, NOW, job.id))
     return flow, job
 
 
@@ -54,7 +51,7 @@ def test_sweep_waiting_on_worker_reads_committed_receipt(store, service, monkeyp
     monkeypatch.setattr(psycopg.Connection, "execute", observed)
     with ThreadPoolExecutor(max_workers=1) as pool:
         with store.transaction() as tx:
-            tx.lock_workflow(flow.id)
+            tx.database.lock_workflow(flow.id)
             sweep = pool.submit(store.assignments.sweep_expired_assignments)
             assert waiting.wait(5)
             assert not sweep.done()

@@ -4,12 +4,12 @@ from datetime import timedelta
 
 import pytest
 
-from app.contracts.protocol.execution import ExecutionStopped, Failed
+from app.contracts.protocol.execution import Failed
 from app.contracts.receipts import decode_result_inbox
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import FlowState, JobKind, JobState
-from tests.flow_fixtures import enqueue_job
-from tests.workspace_fixtures import register_worker, report_settled
+from tests.flow_fixtures import commit_result, enqueue_job
+from tests.workspace_fixtures import confirm_stop, register_worker, report_settled
 
 
 @pytest.mark.parametrize("race", [None, "started", "result", "stop", "epoch", "lease", "binding"])
@@ -40,14 +40,7 @@ def test_assignment_rejection_preserves_competing_evidence(store, service, race)
     elif race == "binding":
         service.cancel(flow)
         stop, = store.stops.pending_for_worker("worker")
-        assert store.stops.confirm(
-            "worker",
-            ExecutionStopped(
-                **stop.fence().model_dump(),
-                execution_nonce="owned",
-            ),
-            "epoch",
-        )
+        assert confirm_stop(store, "worker", stop, "epoch")
         report_settled(store, job.id, epoch="epoch", stopped=True)
         assert store.flows.get_flow_execution(flow.id).released_at is not None
     before = store.jobs.get_job(job.id)
@@ -68,7 +61,7 @@ def test_assignment_rejection_preserves_competing_evidence(store, service, race)
         assert after.started_at is None and after.result_applied_at is None
         assert not store.assignments.reject_assignment(job.id, "worker", "token", "epoch")
         # Explicit validation refusal created no local journal to ACK or stop.
-        assert store.jobs.complete_persisted_result(job.id, JobState.FAILED)
+        assert commit_result(store, job.id, JobState.FAILED)
         assert all(w.current_job_id is None for w in store.workers.list_workspaces("worker"))
         service.cancel(flow)
         assert store.stops.pending_for_worker("worker") == []

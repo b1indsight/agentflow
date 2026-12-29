@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from starlette.testclient import TestClient
 
-from app.contracts.protocol.execution import AskResult, AskTask, ExecutionStopped, Failed, Succeeded
+from app.contracts.protocol.execution import AskResult, AskTask, Failed, Succeeded
 from app.controler.http.api import create_app
 from app.controler.review.judge import ReviewJudge
 from app.controler.workflow.ask import AskJobs, JobPending
@@ -25,7 +25,7 @@ from tests.test_console_api import console_runtime as console_runtime  # noqa: P
 from tests.test_coordinator import coordinator
 from tests.test_merge import route_merge
 from tests.test_review_batches import claim, feedback, ingest
-from tests.workspace_fixtures import register_worker
+from tests.workspace_fixtures import confirm_stop, register_worker
 
 
 @pytest.fixture
@@ -255,7 +255,7 @@ async def test_judge_failure_then_ignore_keeps_cleanup_owner(store, completed_op
     flow, subject, _github, initial, _result = completed_open_initial
     store.reviews.ingest(flow.id, normalize_webhook("pull_request_review_comment", "review", {}),
         FeedbackUpdate(kind=models.ReviewItemKind.INLINE, github_id=101, author="alice", body="Check",
-                       updated_at=store.now()), settle_seconds=0, submit_grace_seconds=0)
+                       updated_at=store.database.now()), settle_seconds=0, submit_grace_seconds=0)
     batch = store.reviews.claim_due()[0]
     _github.threads = feedback_threads(batch.feedback)
     before = store.flows.get_flow_execution(flow.id)
@@ -276,8 +276,6 @@ async def test_judge_failure_then_ignore_keeps_cleanup_owner(store, completed_op
     assert JobSchedulingService(store.database).assign_job("worker-a", "archive", "epoch") is None
     stop, = store.stops.pending_for_worker("worker-a")
     assert stop.job_id == initial.arguments.job_id
-    assert store.stops.confirm(
-        "worker-a", ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"), "epoch"
-    )
+    assert confirm_stop(store, "worker-a", stop, "epoch")
     assert store.flows.get_flow_execution(flow.id).released_at is not None
     assert store.jobs.get_job(notice.id).result_applied_at is None

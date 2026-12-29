@@ -1,15 +1,20 @@
 """Run GitHub services against the production dispatcher and the test database."""
 
 import asyncio
-from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
-from functools import partial
 
 from app import github as gh
 from app.controler.github_sync.dispatcher import GitHubSync
 from app.controler.github_sync.feedback import FeedbackService
 from app.controler.github_sync.pull_requests import PullRequestService
-from app.persistence.github_sync import DISCUSSIONS, PR_SOURCE, ReconcileState
+from app.persistence.database import Database
+from app.persistence.github_sync import (
+    DISCUSSIONS,
+    PR_SOURCE,
+    ReconcileState,
+    ReconcileStore,
+    SourceGroup,
+)
 
 
 def status(flow, **updates):
@@ -21,18 +26,23 @@ def status(flow, **updates):
     ).model_copy(update=updates)
 
 
+def due_checks(database: Database, sources: SourceGroup, limit: int = 64) -> list[ReconcileState]:
+    upcoming = ReconcileStore(database).upcoming(sources, limit, [])
+    return [check for check in upcoming if check.next_at <= database.now()]
+
+
 async def drain_sync(service: PullRequestService | FeedbackService) -> None:
     """Wait for startup discovery and committed results without advancing the test clock."""
     batch_size = service.batch_size if isinstance(service, PullRequestService) else 64
     sync = GitHubSync(service.database, capacity=1, batch_size=batch_size)
-    due: Callable[[], Sequence[ReconcileState]]
+    sources: SourceGroup
     if isinstance(service, PullRequestService):
-        due = partial(sync.store.due, 1)
-        sync.register(PR_SOURCE, service.handle)
+        sources = PR_SOURCE
+        sync.register(sources, service.handle)
         sync.discovery.append(service.recover_merges)
     else:
-        due = partial(sync.store.feedback_due, 1, DISCUSSIONS)
-        sync.register(DISCUSSIONS, service.handle)
+        sources = DISCUSSIONS
+        sync.register(sources, service.handle)
 
     ready = asyncio.Event()
 
@@ -44,7 +54,7 @@ async def drain_sync(service: PullRequestService | FeedbackService) -> None:
     try:
         async with asyncio.timeout(3):
             await ready.wait()
-            while await asyncio.to_thread(due):
+            while await asyncio.to_thread(due_checks, service.database, sources, 1):
                 await asyncio.sleep(0.005)
     finally:
         sync.stop()

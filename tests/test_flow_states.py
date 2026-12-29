@@ -5,10 +5,13 @@ from datetime import timedelta
 import pytest
 
 from app.controler.workflow.job_scheduling import JobSchedulingService
-from app.domain.models import DeliveryState, FlowState, ReviewItemKind
+from app.domain.models import FlowState, ReviewItemKind
 from app.domain.review_models import FeedbackUpdate
 from app.github.webhooks import normalize_webhook
-from tests.flow_fixtures import sql_one
+from app.persistence.github_sync import CI, DISCUSSIONS
+from tests.flow_fixtures import bind_open_pr, sql_one
+from tests.github import RecordingGitHub
+from tests.test_coordinator import claim_coding, coordinator
 from tests.worker_storage import prepare_workspace
 
 
@@ -66,54 +69,50 @@ def test_only_creation_accepts_an_absent_source_state():
                 decide_flow_state(None, event, archive_reason=None)
 
 
-def test_flow_transition_preserves_noop_and_same_state_write_semantics(store):
+def test_flow_transition_preserves_noop_and_same_state_write_semantics(store, issue_flow):
     from app.domain.flow_policy import FlowEvent
 
-    flow = store.flows.create_flow("owner/repo", 7, 42)
-    with store.flows.locked(flow.id) as context:
+    with store.flows.locked(issue_flow.id) as context:
         fresh = context.flow
         assert fresh is not None
-        assert context.matches(attempt_id=flow.required_attempt_id)
+        assert context.matches(attempt_id=issue_flow.required_attempt_id)
         assert not context.matches(attempt_id=None)
-        assert not context.matches(attempt_id=flow.required_attempt_id + 1)
+        assert not context.matches(attempt_id=issue_flow.required_attempt_id + 1)
         flows = store.flows.using(context.database)
-        later = flow.updated_at + timedelta(seconds=10)
+        later = issue_flow.updated_at + timedelta(seconds=10)
         flows.transition(fresh, FlowEvent.JOB_CLAIMED, now=later)
         flows.transition(fresh, FlowEvent.JOB_CLAIMED, now=later + timedelta(seconds=1))
-        assert flows.get_flow(flow.id).updated_at == later
+        assert flows.get_flow(issue_flow.id).updated_at == later
         flows.transition(fresh, FlowEvent.RESULT_FAILED, now=later + timedelta(seconds=2))
         flows.transition(fresh, FlowEvent.RESULT_FAILED, now=later + timedelta(seconds=3))
-    blocked = store.flows.get_flow(flow.id)
+    blocked = store.flows.get_flow(issue_flow.id)
     assert blocked.state is FlowState.BLOCKED
     assert blocked.updated_at == later + timedelta(seconds=3)
     # A previously read queued snapshot must not write across a newer blocked state.
-    with pytest.raises(ValueError, match="no longer current"), store.flows.locked(flow.id) as context:
-        store.flows.using(context.database).transition(flow, FlowEvent.JOB_CLAIMED)
-    assert store.flows.get_flow(flow.id) == blocked
+    with pytest.raises(ValueError, match="no longer current"), store.flows.locked(issue_flow.id) as context:
+        store.flows.using(context.database).transition(issue_flow, FlowEvent.JOB_CLAIMED)
+    assert store.flows.get_flow(issue_flow.id) == blocked
 
 
-def test_illegal_flow_transition_rolls_back_its_transaction(store):
+def test_illegal_flow_transition_rolls_back_its_transaction(store, issue_flow):
     from app.domain.flow_policy import FlowEvent
 
-    flow = store.flows.create_flow("owner/repo", 7, 42)
     with pytest.raises(RuntimeError, match="transaction"):
-        store.flows.transition(flow, FlowEvent.RESULT_FAILED)
-    with pytest.raises(ValueError), store.flows.locked(flow.id) as context:
+        store.flows.transition(issue_flow, FlowEvent.RESULT_FAILED)
+    with pytest.raises(ValueError), store.flows.locked(issue_flow.id) as context:
         fresh = context.flow
         assert fresh is not None
         flows = store.flows.using(context.database)
         flows.transition(fresh, FlowEvent.JOB_CLAIMED)
         flows.transition(fresh, FlowEvent.ATTEMPT_STARTED)
-    assert store.flows.get_flow(flow.id) == flow
+    assert store.flows.get_flow(issue_flow.id) == issue_flow
 
 
 def test_resume_does_not_replay_prior_feedback_or_cursors(store, service):
     flow = service.create_flow("owner/repo", 7, 42)
     # Attempt identities are globally allocated, not contiguous execution numbers.
     store.flows.create_flow("owner/other", 7, 42)
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "feat/remove-login")
-    delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-    store.attempts.update_delivery(delivery)
+    delivery = bind_open_pr(store, flow, "feat/remove-login", 17)
     store.reviews.ingest(
         flow.id,
         normalize_webhook("pull_request_review", "old-feedback", {}),
@@ -124,12 +123,12 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store, service):
             body="Old delivery only",
             signal="request_changes",
             submitted=True,
-            updated_at=store.now(),
+            updated_at=store.database.now(),
         ),
         settle_seconds=0,
         submit_grace_seconds=0,
     )
-    store.reconcile.feedback_seed(10)
+    store.reconcile.discover(DISCUSSIONS + CI, 10)
     store.reconcile.hint(flow.id)
     assert store.reviews.pending(flow.id)
     assert store.reconcile.feedback_get(flow.id, "reviews") is not None
@@ -147,8 +146,6 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store, service):
 async def test_resume_before_first_delivery_still_requires_worker_naming(store, service, recording_resources):
     # A task abandoned before preparation has no branch for resume to reset.
     from app.contracts.protocol.execution import CodingTask
-    from tests.github import RecordingGitHub
-    from tests.test_coordinator import claim_coding, coordinator
     from tests.workspace_fixtures import register_worker
 
     flow = service.create_flow("owner/repo", 8, 42)
@@ -156,9 +153,7 @@ async def test_resume_before_first_delivery_still_requires_worker_naming(store, 
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
     assert resumed.current_attempt_id != flow.current_attempt_id and store.attempts.get_delivery(flow.id) is None
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
-    github = RecordingGitHub()
-    github.refs = {}
-    subject = coordinator(store, github)
+    subject = coordinator(store, RecordingGitHub(refs={}))
     coding = await claim_coding(store, subject)
     task = subject.load_coding_task(coding)
     assert isinstance(task, CodingTask) and task.branch == f"feat/implement-task-attempt-{resumed.current_attempt_id}"
@@ -173,14 +168,12 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     # A failed INITIAL retains dirty files. Stop proves writer exit, while the next
     # controller generation prepares the checkout and preserves both round refs.
     from app.contracts.protocol.common import PROTOCOL_VERSION
-    from app.contracts.protocol.execution import AssignmentArguments, CodingResult, CodingTask
+    from app.contracts.protocol.execution import CodingResult, CodingTask, ExecuteRequest
     from app.domain.models import JobState
     from app.worker.execution.executor import WorkerExecutor
     from app.worker.execution.lifecycle import WorkerExecution
     from app.worker.state.execution import ExecutionState
     from app.worker.workspace.workspaces import RepositoryWorkspaces
-    from tests.github import RecordingGitHub
-    from tests.test_coordinator import claim_coding, coordinator
     from tests.test_vcs import _git
     from tests.test_worker_executor import RecordingAgent
     from tests.test_worker_workspaces import managed_seed
@@ -198,25 +191,15 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     await pool.provision(flow.repo)
     for item in pool.inventory():
         assert store.workers.report_workspace("worker-a", "epoch", item)
-    github = RecordingGitHub()
-    github.refs = {}
-    subject = coordinator(store, github)
+    subject = coordinator(store, RecordingGitHub(refs={}))
     job = await claim_coding(store, subject, token="first")
     task = subject.load_coding_task(job)
     assert isinstance(task, CodingTask)
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "first", "epoch")
     state = ExecutionState(root, flow.id)
     executor = WorkerExecutor(RecordingAgent(), workspaces=pool)
-    state.record_received(
-        AssignmentArguments(
-            flow_id=flow.id,
-            job_id=job.id,
-            assignment_token="first",
-            workspace=job.workspace,
-            generation=job.generation,
-            task=task,
-        )
-    )
+    assert job.flow_id == flow.id and job.assignment_token == "first"
+    state.record_received(ExecuteRequest.from_job(job, task).arguments)
     state.record_started()
     binding = state.workspace_target(state.assignment)
     workspace = (await prepare_workspace(pool, binding, base_branch=task.base_branch, remote="origin", push_token=None)).path
@@ -238,7 +221,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
         assert store.workers.report_workspace("worker-a", "epoch", item)
     assert store.flows.get_flow_execution(flow.id).released_at is None
     store.workers.worker_disconnected("worker-a", connection_epoch="epoch")
-    later = store.now() + timedelta(days=1)
+    later = store.database.now() + timedelta(days=1)
     monkeypatch.setattr(store._db, "_clock", lambda: later)
     store.assignments.sweep_expired_assignments()
     assert store.flows.get_flow_execution(flow.id).released_at is None
@@ -273,16 +256,8 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     next_branch = store.attempts.get_delivery(flow.id).branch
     assert next_branch == f"{task.branch}-attempt-{resumed.current_attempt_id}"
     assert store.flows.get_flow(flow.id).title_job_id == next(j.id for j in store.jobs.list_jobs(flow.id) if j.kind.value == "ask")
-    state.record_received(
-        AssignmentArguments(
-            flow_id=flow.id,
-            job_id=next_job.id,
-            assignment_token="second",
-            workspace=next_job.workspace,
-            generation=next_job.generation,
-            task=next_task,
-        )
-    )
+    assert next_job.flow_id == flow.id and next_job.assignment_token == "second"
+    state.record_received(ExecuteRequest.from_job(next_job, next_task).arguments)
     assert not state.load().workspace_bound
     state.record_started()
     next_binding = state.workspace_target(state.assignment)
@@ -300,7 +275,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
 @pytest.mark.ledger_unverified
 def test_restart_does_not_invent_a_missing_ledger_origin(store):
     # A manual row without creation evidence must remain detectable across restarts.
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         legacy = connection.execute(
             "INSERT INTO flows(repo,issue_number,state,archive_reason,archive_summary,"
             "created_at,updated_at) VALUES ('owner/legacy',3,'finalizing','abandoned','closed',"

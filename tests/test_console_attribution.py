@@ -34,74 +34,71 @@ def archive(store: Store, flow: Flow) -> Flow:
     return archived
 
 
-def test_foreign_worker_attempt_cannot_publish_or_advance_checkpoint(store, activity):
-    flow = store.flows.create_flow("owner/repo", 7, 42)
+def test_foreign_worker_attempt_cannot_publish_or_advance_checkpoint(store, activity, issue_flow):
     foreign = store.flows.create_flow("owner/repo", 8, 42)
     attempt = store.attempts.get_current_attempt(foreign)
     assert attempt is not None
-    sql_exec(store, "UPDATE console_sync SET pending=(source='worker' AND flow_id=%s)", (flow.id,))
+    sql_exec(store, "UPDATE console_sync SET pending=(source='worker' AND flow_id=%s)", (issue_flow.id,))
     sync = ConsoleSyncStore(store.database)
     pending = sync.claim()
     assert pending is not None
-    item = activity_record(flow, "worker:foreign", "worker", "message", "assistant", attempt_id=attempt.id)
-    before = activity.page(flow.id)
+    item = activity_record(issue_flow, "worker:foreign", "worker", "message", "assistant", attempt_id=attempt.id)
+    before = activity.page(issue_flow.id)
     with pytest.raises(ValueError, match="Attempt does not belong"):
         sync.finish(pending, [item], cursor="eof", more=False, limitations=[])
-    assert activity.page(flow.id) == before
+    assert activity.page(issue_flow.id) == before
     checkpoint = sql_one(store, 
         "SELECT cursor,claim_token FROM console_sync WHERE flow_id=%s AND source='worker'",
-        (flow.id,),
+        (issue_flow.id,),
     )
     assert checkpoint == {"cursor": None, "claim_token": pending.claim_token}
 
 
-def test_stale_pr_claim_cannot_publish_or_create_children_after_resume(store, activity, service):
-    flow = store.flows.create_flow("owner/repo", 7, 42)
-    attach_pr(store, flow, 17)
-    with store.connection() as connection:
+def test_stale_pr_claim_cannot_publish_or_create_children_after_resume(store, activity, service, issue_flow):
+    attach_pr(store, issue_flow, 17)
+    with store.database.connection() as connection:
         connection.execute("UPDATE console_sync SET pending=FALSE")
-        connection.execute("INSERT INTO console_sync(flow_id,source) VALUES(%s,'pr.comments')", (flow.id,))
+        connection.execute("INSERT INTO console_sync(flow_id,source) VALUES(%s,'pr.comments')", (issue_flow.id,))
     sync = ConsoleSyncStore(store.database)
     pending = sync.claim()
-    assert pending is not None and pending.attempt_id == flow.current_attempt_id and pending.pr_number == 17
-    resumed = service.resume(archive(store, flow), expected_attempt_id=flow.required_attempt_id)
+    assert pending is not None and pending.attempt_id == issue_flow.current_attempt_id and pending.pr_number == 17
+    resumed = service.resume(archive(store, issue_flow), expected_attempt_id=issue_flow.required_attempt_id)
     attach_pr(store, resumed, 18)
-    before = activity.page(flow.id)
-    item = activity_record(flow, "github:owner/repo:comment:old", "pr.comments", "comment", "reviewer")
+    before = activity.page(issue_flow.id)
+    item = activity_record(issue_flow, "github:owner/repo:comment:old", "pr.comments", "comment", "reviewer")
     assert not sync.finish(
         pending, [item], cursor="old-next", more=True, limitations=[], children=["comment.reactions:9"],
     )
-    assert activity.page(flow.id) == before
+    assert activity.page(issue_flow.id) == before
     # The Attempt/PR fence also refuses a source row restored from an older checkpoint.
     sql_exec(store, 
         "INSERT INTO console_sync(flow_id,source,claim_token) VALUES(%s,%s,%s)",
-        (flow.id, pending.source, pending.claim_token),
+        (issue_flow.id, pending.source, pending.claim_token),
     )
-    before = activity.page(flow.id)
+    before = activity.page(issue_flow.id)
     assert not sync.finish(
         pending, [item], cursor="old-next", more=True, limitations=[], children=["comment.reactions:9"],
     )
-    assert activity.page(flow.id) == before
+    assert activity.page(issue_flow.id) == before
     sync.fail(pending, "rate_limited", delay=60)
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         assert connection.execute("SELECT 1 FROM console_installation_backoff").fetchone() is None
         assert connection.execute(
-            "SELECT 1 FROM console_sync WHERE flow_id=%s AND source='comment.reactions:9'", (flow.id,),
+            "SELECT 1 FROM console_sync WHERE flow_id=%s AND source='comment.reactions:9'", (issue_flow.id,),
         ).fetchone() is None
 
 
 @pytest.mark.parametrize("new_flow", [False, True], ids=["new-attempt", "new-issue-owner"])
-def test_old_pr_webhooks_find_original_owner_but_issue_content_stays_shared(store, activity, service, new_flow):
-    flow = store.flows.create_flow("owner/repo", 7, 42)
-    attach_pr(store, flow, 17)
-    archived = archive(store, flow)
+def test_old_pr_webhooks_find_original_owner_but_issue_content_stays_shared(store, activity, service, new_flow, issue_flow):
+    attach_pr(store, issue_flow, 17)
+    archived = archive(store, issue_flow)
     current = (
-        store.flows.create_flow(flow.repo, flow.issue_number, 42) if new_flow
-        else service.resume(archived, expected_attempt_id=flow.required_attempt_id)
+        store.flows.create_flow(issue_flow.repo, issue_flow.issue_number, 42) if new_flow
+        else service.resume(archived, expected_attempt_id=issue_flow.required_attempt_id)
     )
     attach_pr(store, current, 18)
     # A PR number is not the Issue number of a different Flow in the same repository.
-    unrelated = store.flows.create_flow(flow.repo, 17, 42)
+    unrelated = store.flows.create_flow(issue_flow.repo, 17, 42)
     sync = ConsoleSyncStore(store.database)
     old_pr = {
         "repository": {"full_name": "OWNER/REPO"}, "action": "created",
@@ -127,13 +124,13 @@ def test_old_pr_webhooks_find_original_owner_but_issue_content_stays_shared(stor
             "updated_at": (current.updated_at + timedelta(seconds=1)).isoformat(),
         },
     }).console)
-    old = {item.key: item for item in activity.page(flow.id).items}
+    old = {item.key: item for item in activity.page(issue_flow.id).items}
     fresh = {item.key: item for item in activity.page(current.id).items}
-    assert old["github:owner/repo:comment:101"].attempt_id == flow.current_attempt_id
+    assert old["github:owner/repo:comment:101"].attempt_id == issue_flow.current_attempt_id
     assert fresh["github:owner/repo:comment:102"].attempt_id == current.current_attempt_id
     assert old["github:owner/repo:comment:103"].attempt_id is None
     assert fresh["github:owner/repo:comment:103"].attempt_id is None
-    assert all(item.attempt_id == flow.current_attempt_id for item in activity.versions(flow.id, "github:owner/repo:comment:101").items)
+    assert all(item.attempt_id == issue_flow.current_attempt_id for item in activity.versions(issue_flow.id, "github:owner/repo:comment:101").items)
     assert activity.page(unrelated.id).items == []
     if new_flow:
         assert "github:owner/repo:comment:101" not in fresh
@@ -141,29 +138,28 @@ def test_old_pr_webhooks_find_original_owner_but_issue_content_stays_shared(stor
     assert store.flows.get_flow(current.id) == current
 
 
-def test_check_webhooks_only_refresh_current_head_ci(store):
+def test_check_webhooks_only_refresh_current_head_ci(store, issue_flow):
     # A rerun of an old SHA can still name the current PR in the webhook.
-    flow = store.flows.create_flow("owner/repo", 7, 42)
-    attach_pr(store, flow, 17)
+    attach_pr(store, issue_flow, 17)
     sync = ConsoleSyncStore(store.database)
     payload = {
-        "repository": {"full_name": flow.repo}, "action": "completed",
+        "repository": {"full_name": issue_flow.repo}, "action": "completed",
         "check_run": {
             "id": 399, "name": "tests", "head_sha": "b" * 40, "pull_requests": [{"number": 17}],
-            "started_at": flow.created_at.isoformat(), "conclusion": "success",
+            "started_at": issue_flow.created_at.isoformat(), "conclusion": "success",
         },
     }
     sql_exec(store, "UPDATE console_sync SET pending=FALSE")
     sync.observe_webhook(normalize_webhook("check_run", "observation", payload).console)
     assert sync.claim() is None
-    assert ActivityStore(store.database).page(flow.id).items == []
+    assert ActivityStore(store.database).page(issue_flow.id).items == []
 
     payload["check_run"]["head_sha"] = "a" * 40
     sync.observe_webhook(normalize_webhook("check_run", "current", payload).console)
     claimed = sync.claim()
     assert claimed is not None and claimed.source == "pr.check_runs"
     assert sync.claim() is None
-    item, = ActivityStore(store.database).page(flow.id).items
+    item, = ActivityStore(store.database).page(issue_flow.id).items
     assert item.kind == "check" and item.metadata["head_sha"] == "a" * 40
 
 
@@ -176,19 +172,18 @@ def test_check_webhooks_only_refresh_current_head_ci(store):
     ("pr.commits", "commit", None),
     ("pr.check_runs", "check", None),
 ])
-def test_remote_claims_only_attribute_pr_owned_objects(store, service, source, kind, expected):
-    flow = store.flows.create_flow("owner/repo", 7, 42)
-    resumed = service.resume(archive(store, flow), expected_attempt_id=flow.required_attempt_id)
+def test_remote_claims_only_attribute_pr_owned_objects(store, service, source, kind, expected, issue_flow):
+    resumed = service.resume(archive(store, issue_flow), expected_attempt_id=issue_flow.required_attempt_id)
     attach_pr(store, resumed, 18)
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         connection.execute("UPDATE console_sync SET pending=FALSE")
-        connection.execute("INSERT INTO console_sync(flow_id,source) VALUES(%s,%s)", (flow.id, source))
+        connection.execute("INSERT INTO console_sync(flow_id,source) VALUES(%s,%s)", (issue_flow.id, source))
     sync = ConsoleSyncStore(store.database)
     pending = sync.claim()
     assert pending is not None and pending.attempt_id == resumed.current_attempt_id
-    item = activity_record(flow, "github:owner/repo:remote:12", source, kind, "reviewer")
+    item = activity_record(issue_flow, "github:owner/repo:remote:12", source, kind, "reviewer")
     assert sync.finish(pending, [item], cursor=None, more=False, limitations=[])
-    entry, = ActivityStore(store.database).page(flow.id).items
+    entry, = ActivityStore(store.database).page(issue_flow.id).items
     assert entry.attempt_id == (resumed.current_attempt_id if expected else None)
 
 

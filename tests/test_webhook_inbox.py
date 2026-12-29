@@ -13,7 +13,6 @@ from types import SimpleNamespace
 import pytest
 from psycopg import OperationalError
 
-from app.controler.events.webhooks import WebhookConsumer
 from app.controler.github_sync import issues
 from app.controler.workflow.service import ControlService
 from app.domain.models import DeliveryState, FlowState
@@ -25,10 +24,10 @@ from app.persistence.webhooks import DeliveryConflict, WebhookStore
 from app.persistence.workers import SettingsStore, TextSetting
 from app.plugins import get_plugin_manager
 from app.plugins.hookspecs import hookimpl
-from tests.flow_fixtures import sql_all, sql_exec, sql_one
-from tests.github import RecordingGitHub, app_client, response, rest_client
+from tests.flow_fixtures import bind_open_pr, sql_all, sql_exec, sql_one
+from tests.github import app_client, response, rest_client
 from tests.github import github_settings as app_settings
-from tests.webhook_fixtures import consumer, payload, receive, settings
+from tests.webhook_fixtures import consumer, payload, receive
 
 pytestmark = pytest.mark.usefixtures("current_issue_labels")
 
@@ -91,7 +90,7 @@ def test_blocked_inbox_lookup_filters_before_limiting_recent_traffic(store, monk
 
     from app import cli
 
-    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database_url)
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database.database_url)
     store.flows.set_quota(1)
     store.flows.create_flow("other/repo", 1, 99)
     receive(store.webhooks, "older")
@@ -202,14 +201,14 @@ def test_failure_after_event_reservation_rolls_back_business_and_replays(store, 
     assert store.flows.get_active_flow("owner/repo", 7) is None
     assert store.webhooks.list()[0].error_code == "RuntimeError"
     monkeypatch.setattr(ControlService, "create_flow", trigger)
-    sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.now(),))
+    sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.database.now(),))
     consumer(store).sweep()
     assert store.webhooks.event_seen("one")
     assert store.flows.get_active_flow("owner/repo", 7) is not None
 
 
 def test_expired_claim_is_replayed_but_old_ack_cannot_complete_it(store, monkeypatch):
-    now = store.now()
+    now = store.database.now()
     store._db._clock = lambda: now
     store.flows.set_quota(50)
     for number in range(1, 51):
@@ -248,7 +247,7 @@ def test_poison_delivery_does_not_block_following_event_and_can_retry(store, mon
     following["repository"]["full_name"] = "owner/other"
     receive(store.webhooks, "good", following)
     for _ in range(10):
-        sql_exec(store, "UPDATE events SET next_at=%s WHERE delivery_id='bad'", (store.now(),))
+        sql_exec(store, "UPDATE events SET next_at=%s WHERE delivery_id='bad'", (store.database.now(),))
         consumer(store).sweep()
     rows = {row.delivery_id: row for row in store.webhooks.list()}
     assert rows["bad"].state == "blocked" and rows["bad"].attempts == 10
@@ -271,24 +270,12 @@ def test_failed_completion_rolls_back_business_and_notifications(store, service,
         raise OperationalError("connection lost at completion")
 
     monkeypatch.setattr(WebhookStore, "complete", unavailable)
-    WebhookConsumer(
-        settings(),
-        RecordingGitHub(),
-        database=store.database,
-        plugins=service.plugins,
-        request_skill_sync=lambda: None,
-    ).sweep()
+    consumer(store, plugins=service.plugins).sweep()
     assert store.flows.get_active_flow("owner/repo", 7) is None
 
 
 def test_webhook_transaction_does_not_rebind_the_root_service(store, service):
-    worker = WebhookConsumer(
-        settings(),
-        RecordingGitHub(),
-        database=store.database,
-        plugins=service.plugins,
-        request_skill_sync=lambda: None,
-    )
+    worker = consumer(store, plugins=service.plugins)
     receive(store.webhooks)
     assert worker.sweep() == 1
     flow = service.create_flow("owner/repo", 8, 42)
@@ -300,7 +287,7 @@ def test_cleanup_preserves_pending_and_dedup_identity(store):
     consumer(store).sweep()
     receive(store.webhooks, "pending", payload(8))
     sql_exec(store, "UPDATE events SET received_at=%s, processed_at=%s WHERE delivery_id='one'",
-                 (store.now()-timedelta(days=8), store.now()-timedelta(days=8)))
+                 (store.database.now()-timedelta(days=8), store.database.now()-timedelta(days=8)))
     store.webhooks.cleanup()
     rows = {row.delivery_id: row for row in store.webhooks.list()}
     assert rows["one"].payload is None
@@ -312,7 +299,7 @@ def test_cleanup_preserves_pending_and_dedup_identity(store):
 def test_receipt_expiration_keeps_only_business_registrations(store, postgresql_url):
     # An ignored webhook and one registered directly both complete; only the latter
     # must suppress business processing if GitHub redelivers after receipt expiry.
-    now = store.now()
+    now = store.database.now()
     store._db._clock = lambda: now
     assert store.webhooks.reserve(Audit("registered", "issues", payload()), None)
     assert not store.webhooks.list() and store.webhooks.claim() is None
@@ -350,7 +337,7 @@ def test_receipt_expiration_keeps_only_business_registrations(store, postgresql_
 def test_concurrent_claim_skips_locked_repository_not_just_locked_row(store):
     # A second consumer may pass an uncommitted claim to run an unrelated repo,
     # but may not skip that claim to take a later webhook in the same repo.
-    now = store.now()
+    now = store.database.now()
     store._db._clock = lambda: now
     receive(store.webhooks, "head")
     receive(store.webhooks, "tail")
@@ -380,7 +367,7 @@ def test_distinct_receipt_waits_for_older_repository_transaction(store: Store) -
     backend: Queue[int] = Queue()
 
     def second_receipt():
-        with store.transaction() as tx, tx.connection() as conn:
+        with store.transaction() as tx, tx.database.connection() as conn:
             backend.put(conn.info.backend_pid)
             receive(tx.webhooks, "second")
 
@@ -418,10 +405,7 @@ def test_distinct_receipt_waits_for_older_repository_transaction(store: Store) -
 def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, action, current_issue_labels):
     current_issue_labels.clear()
     flow = store.flows.create_flow("owner/repo", 7, 42)
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
-    delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-    delivery.head_sha = "b" * 40
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, flow, "flow/7", 17, head="b" * 40)
     body = payload()
     body.update(action=action, pull_request={"number": 17, "merged": True,
                 "merged_at": "2026-09-18T01:00:00Z", "merge_commit_sha": "a" * 40})
@@ -446,13 +430,7 @@ def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, ac
 
     plugins = get_plugin_manager()
     plugins.register(MergeObserver())
-    worker = WebhookConsumer(
-        settings(),
-        RecordingGitHub(),
-        database=store.database,
-        plugins=plugins,
-        request_skill_sync=lambda: None,
-    )
+    worker = consumer(store, plugins=plugins)
 
     def unavailable(*args):
         raise OperationalError("connection lost at completion")
@@ -466,7 +444,7 @@ def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, ac
     assert not store.reviews.pending(flow.id)
     assert observed == []
     assert statuses == []
-    sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.now(),))
+    sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.database.now(),))
     worker.sweep()
     assert store.webhooks.list()[0].state == "done"
     assert store.webhooks.event_seen("route")
@@ -507,7 +485,7 @@ def test_retry_cannot_be_overtaken_by_cancellation(store, monkeypatch, current_i
     # Cancellation must wait for the older accepted trigger, including its backoff.
     assert consumer(store).sweep() == 0
     monkeypatch.setattr(ControlService, 'create_flow', trigger)
-    sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.now(),))
+    sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.database.now(),))
     assert consumer(store).sweep() == 2
     assert store.flows.get_active_flow('owner/repo', 7) is None
 

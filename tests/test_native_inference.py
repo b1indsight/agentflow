@@ -17,6 +17,7 @@ from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.codex import CodexAgent
 from tests.async_helpers import wait_signal
+from tests.fakes import CODEX_HANDSHAKE
 from tests.test_amp_driver import THREAD, stream
 
 DRIVERS = {"codex": CodexAgent, "amp": AmpCodingAgent, "agy": AgyAgent}
@@ -60,14 +61,7 @@ async def test_schema_calls_use_existing_cwd_and_clean_only_owned_files(monkeypa
             assert "enabled=false" in " ".join(args)
             script = f"""
 import json, sys
-def read(method):
-    msg = json.loads(input())
-    assert msg["method"] == method
-    return msg["params"]
-def send(**msg):
-    print(json.dumps(msg), flush=True)
-read("initialize"); send(id=1, result={{}})
-read("initialized")
+{CODEX_HANDSHAKE}
 thread = read("thread/resume" if {resume!r} else "thread/start")
 assert thread["approvalPolicy"] == "never"
 assert thread["sandbox"] == ("danger-full-access" if {resume!r} else "read-only")

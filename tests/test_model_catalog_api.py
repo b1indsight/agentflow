@@ -3,12 +3,11 @@ from unittest.mock import AsyncMock
 
 import httpx
 
-from app.controler.http.api import create_app
-from app.worker.config import WorkerSettings
 from app.worker.runtime import WorkerRuntime
 from tests.access import AccessIssuer
 from tests.test_remote_e2e import remote_connection
 from tests.test_workspace_dispatch import wait_until
+from tests.worker_fixtures import worker_settings
 
 
 async def test_catalog_unions_live_workers_and_survives_partial_failure(server_runtime, tmp_path, monkeypatch):
@@ -21,10 +20,7 @@ async def test_catalog_unions_live_workers_and_survives_partial_failure(server_r
 
     runtime = server_runtime()
     issuer = AccessIssuer()
-    await runtime.access.close()
-    runtime.access = issuer.auth
-    app = create_app(runtime)
-    app.state.runtime = runtime
+    app = await issuer.install(runtime)
     path = "/api/settings/model-catalog"
     async with AsyncExitStack() as stack:
         http = await stack.enter_async_context(httpx.AsyncClient(
@@ -41,8 +37,9 @@ async def test_catalog_unions_live_workers_and_survives_partial_failure(server_r
              "agy": [[model("gemini", "high", "low")], []]},
             {"codex": [[model("b", "high"), model("c")], CatalogUnavailable()]},
         )):
-            worker = WorkerRuntime(WorkerSettings(worker_id=f"w{i}", worker_token="worker-secret",
-                                   allowed_coding_agents=tuple(catalogs), serve_ws_url="wss://unused", worker_root=tmp_path / str(i)))
+            worker = WorkerRuntime(worker_settings(
+                tmp_path / str(i), worker_id=f"w{i}", allowed_coding_agents=tuple(catalogs),
+            ))
             for agent, responses in catalogs.items():
                 monkeypatch.setattr(worker._agents[agent], "discover_models", AsyncMock(side_effect=responses))
             await stack.enter_async_context(remote_connection(runtime, worker))
@@ -78,9 +75,8 @@ async def test_legacy_codex_app_server_catalog_folds_into_codex(server_runtime, 
     assert list(legacy.catalogs) == ["codex"] and [m.id for m in legacy.catalogs["codex"] or []] == ["shared"]
 
     runtime = server_runtime()
-    worker = WorkerRuntime(WorkerSettings(
-        worker_id="w0", worker_token="worker-secret", allowed_coding_agents=("codex", "codex-app-server"),
-        serve_ws_url="wss://unused", worker_root=tmp_path,
+    worker = WorkerRuntime(worker_settings(
+        tmp_path, worker_id="w0", allowed_coding_agents=("codex", "codex-app-server"),
     ))
     discovery = AsyncMock(return_value=[CatalogModel(id="shared", displayName="Shared", efforts=["low"])])
     monkeypatch.setattr(worker._agents["codex"], "discover_models", discovery)

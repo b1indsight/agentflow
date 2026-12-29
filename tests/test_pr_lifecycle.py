@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from app import github as gh
-from app.contracts.protocol.execution import CodingResult, ExecutionStopped, Succeeded
+from app.contracts.protocol.execution import CodingResult, Succeeded
 from app.contracts.result_models import ResultPending
 from app.controler.github_sync.pull_requests import PullRequestService
 from app.controler.workflow.job_scheduling import JobSchedulingService
@@ -23,9 +23,9 @@ from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.assignments import AssignmentStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_one
+from tests.flow_fixtures import apply_flow_event, enqueue_job, pause_current_delivery, sql_one
 from tests.github import RecordingGitHub, record_call
-from tests.test_coordinator import coordinator
+from tests.test_coordinator import coordinator, start_coding
 from tests.test_review_batches import batch_for, feedback, ingest, settle
 from tests.test_revision_delivery import verified_result
 from tests.test_revision_recovery import accept
@@ -38,7 +38,7 @@ from tests.test_revision_recovery import (
 from tests.test_workflow_transactions import accepted_coding
 from tests.webhook_fixtures import DeliveryFixture
 from tests.worker_fixtures import server_callbacks
-from tests.workspace_fixtures import register_worker, report_settled
+from tests.workspace_fixtures import confirm_stop, register_worker, report_settled
 
 
 @pytest.fixture
@@ -109,14 +109,7 @@ async def test_closed_binding_waits_for_started_executor_stop_before_reuse(
     if started:
         assert store.flows.get_flow_execution(flow.id).released_at is None
         stop, = store.stops.pending_for_worker("worker")
-        assert store.stops.confirm(
-            "worker",
-            ExecutionStopped(
-                **stop.fence().model_dump(),
-                execution_nonce="owned",
-            ),
-            "new-epoch",
-        )
+        assert confirm_stop(store, "worker", stop, "new-epoch")
         report_settled(store, stop.job_id, epoch="new-epoch", stopped=True)
     assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
     assert store.flows.get_flow_execution(flow.id).released_at is not None
@@ -127,12 +120,10 @@ async def test_closed_binding_waits_for_started_executor_stop_before_reuse(
 async def test_closed_missing_journal_preserves_late_result_and_reopen(store, pending_revision, monkeypatch, server_runtime):
     flow, job, task, github, subject = pending_revision
     assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
-        pause_delivery(tx.attempts.get_delivery(flow.id), attempts=tx.attempts, assignments=tx.assignments)
+    pause_current_delivery(store, flow.id)
     store.workers.worker_disconnected("worker-a", "disconnected during closed PR", "epoch")
     register_worker(store, "worker-a", repo=flow.repo, epoch="restart")
-    runtime = server_runtime(github=github, clock=store.now)
+    runtime = server_runtime(github=github, clock=store.database.now)
     handler = server_callbacks(runtime, "worker-a", "restart")
     # Missing journal is not proof of execution failure: its original result may still arrive.
     recovery = handler.recovery
@@ -198,7 +189,7 @@ async def test_lifecycle_hint_during_query_schedules_a_fresh_observation(store, 
     github = GitHub(flow, "closed")
     github.before_return = lambda: store.reconcile.hint(flow.id)
     await check(store, flow, github)
-    assert store.reconcile.get(flow.id).next_at <= store.now()
+    assert store.reconcile.get(flow.id).next_at <= store.database.now()
     github.before_return = None
     github.remote = github.remote.model_copy(update={"state": "open"})
     await PullRequestService(
@@ -409,15 +400,11 @@ async def test_close_during_capability_preparation_never_dispatches(store, pendi
 
     async def close_before_return(installation, full_name):
         secret = await original(installation, full_name)
-        with store.transaction() as tx:
-            tx.lock_workflow(flow.id)
-            pause_delivery(
-                tx.attempts.get_delivery(flow.id), attempts=tx.attempts, assignments=tx.assignments
-            )
+        pause_current_delivery(store, flow.id)
         return secret
 
     monkeypatch.setattr(gh.Installation, "create_push_capability", close_before_return)
-    runtime = server_runtime(github=github, clock=store.now)
+    runtime = server_runtime(github=github, clock=store.database.now)
     handler = server_callbacks(runtime, "worker-a", "epoch")
     prepared = await handler.coordinator.initialize_execution(job, "worker-a", "token", "epoch")
     assert prepared is models.JobState.DONE
@@ -429,8 +416,7 @@ async def test_inflight_revision_is_acknowledged_without_reopening_closed_delive
     store, pending_revision, monkeypatch
 ):
     flow, job, task, github, subject = pending_revision
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_coding(store, subject, job, task.attempt_id, "token")
     github.sha = "revision"
     remote = GitHub(flow, head_sha="revision")
     async def observe_remote(pr):
@@ -468,18 +454,14 @@ async def test_close_after_comment_dispatch_recovers_only_the_existing_marker(st
 
     async def close_and_lose_response(issue, body):
         await original(issue, body)
-        with store.transaction() as tx:
-            tx.lock_workflow(job.flow_id)
-            pause_delivery(
-                tx.attempts.get_delivery(job.flow_id), attempts=tx.attempts, assignments=tx.assignments
-            )
+        pause_current_delivery(store, job.flow_id)
         raise gh.GitHubError(gh.GitHubErrorKind.TRANSIENT, "comment")
 
     monkeypatch.setattr(gh.Issue, "comment", close_and_lose_response)
     subject = coordinator(store, github)
     with pytest.raises(ResultPending):
         await subject.results.apply(job.id)
-    future = store.now() + timedelta(seconds=300)
+    future = store.database.now() + timedelta(seconds=300)
     monkeypatch.setattr(store._db, "_clock", lambda: future)
     assert await subject.results.apply(job.id) is models.JobState.DONE
     assert len(github.comments) == 1
@@ -495,8 +477,7 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
     register_worker(store, "worker", repo=flow.repo, epoch="epoch")
     from tests.test_coordinator import claim_coding
 
-    github = RecordingGitHub()
-    github.refs = {}
+    github = RecordingGitHub(refs={})
     job = await claim_coding(store, coordinator(store, github), worker="worker")
     attempt = store.attempts.get_current_attempt(flow)
     delivery = store.attempts.get_delivery(flow.id)
@@ -561,7 +542,7 @@ def test_close_and_queued_retirement_roll_back_together(store, lifecycle_flow, m
 
     monkeypatch.setattr(AssignmentStore, "retire_queued_work", fail)
     with pytest.raises(RuntimeError), store.transaction() as tx:
-        tx.lock_workflow(flow.id)
+        tx.database.lock_workflow(flow.id)
         pause_delivery(tx.attempts.get_delivery(flow.id), attempts=tx.attempts, assignments=tx.assignments)
     assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.OPEN
     assert store.jobs.get_job(queued.id).state is models.JobState.QUEUED
@@ -591,7 +572,7 @@ async def test_reopen_retained_signals_stay_retired_across_batches_and_restart(
     batch = batch_for(store, first)
     assert len(batch.feedback) == MAX_DISCUSSIONS
     with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
+        tx.database.lock_workflow(flow.id)
         tx.reviews.relayed(batch_for(tx, first))
         consumed = ([FeedbackRef(item_id=f.item_id, version=f.version) for f in batch.feedback]
                     if outcome is BatchState.COMPLETED else [])
@@ -602,7 +583,7 @@ async def test_reopen_retained_signals_stay_retired_across_batches_and_restart(
     assert archived is not None and archived.metadata["archive_reason"] == "abandoned"
     assert settle(store) == []
 
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as restarted:
         assert settle(restarted) == []
         assert restarted.jobs.list_jobs(flow.id) == []
         assert ActivityStore(restarted.database).archived(flow.id, flow.current_attempt_id) == archived

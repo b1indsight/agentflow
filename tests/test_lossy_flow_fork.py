@@ -24,7 +24,7 @@ from app.worker.workspace.vcs_cmd import vcs_stdout
 from tests.flow_fixtures import publish_history_page
 from tests.test_conversation_e2e import OTHER_SESSION, resume_with_history
 from tests.test_conversation_history import SESSION, import_attempt, message, rollout
-from tests.test_coordinator import claim_coding
+from tests.test_coordinator import claim_coding, start_coding
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_vcs import _git
@@ -235,8 +235,7 @@ async def test_concurrent_forks_belong_to_callers_and_preserve_direct_children(s
     store.attempts.bind_delivery(b.required_attempt_id, "feat/second-caller", base_branch=b.base_branch)
     register_worker(store, "worker-b", repo=b.repo, epoch="epoch")
     job = await claim_coding(store, subject, worker="worker-b")
-    assert store.assignments.start_assignment(job.id, b.required_attempt_id, "worker-b", "token", "epoch")
-    subject.mark_started(job, "worker-b")
+    start_coding(store, subject, job, b.required_attempt_id, "token", worker="worker-b")
 
     def create(worker, job_id, origin=None):
         identity = ExecutionIdentity(job_id=job_id, assignment_token="token")

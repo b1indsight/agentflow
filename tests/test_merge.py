@@ -7,7 +7,6 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
-from app.contracts.protocol.execution import ExecutionStopped
 from app.controler.config import ServerSettings
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.service import ControlService
@@ -17,12 +16,12 @@ from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
-from tests.flow_fixtures import enqueue_job
+from tests.flow_fixtures import bind_open_pr, enqueue_job, sql_exec
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
 from tests.test_workflow_transactions import accepted_coding
 from tests.webhook_fixtures import DeliveryFixture
-from tests.workspace_fixtures import report_settled
+from tests.workspace_fixtures import confirm_stop, report_settled
 
 
 def merge_payload(flow: Flow) -> dict:
@@ -57,13 +56,12 @@ async def route_merge(store: Store, flow: Flow, event: str = "merge-1", payload=
 
 
 @pytest.fixture
-def merge_flow(store: Store) -> Flow:
-    flow = store.flows.create_flow("owner/repo", 7, 42)
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
-    delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-    delivery.head_sha = "b" * 40  # A squash/rebase merge need not equal the PR head.
-    store.attempts.update_delivery(delivery)
-    return flow
+def merge_flow(store: Store, issue_flow: Flow) -> Flow:
+    bind_open_pr(
+        store, issue_flow, issue_flow.initial_branch, 17,
+        head="b" * 40,  # A squash/rebase merge need not equal the PR head.
+    )
+    return issue_flow
 
 
 @pytest.mark.parametrize("boundary", ["notice", "activity"])
@@ -148,9 +146,8 @@ async def test_merge_archives_business_without_waiting_for_worker(store, request
         job, _ = accepted_coding(store, receive=False)
         flow = store.flows.get_flow(job.flow_id)
         if binding == "released":
-            with store.database.connection() as connection:
-                connection.execute("UPDATE flow_executions SET released_at=%s WHERE flow_id=%s",
-                                   (store.now(), flow.id))
+            sql_exec(store, "UPDATE flow_executions SET released_at=%s WHERE flow_id=%s",
+                     (store.database.now(), flow.id))
         elif binding == "offline":
             store.workers.worker_disconnected("worker-a", connection_epoch="epoch-a")
     execution = store.flows.get_flow_execution(flow.id)
@@ -188,9 +185,7 @@ async def test_merge_retires_review_but_keeps_resources_until_stop_cleanup(store
     assert [j.id for j in store.jobs.list_jobs(flow.id) if j.kind is JobKind.CODING] == [job.id]
     assert store.flows.get_flow_execution(flow.id).released_at is None
     stop, = store.stops.pending_for_worker("worker-a")
-    assert store.stops.confirm("worker-a", ExecutionStopped(
-        **stop.fence().model_dump(), execution_nonce="original-executor",
-    ), "epoch-a")
+    assert confirm_stop(store, "worker-a", stop, "epoch-a", nonce="original-executor")
     assert store.flows.get_flow_execution(flow.id).released_at is not None
     notice = store.jobs.list_jobs(flow.id)[-1]
     assert notice.assigned_worker_id is None and notice.kind is JobKind.ARCHIVE

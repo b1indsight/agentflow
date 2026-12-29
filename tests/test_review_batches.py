@@ -99,16 +99,16 @@ def test_legacy_frozen_context_keeps_digest_and_completed_decision(store, review
         verdict=models.TriageVerdict(verdict=models.Verdict.ANSWER, confidence=1, reason="Known", answer="Ten"),
     )
     with store.transaction() as tx:
-        tx.lock_workflow(review_flow.id)
+        tx.database.lock_workflow(review_flow.id)
         assert tx.reviews.freeze_context(batch, snapshot) == snapshot
         tx.reviews.record_decision(batch, decision)
         tx.reviews.complete(batch.id, BatchState.COMPLETED, list(batch.feedback))
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         stored = connection.execute(
             "SELECT context FROM review_batches WHERE id=%s", (batch.id,),
         ).fetchone()["context"]
         assert "task_content" not in stored
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as restarted:
         fresh = restarted.reviews.get_batch(batch.id)
         assert fresh.context.digest == digest and fresh.decision == decision
         assert fresh.state is BatchState.COMPLETED
@@ -133,7 +133,7 @@ def test_delivery_and_feedback_are_one_transaction(store, review_flow, clock, mo
 
 def test_settle_deadline_survives_new_store(store, review_flow, clock):
     ingest(store, review_flow, feedback(clock))
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as restarted:
         assert settle(restarted) == []
         clock.now += timedelta(seconds=76)
         jobs = settle(restarted)
@@ -152,7 +152,7 @@ def test_batch_completion_cannot_consume_new_comments_or_edits(store, review_flo
     ingest(store, review_flow, feedback(clock, 102), "second")
     assert claim(store, clock) == []  # A running batch owns the Flow until result completion.
     with store.transaction() as tx:
-        tx.lock_workflow(review_flow.id)
+        tx.database.lock_workflow(review_flow.id)
         tx.reviews.complete(batch.id, BatchState.COMPLETED, batch.feedback)
     next_job = settle(store)[0]
     next_batch = batch_for(store, next_job)
@@ -214,7 +214,7 @@ def test_wait_needs_new_feedback(store, review_flow, clock):
     ingest(store, review_flow, feedback(clock))
     batch = batch_for(store, claim(store, clock)[0])
     with store.transaction() as tx:
-        tx.lock_workflow(review_flow.id)
+        tx.database.lock_workflow(review_flow.id)
         tx.reviews.complete(batch.id, BatchState.WAITING, [])
     assert claim(store, clock) == []
     ingest(store, review_flow, feedback(clock, 102, body="Use 10."), "answer")
@@ -248,7 +248,7 @@ def test_unchanged_comment_from_another_flow_is_not_new_feedback(store, review_f
 
     def poll(update):
         with store.transaction() as tx:
-            tx.lock_workflow(later.id)
+            tx.database.lock_workflow(later.id)
             tx.reviews.observe_feedback(later.id, later.current_attempt_id, [update],
                                         tx.reviews.observation_boundary(), 75)
 

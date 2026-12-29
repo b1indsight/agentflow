@@ -60,11 +60,11 @@ def receive(inbox, delivery="one", body=None):
     return inbox.receive(delivery, "issues", body, hashlib.sha256(json.dumps(body).encode()).hexdigest())
 
 
-def consumer(store, request_skill_sync=lambda: None):
+def consumer(store, request_skill_sync=lambda: None, *, plugins=None):
     return WebhookConsumer(
         settings(),
         RecordingGitHub(),
         database=store.database,
-        plugins=get_plugin_manager(),
+        plugins=get_plugin_manager() if plugins is None else plugins,
         request_skill_sync=request_skill_sync,
     )

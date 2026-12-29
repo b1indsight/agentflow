@@ -39,7 +39,7 @@ from app.worker.workspace.workspaces import RepositoryWorkspaces
 from tests.flow_fixtures import sql_all, sql_exec
 from tests.github import NATIVE_PULL_REQUEST_REFETCH, AsyncEndpoint, install_client, rest_client
 from tests.review_memory import judge_decision
-from tests.test_coordinator import apply_result
+from tests.test_coordinator import apply_result, start_coding
 from tests.test_review_context import pr_data
 from tests.test_review_resolution import feedback, human, snapshot
 from tests.test_vcs import _git, _jj
@@ -572,8 +572,7 @@ async def revision_control(store, completed_open_initial, revision_feedback, req
     task = await subject.prepare(job)
     assert isinstance(task, CodingTask)
     assert task.purpose == purpose
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "revision-token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_coding(store, subject, job, task.attempt_id, "revision-token")
     github.comments.clear()
     github.comment_bodies.clear()
     github.review_requests.clear()
@@ -658,14 +657,18 @@ async def test_resolve_payloads_only_carry_their_threads_current_and_historical_
     assert sum(len(effect.model_dump_json()) for effect in resolves) < 3 * len(remote.model_dump_json())
 
 
+def assert_feedback_still_pending(store, job):
+    assert [(f.item_id, f.version) for f in store.reviews.pending(job.flow_id)] == [
+        (f.item_id, f.version) for f in store.reviews.for_job(job).feedback
+    ]
+
+
 async def test_control_preserves_omitted_feedback_and_does_not_rereview_noop(revision_control):
     store, github, job, subject, task = revision_control
     result = verified_result(task)
     await apply_result(subject, job, result)
     await subject.results.apply(job.id)
-    assert [(f.item_id, f.version) for f in store.reviews.pending(job.flow_id)] == [
-        (f.item_id, f.version) for f in store.reviews.for_job(job).feedback
-    ]
+    assert_feedback_still_pending(store, job)
     assert store.reviews.for_job(job).state.value == "waiting"
     assert github.review_requests == []
     assert len(github.comments) == 1
@@ -690,9 +693,7 @@ async def test_failed_revision_keeps_diagnostics_local(revision_control, stage, 
     assert (detail in failure.body) is public
     assert store.results.list_effects(job.id) == []
     assert github.comments == github.review_requests == []
-    assert [(f.item_id, f.version) for f in store.reviews.pending(job.flow_id)] == [
-        (f.item_id, f.version) for f in store.reviews.for_job(job).feedback
-    ]
+    assert_feedback_still_pending(store, job)
     assert store.flows.get_flow_execution(job.flow_id).released_at is None
 
 
@@ -719,9 +720,7 @@ async def test_thread_mapping_errors_stay_local_without_consuming_feedback(revis
         item_id=item.item_id, version=item.version, comment_id=item.github_id, note="Fixed",
     )]))
     assert await apply_result(subject, job, result) is models.JobState.DONE
-    assert [(f.item_id, f.version) for f in store.reviews.pending(job.flow_id)] == [
-        (f.item_id, f.version) for f in store.reviews.for_job(job).feedback
-    ]
+    assert_feedback_still_pending(store, job)
     assert store.reviews.for_job(job).state.value == "waiting"
     assert github.comments == ["修订交付（无新提交）：Already satisfied"]
     assert github.thread_replies == github.review_requests == []
@@ -752,9 +751,7 @@ async def test_control_checks_actual_pr_and_lineage(revision_control, monkeypatc
     result = verified_result(task)
     assert (await apply_result(subject, job, result)).value == "failed"
     assert store.attempts.get_delivery(job.flow_id).head_sha == task.previous_head_sha
-    assert [(f.item_id, f.version) for f in store.reviews.pending(job.flow_id)] == [
-        (f.item_id, f.version) for f in store.reviews.for_job(job).feedback
-    ]
+    assert_feedback_still_pending(store, job)
     assert not github.review_requests
     assert github.comments == []
     if change == "renamed-repository":
@@ -813,9 +810,7 @@ async def test_revision_rejects_fabricated_or_conflicting_feedback(revision_cont
                                   comment_id=item.github_id, reason="Later")] if kind == "conflict" else [],
     )
     assert (await apply_result(subject, job, verified_result(task, output=output))).value == "failed"
-    assert [(f.item_id, f.version) for f in store.reviews.pending(job.flow_id)] == [
-        (f.item_id, f.version) for f in store.reviews.for_job(job).feedback
-    ]
+    assert_feedback_still_pending(store, job)
     assert not github.review_requests
     assert github.comments == []
 

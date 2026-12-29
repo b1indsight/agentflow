@@ -19,7 +19,6 @@ from app.contracts.protocol.messages import parse_server_message
 from app.contracts.protocol.workspace import SkillRepositorySource
 from app.contracts.receipts import decode_result_inbox
 from app.controler.console.events import FlowEventStream
-from app.controler.http.api import create_app
 from app.controler.workflow.service import ControlService
 from app.domain import models
 from app.github import GitHubError, GitHubErrorKind, Installation, RemoteRef
@@ -147,8 +146,17 @@ def remote_flow(
         worker.root_lock.release()
 
 
+def prepare_caller(stack, root, monkeypatch, start) -> WorkerRuntime:
+    caller = WorkerRuntime(worker_settings(root, worker_id="worker-2"))
+    caller.root_lock.acquire()
+    stack.callback(caller.root_lock.release)
+    caller.initialize()
+    monkeypatch.setattr(caller._agents["codex"], "start", start)
+    return caller
+
+
 @asynccontextmanager
-async def remote_connection(server, worker):
+async def remote_connection(server, worker, *, shutdown=True):
     """Keep the existing duplex wire while sharing runtime setup with HTTP history tests."""
     sock, conn = queue_pair(worker.settings.worker_id)
     tasks = [
@@ -156,12 +164,14 @@ async def remote_connection(server, worker):
         asyncio.create_task(run_worker(worker, conn)),
     ]
     try:
-        yield
+        serving, working = tasks
+        yield working, serving
     finally:
         for task in tasks:
             task.cancel()
         outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-        await asyncio.gather(*(execution.shutdown() for execution in worker.executions.values()))
+        if shutdown:
+            await asyncio.gather(*(execution.shutdown() for execution in worker.executions.values()))
         for outcome in outcomes:
             if isinstance(outcome, Exception):
                 raise outcome
@@ -326,10 +336,7 @@ async def test_console_reads_live_diff_and_keeps_only_completed_counts(store, re
     # Later local edits and disconnects must not change the last completed execution's counts.
     flow, server, _, worker, agent = remote_flow
     issuer = AccessIssuer()
-    await server.access.close()
-    server.access = issuer.auth
-    app = create_app(server)
-    app.state.runtime = server
+    app = await issuer.install(server)
     endpoint = f"/api/flows/{flow.id}"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
                                  headers=issuer.headers()) as http:

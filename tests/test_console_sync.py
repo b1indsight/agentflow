@@ -19,7 +19,7 @@ from app.controler.console.sync import ConsoleSynchronizer
 from app.controler.workers.conversation import ConversationService
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.service import FlowReadOnly
-from app.domain.models import DeliveryState, JobKind
+from app.domain.models import JobKind
 from app.github import GitHubApp
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
@@ -27,7 +27,14 @@ from app.persistence.console_sync import ConsoleSyncStore, SyncClaim
 from app.persistence.history_archive import HistoryWriteError, HistoryWriter
 from app.persistence.history_migration import HistoryMigration
 from app.persistence.store import Store
-from tests.flow_fixtures import activity_record, enqueue_job, sql_all, sql_exec, sql_one
+from tests.flow_fixtures import (
+    activity_record,
+    bind_open_pr,
+    enqueue_job,
+    sql_all,
+    sql_exec,
+    sql_one,
+)
 from tests.workspace_fixtures import register_worker
 
 
@@ -69,7 +76,7 @@ async def test_history_only_reconnect_preserves_publication_and_cannot_read_work
     claim = sync.claim()
     assert claim is not None and claim.source == "worker"
     before = activity.history(issue_flow.id, issue_flow.required_attempt_id)
-    with store.connection() as c:
+    with store.database.connection() as c:
         c.execute("UPDATE flows SET history_only=true,is_issue_owner=false WHERE id=%s", (issue_flow.id,))
         c.execute("UPDATE console_sync SET pending=false,dirty=false")
     register_worker(store, "w", repo=issue_flow.repo, epoch="again")
@@ -102,9 +109,7 @@ async def test_direct_task_registers_only_real_remote_sources_and_still_reads_wo
     names = {row["source"] for row in sql_all(store, "SELECT source FROM console_sync")}
     assert names == {"github", "worker"}
 
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
-    delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, flow, flow.initial_branch, 17)
     remote = sync.store.claim()
     assert remote and remote.source == "github" and remote.pr_number == 17
     await sync.handle(remote)
@@ -116,10 +121,8 @@ async def test_direct_task_registers_only_real_remote_sources_and_still_reads_wo
 
 async def test_queued_historical_ci_is_retired_without_github_reads(store, issue_flow):
     # Old deployments may leave several leased SHA jobs for the same PR in one batch.
-    delivery = store.attempts.bind_delivery(issue_flow.required_attempt_id, issue_flow.initial_branch)
-    delivery.pr_number, delivery.state, delivery.head_sha = 17, DeliveryState.OPEN, "c" * 40
-    store.attempts.update_delivery(delivery)
-    with store.connection() as connection:
+    bind_open_pr(store, issue_flow, issue_flow.initial_branch, 17, head="c" * 40)
+    with store.database.connection() as connection:
         connection.execute("UPDATE console_sync SET pending=FALSE")
         connection.execute("INSERT INTO console_sync(flow_id,source) SELECT %s,unnest(%s::text[])", (
             issue_flow.id, ["commit.check_runs:" + "a" * 40, "commit.check_runs:" + "b" * 40,
@@ -201,7 +204,7 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     only_worker(store._db)
     if resume_during_read:
         # Resume dirtied the in-flight source; its repeat retains the 100ms backoff.
-        due = store.now() + timedelta(milliseconds=100)
+        due = store.database.now() + timedelta(milliseconds=100)
         monkeypatch.setattr(store.database, "_clock", lambda: due)
     again = sync.store.claim()
     assert again and again.cursor == "jsonl-v1:eof-checkpoint"
@@ -262,7 +265,7 @@ def test_reconnect_and_publication_use_the_same_lock_order(store, issue_flow):
     backend: Queue[int] = Queue()
 
     def reconnect():
-        with store.transaction() as tx, tx.connection() as connection:
+        with store.transaction() as tx, tx.database.connection() as connection:
             connection.execute("SET LOCAL statement_timeout='5s'")
             backend.put(connection.info.backend_pid)
             register_worker(tx, "w", repo=issue_flow.repo, epoch="new")
@@ -483,10 +486,9 @@ async def test_legacy_availability_limitations_force_a_fresh_scan_and_clear(
 
 
 async def test_shutdown_during_failed_batch_waits_for_real_database_threads(
-    store: Store, monkeypatch: pytest.MonkeyPatch
+    store: Store, monkeypatch: pytest.MonkeyPatch, issue_flow
 ) -> None:
     # Failure starts cancellation cleanup; shutdown must not cancel that drain again.
-    store.flows.create_flow("owner/repo", 7, 42)
     sync = ConsoleSynchronizer(Mock(), Mock(), database=store._db)
     claim = sync.store.claim()
     assert claim is not None
@@ -501,7 +503,7 @@ async def test_shutdown_during_failed_batch_waits_for_real_database_threads(
 
     def blocking(done: Event) -> None:
         try:
-            with store.connection() as connection:
+            with store.database.connection() as connection:
                 connection.execute("SELECT 1")
                 entered.put(True)
                 if entered.qsize() == 3:
@@ -557,9 +559,8 @@ async def test_shutdown_during_failed_batch_waits_for_real_database_threads(
 
 
 @pytest.mark.parametrize("cancel", [False, True])
-async def test_batch_drains_siblings_before_retry_or_shutdown(store, monkeypatch, cancel):
+async def test_batch_drains_siblings_before_retry_or_shutdown(store, monkeypatch, cancel, issue_flow):
     # A failed page or shutdown must not leave siblings holding DB capacity.
-    store.flows.create_flow("owner/repo", 7, 42)
     sync = ConsoleSynchronizer(Mock(), Mock(), database=store._db)
     claim = sync.store.claim()
     assert claim is not None
@@ -622,12 +623,9 @@ def test_stale_claim_cannot_publish_and_rate_limit_pauses_installation_not_worke
     sync = ConsoleSyncStore(store._db)
     first = sync.claim()
     assert first and first.source == "github"
-    with store._db.connection() as connection:
-        connection.execute(
-            "UPDATE console_sync SET claim_until=now()-interval '1 second'"
-            " WHERE flow_id=%s AND source='github'",
-            (issue_flow.id,),
-        )
+    sql_exec(store,
+             "UPDATE console_sync SET claim_until=now()-interval '1 second'"
+             " WHERE flow_id=%s AND source='github'", (issue_flow.id,))
     replacement = sync.claim()
     assert replacement and replacement.claim_token != first.claim_token
     assert not sync.finish(first, [], cursor=None, more=False, limitations=[])

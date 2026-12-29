@@ -21,7 +21,7 @@ from app.persistence.console import ConsoleStore
 from app.persistence.database import required
 from app.persistence.store import Store
 from scripts.migrate_ask import migrate
-from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec
+from tests.flow_fixtures import apply_flow_event, commit_result, enqueue_job, request_stop, sql_exec
 
 
 def identity(name: str) -> str:
@@ -64,11 +64,18 @@ def claim(store: Store, worker: str = "a", token: str = "token", epoch: str = "e
     return job
 
 
+def claimed_workspace(store: Store) -> tuple[models.Job, models.WorkspaceInventory]:
+    connect(store, "a")
+    item = provision(store, "a")
+    queued(store)
+    return claim(store), item
+
+
 def finish(store: Store, job: models.Job) -> None:
     assert job.assigned_worker_id is not None and job.assignment_token is not None
     terminal = Failed(job_id=job.id, assignment_token=job.assignment_token, error="test outcome")
     assert store.assignments.record_assignment_result(job.id, job.assigned_worker_id, job.assignment_token, "epoch", terminal) == "pending"
-    assert store.jobs.complete_persisted_result(job.id, models.JobState.FAILED)
+    assert commit_result(store, job.id, models.JobState.FAILED)
 
 
 def test_demand_never_claims_without_registered_inventory(store: Store) -> None:
@@ -277,10 +284,7 @@ def test_execution_limit_upgrade_and_reconnect(store: Store) -> None:
 
 @pytest.mark.parametrize("expired", [False, True])
 def test_dispatch_starts_an_execution_lease_only_for_a_live_reservation(store: Store, monkeypatch, expired) -> None:
-    connect(store, "a")
-    provision(store, "a")
-    queued(store)
-    job = claim(store)
+    job, _ = claimed_workspace(store)
     assert job.lease_expires_at is not None
     now = job.lease_expires_at if expired else job.lease_expires_at - timedelta(seconds=1)
     monkeypatch.setattr(store.database, "_clock", lambda: now)
@@ -345,10 +349,7 @@ def test_competing_claims_cannot_overlap_flow_or_workspace(store: Store) -> None
 
 
 def test_late_inventory_and_reconnect_cannot_erase_claim(store: Store) -> None:
-    connect(store, "a")
-    item = provision(store, "a")
-    queued(store)
-    job = claim(store)
+    job, item = claimed_workspace(store)
     assert store.workers.report_workspace("a", "epoch", item)
     current = next(w for w in store.workers.list_workspaces("a") if w.workspace == item.workspace)
     assert current.current_job_id == job.id
@@ -365,10 +366,7 @@ def test_late_inventory_and_reconnect_cannot_erase_claim(store: Store) -> None:
 def test_recovery_before_inventory_page_uses_existing_durable_fence(store: Store) -> None:
     # Recovery and inventory pages are independently sliced. Existing execution
     # evidence remains valid, but its row cannot accept new work until reported.
-    connect(store, "a")
-    provision(store, "a")
-    queued(store)
-    job = claim(store)
+    job, _ = claimed_workspace(store)
     attempt = required(store.flows.get_flow(job.required_flow_id)).current_attempt_id
     assert attempt is not None
     assert store.assignments.start_assignment(job.id, attempt, "a", "token", "epoch")
@@ -383,15 +381,12 @@ def test_recovery_before_inventory_page_uses_existing_durable_fence(store: Store
         job.id, "a", "token", "new", Failed(job_id=job.id, assignment_token="token", error="done"),
     ) == "pending"
     assert JobSchedulingService(store.database).assign_job("a", "another", "new") is None
-    assert store.jobs.complete_persisted_result(job.id, models.JobState.FAILED)
+    assert commit_result(store, job.id, models.JobState.FAILED)
     assert claim(store, token="after", epoch="new").workspace == identity("a:owner/other:0")
 
 
 def test_terminal_commit_reuses_binding_without_ack_and_preserves_drain(store: Store) -> None:
-    connect(store, "a")
-    item = provision(store, "a")
-    queued(store)
-    job = claim(store)
+    job, item = claimed_workspace(store)
     next_job = enqueue_job(store, job.required_flow_id, models.JobKind.CODING)
     status = evaluate(store.assignments.scheduling_snapshot([job.required_flow_id]))[job.required_flow_id]
     assert status.summary.reason == "prior_job"
@@ -417,9 +412,7 @@ def test_stop_receipt_clears_exact_claim_before_cleanup_without_touching_sibling
     for job in jobs:
         assert job.assignment_token is not None
         assert store.assignments.authorize_dispatch(job.id, "a", job.assignment_token, "epoch")
-        with store.transaction() as tx:
-            tx.lock_workflow(job.required_flow_id)
-            tx.stops.request(job.required_flow_id)
+        request_stop(store, job.required_flow_id)
     intents = store.stops.pending_for_worker("a")
     assert len(intents) == 2
     provision(store, "a", repo="owner/other")
@@ -435,10 +428,7 @@ def test_stop_receipt_clears_exact_claim_before_cleanup_without_touching_sibling
 
 
 def test_stop_and_terminal_replays_after_reuse_cannot_clear_successor(store: Store, service) -> None:
-    connect(store, "a")
-    item = provision(store, "a")
-    queued(store)
-    job = claim(store)
+    job, item = claimed_workspace(store)
     assert store.assignments.authorize_dispatch(job.id, "a", "token", "epoch")
     finish(store, job)
     service.cancel(required(store.flows.get_flow(job.required_flow_id)))
@@ -462,10 +452,7 @@ def test_stop_and_terminal_replays_after_reuse_cannot_clear_successor(store: Sto
 
 
 def test_release_advances_once_and_reconnect_accepts_lower_inventory_without_reviving_binding(store: Store) -> None:
-    connect(store, "a")
-    item = provision(store, "a")
-    queued(store)
-    job = claim(store)
+    job, item = claimed_workspace(store)
     finish(store, job)
     # A business transaction can fail after release; neither ownership nor its
     # generation may escape the rollback and advertise a reusable successor.
@@ -498,15 +485,12 @@ def test_release_advances_once_and_reconnect_accepts_lower_inventory_without_rev
 
 
 def test_started_control_failure_retains_unknown_writer_claim(store: Store) -> None:
-    connect(store, "a")
-    provision(store, "a")
-    queued(store)
-    job = claim(store)
+    job, _ = claimed_workspace(store)
     attempt = required(store.flows.get_flow(job.required_flow_id)).current_attempt_id
     assert attempt is not None
     assert store.assignments.start_assignment(job.id, attempt, "a", "token", "epoch")
     store.jobs.record_control_result(job, Failed(job_id=job.id, assignment_token="token", error="lost"), "lost")
-    assert store.jobs.complete_persisted_result(job.id, models.JobState.FAILED)
+    assert commit_result(store, job.id, models.JobState.FAILED)
     enqueue_job(store, job.required_flow_id, models.JobKind.CODING)
     assert not store.flows.release_flow_execution(job.required_flow_id)
     assert JobSchedulingService(store.database).assign_job("a", "unsafe", "epoch") is None
@@ -515,13 +499,10 @@ def test_started_control_failure_retains_unknown_writer_claim(store: Store) -> N
 
 @pytest.mark.parametrize("corruption", ["missing", "generation"])
 def test_missing_or_wrong_workspace_rejects_every_assignment_api(store: Store, corruption: str) -> None:
-    connect(store, "a")
-    provision(store, "a")
-    queued(store)
-    job = claim(store)
+    job, _ = claimed_workspace(store)
     attempt = required(store.flows.get_flow(job.required_flow_id)).current_attempt_id
     assert attempt is not None
-    with store.connection() as conn:
+    with store.database.connection() as conn:
         if corruption == "missing":
             conn.execute("DELETE FROM workers WHERE worker_id='a' AND workspace=%s", (job.workspace,))
         else:
@@ -668,7 +649,7 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
                 flows.archive_attempt(fresh, delivery)
         sql_exec(store, 
             "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at)"
-            " VALUES (%s,'a',%s,1,%s)", (flow.id, slot.workspace, store.now()),
+            " VALUES (%s,'a',%s,1,%s)", (flow.id, slot.workspace, store.database.now()),
         )
         flow = required(store.flows.get_flow(flow.id))
         # An old queued archive must remain unclaimable even on a merged, finalizing Flow.
@@ -804,7 +785,7 @@ def test_prepare_backoff_blocks_demand_and_claim_until_due(store: Store) -> None
     provision(store, "a")
     job = queued(store)
     flow_id = job.required_flow_id
-    sql_exec(store, "UPDATE jobs SET prepare_next_at=%s WHERE id=%s", (store.now() + timedelta(hours=1), job.id))
+    sql_exec(store, "UPDATE jobs SET prepare_next_at=%s WHERE id=%s", (store.database.now() + timedelta(hours=1), job.id))
     assert evaluate(store.assignments.scheduling_snapshot([flow_id]))[flow_id].summary.reason == "prepare_backoff"
     assert not store.assignments.workspace_demand("a", "epoch")
     assert JobSchedulingService(store.database).assign_job("a", "early", "epoch") is None
@@ -821,9 +802,7 @@ def test_stop_pending_blocks_idle_binding_until_confirmation(store: Store) -> No
     assert store.assignments.authorize_dispatch(first.id, "a", "token", "epoch")
     finish(store, first)
     pending = enqueue_job(store, flow_id, models.JobKind.CODING)
-    with store.transaction() as tx:
-        tx.lock_workflow(flow_id)
-        tx.stops.request(flow_id)
+    request_stop(store, flow_id)
     assert evaluate(store.assignments.scheduling_snapshot([flow_id]))[flow_id].summary.reason == "stop_pending"
     assert not store.assignments.workspace_demand("a", "epoch")
     assert JobSchedulingService(store.database).assign_job("a", "early", "epoch") is None

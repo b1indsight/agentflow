@@ -17,7 +17,7 @@ from app.persistence.flows import FlowStore
 from tests.test_merge import merge_payload, route_merge
 from tests.test_workflow_transactions import accepted_coding
 from tests.worker_fixtures import server_callbacks
-from tests.workspace_fixtures import register_worker
+from tests.workspace_fixtures import confirm_stop, register_worker
 
 
 async def test_archive_release_rolls_back_and_replays_atomically(store, service, monkeypatch):
@@ -79,9 +79,7 @@ async def test_merge_after_abandonment_cannot_adopt_a_released_binding(
     flow, _subject, _github, _request, _result = completed_open_initial
     service.cancel(flow)
     stop, = store.stops.pending_for_worker("worker-a")
-    assert store.stops.confirm(
-        "worker-a", ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"), "epoch",
-    )
+    assert confirm_stop(store, "worker-a", stop, "epoch")
     with pytest.raises(ValueError, match="archived"):
         service.retry(flow)
     activity = ActivityStore(store.database)
@@ -112,7 +110,7 @@ async def test_expired_merged_executor_is_pinned_until_original_worker_returns(s
     flow = store.flows.get_flow(old.flow_id)
     await route_merge(store, flow)
     store.workers.worker_disconnected("worker-a", connection_epoch="epoch-a")
-    now = store.now()
+    now = store.database.now()
     store._db._clock = lambda: now + timedelta(hours=1)
     store.assignments.sweep_expired_assignments()
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED

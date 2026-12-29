@@ -22,8 +22,7 @@ pytestmark = pytest.mark.usefixtures("recording_resources")
 
 async def pending_results(store, count):
     """Persist real assigned/started worker failures, leaving application to the caller."""
-    github = RecordingGitHub()
-    github.refs = {}
+    github = RecordingGitHub(refs={})
     subject = coordinator(store, github)
     jobs = []
     for _ in range(count):

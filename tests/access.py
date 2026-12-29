@@ -34,6 +34,15 @@ class AccessIssuer:
             transport=httpx.MockTransport(self.respond),
         ))
 
+    async def install(self, runtime):
+        from app.controler.http.api import create_app
+
+        await runtime.access.close()
+        runtime.access = self.auth
+        app = create_app(runtime)
+        app.state.runtime = runtime
+        return app
+
     def respond(self, request: httpx.Request) -> httpx.Response:
         assert str(request.url) == "https://test.cloudflareaccess.com/cdn-cgi/access/certs"
         self.requests += 1

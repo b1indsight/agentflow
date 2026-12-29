@@ -20,6 +20,7 @@ from tests.test_coordinator import (
     coordinator,
     finish_initial,
     finish_naming_and_claim,
+    start_coding,
 )
 from tests.test_revision_delivery import revision_output, verified_result
 from tests.workspace_fixtures import register_worker, report_settled
@@ -41,8 +42,7 @@ async def delegated(store, service, recording_resources, request):
     for worker in ("worker-a", "worker-b"):
         register_worker(store, worker, repo=parent.repo, epoch="epoch")
     a = await claim_coding(store, subject)
-    assert store.assignments.start_assignment(a.id, a.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(a, "worker-a")
+    start_coding(store, subject, a, a.attempt_id, "token")
     task = subject.load_coding_task(a)
     base = "unowned" if getattr(request, "param", None) == "unowned" else task.branch
     github.refs[base] = "b" * 40
@@ -53,8 +53,7 @@ async def delegated(store, service, recording_resources, request):
     )
     initial = await finish_initial(store, subject, worker="worker-b")
     b = await finish_naming_and_claim(store, subject, initial, "worker-b", "token", "epoch", branch="fix/csv")
-    assert store.assignments.start_assignment(b.id, b.attempt_id, "worker-b", "token", "epoch")
-    subject.mark_started(b, "worker-b")
+    start_coding(store, subject, b, b.attempt_id, "token", worker="worker-b")
     child = subject.load_coding_task(b)
     github.refs[child.branch] = "abc123"
     other = store.flows.create_flow(parent.repo, 42, 42)

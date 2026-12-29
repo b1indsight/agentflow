@@ -144,11 +144,10 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
         assert worker.workspaces.inference_path.is_dir()
         peers = Gateway[wire_messages.WorkerMessageUnion, wire_messages.ServerMessageUnion]()
         host_transport, worker_transport = in_process_transport_pair()
-        github = RecordingGitHub()
-        github.refs = {}
+        github = RecordingGitHub(refs={})
         host, state = _make_host(store, peers, coordinator(store, github))
         host_task = asyncio.create_task(host(host_transport))
-        worker_task = asyncio.create_task(worker._serve_connection(worker_transport))
+        worker_task = asyncio.create_task(worker.transport.serve(worker_transport, worker._build_callbacks))
         try:
             # Assignments can keep arriving while Git is still preparing the first workspace.
             # Restart the stall deadline on either milestone; require every claim before reconnecting.
@@ -165,7 +164,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
             assert set(worker.running) == initial  # Connection cleanup does not own agents.
             host_transport, worker_transport = in_process_transport_pair()
             host_task = asyncio.create_task(host(host_transport))
-            worker_task = asyncio.create_task(worker._serve_connection(worker_transport))
+            worker_task = asyncio.create_task(worker.transport.serve(worker_transport, worker._build_callbacks))
             await wait_until(lambda: worker.connected)
             callbacks = state["callbacks"]
             assert callbacks is not None
@@ -254,8 +253,7 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
             await send(raw)
 
         monkeypatch.setattr(worker_transport, "send_text", record_message)
-        github = RecordingGitHub()
-        github.refs = {}
+        github = RecordingGitHub(refs={})
 
         def patch_demand(cb):
             if failure == "filesystem_error":
@@ -265,7 +263,7 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
 
         host, _ = _make_host(store, peers, coordinator(store, github), on_callbacks=patch_demand)
         host_task = asyncio.create_task(host(host_transport))
-        worker_task = asyncio.create_task(worker._serve_connection(worker_transport))
+        worker_task = asyncio.create_task(worker.transport.serve(worker_transport, worker._build_callbacks))
         try:
             while good_job.id not in worker.running:
                 await worker.wait_for_progress(worker_task, host_task)

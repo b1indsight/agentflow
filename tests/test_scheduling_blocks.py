@@ -16,7 +16,7 @@ from app.persistence.store import Store
 from tests.flow_fixtures import enqueue_job
 from tests.github import RecordingGitHub
 from tests.test_completion import identity
-from tests.test_coordinator import apply_result, claim_coding, coordinator
+from tests.test_coordinator import apply_result, claim_coding, coordinator, start_coding
 from tests.test_revision_delivery import revision_output, verified_result
 from tests.test_workspace_claims import connect, inventory, provision
 from tests.workspace_fixtures import report_settled
@@ -36,8 +36,7 @@ async def test_waiting_parent(store, service, recording_resources, monkeypatch, 
     if mode in ("prequeued", "replace"):
         service.append_agent_task(parent.id, "More work", str(uuid4()))
     job = await claim_coding(store, subject)
-    assert store.assignments.start_assignment(job.id, job.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_coding(store, subject, job, job.attempt_id, "token")
     child = subject.tools.create_flow(
         CreateFlow(task_content="Count", base_branch="main", notify=[f"flow:{parent.id}"]).to_call(identity(job)),
         worker_id="worker-a", connection_epoch="epoch",
@@ -66,8 +65,7 @@ async def test_waiting_parent(store, service, recording_resources, monkeypatch, 
         service.dispatch_pending_inputs()
         followup = JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch")
         assert followup.id < job.id
-        assert store.assignments.start_assignment(followup.id, followup.attempt_id, "worker-a", "token", "epoch")
-        subject.mark_started(followup, "worker-a")
+        start_coding(store, subject, followup, followup.attempt_id, "token")
         finish["wait_for"] = [child] if mode == "replace" else None
         output = revision_output(summary="Updated", finish=finish)
         result = verified_result(subject.load_coding_task(followup), output=output,
@@ -106,7 +104,7 @@ async def test_waiting_parent(store, service, recording_resources, monkeypatch, 
     with monkeypatch.context() as patch:
         patch.setattr(type(db), "lock_workers", lambda _: pytest.fail("unchanged scan locked Workers"))
         scan_blocks(db)
-    with closing(Store(store.database_url, clock=lambda: later)) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: later)) as restarted:
         restarted.init_db()
         restarted.workers.recover_abandoned_assignments()
         scan_blocks(restarted.database)
@@ -155,8 +153,7 @@ async def _waiting_owner(store, service, subject, worker, backend):
     connect(store, worker, 1)
     provision(store, worker)
     job = await claim_coding(store, subject, worker=worker)
-    assert store.assignments.start_assignment(job.id, job.attempt_id, worker, "token", "epoch")
-    subject.mark_started(job, worker)
+    start_coding(store, subject, job, job.attempt_id, "token", worker=worker)
     child = service.create_flow(parent.repo, None, 42, task_content="Child", coding_agent=backend)
     store.flows.set_child_flow_ids(parent.id, [child.id])
     task = subject.load_coding_task(job)

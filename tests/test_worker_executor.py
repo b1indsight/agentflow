@@ -699,6 +699,15 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
     binding = journal.workspace_target(journal.assignment)
     repo = pool.get(binding).path
 
+    def start_ask(name, job_id, task):
+        state = ExecutionState(tmp_path / f"{name}-state", flow_id=journal.assignment.flow_id)
+        state.record_received(assignment_args(
+            flow_id=journal.assignment.flow_id, job_id=job_id, assignment_token=f"ask-{name}",
+            workspace=binding.workspace, generation=binding.generation, task=task, with_secret=False,
+        ))
+        state.record_started()
+        return ExecutionContext(state)
+
     # 1. Existing-branch Ask with no optional skills short-circuits with zero agent calls.
     idle_agent = RecordingAgent()
     idle_agent.start = AsyncMock(side_effect=AssertionError("short-circuit should not invoke agent"))
@@ -706,14 +715,9 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
         flow_id=journal.assignment.flow_id, attempt_id=1, repo="owner/repo",
         input=execution_rpc.PreparationInput(issue_number=None, task_content="Reuse branch", need_naming=False),
     )
-    journal_short = ExecutionState(tmp_path / "short-state", flow_id=journal.assignment.flow_id)
-    journal_short.record_received(assignment_args(
-        flow_id=journal.assignment.flow_id, job_id=10,
-        workspace=binding.workspace, generation=binding.generation,
-    ).model_copy(update={"assignment_token": "ask-short", "task": ask_short, "secret": None}))
-    journal_short.record_started()
+    short_context = start_ask("short", 10, ask_short)
     executor = WorkerExecutor(idle_agent, workspaces=pool)
-    result = await executor.execute(ask_short, None, context=ExecutionContext(journal_short), tool_caller=RecordingToolCaller())
+    result = await executor.execute(ask_short, None, context=short_context, tool_caller=RecordingToolCaller())
     assert result == execution_rpc.AskResult(output=execution_rpc.PreparationOutput())
 
     # 2. Ask mode rejects dirty edits and cleans them on retry while preserving ignored links.
@@ -730,15 +734,10 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
 
     ask_named = ask_short.model_copy(deep=True)
     ask_named.input.need_naming = True
-    journal_dirty = ExecutionState(tmp_path / "dirty-state", flow_id=journal.assignment.flow_id)
-    journal_dirty.record_received(assignment_args(
-        flow_id=journal.assignment.flow_id, job_id=11,
-        workspace=binding.workspace, generation=binding.generation,
-    ).model_copy(update={"assignment_token": "ask-dirty", "task": ask_named, "secret": None}))
-    journal_dirty.record_started()
+    dirty_context = start_ask("dirty", 11, ask_named)
     with pytest.raises(VcsVerificationError, match="uncommitted changes"):
         await WorkerExecutor(DirtyAskAgent(), workspaces=pool).execute(
-            ask_named, None, context=ExecutionContext(journal_dirty), tool_caller=RecordingToolCaller(),
+            ask_named, None, context=dirty_context, tool_caller=RecordingToolCaller(),
         )
     assert (repo / "dirty.txt").exists()
 
@@ -748,14 +747,9 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
             assert not (cwd / "dirty.txt").exists() and (cwd / ".agents/skills/kept").read_text() == "skill"
             return models.CodingExecutionResult("ask-clean", '{"title":"Good","branch_slug":"fix/clean"}', 0)
 
-    journal_retry = ExecutionState(tmp_path / "retry-state", flow_id=journal.assignment.flow_id)
-    journal_retry.record_received(assignment_args(
-        flow_id=journal.assignment.flow_id, job_id=12,
-        workspace=binding.workspace, generation=binding.generation,
-    ).model_copy(update={"assignment_token": "ask-retry", "task": ask_named, "secret": None}))
-    journal_retry.record_started()
+    retry_context = start_ask("retry", 12, ask_named)
     retried = await WorkerExecutor(CleanAskAgent(), workspaces=pool).execute(
-        ask_named, None, context=ExecutionContext(journal_retry), tool_caller=RecordingToolCaller(),
+        ask_named, None, context=retry_context, tool_caller=RecordingToolCaller(),
     )
     assert retried == execution_rpc.AskResult(
         output=execution_rpc.PreparationOutput(title="Good", branch_slug="fix/clean", session_id="ask-clean"),

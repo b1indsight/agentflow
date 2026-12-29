@@ -8,6 +8,7 @@ from contextlib import closing, nullcontext
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 from psycopg import sql
@@ -28,7 +29,7 @@ from app.persistence.store import Store
 from app.worker import resources
 from tests import github as github_fakes
 from tests.database_fixtures import reset_schema, reset_sql, temporary_schema
-from tests.flow_fixtures import enqueue_job, open_flow
+from tests.flow_fixtures import bind_open_pr, enqueue_job, open_flow
 from tests.github import RecordingGitHub
 from tests.worker_cpu import fixed_cpu
 from tests.workspace_fixtures import register_worker, report_settled
@@ -138,21 +139,35 @@ def recording_resources(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(repo_api, "fetch_repository", github_fakes.record_fetch_repository)
     monkeypatch.setattr(repo_api, "fetch_ref", github_fakes.record_fetch_ref)
     monkeypatch.setattr(Installation, "create_push_capability", github_fakes.record_create_push_capability)
-    monkeypatch.setattr(Repository, "compare_commits", github_fakes.RecordingRepository.compare_commits)
+    monkeypatch.setattr(Repository, "compare_commits", github_fakes.record_compare_commits)
     monkeypatch.setattr(pr_api, "find_pull_request_by_head", github_fakes.record_find_pull_request_by_head)
     monkeypatch.setattr(pr_api, "open_pull_request", github_fakes.record_open_pull_request)
     monkeypatch.setattr(thread_api, "list_review_threads", github_fakes.record_list_review_threads)
     monkeypatch.setattr(thread_api, "fetch_threads", github_fakes.record_fetch_threads)
+
     for resource in (Issue, PullRequest):
-        for method in ("comment", "find_comment", "fetch_labels", "add_label", "remove_label"):
-            monkeypatch.setattr(resource, method, getattr(github_fakes.RecordingIssue, method))
-    for method in ("refetch", "fetch_comments"):
-        monkeypatch.setattr(Issue, method, getattr(github_fakes.RecordingIssue, method))
-    for method in ("refetch", "fetch_reviewers", "request_reviewers", "fetch_comments",
-                   "fetch_reviews", "list_files", "list_review_comments"):
-        monkeypatch.setattr(PullRequest, method, getattr(github_fakes.RecordingPullRequest, method))
-    for method in ("fetch_comments", "refetch", "find_reply", "reply", "fetch_resolution", "resolve"):
-        monkeypatch.setattr(ReviewThread, method, getattr(github_fakes.RecordingReviewThread, method))
+        monkeypatch.setattr(resource, "comment", github_fakes.record_issue_comment)
+        monkeypatch.setattr(resource, "find_comment", github_fakes.record_issue_find_comment)
+        monkeypatch.setattr(resource, "fetch_labels", github_fakes.record_issue_fetch_labels)
+        monkeypatch.setattr(resource, "add_label", github_fakes.record_issue_add_label)
+    monkeypatch.setattr(Issue, "refetch", github_fakes.record_issue_refetch)
+    monkeypatch.setattr(Issue, "fetch_comments", github_fakes.record_issue_fetch_comments)
+    monkeypatch.setattr(PullRequest, "refetch", github_fakes.record_pr_refetch)
+    monkeypatch.setattr(PullRequest, "fetch_reviewers", github_fakes.record_pr_fetch_reviewers)
+    monkeypatch.setattr(PullRequest, "request_reviewers", github_fakes.record_pr_request_reviewers)
+    monkeypatch.setattr(PullRequest, "fetch_comments", github_fakes.record_pr_fetch_comments)
+    monkeypatch.setattr(PullRequest, "fetch_reviews", github_fakes.record_pr_fetch_reviews)
+    monkeypatch.setattr(ReviewThread, "refetch", github_fakes.record_thread_refetch)
+    monkeypatch.setattr(ReviewThread, "find_reply", github_fakes.record_thread_find_reply)
+    monkeypatch.setattr(ReviewThread, "reply", github_fakes.record_thread_reply)
+    monkeypatch.setattr(ReviewThread, "resolve", github_fakes.record_thread_resolve)
+
+    for target, method in (
+        (Issue, "remove_label"), (PullRequest, "remove_label"),
+        (PullRequest, "list_files"), (PullRequest, "list_review_comments"),
+        (ReviewThread, "fetch_comments"), (ReviewThread, "fetch_resolution"),
+    ):
+        monkeypatch.setattr(target, method, Mock(side_effect=AssertionError(f"unexpected {target.__name__}.{method}")))
 
 
 @pytest.fixture(scope="session")
@@ -289,10 +304,7 @@ def delivered_revision_flow(store):
     assert JobSchedulingService(store.database).assign_job("worker-a", "initial", "epoch") is not None
     assert store.assignments.finish_assignment(initial.id, "worker-a", "initial", models.JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
-    delivery.pr_number, delivery.state = 17, models.DeliveryState.OPEN
-    delivery.head_sha, delivery.base_branch = "baseline", "main"
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, flow, "flow/1", 17, head="baseline", base="main")
     return flow
 
 
@@ -307,16 +319,15 @@ def initial_body():
 
 
 @pytest.fixture
-async def prepared_initial(store: Store, recording_resources: None, request, initial_body):
+async def prepared_initial(store: Store, service, recording_resources: None, request, initial_body):
     """Reuse the INITIAL workflow up to its prepared tool receipt, before terminal acceptance."""
     from app.contracts.protocol.common import call_header
     from app.contracts.protocol.execution import CodingResult, CodingTask
     from app.contracts.protocol.tools import FlowToolArguments, FlowToolRequest
-    from app.controler.workflow.service import ControlService
-    from tests.test_coordinator import claim_coding, coordinator
+    from tests.test_coordinator import claim_coding, coordinator, start_coding
 
     content = getattr(request, "param", None)
-    flow = ControlService(database=store.database).create_flow(
+    flow = service.create_flow(
         "owner/repo", None if content is not None else 8, 42, task_content=content, base_branch="trunk",
     )
     assert flow is not None
@@ -328,8 +339,7 @@ async def prepared_initial(store: Store, recording_resources: None, request, ini
     task = subject.load_coding_task(job)
     assert isinstance(task, CodingTask)
     github.refs[task.branch] = "abc123"
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_coding(store, subject, job, task.attempt_id, "token")
     request = FlowToolRequest(
         **call_header(), method="flow.open_pr",
         arguments=FlowToolArguments(
