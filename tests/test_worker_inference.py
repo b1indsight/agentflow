@@ -75,11 +75,12 @@ def test_enqueuing_ask_enforces_capacity_before_mutating_queue(store):
     assert required(queue.reserved(Resource.DEFAULT)).job_id == second.id
 
 
-def test_standalone_ask_retains_console_dispatch_counter(store):
+def test_console_preserves_standalone_ask_kind_and_claim_count(store):
     flow = store.flows.create_flow("owner/repo", 8, 42)
     job = store.jobs.enqueue_ask(AskTask(input=request()), flow_id=flow.id)
     summary = next(item for item in ConsoleStore(store.database).jobs(flow.id).items if item.id == job.id)
-    assert job.kind is JobKind.ASK and summary.kind == "inference" and summary.attempt == 0
+    assert summary.kind == job.kind == JobKind.ASK
+    assert summary.attempt == job.attempt == 0
 
 
 async def settled(store, job, state):
