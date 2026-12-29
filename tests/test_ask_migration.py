@@ -48,7 +48,7 @@ def historical_job(store, flow, *, success, wrong_request=False):
     if not success:
         budget["summary"] = {
             "logical_call_id": task.request_id, "attempts": 3, "max_attempts": 3, "stop_reason": "max_attempts",
-            "last_failure_code": failure.code, "finished_at": store.now().isoformat(), "elapsed_ms": 100,
+            "last_failure_code": failure.code, "finished_at": store.database.now().isoformat(), "elapsed_ms": 100,
         }
     state = "done" if success else "failed"
     sql_exec(store, """UPDATE jobs SET state=%s, assignment_token='old', budget=%s, result_payload=%s,

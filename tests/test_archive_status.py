@@ -126,7 +126,7 @@ def settle_cleanup(store):
 
 def due(store, job_id):
     sql_exec(store, "UPDATE result_effects SET next_attempt_at=%s WHERE job_id=%s",
-                       (store.now(), job_id))
+                       (store.database.now(), job_id))
 
 
 def archive_adapter(tmp_path, monkeypatch, transport, *, invalid_key=False):
@@ -450,7 +450,7 @@ async def test_archive_keeps_dispatch_evidence_when_token_expires_after_post(sto
             if len(requests) > 1:
                 return httpx.Response(503, json={"message": "token service unavailable"})
             return httpx.Response(201, json={"token": "test-token", "expires_at":
-                (store.now() + timedelta(hours=1)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")})
+                (store.database.now() + timedelta(hours=1)).astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")})
         # The POST may have committed. Expiry must not let a later SDK auth failure erase it.
         assert request.url.path.endswith("/comments")
         cache._cache = None
@@ -545,7 +545,7 @@ async def test_add_label_retries_definition_read_but_not_write(tmp_path, monkeyp
 
 async def test_archive_rate_limit_waits_until_reset_without_retry_after(store, tmp_path, monkeypatch, archive_resources):
     _flow, job, _, _github, subject = await pending_archive(store)
-    reset = datetime.fromtimestamp(int(store.now().timestamp()) + 3600, UTC)
+    reset = datetime.fromtimestamp(int(store.database.now().timestamp()) + 3600, UTC)
     requests = []
 
     def transport(request):
@@ -630,7 +630,7 @@ async def test_restart_recovers_comment_before_receipt(store, monkeypatch, archi
     assert len(github.notifications) == 1
 
     # Use a new connection pool, then replay the same inbox just as serve startup does.
-    with closing(Store(store.database_url)) as reopened:
+    with closing(Store(store.database.database_url)) as reopened:
         reopened.results.recover_claims()
         restarted = coordinator(reopened, github)
         assert await restarted.results.apply(job.id) is JobState.DONE

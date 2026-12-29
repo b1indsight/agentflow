@@ -326,8 +326,8 @@ async def test_reconnect_retires_unstarted_job_without_worker_ack(store, server_
     if cause == "control":
         terminal = execution.Failed(job_id=job.id, assignment_token="token", error="preparation failed")
         with store.transaction() as tx:
-            tx.lock_workflow(flow.id)
-            locked = required(tx.lock_job(job.id))
+            tx.database.lock_workflow(flow.id)
+            locked = required(tx.database.lock_job(job.id))
             tx.jobs.record_control_result(locked, terminal, terminal.error)
 
     assert [e.job_id for e in recovery.build_ledger().entries] == [job.id]
@@ -337,7 +337,7 @@ async def test_reconnect_retires_unstarted_job_without_worker_ack(store, server_
     else:
         # A restart can separate writing the failure receipt from applying it.
         await recovery.reconcile([], final=True)
-        due = store.now() + recovery.interval
+        due = store.database.now() + recovery.interval
         assert recovery.reconcile_due(due).entries[0].result is RecoveryResult.RETAINED
         pending = required(store.jobs.get_job(job.id))
         assert pending.result_received_at is not None and pending.result_applied_at is None

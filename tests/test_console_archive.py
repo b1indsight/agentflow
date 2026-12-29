@@ -314,7 +314,7 @@ def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(s
 @pytest.mark.isolated_schema
 def test_pending_archive_notifications_survive_queue_upgrade(store):
     # Pre-upgrade queues only recorded the original worker and session.
-    with store.connection() as conn:
+    with store.database.connection() as conn:
         conn.execute("ALTER TABLE jobs RENAME COLUMN target_worker_id TO unused_target")
         conn.execute("DROP INDEX worker_archive_job_identity")
         conn.execute("DROP TABLE worker_flow_archives")

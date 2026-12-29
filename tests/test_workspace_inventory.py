@@ -476,7 +476,7 @@ def merged_business(store, flow_id):
     if delivery is None:
         delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
     delivery.state, delivery.pr_number = models.DeliveryState.MERGED, 17
-    delivery.merged_at, delivery.merge_commit_sha = store.now(), "a" * 40
+    delivery.merged_at, delivery.merge_commit_sha = store.database.now(), "a" * 40
     store.attempts.update_delivery(delivery)
     with store.flows.locked(flow.id) as context:
         flow = context.flow
@@ -488,15 +488,15 @@ def merged_business(store, flow_id):
 
 
 def uncertain_effect(store, job_id):
-    with store.connection() as conn:
+    with store.database.connection() as conn:
         conn.execute(
             "INSERT INTO result_applications(job_id,digest,plan,created_at) VALUES (%s,'test','{}',%s)",
-            (job_id, store.now()),
+            (job_id, store.database.now()),
         )
         conn.execute(
             "INSERT INTO result_effects(job_id,effect_key,position,payload,state,dispatched_at,next_attempt_at)"
             " VALUES (%s,'uncertain-comment',0,'{\"kind\":\"comment\"}','uncertain',%s,%s)",
-            (job_id, store.now(), store.now()),
+            (job_id, store.database.now(), store.database.now()),
         )
 
 
@@ -528,8 +528,8 @@ def test_archived_stop_settlement_reuses_only_exact_cleaned_generation(store, mo
     if blocker in {"remote-result", "remote-effect"}:
         assert not store.stops.confirm("a", receipt, "epoch")
         assert not store.workers.report_workspace("a", "epoch", fresh)
-        with store.connection() as conn:
-            conn.execute("UPDATE jobs SET result_applied_at=%s WHERE id=%s", (store.now(), job.id))
+        with store.database.connection() as conn:
+            conn.execute("UPDATE jobs SET result_applied_at=%s WHERE id=%s", (store.database.now(), job.id))
             conn.execute("UPDATE result_effects SET receipt='{}' WHERE job_id=%s", (job.id,))
     successor = queued(store, 3)
     assert JobSchedulingService(store.database).assign_job("a", "too-soon", "epoch") is None
@@ -569,7 +569,7 @@ def test_only_local_merge_notice_is_independent_of_resource_settlement(store, mi
     notice = enqueue_job(store, flow.id, models.JobKind.ARCHIVE)
     payload = {"version": 3, "source": "control", "terminal": {
         "type": "merge_archive", "job_id": notice.id, "flow_id": flow.id, "attempt_id": notice.attempt_id,
-        "repo": flow.repo, "pr_number": 17, "merged_at": store.now().isoformat(),
+        "repo": flow.repo, "pr_number": 17, "merged_at": store.database.now().isoformat(),
         "merge_commit_sha": "a" * 40,
     }}
     if mismatch in {"version", "source"}:
@@ -579,7 +579,7 @@ def test_only_local_merge_notice_is_independent_of_resource_settlement(store, mi
     sql_exec(store, 
         "UPDATE jobs SET state='running',result_payload=%s,result_digest='test',result_received_at=%s,"
         " assigned_worker_id=%s,kind=%s WHERE id=%s",
-        (Jsonb(payload), store.now(), "a" if mismatch == "assigned" else None,
+        (Jsonb(payload), store.database.now(), "a" if mismatch == "assigned" else None,
          models.JobKind.CODING if mismatch == "kind" else models.JobKind.ARCHIVE, notice.id),
     )
     uncertain_effect(store, notice.id)

@@ -110,7 +110,7 @@ async def test_expired_merged_executor_is_pinned_until_original_worker_returns(s
     flow = store.flows.get_flow(old.flow_id)
     await route_merge(store, flow)
     store.workers.worker_disconnected("worker-a", connection_epoch="epoch-a")
-    now = store.now()
+    now = store.database.now()
     store._db._clock = lambda: now + timedelta(hours=1)
     store.assignments.sweep_expired_assignments()
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED

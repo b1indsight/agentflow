@@ -104,7 +104,7 @@ async def test_waiting_parent(store, service, recording_resources, monkeypatch, 
     with monkeypatch.context() as patch:
         patch.setattr(type(db), "lock_workers", lambda _: pytest.fail("unchanged scan locked Workers"))
         scan_blocks(db)
-    with closing(Store(store.database_url, clock=lambda: later)) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: later)) as restarted:
         restarted.init_db()
         restarted.workers.recover_abandoned_assignments()
         scan_blocks(restarted.database)

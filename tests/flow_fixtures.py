@@ -55,13 +55,13 @@ def open_flow(store, issue_number=7, pr_number=17):
 
 def request_stop(store: Store, flow_id: int) -> None:
     with store.transaction() as tx:
-        tx.lock_workflow(flow_id)
+        tx.database.lock_workflow(flow_id)
         tx.stops.request(flow_id)
 
 
 def pause_current_delivery(store: Store, flow_id: int) -> None:
     with store.transaction() as tx:
-        tx.lock_workflow(flow_id)
+        tx.database.lock_workflow(flow_id)
         delivery = required(tx.attempts.get_delivery(flow_id))
         pause_delivery(delivery, attempts=tx.attempts, assignments=tx.assignments)
 
@@ -82,17 +82,17 @@ def commit_result(store: Store, job_id: int, state: JobState) -> bool:
 
 
 def sql_exec(store: Store, query: Any, params: Any = None) -> None:
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         connection.execute(query, params)
 
 
 def sql_one(store: Store, query: Any, params: Any = None) -> Any:
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         return connection.execute(query, params).fetchone()
 
 
 def sql_all(store: Store, query: Any, params: Any = None) -> list[Any]:
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         return connection.execute(query, params).fetchall()
 
 def activity_record(flow: Flow, key: str, source: str, kind: str, author: str, **fields: Any) -> Observation:

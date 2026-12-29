@@ -123,7 +123,7 @@ def test_resume_does_not_replay_prior_feedback_or_cursors(store, service):
             body="Old delivery only",
             signal="request_changes",
             submitted=True,
-            updated_at=store.now(),
+            updated_at=store.database.now(),
         ),
         settle_seconds=0,
         submit_grace_seconds=0,
@@ -221,7 +221,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
         assert store.workers.report_workspace("worker-a", "epoch", item)
     assert store.flows.get_flow_execution(flow.id).released_at is None
     store.workers.worker_disconnected("worker-a", connection_epoch="epoch")
-    later = store.now() + timedelta(days=1)
+    later = store.database.now() + timedelta(days=1)
     monkeypatch.setattr(store._db, "_clock", lambda: later)
     store.assignments.sweep_expired_assignments()
     assert store.flows.get_flow_execution(flow.id).released_at is None
@@ -275,7 +275,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
 @pytest.mark.ledger_unverified
 def test_restart_does_not_invent_a_missing_ledger_origin(store):
     # A manual row without creation evidence must remain detectable across restarts.
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         legacy = connection.execute(
             "INSERT INTO flows(repo,issue_number,state,archive_reason,archive_summary,"
             "created_at,updated_at) VALUES ('owner/legacy',3,'finalizing','abandoned','closed',"

@@ -3,15 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import contextmanager
 from copy import copy
 from datetime import datetime, timedelta
 
-from psycopg import Connection
-
-from app.domain.models import Flow, Job, utcnow
+from app.domain.models import utcnow
 from app.persistence.assignments import AssignmentStore
-from app.persistence.database import Database, Row
+from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
 from app.persistence.github_sync import ReconcileStore
 from app.persistence.jobs import JobStore
@@ -58,15 +56,8 @@ class Store:
         self.projects = ProjectStore(db)
 
     @property
-    def database_url(self) -> str:
-        return self._db.database_url
-
-    @property
     def database(self) -> Database:
         return self._db
-
-    def connection(self) -> AbstractContextManager[Connection[Row]]:
-        return self._db.connection()
 
     @contextmanager
     def transaction(self) -> Iterator[Store]:
@@ -76,18 +67,9 @@ class Store:
             bound._bind_repositories(db)
             yield bound
 
-    def lock_workflow(self, flow_id: int) -> Flow | None:
-        return self._db.lock_workflow(flow_id)
-
-    def lock_job(self, job_id: int) -> Job | None:
-        return self._db.lock_job(job_id)
-
     def init_db(self) -> None:
         """Initialize the complete schema in its foreign-key dependency order."""
         self._db.init_db()
-
-    def now(self) -> datetime:
-        return self._db.now()
 
     def close(self) -> None:
         self._db.close()

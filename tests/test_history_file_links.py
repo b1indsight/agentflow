@@ -474,7 +474,7 @@ async def test_uploaded_history_and_refresh_use_real_registered_files(
             monkeypatch.setattr(worker, "publish_files", publish if available else AsyncMock(side_effect=FileFailure("query_timeout")))
             console.request_sync(flow.id, active_only=False)
             for number in range(2):
-                with store.connection() as connection:
+                with store.database.connection() as connection:
                     connection.execute("UPDATE console_sync SET pending=FALSE WHERE source='github'")
                     connection.execute("UPDATE console_sync SET next_at=now() WHERE source='worker'")
                 claim = runtime.console.store.claim()

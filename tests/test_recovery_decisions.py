@@ -51,7 +51,7 @@ def test_sweep_waiting_on_worker_reads_committed_receipt(store, service, monkeyp
     monkeypatch.setattr(psycopg.Connection, "execute", observed)
     with ThreadPoolExecutor(max_workers=1) as pool:
         with store.transaction() as tx:
-            tx.lock_workflow(flow.id)
+            tx.database.lock_workflow(flow.id)
             sweep = pool.submit(store.assignments.sweep_expired_assignments)
             assert waiting.wait(5)
             assert not sweep.done()

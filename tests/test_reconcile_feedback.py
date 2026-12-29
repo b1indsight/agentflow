@@ -110,7 +110,7 @@ async def test_direct_feedback_skips_issue_seed_and_stale_issue_check_but_keeps_
     flow = store.flows.create_flow("owner/repo", None, 42, task_content="Direct")
     flow = apply_flow_event(store, flow, FlowEvent.DELIVERY_APPLIED)
     bind_open_pr(store, flow, flow.initial_branch, 17)
-    clock = SimpleNamespace(now=store.now())
+    clock = SimpleNamespace(now=store.database.now())
     github = GitHub()
     for i, source in enumerate(("pr_comments", "reviews")):
         github.pages[source, None] = page(clock, 101 + i)
@@ -122,7 +122,7 @@ async def test_direct_feedback_skips_issue_seed_and_stale_issue_check_but_keeps_
     assert {check.source for check in checks} == {"pr_comments", "reviews", "threads"}
     assert [check.flow_id for check in due_checks(store.database, PR_SOURCE, 64)] == [flow.id]
     sql_exec(store, "INSERT INTO github_sync_state(flow_id,source,next_at) VALUES(%s,'issue_comments',%s)",
-                       (flow.id, store.now()))
+                       (flow.id, store.database.now()))
     stale = reconciler.reconcile_store.feedback_get(flow.id, "issue_comments")
     await reconciler.handle(stale)
     assert github.calls == []
@@ -146,7 +146,7 @@ async def test_continuation_survives_failure_and_restart(store, github, review_f
     assert "private token" not in check.last_error
     github.pages["issue_comments", "2"] = page(clock, 102)
     clock.now = check.next_at + timedelta(seconds=1)
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as restarted:
         await sync_feedback(restarted, github)
         check = restarted.reconcile.feedback_get(review_flow.id, "issue_comments")
     assert check.cursor is None and check.last_success_at is not None
@@ -602,7 +602,7 @@ async def test_nested_scan_retries_and_resumes_after_restart(
     check = store.reconcile.feedback_get(review_flow.id, "threads")
     assert check.cursor == saved and check.failures == 1 and check.last_success_at is None
     clock.now = check.next_at + timedelta(seconds=1)
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as restarted:
         await sync_feedback(restarted, github)
         clock.now += timedelta(seconds=6)
         await sync_feedback(restarted, github)

@@ -76,7 +76,7 @@ async def test_history_only_reconnect_preserves_publication_and_cannot_read_work
     claim = sync.claim()
     assert claim is not None and claim.source == "worker"
     before = activity.history(issue_flow.id, issue_flow.required_attempt_id)
-    with store.connection() as c:
+    with store.database.connection() as c:
         c.execute("UPDATE flows SET history_only=true,is_issue_owner=false WHERE id=%s", (issue_flow.id,))
         c.execute("UPDATE console_sync SET pending=false,dirty=false")
     register_worker(store, "w", repo=issue_flow.repo, epoch="again")
@@ -122,7 +122,7 @@ async def test_direct_task_registers_only_real_remote_sources_and_still_reads_wo
 async def test_queued_historical_ci_is_retired_without_github_reads(store, issue_flow):
     # Old deployments may leave several leased SHA jobs for the same PR in one batch.
     bind_open_pr(store, issue_flow, issue_flow.initial_branch, 17, head="c" * 40)
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         connection.execute("UPDATE console_sync SET pending=FALSE")
         connection.execute("INSERT INTO console_sync(flow_id,source) SELECT %s,unnest(%s::text[])", (
             issue_flow.id, ["commit.check_runs:" + "a" * 40, "commit.check_runs:" + "b" * 40,
@@ -204,7 +204,7 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     only_worker(store._db)
     if resume_during_read:
         # Resume dirtied the in-flight source; its repeat retains the 100ms backoff.
-        due = store.now() + timedelta(milliseconds=100)
+        due = store.database.now() + timedelta(milliseconds=100)
         monkeypatch.setattr(store.database, "_clock", lambda: due)
     again = sync.store.claim()
     assert again and again.cursor == "jsonl-v1:eof-checkpoint"
@@ -265,7 +265,7 @@ def test_reconnect_and_publication_use_the_same_lock_order(store, issue_flow):
     backend: Queue[int] = Queue()
 
     def reconnect():
-        with store.transaction() as tx, tx.connection() as connection:
+        with store.transaction() as tx, tx.database.connection() as connection:
             connection.execute("SET LOCAL statement_timeout='5s'")
             backend.put(connection.info.backend_pid)
             register_worker(tx, "w", repo=issue_flow.repo, epoch="new")
@@ -503,7 +503,7 @@ async def test_shutdown_during_failed_batch_waits_for_real_database_threads(
 
     def blocking(done: Event) -> None:
         try:
-            with store.connection() as connection:
+            with store.database.connection() as connection:
                 connection.execute("SELECT 1")
                 entered.put(True)
                 if entered.qsize() == 3:

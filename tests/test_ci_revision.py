@@ -209,7 +209,7 @@ def test_ci_hint_before_first_scan_and_during_read(store, completed_open_initial
     schedule.hint_ci(flow.repo, pr.head_sha)
     schedule.feedback_finish(first, None, 300)
     second = schedule.feedback_get(flow.id, "ci")
-    assert second.next_at <= store.now()
+    assert second.next_at <= store.database.now()
     schedule.feedback_failed(second, 600, "rate_limited")
     deadline = schedule.feedback_get(flow.id, "ci").next_at
     schedule.hint_ci(flow.repo, pr.head_sha)

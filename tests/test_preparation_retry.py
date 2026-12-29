@@ -170,7 +170,7 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
 @pytest.fixture
 def preparation(store, pending_revision, server_runtime):
     _, _, _, github, _ = pending_revision
-    runtime = server_runtime(github=github, clock=store.now)
+    runtime = server_runtime(github=github, clock=store.database.now)
     return runtime.coordinator
 
 
@@ -272,7 +272,7 @@ async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(sto
     prepared = await preparation.initialize_execution(job, "worker-a", "token", "epoch")
     assert prepared is JobState.QUEUED
     pending = store.jobs.get_job(job.id)
-    assert pending.prepare_failures == 1 and pending.prepare_next_at > store.now()
+    assert pending.prepare_failures == 1 and pending.prepare_next_at > store.database.now()
     assert pending.state is JobState.QUEUED and pending.result_received_at is None
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 0
     assert store.flows.get_flow_execution(flow.id).released_at is None

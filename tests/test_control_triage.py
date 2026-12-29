@@ -255,7 +255,7 @@ async def test_judge_failure_then_ignore_keeps_cleanup_owner(store, completed_op
     flow, subject, _github, initial, _result = completed_open_initial
     store.reviews.ingest(flow.id, normalize_webhook("pull_request_review_comment", "review", {}),
         FeedbackUpdate(kind=models.ReviewItemKind.INLINE, github_id=101, author="alice", body="Check",
-                       updated_at=store.now()), settle_seconds=0, submit_grace_seconds=0)
+                       updated_at=store.database.now()), settle_seconds=0, submit_grace_seconds=0)
     batch = store.reviews.claim_due()[0]
     _github.threads = feedback_threads(batch.feedback)
     before = store.flows.get_flow_execution(flow.id)

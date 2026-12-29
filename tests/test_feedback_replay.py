@@ -29,13 +29,13 @@ def observe(store, flow, clock, body, *, baseline=None):
     remote = ReviewThreads(repo=flow.repo, pr_number=17, fetched_at=clock.now,
         threads=[snapshot(human(101, body=body, updated_at=clock.now))])
     with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
+        tx.database.lock_workflow(flow.id)
         tx.reviews.observe_threads(flow.id, remote, frozen)
 
 
 def poll(store, flow, clock, body):
     with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
+        tx.database.lock_workflow(flow.id)
         tx.reviews.observe_feedback(
             flow.id, flow.current_attempt_id,
             [feedback(clock, body=body, kind=ReviewItemKind.CONVERSATION)],
@@ -70,7 +70,7 @@ def test_late_same_second_webhook_cannot_replay_observed_history(store, review_f
             frozen = store.reviews.pending(review_flow.id)
         else:
             assert edit(store, review_flow, clock, f"{action}-{index}", *bodies) is (action == "edit")
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as restarted:
         assert [(f.version, f.body) for f in restarted.reviews.pending(review_flow.id)] == expected
         for index, (action, *bodies) in enumerate(steps):
             if action == "late":
@@ -135,8 +135,8 @@ def test_observation_and_late_webhook_serialize_across_connections(store, review
     ingest(store, review_flow, feedback(clock, body="A"))
     observe(store, review_flow, clock, "B")
     frozen = store.reviews.pending(review_flow.id)
-    left = Store(store.database_url, clock=lambda: clock.now)
-    right = Store(store.database_url, clock=lambda: clock.now)
+    left = Store(store.database.database_url, clock=lambda: clock.now)
+    right = Store(store.database.database_url, clock=lambda: clock.now)
     try:
         # Both serial orders must be safe when poll and webhook handlers use separate connections.
         with ThreadPoolExecutor(max_workers=2) as pool:

@@ -249,7 +249,7 @@ async def test_lost_response_restart_reads_before_another_write(store, projectio
     assert before.failures == 1 and before.synced_version < before.desired_version
     remote.failure = None
     clock.now += timedelta(seconds=61)
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as reopened:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as reopened:
         await converge(
             ProjectSync(
                 configs,
@@ -389,7 +389,7 @@ async def test_discovered_archived_card_recovers_after_restore_and_restart(store
     assert not state(store).add_started
     # Restoring the card is a human action; retry resumes the saved item without another add.
     remote.item = remote.item.model_copy(update={"archived": False})
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as reopened:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as reopened:
         reopened.projects.retry(flow.repo)
         await ProjectSync(
             configs, sync.github, database=reopened.database,
@@ -471,7 +471,7 @@ async def test_definite_add_rejection_can_retry_after_restart(store, projection,
     pending = state(store)
     assert not pending.add_started and pending.item_id is None and len(calls) == 1
     assert pending.blocked is (status != 429)
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as restarted:
         resumed = ProjectSync(
             configs, sync.github, database=restarted.database,
         )
@@ -634,7 +634,7 @@ async def test_merged_executor_recovery_preserves_done_projection(
     assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
     assert state(store).desired_status is ProjectStatus.DONE
     # Executor recovery cannot replace the committed business conclusion.
-    later = store.now() + timedelta(hours=1)
+    later = store.database.now() + timedelta(hours=1)
     monkeypatch.setattr(store._db, "_clock", lambda: later)
     store.assignments.sweep_expired_assignments()
     assert store.flows.get_flow(flow.id).state is models.FlowState.ARCHIVED
@@ -652,7 +652,7 @@ async def test_pending_archive_notice_is_done_despite_old_recovery_deadline(
     job = store.jobs.list_jobs(flow.id)[-1]
     subject = coordinator(store, RecordingGitHub())
     # The retained deadline cannot change archival while its local notice is pending.
-    sql_exec(store, "UPDATE jobs SET recovery_deadline=%s WHERE id=%s", (store.now(), job.id))
+    sql_exec(store, "UPDATE jobs SET recovery_deadline=%s WHERE id=%s", (store.database.now(), job.id))
 
     async def delayed(plan):
         raise ResultPending("notification backoff")

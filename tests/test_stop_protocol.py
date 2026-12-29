@@ -630,7 +630,7 @@ async def test_repeated_stopped_receipt_publishes_one_detail_update(store, prepa
     receipt = execution_rpc.ExecutionStopped(**stop.fence().model_dump(), execution_nonce="actual-executor")
     result = wire.stop_result(receipt)
     message = wire.worker_message(result, epoch="epoch")
-    with psycopg.connect(store.database_url, autocommit=True) as listener:
+    with psycopg.connect(store.database.database_url, autocommit=True) as listener:
         channel, = listener.execute("SELECT 'console_flow_' || md5(current_schema())").fetchone()
         listener.execute(sql.SQL("LISTEN {}").format(sql.Identifier(channel)))
         await callbacks.on_stopped(result, message)

@@ -16,7 +16,7 @@
 
 - 网页、MCP 和 Fork 共用控制面历史查询服务。MCP 和 Fork 只读已提交的 JSONL 快照，归档未就绪时立即报告 `history_unavailable`。同步任务仅由后台循环领取。MCP 和 Fork 在同一快照内复用一次查询得到的索引，超过 32,000 条时返回 `history_limit`。
 
-- 后端测试复用 Flow、PR 交付、Webhook、工作区和 Worker 连接夹具，共用恢复注册和停止回执的构造逻辑，精简进程及 GitHub 替身，移除仅供测试使用的 GitHub 同步调度、Worker 连接和任务结果提交入口。
+- 后端测试复用 Flow、PR 交付、Webhook、工作区和 Worker 连接夹具，共用恢复注册和停止回执的构造逻辑，精简进程及 GitHub 替身，移除仅供测试使用的 GitHub 同步调度、Worker 连接和任务结果提交入口。测试直接使用 Database 的连接、时钟、数据库地址和锁，移除 Store 的 5 个转发入口。
 
 - Worker 消息和工具正文改由每个 Attempt 的 JSONL 文件提供，`console_activity` 只保存这些活动的元数据和索引。启动时独立迁移旧正文，备份和恢复时需同时保留 PostgreSQL 和历史目录。
 

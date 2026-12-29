@@ -177,7 +177,7 @@ async def test_auth_failure_after_resolve_waits_for_confirmation(
         return await read(thread)
 
     monkeypatch.setattr(gh.ReviewThread, "refetch", auth_after_resolve)
-    before = store.now()
+    before = store.database.now()
     with pytest.raises(ResultPending):
         await subject.results.apply(job.id)
     effect = next(r for r in store.results.list_effects(job.id)

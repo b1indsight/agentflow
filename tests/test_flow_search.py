@@ -130,7 +130,7 @@ async def test_authorization_and_page_share_a_database_snapshot(store, prepared_
 
     def publish_stop_then_read(console, **query):
         with store.transaction() as writer:
-            writer.lock_workflow(flow.id)
+            writer.database.lock_workflow(flow.id)
             writer.stops.request(flow.id)
             writer.flows.create_flow(flow.repo, 99, 1)
         return read(console, **query)

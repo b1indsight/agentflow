@@ -147,7 +147,7 @@ async def test_merge_archives_business_without_waiting_for_worker(store, request
         flow = store.flows.get_flow(job.flow_id)
         if binding == "released":
             sql_exec(store, "UPDATE flow_executions SET released_at=%s WHERE flow_id=%s",
-                     (store.now(), flow.id))
+                     (store.database.now(), flow.id))
         elif binding == "offline":
             store.workers.worker_disconnected("worker-a", connection_epoch="epoch-a")
     execution = store.flows.get_flow_execution(flow.id)

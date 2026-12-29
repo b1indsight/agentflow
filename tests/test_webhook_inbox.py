@@ -90,7 +90,7 @@ def test_blocked_inbox_lookup_filters_before_limiting_recent_traffic(store, monk
 
     from app import cli
 
-    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database_url)
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database.database_url)
     store.flows.set_quota(1)
     store.flows.create_flow("other/repo", 1, 99)
     receive(store.webhooks, "older")
@@ -201,14 +201,14 @@ def test_failure_after_event_reservation_rolls_back_business_and_replays(store, 
     assert store.flows.get_active_flow("owner/repo", 7) is None
     assert store.webhooks.list()[0].error_code == "RuntimeError"
     monkeypatch.setattr(ControlService, "create_flow", trigger)
-    sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.now(),))
+    sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.database.now(),))
     consumer(store).sweep()
     assert store.webhooks.event_seen("one")
     assert store.flows.get_active_flow("owner/repo", 7) is not None
 
 
 def test_expired_claim_is_replayed_but_old_ack_cannot_complete_it(store, monkeypatch):
-    now = store.now()
+    now = store.database.now()
     store._db._clock = lambda: now
     store.flows.set_quota(50)
     for number in range(1, 51):
@@ -247,7 +247,7 @@ def test_poison_delivery_does_not_block_following_event_and_can_retry(store, mon
     following["repository"]["full_name"] = "owner/other"
     receive(store.webhooks, "good", following)
     for _ in range(10):
-        sql_exec(store, "UPDATE events SET next_at=%s WHERE delivery_id='bad'", (store.now(),))
+        sql_exec(store, "UPDATE events SET next_at=%s WHERE delivery_id='bad'", (store.database.now(),))
         consumer(store).sweep()
     rows = {row.delivery_id: row for row in store.webhooks.list()}
     assert rows["bad"].state == "blocked" and rows["bad"].attempts == 10
@@ -287,7 +287,7 @@ def test_cleanup_preserves_pending_and_dedup_identity(store):
     consumer(store).sweep()
     receive(store.webhooks, "pending", payload(8))
     sql_exec(store, "UPDATE events SET received_at=%s, processed_at=%s WHERE delivery_id='one'",
-                 (store.now()-timedelta(days=8), store.now()-timedelta(days=8)))
+                 (store.database.now()-timedelta(days=8), store.database.now()-timedelta(days=8)))
     store.webhooks.cleanup()
     rows = {row.delivery_id: row for row in store.webhooks.list()}
     assert rows["one"].payload is None
@@ -299,7 +299,7 @@ def test_cleanup_preserves_pending_and_dedup_identity(store):
 def test_receipt_expiration_keeps_only_business_registrations(store, postgresql_url):
     # An ignored webhook and one registered directly both complete; only the latter
     # must suppress business processing if GitHub redelivers after receipt expiry.
-    now = store.now()
+    now = store.database.now()
     store._db._clock = lambda: now
     assert store.webhooks.reserve(Audit("registered", "issues", payload()), None)
     assert not store.webhooks.list() and store.webhooks.claim() is None
@@ -337,7 +337,7 @@ def test_receipt_expiration_keeps_only_business_registrations(store, postgresql_
 def test_concurrent_claim_skips_locked_repository_not_just_locked_row(store):
     # A second consumer may pass an uncommitted claim to run an unrelated repo,
     # but may not skip that claim to take a later webhook in the same repo.
-    now = store.now()
+    now = store.database.now()
     store._db._clock = lambda: now
     receive(store.webhooks, "head")
     receive(store.webhooks, "tail")
@@ -367,7 +367,7 @@ def test_distinct_receipt_waits_for_older_repository_transaction(store: Store) -
     backend: Queue[int] = Queue()
 
     def second_receipt():
-        with store.transaction() as tx, tx.connection() as conn:
+        with store.transaction() as tx, tx.database.connection() as conn:
             backend.put(conn.info.backend_pid)
             receive(tx.webhooks, "second")
 
@@ -444,7 +444,7 @@ def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, ac
     assert not store.reviews.pending(flow.id)
     assert observed == []
     assert statuses == []
-    sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.now(),))
+    sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.database.now(),))
     worker.sweep()
     assert store.webhooks.list()[0].state == "done"
     assert store.webhooks.event_seen("route")
@@ -485,7 +485,7 @@ def test_retry_cannot_be_overtaken_by_cancellation(store, monkeypatch, current_i
     # Cancellation must wait for the older accepted trigger, including its backoff.
     assert consumer(store).sweep() == 0
     monkeypatch.setattr(ControlService, 'create_flow', trigger)
-    sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.now(),))
+    sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.database.now(),))
     assert consumer(store).sweep() == 2
     assert store.flows.get_active_flow('owner/repo', 7) is None
 

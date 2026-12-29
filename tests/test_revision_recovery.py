@@ -223,7 +223,7 @@ async def test_changed_pr_rebuilds_judge_context_before_unstarted_revision(store
     })
     verdict = models.TriageVerdict(verdict=models.Verdict.REVISE, confidence=1, instruction="Fix it")
     with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
+        tx.database.lock_workflow(flow.id)
         tx.reviews.freeze_context(batch, context)
         tx.reviews.record_decision(batch, judge_decision(verdict, context))
     github.sha = "external"
@@ -672,7 +672,7 @@ async def test_durable_result_readers_reject_corrupt_evidence_without_rewriting(
             )
         elif reader == "prepare":
             with store.transaction() as tx:
-                locked = tx.lock_workflow(flow.id)
+                locked = tx.database.lock_workflow(flow.id)
                 subject.results._prepare(tx.database, locked, persisted)
         elif reader == "retired":
             subject.results._retired_plan(persisted, task.attempt_id)
@@ -684,7 +684,7 @@ async def test_durable_result_readers_reject_corrupt_evidence_without_rewriting(
                 flow,
                 store.attempts.get_delivery(flow.id),
                 remote,
-                persisted.model_copy(update={"result_applied_at": store.now()}),
+                persisted.model_copy(update={"result_applied_at": store.database.now()}),
                 attempts=store.attempts,
                 tool_calls=store.tool_calls,
             )
@@ -808,7 +808,7 @@ async def test_result_verification_honors_retry_after_across_restart(store, pend
     app = gh.GitHubApp(github_settings(tmp_path))
     install_client(monkeypatch, lambda _, **options: mock_sdk(limited, **options))
     subject.results.effects.github = app
-    before = store.now()
+    before = store.database.now()
     with monkeypatch.context() as native:
         native.setattr(gh.PullRequest, "refetch", NATIVE_PULL_REQUEST_REFETCH)
         native.setattr(repo_api, "fetch_ref", NATIVE_FETCH_REF)
@@ -818,7 +818,7 @@ async def test_result_verification_honors_retry_after_across_restart(store, pend
     assert pending.verify_next_at >= before + timedelta(seconds=600)
     assert pending.verify_failures == 1 and pending.prepare_failures == 0
     assert len(calls) == 1
-    with closing(Store(store.database_url, clock=lambda: before + timedelta(seconds=599))) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: before + timedelta(seconds=599))) as restarted:
         with pytest.raises(ResultPending):
             await coordinator(restarted, app).results.apply(job.id)
         assert len(calls) == 1

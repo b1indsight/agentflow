@@ -552,10 +552,10 @@ async def test_recovery_applies_unassigned_control_failure_without_rewriting_inb
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
     terminal = execution.Failed(job_id=job.id, assignment_token="control", error="preparation failed")
     with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
-        locked = tx.lock_job(job.id)
+        tx.database.lock_workflow(flow.id)
+        locked = tx.database.lock_job(job.id)
         assert locked is not None
-        with tx.connection() as connection:
+        with tx.database.connection() as connection:
             connection.execute("UPDATE jobs SET state='running' WHERE id=%s", (job.id,))
         tx.jobs.record_control_result(locked, terminal, terminal.error)
     accepted = store.jobs.get_job(job.id)

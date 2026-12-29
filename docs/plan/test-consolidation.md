@@ -7,6 +7,7 @@
 - ReconcileStore 移除 seed、due、feedback_seed 和 feedback_due。测试用 discover 和 upcoming 验证调度器实际使用的来源和时间边界。
 - WorkerRuntime 移除 _serve_connection 和 _run_connections。启动检查走 run，单连接测试由夹具持有目录锁和执行生命周期。
 - JobStore 移除 `complete_persisted_result`。[优先级重试测试](../../tests/test_resource_placement.py#L681)等用例通过[共享夹具](../../tests/flow_fixtures.py#L78)在同一事务中调用 `lock_assignment` 和 `complete_locked_result`。锁定顺序和提交条件由生产代码维护，用例核对提交结果。
+- Store 移除 `database_url`、`connection`、`now`、`lock_workflow` 和 `lock_job`。测试通过 `store.database` 访问数据库，事务内通过 `tx.database` 获取连接和加锁，沿用当前事务。
 
 ## 怎样验收 10%
 

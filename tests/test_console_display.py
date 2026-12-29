@@ -18,7 +18,7 @@ def test_direct_task_title_overrides_remote_cache_and_body_is_only_loaded_in_det
     task = "Private original requirements 😀"
     flow = store.flows.create_flow("octo/repo", None, 1, task_content=task)
     console = ConsoleStore(store.database)
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         connection.execute("UPDATE flows SET title='推理任务标题' WHERE id=%s", (flow.id,))
         connection.execute("UPDATE console_flows SET title='Stale remote title' WHERE flow_id=%s", (flow.id,))
         facts = connection.execute("SELECT facts FROM console_flows WHERE flow_id=%s", (flow.id,)).fetchone()["facts"]
@@ -51,7 +51,7 @@ def test_display_title_and_search_share_fallback_precedence(store, generated, ca
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
     delivery.title = pr
     store.attempts.update_delivery(delivery)
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         connection.execute("UPDATE flows SET title=%s WHERE id=%s", (generated, flow.id))
         connection.execute("UPDATE console_flows SET title=%s WHERE flow_id=%s", (cached, flow.id))
     console = ConsoleStore(store.database)

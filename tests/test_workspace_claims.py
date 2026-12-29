@@ -502,7 +502,7 @@ def test_missing_or_wrong_workspace_rejects_every_assignment_api(store: Store, c
     job, _ = claimed_workspace(store)
     attempt = required(store.flows.get_flow(job.required_flow_id)).current_attempt_id
     assert attempt is not None
-    with store.connection() as conn:
+    with store.database.connection() as conn:
         if corruption == "missing":
             conn.execute("DELETE FROM workers WHERE worker_id='a' AND workspace=%s", (job.workspace,))
         else:
@@ -649,7 +649,7 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
                 flows.archive_attempt(fresh, delivery)
         sql_exec(store, 
             "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at)"
-            " VALUES (%s,'a',%s,1,%s)", (flow.id, slot.workspace, store.now()),
+            " VALUES (%s,'a',%s,1,%s)", (flow.id, slot.workspace, store.database.now()),
         )
         flow = required(store.flows.get_flow(flow.id))
         # An old queued archive must remain unclaimable even on a merged, finalizing Flow.
@@ -785,7 +785,7 @@ def test_prepare_backoff_blocks_demand_and_claim_until_due(store: Store) -> None
     provision(store, "a")
     job = queued(store)
     flow_id = job.required_flow_id
-    sql_exec(store, "UPDATE jobs SET prepare_next_at=%s WHERE id=%s", (store.now() + timedelta(hours=1), job.id))
+    sql_exec(store, "UPDATE jobs SET prepare_next_at=%s WHERE id=%s", (store.database.now() + timedelta(hours=1), job.id))
     assert evaluate(store.assignments.scheduling_snapshot([flow_id]))[flow_id].summary.reason == "prepare_backoff"
     assert not store.assignments.workspace_demand("a", "epoch")
     assert JobSchedulingService(store.database).assign_job("a", "early", "epoch") is None

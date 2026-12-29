@@ -262,7 +262,7 @@ async def test_standalone_ask_cleanup_keeps_its_slot_without_blocking_coding(sto
             if source is not None:
                 store.jobs.cancel_standalone_asks(source.id)
             else:
-                sql_exec(store, "UPDATE jobs SET lease_expires_at=%s WHERE id=%s", (store.now(), inference.id))
+                sql_exec(store, "UPDATE jobs SET lease_expires_at=%s WHERE id=%s", (store.database.now(), inference.id))
                 running = store.jobs.get_job(inference.id)
                 assert store.jobs.poll_claim(inference.id, running.assignment_token,
                                              running.assigned_worker_id, running.budget.assignment_epoch) == "stop"
@@ -410,7 +410,7 @@ async def test_retire_before_standalone_ask_dispatch_releases_job_without_worker
     else:
         sql_exec(
             store, "UPDATE jobs SET lease_expires_at=%s WHERE id=%s",
-            (store.now().isoformat(), queued.id),
+            (store.database.now().isoformat(), queued.id),
         )
     await callbacks.poll()
     callbacks._send.assert_not_awaited()
@@ -900,8 +900,8 @@ def test_queue_delay_does_not_reduce_execution_timeout(store, inference_worker, 
     from app.persistence.assignments import AssignmentStore
 
     job = store.jobs.enqueue_ask(AskTask(input=request()))
-    deadline = store.now() + timedelta(seconds=request().timeout_seconds)
-    now = store.now()
+    deadline = store.database.now() + timedelta(seconds=request().timeout_seconds)
+    now = store.database.now()
     monkeypatch.setattr(store.database, "_clock", lambda: now)
     original = AssignmentStore.claim_job
 

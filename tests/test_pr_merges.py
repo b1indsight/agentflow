@@ -53,7 +53,7 @@ async def incoming(store, prepared_initial, monkeypatch):
     d.state = DeliveryState.NONE
     d.head_sha = None
     with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
+        tx.database.lock_workflow(flow.id)
         AttemptStore(tx.database).update_delivery(d)
     repo, node = github_pr(flow.repo, d.branch, B, H)
 

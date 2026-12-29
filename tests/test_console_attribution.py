@@ -56,7 +56,7 @@ def test_foreign_worker_attempt_cannot_publish_or_advance_checkpoint(store, acti
 
 def test_stale_pr_claim_cannot_publish_or_create_children_after_resume(store, activity, service, issue_flow):
     attach_pr(store, issue_flow, 17)
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         connection.execute("UPDATE console_sync SET pending=FALSE")
         connection.execute("INSERT INTO console_sync(flow_id,source) VALUES(%s,'pr.comments')", (issue_flow.id,))
     sync = ConsoleSyncStore(store.database)
@@ -81,7 +81,7 @@ def test_stale_pr_claim_cannot_publish_or_create_children_after_resume(store, ac
     )
     assert activity.page(issue_flow.id) == before
     sync.fail(pending, "rate_limited", delay=60)
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         assert connection.execute("SELECT 1 FROM console_installation_backoff").fetchone() is None
         assert connection.execute(
             "SELECT 1 FROM console_sync WHERE flow_id=%s AND source='comment.reactions:9'", (issue_flow.id,),
@@ -175,7 +175,7 @@ def test_check_webhooks_only_refresh_current_head_ci(store, issue_flow):
 def test_remote_claims_only_attribute_pr_owned_objects(store, service, source, kind, expected, issue_flow):
     resumed = service.resume(archive(store, issue_flow), expected_attempt_id=issue_flow.required_attempt_id)
     attach_pr(store, resumed, 18)
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         connection.execute("UPDATE console_sync SET pending=FALSE")
         connection.execute("INSERT INTO console_sync(flow_id,source) VALUES(%s,%s)", (issue_flow.id, source))
     sync = ConsoleSyncStore(store.database)

@@ -166,7 +166,7 @@ async def test_open_polling_resumes_its_success_and_retry_deadlines_after_restar
     first = store.reconcile.get(merge_flow.id)
     assert not first.pending
     # Restart after an ordinary OPEN response, rather than only after a missed merge.
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as restarted:
         clock.now += timedelta(seconds=301)
         await drain_sync(subject(restarted, github))
         assert len(github.resource_calls) == 1
@@ -176,7 +176,7 @@ async def test_open_polling_resumes_its_success_and_retry_deadlines_after_restar
         failed = restarted.reconcile.get(merge_flow.id)
         assert failed.failures == 1 and failed.last_success_at == first.last_success_at
         assert failed.next_at == clock.now + timedelta(seconds=120)
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as restarted:
         github.remote = remote
         clock.now = failed.next_at - timedelta(seconds=1)
         await drain_sync(subject(restarted, github))
@@ -347,11 +347,11 @@ async def test_sdk_rate_limit_reaches_durable_poll_owner(store, merge_flow, tmp_
         "test-token", async_transport=httpx.MockTransport(limited), **options,
     ))
     # SDK sleep must not hold the failure outside PostgreSQL until cancellation.
-    before = store.now()
+    before = store.database.now()
     await asyncio.wait_for(drain_sync(subject(store, app)), 1)
     deadline = store.reconcile.get(merge_flow.id).next_at
     assert deadline >= before + timedelta(seconds=600)
     assert len(calls) == 1
-    with closing(Store(store.database_url, clock=store.now)) as restarted:
+    with closing(Store(store.database.database_url, clock=store.database.now)) as restarted:
         await drain_sync(subject(restarted, app))
         assert len(calls) == 1 and restarted.reconcile.get(merge_flow.id).next_at == deadline

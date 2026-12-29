@@ -141,7 +141,7 @@ async def test_merge_during_cancel_retains_binding_until_original_stop_settles(s
 def test_unresolved_dispatched_effect_blocks_stop_except_skipped_status_labels(store, service, kind):
     flow, job = running(store)
     # Only skipped display updates can settle without a remote receipt, not other writes.
-    with store.connection() as conn:
+    with store.database.connection() as conn:
         conn.execute(
             "INSERT INTO result_applications(job_id,digest,plan,created_at) VALUES(%s,'digest','{}',now())",
             (job.id,),
@@ -312,7 +312,7 @@ async def test_cancelled_creation_persists_pr_identity_and_merge_before_stop(
         head_sha="a" * 40,
         base_sha="b" * 40,
         merged=remote_state == "merged",
-        merged_at=store.now() if remote_state == "merged" else None,
+        merged_at=store.database.now() if remote_state == "merged" else None,
         merge_commit_sha="c" * 40 if remote_state == "merged" else None,
     )
     github = RecordingGitHub()

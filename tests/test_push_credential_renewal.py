@@ -121,7 +121,7 @@ async def test_revocation_during_signing_withholds_token(store, prepared_initial
         elif race == "lease":
             monkeypatch.setattr(runtime.database, "_clock", lambda: job.lease_expires_at)
         else:
-            with store.connection() as conn:
+            with store.database.connection() as conn:
                 if race == "epoch":
                     conn.execute("UPDATE workers SET connection_epoch='replacement' WHERE repository IS NULL")
                 elif race == "workspace":
