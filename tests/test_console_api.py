@@ -802,6 +802,27 @@ async def test_flow_stream_isolates_schemas_and_resyncs_after_listener_loss(stre
         assert json.loads(resumed.split("data: ")[1]) == {"flow_id": flow.id, "payload": {}}
 
 
+def test_job_errors_expose_only_the_most_specific_stage(headers, issue_flow, client, store):
+    job = enqueue_job(store, issue_flow.id, JobKind.INITIAL)
+    private = "private-exception /private/repo token=private-token"
+    for prepare, verify, general, expected in (
+        (None, None, None, None),
+        (None, None, private, "execution_error"),
+        (private, None, private, "preparation_error"),
+        (None, private, private, "verification_error"),
+        (private, private, private, "verification_error"),
+    ):
+        sql_exec(store, "UPDATE jobs SET prepare_last_error=%s,verify_last_error=%s,last_error=%s WHERE id=%s",
+                 (prepare, verify, general, job.id))
+        response = client.get(f"/api/flows/{issue_flow.id}/jobs", headers=headers)
+        assert response.status_code == 200 and "private" not in response.text
+        record = next(item for item in response.json()["items"] if item["id"] == job.id)
+        assert record["error_code"] == expected
+        facts = sql_one(store, "SELECT facts FROM console_flows WHERE flow_id=%s", (issue_flow.id,))["facts"]
+        assert facts["job_id"] == job.id and facts["error_code"] == expected
+        assert "private" not in str(facts)
+
+
 def test_console_and_every_public_read_require_owner_before_io(console_runtime, headers, issue_flow, client, store):
     ActivityStore(store._db).append(
         issue_flow.id,

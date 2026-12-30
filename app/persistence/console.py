@@ -31,6 +31,7 @@ from app.domain.scheduling.policy import evaluate
 from app.github.text import visible_text
 from app.persistence.assignments import AssignmentStore
 from app.persistence.console_page import Cursor, slice_page, source_statuses
+from app.persistence.console_schema import JOB_ERROR_CODE
 from app.persistence.database import Database, Repository, Row, required, stored_job_kind
 from app.persistence.flows import FlowStore
 
@@ -436,12 +437,11 @@ class ConsoleStore(Repository):
             rows = tx.all(
                 "SELECT id,flow_id,attempt_id,attempt,kind,"
                 " state,assigned_worker_id AS worker_id,"
-                " (SELECT coding_agent FROM attempts a WHERE a.id=jobs.attempt_id"
-                " AND jobs.budget IS NULL AND jobs.kind IN ('ask','coding','revision')) AS coding_agent,"
+                " (SELECT coding_agent FROM attempts a WHERE a.id=j.attempt_id"
+                " AND j.budget IS NULL AND j.kind IN ('ask','coding','revision')) AS coding_agent,"
                 "started_at,updated_at,created_at,CASE WHEN state IN ('succeeded','failed')"
-                " THEN updated_at ELSE NULL END AS finished_at,CASE WHEN last_error IS NOT NULL"
-                " OR prepare_last_error IS NOT NULL OR verify_last_error IS NOT NULL"
-                " THEN 'execution_error' ELSE NULL END AS error_code FROM jobs"
+                " THEN updated_at ELSE NULL END AS finished_at,"
+                f" {JOB_ERROR_CODE} AS error_code FROM jobs j"
                 " WHERE flow_id=%s AND id<=%s AND id<%s ORDER BY id DESC LIMIT %s",
                 (flow_id, position.ceiling, upper, limit + 1),
             )

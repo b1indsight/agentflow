@@ -560,6 +560,7 @@ async def test_revision_preparation_failure_is_persisted_and_explicitly_retryabl
     failed = store.jobs.get_job(job.id)
     assert failed.state is models.JobState.FAILED and failed.result_applied_at is not None
     assert "get_pull_request" in failed.last_error
+    assert ConsoleStore(store.database).jobs(flow.id).items[0].error_code == "preparation_error"
     assert store.flows.get_flow(flow.id).state is models.FlowState.BLOCKED
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 0
     service.retry(flow)
@@ -797,7 +798,7 @@ async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(stor
 
 
 async def test_result_verification_honors_retry_after_across_restart(store, pending_revision, tmp_path, monkeypatch):
-    _, job, task, github, subject = pending_revision
+    flow, job, task, github, subject = pending_revision
     accept(store, job, verified_result(task, commit_sha="revision", remote_sha="revision"))
     calls = []
 
@@ -817,6 +818,7 @@ async def test_result_verification_honors_retry_after_across_restart(store, pend
     pending = store.jobs.get_job(job.id)
     assert pending.verify_next_at >= before + timedelta(seconds=600)
     assert pending.verify_failures == 1 and pending.prepare_failures == 0
+    assert ConsoleStore(store.database).jobs(flow.id).items[0].error_code == "verification_error"
     assert len(calls) == 1
     with closing(Store(store.database.database_url, clock=lambda: before + timedelta(seconds=599))) as restarted:
         with pytest.raises(ResultPending):
@@ -827,6 +829,7 @@ async def test_result_verification_honors_retry_after_across_restart(store, pend
         github.sha = "revision"
         assert await coordinator(restarted, github).results.apply(job.id) is models.JobState.DONE
         assert restarted.jobs.get_job(job.id).verify_next_at is None
+        assert ConsoleStore(restarted.database).jobs(flow.id).items[0].error_code is None
 
 
 async def test_verification_recovery_publishes_before_github_write_backoff(store, pending_revision, monkeypatch):
@@ -866,13 +869,14 @@ async def test_verification_recovery_publishes_before_github_write_backoff(store
 
 
 async def test_permanent_verification_failure_is_applied_without_backoff(store, pending_revision, monkeypatch):
-    _, job, task, _, subject = pending_revision
+    flow, job, task, _, subject = pending_revision
     accept(store, job, verified_result(task, commit_sha="revision", remote_sha="revision"))
     error = gh.GitHubError(gh.GitHubErrorKind.PERMISSION, "verify", status_code=403)
     monkeypatch.setattr(gh.PullRequest, "refetch", AsyncMock(side_effect=error))
     assert await subject.results.apply(job.id) is models.JobState.FAILED
     assert store.results.get_plan(job.id).error == str(error)
     assert store.jobs.get_job(job.id).verify_next_at is None
+    assert ConsoleStore(store.database).jobs(flow.id).items[0].error_code == "verification_error"
 
 
 async def _commit_finish(store, service, completed_open_initial, mode="mixed", *, issue=842):

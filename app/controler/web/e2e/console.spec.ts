@@ -1350,23 +1350,27 @@ test("execution timeline keeps timestamps and metadata when loading older jobs",
   ui,
 }) => {
   // Retried executions can share kind/attempt; their creation times distinguish them.
-  const jobs: JobSummary[] = ["running", "failed", "done", "queued"].map(
-    (state, i) => ({
-      id: 4 - i,
-      flow_id: flow.id,
-      attempt_id: i < 2 ? 73 : i === 2 ? 72 : 71,
-      coding_agent: i < 2 ? "codex" : i === 2 ? "amp" : null,
-      attempt: 1,
-      kind: "coding",
-      state,
-      worker_id: state === "queued" ? null : "worker-1",
-      created_at: atOffset(-i * 3_600_000),
-      started_at: state === "queued" ? null : now,
-      updated_at: now,
-      finished_at: state === "failed" || state === "done" ? now : null,
-      error_code: state === "failed" ? "execution_error" : null,
-    }),
-  );
+  const cases = [
+    ["running", "verification_error"],
+    ["failed", "execution_error"],
+    ["done", null],
+    ["queued", "preparation_error"],
+  ] as const;
+  const jobs: JobSummary[] = cases.map(([state, error_code], i) => ({
+    id: 4 - i,
+    flow_id: flow.id,
+    attempt_id: i < 2 ? 73 : i === 2 ? 72 : 71,
+    coding_agent: i < 2 ? "codex" : i === 2 ? "amp" : null,
+    attempt: 1,
+    kind: "coding",
+    state,
+    worker_id: state === "queued" ? null : "worker-1",
+    created_at: atOffset(-i * 3_600_000),
+    started_at: state === "queued" ? null : now,
+    updated_at: now,
+    finished_at: state === "failed" || state === "done" ? now : null,
+    error_code,
+  }));
   await mockJson(page, "**/api/flows/42/jobs?**", (url) => {
     const older = url.searchParams.get("cursor");
     return {
@@ -1379,6 +1383,7 @@ test("execution timeline keeps timestamps and metadata when loading older jobs",
   const records = page.getByRole("article");
   await expect(records).toHaveCount(2);
   await expect(records.nth(0)).toContainText("running");
+  await expect(records.nth(0)).toContainText("worker-1 · verification_error");
   await expect(records.nth(1)).toContainText("worker-1 · execution_error");
   await ui.button("读取更多执行记录").click();
   await expect(records).toHaveCount(4);
@@ -1400,7 +1405,7 @@ test("execution timeline keeps timestamps and metadata when loading older jobs",
       ),
     );
   }
-  await expect(records.nth(3)).toContainText("无 Worker");
+  await expect(records.nth(3)).toContainText("无 Worker · preparation_error");
   await expect(records.nth(2)).toContainText("Attempt #72 · 编码 Agent：Amp");
   await expect(records.nth(3)).toContainText("编码 Agent：未记录");
   await expect(ui.button("读取更多执行记录")).toHaveCount(0);

@@ -4,7 +4,14 @@ Triggers cover canonical writers (including recovery), rather than relying on ev
 service remembering an outbox call. Only explicit display facts enter this archive.
 """
 
-CONSOLE_FACTS_VIEW = """
+# Stage-specific failures also set last_error. Only project fixed codes, never the error text.
+JOB_ERROR_CODE = """CASE
+ WHEN j.verify_last_error IS NOT NULL THEN 'verification_error'
+ WHEN j.prepare_last_error IS NOT NULL THEN 'preparation_error'
+ WHEN j.last_error IS NOT NULL THEN 'execution_error'
+ END"""
+
+CONSOLE_FACTS_VIEW = f"""
 CREATE OR REPLACE VIEW console_facts AS
 SELECT f.id, f.repo, f.issue_number, f.state AS lifecycle, f.created_at,
  GREATEST(f.updated_at,COALESCE(a.delivery_updated_at,f.updated_at),
@@ -30,8 +37,7 @@ SELECT f.id, f.repo, f.issue_number, f.state AS lifecycle, f.created_at,
  a.delivery_title,a.delivery_body,j.id AS job_id,
  j.state AS job_state,j.kind AS job_kind,j.attempt AS job_attempt,
  j.started_at,j.result_applied_at,
- CASE WHEN j.last_error IS NOT NULL OR j.prepare_last_error IS NOT NULL
- OR j.verify_last_error IS NOT NULL THEN 'execution_error' ELSE NULL END AS error_code,
+ {JOB_ERROR_CODE} AS error_code,
  a.id AS attempt_id,a.codex_session_id,a.session_generation,a.last_revision_summary,
  f.current_attempt_id,a.created_at AS attempt_started_at,f.archive_reason,
  f.archive_summary,f.archived_at,f.title AS task_title,f.history_only,
@@ -63,7 +69,7 @@ CREATE OR REPLACE FUNCTION console_refresh(identity BIGINT, baseline BOOLEAN DEF
 RETURNS VOID AS $$
 DECLARE next_facts JSONB; previous_facts JSONB; next_version BIGINT; state_revision BIGINT;
  diagnostic_fields CONSTANT TEXT[] := ARRAY['updated_at','priority','child_flow_ids','depends_on','diagnostic_job_id','diagnostic_kind','diagnostic_state',
-   'execution_started','recovering','preparation_retry','verification_retry','result_pending','effect_failed'];
+   'execution_started','recovering','preparation_retry','verification_retry','result_pending','effect_failed','error_code'];
 BEGIN
  -- This per-Flow row is also the publication fence: allocation and archive commit together.
  INSERT INTO console_flows(flow_id,facts) VALUES(identity,'{}') ON CONFLICT DO NOTHING;
