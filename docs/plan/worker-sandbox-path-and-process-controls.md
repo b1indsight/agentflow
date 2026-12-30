@@ -1,74 +1,95 @@
-# Worker 编码 CLI 的统一权限入口
+# Worker 按任务绑定编码 CLI 的启动权限
 
 ## 目标和边界
 
-本阶段只接通权限传递和平台兼容层的接口。Codex、Amp 和 Agy 继续使用同一份跨平台权限模型，**Worker 只在启动编码 CLI 时应用权限，现有执行效果保持不变**。
+Worker 为每次编码调用提供一个已绑定工作目录和权限的启动器。Codex、Amp 和 Agy 只组装原生命令、处理协议和结果。**只有启动器在启动 CLI 前应用 Worker 权限。** 将来增加平台实现时，三个驱动和公共进程执行代码都无需修改。
 
-[运行时](../../app/worker/runtime.py#L216)继续为三个后端提供 `FULL_ACCESS`。它表示 Worker 不附加操作系统限制。各后端仍按本次调用模式执行原有的工具、审批和网络策略。普通编码、只读准备和纯文本 Ask 的行为都必须保持原样。
+本阶段保持执行效果不变。任务策略统一选择 `FULL_ACCESS`，表示 Worker 不附加操作系统限制。各后端继续按 `write`、`read_only`、`no_tools` 执行原有的工具、审批和网络策略。现有可信主机检查和不支持受限策略时的拒绝行为都保留。
 
-本阶段不增加部署开关、平台探测、CLI 版本限制、Seatbelt 或其他系统实现。沿用现有的路径和网络规则，不添加新规则语义。工作区准备与清理、Git 和 jj、文件传输、历史和用量查询、HOME 与凭据、进程监管和停止恢复均维持现状。没有新增隔离保证，也不向模型提示沙箱已开启。
+不实现 Seatbelt 或其他操作系统沙箱，不增加配置、平台探测、版本限制、路径或进程规则。不改变 HOME、凭据、Git 和 jj、工作区管理、附件、历史、进程监管和停止恢复。模型不会收到新的沙箱提示。
 
-## 权限如何到达启动入口
+## 为什么要调整职责
+
+[运行时](../../app/worker/runtime.py#L211)复用各后端实例，调用却可能属于不同任务。[公共调用入口](../../app/worker/agents/base.py#L312)目前从实例复制权限，由各驱动逐层转交。[Amp 的进程函数](../../app/worker/agents/amp/__init__.py#L358)和[公共启动器](../../app/worker/agents/cli_process.py#L118)都有全权限默认值。调用方漏传参数时，接口仍会接受请求。当前全权限配置下，仅比较执行结果无法发现遗漏。
+
+解决办法是把**可启动本次 CLI 的对象**交给驱动。权限与工作目录在进入驱动前绑定，驱动调用时没有权限参数，也没有选择默认平台或修改目录的入口。
+
+## 调用关系
 
 ```text
-WorkerRuntime 选择 PermissionProfile
-    ↓
-CliCodingAgent 为本次调用创建 CliRunContext
-    ↓
-Codex App Server / Amp / Agy 组装各自的原生命令
-    ↓
-run_cli_process 在创建子进程前调用平台兼容层
-    ↓
-asyncio.create_subprocess_exec 按原有方式启动
+WorkerRuntime 组装任务策略和平台实现，注入启动器工厂
+    │
+    ├── WorkerExecutor 调用 start / resume
+    └── AskRunner 调用 start
+            ↓
+CliCodingAgent._run 识别调用模式，为本次调用绑定 CliLauncher
+            ↓
+Codex / Amp / Agy 组装原生命令，调用 run.launcher.run(...)
+            ↓
+CliLauncher 每次启动前调用 SandboxPlatform.prepare(...)
+            ↓
+run_cli_process 执行返回的命令，沿用原有管道、超时和回收
 ```
 
-1. [权限模型](../../app/worker/permissions.py#L195)继续拥有不可变的 `PermissionProfile` 和权限判定逻辑，不依赖操作系统或 CLI。保留[构造期能力检查](../../app/worker/agents/base.py#L262)，现有调用方传入不支持的受限策略时仍在原处收到错误。构造期不探测平台或改变命令。
-2. [公共调用上下文](../../app/worker/agents/base.py#L236)增加必填的 `permissions`，由 `CliCodingAgent._run` 从当前实例传入。已有 `access` 继续表示后端原生调用模式。两者分别传递，避免把 Codex 的只读命令当作 Worker 的全权限命令处理。
-3. [Codex](../../app/worker/agents/codex/app_server.py#L178)、[Amp](../../app/worker/agents/amp/__init__.py#L357) 和 [Agy](../../app/worker/agents/agy/__init__.py#L156) 只转交本次调用的权限。新建、恢复和重试都走同一入口。驱动不选择宿主平台，不修改权限，也不把权限写入环境变量或会话。
-4. [公共启动器](../../app/worker/agents/cli_process.py#L116)取得最终命令、工作目录和权限，在清空旧进程记录、创建子进程之前调用兼容层。已有的工作目录只传一次。进程启动、管道、超时和回收仍归启动器管理。模型目录查询、用量查询、线程维护和 Bub 等共享此函数的调用方保持原调用方式。
+### 任务策略与绑定
 
-## 接口草图
+- [权限模块](../../app/worker/permissions.py#L195)保留不可变的 `PermissionProfile` 和跨平台规则判定。移除其中的后端名称枚举和平台能力判断。平台支持范围及拒绝原因由兼容层负责。
+- [运行时](../../app/worker/runtime.py#L211)组装无调用状态的工厂。工厂根据本次工作目录和已有调用模式选择策略。当前默认策略始终返回 `FULL_ACCESS`，不从提示词、项目文件或环境读取额外授权。
+- [编码和纠正回合](../../app/worker/execution/executor.py#L350)、[只读准备和独立 Ask](../../app/worker/execution/ask.py#L63)都经过 `CliCodingAgent._run`。在这里复用 `execution_access`，每次进入都调用工厂，生成独立的不可变启动器。独立 Ask 的 `context=None` 同样适用。无需给领域模型或自定义 `CodingAgent` 增加平台参数。
+- 共享 Agent 只持有工厂，不保存当前任务的权限、目录或启动器。`CliRunContext.launcher` 取代 `CliRunContext.permissions`。驱动需要工作目录时读取 `launcher.cwd`，不再向内部 `_run_cli` 和启动函数重复传递目录。环境仍由本次调用持有，允许驱动完成原有环境设置后再启动。
+
+### 平台与执行
 
 ```python
-@dataclass(frozen=True, slots=True)
-class CliRunContext:
-    access: ExecutionAccess
-    permissions: PermissionProfile
-    # Existing per-invocation fields remain unchanged.
+class SandboxPlatform(Protocol):
+    def prepare(
+        self, command: list[str], *, cwd: Path, permissions: PermissionProfile,
+    ) -> list[str]: ...
 
-def prepare_cli_command(
-    command: list[str], *, cwd: Path | None, permissions: PermissionProfile,
-) -> list[str]: ...
+class CliLauncher:
+    @property
+    def cwd(self) -> Path: ...
+    async def run(
+        self, command: list[str], *, env: dict[str, str], **io_options,
+    ) -> ProcessResult: ...
 
-async def run_cli_process(
-    command: list[str], *, cwd: Path | None, env: dict[str, str],
-    permissions: PermissionProfile = FULL_ACCESS, **options,
-) -> ProcessResult: ...
+class CliLauncherFactory:
+    def bind(self, *, cwd: Path, access: ExecutionAccess) -> CliLauncher: ...
 ```
 
-兼容层位于 `app/worker/sandbox/`，对启动器仅提供 `prepare_cli_command`。当前所有平台对全权限请求直接返回原命令，不解析路径、不改写参数、不访问宿主能力。受限请求沿用 `UnsupportedPermissionProfile`，不得降级为全权限。以后接入具体平台时，选择与转换逻辑留在兼容层内。
+以上为接口草图。`io_options` 只代表现有的输入、输出、超时、回调和清理参数。实现须保留类型约束，禁止用这些参数覆盖工作目录、权限或平台。
 
-默认参数兼容现有非编码调用。三个编码后端必须显式传入 `run.permissions`。工作目录、环境和调用模式继续使用现有字段，避免把同一信息分别保存在启动参数和另一个任务对象中。
+- [平台兼容层](../../app/worker/sandbox/__init__.py)拥有 `SandboxPlatform` 契约和当前唯一的默认实现。全权限时原样返回命令，不解析路径或探测系统。受限策略抛出 `UnsupportedPermissionProfile`。不提供宣称已隔离的空实现。后续平台选择和命令转换留在这一层。
+- `CliLauncher.run` 在每次实际启动前将最终命令、绑定目录和权限交给平台，使用平台**返回的命令**调用[进程执行函数](../../app/worker/agents/cli_process.py#L118)。平台拒绝时不进入进程执行函数，不清空原有进程证据，也不重试为无约束命令。
+- `run_cli_process` 只负责进程执行，移除权限参数、默认权限和平台调用。既有模型目录、用量查询、线程维护和 Bub 继续直接使用进程执行路径。编码调用必须使用已绑定启动器。将来引入其他平台时无需改动进程执行函数。
+
+### 后端迁移和兼容性
+
+- [Codex App Server](../../app/worker/agents/codex/app_server.py#L179)接收启动器。一次调用中的启动重试复用同一绑定，每次重新准备命令。新的 `resume` 或纠正回合重新绑定。线程参数中的工作目录取自同一启动器。
+- [Amp](../../app/worker/agents/amp/__init__.py#L446)编码路径组装完整命令后直接使用启动器。导出、下载和归档保留现有维护路径及资源限制。避免通过可选启动器参数在同一函数内回退到无绑定执行。
+- [Agy](../../app/worker/agents/agy/__init__.py#L200)把最终参数交给启动器。各驱动继续处理原生只读和禁用工具选项，不导入具体平台实现。
+- 直接构造 CLI Agent 时保留现有 `permissions=` 调用方式。显式传入的策略在构造时由兼容层校验，受限策略仍立即拒绝。有效策略转换成固定策略的工厂。工厂和显式策略不能同时指定。无参构造使用与运行时相同的默认工厂。移除作为授权来源的 `agent.permissions`，相应测试改为观察实际启动请求。
 
 ## 验收示例
 
-在临时检出目录中，用现有驱动测试的 CLI 替身记录最终进程参数。为每个后端提供一份独立构造、语义等同于 `FULL_ACCESS` 的权限对象。观察兼容层收到的对象，确保驱动没有遗漏传参后碰巧使用默认值。
+用临时目录和现有 CLI 替身，让两个任务并发复用**同一个** Agent。测试策略为两个目录分别返回不同实例、语义相同的全权限对象。测试平台记录每次准备请求，并返回一条可辨认的替身命令。运行时不安装沙箱工具。
 
 ```python
-profile = PermissionProfile()
-agent = CodexAgent(trusted_host=True, permissions=profile)
-await agent.start("Summarize the checkout", cwd=checkout)
+agent = CodexAgent(trusted_host=True, launcher_factory=factory)
+await asyncio.gather(
+    agent.start("Summarize the checkout", cwd=checkout_a),
+    agent.start("Review the changes", cwd=checkout_b),
+)
 ```
 
-把示例中的后端换成 Amp 和 Agy，分别执行编码、只读准备、纯文本 Ask，并覆盖已有会话恢复和 Codex 启动重试。
-
-- 每次真正创建编码 CLI 进程前，兼容层恰好收到一次本次调用的权限对象、最终命令和原工作目录。并发调用互不串用权限。命令、环境、提示词、进程组和启动次数与原有驱动一致。
-- [Codex](../../app/worker/agents/codex/__init__.py#L95) 保留写任务的 `danger-full-access`、其余模式的 `read-only` 以及原有审批设置。[Amp](../../app/worker/agents/amp/__init__.py#L429) 和 [Agy](../../app/worker/agents/agy/__init__.py#L162) 保留各自的工具规则与原生参数。
-- [原有构造期拒绝用例](../../tests/test_execution_permissions.py#L133)继续通过。另直接向启动入口传入受限策略，确认没有启动子进程，也没有清空已保存的进程记录。macOS 和 Linux 的结果相同，无需安装任何沙箱工具。
-- 对照[首次交付流程](../feature-walkthroughs/first-delivery.md)和[恢复流程](../feature-walkthroughs/recovery.md)，确认现有调用者无需改配置。实现时只在[组件说明](../architecture/components.md)和相关流程文档中说明新的调用关系。
+1. 替换为 Amp 和 Agy 重复验证。两个任务各得到自己的目录和权限。每次启动恰好准备一次，进程收到替身返回的参数。换回默认平台后，命令、目录、环境、提示词和启动次数与原驱动一致。[权限行为测试](../../tests/test_execution_permissions.py#L144)应覆盖同实例并发、只读准备、独立 Ask 和恢复。
+2. [Codex 启动重试](../../tests/test_codex_app_server.py#L252)首次在提交任务前失败时，绑定一次、准备两次、提交一次。随后恢复会话时重新选择策略。对同一个 Agent 切换测试策略结果，确认不复用上一次调用的权限。
+3. 直接构造时传入受限策略仍被拒绝。另让测试工厂在某次调用返回受限策略，确认默认平台拒绝启动、旧进程记录保持原样、同一实例的其他调用仍能正常完成。测试不依赖 macOS 或 Linux 专用工具。
+4. 核对 Codex 保留写任务的 `danger-full-access`、其他模式的 `read-only` 和现有审批设置，Amp 与 Agy 保留各自工具限制。用[模块依赖测试](../../tests/test_boundaries.py)检查规则层不依赖驱动和平台，编码路径不再向进程执行函数传递权限。
+5. 沿[首次交付](../feature-walkthroughs/first-delivery.md)和[恢复流程](../feature-walkthroughs/recovery.md)确认无需改部署配置。实现时同步更新[组件说明](../architecture/components.md)和这两份流程文档，明确哪些调用经过绑定启动器。
 
 ## 取舍
 
-- 复用现有权限模型和公共启动器，三个驱动只负责各自的原生协议。把平台判断散布到驱动里会使恢复和重试路径各自维护一套逻辑。
-- 先保留一个明确的命令准备接口。当前没有可选的平台实现，引入注册表、预检或返回成功的空沙箱都会增加没有执行效果的分支。
-- 启动入口的范围仅覆盖编码 CLI。后续若引入实际隔离，需要单独评估 Worker 代办操作和受限进程的边界，不能从本阶段的接口推断整机或整个 Flow 已受保护。
+- 在公共调用入口按次绑定，覆盖没有工作区分配的独立 Ask，也避免把 CLI 类型放进跨后端的任务契约。仅在 `WorkerExecutor` 中绑定会漏掉独立 Ask。
+- 不向各驱动传递可选权限参数。遗漏参数不应改变编码调用的授权来源。也不使用进程全局变量或在共享 Agent 上临时切换策略。
+- 平台处理命令转换，进程执行函数继续统一负责管道和生命周期。实际隔离仍需专门设计和验证，当前接口不保证 Worker 代办操作或整个 Flow 已受保护。
