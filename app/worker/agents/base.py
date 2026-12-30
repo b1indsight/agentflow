@@ -237,6 +237,7 @@ class CliRunContext:
     """Per-invocation access policy, temporary directory, environment and redaction secrets."""
 
     access: ExecutionAccess
+    permissions: PermissionProfile
     mcp_url: str | None
     mcp_token: str | None
     run_dir: Path
@@ -315,7 +316,7 @@ class CliCodingAgent(CodingAgent):
             run_dir = Path(directory)
             secrets = self._prepare_environment(environment, context, run_dir, mcp_token=mcp_token)
             run = CliRunContext(
-                access=access, mcp_url=mcp_url, mcp_token=mcp_token,
+                access=access, permissions=self.permissions, mcp_url=mcp_url, mcp_token=mcp_token,
                 run_dir=run_dir, environment=environment, secrets=secrets,
                 max_output_bytes=max_output_bytes,
             )

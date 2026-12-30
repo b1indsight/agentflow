@@ -1,11 +1,16 @@
+import asyncio
 from pathlib import PurePosixPath as Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
+from app.domain.models import CodingExecutionContext
 from app.worker import permissions as access
+from app.worker.agents import cli_process
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.codex import CodexAgent
+from app.worker.agents.process_identity import current_process, process_key
 
 
 def test_path_precedence_and_boundaries():
@@ -133,3 +138,55 @@ def test_trusted_host_cannot_run_restricted_profile(agent, permissions):
     # A trusted host still has no backend that can enforce the requested restrictions.
     with pytest.raises(access.UnsupportedPermissionProfile):
         agent(trusted_host=True, permissions=permissions)
+
+
+@pytest.mark.parametrize("agent,prefix", [(CodexAgent, ""), (AmpCodingAgent, "T-"), (AgyAgent, "agy-")])
+async def test_each_cli_launch_receives_its_own_permissions(agent, prefix, tmp_path, monkeypatch):
+    async def unavailable(*args, **kwargs):
+        await asyncio.sleep(0)  # Keep all four calls in flight without starting a real CLI.
+        raise OSError
+
+    prepare = Mock(wraps=cli_process.prepare_cli_command)
+    spawn = AsyncMock(side_effect=unavailable)
+    monkeypatch.setattr(cli_process, "prepare_cli_command", prepare)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    profiles = {}
+
+    async def invoke(mode):
+        cwd = tmp_path / mode
+        cwd.mkdir()
+        profiles[cwd] = access.PermissionProfile()
+        driver = agent(trusted_host=True, permissions=profiles[cwd])
+        if mode == "resume":
+            session = prefix + "12345678-1234-4123-8123-123456789012"
+            await driver.resume(session, "continue", cwd=cwd, model="test")
+        else:
+            context = CodingExecutionContext(read_only=mode == "read_only")
+            await driver.start([] if mode == "no_tools" else "task", cwd, context=context)
+
+    await asyncio.gather(*(invoke(mode) for mode in ("write", "read_only", "no_tools", "resume")))
+    assert prepare.call_count == spawn.await_count == 4
+    for request, process in zip(prepare.call_args_list, spawn.await_args_list, strict=True):
+        cwd = process.kwargs["cwd"]
+        assert request.kwargs["cwd"] == cwd
+        # Equality alone would also accept the launcher's FULL_ACCESS default.
+        assert request.kwargs["permissions"] is profiles.pop(cwd)
+        assert process.args == tuple(request.args[0])
+
+
+async def test_restricted_launch_preserves_prior_process_evidence(tmp_path, monkeypatch):
+    spawn = AsyncMock()
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    evidence = process_key(tmp_path, "run")
+    evidence.set("previous")
+    token = current_process.set(evidence)
+    try:
+        with pytest.raises(access.UnsupportedPermissionProfile):
+            await cli_process.run_cli_process(
+                ["codex"], cwd=tmp_path, env={},
+                permissions=access.PermissionProfile(file_system=access.RestrictedFileSystem()),
+            )
+    finally:
+        current_process.reset(token)
+    spawn.assert_not_awaited()
+    assert evidence.get() == "previous"

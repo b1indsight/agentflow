@@ -21,6 +21,7 @@ from app.worker.agents import cli_process
 from app.worker.agents.codex import CodexAgent, app_server
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
+from app.worker.permissions import PermissionProfile
 from app.worker.state.execution import ExecutionState
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_conversation_history import SESSION
@@ -166,7 +167,7 @@ if case == "nonzero_after_turn":
 ''')
     binary.chmod(0o700)
     monkeypatch.setattr("app.worker.agents.codex.CODEX_BIN", str(binary))
-    return CodexAgent(trusted_host=True)
+    return CodexAgent(trusted_host=True, permissions=PermissionProfile())
 
 
 async def test_app_server_start_and_resume(server, tmp_path, monkeypatch):
@@ -250,6 +251,8 @@ async def test_app_server_rejects_post_submit_failures_without_retrying(server, 
 @pytest.mark.parametrize("case", ["transient_startup_exit", "transient_startup_rpc"])
 async def test_app_server_retries_once_on_provably_unexecuted_startup_failure(server, tmp_path, monkeypatch, case):
     attempts = tmp_path / "attempts"
+    prepare = Mock(wraps=cli_process.prepare_cli_command)
+    monkeypatch.setattr(cli_process, "prepare_cli_command", prepare)
     observed: list[str] = []
     monkeypatch.setenv("ATTEMPTS_PATH", str(attempts))
     monkeypatch.setenv("CASE", case)
@@ -260,6 +263,8 @@ async def test_app_server_retries_once_on_provably_unexecuted_startup_failure(se
 
     assert result.exit_code == 0 and result.last_message == '{"ok":true}'
     assert attempts.read_text() == "2"
+    assert prepare.call_count == 2
+    assert all(call.kwargs["permissions"] is server.permissions for call in prepare.call_args_list)
     assert observed == [SESSION]
     assert len((tmp_path / "turns").read_text().splitlines()) == 1
 

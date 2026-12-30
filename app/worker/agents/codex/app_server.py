@@ -17,6 +17,7 @@ from app.worker.agents.base import CliCodingAgent
 from app.worker.agents.cli_process import run_cli_process
 from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.history_store import HistoryStore
+from app.worker.permissions import PermissionProfile
 
 # Suppress redundant per-token streaming deltas until live streaming is wired up,
 # keeping bounded RPC stdout volume comparable to `codex exec --json`.
@@ -176,7 +177,8 @@ class _Turn:
 
 
 async def run_app_server(
-    args: list[str], *, cwd: Path, environment: dict[str, str], secrets: Iterable[str],
+    args: list[str], *, cwd: Path, environment: dict[str, str], permissions: PermissionProfile,
+    secrets: Iterable[str],
     session_id: str | None, thread: dict, turn: dict, model: str | None, timeout: float,
     max_output_bytes: int, on_session_started: Callable[[str], None] | None, history: HistoryStore | None = None,
 ) -> CodingExecutionResult:
@@ -186,7 +188,7 @@ async def run_app_server(
         rpc = _Turn(session_id, thread, turn, on_session_started, history, CodexHistoryConverter(secret_values))
         try:
             process = await run_cli_process(
-                args, cwd=cwd, env=environment, timeout=timeout, timeout_kind="idle",
+                args, cwd=cwd, env=environment, permissions=permissions, timeout=timeout, timeout_kind="idle",
                 grace=0, open_stdin=rpc.connect, stream_stdout=rpc.receive,
             )
         except _ProtocolError as exc:

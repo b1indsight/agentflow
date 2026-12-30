@@ -126,7 +126,8 @@ class CodexAgent(CliCodingAgent):
 
         async with recording as writer:
             return await run_app_server(
-                args, cwd=cwd, environment=run.environment, secrets=run.secrets, history=writer,
+                args, cwd=cwd, environment=run.environment, permissions=run.permissions,
+                secrets=run.secrets, history=writer,
                 session_id=session_id, thread=thread, turn=turn, model=model,
                 timeout=self.timeout, max_output_bytes=run.max_output_bytes,
                 on_session_started=context.on_session_started if context else None,

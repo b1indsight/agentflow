@@ -197,6 +197,8 @@ class AgyAgent(CliCodingAgent):
                 text = add_backend_instructions(text, extra)
             for skill_dir in dict.fromkeys(context.skill_dirs):
                 args.extend(["--add-dir", str(skill_dir)])
-        process = await run_cli_process([*args, "-p", text], cwd=cwd, env=run.environment,
-                                        timeout=self.timeout, timeout_kind="idle")
+        process = await run_cli_process(
+            [*args, "-p", text], cwd=cwd, env=run.environment, permissions=run.permissions,
+            timeout=self.timeout, timeout_kind="idle",
+        )
         return _result(process, session_id, schema=output_schema is not None, timeout=self.timeout)

@@ -357,6 +357,7 @@ class AmpCodingAgent(CliCodingAgent):
     @staticmethod
     async def run_process(
         args: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None,
+        permissions: PermissionProfile = FULL_ACCESS,
         input_text: str | None = None, timeout: float = 1200,
         max_stdout: int = 8 * 1024 * 1024,
         timeout_kind: Literal["total", "idle"] = "total",
@@ -380,7 +381,7 @@ class AmpCodingAgent(CliCodingAgent):
                 str(max_file_bytes), *command,
             ]
         return await run_cli_process(
-            command, cwd=cwd, env=env if env is not None else amp_environment(),
+            command, cwd=cwd, env=env if env is not None else amp_environment(), permissions=permissions,
             input_data=input_text, timeout=timeout, max_stdout=max_stdout, timeout_kind=timeout_kind,
             stream_stdout=stream_stdout,
         )
@@ -443,7 +444,7 @@ class AmpCodingAgent(CliCodingAgent):
         complete = False
         try:
             process = await AmpCodingAgent.run_process(
-                args, cwd=cwd, env=run.environment, input_text=prompt,
+                args, cwd=cwd, env=run.environment, permissions=run.permissions, input_text=prompt,
                 timeout=self.timeout, timeout_kind="idle", stream_stdout=stream.feed,
             )
         except asyncio.CancelledError:
