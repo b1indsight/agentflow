@@ -10,9 +10,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from loguru import logger
+from pydantic import ValidationError
 
 from app.contracts.conversation import CODEX_THREAD_ID
 from app.domain.models import CodingExecutionResult, SessionUnavailable
+from app.domain.steps import TaskSteps, UpdateSteps
 from app.worker.agents.base import CliCodingAgent
 from app.worker.agents.cli_process import run_cli_process
 from app.worker.agents.codex.converter import CodexHistoryConverter
@@ -30,6 +32,17 @@ _OPT_OUT_NOTIFICATIONS = (
 )
 
 STARTUP_RETRY_DELAY = 0.25
+
+_UPDATE_STEPS = {
+    "type": "function",
+    "name": "update_steps",
+    "description": (
+        "Show progress for multi-step coding work. Send the full ordered checklist with short public "
+        "titles when starting, changing steps or revising the plan. Mark the current step in_progress. "
+        "Each call replaces all steps. Send [] to withdraw. Skip for simple requests."
+    ),
+    "inputSchema": UpdateSteps.model_json_schema(),
+}
 
 
 class _ProtocolError(Exception):
@@ -66,6 +79,7 @@ class _Turn:
     report: Callable[[str], None] | None
     history: HistoryStore | None
     converter: CodexHistoryConverter
+    task_steps: TaskSteps | None
     pending: int = 1
     turn_submitted: bool = False
     turn_id: str | None = None
@@ -76,18 +90,24 @@ class _Turn:
 
     def connect(self, writer: asyncio.StreamWriter) -> None:
         self.writer = writer
+        capabilities: dict = {"optOutNotificationMethods": list(_OPT_OUT_NOTIFICATIONS)}
+        if self.task_steps:
+            capabilities["experimentalApi"] = True
         self.send("initialize", {
             "clientInfo": {"name": "agentflow", "version": "1"},
-            "capabilities": {"optOutNotificationMethods": list(_OPT_OUT_NOTIFICATIONS)},
+            "capabilities": capabilities,
         })
 
     def send(self, method: str, params: dict) -> None:
-        assert self.writer is not None
-        if self.writer.is_closing():
-            return
         request: dict = {"method": method, "params": params}
         if method != "initialized":
             request["id"] = self.pending
+        self.write(request)
+
+    def write(self, request: dict) -> None:
+        assert self.writer is not None
+        if self.writer.is_closing():
+            return
         try:
             self.writer.write(json.dumps(request).encode() + b"\n")
         except (BrokenPipeError, ConnectionResetError):
@@ -102,15 +122,36 @@ class _Turn:
                 message = json.loads(line)
                 if not isinstance(message, dict):
                     raise _ProtocolError
-                if "id" in message:
+                if "id" in message and message.get("method") == "item/tool/call":
+                    self.tool_call(message)
+                elif "id" in message:
                     self.response(message)
                 elif self.turn_id and message.get("method") in ("item/completed", "turn/completed"):
                     await self.event(message)
             except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 raise _ProtocolError from None
 
+    def tool_call(self, message: dict) -> None:
+        """Reply on the server's request ID without advancing the client handshake."""
+        params = message["params"]
+        if (not isinstance(params, dict) or not self.turn_id or params["turnId"] != self.turn_id
+                or params["threadId"] != self.session_id or params.get("namespace") is not None
+                or params["tool"] != _UPDATE_STEPS["name"] or type(message["id"]) not in (str, int)
+                or not isinstance(params["callId"], str) or not params["callId"]):
+            raise _ProtocolError("Unexpected dynamic tool request")
+        # A resumed thread can still advertise the function without a current grant.
+        outcome = None
+        try:
+            if self.task_steps:
+                outcome = self.task_steps.update(params["arguments"])
+            text = outcome.model_dump_json() if outcome else "Task updates are unavailable"
+        except ValidationError:
+            text = "Invalid steps. Supply the complete list of titles and statuses."
+        self.write({"id": message["id"], "result": {
+            "success": outcome is not None, "contentItems": [{"type": "inputText", "text": text}],
+        }})
+
     def response(self, message: dict) -> None:
-        # This noninteractive backend never grants server-initiated approval or tool requests.
         if "method" in message:
             raise _ProtocolError(f"Unexpected server request: {message['method']}")
         if message["id"] != self.pending or not self.pending:
@@ -127,7 +168,12 @@ class _Turn:
         if self.pending == 1:
             self.send("initialized", {})
             self.pending = 2
-            self.send("thread/resume" if self.session_id else "thread/start", self.thread)
+            if self.session_id:
+                self.send("thread/resume", self.thread)
+            elif self.task_steps:
+                self.send("thread/start", {**self.thread, "dynamicTools": [_UPDATE_STEPS]})
+            else:
+                self.send("thread/start", self.thread)
         elif self.pending == 2:
             sid = result["thread"]["id"]
             if not isinstance(sid, str) or not re.fullmatch(CODEX_THREAD_ID, sid) or (
@@ -179,11 +225,12 @@ async def run_app_server(
     args: list[str], *, cwd: Path, environment: dict[str, str], secrets: Iterable[str],
     session_id: str | None, thread: dict, turn: dict, model: str | None, timeout: float,
     max_output_bytes: int, on_session_started: Callable[[str], None] | None, history: HistoryStore | None = None,
+    task_steps: TaskSteps | None = None,
 ) -> CodingExecutionResult:
     """Execute one turn over stdio, retrying once only when startup fails before turn/start."""
     secret_values = tuple(secrets)
     for attempt in range(2):
-        rpc = _Turn(session_id, thread, turn, on_session_started, history, CodexHistoryConverter(secret_values))
+        rpc = _Turn(session_id, thread, turn, on_session_started, history, CodexHistoryConverter(secret_values), task_steps)
         try:
             process = await run_cli_process(
                 args, cwd=cwd, env=environment, timeout=timeout, timeout_kind="idle",

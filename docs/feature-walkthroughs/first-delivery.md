@@ -106,6 +106,14 @@ await inspectDelivery();
 3. 初始化完成后，控制端读取 Issue 的完整内容或创建时保存的正文，排入只读的 [ASK](../../app/controler/workflow/attempts.py#L64)。已有分支可以沿用原名。没有可选技能且无须命名时，Worker 可以跳过模型调用。
 4. `CODING` 才负责修改与测试。控制端[检查派发授权](../../app/controler/workers/callbacks.py#L300)，Worker [核对分配](../../app/worker/transport/state.py#L366)后再启动代理。补充消息有自己的排队记录，见[会话走查](conversation.md#同一句话何时才会交给-agent)。
 
+## 验证 Codex 的本地任务清单
+
+用支持动态工具的 Codex 新建编码任务，要求它用 `update_steps` 分步跟踪复现、修复和验证。每次调用都传完整清单。完成第一步时，工具返回的 `done` 应为 1，`total` 为 3。传入非法状态会被拒绝，重发上一份有效清单会得到 `changed: false`。打开[会话输入框上方的任务清单](conversation.md#查看-codex-任务清单)核对。
+
+在同一 Attempt 发送“继续修复”。在本轮输入的上下文中核对 `Current attempt checklist` 包含全部三步和当前状态。原样重发应返回 `changed: false`。提交 `{"steps":[]}` 后再续跑，上下文应包含空数组。新 Attempt 不继承这些步骤。
+
+恢复旧线程时，没注册过该工具的线程仍可继续工作，但没有该清单。工具不影响代码交付条件。[启动、纠错和续跑用例](../../tests/test_codex_app_server.py)
+
 ## 路径一：有明确改动，需要你审阅
 
 从当前交付链接打开 PR。先记下最新提交，再独立计算预期日期。下面的命令只在本机换算时间。

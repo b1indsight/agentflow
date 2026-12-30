@@ -16,11 +16,14 @@ from app.contracts.conversation import HistoryItem, HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopArguments
-from app.domain.models import CodingExecutionContext, SessionUnavailable
+from app.contracts.turn_content import render_turn_message
+from app.domain.models import CodingExecutionContext, SessionUnavailable, WorkspaceBinding
+from app.domain.steps import TaskSteps
 from app.worker.agents import cli_process
 from app.worker.agents.codex import CodexAgent, app_server
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
+from app.worker.runtime import WorkerRuntime
 from app.worker.state.execution import ExecutionState
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_conversation_history import SESSION
@@ -28,6 +31,7 @@ from tests.test_file_links import connected_files
 from tests.test_worker_workspaces import acquire, managed_seed
 from tests.test_workspace_dispatch import wait_until
 from tests.wire import assignment_args
+from tests.worker_fixtures import worker_settings
 
 
 @pytest.fixture
@@ -74,7 +78,14 @@ if case == "transient_startup_rpc" and attempt == 1:
 send(id=1, result={})
 read("initialized")
 
-thread = read("thread/resume" if case in ("resume", "missing") else "thread/start")
+thread = read("thread/resume" if case in ("resume", "missing") or case.startswith("steps_") else "thread/start")
+if case == "steps":
+    assert init["capabilities"]["experimentalApi"]
+    tool, = thread["dynamicTools"]
+    assert tool["type"] == "function" and tool["name"] == "update_steps"
+    assert tool["inputSchema"]["required"] == ["steps"]
+else:
+    assert "dynamicTools" not in thread
 assert thread["cwd"] == os.getcwd()
 assert thread["approvalPolicy"] == "never" and thread["sandbox"] == "danger-full-access"
 if case == "missing":
@@ -94,7 +105,12 @@ if case == "disconnect_before_reply":
 if case == "pending":
     while not pathlib.Path("release").exists():
         time.sleep(0.01)
-assert turn["threadId"] == SID and turn["input"][0]["text"] == "task"
+assert turn["threadId"] == SID
+prompt = turn["input"][0]["text"]
+if case.startswith("steps_"):
+    assert prompt.endswith("# Current request\ntask")
+else:
+    assert prompt == "task"
 if case == "start":
     assert thread["model"] == "custom" and turn["effort"] == "high"
     assert turn["outputSchema"] == {"type": "object"}
@@ -103,6 +119,53 @@ if case == "start":
     assert os.environ["AGENTFLOW_MCP_TOKEN"] == "current-token"
     assert any("http://localhost:5000" in arg for arg in sys.argv)
 send(id=3, result={"turn": {"id": "t"}})
+
+if case.startswith("steps") or case == "resume":
+    def update(steps, request_id, success=True):
+        call = {"threadId": SID, "turnId": "t", "callId": f"call_{request_id}",
+                "tool": "update_steps", "arguments": {"steps": steps}}
+        send(id=request_id, method="item/tool/call", params=call)
+        reply = json.loads(input())
+        assert reply["id"] == request_id and reply["result"]["success"] is success
+        item, = reply["result"]["contentItems"]
+        assert item["type"] == "inputText"
+        send(method="item/completed", params={"threadId": SID, "turnId": "t", "item": {
+            "type": "dynamicToolCall", "id": call["callId"], "tool": call["tool"],
+            "arguments": call["arguments"], **reply["result"],
+        }})
+        if success:
+            return json.loads(item["text"])
+        assert "private" not in item["text"]
+
+    steps = [{"title":"Reproduce", "status":"done"}, {"title":"Fix", "status":"in_progress"},
+             {"title":"Verify", "status":"pending"}]
+    if case == "resume":
+        update(steps, 41, False)
+    elif case == "steps":
+        initial = [dict(steps[0], status="in_progress"), dict(steps[1], status="pending"), steps[2]]
+        assert update(initial, 41) == {"changed":True, "done":0, "total":3}
+        assert update(steps, "42") == {"changed":True, "done":1, "total":3}
+        update([{"title":"private", "status":"invalid"}], 43, False)
+        assert not update(steps, 44)["changed"]
+    elif case == "steps_new":
+        assert "# Current attempt checklist" not in prompt
+        assert update(steps, 50)["changed"]
+    else:
+        assert prompt.count("# Current attempt checklist") == 1
+        snapshot = json.loads(next(line for line in prompt.splitlines() if line.startswith('{"steps":')))
+        if case in ("steps_correct", "steps_resume"):
+            assert snapshot == {"steps":steps}
+            assert update(steps, 45) == {"changed":False, "done":1, "total":3}
+        if case in ("steps_resume", "steps_clear"):
+            steps[1]["status"], steps[2]["status"] = "done", "in_progress"
+            if case == "steps_resume":
+                assert update(steps, 46) == {"changed":True, "done":2, "total":3}
+                update([{"title":"private", "status":"invalid"}], 47, False)
+            else:
+                assert snapshot == {"steps":steps}
+                assert update([], 48) == {"changed":True, "done":0, "total":0}
+        if case == "steps_empty":
+            assert snapshot == {"steps":[]}
 
 if case == "timeout":
     time.sleep(30)
@@ -167,6 +230,29 @@ if case == "nonzero_after_turn":
     binary.chmod(0o700)
     monkeypatch.setattr("app.worker.agents.codex.CODEX_BIN", str(binary))
     return CodexAgent(trusted_host=True)
+
+
+async def test_dynamic_steps_across_correction_and_resume(server, tmp_path, monkeypatch):
+    binding = WorkspaceBinding(workspace="a" * 32, generation=1, repository="owner/repo", flow_id=42)
+    worker = WorkerRuntime(worker_settings(tmp_path / "worker", trusted_host_execution=False))
+    agent = CodexAgent(trusted_host=True, history_store=worker.history_store)
+
+    def assignment(attempt=1):
+        return CodingExecutionContext(task_steps=TaskSteps(lambda: True), history_owner=(binding, attempt))
+
+    context = assignment()
+    monkeypatch.setenv("CASE", "steps")
+    first = await agent.start("task", tmp_path, context=context)
+    assert first.exit_code == 0 and first.last_message == '{"ok":true}'
+    prompt = render_turn_message("Continue", "task")
+    for case, current in (
+        ("steps_correct", context), ("steps_resume", assignment()), ("steps_clear", assignment()),
+        ("steps_empty", assignment()), ("steps_new", assignment(2)),
+    ):
+        monkeypatch.setenv("CASE", case)
+        run = await agent.resume(SESSION, prompt, cwd=tmp_path, context=current)
+        assert run.exit_code == 0 and run.last_message == first.last_message, case
+    assert len((tmp_path / "turns").read_text().splitlines()) == 6
 
 
 async def test_app_server_start_and_resume(server, tmp_path, monkeypatch):

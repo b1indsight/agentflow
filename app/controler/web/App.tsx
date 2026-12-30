@@ -63,6 +63,7 @@ import { AttemptAgentSelect } from "./AttemptAgentSelect";
 import { agentLabels, type CodingAgent } from "./types";
 import { AgentUsage, UsageSnapshotContext, emptyUsage } from "./AgentUsage";
 import { AgentTaskInput, type AgentTaskDraft } from "./AgentTaskInput";
+import { TaskProgress } from "./TaskProgress";
 import { PaneLayout, minPaneWidth } from "./PaneDivider";
 import { FileTab, FileTabRow } from "./FileTab";
 import type { WorkerFile } from "./files";
@@ -1161,6 +1162,15 @@ function DetailPanel({
     };
   }, [id, tab, Boolean(flow)]);
   const historyOnly = flow?.history_only;
+  const [stepHost, setStepHost] = useState<HTMLDivElement | null>(null);
+  const badge = flow && applyStatus(flow, status);
+  const stepAttempt =
+    badge?.lifecycle === "running" &&
+    !historyOnly &&
+    freshFlow?.current_attempt_coding_agent === "codex" &&
+    badge.current_attempt_id === freshFlow.current_attempt_id
+      ? badge.current_attempt_id
+      : undefined;
   const [target] = useState(() => resident ?? conversationTarget());
   useLayoutEffect(() => {
     if (tab !== "conversation" || !mainFileHost) return;
@@ -1182,6 +1192,8 @@ function DetailPanel({
         <OpenWorkerFile value={historyOnly ? "history-only" : target.open}>
           <Conversation
             id={id}
+            stepHost={stepHost}
+            stepAttempt={stepAttempt}
             root={detail}
             refresh={
               historyOnly ? null : { toolbar: refresh, inputs: acceptedInputs }
@@ -1197,6 +1209,8 @@ function DetailPanel({
     id,
     tab,
     mainFileHost,
+    stepHost,
+    stepAttempt,
     historyOnly,
     refresh,
     acceptedInputs,
@@ -1308,7 +1322,7 @@ function DetailPanel({
       <Menu aria-hidden="true" />
     </button>
   );
-  if (!showDetail)
+  if (!showDetail || !badge)
     return (
       <main className="detail">
         <div className="empty-state">
@@ -1332,7 +1346,6 @@ function DetailPanel({
         </div>
       </main>
     );
-  const badge = applyStatus(flow, status);
   return (
     <Tabs
       value={selectedTab}
@@ -1729,6 +1742,9 @@ function DetailPanel({
                 </section>
               </div>
             </div>
+            {selectedTab === "conversation" && stepAttempt !== undefined && (
+              <div ref={setStepHost} />
+            )}
             {freshFlow && !flow.history_only && (
               <AgentTaskInput
                 ref={draft}
@@ -1902,18 +1918,22 @@ function useConversationPrefetch(
 
 function Conversation({
   id,
+  stepHost,
+  stepAttempt,
   root,
   refresh,
   lastRefresh,
 }: {
   id: number;
+  stepHost: HTMLDivElement | null;
+  stepAttempt?: number;
   root: React.RefObject<HTMLElement | null>;
   refresh: ActivityRefresh | null;
   lastRefresh: React.RefObject<ActivityRefresh>;
 }) {
   const historyOnly = refresh === null;
   const { state, load, onRange, onLookBack, readProvenance, retry } =
-    useConversation(id, refresh, lastRefresh);
+    useConversation(id, refresh, lastRefresh, stepAttempt);
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -2084,6 +2104,11 @@ function Conversation({
   );
   return (
     <>
+      {stepHost &&
+        state.checklist &&
+        state.checklist.attempt === stepAttempt &&
+        state.checklist.steps.length > 0 &&
+        createPortal(<TaskProgress steps={state.checklist.steps} />, stepHost)}
       {!historyOnly && (
         <ConversationSources
           sources={state.sources}

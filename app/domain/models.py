@@ -41,6 +41,7 @@ from app.domain.attempts import (  # noqa: F401 -- public model imports
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.identity import IdentityRef
 from app.domain.jobs import CodingPurpose, JobKind, JobState
+from app.domain.steps import TaskSteps
 from app.github.apps import PushCapability
 
 # --------------------------------------------------------------------------- 枚举
@@ -450,6 +451,7 @@ class CodingExecutionContext:
     read_only: bool = False
     on_session_started: Callable[[str], None] | None = None
     history_owner: tuple[WorkspaceBinding, int] | None = None
+    task_steps: TaskSteps | None = None
 
 
 # ------------------------------------------------------------ 跨模型 JSON 契约（pydantic）

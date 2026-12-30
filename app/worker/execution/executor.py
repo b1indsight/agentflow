@@ -40,6 +40,7 @@ from app.domain.models import (
     VcsKind,
     utcnow,
 )
+from app.domain.steps import TaskSteps
 from app.worker.agents.base import CodingAgent
 from app.worker.execution.ask import AskExecutionError, AskRunner
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
@@ -351,6 +352,10 @@ class WorkerExecutor:
                         github=capability, mcp_url=mcp.url, mcp_token=mcp.token, images=tuple(task.images),
                         skill_dirs=skill_dirs,
                         history_owner=(assignment.binding, task.attempt_id),
+                        task_steps=(
+                            TaskSteps(lambda: state.assignment is assignment and mcp.last_result is None)
+                            if agent.backend == "codex" and task.purpose == "code" else None
+                        ),
                         on_session_started=execution.observe_session if agent.backend == "codex" else None,
                     )
                     session_id = task.resume_session_id
