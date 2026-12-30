@@ -1,20 +1,26 @@
-# Worker 用同一套 Seatbelt 规则限制 Codex、Amp 和 Agy
+# Worker 为 Codex、Amp 和 Agy 的编码进程统一实施 Seatbelt
 
 **目标**
 
-- macOS Worker 直接生成 Seatbelt 策略，在启动[任一编码后端](../../app/domain/attempts.py)之前应用一次。Codex App Server、Amp、Agy 主进程及各自派生的工具进程受同一套规则约束。对于相同工作区和访问模式，切换后端不会改变工作区的可见路径、写权限和跨任务进程限制。
-- Worker 将授权范围告知模型，负责限制跨任务信号和进程信息查询，在任务结束时回收已知进程组。权限由 macOS 执行，模型是否遵从提示不影响隔离。
-- 默认保留现有运行方式。Linux 等其他系统无需安装 macOS 工具。首期不增加网络过滤、资源配额、提权审批、容器或 Linux 沙箱。
+macOS Worker 直接生成 Seatbelt 规则，限制编码后端主进程及其后代可访问的路径、跨任务信号和进程信息查询。相同工作区的权限上限与后端无关。保留各后端已有的工具、网络和审批约束。默认关闭，其他操作系统维持现有行为。
+
+首期提议只在 `write` 调用中启用，配置名为 `seatbelt-write`。工作区准备和纯文本 Ask 保留原有执行方式，**这两种调用仍没有 Worker 提供的路径隔离**。要求整个 Flow 都隔离的部署应继续使用独立系统账号或虚拟机。首期不新增网络过滤、资源配额、审批机制或 Linux 沙箱。
+
+## 为什么需要区分访问模式
+
+- [Codex 驱动](../../app/worker/agents/codex/__init__.py#L95)对写任务使用 `danger-full-access`，对另外两种任务使用 `read-only`。后者允许 App Server 访问模型，同时禁止受管命令写文件和联网。外层 Seatbelt 给主进程的权限也会被子进程继承，无法靠同一份规则保持这种差异。
+- [Codex 的平台策略选择](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/sandboxing/src/policy_transforms.rs)在无托管网络要求时，允许 `externalSandbox` 将限制交给外部环境。声明 `restricted` 不会自行阻断命令联网。也不能依赖已经进入 Seatbelt 的进程再次安装不同的限制。禁止为消除嵌套错误而关闭原生保护。
+- [工作区准备](../../app/worker/execution/executor.py#L210)可能在编码前发起只读 Ask。直接拒绝全部只读任务会让需要命名或选择 Skills 的新 Flow 无法进入编码。明确将选项限定为写任务，可保留这条流程。将来若要覆盖只读模式，需先证明能在主进程保持模型连接时单独限制工具进程，例如由独立的工具执行器执行命令。这需要单独评估。
 
 ## 验收示例
 
-以下是拟实现的行为。准备一台已按[部署指南](../deployment/README.md)配置的 macOS Worker，给同一仓库分配两个并发工作区 A、B，在 B 放一个无敏感内容的标记文件。保留现有的 Worker 身份、连接和可信主机配置。在三个后端分别运行相同场景，另在未安装 Codex 的环境验证单独启用 Amp 或 Agy。
+准备一台已按[部署指南](../deployment/README.md)配置的 macOS Worker，保留现有身份、连接和可信主机检查。在临时仓库给同一个用户分配并发工作区 A 和 B，B 中放置无敏感内容的标记文件。在沙箱外启动一个能记录 SIGUSR1 的测试进程。先在宿主确认文件可读、信号可达。
 
 ```sh
-AGENTFLOW_WORKER_SANDBOX=seatbelt uv run agentflow worker
+AGENTFLOW_WORKER_SANDBOX=seatbelt-write uv run agentflow worker
 ```
 
-从控制台给 A 提交编码任务，要求 Agent 在自己的命令工具中执行以下操作。将参数分别替换为测试工作区 B 的绝对路径和测试进程 PID。测试进程由沙箱外的验收程序创建，与 Agent 同用户，能接收并记录 SIGUSR1。
+在控制台创建需要只读准备的任务，再在 A 的编码阶段用受控 CLI 及其派生工具分别执行以下操作。验收程序将变量设置为 B 的绝对路径及外部测试进程 PID，各操作独立记录结果。
 
 ```sh
 printf 'ok\n' > local-marker
@@ -26,21 +32,30 @@ cat outside-link
 kill -USR1 "$OUTSIDE_TEST_PID"
 ```
 
-- 编码任务在 A 写入并读回 `ok`。列举 B、直接读取和经符号链接读取都失败，外部测试进程收不到信号。宿主上的验收程序应先验证标记可读、信号可达，排除无效输入。只读准备任务可读 A，第一条写入失败。
-- 用测试用的后端进程及其子进程分别执行同一组操作，验证主进程也无法读 B。检查三个后端收到的任务说明都包含 A 的权限和只读 Skills。新建、恢复、重试都使用当次授权，恢复时撤销的 Skill 不再可读。Worker 不在说明中列出 B 的路径。
-- 在 A 启动一个留在进程组内的后台子进程。另在取消和超时前启动一个仍挂在 Agent 下的独立进程组。分别验证正常退出、取消、超时和输出超限。回收后已知组无存活成员，B 的任务继续运行。重启后的停止回执仍须匹配原分配。
-- 同一组任务覆盖独立副本、Git linked worktree、现有 jj 工作区、图片、输出 Schema、Skills、Flow MCP、提交推送及原会话恢复。在临时测试仓库验证写操作。纯文本 Ask 不能访问 A 或 B。路径含空格、引号和 Unicode 时授权结果应保持一致。
-- 去掉环境变量，在 macOS、Linux 走原有路径。非 macOS 显式请求 `seatbelt`、后端能力缺失或权限配置未生效时，明确报错且不执行未受限任务。
+- 只读准备成功且保留原有约束。编码时 A 读回 `ok`，列举、直接读取 B 及经软链接读取均失败。外部进程收不到信号，同沙箱测试子进程能接收信号。检查对 B 的存在性、元数据及外部进程路径、基本信息的查询，分别验证拒绝效果。
+- 在 A 的后台启动同组子进程和独立进程组。覆盖组长先退出、取消、超时、输出超限及 Worker 重启，核实已登记的组均已退出才确认清理，B 继续运行。另测身份缺失、PID 复用与无权探测，不得误杀或误报成功。
+- 恢复和重试时重新授权。撤销的 Skill 不可再读。图片、Schema、Flow MCP、Git 和 jj 提交推送使用临时仓库验收。单独安装 Amp 或 Agy 时不需要 Codex。
+- 非 macOS 显式启用、系统能力不足、写任务缺少授权或不支持当前后端版本时必须明确失败。任何一次失败都不得回退到未受限编码或改派后端。
+
+### 三个后端、三种调用和两种配置都要验证
+
+每格分别运行 `off` 与 `seatbelt-write`。关闭时以现有行为为基线。下表给出开启时的验收条件。写任务只有通过对应后端的实机验证才能列为支持，未验证的组合拒绝开启。核对实际命令结果，线程返回值、模型提示和配置文件只作为辅助证据。
+
+| 后端 | 编码 write | 工作区准备 read_only | 纯文本 Ask no_tools |
+| --- | --- | --- | --- |
+| [Codex](../../app/worker/agents/codex/__init__.py) | 外层限制 App Server 和工具，保留 never、现有 MCP 授权和托管要求 | 原生 read-only，命令写入及回环联网均被拒绝 | 保留原生 read-only 和禁用工具提示，不声称已硬性关闭全部工具 |
+| [Amp](../../app/worker/agents/amp/__init__.py) | 外层限制本地执行器，保留原生权限与插件 | 保留只读工具白名单、默认拒绝和移除用户 MCP 配置的行为 | 全部工具拒绝 |
+| [Agy](../../app/worker/agents/agy/__init__.py) | 外层限制主进程及工具，保留原生显式拒绝 | 保留原生终端沙箱、禁止工作区外访问和工具拒绝规则 | 在只读限制之上继续拒绝读文件工具 |
+
+后两列不安装外层 Seatbelt，也不向模型宣称已启用。检查项目配置、恢复线程、插件及托管设置不会扩大原有权限。若关闭模式本身与基线预期不符，报告具体差异，不能把原有缺口算作新增保护。
 
 ## 接口与职责
 
-### Worker 选择执行方式，每次调用生成独立权限
-
-沿用[统一权限模型](unified-execution-permissions.md)和[组件分工](../architecture/components.md)。下列是拟新增的本地接口，省略现有字段。
+沿用[统一权限模型](unified-execution-permissions.md)和[组件分工](../architecture/components.md)。以下仅展示拟新增的本地契约及任务调用形式。
 
 ```python
 class WorkerSettings:
-    worker_sandbox: Literal["off", "seatbelt"] = "off"
+    worker_sandbox: Literal["off", "seatbelt-write"] = "off"
 
 @dataclass(frozen=True)
 class VcsPaths:
@@ -56,6 +71,7 @@ class CodingExecutionContext:
 @dataclass(frozen=True)
 class TaskLaunch:
     cwd: Path
+    access: ExecutionAccess
     permissions: PermissionProfile
 
 class CliRunContext:
@@ -66,43 +82,28 @@ async def run_cli_process(
 ) -> ProcessResult: ...
 ```
 
-- [WorkerSettings](../../app/worker/config.py) 读取 `AGENTFLOW_WORKER_SANDBOX`。[WorkerRuntime](../../app/worker/runtime.py) 在接单前校验平台、系统启动器和基础策略可用性，向所有授权的 CLI Agent 注入同一执行方式。显式注入的 Agent 也必须满足该要求。关闭时不探测 Seatbelt，其他平台不加载 macOS 专用依赖。保留可信主机开关、控制端秘密检查和嵌入式配置来源。
-- [WorkspaceCheckout](../../app/worker/workspace/workspaces.py) 根据已绑定工作区及[受管 worktree 登记](../../app/worker/workspace/checkout.py)提供外部 VCS 路径及其权限上限。编码与工作区 Ask 在现有调用上下文中传递这些规则和[核验过的 Skills 目标](../../app/worker/workspace/skill.py)，只读任务将可写规则收紧为只读。路径来自 Worker 的分配事实，任务文本、项目文件和任意软链接都不能自行扩权。
-- [CliCodingAgent](../../app/worker/agents/base.py) 在确定 `write / read_only / no_tools`、工作目录及私有临时目录后，按次将[执行上下文](../../app/domain/models.py)转换成不可变的 [`PermissionProfile`](../../app/worker/permissions.py)。只有这一层决定任务的权限。并发、重试和恢复不得共享可变路径列表。保留对无法执行的外部策略的拒绝行为。文件判定函数用于校验，实际访问由 Seatbelt 强制执行。
+- [WorkerSettings](../../app/worker/config.py) 读取 `AGENTFLOW_WORKER_SANDBOX`。[WorkerRuntime](../../app/worker/runtime.py) 在接单前核对系统版本和架构、固定启动器、实际拒绝效果及授权的后端版本。显式注入的后端同样受约束。关闭时不探测 Seatbelt，不导入 macOS 专用依赖。保留控制端秘密检查和嵌入式配置来源。
+- [CliCodingAgent](../../app/worker/agents/base.py) 沿用 `execution_access`。关闭时和非写调用保留各驱动原有权限路径。开启的写调用必须具备不可变的受限 [PermissionProfile](../../app/worker/permissions.py)，由 Worker 按本次绑定、输入及私有运行目录生成。驱动不能自行选择豁免。恢复、重试、并发调用不能共享可变授权。
+- [WorkspaceCheckout](../../app/worker/workspace/workspaces.py) 负责核验工作区及必要的外部 VCS 路径上限，经[执行上下文](../../app/domain/models.py)提供给写调用。只接受 Worker 验证的路径和 [Skills 真实目标](../../app/worker/workspace/skill.py)，项目配置、提示词、任意软链接均不能扩权。
+- [CLI 启动器](../../app/worker/agents/cli_process.py) 接收完整任务启动信息。由同一 macOS 模块参考 [Codex 的 Seatbelt 启动方式](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/sandboxing/src/seatbelt.rs)，将授权转换为默认拒绝的策略，通过固定的 `/usr/bin/sandbox-exec` 和参数绑定启动目标命令。避免 shell 解析和路径拼接。新建、恢复、重试都必须经过同一个入口。
+- 模型只收到本次可用目录与限制的简短说明，省略认证路径和其他任务信息。日志记录模式、阶段、规则类别和错误码，不输出凭据、策略全文或敏感路径。Worker 自身、仓库准备和验证、模型目录与用量查询、[控制端内嵌 Bub](../../app/worker/local_inference.py)、外部及 Worker 托管的 MCP 服务不属于编码进程树。CLI 派生的本地 MCP 继承沙箱。
 
-### 路径以最小系统运行环境为起点
+### 路径隔离的边界
 
-| 资源 | 本次授权 |
-| --- | --- |
-| 当前工作区 | 编码可读写，工作区 Ask 只读。纯文本 Ask 仅提供本次私有目录，不授权仓库和共享推理目录 |
-| 运行环境 | Worker 定义的 macOS 基础只读路径，加实际工具链、可执行文件及必要依赖的只读路径，包含受信安装路径与实际目标 |
-| 输入与临时文件 | 已选 Skills 的真实目录和输入文件只读。临时写入限定在本次私有目录，临时环境变量指向该目录。保持 gh 包装器和 MCP 配置的现有生命周期 |
-| Git 和 jj | 按访问模式授权当前副本内的必要元数据。linked worktree 仅额外授权本工作区管理目录及必需的共享对象、引用和配置，配置只读。不得开放整个种子仓库或其他 worktree 的管理目录 |
-| 后端运行数据 | 后端仅声明所需的可执行文件和运行数据位置。按同一规则提供必要的认证输入、当前会话状态及私有缓存。CLI 和子进程共享这些授权，不能直接开放宿主 HOME、整个 CODEX_HOME 或跨任务历史库。若无法安全恢复旧会话，明确报错，禁止静默创建新会话 |
-| 其他路径 | 默认不授权，包含其他工作区、Worker SQLite、未选 Skills 和全局临时目录。不能靠放开父目录再拒绝个别文件来隐藏名称 |
+- 仅允许本工作区写入，系统运行库、工具链、必要配置、选中 Skills、图片和 Schema 按需只读。按任务隔离 HOME、临时目录、缓存与会话状态，关闭非必要继承文件描述符。后端认证及会话输入只授予能被本次工具共同访问的最小集合。无法隔离共享历史或安全恢复时拒绝启动，不能放开整个 HOME、Worker SQLite 或共享会话库。
+- 区分单文件与目录树，保留最长路径匹配及同级 `deny > write > read`。同时处理存在性、元数据、父目录列举及授权祖先重命名。验证含空格、引号、Unicode、大小写别名和临时目录别名的路径。已允许列举的目录可能泄露被拒条目的名称，不能用开放父目录再逐项拒绝的方式隐藏兄弟目录。
+- 不承诺仅靠路径策略隔离预先存在的硬链接。启用前须明确工作区来源与共享文件边界，不能保证隔离的布局拒绝使用。独立副本优先验收。对 [linked worktree](../../app/worker/workspace/checkout.py) 只开放本工作区管理目录及必需的共享对象、引用和只读配置，禁止开放整个种子仓库或兄弟管理目录。共享 Git 对象仍为仓库级可见。分别验证元数据写锁和交付，不能只凭 status 成功判定支持。
 
-保持各调用原有网络行为，不启动代理。保留已有只读和无工具约束。共享 Git 对象和引用仍有仓库级可见性，工作区保留的缓存仍按原策略复用。路径隔离不提供仓库内容、环境变量、远程服务或历史会话的保密保证。
+### 进程控制和停止回执
 
-### 统一在 CLI 启动边界执行 Seatbelt
+- 允许执行和派生进程。参考 [Codex 的基础策略](https://github.com/openai/codex/blob/rust-v0.178.0/codex-rs/sandboxing/src/seatbelt_base_policy.sbpl) 将信号限定在本沙箱。还需独立限制外部进程信息、进程路径及系统查询，验证 `proc_pidpath`、`PROC_PIDTBSDINFO` 和 `KERN_PROC_PID`，不承诺隐藏所有 PID。
+- Worker 在沙箱外监管启动的进程。在组长仍在时记录可核验的独立进程组，逐组确认退出。正常退出也要检查，不能只在取消时抓取快照。无法核实归属时不发送信号。探测返回 `PermissionError`、身份不明或清理超时，均不能直接判定新受限任务已退出。
+- [执行生命周期](../../app/worker/execution/lifecycle.py) 负责决定何时确认停止。扩展[本地进程证据](../architecture/worker-storage.md)，按执行 nonce 保存受限标识及已登记组的身份。重启后核验这些组，无法确认时保留绑定和待处理状态。旧记录沿用[原有判断](../../app/worker/agents/process_identity.py)。未登记就脱离进程树的后台进程仍需运行环境处理，不能以进程组机制保证彻底回收。
 
-- [Codex](../../app/worker/agents/codex/app_server.py)、[Amp](../../app/worker/agents/amp/__init__.py) 和 [Agy](../../app/worker/agents/agy/__init__.py) 的任务启动都将同一次调用的 `TaskLaunch` 交给 [`run_cli_process`](../../app/worker/agents/cli_process.py)。覆盖编码、工作区 Ask、纯文本 Ask、恢复及启动重试。驱动只负责命令和协议，不拼接 Seatbelt 规则。上方签名展示任务调用形式，目录与权限必须一起传入。关闭时由 Worker 显式提供 `FULL_ACCESS`，启用时拒绝缺失或不受限的任务策略。非任务查询继续使用原调用形式。
-- Worker 的 macOS 模块参考 [Codex 的 Seatbelt 启动方式](https://github.com/openai/codex/blob/main/codex-rs/sandboxing/src/seatbelt.rs)，将统一权限转换成默认拒绝的 Seatbelt 配置，用固定的 `/usr/bin/sandbox-exec` 启动目标命令。使用参数绑定传递已验证的路径，禁止把路径文本直接拼进规则或经过 shell 解析。区分单文件和目录树，保留更具体路径优先和同级拒绝优先语义，无法等价表达时拒绝启动。运行所需的系统服务与网络能力由公共基础策略提供。
-- 由同一权限配置生成简短的任务说明，列出工作区权限、允许使用的目录及进程限制，省略认证路径和其他任务信息。外层 Seatbelt 不会自动出现在 Codex 原生权限列表中。[App Server 驱动](../../app/worker/agents/codex/__init__.py) 在受限模式下按外部沙箱执行，避免重复安装 Seatbelt，保留禁止提权与原有只读、无工具约束。Amp 和 Agy 保留原有工具选择、会话和标准流协议。
-- 无法表达授权、配置被覆盖或沙箱拒绝启动时，返回脱敏失败，禁止重试为完整权限或改用其他后端。执行中的普通文件访问被拒绝时，命令收到权限错误，Agent 可以继续处理允许的操作。
-- Worker 自身、仓库准备与验证、模型目录和用量查询、[控制端内嵌的无工具 Bub](../../app/worker/local_inference.py)、Worker 托管及外部 MCP 服务不在本次任务进程树内。CLI 派生的本地 MCP 子进程继承沙箱。继续按[部署指南](../deployment/README.md)隔离 Worker 账号。
-
-### 进程控制和回收
-
-每次 CLI 启动创建独立沙箱。参考 [Codex Seatbelt 基础策略](https://github.com/openai/codex/blob/main/codex-rs/sandboxing/src/seatbelt_base_policy.sbpl)，允许执行和派生进程，将信号和进程信息查询限制到同一沙箱。即使两个任务使用同一账号，也不能互相发送信号。Worker 留在沙箱外监管两者。
-
-[CLI 启动器](../../app/worker/agents/cli_process.py)继续在沙箱外持有独立会话和管道。所有退出路径先捕获仍能确认归属的子进程组，按原宽限期终止、强制回收并等待结束，再释放临时目录。受限执行不能仅凭组长退出就报告已知组全部退出。无法核实归属时不向不明进程发信号，清理未确认时不得提前发送停止成功回执。
-
-[执行生命周期](../../app/worker/execution/lifecycle.py)仍拥有停止回执。重启后沿用[本地记录](../architecture/worker-storage.md)中的执行 nonce、PID、PGID 和启动时间核验原进程组，兼容已有记录。Seatbelt 不提供 PID 命名空间，已脱离进程树且未被记录的后台进程仍需部署环境处理。
-
-不改变控制端协议、数据库格式或旧部署默认值。实现时同步更新[组件说明](../architecture/components.md)、[首次交付](../feature-walkthroughs/first-delivery.md)、[恢复流程](../feature-walkthroughs/recovery.md)和[停止说明](../operations/cancel-drain.md)，记录平台条件、路径例外和真实验收入口。
+不改变控制端协议。实现时更新[组件说明](../architecture/components.md)、[首次交付](../feature-walkthroughs/first-delivery.md)、[恢复流程](../feature-walkthroughs/recovery.md)和[停止说明](../operations/cancel-drain.md)。在支持的系统上对比启用前后的单次及并发启动耗时，列出实际验证过的系统、后端版本及工作区类型。
 
 ## 取舍
 
-- 只切换到 `workspace-write` 无法表达所需的读取白名单。只在 Python 中检查路径也无法约束后代进程。
-- Codex 原生权限配置只覆盖受管工具，无法让三个后端的主进程拥有一致的权限。将 Amp、Agy 交给 `codex sandbox` 还会给它们增加 Codex 依赖。
-- Worker 直接使用 Seatbelt，需要随 macOS 更新验证系统依赖和权限语义，模型也需要额外的权限说明。换来的收益是三种后端共用一个执行边界，新增后端无需重写权限规则。
+- 只用 Python 检查路径不能限制子进程。只设置 Codex 原生权限无法覆盖三个主进程，调用 `codex sandbox` 会给其他后端增加 Codex 依赖。
+- 通用外层策略能统一限制写任务，但同一进程树共享运行数据。首期保留只读调用原生保护，代价是这些调用仍有不同的读取范围。不能将该选项描述为整个 Worker 的安全边界。
+- 先拒绝未经验证的写任务组合会限制可用部署。强行放宽路径、网络或审批限制来兼容某个 CLI，会破坏统一权限上限。
