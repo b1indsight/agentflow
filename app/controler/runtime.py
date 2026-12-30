@@ -107,7 +107,10 @@ class ServerRuntime:
             plugins,
             database=database,
         )
-        self.tools = FlowToolService(github, database=database, console=self.console_store, control=self.service)
+        self.tools = FlowToolService(
+            github, database=database, console=self.console_store, control=self.service,
+            read_rules=settings.flow_read_rules,
+        )
         self.conversations = ConversationService(conversations, database=database, history_root=settings.history_root)
         self.files = FileService(self.gateway, database=database, rules=settings.file_share_rules)
         self.console = ConsoleSynchronizer(

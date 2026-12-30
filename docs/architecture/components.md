@@ -103,7 +103,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [分配存储](../../app/persistence/assignments.py) 核验当前连接、分配和 Attempt 后，只把 ID 写入 `jobs.observed_session_id`。这个字段供只读查询定位正在写入的会话，恢复、重试、控制台和 fork 都不读取它。[终态处理](../../app/controler/workflow/results.py) 在交付前核对 ID，缺少早报时仍用结果登记正式会话。
 
-[Flow 工具服务](../../app/controler/workers/flow/service.py) 对 `read_flow_history` 复用 fork 的授权条件，在每次读取后复核来源。[会话服务](../../app/controler/workers/conversation.py) 管理跨 Attempt 的后台同步分页和短期 MCP 游标。MCP 和 Fork 共用[已发布的 Attempt 快照](../../app/persistence/history_archive.py)。仅同步服务向 Worker 请求历史。MCP 和 Fork 在归档未就绪时立即报告不可用。查询不派发编码或推理任务。见[使用示例](../feature-walkthroughs/conversation.md#五在另一个-flow-编码期间查看进度)。
+[Flow 工具服务](../../app/controler/workers/flow/service.py) 根据当前分配和[控制端规则](../../app/controler/config.py)确定调用方可读范围。`search_flows` 和 `read_flow_history` 共用 [FlowReadScope](../../app/persistence/flows.py)，仅允许同一安装内的同仓库 Flow 和明确授权的目标 ID。历史读取每次复核来源时都会重新检查权限。Fork 仍限同仓库。[会话服务](../../app/controler/workers/conversation.py) 管理跨 Attempt 的后台同步分页和短期 MCP 游标。MCP 和 Fork 共用[已发布的 Attempt 快照](../../app/persistence/history_archive.py)。仅同步服务向 Worker 请求历史。MCP 和 Fork 在归档未就绪时立即报告不可用。查询不派发编码或推理任务。见[使用示例](../feature-walkthroughs/conversation.md#五在另一个-flow-编码期间查看进度)。
 
 ### 有 ID 的任务为什么还没有初始化作业？
 
@@ -121,7 +121,7 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [FlowSchedulingService](../../app/controler/workflow/scheduler.py#L41-L73)从本轮快照构建依赖图，隔离异常环并按拓扑顺序选出直接前置都已成功的任务。仅对选中任务分批核验共同基线。没有可领取的 INITIAL 就不会触发工作区需求。
 
-[ConsoleStore](../../app/persistence/console.py#L226-L264)直接为列表、详情和 MCP 搜索组装等待原因。它按页读取活跃前置，在同一快照中批量取得当前页需要的交付和归档证据。MCP 搜索沿用调用方授权时的快照。控制台与活动记录共用[分页和来源状态读取](../../app/persistence/console_page.py)。
+[ConsoleStore](../../app/persistence/console.py#L226-L264)直接为列表、详情和 MCP 搜索组装等待原因。它按页读取活跃前置，在同一快照中批量取得当前页需要的交付和归档证据。MCP 搜索在授权快照内限定结果、阶段计数和分页上界，过滤子任务、依赖和等待原因中的未授权 ID。游标绑定查询条件、安装、仓库和授权目标集合。控制台与活动记录共用[分页和来源状态读取](../../app/persistence/console_page.py)。
 
 查询、调度选取和锁后复核都使用[领域层的前置判定](../../app/domain/prerequisites.py#L59-L129)。查询只沿当前页可达的依赖[识别异常环](../../app/domain/prerequisites.py#L15-L39)，无需拓扑排序或调度器实例。Controller 将[基线失败记录的只读视图](../../app/controler/workflow/scheduler.py#L35-L38)传给 ConsoleStore。只有核验输入匹配且未过期时才显示该记录。前置均已成功而没有有效提示时显示 `checking`。读取等待原因不访问 GitHub，也不派发作业。
 
@@ -173,7 +173,7 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 这一段有三个容易混用的返回值。**工具回复**来自 [`FlowToolService.execute(request, worker_id=…, connection_epoch=…)`](../../app/controler/workers/flow/service.py#L246)，回答这次 `flow.open_pr` 请求是否被接纳。
 
-只读的 [`search`](../../app/controler/workers/flow/service.py) 则从活跃首轮分配推导允许搜索的仓库，返回一页结果或错误；它不会完成交付。**执行终态**由 [`ExecutionState.complete`](../../app/worker/state/execution.py) 把编码结果或异常连同 Job ID 和分配凭据写入本地日志。**业务结果**由控制端依据已接收终态处理；若没有这最后一步，不能据工具回复或本机日志宣布 PR 已经出现。
+只读的 [`search`](../../app/controler/workers/flow/service.py) 则从活跃首轮分配推导允许搜索的 Flow，返回一页结果或错误。它不会完成交付。**执行终态**由 [`ExecutionState.complete`](../../app/worker/state/execution.py) 把编码结果或异常连同 Job ID 和分配凭据写入本地日志。**业务结果**由控制端依据已接收终态处理；若没有这最后一步，不能据工具回复或本机日志宣布 PR 已经出现。
 
 细看最后一步：[`WorkerCompletion.receive_result`](../../app/controler/workers/completion.py)核对回复属于哪次执行，调用 [`AssignmentStore.record_assignment_result`](../../app/persistence/assignments.py#L610)。相同摘要重传得到 `pending` 或 `applied`，取决于是否已经处理；同一分配交回不同摘要得到 `conflict`，不覆盖旧结果。接下来 [`ResultApplication.apply(job_id)`](../../app/controler/workflow/results.py#L133)提交本地变化，或让未完成的远端操作留待恢复。已处理的 Job 返回保存的 `JobState`；仍须等待时抛出 `ResultPending`。恢复循环继续处理**这个 Job ID**，不会创建第二个编码任务。
 

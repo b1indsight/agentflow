@@ -23,6 +23,18 @@ class FileShareRule(BaseModel):
     target: RepositoryName
 
 
+FlowId = Annotated[int, Field(strict=True, gt=0, lt=2**63)]
+
+
+class FlowReadRule(BaseModel):
+    """Grant a single caller extra search and history targets within its installation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    caller_flow_id: FlowId
+    target_flow_ids: tuple[FlowId, ...] = Field(min_length=1)
+
+
 class ServerSettings(BaseSettings):
     """Secrets and tuning used only by the control-plane process."""
 
@@ -48,6 +60,7 @@ class ServerSettings(BaseSettings):
     github_webhook_secret: str = ""
     github_request_timeout_seconds: float = Field(default=30.0, gt=0, allow_inf_nan=False)
 
+    flow_read_rules: tuple[FlowReadRule, ...] = ()
     file_share_rules: tuple[FileShareRule, ...] = ()
     trigger_label: str = "flow"
     allowlist: Annotated[list[str], NoDecode] = Field(default_factory=list)

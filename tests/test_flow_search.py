@@ -11,7 +11,9 @@ from app.contracts.catalog import CatalogGroup, CatalogModel
 from app.contracts.console import ConsoleFailure
 from app.contracts.protocol import tools
 from app.contracts.protocol.common import ExecutionIdentity, call_header
+from app.controler.config import ServerSettings
 from app.controler.workers.flow.service import FlowToolService
+from app.controler.workflow.creation import FlowService
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import JobKind
 from app.persistence.console import ConsoleStore, PageCursor
@@ -21,29 +23,44 @@ from tests.worker_fixtures import bind_recovered_job, server_callbacks
 
 
 def test_repository_scope_covers_rows_counts_watermark_and_cursor(store):
+    from app.persistence.flows import FlowReadScope
+
     # Matching terms and a newer out-of-scope ID catch leakage in all three SQL reads.
     ids = []
+    others = []
     for issue in (1, 2):
         for repo in ("owner/repo", "other/repo"):
             flow = store.flows.create_flow(repo, issue, 1)
             sql_exec(store, "UPDATE console_flows SET title='Same title' WHERE flow_id=%s", (flow.id,))
             if repo == "owner/repo":
                 ids.append(flow.id)
+            else:
+                others.append(flow.id)
     console = ConsoleStore(store.database)
+    own = FlowReadScope(1, "Owner/Repo")
     for q in ("", 'status:queued "Same title"'):
-        first = console.flows(repo_scope="owner/repo", q=q, limit=1)
+        first = console.flows(read_scope=own, q=q, limit=1)
         assert first.counts == {"queued": 2, "running": 0, "blocked": 0, "review": 0, "archived": 0}
         assert first.has_more and first.next_cursor
         assert PageCursor.decode(first.next_cursor).ceiling == ids[1]
-        last = console.flows(repo_scope="owner/repo", q=q, limit=1, cursor=first.next_cursor)
+        last = console.flows(read_scope=own, q=q, limit=1, cursor=first.next_cursor)
         assert last.counts == first.counts and not last.has_more and last.next_cursor is None
         assert [item.id for item in first.items + last.items] == ids[::-1]
-        for scope in ("other/repo", None):
+        for scope in (FlowReadScope(1, "other/repo"), FlowReadScope(2, own.repo), None):
             with pytest.raises(ConsoleFailure, match="cursor_invalid"):
-                console.flows(repo_scope=scope, q=q, cursor=first.next_cursor)
-    empty = console.flows(repo_scope="owner/repo", q="repo:other/repo")
+                console.flows(read_scope=scope, q=q, cursor=first.next_cursor)
+    empty = console.flows(read_scope=own, q="repo:other/repo")
     assert not empty.items and not any(empty.counts.values()) and not empty.has_more
     assert console.flows().counts["queued"] == 4
+
+    shared = FlowReadScope(1, own.repo, tuple(others))
+    first = console.flows(read_scope=shared, q="repo:other/repo", limit=1)
+    assert first.counts["queued"] == 2 and PageCursor.decode(first.next_cursor).ceiling == others[1]
+    reordered = FlowReadScope(1, own.repo, (others[1], others[0], others[1]))
+    last = console.flows(read_scope=reordered, q="repo:other/repo", cursor=first.next_cursor)
+    assert [item.id for item in first.items + last.items] == others[::-1]
+    with pytest.raises(ConsoleFailure, match="cursor_invalid"):
+        console.flows(read_scope=own, q="repo:other/repo", cursor=first.next_cursor)
 
 
 def flow_route(store, runtime, job_id, *, epoch="epoch", token="token"):
@@ -95,6 +112,8 @@ async def test_control_search_derives_scope_and_rejects_expired_authority(
     flow, _, _, request, _ = prepared_initial
     job_id = request.arguments.job_id
     store.flows.create_flow("other/repo", flow.issue_number, 1)
+    # A repository can be reinstalled while old tasks still appear on the board.
+    store.flows.create_flow(flow.repo, 99, 99)
     runtime = server_runtime()
     search = runtime.tools.search
     loop_thread = get_ident()
@@ -122,6 +141,48 @@ async def test_control_search_derives_scope_and_rejects_expired_authority(
     assert stopped.error and stopped.page is None
 
 
+def test_read_rules_require_explicit_flow_ids(monkeypatch):
+    for caller, targets in (("true", "[2]"), ("1", "[]"), ("1", "[0]"), ("1", '["*"]')):
+        monkeypatch.setenv("AGENTFLOW_FLOW_READ_RULES", f'[{{"caller_flow_id":{caller},"target_flow_ids":{targets}}}]')
+        with pytest.raises(ValueError):
+            ServerSettings(database_url="test")
+
+
+async def test_search_only_expands_to_direct_grants(store, prepared_initial, server_runtime):
+    caller, _, _, request, _ = prepared_initial
+    peer = store.flows.create_flow(caller.repo, 9, 42)
+    upstream = store.flows.create_flow("other/repo", 1, 42)
+    hidden = store.flows.create_flow(upstream.repo, 2, 42)
+    task = FlowService(store.database).create_flow(
+        upstream.repo, 3, 42, depends_on=[upstream.id, hidden.id],
+    )
+    store.flows.set_child_flow_ids(task.id, [upstream.id, hidden.id])
+    foreign = store.flows.create_flow(caller.repo, 10, 99)
+
+    async def search(*targets):
+        rules = [
+            {"caller_flow_id": caller.id, "target_flow_ids": targets},
+            {"caller_flow_id": peer.id, "target_flow_ids": [hidden.id]},
+            {"caller_flow_id": task.id, "target_flow_ids": [hidden.id]},
+        ]
+        runtime = server_runtime(settings={"flow_read_rules": rules})
+        call = flow_route(store, runtime, request.arguments.job_id)
+        full = (await call()).page
+        assert {item.id for item in full.items} == {caller.id, peer.id} | (set(targets) - {foreign.id})
+        page = (await call("repo:other/repo")).page
+        assert sum(page.counts.values()) == len(page.items)
+        return page.items
+
+    # Neither a sibling's grant nor a granted task's own permissions extend ours.
+    only, = await search(task.id)
+    assert only.id == task.id and not only.child_flow_ids
+    assert not only.depends_on and not only.start_wait.pending
+    both = await search(upstream.id, task.id, foreign.id)
+    assert [item.id for item in both] == [task.id, upstream.id]
+    assert both[0].child_flow_ids == both[0].depends_on == both[0].start_wait.pending == [upstream.id]
+    assert [item.id for item in await search(upstream.id)] == [upstream.id]
+
+
 async def test_authorization_and_page_share_a_database_snapshot(store, prepared_initial, server_runtime, monkeypatch):
     # A page admitted before revocation must not disclose flows published after revocation.
     flow, _, _, request, _ = prepared_initial
@@ -132,7 +193,7 @@ async def test_authorization_and_page_share_a_database_snapshot(store, prepared_
         with store.transaction() as writer:
             writer.database.lock_workflow(flow.id)
             writer.stops.request(flow.id)
-            writer.flows.create_flow(flow.repo, 99, 1)
+            writer.flows.create_flow(flow.repo, 99, flow.installation_id)
         return read(console, **query)
 
     monkeypatch.setattr(ConsoleStore, "flows", publish_stop_then_read)

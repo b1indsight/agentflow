@@ -122,7 +122,7 @@ Worker 查询返回 `cursor_invalid` 时，同步器清空查询游标并安排�
 
 ## 跨 Flow 的单轮只读查询
 
-[read_flow_history](../../app/controler/workers/flow/service.py) 只接受仍在编码的调用方，目标必须属于同一安装和仓库、有未释放的执行绑定，且未归档、未停止、非历史导入。读取当前 Attempt 已发布的正式会话归档。
+[read_flow_history](../../app/controler/workers/flow/service.py) 只接受仍在编码的调用方，目标必须属于同一安装。默认可读同仓库的 Flow，跨仓目标必须由管理员在 [`AGENTFLOW_FLOW_READ_RULES`](../../env.example) 中为调用方逐个授权。控制端先检查目标权限，再解释游标，拒绝时统一返回 `source_unavailable`。目标还须有未释放的执行绑定，且未归档、未停止、非历史导入。授权跟随 Flow ID，切换 Attempt 后仍只读取当前轮已发布的正式会话归档。
 
 首次授权得到[来源快照](../../app/controler/workers/history.py)，记录调用方 Job、目标执行绑定、Attempt、会话和代次。一次查询最多创建一个读取窗口。每次返回页面或不可用状态前，控制端重新鉴权并将新快照与首次快照比较。来源变化时丢弃在途结果，返回 `cursor_invalid`。
 

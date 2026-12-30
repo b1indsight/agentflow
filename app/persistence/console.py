@@ -33,7 +33,7 @@ from app.persistence.assignments import AssignmentStore
 from app.persistence.console_page import Cursor, slice_page, source_statuses
 from app.persistence.console_schema import JOB_ERROR_CODE
 from app.persistence.database import Database, Repository, Row, required, stored_job_kind
-from app.persistence.flows import FlowStore
+from app.persistence.flows import FlowReadScope, FlowStore
 
 PHASES: tuple[Phase, ...] = ("queued", "running", "review", "blocked", "archived")
 _REPO = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -290,21 +290,38 @@ class ConsoleStore(Repository):
             item.start_wait = wait
             item.scheduling = None
 
+    def _filter_related_flows(self, items: Sequence[FlowSummary], scope: FlowReadScope) -> None:
+        """A grant for a Flow does not include its children or upstream dependencies."""
+        visible = {item.id for item in items}
+        related = {i for item in items for i in (*item.child_flow_ids, *item.depends_on)} - visible
+        if related:
+            visible.update(row["id"] for row in self._db.all(
+                f"SELECT id FROM flows WHERE id=ANY(%s::bigint[]) AND {scope.predicate}",
+                (list(related), *scope.params),
+            ))
+        for item in items:
+            item.child_flow_ids = [i for i in item.child_flow_ids if i in visible]
+            item.depends_on = [i for i in item.depends_on if i in visible]
+            if wait := item.start_wait:
+                wait.pending = [i for i in wait.pending if i in visible]
+                wait.blocked = [block for block in wait.blocked if block.flow_id in visible]
+                if wait.baseline:
+                    wait.baseline.missing_flow_ids = [i for i in wait.baseline.missing_flow_ids if i in visible]
+
     def flows(
         self, *, q: str = "", phase: Phase | None = None, cursor: str | None = None, limit: int = 50,
-        repo_scope: str | None = None,
+        read_scope: FlowReadScope | None = None,
     ) -> FlowPage:
-        """Intersect board filters with a trusted repository, independently of user input."""
+        """Intersect board filters with the caller's scope. Management queries omit it."""
         where, values = _filters(q)
-        repo_where, repo_values = (
-            ("lower(facts->>'repo')=%s", (repo_scope.lower(),))
-            if repo_scope is not None
-            else ("TRUE", ())
-        )
-        if repo_values:
-            where = f"{where} AND {repo_where}"
-            values.extend(repo_values)
-        scope = _scope("flows", q, phase, *repo_values)
+        visibility = "TRUE"
+        params: tuple[object, ...] = ()
+        if read_scope is not None:
+            visibility = f"flow_id IN (SELECT id FROM flows WHERE {read_scope.predicate})"
+            params = read_scope.params
+            where = f"{where} AND {visibility}"
+            values.extend(params)
+        scope = _scope("flows", q, phase, *params)
         with self._db.read_snapshot() as tx:
             counts = {key: 0 for key in PHASES}
             for row in tx.all(
@@ -312,9 +329,9 @@ class ConsoleStore(Repository):
                 values,
             ):
                 counts[row["phase"]] = row["total"]
-            ceiling = int(tx.scalar(f"SELECT coalesce(max(flow_id),0) FROM console_flows WHERE {repo_where}", repo_values))
+            ceiling = int(tx.scalar(f"SELECT coalesce(max(flow_id),0) FROM console_flows WHERE {visibility}", params))
             # A column can continue the mixed first page at the same ID watermark.
-            position, upper = _page_position(cursor, scope, ceiling, _scope("flows", q, None, *repo_values))
+            position, upper = _page_position(cursor, scope, ceiling, _scope("flows", q, None, *params))
             column = " AND facts->>'phase'=%s" if phase else ""
             rows = tx.all(
                 "SELECT flow_id,facts-'delivery_body'-'delivery_title' AS facts,"
@@ -325,8 +342,11 @@ class ConsoleStore(Repository):
             )
             page, more = slice_page(rows, limit)
             items = [_summary(row) for row in page]
-            self.using(tx)._add_waits(items)
-            if repo_scope is None and items:
+            board = self.using(tx)
+            board._add_waits(items)
+            if read_scope is not None:
+                board._filter_related_flows(items, read_scope)
+            elif items:
                 alerts = {row["flow_id"] for row in tx.all(
                     "SELECT w.flow_id FROM scheduling_waits w JOIN jobs j ON j.id=w.job_id"
                     " WHERE w.alert_id IS NOT NULL AND w.flow_id=ANY(%s) AND j.state='queued'"

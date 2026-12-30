@@ -35,6 +35,7 @@ from app.contracts.protocol.tools import (
     call_models,
 )
 from app.contracts.turn import TurnContext
+from app.controler.config import FlowReadRule
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history, summarize
 from app.controler.workers.history import HistorySource
@@ -60,6 +61,7 @@ from app.persistence.database import Database
 from app.persistence.flows import (
     AttemptStore,
     FlowQuotaError,
+    FlowReadScope,
     FlowStore,
     InvalidDependency,
 )
@@ -124,9 +126,11 @@ class FlowToolService:
         database: Database,
         console: ConsoleStore,
         control: ControlService | None = None,
+        read_rules: tuple[FlowReadRule, ...] = (),
     ) -> None:
         self.database = database
         self.console = console
+        self.read_rules = read_rules
         self.control = control or ControlService(database=database)
         self.attempts = AttemptStore(database)
         self.tool_calls = ToolCallStore(database)
@@ -173,15 +177,29 @@ class FlowToolService:
             raise FlowToolRejected(FlowToolErrorKind.STALE_ASSIGNMENT, "inactive coding workspace")
         return flow, job, flow.installation_id
 
+    def _read_scope(self, caller: Flow) -> FlowReadScope:
+        if caller.installation_id is None or caller.installation_id <= 0 or not caller.repo.strip():
+            raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "source_unavailable")
+        targets = tuple(
+            target for rule in self.read_rules if rule.caller_flow_id == caller.id
+            for target in rule.target_flow_ids
+        )
+        return FlowReadScope(caller.installation_id, caller.repo, targets)
+
     @staticmethod
-    def _fork_source(tx: Database, caller: Flow, flow_id: int) -> tuple[int, FlowExecution, str]:
-        flows = FlowStore(tx)
-        flow = flows.get_flow(flow_id)
-        if (not flow or flow.history_only or flow.archive_reason is not None
-                or flow.repo != caller.repo or flow.installation_id != caller.installation_id):
+    def _history_execution(tx: Database, flow: Flow) -> FlowExecution | None:
+        if flow.history_only or flow.archive_reason is not None:
+            return None
+        execution = FlowStore(tx).get_flow_execution(flow.id)
+        return execution if execution and not execution.released_at else None
+
+    @classmethod
+    def _fork_source(cls, tx: Database, caller: Flow, flow_id: int) -> tuple[int, FlowExecution, str]:
+        flow = FlowStore(tx).get_flow(flow_id)
+        if not flow or flow.repo != caller.repo or flow.installation_id != caller.installation_id:
             raise ForkRejected("fork_source_unavailable")
-        execution = flows.get_flow_execution(flow.id)
-        if not execution or execution.released_at:
+        execution = cls._history_execution(tx, flow)
+        if not execution:
             raise ForkRejected("fork_source_unavailable")
         return flow.required_attempt_id, execution, flow.base_branch
 
@@ -197,14 +215,14 @@ class FlowToolService:
     async def read_flow_history(
         self, request: FlowHistoryCall, conversations: ConversationService, worker_id: str, epoch: str,
     ) -> FlowHistoryPage:
+        """Recheck the caller, read scope and current target binding on each archive read."""
         def resolve() -> HistorySource:
             with self.database.read_snapshot() as tx:
                 caller, _ = self._require_source(tx, request, worker_id, epoch)
-                try:
-                    attempt_id, execution, _ = self._fork_source(tx, caller, request.query.flow_id)
-                except ForkRejected:
-                    raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "source_unavailable") from None
-                source = HistorySource.for_flow(tx, attempt_id, execution, request.arguments.job_id)
+                target = FlowStore(tx).get_flow(request.query.flow_id, read_scope=self._read_scope(caller))
+                if not target or not (execution := self._history_execution(tx, target)):
+                    raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "source_unavailable")
+                source = HistorySource.for_flow(tx, target.required_attempt_id, execution, request.arguments.job_id)
                 if source is None or StopStore(tx).has_pending(execution.flow_id):
                     raise FlowToolRejected(FlowToolErrorKind.AUTHORIZATION, "source_unavailable")
                 return source
@@ -332,7 +350,8 @@ class FlowToolService:
         with self.database.read_snapshot() as tx:
             flow, _ = self._require_source(tx, request, worker_id, connection_epoch)
             page = self.console.using(tx).flows(
-                repo_scope=flow.repo, q=request.query.q, limit=request.query.limit, cursor=request.query.cursor,
+                read_scope=self._read_scope(flow), q=request.query.q,
+                limit=request.query.limit, cursor=request.query.cursor,
             )
         return FlowSearchPage(
             items=[FlowSearchItem.model_validate(item, from_attributes=True) for item in page.items],

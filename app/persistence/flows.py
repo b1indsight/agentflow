@@ -45,6 +45,22 @@ from app.persistence.session_archives import SessionArchiveStore
 _EXECUTION_FIELDS = "flow_id,worker_id,workspace,generation,bound_at,released_at"
 
 
+@dataclass(frozen=True)
+class FlowReadScope:
+    """Trusted Flow visibility for both board queries and direct history reads."""
+
+    installation_id: int
+    repo: str
+    target_flow_ids: tuple[int, ...] = ()
+
+    predicate = "installation_id=%s AND (lower(repo)=%s OR id=ANY(%s::bigint[]))"
+
+    @property
+    def params(self) -> tuple[int, str, list[int]]:
+        """Use the same canonical scope for SQL and pagination identity."""
+        return self.installation_id, self.repo.lower(), sorted(set(self.target_flow_ids))
+
+
 def _delivery_row(**row: Any) -> FlowDelivery | None:
     if row["delivery_branch"] is None:
         return None
@@ -375,7 +391,13 @@ class FlowStore(Repository):
         self.select_owner(selected)
         return selected
 
-    def get_flow(self, flow_id: int) -> Flow | None:
+    def get_flow(self, flow_id: int, *, read_scope: FlowReadScope | None = None) -> Flow | None:
+        """Treat out-of-scope IDs like absent rows for scoped readers."""
+        if read_scope is not None:
+            return self._db.one(
+                f"SELECT * FROM flows WHERE id=%s AND {read_scope.predicate}",
+                (flow_id, *read_scope.params), model=Flow,
+            )
         return self._db.one("SELECT * FROM flows WHERE id=%s", (flow_id,), model=Flow)
 
     def set_child_flow_ids(self, flow_id: int, child_flow_ids: list[int]) -> Flow:
