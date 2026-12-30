@@ -18,10 +18,12 @@ from app.contracts.protocol import execution
 from app.contracts.protocol.common import StopArguments
 from app.domain.models import CodingExecutionContext, SessionUnavailable
 from app.worker.agents import cli_process
+from app.worker.agents.cli_launcher import CliLauncherFactory
 from app.worker.agents.codex import CodexAgent, app_server
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.permissions import PermissionProfile
+from app.worker.sandbox import UnrestrictedPlatform
 from app.worker.state.execution import ExecutionState
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_conversation_history import SESSION
@@ -31,8 +33,7 @@ from tests.test_workspace_dispatch import wait_until
 from tests.wire import assignment_args
 
 
-@pytest.fixture
-def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> CodexAgent:
+def _install_codex_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     monkeypatch.setattr("app.worker.agents.codex.app_server.STARTUP_RETRY_DELAY", 0.0)
     binary = tmp_path / "codex"
@@ -167,6 +168,11 @@ if case == "nonzero_after_turn":
 ''')
     binary.chmod(0o700)
     monkeypatch.setattr("app.worker.agents.codex.CODEX_BIN", str(binary))
+
+
+@pytest.fixture
+def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> CodexAgent:
+    _install_codex_binary(tmp_path, monkeypatch)
     return CodexAgent(trusted_host=True, permissions=PermissionProfile())
 
 
@@ -249,10 +255,13 @@ async def test_app_server_rejects_post_submit_failures_without_retrying(server, 
 
 
 @pytest.mark.parametrize("case", ["transient_startup_exit", "transient_startup_rpc"])
-async def test_app_server_retries_once_on_provably_unexecuted_startup_failure(server, tmp_path, monkeypatch, case):
+async def test_app_server_retries_once_on_provably_unexecuted_startup_failure(tmp_path, monkeypatch, case):
+    _install_codex_binary(tmp_path, monkeypatch)
     attempts = tmp_path / "attempts"
-    prepare = Mock(wraps=cli_process.prepare_cli_command)
-    monkeypatch.setattr(cli_process, "prepare_cli_command", prepare)
+    first, resumed = PermissionProfile(), PermissionProfile()
+    policy = Mock(side_effect=[first, resumed])
+    platform = Mock(wraps=UnrestrictedPlatform())
+    server = CodexAgent(trusted_host=True, launcher_factory=CliLauncherFactory(policy, platform))
     observed: list[str] = []
     monkeypatch.setenv("ATTEMPTS_PATH", str(attempts))
     monkeypatch.setenv("CASE", case)
@@ -263,10 +272,17 @@ async def test_app_server_retries_once_on_provably_unexecuted_startup_failure(se
 
     assert result.exit_code == 0 and result.last_message == '{"ok":true}'
     assert attempts.read_text() == "2"
-    assert prepare.call_count == 2
-    assert all(call.kwargs["permissions"] is server.permissions for call in prepare.call_args_list)
+    policy.assert_called_once_with(tmp_path, "write")
+    assert platform.prepare.call_count == 2
+    assert all(call.kwargs["permissions"] is first for call in platform.prepare.call_args_list)
     assert observed == [SESSION]
     assert len((tmp_path / "turns").read_text().splitlines()) == 1
+
+    monkeypatch.setenv("CASE", "resume")
+    result = await server.resume(SESSION, "task", cwd=tmp_path, model="custom")
+    assert result.exit_code == 0 and result.session_id == SESSION
+    assert policy.call_count == 2 and platform.prepare.call_count == 3
+    assert platform.prepare.call_args.kwargs["permissions"] is resumed
 
 
 async def test_app_server_permanent_startup_failure_preserves_redacted_stderr(server, tmp_path, monkeypatch):

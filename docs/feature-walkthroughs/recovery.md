@@ -26,7 +26,7 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 
 ## 场景一：保留原工作端，让它重新连接
 
-恢复会话需要重新启动 CLI 时，Worker 每次都使用当前调用的权限。[Codex 启动重试测试](../../tests/test_codex_app_server.py#L252)模拟首次启动在提交任务前失败，预期两次启动都经过权限检查，任务只提交一次。[受限权限测试](../../tests/test_execution_permissions.py#L177)确认拒绝启动时保留原有进程记录。
+恢复会话时，Worker 根据当前目录和调用模式重新绑定启动器。[Codex 启动重试测试](../../tests/test_codex_app_server.py#L258)模拟提交任务前的首次启动失败。两次启动沿用同一次授权，平台分别准备命令，任务只提交一次。随后恢复同一会话时重新选择权限。[受限权限测试](../../tests/test_execution_permissions.py#L192)确认拒绝启动时旧进程记录保持原样，同一 Agent 仍能完成下一次获准的调用。
 
 ### 在测试环境复现一次断线
 

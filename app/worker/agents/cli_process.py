@@ -13,8 +13,6 @@ from loguru import logger
 
 from app.worker.agents.process_identity import capture_process, current_process
 from app.worker.async_utils import shield_join
-from app.worker.permissions import FULL_ACCESS, PermissionProfile
-from app.worker.sandbox import prepare_cli_command
 
 TERMINATION_GRACE = 3.0
 
@@ -117,7 +115,6 @@ async def stop_process(
 
 async def run_cli_process(
     command: list[str], *, cwd: Path | None, env: dict[str, str],
-    permissions: PermissionProfile = FULL_ACCESS,
     input_data: str | bytes | None = None, timeout: float | None = None,
     max_stdout: int = 8 * 1024 * 1024, max_stderr: int | None = None,
     timeout_kind: Literal["total", "idle"] = "total",
@@ -127,7 +124,6 @@ async def run_cli_process(
     discard_stderr: bool = False,
 ) -> ProcessResult:
     """Drain captured pipes concurrently and reap the process group on every exit path."""
-    command = prepare_cli_command(command, cwd=cwd, permissions=permissions)
     payload = input_data.encode() if isinstance(input_data, str) else input_data
     stderr_limit = max_stdout if max_stderr is None else max_stderr
     # Usage queries and thread maintenance run without a workspace and must not

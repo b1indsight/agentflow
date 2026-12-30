@@ -6,11 +6,12 @@ import pytest
 
 from app.domain.models import CodingExecutionContext
 from app.worker import permissions as access
-from app.worker.agents import cli_process
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
+from app.worker.agents.cli_launcher import CliLauncherFactory
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.process_identity import current_process, process_key
+from tests.fakes import python_cli
 
 
 def test_path_precedence_and_boundaries():
@@ -146,47 +147,71 @@ async def test_each_cli_launch_receives_its_own_permissions(agent, prefix, tmp_p
         await asyncio.sleep(0)  # Keep all four calls in flight without starting a real CLI.
         raise OSError
 
-    prepare = Mock(wraps=cli_process.prepare_cli_command)
-    spawn = AsyncMock(side_effect=unavailable)
-    monkeypatch.setattr(cli_process, "prepare_cli_command", prepare)
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     profiles = {}
+
+    def policy(cwd, mode):
+        assert mode == ("write" if cwd.name == "resume" else cwd.name)
+        assert cwd not in profiles
+        profiles[cwd] = access.PermissionProfile()
+        return profiles[cwd]
+
+    platform = Mock()
+    platform.prepare.side_effect = lambda command, **kwargs: ["wrapped", *command]
+    spawn = AsyncMock(side_effect=unavailable)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
+    factory = CliLauncherFactory(policy, platform)
+    driver = agent(trusted_host=True, launcher_factory=factory)
 
     async def invoke(mode):
         cwd = tmp_path / mode
         cwd.mkdir()
-        profiles[cwd] = access.PermissionProfile()
-        driver = agent(trusted_host=True, permissions=profiles[cwd])
         if mode == "resume":
             session = prefix + "12345678-1234-4123-8123-123456789012"
             await driver.resume(session, "continue", cwd=cwd, model="test")
+        elif mode == "no_tools":
+            await driver.start([], cwd)
         else:
             context = CodingExecutionContext(read_only=mode == "read_only")
-            await driver.start([] if mode == "no_tools" else "task", cwd, context=context)
+            await driver.start("task", cwd, context=context)
 
     await asyncio.gather(*(invoke(mode) for mode in ("write", "read_only", "no_tools", "resume")))
-    assert prepare.call_count == spawn.await_count == 4
-    for request, process in zip(prepare.call_args_list, spawn.await_args_list, strict=True):
+    assert len(profiles) == platform.prepare.call_count == spawn.await_count == 4
+    for request, process in zip(platform.prepare.call_args_list, spawn.await_args_list, strict=True):
         cwd = process.kwargs["cwd"]
         assert request.kwargs["cwd"] == cwd
-        # Equality alone would also accept the launcher's FULL_ACCESS default.
         assert request.kwargs["permissions"] is profiles.pop(cwd)
-        assert process.args == tuple(request.args[0])
+        assert process.args == ("wrapped", *request.args[0])
+
+
+@pytest.mark.parametrize("agent", [CodexAgent, AmpCodingAgent, AgyAgent])
+def test_agent_rejects_ambiguous_policy(agent):
+    with pytest.raises(ValueError, match="permissions or launcher_factory"):
+        agent(permissions=access.FULL_ACCESS, launcher_factory=CliLauncherFactory())
 
 
 async def test_restricted_launch_preserves_prior_process_evidence(tmp_path, monkeypatch):
-    spawn = AsyncMock()
+    restricted = access.PermissionProfile(file_system=access.RestrictedFileSystem())
+    policy = Mock(side_effect=[restricted, access.FULL_ACCESS])
+    driver = AgyAgent(trusted_host=True, launcher_factory=CliLauncherFactory(policy))
+    python_cli(monkeypatch, "agy", """
+import json
+sid = "12345678-1234-4123-8123-123456789012"
+print(json.dumps({"event": "init", "conversation_id": sid}))
+print(json.dumps({"event": "result", "result": {"conversation_id": sid, "status": "SUCCESS", "response": "ok"}}))
+""")
+    spawn = AsyncMock(wraps=asyncio.create_subprocess_exec)
     monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn)
     evidence = process_key(tmp_path, "run")
     evidence.set("previous")
     token = current_process.set(evidence)
     try:
         with pytest.raises(access.UnsupportedPermissionProfile):
-            await cli_process.run_cli_process(
-                ["codex"], cwd=tmp_path, env={},
-                permissions=access.PermissionProfile(file_system=access.RestrictedFileSystem()),
-            )
+            await driver.start("task", tmp_path)
     finally:
         current_process.reset(token)
     spawn.assert_not_awaited()
     assert evidence.get() == "previous"
+
+    result = await driver.start("next task", tmp_path)
+    assert result.exit_code == 0 and result.last_message == "ok"
+    spawn.assert_awaited_once()

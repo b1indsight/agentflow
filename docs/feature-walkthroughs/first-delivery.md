@@ -152,7 +152,7 @@ PY
 
 ## 如何验证
 
-首次编码无需新增 Worker 配置。[CLI 权限测试](../../tests/test_execution_permissions.py#L144)分别在 Codex、Amp 和 Agy 上模拟编码、只读准备、纯文本 Ask 和恢复，核对每条命令带着本次调用的权限到达启动入口。默认权限下，原生命令和工作目录保持不变。
+首次编码无需新增 Worker 配置。Worker 收到任务后，为本次调用绑定工作目录和权限。默认策略保留各后端的原生命令和工具限制。[CLI 权限测试](../../tests/test_execution_permissions.py#L145)让编码、只读准备、独立 Ask 和恢复并发复用同一个 Agent，分别在 Codex、Amp 和 Agy 上核对每次启动的目录和权限，并确认进程执行了测试平台返回的替身命令。
 
 在仓库根目录按[本地验证说明](../verification/README.md)配置独立测试库。检查输出中的跳过原因，确认目标场景实际执行。
 

@@ -4,6 +4,7 @@ import os
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -32,6 +33,7 @@ from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.permissions import FULL_ACCESS
 from app.worker.runtime import WorkerRootLock, WorkerRuntime
+from app.worker.sandbox import UnrestrictedPlatform
 from app.worker.state.database import KeyValue
 from app.worker.workspace.credentials import environment_scope
 from app.worker.workspace.vcs_cmd import run_vcs
@@ -146,7 +148,13 @@ async def test_runtime_shares_configured_agent_for_coding_and_history(
     assert isinstance(agent, expected)
     assert agent.timeout == timeout
     assert agent.trusted_host is trusted_host
-    assert agent.permissions is FULL_ACCESS
+    if trusted_host:
+        prepare = Mock(wraps=UnrestrictedPlatform().prepare)
+        monkeypatch.setattr(UnrestrictedPlatform, "prepare", prepare)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(side_effect=OSError))
+        await agent.start("task", tmp_path)
+        prepare.assert_called_once()
+        assert prepare.call_args.kwargs["permissions"] is FULL_ACCESS
     assert agent.max_output_bytes == 8 * 1024 * 1024
 
     session_id = ("T-" if backend == "amp" else "") + "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"

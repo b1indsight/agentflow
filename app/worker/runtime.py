@@ -36,6 +36,7 @@ from app.domain.models import CODING_BACKENDS, CodingBackend, PushCapability
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.base import CodingAgent
+from app.worker.agents.cli_launcher import CliLauncherFactory
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.history_links import read_history
 from app.worker.agents.history_store import HistoryStore
@@ -47,7 +48,6 @@ from app.worker.execution.ask import AskRunner
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.health import HealthFile
-from app.worker.permissions import FULL_ACCESS
 from app.worker.state.database import WORKER_ID, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.state.record import ExecutionRecord
@@ -211,15 +211,16 @@ class WorkerRuntime:
     @cached_property
     def _agents(self) -> dict[str, CodingAgent]:
         # Coding, inference, history and files share instances; per-run state stays in each call.
+        launcher_factory = CliLauncherFactory()
         return {
             "agy": AgyAgent(trusted_host=self.settings.trusted_host_execution,
-                            permissions=FULL_ACCESS, timeout=self.settings.agy_run_timeout_seconds),
+                            launcher_factory=launcher_factory, timeout=self.settings.agy_run_timeout_seconds),
             "codex": CodexAgent(trusted_host=self.settings.trusted_host_execution,
-                                permissions=FULL_ACCESS,
+                                launcher_factory=launcher_factory,
                                 history_store=self.history_store,
                                 timeout=self.settings.codex_run_timeout_seconds),
             "amp": AmpCodingAgent(trusted_host=self.settings.trusted_host_execution,
-                                  permissions=FULL_ACCESS,
+                                  launcher_factory=launcher_factory,
                                   history_root=self.settings.worker_root / "amp-history",
                                   timeout=self.settings.amp_run_timeout_seconds),
         }
