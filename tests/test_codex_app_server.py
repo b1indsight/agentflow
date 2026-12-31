@@ -21,17 +21,17 @@ from app.domain.models import CodingExecutionContext, SessionUnavailable, Worksp
 from app.domain.steps import TaskSteps
 from app.worker.agents import cli_process
 from app.worker.agents.codex import CodexAgent, app_server
+from app.worker.agents.history_store import HistoryStore
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
-from app.worker.runtime import WorkerRuntime
 from app.worker.state.execution import ExecutionState
+from app.worker.transfer import WorkerFileService
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_conversation_history import SESSION
 from tests.test_file_links import connected_files
 from tests.test_worker_workspaces import acquire, managed_seed
 from tests.test_workspace_dispatch import wait_until
 from tests.wire import assignment_args
-from tests.worker_fixtures import worker_settings
 
 
 @pytest.fixture
@@ -234,8 +234,9 @@ if case == "nonzero_after_turn":
 
 async def test_dynamic_steps_across_correction_and_resume(server, tmp_path, monkeypatch):
     binding = WorkspaceBinding(workspace="a" * 32, generation=1, repository="owner/repo", flow_id=42)
-    worker = WorkerRuntime(worker_settings(tmp_path / "worker", trusted_host_execution=False))
-    agent = CodexAgent(trusted_host=True, history_store=worker.history_store)
+    root = tmp_path / "worker"
+    store = HistoryStore(root, WorkerFileService(root, Mock()))
+    agent = CodexAgent(trusted_host=True, history_store=store)
 
     def assignment(attempt=1):
         return CodingExecutionContext(task_steps=TaskSteps(lambda: True), history_owner=(binding, attempt))
