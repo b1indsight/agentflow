@@ -1,3 +1,4 @@
+import { latestChecklist } from "./taskSteps";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import React from "react";
@@ -862,4 +863,91 @@ test("CI checks show workflow, job and status beside the app without hiding summ
     );
     assert.ok(markup.includes(`class="event-action">${label}</span>`), label);
   }
+});
+
+test("a confirmed checklist survives later turns and page eviction in the same attempt", async () => {
+  const metadata = { ...ownership, call_id: "one" };
+  const steps = [{ title: "check", status: "in_progress" }];
+  const call = record("call", {
+    title: "update_steps",
+    body: JSON.stringify({ steps }),
+    metadata,
+  });
+  const result = record("result", {
+    kind: "tool_result",
+    author: "tool",
+    body: JSON.stringify({ changed: false, total: 1, done: 0 }),
+    metadata,
+  });
+  const signal = new AbortController().signal;
+  const read = (state: ConversationState) =>
+    latestChecklist(42, 1, state.records, state.items, state.checklist, signal);
+  const before = stateFor([call]);
+  assert.equal(await read(before), undefined);
+  const after = mergeActivityPage(before, page([result]), null, new Set());
+  const confirmed = await read(after);
+  assert.deepEqual(confirmed?.steps, steps);
+  after.items.clear();
+  after.checklist = confirmed;
+  assert.equal(await read(after), confirmed);
+  for (const extra of [
+    { body: "invalid", body_length: 7 },
+    { metadata: { ...metadata, attempt_id: 2 } },
+    { metadata: { ...metadata, call_id: "other" } },
+    { body: JSON.stringify({ changed: false, total: 1, done: 1 }) },
+  ])
+    assert.equal(
+      await read(stateFor([call, { ...result, ...extra }])),
+      undefined,
+    );
+  const newer = record("newer", {
+    title: "update_steps",
+    body: '{"steps":[]}',
+    metadata: { ...metadata, call_id: "two" },
+  });
+  const clear = record("clear", {
+    kind: "tool_result",
+    author: "tool",
+    body: '{"changed":true,"total":0,"done":0}',
+    metadata: newer.metadata,
+  });
+  const cleared = stateFor([newer, clear]);
+  const backfill = mergeActivityPage(
+    cleared,
+    page([call, result], null, 1),
+    null,
+    new Set(),
+    "previous",
+  );
+  assert.deepEqual((await read(backfill))?.steps, []);
+  assert.deepEqual(
+    (
+      await read(
+        stateFor([
+          call,
+          result,
+          newer,
+          { ...clear, body: "failed", body_length: 6 },
+        ]),
+      )
+    )?.steps,
+    steps,
+  );
+  const resumed = stateFor([
+    call,
+    result,
+    record("user", { kind: "message", author: "user" }),
+  ]);
+  assert.deepEqual((await read(resumed))?.steps, steps);
+  assert.equal(
+    await latestChecklist(
+      42,
+      2,
+      resumed.records,
+      resumed.items,
+      confirmed,
+      signal,
+    ),
+    undefined,
+  );
 });

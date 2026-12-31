@@ -101,6 +101,14 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 独立 Ask 可判断 PR 评审评论是在提问还是要求修改，无需占用原 Flow 的代码目录。[调度器](../../app/controler/workflow/job_scheduling.py)先在全局排好首次绑定的 Flow，再把本机获选的初始化任务与已绑定工作、重新绑定和独立 Ask 按创建顺序匹配各自的槽位。符合条件时优先使用控制端托管的 bub 推理 worker，也可以由支持推理的 Agent Worker（含仅执行推理的原生 Worker）在独立会话中完成；Agent Worker 优先按该 Flow 当前 Attempt 的 `coding_agent` 选后端并读取对应工具模型设置，缺失或未授权时回退到 Worker 排名第一的后端。如何由判断变成下一轮编码，见[评审循环](review-loop.md)。
 
+### Codex 如何更新会话里的任务清单？
+
+[执行器](../../app/worker/execution/executor.py)为每次 Codex 编码分配授予更新[本地清单](../../app/domain/steps.py)的权限。清单按 Flow 和 Attempt 隔离。[App Server 驱动](../../app/worker/agents/codex/app_server.py)通过实验性的 `thread/start.dynamicTools` 注册 `update_steps`。恢复线程可沿用已保存的工具定义。每次调用核对线程、回合以及当前分配的能力，只有有效的完整输入才会替换清单。仅回答和推理任务不获得该能力，交付成功后停止更新。
+
+同一 Attempt 续跑时，[驱动](../../app/worker/agents/codex/__init__.py)从 [Worker 本地历史](../../app/worker/agents/history_store.py)倒序查找最后一次已确认的更新，校验调用 ID、参数与返回计数。用同一份清单初始化工具并写入本轮输入的上下文，保留用户请求原文。纠错和凭据刷新沿用内存中的清单。空数组表示已撤销，历史读取失败时记录诊断并继续执行。
+
+工具通过 stdio 直接回复 Codex。现有[历史转换器](../../app/worker/agents/codex/converter.py)把完成的动态调用转成调用和结果两条记录。[控制台](../../app/controler/web/taskSteps.ts)从已读历史还原最近一次确认的清单，不另设进度接口或推送通道。详见[会话展示](../feature-walkthroughs/conversation.md#查看-codex-任务清单)。
+
 ### 编码尚未退出时，其他 Flow 如何读取进度？
 
 [Worker](../../app/worker/transport/state.py) 先发送 `server.execution_started` 再启动执行。驱动发现原生会话后，Worker 在[本机 SQLite](../../app/worker/state/sessions.py) 按 Attempt 固定绑定。重连与续跑直接复用这条绑定。

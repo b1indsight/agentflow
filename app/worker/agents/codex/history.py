@@ -20,6 +20,7 @@ from app.contracts.conversation import (
 )
 from app.contracts.protocol.execution import AgentUsage, TokenUsage, UsageWindow
 from app.domain.models import AgentModelSettings
+from app.domain.steps import StepUpdateResult, UpdateSteps
 from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.history_file import (
     MAX_LINE,
@@ -30,11 +31,40 @@ from app.worker.agents.history_file import (
     open_history_file,
     read_only_item,
 )
+from app.worker.agents.history_store import HistoryStore
 from app.worker.history_redaction import CLIPPED_ID, redact_history_item
 from app.worker.native_history import HistoryPage, HistoryQuery
 from app.worker.workspace.credentials import credential_values
 
 _METADATA_ROWS = ("event_msg", "turn_context", "session_meta", "token_usage_record", "world_state")
+
+
+def latest_steps(writer: HistoryStore) -> UpdateSteps | None:
+    """Recover the latest confirmed replacement, including an explicit clear."""
+    results: dict[str, StepUpdateResult] = {}
+    with closing(writer.recent_items()) as items:
+        for item in items:
+            if not item.call_id:
+                continue
+            if (item.kind == "tool_result" and item.role == "tool" and not item.truncated
+                    and '"changed"' in item.content.text):
+                try:
+                    results[item.call_id] = StepUpdateResult.model_validate_json(item.content.text)
+                except ValidationError:
+                    continue
+            if item.kind != "tool_call":
+                continue
+            result = results.pop(item.call_id, None)
+            if (result is None or item.role != "assistant" or item.truncated
+                    or item.content.name != "update_steps" or not item.content.arguments):
+                continue
+            try:
+                update = UpdateSteps.model_validate_json(item.content.arguments)
+            except ValidationError:
+                continue
+            if update.result(changed=result.changed) == result:
+                return update
+    return None
 
 
 def _large_record(raw: bytes) -> dict:

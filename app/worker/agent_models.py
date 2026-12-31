@@ -9,6 +9,7 @@ from pydantic import SecretStr
 
 from app.domain.ask import FailureCode
 from app.domain.models import PushCapability, WorkspaceBinding
+from app.domain.steps import TaskSteps
 
 
 @dataclass
@@ -46,3 +47,4 @@ class CodingExecutionContext:
     read_only: bool = False
     on_session_started: Callable[[str], None] | None = None
     history_owner: tuple[WorkspaceBinding, int] | None = None
+    task_steps: TaskSteps | None = None

@@ -1194,8 +1194,69 @@ svg {
 }
 .primary-pane {
   display: grid;
-  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto auto;
   min-height: 0;
+}
+.task-progress {
+  min-width: 0;
+  border-top: 1px solid var(--line);
+  background: var(--surface-soft);
+  padding-inline: clamp(16px, 3vw, 42px);
+}
+.task-progress .activity-toggle {
+  width: 100%;
+  min-height: 36px;
+  padding-inline: var(--control-inset);
+  gap: 8px;
+  white-space: nowrap;
+  color: var(--ink);
+}
+.task-progress .activity-toggle:hover {
+  background: var(--wash);
+}
+.task-progress strong {
+  font-variant-numeric: tabular-nums;
+  color: var(--accent);
+}
+.task-progress button span {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.task-progress ol {
+  list-style: none;
+  margin: 0;
+  padding: 0 var(--control-inset);
+  max-height: min(10em, 22dvh);
+  overflow: auto;
+  font-size: var(--text-control);
+}
+.task-progress li {
+  display: grid;
+  grid-template-columns: 18px 3em minmax(0, 1fr);
+  gap: 8px;
+  padding-block: 0.2em;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+  color: var(--muted);
+}
+.task-progress li svg {
+  align-self: start;
+  margin-top: calc(0.8em - 9px);
+}
+.task-progress li[data-status="in_progress"] {
+  color: var(--ink);
+  font-weight: 550;
+}
+.task-progress li[data-status="in_progress"] svg {
+  color: var(--status-blue);
+}
+.task-progress li[data-status="failed"] {
+  color: var(--destructive);
+}
+.task-progress li[data-status="skipped"] span:last-child {
+  text-decoration: line-through;
 }
 .detail-viewport {
   /* Anchor the jump button above the composer, outside the scrolling body. */

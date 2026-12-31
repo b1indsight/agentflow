@@ -31,6 +31,7 @@ from app.contracts.protocol.execution import (
 )
 from app.domain.ask import AskResponseError, StandaloneAskInput
 from app.domain.models import CodingOutput, PushCapability, VcsKind, utcnow
+from app.domain.steps import TaskSteps
 from app.worker.agent_models import (
     CodingExecutionContext,
     CodingExecutionResult,
@@ -344,6 +345,10 @@ class WorkerExecutor:
                         github=capability, mcp_url=mcp.url, mcp_token=mcp.token, images=tuple(task.images),
                         skill_dirs=skill_dirs,
                         history_owner=(assignment.binding, task.attempt_id),
+                        task_steps=(
+                            TaskSteps(lambda: state.assignment is assignment and mcp.last_result is None)
+                            if agent.backend == "codex" and task.purpose == "code" else None
+                        ),
                         on_session_started=lambda sid: bind_session(state.worker_root, task.attempt_id, sid),
                     )
                     corrections = 0

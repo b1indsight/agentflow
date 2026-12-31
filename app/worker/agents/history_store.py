@@ -177,6 +177,20 @@ class HistoryStore:
                 refs = _attachments(db, flow_id, attempt_id, seq) if with_attachments else []
                 yield raw, refs, index < count
 
+    def recent_items(self) -> Generator[HistoryItem]:
+        """Stream the recording's history newest first without loading attachments."""
+        if self._attempt is None:
+            raise RuntimeError("history writer unavailable")
+        binding, attempt_id = self._attempt
+        try:
+            with transaction(self.root) as db:
+                rows = db.execute("SELECT item FROM history_items WHERE flow_id=? AND attempt_id=? ORDER BY seq DESC",
+                                  (binding.flow_id, attempt_id))
+                for raw, in rows:
+                    yield decode_history_item(raw)
+        except (OSError, SQLiteError, TypeError, ValueError, OverflowError, RecursionError) as error:
+            raise ConversationFailure("history_unreadable") from error
+
     def read_items(self, attempt_id: int, *, offset: int, limit: int,
                    with_attachments: bool) -> Generator[tuple[HistoryItem, bool]]:
         """Yield items and whether another stored row follows, including beyond the limit."""

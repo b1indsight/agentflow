@@ -1,4 +1,5 @@
 import { commandEvent } from "./commandSessions";
+import { latestChecklist, stepEvent, type Checklist } from "./taskSteps";
 import {
   createContext,
   useCallback,
@@ -8,6 +9,7 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { useAbortableEffect } from "./hooks";
 import { getActivity } from "./api";
 import { jsonCacheBytes, SessionCache } from "./sessionCache";
 import type {
@@ -39,6 +41,7 @@ export type ActivityRefresh = { toolbar: number; inputs: number };
 
 /** Pages retain their own version until revisited; only full items are evictable. */
 export interface ConversationState {
+  checklist?: Checklist;
   items: Map<string, ActivityItem>;
   records: ActivityIdentity[];
   pages: Page[];
@@ -106,6 +109,7 @@ export function activityIdentity(entry: ActivityItem): ActivityIdentity {
     prior: entry.prior,
     deleted: entry.deleted,
     command: commandEvent(entry),
+    step: stepEvent(entry),
     metadata,
   };
 }
@@ -334,6 +338,7 @@ export function useConversation(
   flowId: number,
   refresh: ActivityRefresh | null,
   lastRefresh: React.RefObject<ActivityRefresh>,
+  stepAttempt?: number,
 ) {
   const [state, setState] = useState(() => cache.get(flowId) ?? empty());
   const historyOnly = refresh === null;
@@ -353,6 +358,30 @@ export function useConversation(
     }
     setState(s);
   };
+  // Only the currently displayed coding attempt can publish into this Flow's composer.
+  useAbortableEffect(
+    async (signal) => {
+      if (state.busy || stepAttempt === undefined) return;
+      const { records, items, checklist } = current.current;
+      const next = await latestChecklist(
+        flowId,
+        stepAttempt,
+        records,
+        items,
+        checklist,
+        signal,
+      );
+      const latest = current.current;
+      if (
+        !signal.aborted &&
+        latest.records === records &&
+        !latest.busy &&
+        next !== checklist
+      )
+        put({ ...latest, checklist: next });
+    },
+    [flowId, stepAttempt, state.records, state.busy],
+  );
   const read = useCallback(
     async (mode: Read, range?: Page) => {
       controller.current?.abort();

@@ -8935,3 +8935,155 @@ test("a concurrent archive keeps the original results when the root reopens", as
   await expect(ui.exactButton("刷新归档结果")).toBeEnabled();
   await expect(ui.exactButton("确认归档")).toHaveCount(0);
 });
+
+for (const width of [1440, 390]) {
+  test(`Codex task progress follows conversation reads at ${width}px`, async ({
+    page,
+    ui,
+  }) => {
+    await page.setViewportSize({ width, height: 844 });
+    const owner = {
+      attempt_id: flow.current_attempt_id,
+      metadata: {
+        attempt_id: flow.current_attempt_id,
+      },
+    };
+    const items = [
+      workerMsg("intro", "正在检查输入校验，并核对历史记录。", owner),
+    ];
+    function append(key: string, steps: { title: string; status: string }[]) {
+      items.push(
+        toolCall(key, "update_steps", JSON.stringify({ steps }), owner),
+        toolResult(
+          key + "-result",
+          JSON.stringify({
+            changed: true,
+            done: steps.filter((s) => s.status === "done").length,
+            total: steps.length,
+          }),
+          key,
+          owner,
+        ),
+      );
+    }
+    const steps = [
+      { title: "复现输入错误", status: "done" },
+      { title: "修复解析逻辑", status: "in_progress" },
+      { title: "运行回归测试", status: "pending" },
+    ];
+    append("initial", steps);
+    let reads = 0;
+    await mockActivity(page, (url) => {
+      reads++;
+      return activityPageAt(cursorOffset(url), items);
+    });
+    await page.goto("/#flow/42/conversation");
+    const panel = ui.region("任务进度");
+    const toggle = panel.getByRole("button");
+    await expect(toggle).toContainText("1/3");
+    const initialReads = reads;
+    await expect(toggle).toHaveAttribute("aria-expanded", String(width > 760));
+    if (width <= 760) await toggle.click();
+    await expect(panel.getByText("修复解析逻辑")).toBeVisible();
+    const input = page.getByRole("textbox", { name: "补充要求" });
+    await input.fill("请保留原有行为");
+    expect((await panel.boundingBox())!.y).toBeLessThan(
+      (await input.boundingBox())!.y,
+    );
+    await stillShot(page, `steps-expanded-${width}`);
+    await toggle.focus();
+    await page.keyboard.press("Enter");
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(toggle).toContainText("修复解析逻辑");
+    expect(reads).toBe(initialReads);
+    items.push(workerMsg("resume", "继续修复", { ...owner, author: "user" }));
+    await refreshWorkspace(page);
+    await expect(toggle).toContainText("1/3");
+    await expect(toggle).toContainText("修复解析逻辑");
+    steps[1].status = "done";
+    steps[2].status = "in_progress";
+    append("next", steps);
+    await refreshWorkspace(page);
+    await expect(toggle).toContainText("2/3");
+    await expect(toggle).toContainText("运行回归测试");
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(input).toHaveValue("请保留原有行为");
+    await stillShot(page, `steps-collapsed-${width}`);
+    await toggle.click();
+    append(
+      "complete",
+      steps.map((s) => ({ ...s, status: "done" })),
+    );
+    await refreshWorkspace(page);
+    await expect(toggle).toContainText("全部完成");
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    append("clear", []);
+    await refreshWorkspace(page);
+    await expect(panel).toHaveCount(0);
+    await expectNoOverflow(page);
+  });
+}
+
+test("Codex task progress reads the pinned remainder and scrolls only its checklist", async ({
+  page,
+  ui,
+}) => {
+  const attempt_id = flow.current_attempt_id;
+  const owner = {
+    attempt_id,
+    metadata: { attempt_id },
+  };
+  const steps = Array.from({ length: 8 }, (_, i) => ({
+    title: i === 0 ? "检查".repeat(1050) : "任务 " + i,
+    status:
+      i === 7
+        ? "in_progress"
+        : i === 6
+          ? "failed"
+          : i === 5
+            ? "skipped"
+            : "done",
+  }));
+  const body = JSON.stringify({ steps });
+  const { promise: pending, resolve: release } = deferred();
+  await mockContent(page, async (url) => {
+    await pending;
+    const offset = Number(url.searchParams.get("offset"));
+    return contentPage("long", body.slice(offset), { total: body.length });
+  });
+  await mockSplitActivity(
+    page,
+    [
+      toolCall("long", "update_steps", body.slice(0, 2000), {
+        ...owner,
+        body_length: body.length,
+      }),
+      toolResult(
+        "result",
+        '{"changed":true,"done":5,"total":8}',
+        "long",
+        owner,
+      ),
+    ],
+    1,
+    "split",
+  );
+  await page.goto("/#flow/42/conversation");
+  const panel = ui.region("任务进度");
+  const input = page.getByRole("textbox", { name: "补充要求" });
+  await input.fill("继续检查");
+  await expect(panel).toHaveCount(0);
+  release();
+  await expect(panel.getByText("任务 7")).toBeInViewport();
+  await expect(input).toBeFocused();
+  await expect(input).toHaveValue("继续检查");
+  await expect(panel.getByText("已跳过")).toBeVisible();
+  await expect(panel.getByText("失败")).toBeVisible();
+  await expect(panel.getByRole("button")).toContainText("5/8");
+  await expectNoOverflow(page);
+  await stillShot(page, "steps-long");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expectNoOverflow(page);
+  await stillShot(page, "steps-long-390");
+});
