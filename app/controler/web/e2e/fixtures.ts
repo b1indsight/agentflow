@@ -360,11 +360,19 @@ export function mockActivity(
   page: Page,
   response: ActivityItem[] | ActivityPage | JsonHandler<ActivityResponse>,
 ) {
-  return mockJson(
-    page,
-    "**/api/flows/42/activity?**",
-    Array.isArray(response) ? () => singleActivityPage(response) : response,
-  );
+  const path = "**/api/flows/42/activity?**";
+  if (typeof response === "function") return mockJson(page, path, response);
+  const fixed = Array.isArray(response) ? activityPage(response) : response;
+  // A fixed snapshot has no new records after its last cursor on re-entry.
+  return mockJson(page, path, (url) => {
+    if (fixed.has_more || !fixed.items.length) return fixed;
+    const next_cursor = fixed.next_cursor ?? String(fixed.items.length);
+    return {
+      ...fixed,
+      next_cursor,
+      items: url.searchParams.get("cursor") === next_cursor ? [] : fixed.items,
+    };
+  });
 }
 
 export const mockActivityPages = (page: Page, items: ActivityItem[]) =>

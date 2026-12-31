@@ -71,13 +71,18 @@ function mockSplitActivity(
   cursor: string,
 ) {
   return mockActivity(page, (url) => {
+    if (url.searchParams.get("cursor") === "end")
+      return singleActivityPage([], {
+        total: items.length,
+        next_cursor: "end",
+      });
     const later = url.searchParams.has("cursor");
     return singleActivityPage(
       later ? items.slice(split) : items.slice(0, split),
       {
         total: items.length,
         has_more: !later,
-        next_cursor: later ? null : cursor,
+        next_cursor: later ? "end" : cursor,
       },
     );
   });
@@ -3538,6 +3543,125 @@ for (const width of [1440, 390]) {
   });
 }
 
+test("background paging reaches the end without scrolling a long conversation", async ({
+  page,
+  ui,
+}) => {
+  const offsets: number[] = [];
+  await mockActivity(page, (url) => {
+    const offset = cursorOffset(url);
+    if (offset) offsets.push(offset);
+    return generatedActivityPage(offset, 41, (n) =>
+      activityItem({
+        key: `idle-${n}`,
+        author: n % 2 ? "assistant" : "user",
+        body: [`消息 ${n}`, ...Array(10).fill("长段落")].join("\n\n"),
+      }),
+    );
+  });
+  await page.goto("/#flow/42/conversation");
+  await expect(ui.exactText("消息 0")).toBeInViewport();
+  await expect(page.locator(".refresh-boundary")).toBeEnabled({
+    timeout: 10000,
+  });
+  expect(offsets).toEqual([20, 40]);
+  await expect(ui.exactText("消息 0")).toBeInViewport();
+});
+
+test("jump at a cached end appends new replies and follows a multi-page tail", async ({
+  page,
+  ui,
+}) => {
+  let total = 1;
+  const reads: string[] = [];
+  await mockActivity(page, (url) => {
+    const params = url.searchParams;
+    const backward = params.has("backward");
+    const start = backward
+      ? Number(params.get("cursor") ?? total) - 20
+      : cursorOffset(url);
+    if (total > 1) reads.push(`${backward}:${start}:${params.get("since")}`);
+    return {
+      ...generatedActivityPage(
+        start,
+        total,
+        (n) => workerMsg(`fresh-${n}`, `新回复 ${n}`),
+        total,
+      ),
+      previous_cursor: backward ? String(start) : null,
+      has_more: !backward && start + 20 < total,
+    };
+  });
+  await page.goto("/#flow/42/conversation");
+  const jump = ui.button("跳到最新回复");
+  await expect(page.locator(".refresh-boundary")).toBeEnabled();
+  total = 2;
+  await jump.focus();
+  await page.keyboard.press("Enter");
+  await expect(ui.exactText("新回复 1")).toBeInViewport();
+  await expect(ui.exactText("新回复 0")).toBeVisible();
+  await expect(jump).toBeEnabled();
+  total = 62;
+  await jump.click();
+  await expect(ui.exactText("新回复 61")).toBeInViewport();
+  expect(reads.slice(0, 3)).toEqual(["false:1:1", "false:2:2", "true:42:null"]);
+});
+
+test("reopening a conversation fills a gap before its saved cursor", async ({
+  page,
+  ui,
+}) => {
+  const first = workerMsg("first", "起始消息", { occurred_at: atOffset(0) });
+  const last = workerMsg("last", "末尾消息", { occurred_at: atOffset(2000) });
+  const middle = workerMsg("middle", "补录消息", {
+    occurred_at: atOffset(1000),
+  });
+  await mockActivity(page, (url) => {
+    if (url.searchParams.has("since"))
+      return {
+        ...activityPage([], 2, 3, 3),
+        has_more: false,
+        changes: { backfilled: 1 },
+      };
+    if (url.searchParams.get("snapshot") === "3")
+      return activityPage([first, middle, last], 0, 3, 3);
+    return activityPage([first, last]);
+  });
+  await page.goto("/#flow/42/conversation");
+  await expect(ui.exactText("末尾消息")).toBeVisible();
+  await ui.tab("概览").click();
+  await ui.tab("会话").click();
+  await expect(ui.exactText("补录消息")).toBeVisible();
+  await expect(ui.exactText("末尾消息")).toHaveCount(1);
+});
+
+test("an initially syncing worker catches up without a job event and pauses off tab", async ({
+  page,
+  ui,
+}) => {
+  let tails = 0;
+  await mockActivity(page, (url) => {
+    if (url.searchParams.has("since")) tails++;
+    if (tails === 2)
+      return activityPage([workerMsg("late", "同步完成")], 1, 2, 3);
+    return {
+      ...activityPageAt(cursorOffset(url), [activity]),
+      sources: [sourceStatus("worker", "syncing")],
+    };
+  });
+  await openJobConversation(page);
+  await page.clock.runFor(2000);
+  await expect.poll(() => tails).toBe(1);
+  await expect(page.locator(".refresh-boundary")).toBeEnabled();
+  await ui.tab("概览").click();
+  await page.clock.runFor(60000);
+  expect(tails).toBe(1);
+  await ui.tab("会话").click();
+  await expect(ui.exactText("同步完成")).toBeVisible();
+  await page.clock.runFor(60000);
+  expect(tails).toBe(2);
+});
+
 test("jump to latest skips intermediate pages and can load earlier replies", async ({
   page,
   ui,
@@ -3556,6 +3680,8 @@ test("jump to latest skips intermediate pages and can load earlier replies", asy
     const backward = params.get("backward") === "true";
     const cursor = params.get("cursor");
     requests.push(`${backward}:${cursor}:${params.get("snapshot")}`);
+    if (params.has("since"))
+      return activityPage([], items.length, items.length);
     if (backward) await (cursor ? earlier.promise : pending);
     const start = backward
       ? Number(cursor ?? items.length) - 20
@@ -3587,11 +3713,13 @@ test("jump to latest skips intermediate pages and can load earlier replies", asy
   await jump.click();
   await expect(jump).toBeEnabled();
   await expect(ui.button("读取更早交互")).toHaveCount(0);
-  expect(requests).toEqual(["true:null:null"]);
+  expect(requests).toEqual(["true:null:null", "false:61:null"]);
   // Scroll into the upper prefetch range after skipping directly to the tail.
   const root = ui.detailBody;
   await root.evaluate((node) => (node.scrollTop = node.clientHeight * 2));
-  await expect.poll(() => requests).toEqual(["true:null:null", "true:41:2"]);
+  await expect
+    .poll(() => requests)
+    .toEqual(["true:null:null", "false:61:null", "true:41:2"]);
   const reading = await root.evaluate((node) => {
     const top = node.getBoundingClientRect().top;
     const entry = [...node.querySelectorAll<HTMLElement>("[data-entry]")].find(
@@ -3605,7 +3733,7 @@ test("jump to latest skips intermediate pages and can load earlier replies", asy
   await expect
     .poll(async () => Math.abs((await anchor.boundingBox())!.y - reading.top))
     .toBeLessThan(2);
-  expect(requests).toEqual(["true:null:null", "true:41:2"]);
+  expect(requests).toEqual(["true:null:null", "false:61:null", "true:41:2"]);
 });
 
 test("conversation keeps loading when fast pages extend the same collapsed tool group", async ({
@@ -4109,10 +4237,11 @@ test("thread replies and body continuation use the pinned snapshot and Unicode o
       replyReads++;
       expect(url.searchParams.get("snapshot")).toBe("2");
     }
-    return singleActivityPage(
-      parent ? [{ ...activity, key: "reply", body: "线程回复正文" }] : [thread],
-      { total: 1 },
-    );
+    return parent
+      ? singleActivityPage([
+          { ...activity, key: "reply", body: "线程回复正文" },
+        ])
+      : activityPageAt(cursorOffset(url), [thread]);
   });
   await mockContent(page, (url) => {
     bodyReads++;
@@ -4219,7 +4348,7 @@ test("job completion appends committed history and catches up with a delayed wor
   ]);
 });
 
-test("a failed job waits for the manual read and stops checking a pending worker", async ({
+test("a failed job waits for the manual read and backs off until the worker catches up", async ({
   page,
   ui,
 }) => {
@@ -4229,6 +4358,8 @@ test("a failed job waits for the manual read and stops checking a pending worker
   await mockActivity(page, (url) => {
     if (!url.searchParams.has("cursor")) return activityPage([activity]);
     tails++;
+    if (tails === 4)
+      return activityPage([workerMsg("late", "迟到的回复")], 2, 3, 3);
     return {
       ...activityPage(tails === 1 ? [failure] : [], cursorOffset(url), 2),
       sources: [sourceStatus("worker", "pending")],
@@ -4258,13 +4389,17 @@ test("a failed job waits for the manual read and stops checking a pending worker
   await setHidden(false);
   await expect(ui.exactText(failure.body)).toBeVisible();
   for (let i = 2; i <= 3; i++) {
-    await page.clock.runFor(2000);
+    await page.clock.runFor(i === 2 ? 2000 : 4000);
     await expect.poll(() => tails).toBe(i);
     await expect(page.locator(".refresh-boundary")).toBeEnabled();
   }
   await page.clock.runFor(6000);
   await expect(page.locator(".refresh-boundary")).toBeEnabled();
   expect(tails).toBe(3);
+  await page.clock.runFor(2000);
+  await expect(ui.exactText("迟到的回复")).toBeVisible();
+  await page.clock.runFor(60000);
+  expect(tails).toBe(4);
 });
 
 test("job completion keeps history readable when the tail request fails", async ({
@@ -4293,11 +4428,18 @@ test("job completion keeps history readable when the tail request fails", async 
   await expect(ui.exactText(reply.body)).toBeVisible();
 });
 
-test("switching Flows drops a pending job completion", async ({ page, ui }) => {
+test("returning to a Flow catches up after leaving before a pending job completion", async ({
+  page,
+  ui,
+}) => {
   await mockFlows(page, () => [flowDetail, flowItem({ id: 43 })]);
   const reads: string[] = [];
   await mockJson(page, /\/api\/flows\/\d+\/activity\?/, (url) => {
     reads.push(url.pathname);
+    if (url.searchParams.has("since")) {
+      expect(url.searchParams.get("cursor")).toBe("1");
+      return activityPage([workerMsg("late", "切换期间的新消息")], 1, 2, 3);
+    }
     return activityPage([activityItem({ body: url.pathname })]);
   });
   const finish = await openJobConversation(page);
@@ -4313,10 +4455,11 @@ test("switching Flows drops a pending job completion", async ({ page, ui }) => {
   });
   await expect(ui.exactText("/api/flows/42/activity")).toBeVisible();
   await page.clock.runFor(2000);
-  expect(reads).toEqual([]);
+  await expect(ui.exactText("切换期间的新消息")).toBeVisible();
+  expect(reads).toEqual(["/api/flows/42/activity"]);
 });
 
-test("empty conversations stay cached until explicit refresh or page reload", async ({
+test("returning to an empty cached conversation checks for new messages", async ({
   page,
   ui,
 }) => {
@@ -4342,8 +4485,6 @@ test("empty conversations stay cached until explicit refresh or page reload", as
   await ui.tab("概览").click();
   await ui.tab("会话").click();
   await expect(boundary).toBeEnabled();
-  expect(reads).toBe(initialReads);
-  await boundary.click();
   await expect(ui.exactText(activity.body)).toBeVisible();
   expect(reads).toBe(initialReads + 1);
   await page.reload();
@@ -4364,9 +4505,8 @@ test("returning to a cached flow keeps it resident when another flow is opened",
     const id = Number(url.pathname.split("/")[3]);
     const body = `会话 ${id}`;
     reads.set(id, (reads.get(id) ?? 0) + 1);
-    return singleActivityPage([
-      { ...activity, body, body_length: body.length },
-    ]);
+    if (url.searchParams.has("since")) return activityPage([], 1, 1);
+    return activityPage([{ ...activity, body, body_length: body.length }]);
   });
   const visit = async (id: number) => {
     await page.evaluate((id) => {
@@ -4381,7 +4521,7 @@ test("returning to a cached flow keeps it resident when another flow is opened",
   for (const id of [43, 44, 45, 46]) await visit(id);
   await expect(ui.exactText("会话 42")).toHaveCount(0);
   const initialReads = new Map(reads);
-  // Revisiting a Flow without fetching must still promote it ahead of less recently read Flows.
+  // Revisiting a Flow promotes its cached view and checks the tail.
   // Hold the mutable detail request: its latency must not hide an already loaded conversation.
   const { promise: gate, resolve: release } = deferred();
   await page.route("**/api/flows/42", async (route) => {
@@ -4390,12 +4530,12 @@ test("returning to a cached flow keeps it resident when another flow is opened",
   });
   await visit(42);
   release();
-  expect(reads).toEqual(initialReads);
+  expect(reads.get(42)).toBe(initialReads.get(42)! + 1);
   // The sixth Flow must evict 43 while preserving the original Markdown DOM for 42.
   await visit(47);
   await visit(42);
   expect(await first!.evaluate((node) => node.isConnected)).toBe(true);
-  expect(reads.get(42)).toBe(initialReads.get(42));
+  expect(reads.get(42)).toBe(initialReads.get(42)! + 2);
   await visit(43);
   expect(reads.get(43)).toBeGreaterThan(initialReads.get(43)!);
 });
@@ -4566,12 +4706,12 @@ test("refresh resets reply cursors even when the thread version is unchanged", a
   await expect(ui.alert).toHaveCount(0);
 });
 
-test("cached later-page errors retain a working retry after changing tabs", async ({
+test("returning to a failed page retries it and keeps a manual retry on failure", async ({
   page,
   ui,
 }) => {
   const cursors: string[] = [];
-  let failures = 1;
+  let failures = 2;
   await mockActivity(page, async (url, route) => {
     const cursor = url.searchParams.get("cursor");
     if (cursor) {
@@ -4594,10 +4734,11 @@ test("cached later-page errors retain a working retry after changing tabs", asyn
   await expect(retry).toBeVisible();
   await ui.tab("概览").click();
   await ui.tab("会话").click();
+  await expect.poll(() => cursors.length).toBe(2);
   await expect(retry).toBeVisible();
   await retry.click();
   await expect(ui.exactText("后页正文")).toBeVisible();
-  expect(cursors).toEqual(["page-2:null", "page-2:null"]);
+  expect(cursors).toEqual(["page-2:null", "page-2:null", "page-2:null"]);
   await expect(retry).toHaveCount(0);
 });
 
@@ -6671,6 +6812,7 @@ for (const width of [1440, 390]) {
         (url.pathname.startsWith("/api/flows/42/") &&
           (req.method() !== "GET" ||
             url.searchParams.get("refresh") === "true" ||
+            url.searchParams.has("since") ||
             url.pathname.endsWith("/conversation")))
       )
         badRequests.push(req.url());
@@ -6705,6 +6847,9 @@ for (const width of [1440, 390]) {
     await expect(page.locator(".detail textarea:visible")).toHaveCount(0);
     await expect(ui.button(/^(归档|重试|重新开工)$/)).toHaveCount(0);
     await shot(page, `history-only-${width}`);
+    await ui.tab("会话").click();
+    await ui.button("跳到最新回复").click();
+    await expect(ui.button("跳到最新回复")).toBeEnabled();
     await expect(ui.button("创建新 Flow 继续")).toHaveCount(0);
     expect(badRequests).toEqual([]);
   });
