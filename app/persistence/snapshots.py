@@ -46,7 +46,8 @@ _JOINS = {
                             JOIN attempts t ON t.id=r.target_attempt""",
     "workers": """LEFT JOIN workers owner ON owner.worker_id=r.worker_id AND owner.repository IS NULL
                   LEFT JOIN flow_executions e ON e.worker_id=r.worker_id AND e.workspace=r.workspace
-                    AND e.released_at IS NULL""",
+                    AND e.released_at IS NULL
+                  LEFT JOIN jobs j ON j.id=r.current_job_id""",
     "events": "WHERE r.inbox_position IS NOT NULL",
     "result_applications": "JOIN jobs j ON j.id=r.job_id",
     "result_effects": "JOIN jobs j ON j.id=r.job_id",
@@ -75,7 +76,8 @@ _EXPRESSIONS = {
         "result_applied": "r.result_applied_at IS NOT NULL",
     },
     "workers": {
-        "flow_id": "e.flow_id",
+        # The default slot can run a Flow-owned Ask without a workspace binding.
+        "flow_id": "COALESCE(e.flow_id, j.flow_id)",
         "reported_generation": """CASE WHEN owner.status IN ('online','busy')
             AND r.inventory_epoch=owner.connection_epoch THEN r.reported_generation END""",
         "status": "owner.status",

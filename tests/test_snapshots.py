@@ -9,16 +9,53 @@ import pytest
 from typer.testing import CliRunner
 
 from app.cli import app
+from app.contracts.protocol.execution import AskTask
 from app.controler.workflow.job_scheduling import JobSchedulingService
+from app.domain import ask
 from app.persistence import snapshots
 from app.persistence.attempt_archives import AttemptArchiveStore
 from app.snapshots import diff_snapshots
 from tests.flow_fixtures import activity_record
 from tests.test_cancel_drain import queued_initial, running
+from tests.workspace_fixtures import register_worker
 
 
 def rows(file: Path, name: str) -> list[dict]:
     return [row["data"] for row in map(json.loads, file.read_bytes().splitlines()) if row["type"] == name]
+
+
+def test_malformed_database_url_is_rejected_without_logging_credentials(tmp_path, monkeypatch, caplog):
+    # An invalid percent escape makes libpq include the password in its parse error.
+    marker = "public-test-marker"
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", f"postgresql://reader:{marker}%xx@localhost/test")
+    output = tmp_path / "snapshot"
+    result = CliRunner().invoke(app, ["snapshot", "take", "--output", str(output)])
+    assert result.exit_code == 1 and "Snapshot failed" in result.stderr
+    assert marker not in result.output + caplog.text
+    assert not output.exists()
+
+
+def test_draining_default_slot_traces_standalone_ask_to_its_flow(store, issue_flow, tmp_path):
+    # A Flow-owned standalone Ask occupies the default slot without a workspace binding.
+    worker = register_worker(store, "w")
+    capability = ask.InferenceCapability(adapter_version="test", formats=frozenset({"text"}))
+    assert store.workers.worker_ready("w", "", capability)
+    task = ask.StandaloneAskInput(messages=[ask.AskMessage(role="user", content="summarize")])
+    job = store.jobs.enqueue_ask(AskTask(input=task), flow_id=issue_flow.id)
+    claimed = JobSchedulingService(store.database).assign_job("w", "token", blocked_flows=frozenset())
+    assert claimed and claimed.id == job.id and claimed.workspace == worker.workspace
+
+    before, after = tmp_path / "before", tmp_path / "after"
+    snapshots.take_snapshot(store.database, before)
+    store.workers.drain("w", True)
+    snapshots.take_snapshot(store.database, after)
+    version = rows(before, "flows")[0]["fact_version"]
+    changes = diff_snapshots(before, after)
+    assert changes[0]["entity"] == "workers"
+    assert changes[0]["fields"] == {"draining": {"before": False, "after": True}}
+    assert changes[0]["flow_ids"] == [issue_flow.id]
+    assert changes[1:] == [{"flow_id": issue_flow.id, "after_version": version,
+                            "through_version": version, "interval": f"({version}, {version}]"}]
 
 
 def test_claim_between_flow_and_job_reads_is_atomic_and_diff_is_offline(store, tmp_path, monkeypatch):
