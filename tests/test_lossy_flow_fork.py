@@ -17,14 +17,14 @@ from app.contracts.turn import TurnContext
 from app.controler.workers.conversation import ConversationService
 from app.controler.workers.flow.fork_history import ForkRejected, select_history
 from app.controler.workers.flow.service import FlowToolRejected
-from app.domain.models import JobState
+from app.domain.models import FlowPriority, JobState
 from app.persistence.activity import ActivityStore
 from app.persistence.console import ConsoleStore
 from app.worker.workspace.vcs_cmd import vcs_stdout
 from tests.flow_fixtures import publish_history_page
 from tests.test_conversation_e2e import OTHER_SESSION, resume_with_history
 from tests.test_conversation_history import SESSION, import_attempt, message, rollout
-from tests.test_coordinator import claim_coding
+from tests.test_coordinator import claim_coding, start_coding
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_vcs import _git
@@ -228,12 +228,13 @@ async def test_fork_from_mcp_preserves_checkout_and_creates_once(
 
 async def test_concurrent_forks_belong_to_callers_and_preserve_direct_children(store, service, prepared_initial):
     a, subject, _, request, _ = prepared_initial
-    b = service.create_flow(a.repo, None, a.installation_id, task_content="second caller", base_branch="release")
+    b = service.flow_service.create_flow(
+        a.repo, None, a.installation_id, task_content="second caller", base_branch="release", priority=FlowPriority.DOCS,
+    )
     store.attempts.bind_delivery(b.required_attempt_id, "feat/second-caller", base_branch=b.base_branch)
     register_worker(store, "worker-b", repo=b.repo, epoch="epoch")
     job = await claim_coding(store, subject, worker="worker-b")
-    assert store.assignments.start_assignment(job.id, b.required_attempt_id, "worker-b", "token", "epoch")
-    subject.mark_started(job, "worker-b")
+    start_coding(store, subject, job, b.required_attempt_id, "token", worker="worker-b")
 
     def create(worker, job_id, origin=None):
         identity = ExecutionIdentity(job_id=job_id, assignment_token="token")
@@ -251,6 +252,8 @@ async def test_concurrent_forks_belong_to_callers_and_preserve_direct_children(s
     console = ConsoleStore(store.database)
     assert sorted(console.detail(a.id).child_flow_ids) == sorted([direct, from_b])
     assert console.detail(b.id).child_flow_ids == [from_a]
+    assert console.detail(direct).priority == console.detail(from_b).priority == FlowPriority.FEAT
+    assert console.detail(from_a).priority == FlowPriority.DOCS
     # B delegates to A's child while its initial job is queued. An owner follows up before dispatch.
     command = SendCodingCommand(flow_id=direct, instruction='{"source":"flow:999"}',
                                 notify=[f"flow:{b.id}", "user:alice"])

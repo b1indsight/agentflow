@@ -6,9 +6,27 @@
 
 从测试仓库导出一份关闭日期列的 CSV，留作对照。记录原有列名、顺序和一条跨日记录。后面两次导出使用同一批数据。
 
+## 验证首次绑定的优先级
+
+让两台机器各留一个名额，确保两项工作都更适合第一台。暂停工作区领取，先提交非代码调研，再提交部署。等到两项定级后，先让第二台机器领取。调研应落到第二台，部署使用第一台。重新准备相同队列，交换轮询顺序，结果应一致。
+
+只留一个名额，在两项之间加入独立 Ask。无论推理槽是否可用，部署都应先拿到工作区。每次释放后再提交一项部署。调研落选 15 次后应先于第 16 项部署绑定，基础值仍为 `research`。见[资源调度测试](../../tests/test_resource_placement.py)和[并发领取测试](../../tests/test_workspace_claims.py)。
+
+## 验证 Flow 搜索范围
+
+假设同一 GitHub App 安装下，Flow 10、11 在 `acme/app`，12、14、15 在 `acme/lib`。默认从 10 调用 `search_flows(q="repo:acme/lib")` 应得到空页和零计数。同名仓库在其他安装下的任务也不可见。
+
+在控制端配置以下规则并重启。若只允许读取 12，把列表改为 `[12]`。同一个调用方的多条规则合并生效。
+
+```dotenv
+AGENTFLOW_FLOW_READ_RULES='[{"caller_flow_id":10,"target_flow_ids":[12,14]}]'
+```
+
+从 10 再次搜索，设 `limit=1`，第一页返回 14，沿 `next_cursor` 翻页得到 12，阶段计数合计为 2。即使 15 是 12 的子任务或依赖，也不能从关联字段看到它。从 11 搜索仍为空。移除 12 并重启后，旧搜索游标返回 `cursor_invalid`，从第一页重新查询只得到 14。见[授权范围测试](../../tests/test_flow_search.py)和[历史读取走查](conversation.md#五在另一个-flow-编码期间查看进度)。
+
 ## 判断首次启动卡在哪里
 
-有启动依赖时，先等上游成功并通过基线验证。提交“在 Linux x86_64 上使用 CUDA 训练，至少需要 12 GiB 显存”。当集群具备推理和资源上报能力时，`assessing_resources` 表示还在评估。等待期间重启调度服务，同一个 INITIAL 应只关联一个需求推理任务，结果落库后自动继续选机。查看 `scheduling.tier`、`degraded` 和 `scores`。若只有 macOS 和无 GPU 的 Linux 机器，Flow 应等待。接入一台符合平台要求且只剩 4 GiB 显存的 CUDA 机器，它也可领取。任务中的资源数值仅供估计等级，不保证下限。再提交一个同等级 Flow。若预留后余量不足，应看到 `resources_pending`。收到覆盖前一次执行且有可用资源的快照后，第二个 Flow 可领取。若推理误判导致排队，可在首次绑定前点击「重试」，确认新 INITIAL 的 `payload.placement` 使用重新读取的内容和新评估，评估期间不能重复提交。若任务来自 Issue，在不手动重试的情况下，评估开始后编辑正文，确认 ASK 和编码仍使用评估时的内容。见[多机调度测试](../../tests/test_resource_placement.py)。
+有启动依赖时，先等上游成功并通过基线验证。提交“在 Linux x86_64 上使用 CUDA 训练，至少需要 12 GiB 显存”。当集群具备推理和资源上报能力时，`assessing_resources` 表示还在评估。等待期间重启调度服务，同一轮推理应复用原有 Job。临时故障或无效输出最多补评一次，已确认的分类或资源约束应当保留。遇到限流时，在服务指定的重试间隔内重启控制端，确认补评没有提前执行。结果落库后自动继续选机。查看 `scheduling.tier`、`degraded` 和 `scores`。若只有 macOS 和无 GPU 的 Linux 机器，Flow 应等待。接入一台符合平台要求且只剩 4 GiB 显存的 CUDA 机器，它也可领取。任务中的资源数值仅供估计等级，不保证下限。再提交一个同等级 Flow。若预留后余量不足，应看到 `resources_pending`。收到覆盖前一次执行且有可用资源的快照后，第二个 Flow 可领取。若推理误判导致排队，可在首次绑定前点击「重试」，确认新 INITIAL 的 `payload.placement` 使用重新读取的内容和新评估，评估期间不能重复提交。若任务来自 Issue，在不手动重试的情况下，评估开始后编辑正文，确认 ASK 和编码仍使用评估时的内容。若 Issue 过长导致评估请求超出 Ask 上限，确认首次选机使用降级结果，原始正文仍然完整。见[多机调度测试](../../tests/test_resource_placement.py)。
 
 创建后查看 Flow 详情或 `search_flows`。有 `start_wait` 时先核对上游和基线。放行后，[领取服务](../../app/controler/workflow/job_scheduling.py)和详情查询使用[同一调度策略](../../app/domain/scheduling/policy.py)。`scheduling.state` 为 `ready` 表示有可领取的工作区，`waiting` 表示暂时等待，`unschedulable` 表示需要恢复或修改配置。没有待调度作业时该字段为空。按[双仓库示例](../plan/worker-concurrency-and-workspace-quotas.md)验证一个仓库满额时另一个仍可执行。见[领取测试](../../tests/test_workspace_claims.py)。
 
@@ -145,6 +163,8 @@ PY
 | 值班人员 | Worker、Job、最后一次成功的操作和未确认的结果 | [核对执行和恢复进度](recovery.md)，先保留原目录。 |
 
 ## 如何验证
+
+首次编码无需新增 Worker 配置。Worker 收到任务后，为本次调用绑定工作目录和权限。默认策略保留各后端的原生命令和工具限制。[CLI 权限测试](../../tests/test_execution_permissions.py#L145)让编码、只读准备、独立 Ask 和恢复并发复用同一个 Agent，分别在 Codex、Amp 和 Agy 上核对每次启动的目录和权限，并确认进程执行了测试平台返回的替身命令。
 
 在仓库根目录按[本地验证说明](../verification/README.md)配置独立测试库。检查输出中的跳过原因，确认目标场景实际执行。
 

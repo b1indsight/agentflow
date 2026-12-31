@@ -24,10 +24,10 @@ from app.worker.agents.agy.usage import read_usage
 from app.worker.agents.base import (
     CliCodingAgent,
     CliRunContext,
-    ExecutionAccess,
     write_images,
 )
-from app.worker.agents.cli_process import ProcessResult, run_cli_process
+from app.worker.agents.cli_launcher import ExecutionAccess
+from app.worker.agents.cli_process import ProcessResult
 from app.worker.agents.model_catalog import CatalogUnavailable, read_catalog_output
 from app.worker.native_history import HistoryPage, HistoryQuery
 from app.worker.transfer import WorkerFileService, resolve_session_file
@@ -158,7 +158,7 @@ class AgyAgent(CliCodingAgent):
         return None
 
     async def _run_cli(
-        self, prompt: str, cwd: Path, *, session_id: str | None,
+        self, prompt: str, *, session_id: str | None,
         output_schema: Path | None, context: CodingExecutionContext | None,
         model: str | None, effort: str | None, run: CliRunContext,
     ) -> CodingExecutionResult:
@@ -201,6 +201,8 @@ class AgyAgent(CliCodingAgent):
                 text = add_backend_instructions(text, extra)
             for skill_dir in dict.fromkeys(context.skill_dirs):
                 args.extend(["--add-dir", str(skill_dir)])
-        process = await run_cli_process([*args, "-p", text], cwd=cwd, env=run.environment,
-                                        timeout=self.timeout, timeout_kind="idle")
+        process = await run.launcher.run(
+            [*args, "-p", text], env=run.environment,
+            timeout=self.timeout,
+        )
         return _result(process, session_id, schema=output_schema is not None, timeout=self.timeout)

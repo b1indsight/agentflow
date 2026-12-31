@@ -139,7 +139,7 @@ class ImageCommands:
         # the production checker all execute against the real test PostgreSQL.
         # CI requires TCP password auth. Give the probe role its own password,
         # preserving its non-superuser privileges instead of running DDL as admin.
-        dsn = self.store.database_url
+        dsn = self.store.database.database_url
         password = token_urlsafe(32)
 
         def connect(database, user):
@@ -165,7 +165,7 @@ class ImageCommands:
             if connect:
                 checker.connect = connect
             else:
-                patch.setenv("AGENTFLOW_DATABASE_URL", self.store.database_url)
+                patch.setenv("AGENTFLOW_DATABASE_URL", self.store.database.database_url)
             checker.main()
         return subprocess.CompletedProcess(command, 0, output.getvalue(), "")
 
@@ -304,7 +304,7 @@ def test_snapshot_across_updater_versions(store, monkeypatch):
     from app.persistence.records import required
 
     monkeypatch.delattr("app.persistence.database.required")
-    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database_url)
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database.database_url)
     snapshot = runpy.run_path(str(TOOLS / "column-check.py"))["snapshot"]()
     assert required(snapshot["columns"])
 

@@ -29,6 +29,16 @@ from tests.flow_fixtures import PNG_IMAGE
 THREAD = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"
 
 
+def _mock_amp_process(monkeypatch, process):
+    # Coding and thread maintenance share a binary but use different launch paths.
+    async def launch(command, **kwargs):
+        assert command[0] == "amp"
+        return await process(command[1:], **kwargs)
+
+    monkeypatch.setattr("app.worker.agents.cli_launcher.run_cli_process", launch)
+    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(process))
+
+
 async def test_worker_pages_captured_turns_and_repairs_only_from_a_covering_export(tmp_path, monkeypatch):
     # The CLI echoes stdin and repeats the final assistant text in result. Neither is a new message.
     root = tmp_path / "history"
@@ -42,7 +52,7 @@ async def test_worker_pages_captured_turns_and_repairs_only_from_a_covering_expo
             assert exports is not None, 'a healthy local history must not export'
             kw['stream_stdout'](json.dumps({'id': THREAD, 'messages': exports}).encode())
             return AmpProcessResult(b'', b'', 0)
-        prompt = kw['input_text']
+        prompt = kw['input_data']
         answer = 'same reply'
         init, final = stream(result=answer).splitlines()
         rows = [init]
@@ -56,7 +66,7 @@ async def test_worker_pages_captured_turns_and_repairs_only_from_a_covering_expo
             kw['stream_stdout'](data[offset:offset+71])
         return AmpProcessResult(b'', b'', 0)
 
-    monkeypatch.setattr(AmpCodingAgent, 'run_process', staticmethod(run))
+    _mock_amp_process(monkeypatch, run)
     await agent.start('first', tmp_path, context=CodingExecutionContext())
     cursor = (await asyncio.to_thread(agent.read_history, query)).next_cursor
     await agent.resume(THREAD, 'second', cwd=tmp_path)
@@ -97,7 +107,7 @@ async def test_amp_backfill_matches_call_and_result_before_assigning_text_offset
         init, final = stream(result='C').splitlines()
         events = []
         for role, block in [
-            ('user', {'type': 'text', 'text': kw['input_text']}),
+            ('user', {'type': 'text', 'text': kw['input_data']}),
             ('assistant', {'type': 'tool_use', 'id': 'TU-X', 'name': 'shell', 'input': {}}),
             ('user', {'type': 'tool_result', 'tool_use_id': 'TU-X', 'content': json.dumps(secret)}),
             ('assistant', {'type': 'text', 'text': 'A'}),
@@ -112,7 +122,7 @@ async def test_amp_backfill_matches_call_and_result_before_assigning_text_offset
         return AmpProcessResult(b'', b'', 0)
 
     monkeypatch.setenv('AMP_API_KEY', secret)
-    monkeypatch.setattr(AmpCodingAgent, 'run_process', staticmethod(run))
+    _mock_amp_process(monkeypatch, run)
     await agent.start('begin', tmp_path, context=CodingExecutionContext())
     original = (await asyncio.to_thread(agent.read_history, query)).items
     monkeypatch.delenv('AMP_API_KEY')
@@ -181,14 +191,14 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
         assert capability == context.github
         return {"GH_TOKEN": "bot-secret", "GH_CONFIG_DIR": str(directory / "config")}
 
-    async def execute(args, *, cwd, env, input_text, **kwargs):
+    async def execute(args, *, cwd, env, input_data, **kwargs):
         assert cwd == tmp_path
         assert "--no-archive-after-execute" in args
-        assert "bot-secret" not in " ".join(args) and "broker-secret" not in input_text
-        assert "caller_owned" in input_text and "task" in input_text
-        assert "opt out of automatic GitHub follow-ups" in input_text
+        assert "bot-secret" not in " ".join(args) and "broker-secret" not in input_data
+        assert "caller_owned" in input_data and "task" in input_data
+        assert "opt out of automatic GitHub follow-ups" in input_data
         boundary = "\n]]>\n</agentflow_context>\n\n# Current request\n" if resume else "\n\n# Task\n"
-        instructions, _, request = input_text.partition(boundary)
+        instructions, _, request = input_data.partition(boundary)
         assert request == "task"
         assert Path(instructions.splitlines()[-1]).read_bytes() == base64.b64decode(PNG_IMAGE.split(",")[1])
         assert env["GH_TOKEN"] == env["AGENTFLOW_PUSH_TOKEN"] == "bot-secret"
@@ -217,7 +227,7 @@ async def test_amp_uses_current_capabilities_and_raw_caller_schema(monkeypatch, 
         return AmpProcessResult(b"", b"", 0)
 
     monkeypatch.setattr("app.worker.agents.base.github_environment", github)
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
+    _mock_amp_process(monkeypatch, execute)
     agent = AmpCodingAgent(trusted_host=True)
     result = (await agent.resume(THREAD, render_turn_message("retry", "task"), cwd=tmp_path, output_schema=schema, context=context,
                                  model=model, effort=effort)
@@ -242,7 +252,7 @@ async def test_start_model_flags_without_effort(monkeypatch, tmp_path, model, ex
         kwargs["stream_stdout"](stream())
         return AmpProcessResult(b"", b"", 0)
 
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
+    _mock_amp_process(monkeypatch, execute)
     agent = AmpCodingAgent(trusted_host=True)
     result = await agent.start("task", tmp_path, model=model)
     assert result.exit_code == 0 and result.model == model
@@ -254,7 +264,7 @@ def _patch_run(monkeypatch, stdout=b"", stderr=b"", exit_code=0):
         if data and kwargs.get("stream_stdout") is not None:
             kwargs["stream_stdout"](data)
         return AmpProcessResult(b"", stderr, exit_code)
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(execute))
+    _mock_amp_process(monkeypatch, execute)
 
 
 async def test_amp_capture_masks_unknown_blocks_without_losing_the_final_reply(monkeypatch, tmp_path):
@@ -267,7 +277,7 @@ async def test_amp_capture_masks_unknown_blocks_without_losing_the_final_reply(m
         kw["stream_stdout"](output)
         return AmpProcessResult(b"", b"", 0)
 
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(run))
+    _mock_amp_process(monkeypatch, run)
     agent = AmpCodingAgent(trusted_host=True, history_root=tmp_path / "history")
     result = await agent.start("start", tmp_path, context=CodingExecutionContext())
     assert result.exit_code == 0
@@ -367,7 +377,7 @@ def forbid_amp_process(monkeypatch):
     def unexpected_process(*args, **kwargs):
         pytest.fail("Worker validation reached Amp process execution")
 
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(unexpected_process))
+    _mock_amp_process(monkeypatch, unexpected_process)
 
 
 async def test_resume_rejects_invalid_thread_ids(tmp_path, forbid_amp_process):
@@ -468,7 +478,7 @@ async def test_archive_split_init_once(monkeypatch, tmp_path, resume, persistent
             raise asyncio.CancelledError
         return AmpProcessResult(b"", b"", 1)
 
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(run))
+    _mock_amp_process(monkeypatch, run)
     agent = AmpCodingAgent(trusted_host=True, history_root=tmp_path / "history")
     context = CodingExecutionContext(keep_session=persistent)
     call = (agent.resume(THREAD, "continue", cwd=tmp_path, context=context) if resume
@@ -504,7 +514,7 @@ async def test_deep_event_preserves_failure_and_archives_thread(
         kwargs["stream_stdout"](stdout)
         return process
 
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(fake_run))
+    _mock_amp_process(monkeypatch, fake_run)
     monkeypatch.setattr(AmpCodingAgent, "archive_thread", archive)
 
     result = await AmpCodingAgent(trusted_host=True, timeout=10).start("start", tmp_path)
@@ -534,7 +544,7 @@ async def test_amp_single_pass_stream_decodes_each_line_once_and_archives_unterm
         kwargs["stream_stdout"](payload[25:])
         return AmpProcessResult(b"", b"", 0)
 
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(fake_run))
+    _mock_amp_process(monkeypatch, fake_run)
     monkeypatch.setattr("app.worker.agents.amp.json.loads", counting_loads)
     agent = AmpCodingAgent(trusted_host=True, history_root=tmp_path / "history")
     result = await agent.start("inspect", tmp_path, context=CodingExecutionContext(keep_session=True))
@@ -551,7 +561,7 @@ async def test_amp_single_pass_stream_decodes_each_line_once_and_archives_unterm
         kwargs["stream_stdout"](init)
         raise asyncio.CancelledError
 
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(cancel_run))
+    _mock_amp_process(monkeypatch, cancel_run)
     with pytest.raises(asyncio.CancelledError):
         await agent.start("inspect", tmp_path, context=CodingExecutionContext(keep_session=False))
     assert archived == [THREAD]
@@ -575,7 +585,7 @@ async def test_amp_preserves_capture_redactions_after_stream_rejection_and_enfor
         init, final = stream(result="done", tools=tools).splitlines()
         events = list(extra_events)
         for role, block in [
-            ("user", {"type": "text", "text": kw["input_text"]}),
+            ("user", {"type": "text", "text": kw["input_data"]}),
             ("assistant", {"type": "tool_use", "id": "TU-1", "name": "Read", "input": {}}),
             ("user", {"type": "tool_result", "tool_use_id": "TU-1", "content": json.dumps(secret)}),
             ("assistant", {"type": "text", "text": "done"}),
@@ -588,7 +598,7 @@ async def test_amp_preserves_capture_redactions_after_stream_rejection_and_enfor
         return AmpProcessResult(b"", b"", 0)
 
     monkeypatch.setenv("AMP_API_KEY", secret)
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(run))
+    _mock_amp_process(monkeypatch, run)
     agent = AmpCodingAgent(trusted_host=True, history_root=tmp_path / "history")
     rejected = await agent.start("inspect", tmp_path, context=CodingExecutionContext(keep_session=True))
     assert rejected.exit_code == 1 and expected_error in (rejected.failure_detail or "")

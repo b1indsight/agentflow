@@ -21,6 +21,7 @@ from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import DeliveryState
 from app.github import GitHubError, GitHubErrorKind, Installation, Repository
 from app.persistence.flows import AttemptStore
+from tests.flow_fixtures import request_stop
 
 B, H, M = "b"*40, "a"*40, "c"*40
 
@@ -52,7 +53,7 @@ async def incoming(store, prepared_initial, monkeypatch):
     d.state = DeliveryState.NONE
     d.head_sha = None
     with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
+        tx.database.lock_workflow(flow.id)
         AttemptStore(tx.database).update_delivery(d)
     repo, node = github_pr(flow.repo, d.branch, B, H)
 
@@ -152,9 +153,7 @@ async def test_merge_arguments_and_live_fences(incoming, store):
         await f.call(f.query, epoch="old")
 
     async def cancel(*args):
-        with store.transaction() as tx:
-            tx.lock_workflow(f.flow.id)
-            tx.stops.request(f.flow.id)
+        request_stop(store, f.flow.id)
         return {"repository": f.repo}
     f.read.side_effect = cancel
     with pytest.raises(FlowToolRejected):
@@ -293,9 +292,7 @@ async def test_stop_during_write_preserves_evidence_without_returning_authority(
     f = incoming
 
     async def stop(*args, **kwargs):
-        with store.transaction() as tx:
-            tx.lock_workflow(f.flow.id)
-            tx.stops.request(f.flow.id)
+        request_stop(store, f.flow.id)
         return await f.write()
 
     f.put.side_effect = stop

@@ -2,6 +2,8 @@
 
 网页会话页通过 [`GET /api/flows/{flow_id}/activity`](../../app/controler/http/console.py) 读取已发布的活动，包括 Worker 消息、工具摘要和 GitHub 讨论。请求加上 `refresh=true` 会安排后台同步，当前响应仍返回本地已有的快照。Worker 离线时已保存的活动仍可读。详见[会话走查](../feature-walkthroughs/conversation.md)。
 
+[SSE 订阅](../../app/controler/web/api.ts)将 Job 完成事件中的 Flow ID 交给 [App](../../app/controler/web/App.tsx)。App 只为当前打开的会话合并通知。[会话读取模块](../../app/controler/web/useConversation.ts)等在途读取结束，从已读游标续读本地快照，并按 Worker 同步状态决定是否补读。该路径不请求来源同步，详见[控制台读取说明](../../app/controler/web/README.md#为什么刷新一次会出现一串-activity-请求)。
+
 ## 控制面如何保存历史？
 
 Flow 状态变化、活动绑定的 Worker 重连或手动刷新会触发[后台同步](../../app/controler/console/sync.py)。控制面主动查询 Worker，每页最多 50 条，无需打开网页。已有 JSONL 查询游标的 Flow 继续增量同步，旧版摘要游标从头补读。已离线或已丢失的源记录无法凭活动摘要恢复。
@@ -120,7 +122,7 @@ Worker 能接受请求但找不到记录时，检查对应 Attempt 上的 `not_f
 
 ## 跨 Flow 的单轮只读查询
 
-[read_flow_history](../../app/controler/workers/flow/service.py) 只接受仍在编码的调用方，目标必须属于同一安装和仓库、有未释放的执行绑定，且未归档、未停止、非历史导入。读取当前 Attempt 已发布的历史归档。
+[read_flow_history](../../app/controler/workers/flow/service.py) 只接受仍在编码的调用方，目标必须属于同一安装。默认可读同仓库的 Flow，跨仓目标必须由管理员在 [`AGENTFLOW_FLOW_READ_RULES`](../../env.example) 中为调用方逐个授权。控制端先检查目标权限，再解释游标，拒绝时统一返回 `source_unavailable`。目标还须有未释放的执行绑定，且未归档、未停止、非历史导入。授权跟随 Flow ID，切换 Attempt 后仍只读取当前 Attempt 已发布的历史归档。
 
 首次授权得到[来源快照](../../app/controler/workers/history.py)，记录调用方 Job、目标执行绑定、Attempt。一次查询最多创建一个读取窗口。每次返回页面或不可用状态前，控制端重新鉴权并将新快照与首次快照比较。来源变化时丢弃在途结果，返回 `cursor_invalid`。
 

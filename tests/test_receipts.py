@@ -3,6 +3,7 @@
 import json
 from copy import deepcopy
 from datetime import UTC, datetime
+from functools import partial
 
 import pytest
 from pydantic import JsonValue
@@ -154,22 +155,13 @@ def test_legacy_inbox_preserves_baseline_outcomes(
         terminal = json.loads(json.dumps(terminal))
         digest = convert_receipt(terminal, digest)
         result = {k: v for k, v in result.items() if k != "session_id"}
-    inbox = receipts.decode_result_inbox(
-        terminal, job_id=5, assignment_token="assignment-1", result_digest=digest
-    )
+    decode = partial(receipts.decode_result_inbox, job_id=5, assignment_token="assignment-1", result_digest=digest)
+    inbox = decode(terminal)
     assert inbox.version == 1 and inbox.source == "worker"
     assert isinstance(inbox.terminal, execution.Succeeded)
     assert isinstance(inbox.terminal.result, result_type)
     assert inbox.terminal.result.model_dump(mode="json") == result
-    assert (
-        receipts.decode_result_inbox(
-            json.loads(inbox.model_dump_json()),
-            job_id=5,
-            assignment_token="assignment-1",
-            result_digest=digest,
-        )
-        == inbox
-    )
+    assert decode(json.loads(inbox.model_dump_json())) == inbox
 
 
 @pytest.mark.parametrize("version", [14, 15])
@@ -180,25 +172,17 @@ def test_result_inbox_preserves_digest_and_origin(version: int, source: str) -> 
     if source == "control":
         data.update(connection_epoch="control", assignment_token="control")
     original = deepcopy(data)
-    digest = "7d5ffce4a80c24063e4b20afae27f1eb2b9b2ff35c2e4457ce28ba5371199e8e"
 
-    inbox = receipts.decode_result_inbox(data, job_id=5, assignment_token=token, result_digest=digest)
+    decode = partial(receipts.decode_result_inbox, job_id=5, assignment_token=token, result_digest=DIGEST)
+    inbox = decode(data)
     assert inbox.source == source and inbox.version == 1
     assert isinstance(inbox.terminal, execution.Failed)
     assert inbox.terminal.assignment_token == (token or "control")
     assert data == original
-    assert (
-        receipts.decode_result_inbox(
-            json.loads(inbox.model_dump_json()),
-            job_id=5,
-            assignment_token=token,
-            result_digest=digest,
-        )
-        == inbox
-    )
+    assert decode(json.loads(inbox.model_dump_json())) == inbox
     for job_id, assignment_token, result_digest in (
-        (6, token, digest),
-        (5, "different", digest),
+        (6, token, DIGEST),
+        (5, "different", DIGEST),
         (5, token, "wrong"),
     ):
         with pytest.raises(ValueError):

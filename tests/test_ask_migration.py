@@ -19,7 +19,7 @@ from app.domain.jobs import JobState
 from app.persistence.console_schema import CONSOLE_FACTS_VIEW
 from app.persistence.database import required
 from scripts.migrate_ask import migrate
-from tests.flow_fixtures import sql_exec
+from tests.flow_fixtures import commit_result, sql_exec
 from tests.workspace_fixtures import register_worker
 
 pytestmark = pytest.mark.isolated_schema
@@ -48,7 +48,7 @@ def historical_job(store, flow, *, success, wrong_request=False):
     if not success:
         budget["summary"] = {
             "logical_call_id": task.request_id, "attempts": 3, "max_attempts": 3, "stop_reason": "max_attempts",
-            "last_failure_code": failure.code, "finished_at": store.now().isoformat(), "elapsed_ms": 100,
+            "last_failure_code": failure.code, "finished_at": store.database.now().isoformat(), "elapsed_ms": 100,
         }
     state = "done" if success else "failed"
     sql_exec(store, """UPDATE jobs SET state=%s, assignment_token='old', budget=%s, result_payload=%s,
@@ -149,7 +149,7 @@ def test_main_pending_receipt_keeps_original_digest_and_settles_after_upgrade(st
                        WHERE id=%s""", (req.model_dump_json(), job.id))
     before, = snapshot(store)
     assert migrate(postgresql_url, apply=True)["converted_receipts"] == 0
-    assert store.jobs.complete_persisted_result(job.id, JobState.DONE)
+    assert commit_result(store, job.id, JobState.DONE)
     done = store.jobs.get_job(job.id)
     assert done.state is JobState.DONE and done.result_digest == before["result_digest"]
     assert store.jobs.read_answer(done) == output

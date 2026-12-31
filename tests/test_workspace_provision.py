@@ -8,10 +8,9 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from loguru import logger
 
-from app.communication.dispatch import Dispatcher
 from app.communication.server_protocol import ProtocolViolation
 from app.contracts.protocol import common
-from app.contracts.protocol.messages import WorkerMessageUnion, parse_worker_message
+from app.contracts.protocol.messages import parse_worker_message
 from app.contracts.protocol.workspace import ProvisionError, ProvisionResult, RepositoryDemand
 from app.controler.workers.provisioning import PROVISION_RETRY_SECONDS, WorkspaceProvisioning
 from app.domain.models import WorkspaceBinding
@@ -27,7 +26,7 @@ from app.worker.workspace.workspaces import (
 )
 from tests.test_workspace_claims import claim, finish, provision, queued
 from tests.wire import server_message, worker_message
-from tests.worker_fixtures import server_callbacks
+from tests.worker_fixtures import open_coding_session
 from tests.worker_storage import manifest_json
 
 
@@ -36,15 +35,9 @@ async def controller(server_runtime, recording_resources):
     connections = []
 
     async def connect():
-        callbacks = server_callbacks(server_runtime(), "worker-1", "epoch")
-        callbacks.session.send = AsyncMock(return_value=True)
-        routes = Dispatcher[WorkerMessageUnion]()
-        callbacks.bind(routes)
-        routes.freeze()
-        callbacks.on_published()
-        await callbacks.on_opened()
+        callbacks = await open_coding_session(server_runtime())
         connections.append(callbacks)
-        return callbacks, routes
+        return callbacks, callbacks.routes
 
     yield connect
     for callbacks in connections:

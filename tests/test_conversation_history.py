@@ -436,6 +436,16 @@ def test_amp_export_keeps_total_deadline_despite_continuous_progress(monkeypatch
         AmpCodingAgent(history_root=tmp_path).read_history(HistoryQuery(session_id=AMP_SESSION))
 
 
+def stub_amp_export(monkeypatch, messages, *, ensure_ascii=True):
+    """Serialize at export time so edits are visible when the cached history is rebuilt."""
+    async def export(*args, **kwargs):
+        payload = {"id": AMP_SESSION, "messages": messages}
+        kwargs["stream_stdout"](json.dumps(payload, ensure_ascii=ensure_ascii).encode())
+        return AmpProcessResult(b"", b"", 0)
+
+    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
+
+
 def test_amp_history_maps_public_blocks_and_invalidates_edited_prefix(monkeypatch, tmp_path) -> None:
     def native(role: str, message_id: str, content: list[dict]) -> dict:
         return {"role": role, "protocolMessageID": message_id,
@@ -459,11 +469,8 @@ def test_amp_history_maps_public_blocks_and_invalidates_edited_prefix(monkeypatc
     monkeypatch.setenv("AMP_API_KEY", "private-key-value")
     messages = [first, second, notice, human]
 
-    async def export(*args, **kwargs):
-        kwargs['stream_stdout'](json.dumps({"id": AMP_SESSION, "messages": messages}).encode())
-        return AmpProcessResult(b"", b"", 0)
+    stub_amp_export(monkeypatch, messages)
 
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
     page = reader.read_history(HistoryQuery(session_id=AMP_SESSION, limit=2))
     assert [(item.role, item.kind, item.id) for item in page.items] == [
         ("assistant", "message", f"{AMP_SESSION}:M-first:1"),
@@ -496,11 +503,8 @@ def test_amp_masks_unknown_messages_and_blocks_on_cached_pages(monkeypatch, tmp_
         ]},
     ]
 
-    async def export(*args, **kwargs):
-        kwargs["stream_stdout"](json.dumps({"id": AMP_SESSION, "messages": messages}).encode())
-        return AmpProcessResult(b"", b"", 0)
+    stub_amp_export(monkeypatch, messages)
 
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
     reader = AmpCodingAgent(history_root=tmp_path)
     first = reader.read_history(HistoryQuery(session_id=AMP_SESSION, limit=2))
     rest = reader.read_history(HistoryQuery(session_id=AMP_SESSION, cursor=first.next_cursor))
@@ -520,11 +524,8 @@ def test_amp_history_pages_inside_native_messages_and_bounds_bytes(monkeypatch, 
         *[{"type": "text", "text": "字" * 10000} for _ in range(50)],
     ]}
 
-    async def export(*args, **kwargs):
-        kwargs['stream_stdout'](json.dumps({"id": AMP_SESSION, "messages": [message]}, ensure_ascii=False).encode())
-        return AmpProcessResult(b"", b"", 0)
+    stub_amp_export(monkeypatch, [message], ensure_ascii=False)
 
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
     first = reader.read_history(HistoryQuery(session_id=AMP_SESSION, limit=1))
     assert len(first.items) == 1 and first.has_more
     item = first.items[0]
@@ -553,11 +554,8 @@ def test_amp_history_redacts_other_clients_access_tokens(monkeypatch, tmp_path) 
         {"type": "tool_result", "toolUseID": "TU-token", "run": {"result": payload}},
     ]}
 
-    async def export(*args, **kwargs):
-        kwargs['stream_stdout'](json.dumps({"id": AMP_SESSION, "messages": [message]}).encode())
-        return AmpProcessResult(b"", b"", 0)
+    stub_amp_export(monkeypatch, [message])
 
-    monkeypatch.setattr(AmpCodingAgent, "run_process", staticmethod(export))
     reader = AmpCodingAgent(history_root=tmp_path)
     for _ in range(2):
         page = reader.read_history(HistoryQuery(session_id=AMP_SESSION))

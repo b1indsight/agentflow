@@ -10,7 +10,15 @@
 
 ## Unreleased
 
+- Flow 搜索和历史读取默认限同一 GitHub App 安装下的同仓库任务。管理员可用 `AGENTFLOW_FLOW_READ_RULES` 为单个 Flow 开放一个或多个跨仓目标，授权不扩展到 Fork。[配置和验证](docs/feature-walkthroughs/first-delivery.md#验证-flow-搜索范围)
+
+- 控制台打开的会话在 Job 成功或失败后自动加载后续记录，保留阅读位置和输入草稿。
+
+- Flow 首次绑定工作区时按有效优先级在整个集群选机，每次选择都扣除本轮容量。每真实落选 3 次临时升一级。派生和 fork 继承直接父级的基础优先级。
+
 - 网页、MCP 和 Fork 共用控制面历史查询服务。MCP 和 Fork 只读已提交的 JSONL 快照，归档未就绪时立即报告 `history_unavailable`。同步任务仅由后台循环领取。MCP 和 Fork 在同一快照内复用一次查询得到的索引，超过 32,000 条时返回 `history_limit`。
+
+- 后端测试复用 Flow、PR 交付、Webhook、工作区和 Worker 连接夹具，共用恢复注册和停止回执的构造逻辑，精简进程及 GitHub 替身，移除仅供测试使用的 GitHub 同步调度、Worker 连接和任务结果提交入口。测试直接使用 Database 的连接、时钟、数据库地址和锁，移除 Store 的 5 个转发入口。
 
 - Worker 消息和工具正文改由每个 Attempt 的 JSONL 文件提供，`console_activity` 只保存这些活动的元数据和索引。启动时独立迁移旧正文，备份和恢复时需同时保留 PostgreSQL 和历史目录。
 
@@ -23,6 +31,8 @@
 - Worker 将 `workspace/vcs.py` 单向拆分为 `vcs_cmd.py`、`checkout.py` 与 `vcs.py`，消除跨模块私有导入与孤立裸仓配置漂移，统一 `vcs_stdout`/`jj_log` 与 `shield_join` 不可中断收尾，精简工作区供给/准备、技能回收、文件传输策略常量与自更新校验（复用 `releases.fetch_github_json`），并将 `write_images()` 迁入 `agents/base.py`；对外功能、协议、SQLite v11 表结构与全部安全防线保持不变。
 
 - Worker 拆分传输客户端、共享连接就绪态与按需挂载的工作区回调，消除事件循环、文件工具、Job 查找和派单占用检查中按 Flow 数量线性读库与全量日志解码，并收口执行生命周期状态机、编码单循环与本地清单归属；对外协议与 SQLite v11 表结构保持不变。
+
+- Worker 为每次 Codex、Amp 和 Agy 调用独立绑定工作目录和权限。启动重试沿用本次绑定，恢复会话时重新绑定。现有命令、后端原生权限和部署配置保持不变。
 
 - Worker 统一 CLI 进程清理与会话历史读取。模型目录查询保留总时限，强杀后等待超时只记录警告，避免覆盖原始失败或取消。
 

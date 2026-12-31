@@ -6,23 +6,31 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
+from app.communication.dispatch import Dispatcher
 from app.contracts.conversation import HistoryPage
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import call_header
 from app.contracts.protocol.messages import Heartbeat, Register, parse_worker_message
-from app.contracts.protocol.queries import ConversationQuery, ConversationResult, HistoryArguments
+from app.contracts.protocol.queries import ConversationResult
 from app.contracts.protocol.tools import FlowToolRequest
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import JobState, VcsKind
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
+from app.worker.runtime import WorkerRuntime
+from app.worker.state import database
+from app.worker.state.database import transaction
 from app.worker.state.execution import ExecutionState, ExecutionStateError
+from app.worker.transport.business import WorkerBusinessCallbacks
+from app.worker.transport.framing import WorkerConnectionState
+from app.worker.transport.state import WorkerStateCallbacks
+from app.worker.transport.workspace import WorkerWorkspaceCallbacks
 from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, VcsVerificationError
 from tests import wire
 from tests.async_helpers import managed_tasks, wait_signal
 from tests.fakes import QueueConnection, ScriptedConnection, StubExecutor
-from tests.worker_fixtures import run_worker, worker_runtime
+from tests.worker_fixtures import run_worker, worker_runtime, worker_settings
 from tests.worker_storage import journal_json
 
 DELIVERY = PreparedDelivery(head_sha="abc", delivery_version=1)
@@ -55,8 +63,10 @@ async def _call_open_pr(
     return execution.CodingResult(last_message="done", exit_code=0)
 
 
-def _tool_executor() -> StubExecutor:
-    return StubExecutor(_call_open_pr)
+def _track_execution_reads(monkeypatch):
+    decode = Mock(wraps=database.read_execution)
+    monkeypatch.setattr(database, "read_execution", decode)
+    return decode
 
 
 def _broken_heartbeat_connection(assignment: execution.AssignmentArguments) -> ScriptedConnection:
@@ -89,17 +99,13 @@ async def test_stop_during_dial_skips_registration(owner, monkeypatch):
 
     monkeypatch.setattr("app.worker.transport.client.connect", connect)
     client = await worker_runtime(worker_token="test", execution=owner)
-    client.root_lock.acquire()
-    try:
-        async with managed_tasks(client._run_connections()) as (running,):
-            try:
-                await wait_signal(dialing, running)
-                client.stop()
-            finally:
-                release.set()
-            await asyncio.wait_for(running, 1)
-    finally:
-        client.root_lock.release()
+    async with managed_tasks(client.run()) as (running,):
+        try:
+            await wait_signal(dialing, running)
+            client.stop()
+        finally:
+            release.set()
+        await asyncio.wait_for(running, 1)
     assert connection.sent == []
     recovery.assert_not_called()
     result.assert_not_called()
@@ -337,7 +343,7 @@ async def test_replacing_connection_preserves_running_executor_and_renews_lease(
     monkeypatch.setattr("app.worker.transport.client.connect", connect)
     client.root_lock.acquire()
     try:
-        async with managed_tasks(client._run_connections()) as (running,):
+        async with managed_tasks(client._start_transport(None)) as (running,):
             await wait_signal(executor.started, running)
             await asyncio.wait_for(disconnected.wait(), 1)
         client.root_lock.release()
@@ -424,7 +430,7 @@ async def test_renewal_during_sibling_heartbeat_stays_on_same_connection(tmp_pat
 async def test_heartbeat_failure_interrupts_waiting_for_tool_reply(journal) -> None:
     # A stalled control-side tool reply must not prevent a failed heartbeat from reconnecting.
     owner = WorkerExecution(
-        worker_id="worker-1", executor=Mock(spec=WorkerExecutor, wraps=_tool_executor()), state=journal
+        worker_id="worker-1", executor=Mock(spec=WorkerExecutor, wraps=StubExecutor(_call_open_pr)), state=journal
     )
     client = await worker_runtime(worker_token="worker-secret", execution=owner)
     assignment = wire.assignment_args(workspace=client.workspaces.inventory()[1].workspace)
@@ -555,7 +561,7 @@ async def test_cancelled_disconnected_tool_does_not_leak_into_resumed_or_next_as
 async def test_reconnection_replays_original_tool_call(journal, sent_before_disconnect):
     # Both a ready-but-unsent call and a lost reply retain their caller across connections.
     assignment = wire.assignment_args()
-    owner = WorkerExecution(worker_id="worker-1", executor=_tool_executor(), state=journal)
+    owner = WorkerExecution(worker_id="worker-1", executor=StubExecutor(_call_open_pr), state=journal)
     owner.receive(assignment)
     owner.start()
     client = await worker_runtime(worker_token="test", execution=owner)
@@ -737,9 +743,7 @@ async def test_tool_cancelled_while_history_holds_driver_is_not_sent(journal):
                     ),
                 ).model_dump_json()
             )
-            query = ConversationQuery(
-                **call_header(), method="worker.history", arguments=HistoryArguments(attempt_id=1)
-            )
+            query = wire.history_query(1)
             await connection.incoming.put(wire.server_message(query, epoch="new").model_dump_json())
             await asyncio.wait_for(write_started.wait(), 1)
             call_ready.set()
@@ -831,10 +835,6 @@ async def test_mcp_shutdown_consumes_late_tool_response_before_delivering_result
 
 async def test_result_ack_reads_journal_once(journal, monkeypatch):
     # Receiving a result ACK used to decode the same terminal for lookup, validation and retirement.
-    from app.worker.state import database
-    from app.worker.transport.framing import WorkerConnectionState
-    from app.worker.transport.state import WorkerStateCallbacks
-    from app.worker.transport.workspace import WorkerWorkspaceCallbacks
 
     owner = WorkerExecution(worker_id="w", executor=StubExecutor(), state=journal)
     runtime = await worker_runtime(execution=owner)
@@ -857,8 +857,7 @@ async def test_result_ack_reads_journal_once(journal, monkeypatch):
     request = session.send.await_args.args[0].payload[-1]
     message = wire.accepted_message(request)
     load.reset_mock()
-    decode = Mock(wraps=database.read_execution)
-    monkeypatch.setattr(database, "read_execution", decode)
+    decode = _track_execution_reads(monkeypatch)
     await callbacks.on_accept_result(message.payload[0], message)
     load.assert_called_once_with()
     decode.assert_called_once()
@@ -892,9 +891,6 @@ async def test_new_flow_checks_stop_in_single_journal_read(journal, monkeypatch,
 
 async def _seed_settled_flows(tmp_path):
     """Create an initialized runtime with 2 repo slots and 10 settled historical Flows."""
-    from app.domain.models import JobState
-    from app.worker.runtime import WorkerRuntime
-    from tests.worker_fixtures import worker_settings
 
     runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="w", worker_token="test"))
     runtime.initialize()
@@ -947,10 +943,6 @@ async def _active_flow(runtime, slot, *, flow_id=30, job_id=300, token="tok-300"
 
 async def test_business_prepare_skips_sqlite_for_settled_flows(tmp_path, monkeypatch):
     """Idle WorkerBusinessCallbacks.prepare() performs zero SQLite decodes across settled Flows."""
-    from app.communication.dispatch import Dispatcher
-    from app.worker.state import database
-    from app.worker.transport.business import WorkerBusinessCallbacks
-    from app.worker.transport.framing import WorkerConnectionState
 
     runtime, slots = await _seed_settled_flows(tmp_path)
     async with _active_flow(runtime, slots[0]):
@@ -960,8 +952,7 @@ async def test_business_prepare_skips_sqlite_for_settled_flows(tmp_path, monkeyp
         business = WorkerBusinessCallbacks(session=session, runtime=runtime, connection=connection)
         business.bind(Dispatcher())
 
-        decode = Mock(wraps=database.read_execution)
-        monkeypatch.setattr(database, "read_execution", decode)
+        decode = _track_execution_reads(monkeypatch)
         await business.prepare()
         decode.assert_not_called()
 
@@ -969,7 +960,6 @@ async def test_business_prepare_skips_sqlite_for_settled_flows(tmp_path, monkeyp
 async def test_live_file_call_reuses_lease_and_validates_only_target_journal(tmp_path, monkeypatch):
     """live_call(RegisterFile) reuses the active lease and reads only the target Flow row once."""
     from app.contracts.protocol.tools import RegisterFile, RegisterFileResult
-    from app.worker.state import database
 
     runtime, slots = await _seed_settled_flows(tmp_path)
     async with _active_flow(runtime, slots[0]) as (active, _):
@@ -983,8 +973,7 @@ async def test_live_file_call_reuses_lease_and_validates_only_target_journal(tmp
                 method="flow.register_file", file_ref="f" * 32,
             )),
         )
-        decode = Mock(wraps=database.read_execution)
-        monkeypatch.setattr(database, "read_execution", decode)
+        decode = _track_execution_reads(monkeypatch)
         outcome = await active.live_call(RegisterFile(path="report.md"))
         assert outcome == {"file_ref": "f" * 32}
         assert decode.call_count == 1  # Target journal verification only; 10 settled Flows untouched.
@@ -993,13 +982,7 @@ async def test_live_file_call_reuses_lease_and_validates_only_target_journal(tmp
 @pytest.mark.parametrize("loss", ["missing_journal", "replaced_root"])
 async def test_side_effect_dispatch_rejects_lost_journal_or_replaced_root(tmp_path, monkeypatch, loss):
     """Both live_call and queued send_tool fail closed if durable evidence or root identity is lost."""
-    from app.communication.dispatch import Dispatcher
     from app.contracts.protocol.tools import ShareFile
-    from app.domain.models import VcsKind
-    from app.worker.state.database import transaction
-    from app.worker.transport.business import WorkerBusinessCallbacks
-    from app.worker.transport.framing import WorkerConnectionState
-    from app.worker.workspace.vcs import VcsOutcome
 
     root = tmp_path / "root"
     runtime, slots = await _seed_settled_flows(root)
@@ -1049,12 +1032,10 @@ async def test_side_effect_dispatch_rejects_lost_journal_or_replaced_root(tmp_pa
 
 async def test_execution_for_in_memory_fast_path_decodes_only_target_row(tmp_path, monkeypatch):
     """In-memory assignment match decodes only the target row once across settled Flows."""
-    from app.worker.state import database
 
     runtime, slots = await _seed_settled_flows(tmp_path)
     async with _active_flow(runtime, slots[0]) as (active, _):
-        decode = Mock(wraps=database.read_execution)
-        monkeypatch.setattr(database, "read_execution", decode)
+        decode = _track_execution_reads(monkeypatch)
         found, record = runtime.execution_for(300, "tok-300")
         assert found is active and record.job_id == 300
         assert decode.call_count == 1
@@ -1062,14 +1043,11 @@ async def test_execution_for_in_memory_fast_path_decodes_only_target_row(tmp_pat
 
 async def test_receive_workspace_occupancy_skips_settled_flows_and_validates_stop_evidence(tmp_path, monkeypatch):
     """receive() skips settled rows, validates candidate rows with read_execution, and rejects JSON null stops."""
-    from app.worker.state import database
     from app.worker.state import execution as execution_state
-    from app.worker.state.database import ExecutionStateError, transaction
 
     runtime, slots = await _seed_settled_flows(tmp_path)
     async with _active_flow(runtime, slots[0]):
-        decode = Mock(wraps=database.read_execution)
-        monkeypatch.setattr(database, "read_execution", decode)
+        decode = _track_execution_reads(monkeypatch)
         monkeypatch.setattr(execution_state, "read_execution", decode)
         with pytest.raises(WorkerProtocolError, match="workspace has another live or unknown execution"):
             runtime.receive(wire.assignment_args(
@@ -1100,13 +1078,6 @@ async def test_receive_workspace_occupancy_skips_settled_flows_and_validates_sto
 
 async def test_state_callbacks_flush_authorize_and_duplicate_execute_skip_settled_flows(tmp_path, monkeypatch):
     """State callbacks skip settled Flows, verify job_id against swapped Flows, and avoid orphan _jobs entries."""
-    from app.communication.dispatch import Dispatcher
-    from app.contracts.protocol.common import call_header
-    from app.contracts.protocol.execution import ExecuteRequest, execution_call_id
-    from app.worker.state import database
-    from app.worker.transport.framing import WorkerConnectionState
-    from app.worker.transport.state import WorkerStateCallbacks
-    from app.worker.transport.workspace import WorkerWorkspaceCallbacks
 
     runtime, slots = await _seed_settled_flows(tmp_path)
     async with _active_flow(runtime, slots[0]) as (active, _):
@@ -1127,8 +1098,7 @@ async def test_state_callbacks_flush_authorize_and_duplicate_execute_skip_settle
         workspace_cb.bind(routes)
         routes.freeze()
 
-        decode = Mock(wraps=database.read_execution)
-        monkeypatch.setattr(database, "read_execution", decode)
+        decode = _track_execution_reads(monkeypatch)
 
         # Stale job_id pointing to a Flow now running job 300 must not emit SessionStarted or read SQLite.
         state_cb._jobs[999].execution = active
@@ -1159,19 +1129,13 @@ async def test_state_callbacks_flush_authorize_and_duplicate_execute_skip_settle
             job_id=1, flow_id=1, assignment_token="settled-1",
             workspace=slots[0].workspace, generation=slots[0].generation,
         )
-        dup_call = ExecuteRequest(
-            **call_header(execution_call_id(settled_dup.job_id, settled_dup.assignment_token)),
-            method="worker.execute", arguments=settled_dup,
-        )
-        await state_cb.on_execute(dup_call, wire.server_message(dup_call, epoch="epoch-1"))
+        message = wire.assignment_message(settled_dup)
+        await state_cb.on_execute(message.payload[0], message)
         assert 1 not in state_cb._jobs
 
 
 async def test_restart_job_lookup_decodes_only_target_row(tmp_path, monkeypatch):
     """After restart with empty in-memory assignments, execution_for decodes only the target row."""
-    from app.worker.runtime import WorkerRuntime
-    from app.worker.state import database
-    from tests.worker_fixtures import worker_settings
 
     runtime, slots = await _seed_settled_flows(tmp_path)
     runtime.receive(wire.assignment_args(
@@ -1184,8 +1148,7 @@ async def test_restart_job_lookup_decodes_only_target_row(tmp_path, monkeypatch)
     assert len(restarted.executions) == 11
     assert all(owner.state.assignment is None for owner in restarted.executions.values())
 
-    decode = Mock(wraps=database.read_execution)
-    monkeypatch.setattr(database, "read_execution", decode)
+    decode = _track_execution_reads(monkeypatch)
     found, record = restarted.execution_for(300, "tok-300")
     assert found is restarted.executions[30] and record.job_id == 300
     assert decode.call_count == 1
@@ -1193,9 +1156,6 @@ async def test_restart_job_lookup_decodes_only_target_row(tmp_path, monkeypatch)
 
 async def test_lookup_rejects_replaced_worker_root_before_reporting_missing(tmp_path):
     """Fallback flow_for_job must verify pinned root identity even on a miss."""
-    from app.worker.runtime import WorkerRuntime
-    from app.worker.state.database import ExecutionStateError
-    from tests.worker_fixtures import worker_settings
 
     root = tmp_path / "root"
     runtime = WorkerRuntime(worker_settings(root, worker_id="w", worker_token="test"))
@@ -1221,13 +1181,7 @@ async def test_lookup_rejects_replaced_worker_root_before_reporting_missing(tmp_
 
 async def test_flow_archived_uses_bounded_pool_without_consuming_session_watches(tmp_path):
     """worker.flow_archived uses ConnectionTaskPool(key=message_id) without consuming Session watches."""
-    from app.communication.dispatch import Dispatcher
-    from app.contracts.protocol.common import call_header
     from app.contracts.protocol.workspace import AttemptArchiveResult, FlowArchived
-    from app.worker.runtime import WorkerRuntime
-    from app.worker.transport.business import WorkerBusinessCallbacks
-    from app.worker.transport.framing import WorkerConnectionState
-    from tests.worker_fixtures import worker_settings
 
     runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="w", worker_token="test"))
     release = asyncio.Event()

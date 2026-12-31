@@ -131,12 +131,14 @@ _SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
          " OR strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
          " OR strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('waiting')) > 0"
          " OR strpos(pg_get_viewdef('console_facts'::regclass), 'effect_failed') = 0"
+         " OR strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('verification_error')) = 0"
          " OR strpos(pg_get_viewdef('console_facts'::regclass), 'prerequisite') > 0"
          " OR NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgrelid='console_flows'::regclass"
          " AND tgname='console_notify_detail' AND tgenabled IN ('O','A'))"),
         (
             CONSOLE_FACTS_VIEW, CONSOLE_REFRESH, CONSOLE_NOTIFY,
             ("SELECT console_refresh(flow_id) FROM console_flows WHERE NOT (facts ? 'effect_failed')"
+             " OR facts->>'error_code'='execution_error'"
              " OR (facts->>'action'='unknown' AND facts->>'delivery_state' IN ('none','waiting')"
              " AND NOT (facts->>'history_only')::boolean) ORDER BY flow_id"),
         ),
@@ -247,10 +249,11 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         updates.append(ACTIVITY_INDEXES)
     if "ix_jobs_flow_kind" not in relations:
         updates.append(JOB_FLOW_KIND_INDEX)
+    if ("flows", "priority") not in columns or ("flows", "depends_on") not in columns:
+        updates.append(CONSOLE_REFRESH)
     if ("flows", "depends_on") not in columns:
-        updates.extend((CONSOLE_REFRESH,
-                        ("SELECT console_refresh(id) FROM flows WHERE NOT history_only"
-                         " AND child_flow_ids IS NOT NULL ORDER BY id")))
+        updates.append("SELECT console_refresh(id) FROM flows WHERE NOT history_only"
+                       " AND child_flow_ids IS NOT NULL ORDER BY id")
     if "worker_identities" not in tables:
         updates.append(WORKER_IDENTITIES)
     if "ux_review_batch_job" not in relations:

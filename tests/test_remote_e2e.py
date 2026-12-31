@@ -19,7 +19,6 @@ from app.contracts.protocol.messages import parse_server_message
 from app.contracts.protocol.workspace import SkillRepositorySource
 from app.contracts.receipts import decode_result_inbox
 from app.controler.console.events import FlowEventStream
-from app.controler.http.api import create_app
 from app.controler.workflow.service import ControlService
 from app.domain import models
 from app.github import GitHubError, GitHubErrorKind, Installation, RemoteRef
@@ -55,11 +54,13 @@ from tests.worker_fixtures import (
 @pytest.fixture
 def remote_flow(
     store, tmp_path, monkeypatch, recording_resources, server_runtime, request, coding_seed, fast_server_poll, offline_gh,
+    remote_priority,
 ):
     """Use the normal coordinator/executor; only GitHub and the coding agent are scripted."""
-    flow = required(ControlService(database=store.database).create_flow("owner/repo", 8, 42, base_branch="trunk"))
-    # The connection-only fixture has no placement loop. Simulate a legacy fleet
-    # unless a test explicitly supplies observations and starts assessment.
+    # Connection-only tests have no placement loop. Start them already classified.
+    flow = required(ControlService(database=store.database).flow_service.create_flow(
+        "owner/repo", 8, 42, base_branch="trunk", priority=remote_priority,
+    ))
     monkeypatch.setattr("app.worker.transport.workspace.sample", lambda root: None)
     github = RecordingGitHub()
     server = server_runtime(github=github)
@@ -146,8 +147,17 @@ def remote_flow(
         worker.root_lock.release()
 
 
+def prepare_caller(stack, root, monkeypatch, start) -> WorkerRuntime:
+    caller = WorkerRuntime(worker_settings(root, worker_id="worker-2"))
+    caller.root_lock.acquire()
+    stack.callback(caller.root_lock.release)
+    caller.initialize()
+    monkeypatch.setattr(caller._agents["codex"], "start", start)
+    return caller
+
+
 @asynccontextmanager
-async def remote_connection(server, worker):
+async def remote_connection(server, worker, *, shutdown=True):
     """Keep the existing duplex wire while sharing runtime setup with HTTP history tests."""
     sock, conn = queue_pair(worker.settings.worker_id)
     tasks = [
@@ -155,12 +165,14 @@ async def remote_connection(server, worker):
         asyncio.create_task(run_worker(worker, conn)),
     ]
     try:
-        yield
+        serving, working = tasks
+        yield working, serving
     finally:
         for task in tasks:
             task.cancel()
         outcomes = await asyncio.gather(*tasks, return_exceptions=True)
-        await asyncio.gather(*(execution.shutdown() for execution in worker.executions.values()))
+        if shutdown:
+            await asyncio.gather(*(execution.shutdown() for execution in worker.executions.values()))
         for outcome in outcomes:
             if isinstance(outcome, Exception):
                 raise outcome
@@ -314,7 +326,9 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, service, r
         await wait_until(lambda: not store.stops.pending_for_worker("worker-1"))
         assert required(store.jobs.get_job(intent.job_id)).started_at is None
         assert required(store.flows.get_flow_execution(flow.id)).released_at is not None
-        other = required(control.create_flow("owner/repo", 9, 42, base_branch="trunk"))
+        other = required(control.flow_service.create_flow(
+            "owner/repo", 9, 42, base_branch="trunk", priority=flow.priority,
+        ))
         await wait_until(lambda: any(j.kind.value == "initial" and j.started_at for j in store.jobs.list_jobs(other.id)))
         assert [stop.model_dump() for stop in stops] == [intent.fence().model_dump()]
 
@@ -323,10 +337,7 @@ async def test_console_reads_live_diff_and_keeps_only_completed_counts(store, re
     # Later local edits and disconnects must not change the last completed execution's counts.
     flow, server, _, worker, agent = remote_flow
     issuer = AccessIssuer()
-    await server.access.close()
-    server.access = issuer.auth
-    app = create_app(server)
-    app.state.runtime = server
+    app = await issuer.install(server)
     endpoint = f"/api/flows/{flow.id}"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
                                  headers=issuer.headers()) as http:

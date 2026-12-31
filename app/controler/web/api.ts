@@ -412,6 +412,7 @@ export function subscribeFlowEvents({
   refreshList,
   invalidateList,
   refreshDetail,
+  onJobFinished,
   onUsage,
   applyStatus,
 }: {
@@ -420,6 +421,7 @@ export function subscribeFlowEvents({
   refreshList: () => void;
   invalidateList: (unknownId?: number) => void;
   refreshDetail: (reason: "ready" | "change") => void;
+  onJobFinished: (flowId: number) => void;
   onUsage: (usage: UsageSnapshot) => void;
   applyStatus: (id: number, status: FlowStatus) => void;
 }) {
@@ -469,6 +471,7 @@ export function subscribeFlowEvents({
   events.onerror = () => {
     if (!initialized) snapshot(); // Keep the initial list usable without SSE.
   };
+  const jobFinished = "flow.job.finished.v2";
   const changed = (event: MessageEvent<string>) => {
     const {
       flow_id,
@@ -479,9 +482,10 @@ export function subscribeFlowEvents({
     } = JSON.parse(event.data);
     invalidateList(flow_id);
     if (payload.status) applyStatus(flow_id, payload.status);
+    if (event.type === jobFinished) onJobFinished(flow_id);
   };
   events.addEventListener("flow.status.v1", changed);
-  events.addEventListener("flow.job.finished.v2", changed);
+  events.addEventListener(jobFinished, changed);
   events.addEventListener("flow.detail.v1", (event: MessageEvent<string>) => {
     const { flow_id }: { flow_id: number } = JSON.parse(event.data);
     invalidateList();

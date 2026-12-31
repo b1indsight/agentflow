@@ -13,7 +13,7 @@ from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.cli_process import wait_for_inactivity
 from app.worker.agents.codex import CodexAgent
-from tests.fakes import python_cli
+from tests.fakes import CODEX_HANDSHAKE, python_cli
 from tests.test_amp_driver import THREAD, stream
 
 
@@ -33,13 +33,7 @@ os.write(1, {stream()!r})
     else:
         script = f"""
 import json, os, sys, time
-def read(method):
-    msg = json.loads(input())
-    assert msg["method"] == method
-def send(**msg):
-    print(json.dumps(msg), flush=True)
-read("initialize"); send(id=1, result={{}})
-read("initialized")
+{CODEX_HANDSHAKE}
 read("thread/start"); send(id=2, result={{"thread": {{"id": {sid!r}}}}})
 read("turn/start"); send(id=3, result={{"turn": {{"id": "t"}}}})
 for _ in range(6):
@@ -104,13 +98,7 @@ time.sleep(60)
         script = f"""
 import json, pathlib, signal, subprocess, sys, time
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
-def read(method):
-    msg = json.loads(input())
-    assert msg["method"] == method
-def send(**msg):
-    print(json.dumps(msg), flush=True)
-read("initialize"); send(id=1, result={{}})
-read("initialized")
+{CODEX_HANDSHAKE}
 read("thread/start"); send(id=2, result={{"thread": {{"id": {sid!r}}}}})
 read("turn/start"); send(id=3, result={{"turn": {{"id": "t"}}}})
 child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],

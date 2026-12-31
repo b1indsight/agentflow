@@ -13,7 +13,7 @@ from app.communication.session import Session
 from app.contracts import conversation
 from app.contracts.protocol import messages
 from app.contracts.protocol.common import result_header
-from app.contracts.protocol.execution import ExecuteResult, ExecutionStopped
+from app.contracts.protocol.execution import ExecuteResult
 from app.contracts.protocol.queries import ConversationQuery, ConversationResult
 from app.controler.workers.conversation import (
     ConversationBroker,
@@ -34,7 +34,7 @@ from tests.test_conversation_history import (
     rollout,
 )
 from tests.wire import worker_message
-from tests.workspace_fixtures import register_worker
+from tests.workspace_fixtures import confirm_stop, register_worker
 
 
 @pytest.fixture
@@ -349,9 +349,7 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
     service = ControlService(database=store.database)
     service.cancel(flow)
     stop, = store.stops.pending_for_worker("worker-a")
-    assert store.stops.confirm("worker-a", ExecutionStopped(
-        **stop.fence().model_dump(), execution_nonce="first-execution",
-    ), "epoch")
+    assert confirm_stop(store, "worker-a", stop, "epoch", nonce="first-execution")
     reopened = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
     register_worker(store, "worker-b", repo=flow.repo, epoch="next")
     assert JobSchedulingService(store.database).assign_job("worker-b", "new-assignment", "next")

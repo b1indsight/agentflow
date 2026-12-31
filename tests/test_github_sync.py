@@ -145,7 +145,7 @@ def test_hint_during_pagination_forces_one_complete_pass(store, review_flow):
     assert continuation.cursor == "next"
     checks.feedback_finish(continuation, None, 300)
     followup = checks.feedback_get(review_flow.id, "reviews")
-    assert followup.cursor is None and followup.next_at <= store.now()
+    assert followup.cursor is None and followup.next_at <= store.database.now()
     checks.feedback_finish(followup, None, 300)
     assert not checks.feedback_get(review_flow.id, "reviews").pending
 

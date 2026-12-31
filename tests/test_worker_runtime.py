@@ -4,6 +4,7 @@ import os
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -12,13 +13,11 @@ from app.contracts.protocol import tools
 from app.contracts.protocol.common import (
     ExecutionIdentity,
     StopArguments,
-    call_header,
     result_header,
 )
 from app.contracts.protocol.execution import (
     AskTask,
     AssignmentArguments,
-    ExecuteRequest,
     ExecuteResult,
     Failed,
     execution_call_id,
@@ -34,6 +33,7 @@ from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.permissions import FULL_ACCESS
 from app.worker.runtime import WorkerRootLock, WorkerRuntime
+from app.worker.sandbox import UnrestrictedPlatform
 from app.worker.state.database import KeyValue
 from app.worker.workspace.credentials import environment_scope
 from app.worker.workspace.vcs_cmd import run_vcs
@@ -150,7 +150,13 @@ async def test_runtime_shares_configured_agent_for_coding_and_history(
     assert isinstance(agent, expected)
     assert agent.timeout == timeout
     assert agent.trusted_host is trusted_host
-    assert agent.permissions is FULL_ACCESS
+    if trusted_host:
+        prepare = Mock(wraps=UnrestrictedPlatform().prepare)
+        monkeypatch.setattr(UnrestrictedPlatform, "prepare", prepare)
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", AsyncMock(side_effect=OSError))
+        await agent.start("task", tmp_path)
+        prepare.assert_called_once()
+        assert prepare.call_args.kwargs["permissions"] is FULL_ACCESS
     assert agent.max_output_bytes == 8 * 1024 * 1024
 
     session_id = ("T-" if backend == "amp" else "") + "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
@@ -279,6 +285,15 @@ def isolated_worker_environment(monkeypatch):
             monkeypatch.delenv(key)
 
 
+def inference_runtime(root, allowed, *, execute=True):
+    runtime = WorkerRuntime(worker_settings(
+        root, worker_id="worker", worker_token="secret", execute=execute,
+        serve_ws_url="wss://control.example/connect", allowed_coding_agents=allowed,
+    ))
+    runtime.initialize()
+    return runtime
+
+
 @pytest.mark.parametrize("backend,expected,model_id", [
     ("codex", CodexAgent, "gpt-6-fast"),
     ("amp", AmpCodingAgent, "openai/gpt-6-fast"),
@@ -289,11 +304,7 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
 ):
     # Inference and coding can overlap: inference must never reconfigure their shared agent.
     allowed = tuple(name for name in ("codex", "amp", "agy") if name >= backend)
-    runtime = WorkerRuntime(worker_settings(
-        tmp_path, worker_id="worker", worker_token="secret",
-        serve_ws_url="wss://control.example/connect", allowed_coding_agents=allowed,
-    ))
-    runtime.initialize()
+    runtime = inference_runtime(tmp_path, allowed)
     agent = runtime._agents[backend]
     original_fields = vars(agent).copy()
     assert runtime._create_execution(3).executor.code_agent is agent
@@ -327,33 +338,27 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
             task = StandaloneAskInput(request_id=execution_call_id(job_id, "token"),
                                  messages=[AskMessage(**m) for m in messages], output_schema={"type": "string"},
                                  max_output_bytes=64, timeout_seconds=5)
-            call = ExecuteRequest(
-                **call_header(task.request_id), method="worker.execute",
-                arguments=AssignmentArguments(
-                    job_id=job_id, assignment_token="token", task=AskTask(input=task), model=model, effort=effort,
-                ),
+            arguments = AssignmentArguments(
+                job_id=job_id, assignment_token="token", task=AskTask(input=task), model=model, effort=effort,
             )
-            await conn.incoming.put(server_message(call).model_dump_json())
+            await conn.incoming.put(assignment_message(arguments).model_dump_json())
             if job_id == 1:
                 async with asyncio.timeout(2):
                     while not calls:
                         await asyncio.sleep(.01)
-                await conn.incoming.put(server_message(call).model_dump_json())
+                await conn.incoming.put(assignment_message(arguments).model_dump_json())
                 # A distinct claim is refused while the first is still running.
                 busy_id = execution_call_id(99, "other")
-                other = ExecuteRequest(
-                    **call_header(busy_id), method="worker.execute",
-                    arguments=AssignmentArguments(
-                        job_id=99, assignment_token="other",
-                        task=AskTask(input=task.model_copy(update={"request_id": busy_id})),
-                    ),
+                other = AssignmentArguments(
+                    job_id=99, assignment_token="other",
+                    task=AskTask(input=task.model_copy(update={"request_id": busy_id})),
                 )
-                await conn.incoming.put(server_message(other).model_dump_json())
+                await conn.incoming.put(assignment_message(other).model_dump_json())
                 _, busy = await _next_payload(conn, ExecuteResult)
                 assert busy.reply_to == busy_id and busy.error.code == "busy"
                 release.set()
             _, reply = await _next_payload(conn, ExecuteResult)
-            assert reply.reply_to == call.message_id and reply.assignment_token == "token"
+            assert reply.reply_to == task.request_id and reply.assignment_token == "token"
             assert reply.result.kind == "ask"
             output = reply.result.output
             assert output.adapter_version == f"{backend}/v1"
@@ -368,11 +373,7 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
 async def test_runtime_inference_routes_requested_backend_and_rejects_unauthorized(
     tmp_path, monkeypatch, execute, isolated_worker_environment,
 ):
-    runtime = WorkerRuntime(worker_settings(
-        tmp_path, worker_id="worker", worker_token="secret", execute=execute,
-        serve_ws_url="wss://control.example/connect", allowed_coding_agents=("agy", "codex"),
-    ))
-    runtime.initialize()
+    runtime = inference_runtime(tmp_path, ("agy", "codex"), execute=execute)
     seen: list[tuple[str, str | None, str | None]] = []
 
     async def start(self, prompt, cwd, *, output_schema=None, context=None, model=None,
@@ -391,13 +392,11 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
         await conn.incoming.put(registered().model_dump_json())
         task = StandaloneAskInput(request_id=execution_call_id(2, "token-2"),
                              messages=[AskMessage(role="user", content="Name this task")])
-        call = ExecuteRequest(
-            **call_header(task.request_id), method="worker.execute",
-            arguments=AssignmentArguments(
-                job_id=2, assignment_token="token-2", task=AskTask(input=task, coding_agent="codex"), model="gpt-6-luna", effort="low",
-            ),
+        arguments = AssignmentArguments(
+            job_id=2, assignment_token="token-2", task=AskTask(input=task, coding_agent="codex"),
+            model="gpt-6-luna", effort="low",
         )
-        await conn.incoming.put(server_message(call).model_dump_json())
+        await conn.incoming.put(assignment_message(arguments).model_dump_json())
         _, reply = await _next_payload(conn, ExecuteResult)
         assert reply.result is not None
         output = reply.result.output
@@ -406,13 +405,10 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
 
         unauthorized_task = StandaloneAskInput(request_id=execution_call_id(3, "token-3"),
                                           messages=[AskMessage(role="user", content="Denied")])
-        denied = ExecuteRequest(
-            **call_header(unauthorized_task.request_id), method="worker.execute",
-            arguments=AssignmentArguments(
-                job_id=3, assignment_token="token-3", task=AskTask(input=unauthorized_task, coding_agent="amp"),
-            ),
+        denied = AssignmentArguments(
+            job_id=3, assignment_token="token-3", task=AskTask(input=unauthorized_task, coding_agent="amp"),
         )
-        await conn.incoming.put(server_message(denied).model_dump_json())
+        await conn.incoming.put(assignment_message(denied).model_dump_json())
         _, result = await _next_payload(conn, ExecuteResult)
         assert result.error is not None and result.error.code == "configuration"
         assert seen == [("codex", "gpt-6-luna", "low")]
@@ -622,22 +618,22 @@ def test_legacy_codex_app_server_config_and_record_normalize_to_codex(tmp_path, 
     assert record.coding_agent == "codex"
 
 
-async def test_serve_connection_enforces_root_lock_and_environment_checks(tmp_path, monkeypatch):
+async def test_run_enforces_root_lock_and_environment_checks(tmp_path, monkeypatch):
     # Direct connection entry must not bypass root-lock ownership or control-secret isolation.
-    from app.worker.errors import WorkerStartupError
     from app.worker.transport.client import WebSocketTransport
 
     runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="worker"))
-    with pytest.raises(WorkerStartupError, match="worker root lock must be held"):
-        await runtime._serve_connection(WebSocketTransport(ScriptedConnection()))
-
-    runtime.root_lock.acquire()
+    other = WorkerRootLock(tmp_path, "worker")
+    other.acquire()
     try:
-        monkeypatch.setenv("GH_TOKEN", "leaked-control-secret")
-        with pytest.raises(RuntimeError, match="control-plane secrets"):
-            await runtime._serve_connection(WebSocketTransport(ScriptedConnection()))
+        with pytest.raises(RuntimeError, match="already in use"):
+            await runtime.run(WebSocketTransport(ScriptedConnection()))
     finally:
-        runtime.root_lock.release()
+        other.release()
+
+    monkeypatch.setenv("GH_TOKEN", "leaked-control-secret")
+    with pytest.raises(RuntimeError, match="control-plane secrets"):
+        await runtime.run(WebSocketTransport(ScriptedConnection()))
 
 
 async def test_shield_join_handles_prior_pending_and_inflight_cancellations():

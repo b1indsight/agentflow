@@ -3,6 +3,7 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from threading import Barrier
 from uuid import uuid4
 
@@ -24,7 +25,7 @@ from app.persistence.console import ConsoleStore
 from app.persistence.database import Database
 from app.persistence.store import Store
 from tests.database_fixtures import reset_schema, reset_sql, temporary_schema
-from tests.flow_fixtures import apply_flow_event, enqueue_job, sql_exec, sql_one
+from tests.flow_fixtures import apply_flow_event, commit_result, enqueue_job, sql_exec, sql_one
 from tests.workspace_fixtures import register_worker, report_settled
 
 
@@ -35,7 +36,7 @@ def test_startup_leaves_pre185_receipts_for_manual_upgrade(postgresql_url):
         sql_exec(store, "CREATE TABLE webhook_inbox AS SELECT 'pending'::text AS state")
         with pytest.raises(ValueError, match="offline"):
             store.init_db()
-        with store.connection() as connection:
+        with store.database.connection() as connection:
             assert connection.execute("SELECT state FROM webhook_inbox").fetchall() == [{"state": "pending"}]
             assert connection.execute("SELECT to_regclass('events') AS name").fetchone() == {"name": None}
 
@@ -99,7 +100,7 @@ def test_activity_indexes_on_bootstrap_and_upgrade(store):
         "INSERT INTO console_activity(flow_id,attempt_id,version,key,source,kind,occurred_at,updated_at,"
         "author,title,body,digest) VALUES (%s,%s,%s,%s,'flow',%s,now(),now(),'','','','')"
     )
-    with store.connection() as connection, connection.transaction(force_rollback=True):
+    with store.database.connection() as connection, connection.transaction(force_rollback=True):
         for i, kind in enumerate(("attempt_started", "archive", "merge", "archive_correction")):
             connection.execute(insert, (flow.id, flow.required_attempt_id, -1 - i, kind, kind))
             with pytest.raises(UniqueViolation) as error, connection.transaction():
@@ -158,7 +159,7 @@ def test_startup_preserves_legacy_binding_identity(store, service):
     job = enqueue_job(store, flow.id, JobKind.CODING, snapshot)
     service.cancel(flow)
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         connection.execute("ALTER TABLE flow_executions ALTER COLUMN repo_identity SET NOT NULL")
         connection.execute(
             "INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,released_at,repo_identity)"
@@ -177,7 +178,7 @@ def test_startup_preserves_legacy_binding_identity(store, service):
     other = store.flows.create_flow(flow.repo, 19, installation_id=42)
     initial = enqueue_job(store, other.id, JobKind.INITIAL)
     assert JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch").id == initial.id
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         assert connection.execute(
             "SELECT repo_identity FROM flow_executions WHERE flow_id=%s", (other.id,),
         ).fetchone() == {"repo_identity": ""}
@@ -189,8 +190,7 @@ def test_startup_preserves_legacy_binding_identity(store, service):
 @pytest.mark.isolated_schema
 def test_upgrade_preserves_attempts_without_model_overrides(store, service):
     flow = service.create_flow("owner/repo", 7, 42, coding_agent="amp")
-    with store.connection() as conn:
-        conn.execute("ALTER TABLE attempts DROP COLUMN coding_model")
+    sql_exec(store, "ALTER TABLE attempts DROP COLUMN coding_model")
     store.init_db()
     attempt = store.attempts.get_current_attempt(flow)
     assert (attempt.coding_agent, attempt.coding_model) == ("amp", None)
@@ -199,7 +199,7 @@ def test_upgrade_preserves_attempts_without_model_overrides(store, service):
 @pytest.mark.isolated_schema
 def test_upgrade_fills_missing_flow_base(store, service):
     flow = service.create_flow("owner/repo", 7, 42)
-    with store.connection() as conn:
+    with store.database.connection() as conn:
         conn.execute("ALTER TABLE flows ALTER COLUMN base_branch DROP NOT NULL, ALTER COLUMN base_branch DROP DEFAULT")
         conn.execute("UPDATE flows SET base_branch=NULL WHERE id=%s", (flow.id,))
 
@@ -213,7 +213,7 @@ def test_startup_adds_missing_columns_to_existing_v3_settings(store):
     from app.persistence.workers import SettingsStore
 
     # An older installation already has live model settings and a revision used by open tabs.
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         connection.execute("ALTER TABLE runtime_settings DROP COLUMN skill_repository, DROP COLUMN agy_model,"
                            " DROP COLUMN agy_effort, DROP COLUMN models")
         connection.execute("UPDATE runtime_settings SET codex_model='existing', revision=7 WHERE id=1")
@@ -246,7 +246,7 @@ def test_startup_adds_missing_columns_to_existing_v3_settings(store):
 @pytest.mark.isolated_schema
 def test_startup_repairs_waiting_actions_on_existing_v3(store):
     # An older view keeps publishing unknown after the worker starts supporting pauses.
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         definition = connection.execute("SELECT pg_get_viewdef('console_facts'::regclass) AS sql").fetchone()["sql"]
         connection.execute("CREATE OR REPLACE VIEW console_facts AS " + definition.replace("'awaiting_input'", "'unknown'"))
     flow = store.flows.create_flow("owner/paused", 1, None)
@@ -268,11 +268,28 @@ def test_current_schema_restarts_in_a_read_only_transaction(store):
 
 
 @pytest.mark.isolated_schema
+def test_upgrade_refreshes_legacy_job_error_codes_without_activity(store):
+    flow = store.flows.create_flow("owner/repo", 1, None)
+    job = enqueue_job(store, flow.id, JobKind.INITIAL)
+    with store.database.connection() as conn:
+        old = conn.execute("SELECT pg_get_viewdef('console_facts'::regclass) AS definition").fetchone()["definition"]
+        conn.execute("CREATE OR REPLACE VIEW console_facts AS " + old.replace("verification_error", "execution_error"))
+        conn.execute("UPDATE jobs SET verify_last_error='private' WHERE id=%s", (job.id,))
+    query = "SELECT facts->>'error_code' AS code,activity_version FROM console_flows WHERE flow_id=%s"
+    before = sql_one(store, query, (flow.id,))
+    assert before["code"] == "execution_error"
+    store.init_db()
+    assert sql_one(store, query, (flow.id,)) == {
+        "code": "verification_error", "activity_version": before["activity_version"],
+    }
+
+
+@pytest.mark.isolated_schema
 def test_v3_upgrade_backfills_diagnostics_without_creating_activity(store):
     flow = store.flows.create_flow("owner/repo", 1, None)
     job = enqueue_job(store, flow.id, JobKind.INITIAL)
     # Reproduce the old view's column signature and stored card, including its real job.
-    with store.connection() as conn:
+    with store.database.connection() as conn:
         old_columns = conn.execute(
             "SELECT string_agg(quote_ident(attname),',' ORDER BY attnum) AS names FROM pg_attribute"
             " WHERE attrelid='console_facts'::regclass AND attnum BETWEEN 1 AND"
@@ -290,7 +307,7 @@ def test_v3_upgrade_backfills_diagnostics_without_creating_activity(store):
     store.init_db()
     detail = ConsoleStore(store.database).detail(flow.id)
     assert f"任务 #{job.id}" in detail.reason and detail.state_version == before["state_version"] + 1
-    with store.connection() as conn:
+    with store.database.connection() as conn:
         after = conn.execute("SELECT activity_version FROM console_flows").fetchone()
         assert after["activity_version"] == before["activity_version"]
     with store.database.transaction() as tx:
@@ -301,7 +318,7 @@ def test_v3_upgrade_backfills_diagnostics_without_creating_activity(store):
 
 @pytest.mark.isolated_schema
 def test_unknown_version_rejected_even_when_all_tables_are_current(store):
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         connection.execute("DROP TABLE flowtool_schema_version; CREATE TABLE flowtool_schema_version(version integer);")
         connection.execute("INSERT INTO flowtool_schema_version VALUES(4)")
     with pytest.raises(ValueError, match="offline"):
@@ -412,12 +429,12 @@ def test_superseded_job_cannot_be_reowned_or_enqueue_work_for_new_attempt(store,
         store.jobs.using(context.database).enqueue_job(
             context.flow, JobKind.CODING, source_job_id=original.id, source_key="delayed",
         )
-    with pytest.raises(CheckViolation, match="immutable"), store.connection() as connection:
+    with pytest.raises(CheckViolation, match="immutable"), store.database.connection() as connection:
         connection.execute("UPDATE jobs SET attempt_id=%s WHERE id=%s", (new.current_attempt_id, original.id))
     other = store.flows.create_flow("owner/other", 4, 42)
-    with pytest.raises(ForeignKeyViolation), store.connection() as connection:
+    with pytest.raises(ForeignKeyViolation), store.database.connection() as connection:
         connection.execute("UPDATE flows SET current_attempt_id=%s WHERE id=%s", (other.current_attempt_id, new.id))
-    with pytest.raises(CheckViolation, match="selected Attempt"), store.connection() as connection:
+    with pytest.raises(CheckViolation, match="selected Attempt"), store.database.connection() as connection:
         connection.execute("UPDATE flows SET current_attempt_id=NULL WHERE id=%s", (new.id,))
     assert [j.attempt_id for j in store.jobs.list_jobs(old.id)] == [old.current_attempt_id] + [new.current_attempt_id]
 
@@ -513,25 +530,21 @@ def test_flow_binding_delivery_and_tool_ledger_round_trip(store: Store) -> None:
     store.attempts.update_delivery(delivery)
     assert store.attempts.get_delivery(flow.id).state is DeliveryState.NONE  # type: ignore[union-attr]
 
-    call, created = store.tool_calls.reserve(
-        call_id="call-a",
-        flow_id=flow.id,
-        attempt_id=attempt.id,
-        job_id=job.id,
-        name="flow.open_pr",
-        arguments={"title": "Fix", "body": "Done"},
-    )
+    def reserve():
+        return store.tool_calls.reserve(
+            call_id="call-a",
+            flow_id=flow.id,
+            attempt_id=attempt.id,
+            job_id=job.id,
+            name="flow.open_pr",
+            arguments={"title": "Fix", "body": "Done"},
+        )
+
+    call, created = reserve()
     assert created is True
     assert call.response is None
     store.tool_calls.complete("call-a", OpenedDelivery(pr_number=7, url="https://github.com/owner/repo/pull/17", head_sha="abc", delivery_version=1))
-    replay, created = store.tool_calls.reserve(
-        call_id="call-a",
-        flow_id=flow.id,
-        attempt_id=attempt.id,
-        job_id=job.id,
-        name="flow.open_pr",
-        arguments={"title": "Fix", "body": "Done"},
-    )
+    replay, created = reserve()
     assert created is False
     assert replay.response == OpenedDelivery(pr_number=7, url="https://github.com/owner/repo/pull/17", head_sha="abc", delivery_version=1)
 
@@ -591,17 +604,12 @@ def test_result_inbox_deduplicates_and_rejects_conflicting_payloads(store: Store
         result=execution_rpc.WorkspaceInitResult(),
     )
 
+    record = partial(store.assignments.record_assignment_result, job.id, "worker-1", "token-1")
     # A coding receipt cannot complete the workspace job or enqueue its successor.
     wrong = terminal.model_copy(update={"result": execution_rpc.InitialTaskResult(last_message="", exit_code=0)})
-    assert store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-1", wrong) == "rejected"
-    assert (
-        store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-1", terminal)
-        == "pending"
-    )
-    assert (
-        store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-1", terminal)
-        == "pending"
-    )
+    assert record("epoch-1", wrong) == "rejected"
+    assert record("epoch-1", terminal) == "pending"
+    assert record("epoch-1", terminal) == "pending"
     persisted = store.jobs.get_job(job.id)
     assert persisted is not None
     assert persisted.result_payload == ResultInbox(source="worker", terminal=terminal).model_dump(
@@ -609,35 +617,14 @@ def test_result_inbox_deduplicates_and_rejects_conflicting_payloads(store: Store
     )
     assert persisted.result_digest == execution_rpc.terminal_digest(terminal)
     conflict = execution_rpc.Failed(job_id=job.id, assignment_token="token-1", error="different outcome")
-    assert (
-        store.assignments.record_assignment_result(
-            job.id,
-            "worker-1",
-            "token-1",
-            "epoch-1",
-            conflict,
-        )
-        == "conflict"
-    )
+    assert record("epoch-1", conflict) == "conflict"
     with pytest.raises(ValueError, match="assignment"):
-        store.assignments.record_assignment_result(
-            job.id,
-            "worker-1",
-            "token-1",
-            "epoch-1",
-            terminal.model_copy(update={"job_id": job.id + 1}),
-        )
+        record("epoch-1", terminal.model_copy(update={"job_id": job.id + 1}))
     assert [pending.id for pending in store.jobs.list_unapplied_results()] == [job.id]
-    assert store.jobs.complete_persisted_result(job.id, JobState.DONE)
+    assert commit_result(store, job.id, JobState.DONE)
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch-2")
-    assert (
-        store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-1", terminal)
-        == "rejected"
-    )
-    assert (
-        store.assignments.record_assignment_result(job.id, "worker-1", "token-1", "epoch-2", terminal)
-        == "applied"
-    )
+    assert record("epoch-1", terminal) == "rejected"
+    assert record("epoch-2", terminal) == "applied"
 
 
 def test_startup_preserves_assignments_for_lease_recovery(store: Store, service) -> None:
@@ -943,8 +930,8 @@ def test_control_inbox_validates_ownership_and_keeps_only_business_data(store, t
         job_id=job.id, assignment_token=token or "control", error="preparation failed"
     )
     with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
-        locked = tx.lock_job(job.id)
+        tx.database.lock_workflow(flow.id)
+        locked = tx.database.lock_job(job.id)
         assert locked is not None
         with pytest.raises(ValueError, match="assignment"):
             tx.jobs.record_control_result(
@@ -996,7 +983,7 @@ def test_lifecycle_source_filter_requires_known_versions_and_preserves_nulls(
     sql_exec(store, 
         "UPDATE jobs SET state='running',started_at=%s,result_payload=%s WHERE id=%s",
         (
-            store.now() if started else None,
+            store.database.now() if started else None,
             Jsonb(payload) if payload is not None else None,
             job.id,
         ),
@@ -1060,7 +1047,7 @@ def test_stop_confirmation_replays_real_receipt_without_rewriting_known_digest(
     assert not store.stops.confirm("worker", receipt, "epoch-1")
     assert store.stops.receipt_request("worker", intent.request_id).receipt_digest == expected
     assert store.flows.get_flow_execution(flow.id).released_at is None
-    assert store.jobs.complete_persisted_result(job.id, JobState.FAILED)
+    assert commit_result(store, job.id, JobState.FAILED)
     register_worker(store, "worker", repo=flow.repo, epoch="epoch-2")
     assert not store.stops.confirm("worker", receipt, "epoch-1")
     assert store.stops.confirm("worker", receipt, "epoch-2")

@@ -129,12 +129,6 @@ class ReconcileStore(Repository):
             model=ReconcileState if sources == PR_SOURCE else FeedbackCheck,
         )
 
-    def feedback_seed(self, limit: int) -> None:
-        self.discover(DISCUSSIONS + CI, limit)
-
-    def feedback_due(self, limit: int, sources: tuple[ReconcileSource, ...] = DISCUSSIONS + CI) -> list[FeedbackCheck]:
-        return [c for c in self.upcoming(sources, limit, []) if isinstance(c, FeedbackCheck) and c.next_at <= self._db.now()]
-
     def feedback_get(self, flow_id: int, source: ReconcileSource) -> FeedbackCheck | None:
         return self._db.one(_CHECK_BY_SOURCE, (flow_id, source), model=FeedbackCheck)
 
@@ -178,12 +172,6 @@ class ReconcileStore(Repository):
             " AND lower(f.repo)=lower(%s) AND a.delivery_head_sha=%s ORDER BY f.id" + _HINT,
             (self._db.now(), repo, sha),
         ))
-
-    def seed(self, limit: int) -> int:
-        return self.discover(PR_SOURCE, limit)
-
-    def due(self, limit: int) -> list[ReconcileState]:
-        return [c for c in self.upcoming(PR_SOURCE, limit, []) if c.next_at <= self._db.now()]
 
     def get(self, flow_id: int) -> ReconcileState | None:
         return self._db.one(_CHECK_BY_SOURCE, (flow_id, PR_SOURCE), model=ReconcileState)

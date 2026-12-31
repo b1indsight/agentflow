@@ -15,7 +15,7 @@ from app.github.console import Observation
 from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.store import Store
-from tests.flow_fixtures import sql_all, sql_exec
+from tests.flow_fixtures import bind_open_pr, sql_all, sql_exec
 from tests.webhook_fixtures import DeliveryFixture
 from tests.workspace_fixtures import register_worker
 
@@ -38,9 +38,7 @@ def store(postgresql_url):
 def archived(store):
     service = ControlService(database=store.database)
     flow = service.create_flow("owner/repo", 7, 42)
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
-    delivery.pr_number, delivery.state = MERGE.number, DeliveryState.OPEN
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, flow, flow.initial_branch, MERGE.number)
     service.cancel(flow)
     return store.flows.get_flow(flow.id)
 
@@ -227,7 +225,7 @@ def test_resume_and_automatic_correction_share_the_workflow_fence(store, archive
     with store.transaction() as tx:
         before(tx.database)
         with pytest.raises(LockNotAvailable), store.transaction() as other:
-            with other.connection() as connection:
+            with other.database.connection() as connection:
                 connection.execute("SET LOCAL lock_timeout='50ms'")
             after(other.database)
     after(store.database)
@@ -297,11 +295,11 @@ def test_workflow_evidence_cannot_be_overwritten_or_forged_by_observation(store,
     original = activity.archived(archived.id, archived.required_attempt_id)
     with pytest.raises(ValueError, match="internal activity writer"):
         activity.append(archived.id, original)
-    with pytest.raises(CheckViolation, match="immutable"), store.connection() as connection:
+    with pytest.raises(CheckViolation, match="immutable"), store.database.connection() as connection:
         connection.execute(
             "DELETE FROM console_activity WHERE flow_id=%s AND kind='archive'", (archived.id,)
         )
-    with pytest.raises(CheckViolation, match="immutable"), store.connection() as connection:
+    with pytest.raises(CheckViolation, match="immutable"), store.database.connection() as connection:
         connection.execute(
             "UPDATE console_activity SET metadata='{}' WHERE flow_id=%s AND kind='created'",
             (archived.id,),

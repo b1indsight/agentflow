@@ -57,9 +57,11 @@ from app.persistence.database import ControllerListener
 from app.telemetry.metrics import Metrics
 from tests.access import AccessIssuer
 from tests.flow_fixtures import (
+    EVENT_FOR_STATE,
     PNG_IMAGE,
     activity_record,
     apply_flow_event,
+    bind_open_pr,
     enqueue_job,
     later,
     publish_activity,
@@ -166,7 +168,7 @@ def test_settings_are_owner_only_durable_and_reject_stale_tabs(client, headers, 
     }
     assert client.get("/api/settings", headers=headers).json() == saved
     # Schema initialization / a second server must retain the saved values.
-    with closing(Database(store.database_url)) as other:
+    with closing(Database(store.database.database_url)) as other:
         other.init_db()
         assert SettingsStore(other).get().model_dump() == saved
     effort_only = client.put("/api/settings", json={
@@ -370,7 +372,7 @@ def test_last_global_slot_across_creation_paths(
 
     parent, subject, _, request, _ = prepared_initial
     console_runtime.github = RecordingGitHub()
-    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database_url)
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database.database_url)
     monkeypatch.setattr(cli.github, "GitHubApp", lambda settings: RecordingGitHub())
     archived = store.flows.create_flow("another/repo", 1, 99)
     service.cancel(archived)
@@ -744,7 +746,7 @@ async def test_flow_stream_notifies_committed_projection_changes(streaming_conso
         await expect_detail(flow.id)
 
         # Neither an aborted title change nor an idempotent update has anything to publish.
-        with pytest.raises(RuntimeError, match="rollback"), store.connection() as conn:
+        with pytest.raises(RuntimeError, match="rollback"), store.database.connection() as conn:
             conn.execute("UPDATE flows SET title='Discarded' WHERE id=%s", (flow.id,))
             raise RuntimeError("rollback")
         sql_exec(store, "UPDATE flows SET title=title WHERE id=%s", (flow.id,))
@@ -776,7 +778,7 @@ async def test_flow_stream_isolates_schemas_and_resyncs_after_listener_loss(stre
         assert "event: ready" in await anext(stream)
         # A recovery schema in the same database uses the very same publication trigger.
         other = sql.Identifier("other_" + uuid4().hex)
-        with store.connection() as conn:
+        with store.database.connection() as conn:
             conn.execute(sql.SQL("CREATE SCHEMA {}").format(other))
             conn.execute(sql.SQL("SET LOCAL search_path TO {}").format(other))
             conn.execute("CREATE TABLE console_flows(flow_id bigint, state_version bigint)")
@@ -787,7 +789,7 @@ async def test_flow_stream_isolates_schemas_and_resyncs_after_listener_loss(stre
         flow = store.flows.create_flow("owner/repo", 8, None)
         first = await _next_event(stream, "flow.detail.v1")
         assert json.loads(first.split("data: ")[1])["flow_id"] == flow.id
-        with store.connection() as conn:
+        with store.database.connection() as conn:
             terminated = conn.execute(
                 """SELECT pg_terminate_backend(pid) AS ok FROM pg_stat_activity
                    WHERE datname=current_database() AND query='LISTEN "console_flow_' || md5(current_schema()) || '"'"""
@@ -798,6 +800,27 @@ async def test_flow_stream_isolates_schemas_and_resyncs_after_listener_loss(stre
         service.cancel(flow)
         resumed = await _next_event(stream, "flow.detail.v1")
         assert json.loads(resumed.split("data: ")[1]) == {"flow_id": flow.id, "payload": {}}
+
+
+def test_job_errors_expose_only_the_most_specific_stage(headers, issue_flow, client, store):
+    job = enqueue_job(store, issue_flow.id, JobKind.INITIAL)
+    private = "private-exception /private/repo token=private-token"
+    for prepare, verify, general, expected in (
+        (None, None, None, None),
+        (None, None, private, "execution_error"),
+        (private, None, private, "preparation_error"),
+        (None, private, private, "verification_error"),
+        (private, private, private, "verification_error"),
+    ):
+        sql_exec(store, "UPDATE jobs SET prepare_last_error=%s,verify_last_error=%s,last_error=%s WHERE id=%s",
+                 (prepare, verify, general, job.id))
+        response = client.get(f"/api/flows/{issue_flow.id}/jobs", headers=headers)
+        assert response.status_code == 200 and "private" not in response.text
+        record = next(item for item in response.json()["items"] if item["id"] == job.id)
+        assert record["error_code"] == expected
+        facts = sql_one(store, "SELECT facts FROM console_flows WHERE flow_id=%s", (issue_flow.id,))["facts"]
+        assert facts["job_id"] == job.id and facts["error_code"] == expected
+        assert "private" not in str(facts)
 
 
 def test_console_and_every_public_read_require_owner_before_io(console_runtime, headers, issue_flow, client, store):
@@ -864,21 +887,17 @@ def test_console_and_every_public_read_require_owner_before_io(console_runtime, 
 
 
 @pytest.fixture
-def flow_ready_for_agent_task(store):
-    flow = store.flows.create_flow("owner/repo", 7, 42)
-    attempt = store.attempts.get_current_attempt(flow)
+def flow_ready_for_agent_task(store, issue_flow):
+    attempt = store.attempts.get_current_attempt(issue_flow)
     assert attempt is not None
     store.attempts.update_attempt(attempt)
-    register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
-    initial = enqueue_job(store, flow.id, JobKind.INITIAL)
+    register_worker(store, "worker-1", repo=issue_flow.repo, epoch="epoch")
+    initial = enqueue_job(store, issue_flow.id, JobKind.INITIAL)
     assert JobSchedulingService(store.database).assign_job("worker-1", "token", "epoch") is not None
     assert store.assignments.finish_assignment(initial.id, "worker-1", "token", JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
-    delivery.pr_number, delivery.state = 17, DeliveryState.OPEN
-    delivery.head_sha, delivery.base_branch = "abc123", "main"
-    store.attempts.update_delivery(delivery)
-    return apply_flow_event(store, flow, FlowEvent.DELIVERY_APPLIED)
+    bind_open_pr(store, issue_flow, "flow/7", 17, head="abc123", base="main")
+    return apply_flow_event(store, issue_flow, FlowEvent.DELIVERY_APPLIED)
 
 
 @pytest.mark.parametrize("images,questions", [([], []), ([PNG_IMAGE], ["Which shortcut?"])])
@@ -958,7 +977,7 @@ async def test_append_agent_task_delivers_to_existing_pr_and_records_input_once(
 @pytest.mark.ledger_unverified
 def test_append_agent_task_accepts_without_starting_unsafe_work(console_runtime, headers, client, store, flow_ready_for_agent_task, scenario):
     flow = flow_ready_for_agent_task
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         if scenario in ("archived", "finalizing"):
             connection.execute(
                 "UPDATE flows SET state=%s,archive_reason='abandoned',"
@@ -1020,8 +1039,7 @@ async def test_early_messages_own_distinct_jobs_before_first_session(store, serv
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
     from tests.test_coordinator import claim_coding
 
-    github = RecordingGitHub()
-    github.refs = {}
+    github = RecordingGitHub(refs={})
     subject = coordinator(store, github)
     job = await claim_coding(store, subject, worker="worker-1")
     first = subject.load_coding_task(job)
@@ -1101,7 +1119,7 @@ def test_append_agent_task_preserves_due_feedback(headers, client, store, flow_r
     waiting = store.reviews.claim_due()[0]
     store.reviews.relayed(waiting)
     store.reviews.complete(waiting.id, BatchState.WAITING, [])
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         connection.execute("UPDATE review_buffers SET due_at=now() WHERE flow_id=%s", (flow.id,))
         before = connection.execute("SELECT due_at FROM review_buffers WHERE flow_id=%s", (flow.id,)).fetchone()
     response = client.post(f"/api/flows/{flow.id}/agent-tasks", headers=headers,
@@ -1335,9 +1353,7 @@ def test_archive_refuses_empty_success_or_unmerged_pr_without_changes(headers, i
     console = ConsoleStore(store.database)
     for summary in ("", "   ", "PR has not merged"):
         if summary.strip():
-            delivery = store.attempts.bind_delivery(issue_flow.required_attempt_id, "flow/7")
-            delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-            store.attempts.update_delivery(delivery)
+            bind_open_pr(store, issue_flow, "flow/7", 17)
         before = console.detail(issue_flow.id)
         response = client.post(
             f"/api/flows/{issue_flow.id}/archive",
@@ -1524,12 +1540,7 @@ def test_detail_explains_execution_facts_without_exposing_internal_errors(
             )
             issue_flow.archive_summary = "Requested round completion"
         if state is not FlowState.QUEUED:
-            store.flows.using(context.database).transition(issue_flow, {
-                FlowState.RUNNING: FlowEvent.JOB_CLAIMED,
-                FlowState.REVIEW: FlowEvent.DELIVERY_APPLIED,
-                FlowState.BLOCKED: FlowEvent.RESULT_FAILED,
-                FlowState.FINALIZING: FlowEvent.FINALIZATION_REQUESTED,
-            }[state])
+            store.flows.using(context.database).transition(issue_flow, EVENT_FOR_STATE[state])
     response = client.get(f"/api/flows/{issue_flow.id}", headers=headers)
     assert response.status_code == 200
     body = response.json()
@@ -1564,12 +1575,7 @@ def test_explicit_refresh_retries_stopped_sources_in_every_lifecycle(client, iss
             issue_flow = context.flow
             if state is FlowState.FINALIZING:
                 issue_flow.archive_reason = ArchiveReason.ABANDONED
-            store.flows.using(context.database).transition(issue_flow, {
-                FlowState.RUNNING: FlowEvent.JOB_CLAIMED,
-                FlowState.REVIEW: FlowEvent.DELIVERY_APPLIED,
-                FlowState.BLOCKED: FlowEvent.RESULT_FAILED,
-                FlowState.FINALIZING: FlowEvent.FINALIZATION_REQUESTED,
-            }[state])
+            store.flows.using(context.database).transition(issue_flow, EVENT_FOR_STATE[state])
     sync = ConsoleSyncStore(store._db)
 
     def stopped_sources():
@@ -1768,7 +1774,7 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     sync = ConsoleSynchronizer(Mock(), conversations, database=store._db, history_root=root)
 
     def only_worker_due(*, clear_dirty: bool = False) -> None:
-        with store.connection() as connection:
+        with store.database.connection() as connection:
             if clear_dirty:
                 connection.execute("UPDATE console_sync SET pending=(source='worker'),dirty=FALSE,next_at=now()")
             else:
@@ -1921,9 +1927,7 @@ def test_archive_creation_tree(headers, client, store, service, console_runtime,
     store.flows.set_child_flow_ids(middle.id, [leaf.id])
     store.flows.set_child_flow_ids(leaf.id, [root.id])
     service.cancel(middle)
-    delivery = store.attempts.bind_delivery(leaf.required_attempt_id, "flow/leaf")
-    delivery.state, delivery.pr_number = DeliveryState.OPEN, 88
-    store.attempts.update_delivery(delivery)
+    delivery = bind_open_pr(store, leaf, "flow/leaf", 88)
     path = f"/api/flows/{root.id}/archive"
     body = {"expected_attempt_id": root.required_attempt_id}
     notified = []

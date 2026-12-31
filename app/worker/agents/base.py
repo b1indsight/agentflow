@@ -18,12 +18,9 @@ from app.contracts.protocol.execution import AgentUsage
 from app.domain.ask import AskMessage
 from app.domain.json import strict_json
 from app.worker.agent_models import CodingExecutionContext, CodingExecutionResult
+from app.worker.agents.cli_launcher import CliLauncher, CliLauncherFactory, ExecutionAccess
 from app.worker.native_history import HistoryPage, HistoryQuery
-from app.worker.permissions import (
-    FULL_ACCESS,
-    PermissionProfile,
-    require_supported_permissions,
-)
+from app.worker.permissions import PermissionProfile
 from app.worker.transfer import WorkerFileService, read_local_file
 from app.worker.workspace.credentials import (
     agent_environment,
@@ -33,7 +30,6 @@ from app.worker.workspace.credentials import (
 )
 
 type AgentPrompt = str | list[AskMessage]
-type ExecutionAccess = Literal["write", "read_only", "no_tools"]
 
 
 def execution_access(
@@ -237,6 +233,7 @@ class CliRunContext:
     """Per-invocation access policy, temporary directory, environment and redaction secrets."""
 
     access: ExecutionAccess
+    launcher: CliLauncher
     mcp_url: str | None
     mcp_token: str | None
     run_dir: Path
@@ -257,10 +254,14 @@ class CliCodingAgent(CodingAgent):
 
     def __init__(
         self, *, trusted_host: bool = False, timeout: float = 1200.0,
-        max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS,
+        max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile | None = None,
+        launcher_factory: CliLauncherFactory | None = None,
     ) -> None:
-        require_supported_permissions(permissions, agent=self.display_name)
-        self.permissions = permissions
+        if permissions is not None:
+            if launcher_factory is not None:
+                raise ValueError("Specify either permissions or launcher_factory")
+            launcher_factory = CliLauncherFactory.fixed(permissions, agent=self.display_name)
+        self._launcher_factory = launcher_factory if launcher_factory is not None else CliLauncherFactory()
         self.trusted_host = trusted_host
         self.timeout = timeout
         self.max_output_bytes = max_output_bytes
@@ -309,18 +310,19 @@ class CliCodingAgent(CodingAgent):
             return rejected
         # Compute access before cli_prompt converts structured AskMessage lists to text.
         access = execution_access(prompt, context)
+        launcher = self._launcher_factory.bind(cwd=cwd, access=access)
         mcp_url, mcp_token = mcp_endpoint(context)
         environment = self._environment(context=context)
         with TemporaryDirectory(prefix=f"agentflow-{self.backend}-") as directory:
             run_dir = Path(directory)
             secrets = self._prepare_environment(environment, context, run_dir, mcp_token=mcp_token)
             run = CliRunContext(
-                access=access, mcp_url=mcp_url, mcp_token=mcp_token,
+                access=access, launcher=launcher, mcp_url=mcp_url, mcp_token=mcp_token,
                 run_dir=run_dir, environment=environment, secrets=secrets,
                 max_output_bytes=max_output_bytes,
             )
             result = await self._run_cli(
-                cli_prompt(prompt), cwd, session_id=session_id, output_schema=output_schema,
+                cli_prompt(prompt), session_id=session_id, output_schema=output_schema,
                 context=context, model=model, effort=effort, run=run,
             )
         if len(result.last_message.encode()) > max_output_bytes:
@@ -331,7 +333,7 @@ class CliCodingAgent(CodingAgent):
         return redact_execution_result(result, secrets)
 
     async def _run_cli(
-        self, prompt: str, cwd: Path, *, session_id: str | None,
+        self, prompt: str, *, session_id: str | None,
         output_schema: Path | None, context: CodingExecutionContext | None,
         model: str | None, effort: str | None, run: CliRunContext,
     ) -> CodingExecutionResult:

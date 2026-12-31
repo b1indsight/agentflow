@@ -24,7 +24,7 @@ async def test_controller_startup_preserves_published_history_and_receipts(store
     writer = HistoryWriter(tmp_path, flow.id, attempt, None)
     ref = writer.add(record)
     offset = writer.flush()
-    with store.connection() as c:
+    with store.database.connection() as c:
         c.execute("""
             ALTER INDEX attempt_archive_job_identity RENAME TO worker_archive_job_identity;
             ALTER TABLE jobs DROP CONSTRAINT ck_jobs_kind_fields;
@@ -65,7 +65,7 @@ async def test_controller_startup_preserves_published_history_and_receipts(store
     with pytest.raises(ValueError, match="checksum mismatch"):
         store.init_db()
     # A late failure rolls back the index, view, history keys and Job updates together.
-    with store.connection() as c:
+    with store.database.connection() as c:
         assert c.execute("SELECT kind FROM jobs WHERE kind='session_archive'").fetchone()
         assert c.execute("SELECT metadata FROM console_activity WHERE version=100").fetchone()["metadata"]["session_id"] == SESSION
         c.execute("UPDATE jobs SET result_digest=%s WHERE id=%s", (old, job))
@@ -77,7 +77,7 @@ async def test_controller_startup_preserves_published_history_and_receipts(store
     selected = store.attempts.get_current_attempt(flow)
     assert "legacy" not in selected.model_dump_json()
     store.attempts.update_attempt(selected)
-    with store.connection() as c:
+    with store.database.connection() as c:
         assert c.execute("SELECT codex_session_id,session_generation FROM attempts WHERE id=%s", (attempt,)).fetchone() == {
             "codex_session_id": "legacy", "session_generation": 7,
         }
@@ -113,17 +113,17 @@ async def test_controller_startup_preserves_published_history_and_receipts(store
 
 @pytest.mark.isolated_schema
 def test_controller_upgrade_requires_settled_work(store):
-    with store.connection() as c:
+    with store.database.connection() as c:
         c.execute("ALTER INDEX attempt_archive_job_identity RENAME TO worker_archive_job_identity")
         c.execute("INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)"
                   " VALUES ('attempt_archive','running','worker-a','{}',now(),now())")
     with pytest.raises(ValueError, match="finish running jobs"):
         store.init_db()
-    with store.connection() as c:
+    with store.database.connection() as c:
         c.execute("DELETE FROM jobs WHERE state='running'")
         c.execute("INSERT INTO amp_thread_archives VALUES ('worker-a','pending')")
     with pytest.raises(ValueError, match="archive queues"):
         store.init_db()
-    with store.connection() as c:
+    with store.database.connection() as c:
         c.execute("DELETE FROM amp_thread_archives")
     store.init_db()

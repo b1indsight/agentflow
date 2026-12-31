@@ -1,6 +1,8 @@
 import { commandEvent } from "./commandSessions";
 import {
+  createContext,
   useCallback,
+  useContext,
   useEffect,
   useRef,
   useState,
@@ -29,6 +31,10 @@ type Page = {
 };
 type Load = "next" | "tail" | "refresh" | "latest" | "previous";
 type Read = Load | "revisit" | "body";
+/** One notification per batch, scoped to the active Flow across retained portals. */
+export const ConversationJobFinished = createContext<{ flowId: number } | null>(
+  null,
+);
 export type ActivityRefresh = { toolbar: number; inputs: number };
 
 /** Pages retain their own version until revisited; only full items are evictable. */
@@ -509,6 +515,41 @@ export function useConversation(
       controller.current?.abort();
     };
   }, [read, toolbar, inputs, lastRefresh]);
+  const job = useContext(ConversationJobFinished);
+  const handled = useRef<typeof job>(null);
+  const retries = useRef(0);
+  useEffect(() => {
+    // Wait for any ongoing read instead of aborting it or using its old cursor.
+    if (historyOnly || job?.flowId !== flowId || current.current.busy) return;
+    const first = handled.current !== job;
+    if (!first) {
+      // Job completion can precede publication of the last worker history page.
+      if (!retries.current) return;
+      const syncing = state.sources.some(
+        ({ source, status }) =>
+          source === "worker" && (status === "pending" || status === "syncing"),
+      );
+      if (state.error || state.has_more || !syncing) {
+        retries.current = 0;
+        return;
+      }
+    }
+    const check = () => {
+      if (document.hidden) {
+        document.addEventListener("visibilitychange", check, { once: true });
+      } else if (load("tail")) {
+        handled.current = job;
+        retries.current = first ? 2 : retries.current - 1;
+      }
+    };
+    let timer: number | undefined;
+    if (first) check();
+    else timer = window.setTimeout(check, 2000);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", check);
+    };
+  }, [job, flowId, historyOnly, state, load]);
   return {
     state,
     load,

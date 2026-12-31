@@ -17,12 +17,13 @@ from app.domain.flow_policy import FlowEvent
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
+from app.persistence.github_sync import PR_SOURCE
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
-from tests.flow_fixtures import apply_flow_event, sql_one
+from tests.flow_fixtures import apply_flow_event, bind_open_pr, commit_result, sql_one
 from tests.github import AsyncEndpoint, RecordingGitHub, record_call, rest_client
 from tests.github import github_settings as settings
-from tests.sync_fixtures import drain_sync, status
+from tests.sync_fixtures import drain_sync, due_checks, status
 from tests.test_merge import (
     merge_flow as merge_flow,  # noqa: PLC0414 - fixture re-export
 )
@@ -86,7 +87,7 @@ async def test_persisted_merged_backlog_archives_without_new_webhook_or_binding(
     merge_flow = apply_flow_event(store, merge_flow, FlowEvent.RESULT_FAILED)
     running, _ = accepted_coding(store)
     released = store.flows.get_flow(running.flow_id)
-    assert store.jobs.complete_persisted_result(running.id, JobState.DONE)
+    assert commit_result(store, running.id, JobState.DONE)
     assert store.flows.release_flow_execution(released.id)
     with store.flows.locked(released.id) as context:
         released = context.flow
@@ -165,7 +166,7 @@ async def test_open_polling_resumes_its_success_and_retry_deadlines_after_restar
     first = store.reconcile.get(merge_flow.id)
     assert not first.pending
     # Restart after an ordinary OPEN response, rather than only after a missed merge.
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as restarted:
         clock.now += timedelta(seconds=301)
         await drain_sync(subject(restarted, github))
         assert len(github.resource_calls) == 1
@@ -175,7 +176,7 @@ async def test_open_polling_resumes_its_success_and_retry_deadlines_after_restar
         failed = restarted.reconcile.get(merge_flow.id)
         assert failed.failures == 1 and failed.last_success_at == first.last_success_at
         assert failed.next_at == clock.now + timedelta(seconds=120)
-    with closing(Store(store.database_url, clock=lambda: clock.now)) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: clock.now)) as restarted:
         github.remote = remote
         clock.now = failed.next_at - timedelta(seconds=1)
         await drain_sync(subject(restarted, github))
@@ -253,13 +254,11 @@ async def test_historical_archived_flow_corrects_prearchive_merge_without_reacti
 async def test_polling_is_bounded_and_one_error_does_not_starve_later_flows(store, merge_flow, polling_resources):
     for i in range(3):
         flow = store.flows.create_flow(f"owner/repo-{i}", 100 + i, 43 + i)
-        delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
-        delivery.pr_number, delivery.state = 20 + i, DeliveryState.OPEN
-        store.attempts.update_delivery(delivery)
+        bind_open_pr(store, flow, f"flow/{flow.id}", 20 + i)
     github = GitHub(gh.GitHubError(gh.GitHubErrorKind.TRANSIENT, "status"))
     poller = subject(store, github, batch_size=2)
-    assert store.reconcile.seed(2) == 2
-    assert len(store.reconcile.due(4)) == 2
+    assert store.reconcile.discover(PR_SOURCE, 2) == 2
+    assert len(due_checks(store.database, PR_SOURCE, 4)) == 2
     await drain_sync(poller)
     assert len(github.resource_calls) == 4
     assert {(call["installation_id"], call["repo"], call["number"])
@@ -296,9 +295,7 @@ async def test_status_adapter_reads_by_number_and_keeps_merge_sha(tmp_path, monk
 async def test_reconcile_concurrency_and_shutdown_are_bounded(store, merge_flow, polling_resources, monkeypatch):
     for i in range(2):
         flow = store.flows.create_flow("owner/repo", 100 + i, 42)
-        delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
-        delivery.pr_number, delivery.state = 20 + i, DeliveryState.OPEN
-        store.attempts.update_delivery(delivery)
+        bind_open_pr(store, flow, f"flow/{flow.id}", 20 + i)
     started, release = asyncio.Event(), asyncio.Event()
     active = set()
 
@@ -350,11 +347,11 @@ async def test_sdk_rate_limit_reaches_durable_poll_owner(store, merge_flow, tmp_
         "test-token", async_transport=httpx.MockTransport(limited), **options,
     ))
     # SDK sleep must not hold the failure outside PostgreSQL until cancellation.
-    before = store.now()
+    before = store.database.now()
     await asyncio.wait_for(drain_sync(subject(store, app)), 1)
     deadline = store.reconcile.get(merge_flow.id).next_at
     assert deadline >= before + timedelta(seconds=600)
     assert len(calls) == 1
-    with closing(Store(store.database_url, clock=store.now)) as restarted:
+    with closing(Store(store.database.database_url, clock=store.database.now)) as restarted:
         await drain_sync(subject(restarted, app))
         assert len(calls) == 1 and restarted.reconcile.get(merge_flow.id).next_at == deadline

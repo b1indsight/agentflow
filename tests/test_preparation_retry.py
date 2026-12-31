@@ -19,13 +19,12 @@ from app.contracts.protocol.workspace import SyncSkills
 from app.contracts.receipts import decode_result_inbox
 from app.controler.workers.dispatch_queue import Resource
 from app.controler.workflow.job_scheduling import JobSchedulingService
-from app.controler.workflow.lifecycle import pause_delivery
 from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
 from app.domain.ask import AskInvocation, AskMessage, StandaloneAskInput
 from app.domain.models import JobKind, JobState
 from app.github import GitHubError, GitHubErrorKind, Installation, PullRequest
 from app.persistence.assignments import AssignmentStore
-from tests.flow_fixtures import enqueue_job, sql_exec
+from tests.flow_fixtures import enqueue_job, pause_current_delivery, sql_exec
 from tests.test_revision_recovery import (
     pending_revision as pending_revision,  # noqa: PLC0414 - fixture re-export
 )
@@ -171,7 +170,7 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
 @pytest.fixture
 def preparation(store, pending_revision, server_runtime):
     _, _, _, github, _ = pending_revision
-    runtime = server_runtime(github=github, clock=store.now)
+    runtime = server_runtime(github=github, clock=store.database.now)
     return runtime.coordinator
 
 
@@ -187,11 +186,7 @@ async def test_coordinator_rechecks_after_capability_io(store, pending_revision,
     async def changed(installation, full_name):
         capability = await original(installation, full_name)
         if change == "closed":
-            with store.transaction() as tx:
-                tx.lock_workflow(flow.id)
-                pause_delivery(
-                    tx.attempts.get_delivery(flow.id), attempts=tx.attempts, assignments=tx.assignments
-                )
+            pause_current_delivery(store, flow.id)
         elif change == "merged":
             sql_exec(store, "UPDATE flows SET delivery_state='merged' WHERE id=%s", (flow.id,))
         else:
@@ -277,7 +272,7 @@ async def test_transient_read_requeues_and_recovers_without_a_revision_cycle(sto
     prepared = await preparation.initialize_execution(job, "worker-a", "token", "epoch")
     assert prepared is JobState.QUEUED
     pending = store.jobs.get_job(job.id)
-    assert pending.prepare_failures == 1 and pending.prepare_next_at > store.now()
+    assert pending.prepare_failures == 1 and pending.prepare_next_at > store.database.now()
     assert pending.state is JobState.QUEUED and pending.result_received_at is None
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 0
     assert store.flows.get_flow_execution(flow.id).released_at is None
@@ -356,11 +351,7 @@ async def test_close_wins_over_a_read_failure(store, pending_revision, monkeypat
     flow, job, _, _github, _subject = pending_revision
 
     async def close(pr):
-        with store.transaction() as tx:
-            tx.lock_workflow(flow.id)
-            pause_delivery(
-                tx.attempts.get_delivery(flow.id), attempts=tx.attempts, assignments=tx.assignments
-            )
+        pause_current_delivery(store, flow.id)
         raise GitHubError(GitHubErrorKind.TRANSIENT, "get_pull_request")
 
     monkeypatch.setattr(PullRequest, "refetch", close)

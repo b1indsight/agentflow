@@ -18,9 +18,10 @@ from app.github import GitHubError, GitHubErrorKind
 from app.github.webhooks import normalize_webhook
 from app.persistence.database import Database
 from app.persistence.flows import FlowQuotaExceeded, FlowQuotaIsolationError
+from app.persistence.github_sync import CI, DISCUSSIONS
 from app.persistence.jobs import JobStore
 from app.persistence.store import Store
-from tests.flow_fixtures import PNG_IMAGE, apply_flow_event, enqueue_job, sql_all
+from tests.flow_fixtures import PNG_IMAGE, apply_flow_event, bind_open_pr, enqueue_job, sql_all
 from tests.github import RecordingGitHub
 from tests.review_memory import review_context
 from tests.test_coordinator import coordinator
@@ -138,7 +139,7 @@ def test_direct_tasks_keep_independent_inputs_through_retry_and_resume(store: St
     assert first is not None and first.task_content == content
     assert second is not None and second.task_content is not None
     assert second.task_content == "另一任务\n\n不同内容"
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         owners = connection.execute("SELECT count(*) AS n FROM flows WHERE is_issue_owner").fetchone()
         assert owners is not None and owners["n"] == 0
     assert [job.kind for job in store.jobs.list_jobs(first.id)[-1:]] == [models.JobKind.INITIAL]
@@ -311,7 +312,7 @@ def test_assignment_skips_a_flow_locked_for_cancellation(store: Store, service):
     flow = service.create_flow("owner/repo", 705, 42)
     assert flow is not None
     with store.transaction() as tx:
-        assert tx.lock_workflow(flow.id) is not None
+        assert tx.database.lock_workflow(flow.id) is not None
         assert JobSchedulingService(store.database).assign_job("worker-a", "token-a", "epoch-a") is None
         ControlService(
             database=tx.database,
@@ -325,10 +326,8 @@ def test_retry_rolls_back_with_real_database(store: Store, service, monkeypatch,
     flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
     if command == "resume":
         enqueue_job(store, flow.id, models.JobKind.INITIAL)
-        delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
-        delivery.state, delivery.pr_number = models.DeliveryState.OPEN, 17
-        store.attempts.update_delivery(delivery)
-        store.reconcile.feedback_seed(10)
+        bind_open_pr(store, flow, flow.initial_branch, 17)
+        store.reconcile.discover(DISCUSSIONS + CI, 10)
         store.reconcile.hint(flow.id)
         service.cancel(flow)
 
@@ -405,10 +404,7 @@ def bound_review_flow(store: Store):
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
     store.attempts.update_attempt(attempt)
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, f"flow/{flow.id}")
-    delivery.state, delivery.base_branch, delivery.pr_number = models.DeliveryState.OPEN, "trunk", 17
-    delivery.head_sha = "abc123"
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, flow, f"flow/{flow.id}", 17, base="trunk", head="abc123")
     initial = enqueue_job(store, flow.id, models.JobKind.INITIAL)
     assert JobSchedulingService(store.database).assign_job("worker-a", "initial-token", "epoch-a") is not None
     # The fixture supplies the delivery directly; no INITIAL process was dispatched.
@@ -426,7 +422,7 @@ def accepted_coding(store: Store, *, receive: bool = True, started: bool = True)
     flow = bound_review_flow(store)
     store.reviews.ingest(flow.id, normalize_webhook("pull_request_review", "coding-review", {}), FeedbackUpdate(
         kind=models.ReviewItemKind.REVIEW_BODY, github_id=101, author="alice", body="Fix the bound",
-        updated_at=store.now(), signal="request_changes", submitted=True,
+        updated_at=store.database.now(), signal="request_changes", submitted=True,
     ), settle_seconds=0, submit_grace_seconds=0)
     batch, = store.reviews.claim_due()
     assert batch.job_id is not None
@@ -438,7 +434,7 @@ def accepted_coding(store: Store, *, receive: bool = True, started: bool = True)
                       repo=flow.repo, branch=f"flow/{flow.id}", pr_number=17, base_branch="trunk",
                       previous_head_sha="abc123", task_content=job.payload["instruction"])
     with store.transaction() as tx:
-        assert tx.lock_workflow(flow.id) is not None
+        assert tx.database.lock_workflow(flow.id) is not None
         tx.jobs.freeze_coding(job, task)
         if started:
             assert tx.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "triage-token", "epoch-a")
@@ -464,7 +460,7 @@ def test_expired_cancelled_executor_does_not_overwrite_cancelled_flow(store: Sto
     running = store.jobs.get_job(job.id)
     assert running is not None and running.state is models.JobState.RUNNING
     store.workers.worker_disconnected("worker-a", "offline", "epoch-a")
-    later = store.now() + timedelta(minutes=10)
+    later = store.database.now() + timedelta(minutes=10)
     monkeypatch.setattr(store._db, "_clock", lambda: later)
     assert store.assignments.sweep_expired_assignments() == (0, 1)
     execution = store.flows.get_flow_execution(flow.id)
@@ -480,7 +476,7 @@ async def test_accepted_result_survives_expired_worker_recovery(
     # Once control accepted the terminal result, an offline executor cannot invalidate its delivery.
     job, _ = accepted_coding(store)
     store.workers.worker_disconnected("worker-a", "connection lost", "epoch-a")
-    later = store.now() + timedelta(minutes=10)
+    later = store.database.now() + timedelta(minutes=10)
     monkeypatch.setattr(store._db, "_clock", lambda: later)
     assert store.assignments.sweep_expired_assignments() == (0, 0)
     flow = store.flows.get_flow(job.flow_id)
@@ -519,7 +515,7 @@ async def test_dispatch_notifications_follow_committed_queue_and_stop_transition
             await wakes.get()
             assert service.create_flow("owner/repo", 17, 42) is None
             job, = store.jobs.list_jobs(flow.id)
-            with store.connection() as conn:
+            with store.database.connection() as conn:
                 conn.execute("UPDATE jobs SET state='failed' WHERE id=%s", (job.id,))
                 conn.execute("UPDATE jobs SET state='queued' WHERE id=%s", (job.id,))
             await wakes.get()

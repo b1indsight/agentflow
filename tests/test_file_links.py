@@ -8,24 +8,22 @@ from pathlib import Path
 
 import httpx
 import pytest
-from pydantic import SecretStr, ValidationError
+from pydantic import ValidationError
 
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.contracts.protocol.common import call_header, message_header
 from app.contracts.protocol.messages import WorkerMessage
 from app.contracts.protocol.queries import FileRegister
-from app.controler.http.api import create_app
 from app.controler.workers.callbacks import ServerCallbacks
 from app.controler.workers.transport import serve_worker
 from app.worker.agents.amp import AmpAttachment, AmpCodingAgent, AmpProcessResult
 from app.worker.agents.codex import CodexAgent
-from app.worker.config import WorkerSettings
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from app.worker.transfer import WorkerFileService
 from app.worker.transport.state import WorkerStateCallbacks
 from tests.access import AccessIssuer
-from tests.fakes import QueueConnection, QueueSocket
+from tests.fakes import queue_pair
 from tests.test_remote_e2e import remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_workspace_dispatch import wait_until
@@ -38,27 +36,17 @@ async def connected_files(server_runtime, root):
     runtime.workers.import_credentials({"worker-1": "worker-secret"})
     frames = []
 
-    class RecordingConnection(QueueConnection):
-        async def send(self, data):
-            frames.append(data)
-            await super().send(data)
+    socket, connection = queue_pair(conn_on_send=lambda _, data: frames.append(data))
 
-    to_worker, to_server = asyncio.Queue(), asyncio.Queue()
-    worker = WorkerRuntime(WorkerSettings(
-        worker_id="worker-1", worker_token=SecretStr("worker-secret"),
-        serve_ws_url="wss://unused", worker_root=root, trusted_host_execution=False,
-    ))
+    worker = WorkerRuntime(worker_settings(root, trusted_host_execution=False))
     worker.root_lock.acquire()
     server = asyncio.create_task(serve_worker(
-        QueueSocket(to_server, to_worker), authenticate=runtime.workers.authenticate_worker,
+        socket, authenticate=runtime.workers.authenticate_worker,
         serve=runtime.serve_worker_session,
     ))
-    client = asyncio.create_task(run_worker(worker, RecordingConnection(to_server, to_worker)))
+    client = asyncio.create_task(run_worker(worker, connection))
     issuer = AccessIssuer()
-    await runtime.access.close()
-    runtime.access = issuer.auth
-    app = create_app(runtime)
-    app.state.runtime = runtime
+    app = await issuer.install(runtime)
     try:
         await wait_until(lambda: worker.connected)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test",
@@ -259,9 +247,8 @@ async def test_links_reject_file_substitution_and_growth(tmp_path, agent_type):
     assert await other.register_file(path, files) == handle
     owner, _ = files._lookup(handle)
     assert owner == agent.backend
-    restarted = WorkerRuntime(WorkerSettings(
-        worker_id="worker", worker_token=SecretStr("secret"), worker_root=root,
-        serve_ws_url="wss://unused", allowed_coding_agents=(other.backend,),
+    restarted = WorkerRuntime(worker_settings(
+        root, worker_id="worker", worker_token="secret", allowed_coding_agents=(other.backend,),
     ))
     assert await restarted.files.read(handle) == b"original"
     path.rename(tmp_path / "original")

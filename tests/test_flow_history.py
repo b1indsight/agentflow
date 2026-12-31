@@ -12,15 +12,14 @@ from app.contracts.conversation import ConversationFailure
 from app.controler.workflow.service import ControlService
 from app.domain.models import JobState
 from app.worker.agents.codex import CodexAgent
-from app.worker.runtime import WorkerRuntime
 from tests.async_helpers import managed_tasks
-from tests.fakes import queue_pair
-from tests.flow_fixtures import publish_history_page
+from tests.fakes import CODEX_HANDSHAKE
+from tests.flow_fixtures import publish_history_page, request_stop
 from tests.test_conversation_history import SESSION, import_attempt, message, response_item, rollout
-from tests.test_remote_e2e import remote_connection
+from tests.test_remote_e2e import prepare_caller, remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_workspace_dispatch import wait_until
-from tests.worker_fixtures import call_mcp, run_worker, serve_socket, worker_settings
+from tests.worker_fixtures import call_mcp
 
 
 @pytest.mark.parametrize("separate", [True, False], ids=["two-workers", "same-worker"])
@@ -34,13 +33,7 @@ root = Path(__file__).parent
 def wait(name):
     while not (root / name).exists():
         time.sleep(0.01)
-def read(method):
-    msg = json.loads(input())
-    assert msg["method"] == method
-def send(**msg):
-    print(json.dumps(msg), flush=True)
-read("initialize"); send(id=1, result={{}})
-read("initialized")
+{CODEX_HANDSHAKE}
 read("thread/start")
 print('{{"id":2,"result":{{"thread":{{"id":"', end='', flush=True)
 (root / 'running').touch()
@@ -71,10 +64,8 @@ assert not sys.stdin.read()
     monkeypatch.setattr(agent, "start", run)
     async with AsyncExitStack() as stack:
         if separate:
-            socket, conn = queue_pair(worker.worker_id)
-            link = AsyncExitStack()
-            await stack.enter_async_context(link)
-            await link.enter_async_context(managed_tasks(serve_socket(server, socket), run_worker(worker, conn)))
+            link = await stack.enter_async_context(AsyncExitStack())
+            await link.enter_async_context(remote_connection(server, worker, shutdown=False))
         else:
             await stack.enter_async_context(remote_connection(server, worker))
         original = await asyncio.wait_for(contexts.get(), 10)
@@ -86,13 +77,11 @@ assert not sys.stdin.read()
             root = tmp_path / "caller"
             coding_seed(tmp_path / "second", root, "remote")
             monkeypatch.setenv("CODEX_HOME", str(tmp_path / "other-home"))
-            caller = WorkerRuntime(worker_settings(root, worker_id="worker-2"))
-            caller.root_lock.acquire()
-            stack.callback(caller.root_lock.release)
-            caller.initialize()
-            monkeypatch.setattr(caller._agents["codex"], "start", run)
+            caller = prepare_caller(stack, root, monkeypatch, run)
             await stack.enter_async_context(remote_connection(server, caller))
-        other = ControlService(database=store.database).create_flow("owner/repo", 9, 42, base_branch="trunk")
+        other = ControlService(database=store.database).flow_service.create_flow(
+            "owner/repo", 9, 42, base_branch="trunk", priority=target.priority,
+        )
         context = await asyncio.wait_for(contexts.get(), 10)
         assert (store.flows.get_flow_execution(other.id).worker_id != worker.worker_id) == separate
         client = await stack.enter_async_context(httpx.AsyncClient(trust_env=False))
@@ -228,14 +217,58 @@ async def test_history_revoked_while_waiting_to_send(store, prepared_initial, se
             if race == "removed":
                 worker.dispatch.remove(entry.flow_id, entry)
             else:
-                with store.transaction() as tx:
-                    tx.lock_workflow(flow.id)
-                    tx.stops.request(flow.id)
+                request_stop(store, flow.id)
         await reply
     sent = worker.session._transport.sent
     result, = parse_server_message(sent.get_nowait()).payload
     assert result.reply_to == call.message_id and result.page is None and sent.empty()
     assert result.error == ("cursor_invalid" if race == "error" else "inactive coding assignment")
+
+
+async def test_explicit_history_grant_does_not_grant_fork(store, prepared_initial, server_runtime, monkeypatch):
+    from unittest.mock import Mock
+
+    from app.contracts.conversation import HistoryItem, HistoryPage
+    from app.contracts.protocol.common import ExecutionIdentity
+    from app.contracts.protocol.tools import FlowHistoryQuery, ForkFlow
+    from app.controler.workers.flow.service import FlowToolRejected
+    from app.controler.workflow.job_scheduling import JobSchedulingService
+    from app.domain.models import JobKind
+    from tests.flow_fixtures import enqueue_job
+    from tests.test_flow_search import flow_route
+    from tests.workspace_fixtures import register_worker
+
+    caller, _, _, request, _ = prepared_initial
+    identity = ExecutionIdentity(job_id=request.arguments.job_id, assignment_token="token")
+    target = store.flows.create_flow("other/repo", 9, 42)
+    register_worker(store, "worker-b", repo=target.repo, epoch="epoch")
+    enqueue_job(store, target.id, JobKind.INITIAL)
+    job = JobSchedulingService(store.database).assign_job("worker-b", "other", "epoch")
+    assert job.flow_id == target.id
+    attempt = store.attempts.get_current_attempt(target)
+    archive = Mock(version=1, attempt_id=attempt.id)
+    archive.page.return_value = HistoryPage(attempt_id=attempt.id, next_cursor="1", items=[
+        HistoryItem(id=f"{attempt.id}:1", role="user", kind="message", content={"text": "published"}),
+    ])
+
+    async def read(runtime, cursor=None):
+        query = FlowHistoryQuery(flow_id=target.id, cursor=cursor)
+        return await runtime.tools.read_flow_history(query.to_call(identity), runtime.conversations, "worker-a", "epoch")
+
+    private = server_runtime()
+    with pytest.raises(FlowToolRejected, match="source_unavailable"):
+        await read(private)
+    monkeypatch.setenv("AGENTFLOW_FLOW_READ_RULES",
+                       f'[{{"caller_flow_id":{caller.id},"target_flow_ids":[{target.id}]}}]')
+    shared = server_runtime()
+    monkeypatch.setattr(shared.conversations.activity, "archived_history", Mock(return_value=archive))
+    page = await read(shared)
+    assert page.next_cursor and page.items[0].text == "published"
+    call = flow_route(store, shared, identity.job_id)
+    assert (await call(command=ForkFlow(flow_id=target.id))).error == "fork_source_unavailable"
+    # A saved cursor cannot reopen the target after the controller drops the grant.
+    with pytest.raises(FlowToolRejected, match="source_unavailable"):
+        await read(private, page.next_cursor)
 
 
 async def test_history_requires_live_caller_and_pinned_target(store, prepared_initial, server_runtime, monkeypatch):
@@ -298,9 +331,7 @@ async def test_history_requires_live_caller_and_pinned_target(store, prepared_in
     store.database.exec("UPDATE flow_executions SET generation=%s WHERE flow_id=%s", (generation, flow.id))
 
     def stop_during_read(*_):
-        with store.transaction() as tx:
-            tx.lock_workflow(flow.id)
-            tx.stops.request(flow.id)
+        request_stop(store, flow.id)
         return page
 
     archive.page.side_effect = stop_during_read

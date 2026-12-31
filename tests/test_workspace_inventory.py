@@ -32,11 +32,11 @@ from app.worker.workspace.credentials import push_redactions
 from app.worker.workspace.vcs import VcsOutcome, VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces, WorkspaceBinding
 from tests.async_helpers import managed_tasks, wait_signal
-from tests.flow_fixtures import enqueue_job, sql_exec
+from tests.flow_fixtures import enqueue_job, request_stop, sql_exec
 from tests.test_worker_executor import RecordingAgent, RecordingToolCaller, assignment_secret
 from tests.test_worker_workspaces import managed_seed
 from tests.test_workspace_claims import claim as claim_job
-from tests.test_workspace_claims import connect, finish, provision, queued
+from tests.test_workspace_claims import claimed_workspace, connect, finish, provision, queued
 from tests.wire import assignment_args, tool_response_message
 from tests.worker_storage import journal_json, manifest_json, prepare_workspace
 
@@ -474,7 +474,7 @@ def merged_business(store, flow_id):
     if delivery is None:
         delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
     delivery.state, delivery.pr_number = models.DeliveryState.MERGED, 17
-    delivery.merged_at, delivery.merge_commit_sha = store.now(), "a" * 40
+    delivery.merged_at, delivery.merge_commit_sha = store.database.now(), "a" * 40
     store.attempts.update_delivery(delivery)
     with store.flows.locked(flow.id) as context:
         flow = context.flow
@@ -486,15 +486,15 @@ def merged_business(store, flow_id):
 
 
 def uncertain_effect(store, job_id):
-    with store.connection() as conn:
+    with store.database.connection() as conn:
         conn.execute(
             "INSERT INTO result_applications(job_id,digest,plan,created_at) VALUES (%s,'test','{}',%s)",
-            (job_id, store.now()),
+            (job_id, store.database.now()),
         )
         conn.execute(
             "INSERT INTO result_effects(job_id,effect_key,position,payload,state,dispatched_at,next_attempt_at)"
             " VALUES (%s,'uncertain-comment',0,'{\"kind\":\"comment\"}','uncertain',%s,%s)",
-            (job_id, store.now(), store.now()),
+            (job_id, store.database.now(), store.database.now()),
         )
 
 
@@ -509,9 +509,7 @@ def test_archived_stop_settlement_reuses_only_exact_cleaned_generation(store, mo
     job, sibling = claim_job(store), claim_job(store, token="sibling")
     assert store.assignments.authorize_dispatch(job.id, "a", "token", "epoch")
     finish(store, job)
-    with store.transaction() as tx:
-        tx.lock_workflow(job.flow_id)
-        tx.stops.request(job.flow_id)
+    request_stop(store, job.flow_id)
     flow = merged_business(store, job.flow_id)
     intent = store.stops.pending_for_worker("a")[0]
     receipt = execution.ExecutionStopped(**intent.fence().model_dump(), execution_nonce="original-cleanup")
@@ -528,8 +526,8 @@ def test_archived_stop_settlement_reuses_only_exact_cleaned_generation(store, mo
     if blocker in {"remote-result", "remote-effect"}:
         assert not store.stops.confirm("a", receipt, "epoch")
         assert not store.workers.report_workspace("a", "epoch", fresh)
-        with store.connection() as conn:
-            conn.execute("UPDATE jobs SET result_applied_at=%s WHERE id=%s", (store.now(), job.id))
+        with store.database.connection() as conn:
+            conn.execute("UPDATE jobs SET result_applied_at=%s WHERE id=%s", (store.database.now(), job.id))
             conn.execute("UPDATE result_effects SET receipt='{}' WHERE job_id=%s", (job.id,))
     successor = queued(store, 3)
     assert JobSchedulingService(store.database).assign_job("a", "too-soon", "epoch") is None
@@ -562,19 +560,14 @@ def test_archived_stop_settlement_reuses_only_exact_cleaned_generation(store, mo
 def test_only_local_merge_notice_is_independent_of_resource_settlement(store, mismatch):
     # Notification delivery may remain uncertain while the original stop finishes;
     # a lookalike remote result must keep its ordinary resource preconditions.
-    connect(store, "a")
-    item = provision(store, "a")
-    queued(store)
-    job = claim_job(store)
+    job, item = claimed_workspace(store)
     assert store.assignments.authorize_dispatch(job.id, "a", "token", "epoch")
-    with store.transaction() as tx:
-        tx.lock_workflow(job.flow_id)
-        tx.stops.request(job.flow_id)
+    request_stop(store, job.flow_id)
     flow = merged_business(store, job.flow_id)
     notice = enqueue_job(store, flow.id, models.JobKind.ARCHIVE)
     payload = {"version": 3, "source": "control", "terminal": {
         "type": "merge_archive", "job_id": notice.id, "flow_id": flow.id, "attempt_id": notice.attempt_id,
-        "repo": flow.repo, "pr_number": 17, "merged_at": store.now().isoformat(),
+        "repo": flow.repo, "pr_number": 17, "merged_at": store.database.now().isoformat(),
         "merge_commit_sha": "a" * 40,
     }}
     if mismatch in {"version", "source"}:
@@ -584,7 +577,7 @@ def test_only_local_merge_notice_is_independent_of_resource_settlement(store, mi
     sql_exec(store, 
         "UPDATE jobs SET state='running',result_payload=%s,result_digest='test',result_received_at=%s,"
         " assigned_worker_id=%s,kind=%s WHERE id=%s",
-        (Jsonb(payload), store.now(), "a" if mismatch == "assigned" else None,
+        (Jsonb(payload), store.database.now(), "a" if mismatch == "assigned" else None,
          models.JobKind.CODING if mismatch == "kind" else models.JobKind.ARCHIVE, notice.id),
     )
     uncertain_effect(store, notice.id)
@@ -601,10 +594,7 @@ def test_only_local_merge_notice_is_independent_of_resource_settlement(store, mi
 
 @pytest.mark.parametrize("started", [False, True])
 def test_archived_coding_cannot_resume_or_supply_cleanup_evidence(store, started):
-    connect(store, "a")
-    item = provision(store, "a")
-    queued(store)
-    job = claim_job(store)
+    job, item = claimed_workspace(store)
     attempt = store.flows.get_flow(job.flow_id).current_attempt_id
     assert store.assignments.authorize_dispatch(job.id, "a", "token", "epoch")
     if started:

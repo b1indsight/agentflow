@@ -362,16 +362,10 @@ async def test_stop_settles_after_the_last_required_confirmation(server, missing
         receipt = execution.MissingExecution(**fence.model_dump(), outcome="not_received")
     else:
         receipt = execution.ExecutionStopped(**fence.model_dump(), execution_nonce="owned")
-    result = execution.StopResult(
-        **result_header(execution.stop_call_id(fence), execution.stop_receipt_id(receipt)),
-        method="worker.stop", result=receipt,
-    )
+    result = wire.stop_result(receipt)
     await server.on_stopped(result, wire.worker_message(result, epoch="epoch"))
     if not missing:
-        accept = execution.AcceptStop(
-            **call_header(execution.accept_stop_id(result.message_id)), method="server.accept_stop",
-            arguments=execution.AcceptStopArguments(**fence.model_dump(), receipt_id=result.message_id),
-        )
+        accept = wire.accept_stop(fence, result)
         message = wire.worker_message(accept, epoch="epoch")
         await server.on_accept_stop(accept, message)
         assert recovery.pending()[0].result is RecoveryResult.AWAITING_STOP_ACK
@@ -537,15 +531,9 @@ async def test_stop_confirmation_does_not_release_changed_execution(server, chan
     entry.stopping(stop)
     server.stops.confirm = Mock(return_value=True)
     receipt = execution.ExecutionStopped(**fence.model_dump(), execution_nonce="owned")
-    result = execution.StopResult(
-        **result_header(execution.stop_call_id(fence), execution.stop_receipt_id(receipt)),
-        method="worker.stop", result=receipt,
-    )
+    result = wire.stop_result(receipt)
     await server.on_stopped(result, wire.worker_message(result, epoch="epoch"))
-    accept = execution.AcceptStop(
-        **call_header(execution.accept_stop_id(result.message_id)), method="server.accept_stop",
-        arguments=execution.AcceptStopArguments(**fence.model_dump(), receipt_id=result.message_id),
-    )
+    accept = wire.accept_stop(fence, result)
     message = wire.worker_message(accept, epoch="epoch")
 
     async def write(_):

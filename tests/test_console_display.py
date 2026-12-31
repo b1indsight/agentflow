@@ -7,7 +7,7 @@ import pytest
 from app.contracts.console import ConsoleFailure
 from app.domain.models import ArchiveReason
 from app.persistence.console import ConsoleStore
-from tests.flow_fixtures import activity_record, later, publish_activity
+from tests.flow_fixtures import activity_record, later, publish_activity, sql_one
 
 MARKER = "<!-- flowtool:effect:" + "a" * 64 + " -->"
 
@@ -18,7 +18,7 @@ def test_direct_task_title_overrides_remote_cache_and_body_is_only_loaded_in_det
     task = "Private original requirements 😀"
     flow = store.flows.create_flow("octo/repo", None, 1, task_content=task)
     console = ConsoleStore(store.database)
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         connection.execute("UPDATE flows SET title='推理任务标题' WHERE id=%s", (flow.id,))
         connection.execute("UPDATE console_flows SET title='Stale remote title' WHERE flow_id=%s", (flow.id,))
         facts = connection.execute("SELECT facts FROM console_flows WHERE flow_id=%s", (flow.id,)).fetchone()["facts"]
@@ -51,7 +51,7 @@ def test_display_title_and_search_share_fallback_precedence(store, generated, ca
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, flow.initial_branch)
     delivery.title = pr
     store.attempts.update_delivery(delivery)
-    with store.connection() as connection:
+    with store.database.connection() as connection:
         connection.execute("UPDATE flows SET title=%s WHERE id=%s", (generated, flow.id))
         connection.execute("UPDATE console_flows SET title=%s WHERE flow_id=%s", (cached, flow.id))
     console = ConsoleStore(store.database)
@@ -149,11 +149,9 @@ def test_coding_summary_display_preserves_archives_paging_and_version_comparison
     assert text == display
     assert not publish_activity(activity, flow, original)  # A repeated Worker scan reuses the same record.
     assert activity.versions(flow.id, item.key).items == page.items
-    with store._db.connection() as connection:
-        row = connection.execute(
-            "SELECT body FROM console_activity WHERE flow_id=%s AND key=%s AND version=%s",
-            (flow.id, item.key, item.version),
-        ).fetchone()
+    row = sql_one(store,
+                  "SELECT body FROM console_activity WHERE flow_id=%s AND key=%s AND version=%s",
+                  (flow.id, item.key, item.version))
     assert row["body"] == ""
 
     # Envelope formatting/backend changes do not make an unchanged summary look edited.

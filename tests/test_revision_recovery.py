@@ -34,7 +34,7 @@ from app.persistence.jobs import JobStore
 from app.persistence.notifications import NotificationStore
 from app.persistence.results import ResultStore
 from app.persistence.store import Store
-from tests.flow_fixtures import PNG_IMAGE, sql_exec, sql_one
+from tests.flow_fixtures import PNG_IMAGE, bind_open_pr, sql_exec, sql_one
 from tests.github import (
     NATIVE_FETCH_REF,
     NATIVE_PULL_REQUEST_REFETCH,
@@ -45,7 +45,7 @@ from tests.github import (
     record_call,
 )
 from tests.review_memory import judge_decision
-from tests.test_coordinator import apply_result, coordinator
+from tests.test_coordinator import apply_result, coordinator, start_coding
 from tests.test_merge import route_merge
 from tests.test_review_batches import settle
 from tests.test_revision_delivery import revision_output, verified_result
@@ -116,8 +116,8 @@ async def pending_revision(store, revision_resources, request, delivered_revisio
 
 def start_revision(store, pending_revision):
     _, job, task, _, subject = pending_revision
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "token", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_coding(store, subject, job, task.attempt_id, "token")
+    return pending_revision
 
 
 def accept(store, job, result):
@@ -135,7 +135,7 @@ async def test_external_updates_use_fetched_baseline_without_claiming_external_w
     assert task.previous_head_sha == "baseline"
     assert task.base_branch == "release"
     assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
-    start_revision(store, pending_revision)
+    start_coding(store, subject, job, task.attempt_id, "token")
 
     async def compare(repo, base, head):
         return (base, head) == ("fetched", "revision")
@@ -178,7 +178,7 @@ async def test_answer_uses_fresh_pr_without_adopting_external_delivery(store, pe
     flow, job, task, github, subject = pending_revision
     before = store.attempts.get_delivery(flow.id)
     assert task.purpose == "answer" and task.previous_head_sha == "baseline"
-    start_revision(store, pending_revision)
+    start_coding(store, subject, job, task.attempt_id, "token")
     item, = store.reviews.for_job(job).feedback
     result = verified_result(task, commit_sha="local-working-copy", remote_sha=None, branch=None,
         output=revision_output(addressed=[models.AddressedComment(
@@ -223,7 +223,7 @@ async def test_changed_pr_rebuilds_judge_context_before_unstarted_revision(store
     })
     verdict = models.TriageVerdict(verdict=models.Verdict.REVISE, confidence=1, instruction="Fix it")
     with store.transaction() as tx:
-        tx.lock_workflow(flow.id)
+        tx.database.lock_workflow(flow.id)
         tx.reviews.freeze_context(batch, context)
         tx.reviews.record_decision(batch, judge_decision(verdict, context))
     github.sha = "external"
@@ -261,8 +261,7 @@ async def test_changed_pr_rebuilds_judge_context_before_unstarted_revision(store
 
 @pytest.mark.parametrize("baseline", [None, "unrelated"])
 async def test_current_revision_requires_actual_baseline_evidence(store, pending_revision, baseline):
-    flow, job, task, github, subject = pending_revision
-    start_revision(store, pending_revision)
+    flow, job, task, github, subject = start_revision(store, pending_revision)
     github.sha = "revision"
     result = verified_result(task, baseline_sha=baseline, commit_sha=github.sha, remote_sha=github.sha)
     assert accept(store, job, result) == "pending"
@@ -285,9 +284,21 @@ def test_started_and_revision_budget_commit_atomically(store, pending_revision):
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 1
 
 
+async def interrupt_result_commit(monkeypatch, subject, job, error):
+    original = JobStore.complete_locked_result
+
+    def crash(self, *args, **kwargs):
+        assert original(self, *args, **kwargs)
+        raise RuntimeError(error)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(JobStore, "complete_locked_result", crash)
+        with pytest.raises(RuntimeError, match=error):
+            await subject.results.apply(job.id)
+
+
 async def test_result_commit_failure_replays_facts_without_new_execution(store, pending_revision, monkeypatch):
-    flow, job, task, github, subject = pending_revision
-    start_revision(store, pending_revision)
+    flow, job, task, github, subject = start_revision(store, pending_revision)
     item = store.reviews.for_job(job).feedback[0]
     output = revision_output(addressed=[models.AddressedComment(item_id=item.item_id, version=item.version,
                                                          comment_id=item.github_id, note="Fixed")])
@@ -300,16 +311,9 @@ async def test_result_commit_failure_replays_facts_without_new_execution(store, 
                          settle_seconds=0, submit_grace_seconds=0)
     assert accept(store, job, result) == "pending"
     accepted = store.jobs.get_job(job.id)
-    original = JobStore.complete_locked_result
 
-    def crash(self, *args, **kwargs):
-        assert original(self, *args, **kwargs)
-        raise RuntimeError("crash after final SQL")
+    await interrupt_result_commit(monkeypatch, subject, job, "crash after final SQL")
 
-    with monkeypatch.context() as patch:
-        patch.setattr(JobStore, "complete_locked_result", crash)
-        with pytest.raises(RuntimeError, match="final SQL"):
-            await subject.results.apply(job.id)
     assert store.attempts.get_delivery(flow.id).head_sha == "baseline"
     assert len(store.reviews.pending(flow.id)) == 2
     assert store.jobs.get_job(job.id).result_applied_at is None
@@ -342,8 +346,7 @@ async def test_result_commit_failure_replays_facts_without_new_execution(store, 
 async def test_cancel_during_remote_verification_prevents_effects_and_commit(
     store, service, pending_revision, monkeypatch,
 ):
-    flow, job, task, github, subject = pending_revision
-    start_revision(store, pending_revision)
+    flow, job, task, github, subject = start_revision(store, pending_revision)
     assert accept(store, job, verified_result(task)) == "pending"
     original = repo_api.fetch_ref
 
@@ -380,7 +383,7 @@ async def test_failed_revision_retry_retains_repo_and_consumes_a_new_cycle(store
     batch = store.reviews.for_job(job)
     repo = gh.Repository(github.installation(flow.installation_id), flow.repo)
     store.reviews.freeze_context(batch, await build_review_context(repo, flow, batch, task.pr_number))
-    start_revision(store, pending_revision)
+    start_coding(store, subject, job, task.attempt_id, "token")
     failed = verified_result(task, exit_code=65, failure_stage="push", failure_detail="not pushed")
     assert accept(store, job, failed) == "pending"
     assert await subject.results.apply(job.id) is models.JobState.FAILED
@@ -400,8 +403,7 @@ async def test_failed_revision_retry_retains_repo_and_consumes_a_new_cycle(store
 
 
 async def test_failed_revision_cannot_retry_coding_after_merge(store, service, pending_revision):
-    flow, job, task, _, subject = pending_revision
-    start_revision(store, pending_revision)
+    flow, job, task, _, subject = start_revision(store, pending_revision)
     failed = verified_result(task, exit_code=65, failure_stage="push", failure_detail="not pushed")
     assert accept(store, job, failed) == "pending"
     assert await subject.results.apply(job.id) is models.JobState.FAILED
@@ -435,8 +437,7 @@ async def test_failed_revision_cannot_retry_coding_after_merge(store, service, p
 async def test_rejected_revision_notification_keeps_verified_result_recoverable(
     store, service, pending_revision, monkeypatch, transition,
 ):
-    flow, job, task, github, subject = pending_revision
-    start_revision(store, pending_revision)
+    flow, job, task, github, subject = start_revision(store, pending_revision)
     item = store.reviews.for_job(job).feedback[0]
     output = revision_output(addressed=[models.AddressedComment(item_id=item.item_id, version=item.version,
                                                          comment_id=item.github_id, note="Fixed")])
@@ -552,6 +553,7 @@ async def test_revision_preparation_failure_is_persisted_and_explicitly_retryabl
     failed = store.jobs.get_job(job.id)
     assert failed.state is models.JobState.FAILED and failed.result_applied_at is not None
     assert "get_pull_request" in failed.last_error
+    assert ConsoleStore(store.database).jobs(flow.id).items[0].error_code == "preparation_error"
     assert store.flows.get_flow(flow.id).state is models.FlowState.BLOCKED
     assert store.attempts.get_attempt(task.attempt_id).revision_cycles == 0
     service.retry(flow)
@@ -563,8 +565,7 @@ async def test_revision_preparation_failure_is_persisted_and_explicitly_retryabl
 async def test_uncertain_revision_notification_cannot_be_explicitly_resent(
     store, service, pending_revision, monkeypatch,
 ):
-    flow, job, task, _github, subject = pending_revision
-    start_revision(store, pending_revision)
+    flow, job, task, _github, subject = start_revision(store, pending_revision)
     assert accept(store, job, verified_result(task)) == "pending"
 
     async def unknown(*args, **kwargs):
@@ -587,8 +588,7 @@ async def test_durable_revision_recovery_and_reopen_keep_original_inbox(
 ):
     # Both ordinary recovery and a closed PR's late result must read old stored wire receipts,
     # while retaining the exact payload/digest that existing plans and effects reference.
-    flow, job, task, github, subject = pending_revision
-    start_revision(store, pending_revision)
+    flow, job, task, github, subject = start_revision(store, pending_revision)
     github.sha = "revision" if retired else "baseline"
     result = verified_result(task, commit_sha=github.sha, remote_sha=github.sha)
     terminal = Succeeded(job_id=job.id, assignment_token="token", result=result)
@@ -666,7 +666,7 @@ async def test_durable_result_readers_reject_corrupt_evidence_without_rewriting(
             )
         elif reader == "prepare":
             with store.transaction() as tx:
-                locked = tx.lock_workflow(flow.id)
+                locked = tx.database.lock_workflow(flow.id)
                 subject.results._prepare(tx.database, locked, persisted)
         elif reader == "retired":
             subject.results._retired_plan(persisted, task.attempt_id)
@@ -678,7 +678,7 @@ async def test_durable_result_readers_reject_corrupt_evidence_without_rewriting(
                 flow,
                 store.attempts.get_delivery(flow.id),
                 remote,
-                persisted.model_copy(update={"result_applied_at": store.now()}),
+                persisted.model_copy(update={"result_applied_at": store.database.now()}),
                 attempts=store.attempts,
                 tool_calls=store.tool_calls,
             )
@@ -687,70 +687,66 @@ async def test_durable_result_readers_reject_corrupt_evidence_without_rewriting(
     assert after.result_applied_at is None and store.results.get_plan(job.id) is None
 
 
-@pytest.fixture
-def browser_recovery(completed_open_initial):
-    flow, subject, github, _, _ = completed_open_initial
-    return flow, subject, github
+async def prepare_followup(store, subject, token):
+    job = JobSchedulingService(store.database).assign_job("worker-a", token, "epoch")
+    return job, await subject.prepare(job)
 
 
 @pytest.mark.parametrize("prepared_initial", ["Original requirements\n\n" + image_ref(PNG_IMAGE)], indirect=True)
-async def test_console_continuation_only_sends_current_input(store, service, browser_recovery, monkeypatch):
-    flow, subject, _ = browser_recovery
+async def test_console_continuation_only_sends_current_input(store, service, completed_open_initial, monkeypatch):
+    flow, subject, *_ = completed_open_initial
     AgentInputStore(store.database).save_images(flow.id, [PNG_IMAGE])
     monkeypatch.setattr(subject.reads, "task_content", AsyncMock(side_effect=AssertionError("unexpected task read")))
     service.append_agent_task(flow.id, "Only this follow-up", str(uuid4()))
-    task = await subject.prepare(JobSchedulingService(store.database).assign_job("worker-a", "next", "epoch"))
+    _, task = await prepare_followup(store, subject, "next")
+    assert task.attempt_id == flow.required_attempt_id
     assert task.task_content.endswith("# Current request\nOnly this follow-up")
     assert "# Original task" not in task.task_content and "Original requirements" not in task.task_content
     assert image_ref(PNG_IMAGE) not in task.task_content and not task.images
 
 
 async def test_retry_delivers_owner_input_that_failed_before_agent_invocation(
-    store, service, browser_recovery,
+    store, service, completed_open_initial,
 ):
     # The failed job was Started by a worker, but the original conversation never saw the question.
-    flow, subject, _ = browser_recovery
+    flow, subject, *_ = completed_open_initial
     service.append_agent_task(flow.id, "Keep the existing tests", str(uuid4()))
-    job = JobSchedulingService(store.database).assign_job("worker-a", "first", "epoch")
-    task = await subject.prepare(job)
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "first", "epoch")
-    subject.mark_started(job, "worker-a")
+    job, task = await prepare_followup(store, subject, "first")
+    start_coding(store, subject, job, task.attempt_id, "first")
     failed = verified_result(task, exit_code=65, last_message="", output=None,
                              failure_stage="binding", failure_detail="coding workspace changed")
     assert await apply_result(subject, job, failed) is models.JobState.FAILED
     report_settled(store, job.id, epoch="epoch")
     assert service.retry(flow)
-    followup = await subject.prepare(JobSchedulingService(store.database).assign_job("worker-a", "retry", "epoch"))
+    _, followup = await prepare_followup(store, subject, "retry")
     assert followup.attempt_id == task.attempt_id
     assert "Keep the existing tests" in followup.task_content
     assert "coding workspace changed" in followup.task_content
 
 
-async def test_retry_keeps_undispatched_instruction_current(store, service, browser_recovery):
+async def test_retry_keeps_undispatched_instruction_current(store, service, completed_open_initial):
     # Signing can fail after the task is frozen but before the worker receives it.
-    flow, subject, _ = browser_recovery
+    flow, subject, *_ = completed_open_initial
     service.append_agent_task(flow.id, "Increment exactly once", str(uuid4()))
     original = JobSchedulingService(store.database).assign_job("worker-a", "first", "epoch")
     await subject.prepare(original)
     await subject.fail(original, "assignment capability failed")
     assert service.retry(flow)
-    replacement = JobSchedulingService(store.database).assign_job("worker-a", "second", "epoch")
-    task = await subject.prepare(replacement)
+    replacement, task = await prepare_followup(store, subject, "second")
     assert replacement.id != original.id
     assert task.task_content.endswith("# Current request\nIncrement exactly once")
     assert "# Previous task" not in task.task_content
 
 
 async def test_console_retries_reconcile_previous_work_without_repeating_requests(
-    store, service, browser_recovery,
+    store, service, completed_open_initial,
 ):
-    flow, subject, _ = browser_recovery
+    flow, subject, *_ = completed_open_initial
     original = "Increment the version once."
     turn = TurnContext(source="flow:123", source_attempt_id=17, request_id=str(uuid4()), notify=["user:alice"])
     service.append_agent_task(flow.id, original, turn.request_id, turn=turn)
     for index in range(3):
-        job = JobSchedulingService(store.database).assign_job("worker-a", str(index), "epoch")
-        task = await subject.prepare(job)
+        job, task = await prepare_followup(store, subject, str(index))
         assert task.turn == turn
         assert task.task_content.count(original) == 1
         assert "/private/backend.stderr" not in task.task_content
@@ -761,8 +757,7 @@ async def test_console_retries_reconcile_previous_work_without_repeating_request
             assert original in background and original not in current
         if index == 2:
             break
-        assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", str(index), "epoch")
-        subject.mark_started(job, "worker-a")
+        start_coding(store, subject, job, task.attempt_id, str(index))
         failed = verified_result(task, exit_code=1, output=None, failure_stage="execution",
                                  failure_detail="/private/backend.stderr")
         assert await apply_result(subject, job, failed) is models.JobState.FAILED
@@ -770,26 +765,22 @@ async def test_console_retries_reconcile_previous_work_without_repeating_request
         assert service.retry(store.flows.get_flow(flow.id))
 
 
-async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(store, service, browser_recovery):
-    flow, subject, github = browser_recovery
+async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(store, service, completed_open_initial):
+    flow, subject, github, *_ = completed_open_initial
     service.append_agent_task(flow.id, "Change the retry limit", str(uuid4()))
-    job = JobSchedulingService(store.database).assign_job("worker-a", "question", "epoch")
-    task = await subject.prepare(job)
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "question", "epoch")
-    subject.mark_started(job, "worker-a")
+    job, task = await prepare_followup(store, subject, "question")
+    start_coding(store, subject, job, task.attempt_id, "question")
     result = verified_result(task, input_request="Which limit?", commit_sha=None, remote_sha=None, baseline_sha=None)
     assert await apply_result(subject, job, result) is models.JobState.DONE
     report_settled(store, job.id, epoch="epoch")
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt.awaiting_input and attempt.delivery.pr_number == task.pr_number and attempt.delivery.head_sha == task.previous_head_sha
     service.append_agent_task(flow.id, "Use five", str(uuid4()))
-    next_job = JobSchedulingService(store.database).assign_job("worker-a", "reply", "epoch")
-    next_task = await subject.prepare(next_job)
+    next_job, next_task = await prepare_followup(store, subject, "reply")
     assert next_job.id != job.id and next_task.attempt_id == task.attempt_id
     assert next_task.pr_number == task.pr_number and next_task.attempt_id == task.attempt_id
     assert "Use five" in next_task.task_content
-    assert store.assignments.start_assignment(next_job.id, next_task.attempt_id, "worker-a", "reply", "epoch")
-    subject.mark_started(next_job, "worker-a")
+    start_coding(store, subject, next_job, next_task.attempt_id, "reply")
     github.pull_request = github.pull_request.model_copy(update={"head_sha": "updated"})
     github.refs = {next_task.branch: "updated"}
     assert await apply_result(subject, next_job, verified_result(
@@ -800,7 +791,7 @@ async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(stor
 
 
 async def test_result_verification_honors_retry_after_across_restart(store, pending_revision, tmp_path, monkeypatch):
-    _, job, task, github, subject = pending_revision
+    flow, job, task, github, subject = pending_revision
     accept(store, job, verified_result(task, commit_sha="revision", remote_sha="revision"))
     calls = []
 
@@ -811,7 +802,7 @@ async def test_result_verification_honors_retry_after_across_restart(store, pend
     app = gh.GitHubApp(github_settings(tmp_path))
     install_client(monkeypatch, lambda _, **options: mock_sdk(limited, **options))
     subject.results.effects.github = app
-    before = store.now()
+    before = store.database.now()
     with monkeypatch.context() as native:
         native.setattr(gh.PullRequest, "refetch", NATIVE_PULL_REQUEST_REFETCH)
         native.setattr(repo_api, "fetch_ref", NATIVE_FETCH_REF)
@@ -820,8 +811,9 @@ async def test_result_verification_honors_retry_after_across_restart(store, pend
     pending = store.jobs.get_job(job.id)
     assert pending.verify_next_at >= before + timedelta(seconds=600)
     assert pending.verify_failures == 1 and pending.prepare_failures == 0
+    assert ConsoleStore(store.database).jobs(flow.id).items[0].error_code == "verification_error"
     assert len(calls) == 1
-    with closing(Store(store.database_url, clock=lambda: before + timedelta(seconds=599))) as restarted:
+    with closing(Store(store.database.database_url, clock=lambda: before + timedelta(seconds=599))) as restarted:
         with pytest.raises(ResultPending):
             await coordinator(restarted, app).results.apply(job.id)
         assert len(calls) == 1
@@ -830,6 +822,7 @@ async def test_result_verification_honors_retry_after_across_restart(store, pend
         github.sha = "revision"
         assert await coordinator(restarted, github).results.apply(job.id) is models.JobState.DONE
         assert restarted.jobs.get_job(job.id).verify_next_at is None
+        assert ConsoleStore(restarted.database).jobs(flow.id).items[0].error_code is None
 
 
 async def test_verification_recovery_publishes_before_github_write_backoff(store, pending_revision, monkeypatch):
@@ -869,27 +862,26 @@ async def test_verification_recovery_publishes_before_github_write_backoff(store
 
 
 async def test_permanent_verification_failure_is_applied_without_backoff(store, pending_revision, monkeypatch):
-    _, job, task, _, subject = pending_revision
+    flow, job, task, _, subject = pending_revision
     accept(store, job, verified_result(task, commit_sha="revision", remote_sha="revision"))
     error = gh.GitHubError(gh.GitHubErrorKind.PERMISSION, "verify", status_code=403)
     monkeypatch.setattr(gh.PullRequest, "refetch", AsyncMock(side_effect=error))
     assert await subject.results.apply(job.id) is models.JobState.FAILED
     assert store.results.get_plan(job.id).error == str(error)
     assert store.jobs.get_job(job.id).verify_next_at is None
+    assert ConsoleStore(store.database).jobs(flow.id).items[0].error_code == "verification_error"
 
 
-async def _commit_finish(store, service, browser_recovery, mode="mixed", *, issue=842):
-    flow, subject, _ = browser_recovery
+async def _commit_finish(store, service, completed_open_initial, mode="mixed", *, issue=842):
+    flow, subject, *_ = completed_open_initial
     target = store.flows.create_flow(flow.repo, issue, flow.installation_id)
     source = f"flow:{target.id}"
     turn = TurnContext(source=source, source_attempt_id=target.required_attempt_id + int(mode == "late"),
                        request_id=str(uuid4()), notify=[source, "user:alice"])
     service.append_agent_task(flow.id, "Check row count", turn.request_id, turn=turn)
-    job = JobSchedulingService(store.database).assign_job("worker-a", "check", "epoch")
-    task = await subject.prepare(job)
+    job, task = await prepare_followup(store, subject, "check")
     assert task.turn == turn
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "check", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_coding(store, subject, job, task.attempt_id, "check")
     notify = {"inherit": None, "empty": []}.get(mode, [source, "user:alice", source, "flow:999999"])
     if mode == "long":
         # A high-entropy subject cannot fit in a PostgreSQL B-tree key.
@@ -905,9 +897,9 @@ async def _commit_finish(store, service, browser_recovery, mode="mixed", *, issu
 
 
 @pytest.mark.parametrize("repository,method", [(ResultStore, "get_plan"), (JobStore, "get_job")])
-async def test_notification_delivery_does_not_read_sender(store, service, browser_recovery, monkeypatch, repository, method):
-    _, first, _, job = await _commit_finish(store, service, browser_recovery)
-    _, second, _, _ = await _commit_finish(store, service, browser_recovery, issue=843)
+async def test_notification_delivery_does_not_read_sender(store, service, completed_open_initial, monkeypatch, repository, method):
+    _, first, _, job = await _commit_finish(store, service, completed_open_initial)
+    _, second, _, _ = await _commit_finish(store, service, completed_open_initial, issue=843)
     read = getattr(repository, method)
     failures = 0
 
@@ -926,8 +918,8 @@ async def test_notification_delivery_does_not_read_sender(store, service, browse
 
 
 @pytest.mark.parametrize("offset", [-30, 30])
-async def test_notification_retry_clock_uses_database_time(store, service, browser_recovery, monkeypatch, offset):
-    _, _, turn, _ = await _commit_finish(store, service, browser_recovery)
+async def test_notification_retry_clock_uses_database_time(store, service, completed_open_initial, monkeypatch, offset):
+    _, _, turn, _ = await _commit_finish(store, service, completed_open_initial)
     before = store.database.scalar("SELECT now()")
     monkeypatch.setattr(type(store.database), "now", lambda self: before + timedelta(seconds=offset))
     monkeypatch.setattr(type(store.database), "lock_workers", Mock(side_effect=OperationalError))
@@ -938,8 +930,8 @@ async def test_notification_retry_clock_uses_database_time(store, service, brows
     )
 
 
-async def test_notification_lost_ack_does_not_requeue(store, service, browser_recovery, monkeypatch):
-    _, target, turn, _ = await _commit_finish(store, service, browser_recovery)
+async def test_notification_lost_ack_does_not_requeue(store, service, completed_open_initial, monkeypatch):
+    _, target, turn, _ = await _commit_finish(store, service, completed_open_initial)
     source = turn.source
     consumer = NotificationConsumer(store.database, lambda: "user:alice")
     claim = NotificationStore.claim
@@ -964,8 +956,8 @@ async def test_notification_lost_ack_does_not_requeue(store, service, browser_re
     assert reply.payload["awaiting_turn"]
 
 
-async def test_notification_lock_failure_exhausts_retries(store, service, browser_recovery, monkeypatch):
-    _, target, turn, _ = await _commit_finish(store, service, browser_recovery)
+async def test_notification_lock_failure_exhausts_retries(store, service, completed_open_initial, monkeypatch):
+    _, target, turn, _ = await _commit_finish(store, service, completed_open_initial)
     source = turn.source
     with monkeypatch.context() as patch:
         patch.setattr(type(store.database), "lock_workers", Mock(side_effect=OperationalError))
@@ -979,10 +971,10 @@ async def test_notification_lock_failure_exhausts_retries(store, service, browse
     assert not store.jobs.list_jobs(target.id)
 
 
-async def test_notification_turnover_before_activation(store, service, browser_recovery):
+async def test_notification_turnover_before_activation(store, service, completed_open_initial):
     from app.persistence.activity import ActivityStore
 
-    flow, target, turn, _ = await _commit_finish(store, service, browser_recovery)
+    flow, target, turn, _ = await _commit_finish(store, service, completed_open_initial)
     NotificationConsumer(store.database, lambda: "user:alice").sweep()
     reply, = store.jobs.list_jobs(target.id)
     assert reply.payload["awaiting_turn"]
@@ -996,13 +988,13 @@ async def test_notification_turnover_before_activation(store, service, browser_r
 
 
 @pytest.mark.parametrize("mode", ["inherit", "mixed", "empty", "late", "busy", "retry", "restart", "long"])
-async def test_finish_delivers_only_committed_results_once(store, service, browser_recovery, mode, monkeypatch):
+async def test_finish_delivers_only_committed_results_once(store, service, completed_open_initial, mode, monkeypatch):
     from app.controler.workflow.service import ControlService
     from app.domain.flow_policy import FlowEvent
     from app.persistence.activity import ActivityStore
     from tests.flow_fixtures import apply_flow_event, enqueue_job
 
-    flow, target, turn, job = await _commit_finish(store, service, browser_recovery, mode)
+    flow, target, turn, job = await _commit_finish(store, service, completed_open_initial, mode)
     source = turn.source
     if mode == "restart":
         NotificationConsumer(store.database, lambda: None).sweep()
@@ -1023,9 +1015,7 @@ async def test_finish_delivers_only_committed_results_once(store, service, brows
         assert store.jobs.list_jobs(target.id)[-1].payload["awaiting_turn"]
     assert store.assignments.finish_assignment(initial.id, "worker-c", "start", models.JobState.DONE, "epoch")
     report_settled(store, initial.id, epoch="epoch")
-    delivery = store.attempts.bind_delivery(target.required_attempt_id, "flow/842")
-    delivery.pr_number, delivery.state = 842, models.DeliveryState.OPEN
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, target, "flow/842", 842)
     apply_flow_event(store, target, FlowEvent.DELIVERY_APPLIED)
     for _ in range(2):
         NotificationConsumer(store.database, lambda: "user:alice").sweep()
@@ -1047,13 +1037,11 @@ async def test_finish_delivers_only_committed_results_once(store, service, brows
     assert not sender.notify and sender.request_id != turn.request_id
 
 
-async def test_queued_delegate_cannot_restart_a_failed_turn(store, service, browser_recovery):
-    flow, subject, _ = browser_recovery
+async def test_queued_delegate_cannot_restart_a_failed_turn(store, service, completed_open_initial):
+    flow, subject, *_ = completed_open_initial
     service.append_agent_task(flow.id, "Start", str(uuid4()))
-    job = JobSchedulingService(store.database).assign_job("worker-a", "check", "epoch")
-    task = await subject.prepare(job)
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "check", "epoch")
-    subject.mark_started(job, "worker-a")
+    job, task = await prepare_followup(store, subject, "check")
+    start_coding(store, subject, job, task.attempt_id, "check")
     turn = TurnContext(source="flow:123", source_attempt_id=17, request_id=str(uuid4()))
     service.append_agent_task(flow.id, "Agent follow-up", turn.request_id, turn=turn)
     failed = verified_result(task, exit_code=1, output=None, failure_stage="execution")
@@ -1069,8 +1057,8 @@ async def test_queued_delegate_cannot_restart_a_failed_turn(store, service, brow
 
 @pytest.mark.parametrize("digest", [True, False])
 @pytest.mark.isolated_schema
-async def test_notification_key_upgrade_preserves_pending_delivery(store, service, browser_recovery, digest):
-    _, _, turn, job = await _commit_finish(store, service, browser_recovery)
+async def test_notification_key_upgrade_preserves_pending_delivery(store, service, completed_open_initial, digest):
+    _, _, turn, job = await _commit_finish(store, service, completed_open_initial)
     NotificationConsumer(store.database, lambda: None).sweep()
     fields = "recipient,target_attempt,request_id,state,tries,reason,due_at"
     before = store.database.all(f"SELECT {fields},recipient_digest,payload FROM notify ORDER BY recipient")
@@ -1093,8 +1081,8 @@ def _notice(store, target, sender, event, *, message="Please check"):
     )
 
 
-async def test_concurrent_notifications_one_turn_and_pinned_replies(store, service, browser_recovery):
-    target, subject, _ = browser_recovery
+async def test_concurrent_notifications_one_turn_and_pinned_replies(store, service, completed_open_initial):
+    target, subject, *_ = completed_open_initial
     senders = [store.flows.create_flow(target.repo, number, target.installation_id) for number in (842, 843)]
     for index, sender in enumerate(senders):
         _notice(store, target, sender, index + 1)
@@ -1121,8 +1109,7 @@ async def test_concurrent_notifications_one_turn_and_pinned_replies(store, servi
     assert {m.turn.source for m in batch.members} == {f"flow:{s.id}" for s in senders}
     assert len({m.turn.request_id for m in batch.members}) == 3
     assert store.database.scalar("SELECT count(*) FROM notify WHERE state='active'") == 3
-    assert store.assignments.start_assignment(job.id, task.attempt_id, "worker-a", "batch", "epoch")
-    subject.mark_started(job, "worker-a")
+    start_coding(store, subject, job, task.attempt_id, "batch")
     _notice(store, target, senders[1], 4)
     consumers[0].sweep()
     assert store.jobs.get_job(job.id).payload["notification_batch"] == batch.model_dump(mode="json")
@@ -1139,8 +1126,8 @@ async def test_concurrent_notifications_one_turn_and_pinned_replies(store, servi
     }
 
 
-def test_notification_queue_boundaries(store, service, browser_recovery):
-    sender, _, _ = browser_recovery
+def test_notification_queue_boundaries(store, service, completed_open_initial):
+    sender, *_ = completed_open_initial
     target = store.flows.create_flow(sender.repo, 842, sender.installation_id)
     consumer = NotificationConsumer(store.database, lambda: None)
     for index in range(33):
@@ -1158,8 +1145,8 @@ def test_notification_queue_boundaries(store, service, browser_recovery):
     assert "c" * 17000 in jobs[-1].payload["instruction"]
 
 
-def test_notification_reclaim_and_unknown_event_isolation(store, browser_recovery):
-    sender, _, _ = browser_recovery
+def test_notification_reclaim_and_unknown_event_isolation(store, completed_open_initial):
+    sender, *_ = completed_open_initial
     target = store.flows.create_flow(sender.repo, 842, sender.installation_id)
     receipts = NotificationStore(store.database)
     receipts.record(event_type="other", event_id="1", recipients={f"flow:{target.id}": target.required_attempt_id},
@@ -1197,8 +1184,8 @@ def test_missing_legacy_result_rolls_back_upgrade(store):
     assert store.database.scalar("SELECT to_regclass('notify')") is None
 
 
-def test_notifications_from_replaced_sender_are_separate(store, service, browser_recovery):
-    target, _, _ = browser_recovery
+def test_notifications_from_replaced_sender_are_separate(store, service, completed_open_initial):
+    target, *_ = completed_open_initial
     sender = store.flows.create_flow(target.repo, 842, target.installation_id)
     _notice(store, target, sender, 1)
     old = sender.required_attempt_id

@@ -131,7 +131,7 @@ async def test_failed_turn_keeps_confirmed_id_and_redacts_job_credentials(tmp_pa
         init = json.dumps({"event": "init", "conversation_id": NATIVE_ID}).encode()
         return ProcessResult(init + b"\n", f"rejected {token}".encode(), 1)
 
-    monkeypatch.setattr("app.worker.agents.agy.run_cli_process", fail)
+    monkeypatch.setattr("app.worker.agents.cli_launcher.run_cli_process", fail)
     result = await AgyAgent(trusted_host=True).start(
         "task", tmp_path, context=CodingExecutionContext(mcp_url="http://localhost/mcp", mcp_token=SecretStr(token)),
     )
@@ -202,7 +202,7 @@ async def test_task_images_and_git_capability_are_scoped_to_the_turn(tmp_path, m
         owned.extend([image, wrapper])
         return ProcessResult(b"", b"rejected: job-token", 1)
 
-    monkeypatch.setattr("app.worker.agents.agy.run_cli_process", cli)
+    monkeypatch.setattr("app.worker.agents.cli_launcher.run_cli_process", cli)
     prompt = build_initial_prompt("Read image", "Use Git")
     result = await AgyAgent(trusted_host=True).start(prompt, tmp_path, context=context)
     assert result.failure_detail == "rejected: [REDACTED]"
@@ -227,7 +227,7 @@ async def test_agy_rejects_invalid_session_id_and_redacts_mcp_token_in_read_only
         ])).encode()
         return ProcessResult(out, b"", 0)
 
-    monkeypatch.setattr("app.worker.agents.agy.run_cli_process", run)
+    monkeypatch.setattr("app.worker.agents.cli_launcher.run_cli_process", run)
     result = await AgyAgent(trusted_host=True).start(
         "inspect", tmp_path,
         context=CodingExecutionContext(read_only=True, mcp_url="http://127.0.0.1:9/mcp", mcp_token=SecretStr(token)),

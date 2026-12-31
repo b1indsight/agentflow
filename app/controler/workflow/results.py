@@ -441,6 +441,14 @@ class ResultApplication:
                 self._commit(tx, flow, current, plan, None if ask_retried else failure, effects.remote)
         if failure or plan.error:
             current.last_error = failure or plan.error or "result failed"
+            # Distinguish a rejected worker result from an execution or follow-up queue failure.
+            rejected_result = not failure and (
+                (plan.run is not None and plan.run.exit_code == 0)
+                or (current.kind is JobKind.ASK and _ask_result(current) is not None)
+            )
+            baseline_failed = current.kind in {JobKind.INITIAL, JobKind.ASK} and effects.failure is not None
+            if rejected_result or baseline_failed or ask_branch_conflict is not None:
+                current.verify_last_error = current.last_error
             ResultStore(tx).skip_remaining(job_id, current.last_error)
         if state is JobState.FAILED and current.uses_workspace:
             ActivityStore(tx).append(flow.id, _coding_failure(

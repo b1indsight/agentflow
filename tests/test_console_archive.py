@@ -16,11 +16,13 @@ from app.persistence.activity import ActivityStore
 from app.persistence.attempt_archives import AttemptArchiveStore
 from app.persistence.console import ConsoleStore
 from tests.flow_fixtures import (
+    EVENT_FOR_STATE,
     activity_record,
     apply_flow_event,
     enqueue_job,
     later,
     publish_activity,
+    sql_exec,
 )
 from tests.test_cancel_drain import running
 from tests.workspace_fixtures import register_worker
@@ -144,8 +146,7 @@ def test_current_projection_and_history_rollback_with_facts(store, activity, flo
     assert activity.history(flow.id, flow.required_attempt_id) == history_before
     flow = apply_flow_event(store, flow, FlowEvent.RESULT_FAILED)
     assert console.detail(flow.id).phase == "blocked"
-    with store._db.connection() as connection:
-        connection.execute("UPDATE console_flows SET facts='{}' WHERE flow_id=%s", (flow.id,))
+    sql_exec(store, "UPDATE console_flows SET facts='{}' WHERE flow_id=%s", (flow.id,))
     console.rebuild(flow.id)
     assert console.detail(flow.id).lifecycle is FlowState.BLOCKED
 
@@ -200,12 +201,7 @@ def test_delivery_facts_cannot_override_flow_phase_or_issue_ownership(
             if state is FlowState.FINALIZING:
                 flow.archive_reason = ArchiveReason.SUCCEEDED
                 flow.archive_summary = "Awaiting cleanup"
-            store.flows.using(context.database).transition(flow, {
-                FlowState.RUNNING: FlowEvent.JOB_CLAIMED,
-                FlowState.REVIEW: FlowEvent.DELIVERY_APPLIED,
-                FlowState.BLOCKED: FlowEvent.RESULT_FAILED,
-                FlowState.FINALIZING: FlowEvent.FINALIZATION_REQUESTED,
-            }[state])
+            store.flows.using(context.database).transition(flow, EVENT_FOR_STATE[state])
     console = ConsoleStore(store._db)
     before = console.detail(flow.id)
     delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/7")
@@ -370,11 +366,10 @@ def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_th
     assert store.flows.get_active_flow(flow.repo, flow.issue_number) is None
 
 
-def test_late_description_cannot_regress_current_title_after_unchanged_newer_observation(store, activity):
-    flow = store.flows.create_flow("owner/repo", 7, 42)
-    item = activity_record(flow, "description:7", "issue.description", "description", "owner", title="A")
-    activity.append(flow.id, item)
-    activity.append(flow.id, later(item, 3))
-    activity.append(flow.id, later(item, 2, title="B"))
-    assert ConsoleStore(store._db).detail(flow.id).title == "A"
-    assert activity.versions(flow.id, item.key).total == 3
+def test_late_description_cannot_regress_current_title_after_unchanged_newer_observation(store, activity, issue_flow):
+    item = activity_record(issue_flow, "description:7", "issue.description", "description", "owner", title="A")
+    activity.append(issue_flow.id, item)
+    activity.append(issue_flow.id, later(item, 3))
+    activity.append(issue_flow.id, later(item, 2, title="B"))
+    assert ConsoleStore(store._db).detail(issue_flow.id).title == "A"
+    assert activity.versions(issue_flow.id, item.key).total == 3

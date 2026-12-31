@@ -11,11 +11,11 @@ from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, 
 from app.github import PullRequest
 from app.plugins import get_plugin_manager
 from app.plugins.hookspecs import hookimpl
-from tests.flow_fixtures import enqueue_job, sql_exec
+from tests.flow_fixtures import bind_open_pr, commit_result, enqueue_job, sql_exec
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
 from tests.test_merge import route_merge
-from tests.workspace_fixtures import register_worker
+from tests.workspace_fixtures import confirm_stop, register_worker
 
 
 def queued_initial(store):
@@ -91,9 +91,7 @@ def test_drain_survives_reconnect_and_allows_bound_followup(store, service):
     assert store.assignments.finish_assignment(next_job.id, "w", "revision", JobState.DONE, "next")
     service.cancel(flow)
     stop, = store.stops.pending_for_worker("w")
-    assert store.stops.confirm(
-        "w", ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"), "next"
-    )
+    assert confirm_stop(store, "w", stop, "next")
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
     another = store.flows.create_flow("owner/another", 2, 1)
     register_worker(store, "w", repo=another.repo, epoch="next")
@@ -113,9 +111,7 @@ def test_never_dispatched_cancel_needs_no_stop(store, service):
 @pytest.mark.parametrize("reconnect", [False, True])
 async def test_merge_during_cancel_retains_binding_until_original_stop_settles(store, service, reconnect):
     flow, job = running(store)
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
-    delivery.state, delivery.pr_number, delivery.head_sha = DeliveryState.OPEN, 17, "b" * 40
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, flow, "flow/1", 17, head="b" * 40)
     service.cancel(flow)
     stop, = store.stops.pending_for_worker("w")
     binding = store.flows.get_flow_execution(flow.id)
@@ -129,9 +125,7 @@ async def test_merge_during_cancel_retains_binding_until_original_stop_settles(s
     successor = store.flows.create_flow(flow.repo, 2, 1)
     queued = enqueue_job(store, successor.id, JobKind.INITIAL)
     assert JobSchedulingService(store.database).assign_job("w", "before-stop", "epoch") is None
-    assert store.stops.confirm(
-        "w", ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"), "epoch"
-    )
+    assert confirm_stop(store, "w", stop, "epoch")
     assert store.flows.get_flow_execution(flow.id).released_at is not None
     epoch = "reconnected" if reconnect else "epoch"
     if reconnect:
@@ -147,7 +141,7 @@ async def test_merge_during_cancel_retains_binding_until_original_stop_settles(s
 def test_unresolved_dispatched_effect_blocks_stop_except_skipped_status_labels(store, service, kind):
     flow, job = running(store)
     # Only skipped display updates can settle without a remote receipt, not other writes.
-    with store.connection() as conn:
+    with store.database.connection() as conn:
         conn.execute(
             "INSERT INTO result_applications(job_id,digest,plan,created_at) VALUES(%s,'digest','{}',now())",
             (job.id,),
@@ -184,24 +178,20 @@ def test_stopped_writer_does_not_block_its_pending_terminal_application(store, s
     assert [s.state for s in store.stops.pending_for_worker("w")] == ["stopped"]
     assert all(w.current_job_id is None for w in store.workers.list_workspaces("w"))
     assert store.flows.get_flow_execution(flow.id).released_at is None
-    assert store.jobs.complete_persisted_result(job.id, JobState.FAILED)
+    assert commit_result(store, job.id, JobState.FAILED)
     assert store.stops.confirm("w", receipt, "epoch")
     assert store.flows.get_flow(flow.id).state is FlowState.ARCHIVED
 
 
 async def test_finished_flow_releases_issue_while_workspace_waits_for_stop(store, service):
     flow, _job = running(store)
-    delivery = store.attempts.bind_delivery(flow.required_attempt_id, "flow/1")
-    delivery.state, delivery.pr_number = DeliveryState.OPEN, 17
-    store.attempts.update_delivery(delivery)
+    bind_open_pr(store, flow, "flow/1", 17)
     service.cancel(flow)
     assert store.flows.get_active_flow(flow.repo, flow.issue_number) is None
     assert store.flows.get_flow_execution(flow.id).released_at is None
     await route_merge(store, flow)
     stop, = store.stops.pending_for_worker("w")
-    assert store.stops.confirm(
-        "w", ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"), "epoch"
-    )
+    assert confirm_stop(store, "w", stop, "epoch")
     store._db._clock = lambda: flow.created_at + timedelta(days=1)
     store.workers.recover_abandoned_assignments()
     store._db._clock = lambda: flow.created_at + timedelta(days=2)
@@ -322,7 +312,7 @@ async def test_cancelled_creation_persists_pr_identity_and_merge_before_stop(
         head_sha="a" * 40,
         base_sha="b" * 40,
         merged=remote_state == "merged",
-        merged_at=store.now() if remote_state == "merged" else None,
+        merged_at=store.database.now() if remote_state == "merged" else None,
         merge_commit_sha="c" * 40 if remote_state == "merged" else None,
     )
     github = RecordingGitHub()
@@ -355,9 +345,7 @@ async def test_cancelled_creation_persists_pr_identity_and_merge_before_stop(
         FlowState.ARCHIVED if remote_state == "merged" else FlowState.FINALIZING
     )
     stop, = store.stops.pending_for_worker("w")
-    assert store.stops.confirm(
-        "w", ExecutionStopped(**stop.fence().model_dump(), execution_nonce="owned"), "epoch"
-    )
+    assert confirm_stop(store, "w", stop, "epoch")
     if remote_state == "merged":
         assert current.archive_reason is ArchiveReason.SUCCEEDED
         notice = store.jobs.list_jobs(flow.id)[-1]

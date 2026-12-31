@@ -36,6 +36,7 @@ from app.domain.models import CODING_BACKENDS, CodingBackend, PushCapability
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.base import CodingAgent
+from app.worker.agents.cli_launcher import CliLauncherFactory
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.history_links import read_history
 from app.worker.agents.history_store import HistoryStore
@@ -48,7 +49,6 @@ from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.health import HealthFile
 from app.worker.native_history import HistoryQuery as NativeHistoryQuery
-from app.worker.permissions import FULL_ACCESS
 from app.worker.state.database import WORKER_ID, KeyValue
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.state.record import ExecutionRecord
@@ -213,15 +213,16 @@ class WorkerRuntime:
     @cached_property
     def _agents(self) -> dict[str, CodingAgent]:
         # Coding, inference, history and files share instances; per-run state stays in each call.
+        launcher_factory = CliLauncherFactory()
         return {
             "agy": AgyAgent(trusted_host=self.settings.trusted_host_execution,
-                            permissions=FULL_ACCESS, timeout=self.settings.agy_run_timeout_seconds),
+                            launcher_factory=launcher_factory, timeout=self.settings.agy_run_timeout_seconds),
             "codex": CodexAgent(trusted_host=self.settings.trusted_host_execution,
-                                permissions=FULL_ACCESS,
+                                launcher_factory=launcher_factory,
                                 history_store=self.history_store,
                                 timeout=self.settings.codex_run_timeout_seconds),
             "amp": AmpCodingAgent(trusted_host=self.settings.trusted_host_execution,
-                                  permissions=FULL_ACCESS,
+                                  launcher_factory=launcher_factory,
                                   history_root=self.settings.worker_root / "amp-history",
                                   timeout=self.settings.amp_run_timeout_seconds),
         }
@@ -308,21 +309,6 @@ class WorkerRuntime:
             cleanup.push_async_callback(workspace.aclose)
         cleanup.push_async_callback(state.aclose)
         return callbacks
-
-    async def _serve_connection(self, transport: Transport) -> None:
-        """Internal single-connection entry enforcing runtime environment and root-lock checks."""
-        validate_worker_environment(self.settings)
-        if self.settings.execute and not self.root_lock.locked:
-            raise WorkerStartupError("worker root lock must be held before serving a connection")
-        self._initialize_for_connection()
-        await self.transport.serve(transport, self._build_callbacks)
-
-    async def _run_connections(self, transport: Transport | None = None) -> None:
-        """Internal reconnect loop entry enforcing runtime environment and root-lock checks."""
-        validate_worker_environment(self.settings)
-        if (self.settings.execute or transport is None) and not self.root_lock.locked:
-            raise WorkerStartupError("worker root lock must be held before serving a connection")
-        await self._start_transport(transport)
 
     @cached_property
     def coding_agent(self) -> CodingAgent:
