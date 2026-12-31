@@ -11,16 +11,24 @@ from app.persistence.console_schema import CONSOLE_FACTS_VIEW
 from app.persistence.schema import ATTEMPT_ARCHIVE_INDEX, JOB_KIND_CONSTRAINT
 
 
+def _remove_session_fields(result: dict[str, Any]) -> None:
+    result.pop("session_id", None)
+    if isinstance(result.get("output"), dict):
+        result["output"].pop("session_id", None)
+    if result.get("kind") == "revision":
+        result.pop("previous_session_id", None)
+        result.pop("session_generation", None)
+        for invocation in result.get("invocations", []):
+            invocation.pop("session_id", None)
+
+
 def convert_receipt(inbox: dict[str, Any], digest: str) -> str:
     """Verify the original receipt before removing private fields and recomputing its checksum."""
     old = inbox.get("terminal", inbox)
     terminal = {k: v for k, v in old.items() if k not in ("connection_epoch", "protocol_version")}
     if not matches_terminal_digest(terminal, digest):
         raise ValueError("old receipt checksum mismatch")
-    result = terminal["result"]
-    result.pop("session_id", None)
-    if isinstance(result.get("output"), dict):
-        result["output"].pop("session_id", None)
+    _remove_session_fields(terminal["result"])
     return terminal_digest(terminal)
 
 
@@ -42,9 +50,9 @@ def _receipts(c: Connection[dict[str, Any]]) -> None:
             if (plan := row["plan"]) is not None:
                 if plan["digest"] != old or row["digest"] != old or plan["job_id"] != job:
                     raise ValueError("result plan conflicts with inbox")
-                for key in ("run", "pr_turn"):
+                for key in ("run", "pr_turn", "revision"):
                     if plan.get(key):
-                        plan[key].pop("session_id", None)
+                        _remove_session_fields(plan[key])
                 plan["digest"] = digest
                 c.execute("UPDATE result_applications SET plan=%s,digest=%s WHERE job_id=%s", (Jsonb(plan), digest, job))
 
@@ -66,6 +74,17 @@ UPDATE console_activity SET
                 ELSE metadata->>'record_id' END)
              ELSE '{}'::jsonb END
  WHERE source='worker' AND metadata ? 'session_id';
+-- Session rows and an Attempt checkpoint can coexist. A shorter checkpoint would
+-- truncate already published history on the next append. Keep its scan state together.
+WITH checkpoints AS (
+    SELECT flow_id,source,row_number() OVER (
+        PARTITION BY flow_id,split_part(source,':',2)
+        ORDER BY CASE WHEN cursor ~ '^[0-9]+$' THEN cursor::numeric END DESC NULLS LAST,
+                 last_success_at DESC NULLS LAST,source
+    ) AS priority FROM console_sync WHERE source LIKE 'worker:%'
+)
+DELETE FROM console_sync s USING checkpoints c
+ WHERE (s.flow_id,s.source)=(c.flow_id,c.source) AND c.priority>1;
 UPDATE console_sync SET source=split_part(source,':',1)||':'||split_part(source,':',2)
  WHERE source LIKE 'worker:%:%';
 UPDATE console_sync SET cursor=NULL,reason=CASE WHEN reason='no_session' THEN 'no_attempt' ELSE reason END

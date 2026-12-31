@@ -61,6 +61,12 @@ async def test_controller_startup_preserves_published_history_and_receipts(store
                   " WHERE flow_id=%s AND source='worker'", (flow.id,))
         c.execute("INSERT INTO console_sync(flow_id,source,pending,status,cursor,last_success_at)"
                   " VALUES (%s,%s,false,'available',%s,now())", (flow.id, f"worker:{attempt}:0:{SESSION}", offset))
+        # Older sessions can coexist with the published Attempt checkpoint, even after a later scan.
+        c.execute("INSERT INTO console_sync(flow_id,source,pending,status,last_success_at)"
+                  " VALUES (%s,%s,false,'available',now()+interval '1 day')",
+                  (flow.id, f"worker:{attempt}:0:older"))
+        c.execute("INSERT INTO console_sync(flow_id,source,pending,status,cursor)"
+                  " VALUES (%s,%s,false,'available','9')", (flow.id, f"worker:{attempt}"))
         c.execute("UPDATE jobs SET result_digest='corrupt' WHERE id=%s", (job,))
     with pytest.raises(ValueError, match="checksum mismatch"):
         store.init_db()
@@ -104,11 +110,56 @@ async def test_controller_startup_preserves_published_history_and_receipts(store
     assert store.database.scalar("SELECT cursor FROM console_sync WHERE flow_id=%s AND source='worker'", (flow.id,)) is None
     assert store.database.scalar("SELECT cursor FROM console_sync WHERE flow_id=%s AND source=%s",
                                  (flow.id, f"worker:{attempt}")) == offset
+    assert not store.database.scalar("SELECT count(*) FROM console_sync WHERE source LIKE %s", ("worker:%:%",))
     # The first refresh after cutover starts on page one. Existing bytes must stay published only once.
     writer = HistoryWriter(tmp_path, flow.id, attempt, offset)
     item = activity_record(flow, row["key"], "worker", "message", "assistant", attempt_id=attempt, body="hello")
     assert not ActivityStore(store.database).append_worker(flow.id, item, writer, record)
     assert writer.flush() == offset
+
+
+@pytest.mark.isolated_schema
+@pytest.mark.parametrize("kind", ["revision", "coding"])
+async def test_upgrade_preserves_retired_coding_receipts(store, completed_open_initial, kind):
+    # Pre-unification results carried an explicit kind and revision plans copied the full result.
+    flow, _, _, request, _ = completed_open_initial
+    job = request.arguments.job_id
+    result = {
+        "kind": kind, "session_id": SESSION, "last_message": "published", "exit_code": 0,
+        "failure_stage": None, "failure_detail": None, "vcs_backend": "git", "branch": "topic",
+        "commit_sha": None, "remote_sha": None,
+    }
+    if kind == "revision":
+        result.update(flow_id=flow.id, attempt_id=flow.required_attempt_id, batch_id=3, feedback_refs=[],
+                      previous_session_id=SESSION, session_generation=1, mode="resume", clean_worktree=True,
+                      invocations=[{"mode": "resume", "session_id": SESSION, "exit_code": 0, "failure": None}],
+                      output={"summary": "fixed", "vcs_backend_used": "git", "addressed": [], "deferred": [],
+                              "needs_clarification": []})
+    else:
+        result.update(pushed=True, open_pr_call_id=None, delivery_receipt=None)
+    with store.database.connection() as c:
+        c.execute("ALTER INDEX attempt_archive_job_identity RENAME TO worker_archive_job_identity")
+        payload = c.execute("SELECT result_payload FROM jobs WHERE id=%s", (job,)).fetchone()["result_payload"]
+        payload["terminal"]["result"] = result
+        old = terminal_digest(payload["terminal"])
+        c.execute("UPDATE jobs SET result_payload=%s,result_digest=%s WHERE id=%s", (Jsonb(payload), old, job))
+        plan = {"job_id": job, "digest": old, "revision": result if kind == "revision" else None}
+        c.execute("UPDATE result_applications SET plan=%s,digest=%s WHERE job_id=%s", (Jsonb(plan), old, job))
+    store.init_db()
+    current = store.jobs.get_job(job)
+    inbox = decode_result_inbox(current.result_payload, job_id=job, assignment_token=current.assignment_token,
+                                result_digest=current.result_digest)
+    migrated = inbox.terminal.model_dump(mode="json")["result"]
+    assert migrated["kind"] == kind and migrated["last_message"] == "published"
+    plan = store.database.scalar("SELECT plan FROM result_applications WHERE job_id=%s", (job,))
+    assert plan["digest"] == current.result_digest != old
+    assert SESSION not in json.dumps([current.result_payload, plan])
+    if kind == "revision":
+        assert migrated == plan["revision"]
+        assert migrated["output"]["summary"] == "fixed"
+        assert migrated["invocations"][0]["exit_code"] == 0
+    else:
+        assert migrated["pushed"]
 
 
 @pytest.mark.isolated_schema

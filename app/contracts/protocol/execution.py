@@ -29,8 +29,11 @@ from app.domain.ask import AskFailure, StandaloneAskInput, StandaloneAskOutput
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.jobs import CodingPurpose
 from app.domain.models import (
+    AddressedComment,
     CodingBackend,
     CodingOutput,
+    DeferredComment,
+    FeedbackRef,
     Job,
     JobKind,
     JobState,
@@ -169,7 +172,7 @@ class CodingTaskResult(ProtocolModel):
 
 
 class InitialTaskResult(CodingTaskResult):
-    """Original combined-job receipt, including its historical digest."""
+    """Combined delivery receipt, also stored as 'coding' before turn unification."""
 
     last_message: str
     exit_code: int
@@ -183,7 +186,45 @@ class InitialTaskResult(CodingTaskResult):
     open_pr_call_id: str | None = None
     delivery_receipt: DeliveryReceipt | None = None
     input_request: str | None = Field(default=None, min_length=1, max_length=4000, exclude_if=lambda v: v is None)
-    kind: Literal["initial"] = "initial"
+    kind: Literal["initial", "coding"] = "initial"
+
+
+class _RevisionInvocation(ProtocolModel):
+    mode: Literal["resume", "fallback"]
+    exit_code: int
+    failure: str | None
+    after_push_expiry: bool = Field(default=False, exclude_if=lambda value: not value)
+
+
+class _RevisionOutput(ProtocolModel):
+    summary: str = Field(min_length=1)
+    vcs_backend_used: VcsKind
+    addressed: list[AddressedComment]
+    deferred: list[DeferredComment]
+    needs_clarification: list[str]
+
+
+class HistoricalRevisionResult(CodingTaskResult):
+    """Settled revision evidence without private session bindings. Never a wire result."""
+
+    kind: Literal["revision"]
+    batch_id: int = Field(gt=0)
+    feedback_refs: list[FeedbackRef]
+    last_message: str
+    exit_code: int
+    flow_id: int = Field(gt=0)
+    attempt_id: int = Field(gt=0)
+    mode: Literal["resume", "fallback"]
+    invocations: list[_RevisionInvocation] = Field(max_length=3)
+    output: _RevisionOutput | None
+    failure_stage: str | None
+    failure_detail: str | None
+    vcs_backend: VcsKind | None
+    branch: str | None
+    commit_sha: str | None
+    remote_sha: str | None
+    clean_worktree: bool
+    baseline_sha: str | None = Field(default=None, min_length=1, exclude_if=lambda value: value is None)
 
 
 class CodingResult(CodingTaskResult):
@@ -242,7 +283,7 @@ class Succeeded(ExecutionIdentity):
     """Durable terminal data; never a standalone wire message."""
 
     type: Literal["succeeded"] = "succeeded"
-    result: ExecutionResult | InitialTaskResult | ArchiveResult | HistoricalArchiveResult
+    result: ExecutionResult | InitialTaskResult | HistoricalRevisionResult | ArchiveResult | HistoricalArchiveResult
 
 
 class Failed(ExecutionIdentity):
