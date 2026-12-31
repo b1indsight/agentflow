@@ -600,12 +600,37 @@ for (const width of [1440, 390]) {
     ui,
   }) => {
     await page.setViewportSize({ width, height: 900 });
-    let current = flowItem();
-    await mockFlows(page, () => [current]);
+    let current = flowItem({ title: "Build" });
+    await mockFlows(page, () => [
+      flowItem({
+        id: 45,
+        title: "Queue",
+        phase: "queued",
+        lifecycle: "queued",
+      }),
+      flowItem({ id: 44, title: "Run" }),
+      flowItem({
+        id: 43,
+        title: "Review",
+        phase: "review",
+        lifecycle: "review",
+      }),
+      current,
+      { ...blockedFlow, id: 41, title: "Blocked" },
+      { ...archivedFlow, id: 40, title: "Done" },
+    ]);
     await page.goto("/#flow/42/overview");
     await openWorkspaceActions(page);
-    const running = ui.railTabs("running").locator(".status-die");
-    const faces = running.locator(":scope > span:empty");
+    const titles = ui.inbox.locator(".flow-tab-title");
+    const initial = ["Blocked", "Review", "Run", "Build", "Queue"];
+    await expect(page.locator(".rail-group summary")).toHaveText([
+      "Inbox5",
+      "已归档1",
+    ]);
+    await expect(titles).toHaveText(initial);
+    const selected = ui.inbox.locator('[aria-current="page"]');
+    const die = selected.locator(".status-die");
+    const faces = die.locator(":scope > span:empty");
     await expect(faces).toHaveCount(6);
     await expect(faces.first()).toHaveCSS(
       "background-color",
@@ -615,7 +640,7 @@ for (const width of [1440, 390]) {
     const blue = await faces
       .first()
       .evaluate((face) => getComputedStyle(face).borderColor);
-    await expect(running).toHaveCSS("animation-duration", "8s");
+    await expect(die).toHaveCSS("animation-duration", "8s");
     await shot(page.locator(".rail"), `sidebar-dice-${width}`);
 
     async function update(detail: Partial<FlowDetail>) {
@@ -623,30 +648,35 @@ for (const width of [1440, 390]) {
         ...current,
         ...detail,
         state_version: current.state_version + 1,
-        title: `Flow · ${detail.lifecycle}`,
       };
-      // Reconnect refreshes the live list without closing the mobile drawer.
       await page.evaluate(() => window.dispatchEvent(new Event("online")));
-      await expect(ui.railTabs(current.phase)).toHaveText(current.title!);
+      await expect(selected).toHaveClass(new RegExp(`phase-${current.phase}`));
     }
 
     await freezeSidebar(page);
-    const runningRow = ui.railTabs("running");
-    const reviewRow = ui.railTabs("review");
-    const start = (await runningRow.boundingBox())!.y;
-    await update({ lifecycle: "finalizing" });
-    await expect(running).toHaveCSS("animation-name", "spin-die");
-    await update({ phase: "review", lifecycle: "review" });
-    const inboxRow = page.locator(".rail-inbox .flow-tab");
-    await expect(inboxRow).toHaveCSS("transform", "none");
-    await expect(inboxRow).toHaveCSS("opacity", "0");
-    function slidePath(tab: typeof runningRow) {
-      return tab.evaluate((row) => {
+    const start = (await selected.boundingBox())!.y;
+    await update({ lifecycle: "finalizing", title: "Finishing" });
+    await expect(selected.locator(".flow-tab-title")).toHaveText("Finishing");
+    await expect(die).toHaveCSS("animation-name", "spin-die");
+    await update({ phase: "blocked", lifecycle: "blocked", title: "Build" });
+    await expect(titles).toHaveText([
+      "Build",
+      "Blocked",
+      "Review",
+      "Run",
+      "Queue",
+    ]);
+    await expect(selected).toHaveCSS("opacity", "1");
+    await expect(selected).toHaveAccessibleDescription("受阻");
+    function slidePath() {
+      return selected.evaluate((row) => {
         const [slide] = row.getAnimations();
         slide.currentTime = 0;
         const from = row.getBoundingClientRect().top;
-        const heading = row.closest("details")!.querySelector("summary")!;
-        const headingStart = heading.getBoundingClientRect().top;
+        const sibling = row
+          .closest("nav")!
+          .querySelector('[data-slide-id="41"]')!;
+        const siblingStart = sibling.getBoundingClientRect().top;
         slide.currentTime = 40;
         const early = row.getBoundingClientRect().top;
         for (const animation of row
@@ -657,40 +687,50 @@ for (const width of [1440, 390]) {
           from,
           early,
           to: row.getBoundingClientRect().top,
-          headingShift: heading.getBoundingClientRect().top - headingStart,
+          siblingShift: sibling.getBoundingClientRect().top - siblingStart,
         };
       });
     }
-    const path = await slidePath(reviewRow);
+    const path = await slidePath();
     expect(path.from).toBeCloseTo(start);
-    expect(path.to).toBeGreaterThan(start);
-    expect(path.early).toBeGreaterThan(start);
-    expect(path.early - start).toBeLessThan((path.to - start) / 8);
-    expect(path.headingShift).not.toBe(0);
-    await expect(inboxRow).toHaveCSS("opacity", "1");
-    for (const die of [
-      ui.railTabs("review").locator(".status-die"),
-      page.locator(".rail-inbox .status-die"),
-    ]) {
-      await expect(die).toHaveCSS("animation-name", "none");
-      await expect(die.locator("span").first()).not.toHaveCSS(
-        "border-color",
-        blue,
-      );
-    }
-    await shot(page.locator(".rail"), `sidebar-dice-review-${width}`);
+    expect(path.to).toBeLessThan(start);
+    expect(path.early).toBeLessThan(start);
+    expect(start - path.early).toBeLessThan((start - path.to) / 8);
+    expect(path.siblingShift).toBeGreaterThan(0);
+    await expect(die).toHaveCSS("animation-name", "none");
+    await expect(faces.first()).not.toHaveCSS("border-color", blue);
+    await shot(page.locator(".rail"), `sidebar-dice-blocked-${width}`);
     await update({ phase: "running", lifecycle: "running" });
-    await expect(running).toHaveCSS("animation-name", "spin-die");
+    await expect(titles).toHaveText(initial);
+    await expect(die).toHaveCSS("animation-name", "spin-die");
     await expect(faces.first()).toHaveCSS("border-color", blue);
-    const back = await slidePath(runningRow);
+    const back = await slidePath();
     expect(back.from).toBeCloseTo(path.to);
     expect(back.to).toBeCloseTo(start);
     await page.emulateMedia({ reducedMotion: "reduce" });
-    await expect(running).toHaveCSS("animation-name", "none");
+    await expect(die).toHaveCSS("animation-name", "none");
     await update({ phase: "review", lifecycle: "review" });
-    expect(await reviewRow.evaluate((row) => row.getAnimations().length)).toBe(
+    expect(await selected.evaluate((row) => row.getAnimations().length)).toBe(
       0,
     );
+    await ui.archived.locator("summary").click();
+    await expect(ui.railTabs("archived")).toHaveText("Done");
+    await page.emulateMedia({ reducedMotion: "no-preference" });
+    current = {
+      ...archivedFlow,
+      title: "Build",
+      state_version: current.state_version + 1,
+    };
+    await page.evaluate(() => window.dispatchEvent(new Event("online")));
+    await expect(page.locator(".rail-group summary")).toHaveText([
+      "Inbox4",
+      "已归档2",
+    ]);
+    const archived = ui.archived.locator('[aria-current="page"]');
+    await expect(archived).toHaveText("Build");
+    expect(
+      await archived.evaluate((row) => row.getAnimations().map((a) => a.id)),
+    ).toContain("sidebar-slide");
   });
 }
 
@@ -700,12 +740,13 @@ test("sidebar retargets a live slide and preserves the Inbox fade", async ({
 }) => {
   // Fast updates can reverse a slide, keep a pending Inbox entry, or hide its destination.
   let current = flowItem();
-  await mockFlows(page, () => [current]);
+  const other = flowItem({ id: 41, phase: "review", lifecycle: "review" });
+  await mockFlows(page, () => [current, other]);
   await page.goto("/#flow/42/overview");
   await expect(ui.railTabs("running")).toBeVisible();
   await freezeSidebar(page);
   const rail = page.locator(".rail-scroll");
-  const inbox = rail.locator(".rail-inbox .flow-tab");
+  const inbox = ui.inbox.locator('[aria-current="page"]');
   async function update(phase: FlowDetail["phase"]) {
     current = flowItem({
       phase,
@@ -713,13 +754,15 @@ test("sidebar retargets a live slide and preserves the Inbox fade", async ({
       state_version: current.state_version + 1,
     });
     await page.evaluate(() => window.dispatchEvent(new Event("online")));
-    await expect(ui.railTabs(phase)).toHaveCount(1);
+    await expect(
+      ui.railTabs(phase).and(page.locator('[aria-current="page"]')),
+    ).toHaveCount(1);
   }
   function positions(time: number) {
     return rail.evaluate((root, t) => {
       for (const animation of root.getAnimations({ subtree: true }))
         if (animation.id.startsWith("sidebar-")) animation.currentTime = t;
-      return [".flow-tab[data-slide-id]", ".phase-queued summary"].map(
+      return ['[data-slide-id="42"]', '[data-slide-id="41"]'].map(
         (selector) => root.querySelector(selector)!.getBoundingClientRect().top,
       );
     }, time);
@@ -727,12 +770,15 @@ test("sidebar retargets a live slide and preserves the Inbox fade", async ({
   const start = await positions(0);
   await update("review");
   const midway = await positions(120);
-  expect(midway[0]).toBeGreaterThan(start[0]);
+  expect(midway[0]).toBeLessThan(start[0]);
   expect(midway[1]).toBeGreaterThan(start[1]);
   await update("running");
-  expect(await positions(0)).toEqual(midway);
+  const reversed = await positions(0);
+  expect(reversed[0]).toBeCloseTo(midway[0]);
+  expect(reversed[1]).toBeCloseTo(midway[1]);
   expect(await positions(320)).toEqual(start);
 
+  await update("archived");
   await update("review");
   await positions(200);
   const opacity = await inbox.evaluate((row) => getComputedStyle(row).opacity);
@@ -746,7 +792,7 @@ test("sidebar retargets a live slide and preserves the Inbox fade", async ({
       (root) =>
         root
           .getAnimations({ subtree: true })
-          .filter((a) => a.id.startsWith("sidebar-")).length,
+          .filter((a) => a.id === "sidebar-fade").length,
     ),
   ).toBe(0);
 });
@@ -756,8 +802,8 @@ test("sidebar keeps clipped Inbox entries visible and slides pagination controls
   ui,
 }) => {
   // A new review pushes the partially clipped first Inbox entry fully into view.
-  await page.setViewportSize({ width: 1440, height: 680 });
-  let current = flowItem();
+  let current = archivedFlow;
+  await page.setViewportSize({ width: 1440, height: 600 });
   const reviews = Array.from({ length: 5 }, (_, i) =>
     flowItem({
       phase: "review",
@@ -766,7 +812,11 @@ test("sidebar keeps clipped Inbox entries visible and slides pagination controls
       title: `Review ${i}`,
     }),
   );
-  const rows = () => [current, ...reviews];
+  const rows = () => [
+    current,
+    ...reviews,
+    ...Array.from({ length: 5 }, (_, i) => ({ ...archivedFlow, id: 30 - i })),
+  ];
   await mockFlows(page, rows);
   await mockJson(page, "**/api/flows?**", () =>
     flowsPage(rows(), {
@@ -777,6 +827,7 @@ test("sidebar keeps clipped Inbox entries visible and slides pagination controls
   );
   await page.goto("/#flow/42/overview");
   const rail = page.locator(".rail-scroll");
+  await ui.archived.locator("summary").click();
   const existing = rail
     .locator(".rail-inbox .flow-tab")
     .filter({ hasText: "Review 0" });
@@ -945,7 +996,7 @@ test("switching flows keeps navigation stable while only the detail panel loads 
   await page.goto("/#flow/42/conversation");
   await expect(ui.exactText("真实活动正文")).toBeVisible();
   const rail = page.getByRole("complementary", { name: "Flow 导航" });
-  const target = within(rail).exactButton(other.title);
+  const target = within(rail).button(other.title);
   await expect(target).toBeVisible();
   await page.waitForLoadState("networkidle");
   listReads.length = 0;
@@ -967,7 +1018,7 @@ test("switching flows keeps navigation stable while only the detail panel loads 
   await expect(ui.detail).toContainText("详情暂不可用");
   await expect(target).toBeFocused();
   await shot(page, "flow-panel-error");
-  await within(rail).exactButton("真实 DTO Flow").click();
+  await within(rail).button("真实 DTO Flow").click();
   await expect(ui.exactText("真实活动正文")).toBeVisible();
   await page.goBack();
   await expect(ui.detail).toContainText("详情暂不可用");
@@ -981,20 +1032,18 @@ test("switching flows keeps navigation stable while only the detail panel loads 
   const menu = ui.button("切换任务");
   const mobileRail = ui.namedDialog("Flow 导航");
   await menu.click();
-  await within(mobileRail).exactButton(other.title).click();
+  await within(mobileRail).button(other.title).click();
   await expect(ui.detail).toContainText("正在读取 Flow…");
   await expect(mobileRail).toHaveCount(0);
   await shot(page, "flow-panel-loading-mobile");
   await menu.click();
-  await expect(within(mobileRail).exactButton(other.title)).toHaveClass(
-    /active/,
-  );
+  await expect(within(mobileRail).button(other.title)).toHaveClass(/active/);
   await page.keyboard.press("Escape");
   finish();
   await expect(ui.detail).toContainText("详情暂不可用");
   await shot(page, "flow-panel-error-mobile");
   await menu.click();
-  await within(mobileRail).exactButton("真实 DTO Flow").click();
+  await within(mobileRail).button("真实 DTO Flow").click();
   await expect(ui.exactText("真实活动正文")).toBeVisible();
   await shot(page, "flow-panel-ready-mobile");
   expect(listReads).toHaveLength(0);
@@ -1832,17 +1881,15 @@ test("shared virtual lists preserve distant focus, omitted gaps and keyboard ord
     .button(/running Flow 69 /)
     .click();
   const rail = page.locator(".rail-scroll");
-  await expect(
-    rail.locator('[data-window-list="侧栏-queued"]'),
-  ).toHaveAttribute("data-window-count", "70");
-  await expect(
-    rail.locator('[data-window-list="侧栏-running"]'),
-  ).toHaveAttribute("data-window-count", "70");
+  await expect(rail.locator('[data-window-list="侧栏-inbox"]')).toHaveAttribute(
+    "data-window-count",
+    "140",
+  );
   await checkPinnedNavigation(
     rail,
-    within(rail).exactButton("queued Flow 0"),
-    within(rail).exactButton("queued Flow 1"),
-    within(rail).exactButton("running Flow 69"),
+    within(rail).button(/running Flow 0 /),
+    within(rail).button(/running Flow 1 /),
+    within(rail).button(/queued Flow 69 /),
   );
   await ui.exactTab("执行记录").click();
   await ui.button("读取更多执行记录").click();
@@ -2135,7 +2182,9 @@ test("open Flow overview follows its SSE events and resynchronizes on ready", as
       },
     },
   });
-  await expect(ui.railTabs("blocked")).toHaveText(sibling.title);
+  await expect(ui.railTabs("blocked").locator(".flow-tab-title")).toHaveText(
+    sibling.title,
+  );
   expect(detailReads).toEqual([null, "false"]);
   // The sibling update has rendered without another detail read to mask a stale overwrite.
   await expect(card).toContainText(selected.reason);
@@ -2336,12 +2385,16 @@ for (const query of ["", "is:active"]) {
     });
     await page.goto(`/?q=${query}#flow/42/overview`);
     // The shared snapshot still places the sibling in running when the event arrives.
-    await expect(ui.railTabs("running")).toHaveText([selected.title!]);
-    await expect(ui.railTabs("blocked")).toHaveText(sibling.title!);
-    await expect(page.locator(".rail-inbox .count")).toHaveText("1");
+    await expect(ui.railTabs("running").locator(".flow-tab-title")).toHaveText([
+      selected.title!,
+    ]);
+    await expect(ui.railTabs("blocked").locator(".flow-tab-title")).toHaveText(
+      sibling.title!,
+    );
+    await expect(ui.inbox.locator(".count")).toHaveText("2");
     expect(listReads).toEqual(expectedReads);
     reconnect();
-    await expect(page.locator(".rail-inbox .count")).toHaveText("0");
+    await expect(ui.inbox.locator(".count")).toHaveText("1");
     await expect(ui.railTabs("archived")).toHaveText(
       query ? [] : [sibling.title!],
     );
@@ -2488,9 +2541,7 @@ test("sidebar pagination wins over an in-flight refresh and survives the next sy
     });
   });
   await page.goto("/#flow/42/overview");
-  const more = within(page.locator(".rail-group.phase-running")).button(
-    "更多进行中任务",
-  );
+  const more = within(ui.inbox).button("更多进行中任务");
   await more.click();
   await expect(ui.railTabs("running")).toContainText(["第二页"]);
   const { promise: pending, resolve: hold } = deferred<Route>();
@@ -2574,9 +2625,11 @@ test("detail reads synchronize sidebar and board without reloading the page", as
   };
   await page.locator('.card[data-flow="42"]').click();
   await expect(ui.badge).toHaveText("受阻");
-  await expect(ui.railCount("running")).toHaveText("1");
-  await expect(ui.railTabs("blocked")).toHaveText(flow.title!);
-  await expect(ui.railCount("blocked")).toHaveText("1");
+  await expect(ui.railTabs("running")).toHaveCount(1);
+  await expect(ui.railTabs("blocked").locator(".flow-tab-title")).toHaveText(
+    flow.title!,
+  );
+  await expect(ui.inbox.locator(".count")).toHaveText("2");
   await ui.exactTab("概览").click();
   await expect(ui.taskFacts).toContainText("blocked / 受阻");
   expect(listReads).toEqual([]);
@@ -2594,15 +2647,17 @@ test("detail reads synchronize sidebar and board without reloading the page", as
   await refreshWorkspace(page);
   await expect(ui.badge).toHaveText("待审核");
   await expect(ui.railTabs("blocked")).toHaveCount(0);
-  await expect(ui.railCount("blocked")).toHaveText("0");
-  await expect(ui.railCount("review")).toHaveText("1");
+  await expect(ui.railTabs("review")).toHaveCount(1);
+  await expect(ui.inbox.locator(".count")).toHaveText("2");
 
   // Same-phase updates must also replace cached card titles.
   const updatedTitle = "更新后的任务标题";
   current = { ...current, title: updatedTitle, state_version: 5 };
   await refreshWorkspace(page);
   await expect(page.locator(".detail-head h1")).toHaveText(updatedTitle);
-  await expect(ui.railTabs("review")).toHaveText(updatedTitle);
+  await expect(ui.railTabs("review").locator(".flow-tab-title")).toHaveText(
+    updatedTitle,
+  );
   await shot(page, "detail-board-sync-review");
   await ui.exactButton("返回看板").click();
   await expect(ui.cards("review")).toContainText(updatedTitle);
@@ -2662,11 +2717,11 @@ test("retry disables both commands until commit, then refreshes detail and board
   await retry.click();
   await expect(ui.button("正在提交重试…")).toBeDisabled();
   await expect(ui.exactButton("归档")).toBeDisabled();
-  await expect(ui.railCount("blocked")).toHaveText("1");
+  await expect(ui.railTabs("blocked")).toHaveCount(1);
   finish();
   await expect(ui.executionStatus).toContainText("重试请求已受理");
   await expect(ui.badge).toHaveText("待处理");
-  await expect(ui.railCount("blocked")).toHaveText("0");
+  await expect(ui.railTabs("blocked")).toHaveCount(0);
   await ui.tab("会话").click();
   await expect(ui.exactText("真实活动正文")).toBeVisible();
   await page.evaluate(() => {
@@ -2755,13 +2810,13 @@ for (const width of [1440, 390]) {
     await expect(ui.badge).toHaveText("受阻");
     finish();
     await expect(ui.executionStatus).toContainText("归档请求已受理");
-    await expect(ui.railCount("running")).toHaveText("1");
+    await expect(ui.railTabs("running")).toHaveCount(1);
     await expect(ui.inbox.getByRole("status")).toHaveCount(0);
     await expect(ui.badge).toHaveText("进行中");
     await expect(ui.taskFacts).toContainText("finalizing / 进行中");
     await expect(ui.exactText("归档时间")).toHaveCount(0);
     await expect(ui.exactButton("重新开工")).toHaveCount(0);
-    await expect(ui.railCount("archived")).toHaveText("0");
+    await expect(ui.archived.locator(".count")).toHaveText("0");
     current = {
       ...current,
       lifecycle: "archived",
@@ -6313,7 +6368,7 @@ test("mobile detail keeps the status line and tabs in place while reading", asyn
   await expect(line).toBeVisible();
 });
 
-test("detail Inbox combines manual work with pagination, navigation, filtering and refresh", async ({
+test("detail Inbox combines unarchived work with pagination, navigation, filtering and refresh", async ({
   page,
   ui,
 }) => {
@@ -6381,8 +6436,8 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   );
   await page.goto("/#flow/42/overview");
   const inbox = ui.inbox;
-  await expect(inbox.locator("summary")).toHaveText("Inbox3");
-  await expect(inbox.locator(".flow-tab")).toHaveCount(2);
+  await expect(inbox.locator("summary")).toHaveText("Inbox5");
+  await expect(inbox.locator(".flow-tab")).toHaveCount(4);
   await expect(
     within(inbox).exactButton("等待人工审核 owner/agentflow · PR #87"),
   ).toBeVisible();
@@ -6392,15 +6447,17 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await expect(
     inbox.getByText(/需要人工处理 ·|受阻待处理|待审核 \/ 合并/),
   ).toHaveCount(0);
-  await expect(
-    inbox.getByText(/执行中的任务|已归档任务|排队中的任务/),
-  ).toHaveCount(0);
+  await expect(inbox.getByText("已归档任务")).toHaveCount(0);
   await within(inbox).button("更多受阻任务").click();
-  await expect(inbox.locator(".flow-tab")).toHaveCount(3);
+  await expect(inbox.locator(".flow-tab-title")).toHaveText([
+    "等待修复与重试",
+    "等待归档处理",
+    "等待人工审核",
+    "执行中的任务",
+    "排队中的任务",
+  ]);
   await expect(within(inbox).button("更多受阻任务")).toHaveCount(0);
-  await expect(page.locator(".phase-archived.rail-group")).not.toHaveAttribute(
-    "open",
-  );
+  await expect(ui.archived).not.toHaveAttribute("open");
   const railHead = page.locator(".rail-head");
   const statusLine = ui.statusLine;
   for (const width of [1024, 1440]) {
@@ -6512,15 +6569,15 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await openSearch.click();
   await search.fill("status:running");
   await search.press("Enter");
-  await expect(inbox.locator("summary")).toHaveText("Inbox0");
-  await expect(inbox.getByText("当前筛选下暂无待人工处理的任务")).toBeVisible();
-  await shot(page, "inbox-revision-empty");
+  await expect(inbox.locator("summary")).toHaveText("Inbox1");
+  await expect(inbox.locator(".flow-tab-title")).toHaveText("执行中的任务");
+  await shot(page, "inbox-revision-running");
   await openSearch.click();
   await within(dialog).button("清空搜索条件").click();
   await search.press("Escape");
   await expect(dialog).toBeHidden();
   await expect(openSearch).toBeFocused();
-  await expect(inbox.locator("summary")).toHaveText("Inbox3");
+  await expect(inbox.locator("summary")).toHaveText("Inbox5");
   // Manual work completed elsewhere must leave the Inbox when the owner refreshes detail.
   items = items.map((item) => ({
     ...item,
@@ -6530,7 +6587,7 @@ test("detail Inbox combines manual work with pagination, navigation, filtering a
   await refreshWorkspace(page);
   await expect(inbox.locator("summary")).toHaveText("Inbox0");
   await expect(inbox.locator(".flow-tab")).toHaveCount(0);
-  await expect(inbox.getByText("当前筛选下暂无待人工处理的任务")).toBeVisible();
+  await expect(inbox.getByText("当前筛选下暂无未归档任务")).toBeVisible();
   expect(errors).toEqual([]);
 });
 
@@ -6571,21 +6628,18 @@ test("detail Inbox preserves partial results and distinguishes failed reads from
     "受阻读取失败：暂时不可用",
   );
   await expect(within(inbox).button(/等待人工审核/)).toBeVisible();
-  await expect(inbox.getByText("当前筛选下暂无待人工处理的任务")).toHaveCount(
-    0,
-  );
+  await expect(inbox.getByText("当前筛选下暂无未归档任务")).toHaveCount(0);
   await shot(page, "inbox-revision-error");
   fail = false;
   await within(inbox).button("重试读取受阻任务").click();
   await expect(inbox.getByRole("status")).toHaveText("正在加载受阻任务…");
   await expect(within(inbox).button("更多受阻任务")).toBeDisabled();
-  await expect(inbox.getByText("当前筛选下暂无待人工处理的任务")).toHaveCount(
-    0,
-  );
+  await expect(inbox.getByText("当前筛选下暂无未归档任务")).toHaveCount(0);
   release();
   await expect(inbox.getByRole("status")).toHaveCount(0);
   await expect(inbox.getByRole("alert")).toHaveCount(0);
-  await expect(inbox.locator(".flow-tab")).toHaveCount(2);
+  await expect(ui.railTabs("blocked")).toHaveCount(1);
+  await expect(inbox.locator(".count")).toHaveText("51");
 });
 
 for (const width of [1440, 390]) {
@@ -8242,6 +8296,8 @@ for (const pageFirst of [false, true]) {
         body: "retry: 60000\nevent: ready\ndata: {}\n\n",
       });
     });
+    // The collapsed two-section rail fits this viewport. Open archived rows to exercise scroll retention.
+    const archived = [45, 44, 43].map((id) => ({ ...archivedFlow, id }));
     const { promise: delayedPage, resolve: finishPage } = deferred();
     await mockJson(page, "**/api/flows?**", async (url) => {
       const cursor = url.searchParams.get("cursor");
@@ -8252,7 +8308,7 @@ for (const pageFirst of [false, true]) {
       return {
         items:
           cursor === null
-            ? [flow]
+            ? [...archived, flow]
             : cursor === "second"
               ? [
                   {
@@ -8263,7 +8319,7 @@ for (const pageFirst of [false, true]) {
                   { ...flow, id: 41, title: "第二页" },
                 ]
               : [{ ...flow, id: 40, title: "第三页" }],
-        counts: countsOf({ running: 3 }),
+        counts: countsOf({ running: 3, archived: archived.length }),
         next_cursor: next,
         has_more: !!next,
       };
@@ -8294,7 +8350,7 @@ for (const pageFirst of [false, true]) {
       await transition("running", "2026-10-17T12:01:00Z");
       if (pageFirst) {
         finishPage();
-        await expect(running.getByText("第二页")).toBeAttached();
+        await expect(ui.inbox.getByText("第二页")).toBeAttached();
         finishDetail();
       }
       return route.fulfill({
@@ -8303,8 +8359,9 @@ for (const pageFirst of [false, true]) {
       });
     });
     await page.goto("/#flow/42/overview");
-    const running = page.locator(".rail-group.phase-running");
-    const more = within(running).button("更多进行中任务");
+    const inbox = ui.inbox;
+    await ui.archived.locator("summary").click();
+    const more = within(inbox).button("更多进行中任务");
     await more.click();
     await expect.poll(() => cursors).toEqual([null, "second"]);
     const rail = page.locator(".rail-scroll");
@@ -8315,20 +8372,23 @@ for (const pageFirst of [false, true]) {
     await expect(page.locator(".status-line .badge")).toHaveClass(
       /phase-running/,
     );
-    await expect(running.locator(".flow-tab.active")).toHaveText("新增任务");
-    await expect(running.locator(".count")).toHaveText("4");
+    await expect(inbox.locator(".flow-tab.active .flow-tab-title")).toHaveText(
+      "新增任务",
+    );
+    await expect(inbox.locator(".count")).toHaveText("4");
     await expect(rail).toHaveJSProperty("scrollTop", 20);
     await transition("review", "2026-10-17T12:02:00Z");
     finishPage();
     finishDetail();
-    await expect(running.getByText("第二页")).toBeVisible();
+    await expect(inbox.getByText("第二页")).toBeVisible();
     await page.clock.fastForward(2000);
     await more.click();
-    await expect(running.getByText("第三页")).toBeVisible();
-    await expect(running.locator(".flow-tab")).toHaveCount(3);
-    await expect(running.locator(".count")).toHaveText("3");
-    await expect(ui.railTabs("review")).toHaveText("新增任务");
-    await expect(page.locator(".rail-inbox .count")).toHaveText("1");
+    await expect(inbox.getByText("第三页")).toBeVisible();
+    await expect(ui.railTabs("running")).toHaveCount(3);
+    await expect(ui.railTabs("review").locator(".flow-tab-title")).toHaveText(
+      "新增任务",
+    );
+    await expect(inbox.locator(".count")).toHaveText("4");
     expect(cursors).toEqual([null, "second", "third"]);
     expect(streams).toBe(before);
     expect(detailReads).toBe(1);
@@ -8359,13 +8419,15 @@ for (const incomplete of [
     await createSidebarFlow(page);
     await expect.poll(() => reads).toBe(1);
     const inbox = ui.inbox;
-    await expect(inbox.locator(".count")).toHaveText("0");
+    await expect(inbox.locator(".count")).toHaveText("1");
     await original.click();
     await expect(page).toHaveURL(/#flow\/42\//);
     await expect(original).toHaveAttribute("aria-current", "page");
     finish();
-    await expect(inbox.locator(".flow-tab-title")).toHaveText(created.title);
-    await expect(inbox.locator(".count")).toHaveText("1");
+    await expect(ui.railTabs("blocked").locator(".flow-tab-title")).toHaveText(
+      created.title,
+    );
+    await expect(inbox.locator(".count")).toHaveText("2");
     expect(reads).toBe(1);
   });
 }
@@ -8394,20 +8456,24 @@ test("creation is counted once when an overlapping first page already includes i
   await mockJson(page, "**/api/flows/91", created);
   await page.route(/\/api\/flows$/, async (route) => {
     finish();
-    await expect(page.locator(".rail-inbox .count")).toHaveText("1");
+    await expect(page.locator(".rail-inbox .count")).toHaveText("51");
     return route.fulfill({ status: 201, json: created });
   });
   await page.goto("/#flow/42/overview");
   await expect.poll(() => cursors).toEqual([null]);
   await createSidebarFlow(page);
   const inbox = ui.inbox;
-  await expect(inbox.locator(".flow-tab-title")).toHaveText(created.title);
-  await expect(inbox.locator(".count")).toHaveText("1");
+  await expect(ui.railTabs("blocked").locator(".flow-tab-title")).toHaveText(
+    created.title,
+  );
+  await expect(inbox.locator(".count")).toHaveText("51");
   const more = within(inbox).button("更多受阻任务");
   await more.click();
   await expect(more).toHaveCount(0);
-  await expect(inbox.locator(".flow-tab-title")).toHaveText(created.title);
-  await expect(inbox.locator(".count")).toHaveText("1");
+  await expect(ui.railTabs("blocked").locator(".flow-tab-title")).toHaveText(
+    created.title,
+  );
+  await expect(inbox.locator(".count")).toHaveText("51");
   expect(cursors).toEqual([null, "below-92"]);
 });
 
