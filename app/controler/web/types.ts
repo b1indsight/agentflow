@@ -1,4 +1,5 @@
 import type { CommandEvent, CommandStatus } from "./commandSessions";
+import type { StepEvent } from "./taskSteps";
 
 export type Phase = "queued" | "running" | "review" | "blocked" | "archived";
 export type FlowLifecycle = Phase | "finalizing";
@@ -233,6 +234,7 @@ export interface ActivityIdentity extends Pick<
   | "deleted"
 > {
   command?: CommandEvent;
+  step?: StepEvent;
   metadata: Partial<
     Pick<
       ActivityItem["metadata"],

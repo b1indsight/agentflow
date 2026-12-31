@@ -65,6 +65,8 @@ class RecordingAgent(CodingAgent):
             async with httpx.AsyncClient(trust_env=False) as client:
                 result = await call_mcp(client, context, "open_pr", title="Implement", body="Done")
                 assert result["status"] == "prepared"
+                if context.task_steps:
+                    assert context.task_steps.update({"steps": []}) is None
         return models.CodingExecutionResult(
             session_id="session-1",
             last_message=models.CodingOutput(
@@ -206,6 +208,9 @@ async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path
     assert session == task.resume_session_id and prompt.endswith("# Current request\n" + task.task_content)
     assert task.branch in prompt and "# VCS guidance" not in prompt and "# Task" not in prompt
     assert resume.await_args_list[0].kwargs["context"].images == (PNG_IMAGE,)
+    checklist = resume.await_args_list[0].kwargs["context"].task_steps
+    assert checklist is not None
+    assert all(call.kwargs["context"].task_steps is checklist for call in resume.await_args_list)
     assert all(not call.kwargs["context"].images for call in resume.await_args_list[1:])
 
 
