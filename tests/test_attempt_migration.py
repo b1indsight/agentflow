@@ -163,6 +163,29 @@ async def test_upgrade_preserves_retired_coding_receipts(store, completed_open_i
 
 
 @pytest.mark.isolated_schema
+@pytest.mark.parametrize("flat", [True, False], ids=["pre-v69", "nested"])
+async def test_upgrade_preserves_ask_preparation(store, completed_open_initial, flat):
+    # A v72 database can still contain settled Ask receipts from before output was nested.
+    job = completed_open_initial[3].arguments.job_id
+    output = {"title": "Repair history", "branch_slug": "fix-history"}
+    previous = {**output, "session_id": SESSION}
+    with store.database.connection() as c:
+        c.execute("ALTER INDEX attempt_archive_job_identity RENAME TO worker_archive_job_identity")
+        payload = c.execute("SELECT result_payload FROM jobs WHERE id=%s", (job,)).fetchone()["result_payload"]
+        payload["terminal"]["result"] = {"kind": "ask", **(previous if flat else {"output": previous})}
+        old = terminal_digest(payload["terminal"])
+        c.execute("UPDATE jobs SET result_payload=%s,result_digest=%s WHERE id=%s", (Jsonb(payload), old, job))
+        c.execute("UPDATE result_applications SET digest=%s,plan=jsonb_set(plan,'{digest}',to_jsonb(%s::text))"
+                  " WHERE job_id=%s", (old, old, job))
+    store.init_db()
+    current = store.jobs.get_job(job)
+    assert current.result_payload["terminal"]["result"] == {"kind": "ask", "output": output}
+    assert store.results.get_plan(job).digest == current.result_digest != old
+    decode_result_inbox(current.result_payload, job_id=job, assignment_token=current.assignment_token,
+                        result_digest=current.result_digest)
+
+
+@pytest.mark.isolated_schema
 def test_controller_upgrade_requires_settled_work(store):
     with store.database.connection() as c:
         c.execute("ALTER INDEX attempt_archive_job_identity RENAME TO worker_archive_job_identity")
