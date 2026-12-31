@@ -2,9 +2,11 @@
 
 Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 的执行现场，记录 Flow ID、Attempt、Job 和工作区代次。即使另一台机器能克隆同一仓库，也未必有原执行日志或尚未提交的文件。
 
+按[执行日志检索示例](first-delivery.md#按-flow-追踪执行)从原 Job 找到 `trace_id`。重连时 `job_recovered` 和后续 `job_result` 应沿用原 ID 与原轮次，同一 Job 不应再次启动。已提交的结果补传时，控制端记录 `job_result_replayed`。即使 Flow 已重新开工，旧结果仍按原 `attempt_id` 查询。见[控制端替换测试](../../tests/test_remote_e2e.py)和[回执重放测试](../../tests/test_worker_recovery.py)。
+
 ## 核对本地升级与结果确认
 
-停机备份整个 Worker 根目录。在隔离环境使用含历史附件、旧槽位绑定和已结清记录的 v10 副本启动 Worker。只读检查 `PRAGMA user_version` 为 11，确认历史偏移和附件仍对应同一条目，已结清结果没有重发。若旧绑定与槽位代次冲突，启动应失败，库仍为 v10，原有记录和索引完整。见[升级与回滚测试](../../tests/test_worker_sqlite.py)及[离线导入说明](../architecture/worker-storage.md#迁移与验证)。
+停机备份整个 Worker 根目录。在隔离环境使用含历史附件、旧槽位绑定和已结清记录的 v10 副本启动 Worker。只读检查 `PRAGMA user_version` 为 13，确认历史偏移和附件仍对应同一条目，已结清结果没有重发。若旧绑定与槽位代次冲突，启动应失败，库仍为 v10，原有记录和索引完整。见[升级与回滚测试](../../tests/test_worker_sqlite.py)及[离线导入说明](../architecture/worker-storage.md#迁移与验证)。
 
 用[结果确认测试](../../tests/test_worker_client.py)复现未确认结果补传。确认已持久化的结果时，Worker 对目标执行记录执行两次 `SELECT`。第一次定位并解码记录，第二次在写事务内核对各列是否仍与快照一致。整个过程只做一次模型解码。再按[停止演练](../../tests/test_stop_protocol.py)在结果发出后请求停止。结果先确认时必须等停止确认才能清理停止任务。停止先确认时两类路由都已撤销，迟到且从未确认的结果答复按未匹配消息处理。重连后核对同一 Job 没有再次启动。
 

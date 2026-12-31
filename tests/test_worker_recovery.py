@@ -30,7 +30,7 @@ from tests import wire
 from tests.worker_fixtures import bind_recovered_job
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
-JOB = Job(id=7, flow_id=1, attempt_id=1, kind=JobKind.CODING, state=JobState.RUNNING,
+JOB = Job(trace_id="1" * 32, id=7, flow_id=1, attempt_id=1, kind=JobKind.CODING, state=JobState.RUNNING,
           assigned_worker_id="worker", assignment_token="t7", started_at=NOW)
 STARTED = RecoveryDescriptor(job_id=7, assignment_token="t7", state="started", executor_active=True)
 RECEIVED = RecoveryDescriptor(job_id=7, assignment_token="t7", state="received")
@@ -246,7 +246,7 @@ async def test_replay_requires_durable_verification(server, outcome):
     server.metrics.replays.inc.assert_not_called()
 
 
-async def test_applied_result_waits_for_successful_ack_without_resuming(server):
+async def test_applied_result_waits_for_successful_ack_without_resuming(server, job_events):
     server.jobs.get_job.return_value = APPLIED
     server.assignments.record_assignment_result.return_value = "applied"
     server.session.send_payload.side_effect = [False, True]
@@ -255,6 +255,9 @@ async def test_applied_result_waits_for_successful_ack_without_resuming(server):
     result, accept = wire.terminal_items(FAILED)
     message = wire.worker_message(result, accept, epoch="epoch")
     await server.on_result(result, message)
+    replay, = job_events
+    assert replay["event"] == "job_result_replayed"
+    assert (replay["trace_id"], replay["attempt_id"], replay["job_id"]) == (APPLIED.trace_id, APPLIED.attempt_id, 7)
     server.metrics.replays.inc.assert_called_once_with()
     server.assignments.resume_assignment.assert_not_called()
     server.routes.expect_reply.assert_not_called()

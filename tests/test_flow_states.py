@@ -152,6 +152,10 @@ async def test_resume_before_first_delivery_still_requires_worker_naming(store, 
     service.cancel(flow)
     resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
     assert resumed.current_attempt_id != flow.current_attempt_id and store.attempts.get_delivery(flow.id) is None
+    assert resumed.trace_id == flow.trace_id
+    jobs = store.jobs.list_jobs(flow.id)
+    assert {job.attempt_id for job in jobs} == {flow.required_attempt_id, resumed.required_attempt_id}
+    assert {job.trace_id for job in jobs} == {flow.trace_id}
     register_worker(store, "worker-a", repo=flow.repo, epoch="epoch")
     subject = coordinator(store, RecordingGitHub(refs={}))
     coding = await claim_coding(store, subject)
@@ -277,8 +281,8 @@ def test_restart_does_not_invent_a_missing_ledger_origin(store):
     # A manual row without creation evidence must remain detectable across restarts.
     with store.database.connection() as connection:
         legacy = connection.execute(
-            "INSERT INTO flows(repo,issue_number,state,archive_reason,archive_summary,"
-            "created_at,updated_at) VALUES ('owner/legacy',3,'finalizing','abandoned','closed',"
+            "INSERT INTO flows(trace_id,repo,issue_number,state,archive_reason,archive_summary,"
+            "created_at,updated_at) VALUES (repeat('1',32),'owner/legacy',3,'finalizing','abandoned','closed',"
             "now()-interval '1 day',now()) RETURNING id"
         ).fetchone()["id"]
         attempt = connection.execute(

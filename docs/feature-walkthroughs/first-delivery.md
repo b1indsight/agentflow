@@ -24,6 +24,19 @@ AGENTFLOW_FLOW_READ_RULES='[{"caller_flow_id":10,"target_flow_ids":[12,14]}]'
 
 从 10 再次搜索，设 `limit=1`，第一页返回 14，沿 `next_cursor` 翻页得到 12，阶段计数合计为 2。即使 15 是 12 的子任务或依赖，也不能从关联字段看到它。从 11 搜索仍为空。移除 12 并重启后，旧搜索游标返回 `cursor_invalid`，从第一页重新查询只得到 14。见[授权范围测试](../../tests/test_flow_search.py)和[历史读取走查](conversation.md#五在另一个-flow-编码期间查看进度)。
 
+## 按 Flow 追踪执行
+
+在控制端和 Worker 上设置 `AGENTFLOW_LOG_FORMAT=json`，分别把日志收集到 `serve.jsonl` 和 `worker.jsonl`。创建 Flow 并等待 Worker 启动。将下例的 41 换成任务详情中的 Job 编号。
+
+```sh
+trace=$(jq -r 'select(.job_id == 41 and .event == "job_started") | .trace_id' worker.jsonl | head -n 1)
+jq -r --arg id "$trace" 'select(.trace_id == $id) | [.timestamp, .attempt_id, .job_id, .role, .event, .reason_code] | @tsv' serve.jsonl worker.jsonl | sort
+```
+
+查到的 `job_dispatched` 表示控制端已授权派发，`job_started` 表示 Worker 启动任务，`job_result` 表示结果已提交。看 `reason_code` 判断成功或失败。默认文本日志可以直接搜索 `trace_id=<值>`。这些字段用于日志检索，服务不会向 OpenTelemetry 导出 Span。
+
+归档并等待工作区释放后，[重新开工](../../tests/test_flow_states.py)。用相同的 `trace_id` 查询，可以看到两轮不同的 `attempt_id`。每个[子 Flow](../../tests/test_flow_starts.py)有独立的追踪 ID。需要排查重连时，继续核对[补传记录](recovery.md)。
+
 ## 判断首次启动卡在哪里
 
 有启动依赖时，先等上游成功并通过基线验证。提交“在 Linux x86_64 上使用 CUDA 训练，至少需要 12 GiB 显存”。当集群具备推理和资源上报能力时，`assessing_resources` 表示还在评估。等待期间重启调度服务，同一轮推理应复用原有 Job。临时故障或无效输出最多补评一次，已确认的分类或资源约束应当保留。遇到限流时，在服务指定的重试间隔内重启控制端，确认补评没有提前执行。结果落库后自动继续选机。查看 `scheduling.tier`、`degraded` 和 `scores`。若只有 macOS 和无 GPU 的 Linux 机器，Flow 应等待。接入一台符合平台要求且只剩 4 GiB 显存的 CUDA 机器，它也可领取。任务中的资源数值仅供估计等级，不保证下限。再提交一个同等级 Flow。若预留后余量不足，应看到 `resources_pending`。收到覆盖前一次执行且有可用资源的快照后，第二个 Flow 可领取。若推理误判导致排队，可在首次绑定前点击「重试」，确认新 INITIAL 的 `payload.placement` 使用重新读取的内容和新评估，评估期间不能重复提交。若任务来自 Issue，在不手动重试的情况下，评估开始后编辑正文，确认 ASK 和编码仍使用评估时的内容。若 Issue 过长导致评估请求超出 Ask 上限，确认首次选机使用降级结果，原始正文仍然完整。见[多机调度测试](../../tests/test_resource_placement.py)。

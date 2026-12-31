@@ -35,12 +35,13 @@ from tests.sync_fixtures import due_checks
 from tests.workspace_fixtures import register_worker
 
 
-async def test_logs_isolate_concurrent_context_and_never_render_exception_payload():
+async def test_logs_isolate_concurrent_context_and_never_render_exception_values():
     output = io.StringIO()
     configure_logging('serve', 'json', output)
 
     async def task(flow_id):
-        with logger.contextualize(flow_id=flow_id, assignment_token='secret-token'):
+        with logger.contextualize(flow_id=flow_id, attempt_id=flow_id + 2, trace_id=str(flow_id) * 32,
+                                  assignment_token='secret-token'):
             await asyncio.sleep(0)
             try:
                 raise ValueError('postgres://private:password@db/payload')
@@ -50,9 +51,15 @@ async def test_logs_isolate_concurrent_context_and_never_render_exception_payloa
     try:
         await asyncio.gather(task(1), task(2))
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
-        assert {row['flow_id'] for row in rows} == {1, 2}
+        assert {(row['flow_id'], row['attempt_id'], row['trace_id']) for row in rows} == {
+            (1, 3, '1' * 32), (2, 4, '2' * 32),
+        }
         assert all(row['exception_type'] == 'ValueError' for row in rows)
         assert all(row['event'] == 'job_failed' for row in rows)
+        logger.bind(trace_id='0' * 32, attempt_id=-1).info('')
+        logger.bind(trace_id='secret-token').info('')
+        for line in output.getvalue().splitlines()[2:]:
+            assert 'trace_id' not in json.loads(line) and 'attempt_id' not in json.loads(line)
         for secret in ('secret-token', 'password', 'raw prompt', 'postgres://', 'payload'):
             assert secret not in output.getvalue()
     finally:
@@ -236,7 +243,8 @@ def test_serve_preserves_sanitized_uvicorn_logging(monkeypatch, capsys, output_f
             # ASGI failures need their innermost code locations, not just Uvicorn's log site.
             fail_request(24)
         except RuntimeError:
-            logging.getLogger("uvicorn.error").exception("raw exception payload")
+            with logger.contextualize(trace_id="a" * 32, attempt_id=8):
+                logging.getLogger("uvicorn.error").exception("raw exception payload")
 
     monkeypatch.setattr(cli.uvicorn, "run", initialize_server)
     try:
@@ -250,6 +258,8 @@ def test_serve_preserves_sanitized_uvicorn_logging(monkeypatch, capsys, output_f
                 dict(field.split('=', 1) for field in line.split())
                 for line in output.getvalue().splitlines()]
         assert {row["level"] for row in rows} == {"INFO", "ERROR"}
+        assert rows[-1]["trace_id"] == "a" * 32 and str(rows[-1]["attempt_id"]) == "8"
+        assert "trace_id" not in rows[0]
         assert rows[-1]["exception_type"] == "RuntimeError"
         frames = rows[-1]['exception_trace'].split('|')
         assert len(frames) == 16

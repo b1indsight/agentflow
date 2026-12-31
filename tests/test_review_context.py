@@ -42,7 +42,7 @@ def pr_data(head_sha="abc"):
 def review_data(*, kind=ReviewItemKind.INLINE):
     observed_at = datetime(2026, 9, 7, tzinfo=UTC)
     return (
-        Flow(id=1, repo="owner/repo", issue_number=8, installation_id=42,
+        Flow(trace_id="1" * 32, id=1, repo="owner/repo", issue_number=8, installation_id=42,
              state=FlowState.REVIEW),
         ReviewBatch(
             id=1, flow_id=1, attempt_id=1, generation=1, state=BatchState.READY,

@@ -20,6 +20,7 @@ def call(**changes) -> ask.ExecutionBudget:
 def job(*, state=models.JobState.RUNNING, attempt=1, worker="w1", flow_id=None, **changes) -> models.Job:
     budget = changes.pop("budget", None) or call()
     return models.Job(
+        trace_id="1" * 32,
         id=7, flow_id=flow_id, attempt_id=budget.source_attempt_id, kind=models.JobKind.ASK, state=state, attempt=attempt,
         lease_expires_at=LEASE_EXPIRY if state is models.JobState.RUNNING else None,
         dispatch_authorized_at=NOW if state is models.JobState.RUNNING else None,
@@ -88,7 +89,7 @@ def test_queued_call_settles_without_recording_an_attempt_failure():
 
 
 def flow(**changes) -> models.Flow:
-    values = {"id": 3, "repo": "owner/repo", "issue_number": 8, "state": models.FlowState.REVIEW,
+    values = {"trace_id": "1" * 32, "id": 3, "repo": "owner/repo", "issue_number": 8, "state": models.FlowState.REVIEW,
               "current_attempt_id": 5} | changes
     return models.Flow.model_validate(values)
 

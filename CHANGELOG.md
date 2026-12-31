@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- 同一 Flow 的控制端和 Worker 执行日志共用 `trace_id`，归档重开和断线重连后仍可按原 ID 检索。用 `attempt_id` 区分轮次，用 `job_id` 定位步骤。两端需[协调升级至协议 v74](docs/operations/upgrade.md#从-v73-迁移至-v74)。
+
 - Flow 搜索和历史读取默认限同一 GitHub App 安装下的同仓库任务。管理员可用 `AGENTFLOW_FLOW_READ_RULES` 为单个 Flow 开放一个或多个跨仓目标，授权不扩展到 Fork。[配置和验证](docs/feature-walkthroughs/first-delivery.md#验证-flow-搜索范围)
 
 - 控制台打开的会话在 Job 成功或失败后自动加载后续记录，保留阅读位置和输入草稿。

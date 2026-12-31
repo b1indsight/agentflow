@@ -26,6 +26,8 @@ async def test_controller_startup_preserves_published_history_and_receipts(store
     offset = writer.flush()
     with store.database.connection() as c:
         c.execute("""
+            ALTER TABLE jobs DROP COLUMN trace_id;
+            ALTER TABLE flows DROP COLUMN trace_id;
             ALTER INDEX attempt_archive_job_identity RENAME TO worker_archive_job_identity;
             ALTER TABLE jobs DROP CONSTRAINT ck_jobs_kind_fields;
             ALTER TABLE jobs ADD CONSTRAINT ck_jobs_kind_fields CHECK(
@@ -97,6 +99,7 @@ async def test_controller_startup_preserves_published_history_and_receipts(store
     decode_result_inbox(current.result_payload, job_id=job, assignment_token=current.assignment_token,
                         result_digest=current.result_digest)
     cleanup, = AttemptArchiveStore(store.database).pending("worker-a")
+    assert cleanup.trace_id == current.trace_id == store.database.scalar("SELECT trace_id FROM flows WHERE id=%s", (flow.id,))
     assert cleanup.payload == {"attempt_id": attempt, "flow_id": flow.id}
     row = store.database.one("SELECT key,metadata FROM console_activity WHERE version=100")
     assert row["key"] == f"worker:{attempt}:recorded:0000000000000000001"
@@ -188,6 +191,7 @@ async def test_upgrade_preserves_ask_preparation(store, completed_open_initial, 
 @pytest.mark.isolated_schema
 def test_controller_upgrade_requires_settled_work(store):
     with store.database.connection() as c:
+        c.execute("ALTER TABLE jobs DROP COLUMN trace_id")
         c.execute("ALTER INDEX attempt_archive_job_identity RENAME TO worker_archive_job_identity")
         c.execute("INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)"
                   " VALUES ('attempt_archive','running','worker-a','{}',now(),now())")

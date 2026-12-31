@@ -610,7 +610,7 @@ async def test_reconnection_replays_original_tool_call(journal, sent_before_disc
 
 @pytest.mark.parametrize("fails", [False, True])
 async def test_completed_disconnected_executor_is_journaled_before_recovery(
-    journal, monkeypatch, fails
+    journal, monkeypatch, fails, job_events
 ):
     # No communication object exists when execution finishes. Reading the journal must suffice.
     written = asyncio.Event()
@@ -628,9 +628,13 @@ async def test_completed_disconnected_executor_is_journaled_before_recovery(
         else StubExecutor(result=execution.CodingResult(last_message="push-secret", exit_code=0))
     )
     owner = WorkerExecution(worker_id="worker-a", executor=executor, state=journal)
-    owner.receive(wire.assignment_args())
+    assignment = wire.assignment_args()
+    owner.receive(assignment)
     owner.start()
     await asyncio.wait_for(written.wait(), 1)
+    if fails:
+        failure, = [event for event in job_events if event["event"] == "job_failed"]
+        assert (failure["trace_id"], failure["attempt_id"]) == (assignment.trace_id, assignment.task.attempt_id)
     assert journal.load().terminal is not None
     recovery = owner.recovery()
     assert recovery is not None
@@ -1213,6 +1217,7 @@ async def test_flow_archived_uses_bounded_pool_without_consuming_session_watches
 
     calls = [
         FlowArchived(
+            trace_id="1" * 32,
             **call_header(), method="worker.flow_archived", flow_id=i, attempt_id=i,
         )
         for i in range(1, 6)

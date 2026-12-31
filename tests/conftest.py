@@ -11,6 +11,7 @@ from typing import Any
 from unittest.mock import Mock
 
 import pytest
+from loguru import logger
 from psycopg import sql
 
 from app.controler.config import ServerSettings
@@ -168,6 +169,18 @@ def recording_resources(monkeypatch: pytest.MonkeyPatch) -> None:
         (ReviewThread, "fetch_comments"), (ReviewThread, "fetch_resolution"),
     ):
         monkeypatch.setattr(target, method, Mock(side_effect=AssertionError(f"unexpected {target.__name__}.{method}")))
+
+
+@pytest.fixture
+def job_events():
+    """Collect structured events from both ends of an in-process worker connection."""
+    events = []
+    sink = logger.add(lambda message: events.append(message.record["extra"]),
+                      filter=lambda record: "event" in record["extra"] and "job_id" in record["extra"])
+    try:
+        yield events
+    finally:
+        logger.remove(sink)
 
 
 @pytest.fixture(scope="session")

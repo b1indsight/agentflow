@@ -79,6 +79,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
         sibling_job = store.jobs.list_jobs(other.flow_id)[-1]
         sibling = ExecutionState(root, other.flow_id)
         sibling.record_received(execution.AssignmentArguments(
+            trace_id=sibling_job.trace_id,
             job_id=sibling_job.id, flow_id=other.flow_id, assignment_token="other-token",
             workspace=other.workspace, generation=other.generation,
             task=execution.CodingTask(
@@ -100,6 +101,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
         sibling_binding = store.flows.get_flow_execution(other.flow_id)
         journal = ExecutionState(root, flow.id)
         journal.record_received(execution.AssignmentArguments(
+            trace_id=job.trace_id,
             job_id=job.id, flow_id=flow.id, assignment_token=job.assignment_token,
             workspace=binding.workspace, generation=binding.generation,
             task=execution.CodingTask.model_validate(job.payload["coding"]),

@@ -313,7 +313,7 @@ def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(s
 
 def test_attempt_archive_requeues_on_reconnect_and_ignores_late_receipt(store):
     archives = AttemptArchiveStore(store.database)
-    archives.enqueue("worker", 1, 2)
+    archives.enqueue("worker", 1, 2, "1" * 32)
     job, = archives.pending("worker")
     register_worker(store, "worker", epoch="first")
     assert archives.claim(job, "old-call", "first")
@@ -324,7 +324,7 @@ def test_attempt_archive_requeues_on_reconnect_and_ignores_late_receipt(store):
     archives.finish(job.id, "worker", "old-call", "first", None)
     assert store.jobs.get_job(job.id).state is JobState.RUNNING
     archives.finish(job.id, "worker", "new-call", "second", None)
-    archives.enqueue("worker", 1, 2)
+    archives.enqueue("worker", 1, 2, "1" * 32)
     assert store.jobs.get_job(job.id).state is JobState.DONE
     assert not archives.pending("worker")
 
@@ -349,6 +349,7 @@ def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_th
     assert not archives.pending("another-worker")
     cleanup, = archives.pending("w")
     assert cleanup.payload == {"flow_id": flow.id, "attempt_id": attempt.id}
+    assert cleanup.trace_id == flow.trace_id
     control.cancel(store.flows.get_flow(flow.id))
     assert archives.pending("w") == [cleanup]
     assert store.stops.pending_for_worker("w") == [stop]

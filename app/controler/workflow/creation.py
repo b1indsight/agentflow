@@ -44,5 +44,6 @@ class FlowService:
             flow = AttemptService(tx).create_attempt(
                 flow, turn=turn, coding_agent=coding_agent, coding_model=coding_model, base_sha=base_sha,
             )
-        logger.info("flow {} created (queued) for {}", flow.id, repo)
+        logger.bind(trace_id=flow.trace_id, flow_id=flow.id, attempt_id=flow.required_attempt_id,
+                    job_id=None).info("flow {} created (queued) for {}", flow.id, repo)
         return flow

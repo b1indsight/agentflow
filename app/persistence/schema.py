@@ -590,6 +590,20 @@ CREATE TABLE IF NOT EXISTS task_schedules (
 );
 """
 
+# Keep the upgrade replayable for both controller startup and offline ledger imports.
+TRACE_SCHEMA = """
+ALTER TABLE flows ADD COLUMN IF NOT EXISTS trace_id TEXT;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS trace_id TEXT;
+UPDATE flows SET trace_id=replace(gen_random_uuid()::text, '-', '') WHERE trace_id IS NULL;
+UPDATE jobs j SET trace_id=f.trace_id FROM flows f
+WHERE j.trace_id IS NULL AND f.id=COALESCE(j.flow_id,
+    CASE WHEN j.kind IN ('attempt_archive','session_archive') THEN (j.payload->>'flow_id')::bigint END);
+UPDATE jobs SET trace_id=replace(gen_random_uuid()::text, '-', '')
+WHERE trace_id IS NULL AND flow_id IS NULL AND kind='ask';
+ALTER TABLE flows ALTER COLUMN trace_id SET NOT NULL;
+ALTER TABLE jobs ALTER COLUMN trace_id SET NOT NULL;
+"""
+
 SCHEMAS = (
     SCHEMA,
     TASK_SCHEDULES,
@@ -598,6 +612,7 @@ SCHEMAS = (
     MERGE_SCHEMA,
     WORKER_IDENTITIES,
     *COLUMN_ADDITIONS.values(),
+    TRACE_SCHEMA,
     SCHEDULING_SCHEMA,
     JOB_FLOW_KIND_INDEX,
     STOP_SCHEMA,

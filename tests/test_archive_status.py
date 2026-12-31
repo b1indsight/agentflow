@@ -37,7 +37,7 @@ from tests.test_workflow_transactions import accepted_coding
 
 def test_direct_archive_notifies_only_real_pr_with_no_fake_issue_identity():
     # The same completion receipt must remain useful without an Issue target or fake Issue line.
-    flow = Flow(id=1, repo="owner/repo", issue_number=None,
+    flow = Flow(trace_id="1" * 32, id=1, repo="owner/repo", issue_number=None,
                 task_content="Direct", installation_id=42,
                 state=FlowState.FINALIZING, current_attempt_id=9)
     delivery = FlowDelivery(flow_id=flow.id, attempt_id=9, branch="flow/1", pr_number=17,

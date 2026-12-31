@@ -42,6 +42,7 @@ from app.domain.models import (
     WorkspaceBinding,
     WorkspaceDiff,
 )
+from app.domain.tracing import TraceId
 from app.domain.vcs import CommitSha
 
 _BaseSha = Annotated[CommitSha | None, Field(exclude_if=lambda value: value is None)]
@@ -327,6 +328,8 @@ def matches_terminal_digest(message: TerminalPayload | Mapping[str, object], sto
 
 
 class AssignmentArguments(ClaimIdentity):
+    trace_id: TraceId
+    trace_attempt_id: int | None = Field(default=None, strict=True, gt=0, exclude_if=lambda v: v is None)
     task: ExecutionTask
     model: str | None = None
     effort: str | None = None
@@ -334,6 +337,11 @@ class AssignmentArguments(ClaimIdentity):
     workspace: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     generation: int | None = Field(default=None, strict=True, gt=0)
     secret: WirePushCapability | None = None
+
+    @property
+    def log_attempt_id(self) -> int | None:
+        """Include Flow-owned inference without conferring workspace authority."""
+        return self.task.attempt_id if self.journaled else self.trace_attempt_id
 
     @property
     def journaled(self) -> bool:
@@ -354,6 +362,8 @@ class AssignmentArguments(ClaimIdentity):
             raise ValueError("assignment requires matching workspace identity")
         if not self.journaled and self.secret is not None:
             raise ValueError("push capability requires a workspace")
+        if self.journaled and self.trace_attempt_id is not None:
+            raise ValueError("workspace execution already has an Attempt")
         if self.task.flow_id != self.flow_id:
             raise ValueError("assignment and task belong to different Flows")
         return self
@@ -411,6 +421,7 @@ class ExecuteRequest(ToolCall):
                 raise ValueError("Ask requires its authorized input")
             task = task.model_copy(update={"input": task.invocation_input(job), "coding_agent": job.budget.coding_agent})
         arguments = AssignmentArguments(
+            trace_id=job.trace_id, trace_attempt_id=None if job.uses_workspace else job.attempt_id,
             job_id=job.id, flow_id=job.required_flow_id if job.uses_workspace else None, assignment_token=token,
             workspace=job.workspace if job.uses_workspace else None,
             generation=job.generation if job.uses_workspace else None, task=task, secret=secret,
