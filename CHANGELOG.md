@@ -10,9 +10,9 @@
 
 ## Unreleased
 
-- 历史会话正文里的 HTTP(S) 网址会转成 Markdown 链接。Codex 和 Agy 能核验原工作区的文件路径会登记为可预览的文件链接，代码示例保持原样。[会话示例](docs/feature-walkthroughs/conversation.md#并排查看代码截图和流程图)
-
 - Flow 搜索和历史读取默认限同一 GitHub App 安装下的同仓库任务。管理员可用 `AGENTFLOW_FLOW_READ_RULES` 为单个 Flow 开放一个或多个跨仓目标，授权不扩展到 Fork。[配置和验证](docs/feature-walkthroughs/first-delivery.md#验证-flow-搜索范围)
+
+- 历史会话正文里的 HTTP(S) 网址会转成 Markdown 链接。Codex 和 Agy 能核验原工作区的文件路径会登记为可预览的文件链接，代码示例保持原样。[会话示例](docs/feature-walkthroughs/conversation.md#并排查看代码截图和流程图)
 
 - 控制台打开的会话在 Job 成功或失败后自动加载后续记录，保留阅读位置和输入草稿。
 
