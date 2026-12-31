@@ -22,6 +22,10 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 Runtime 提供查询截止时间、执行中的凭据集合和文件操作。共享入口按会话 ID 选择 [Amp](../../app/worker/agents/amp/history.py)（`T-`）、[Agy](../../app/worker/agents/agy/history.py)（`agy-`）或 [Codex](../../app/worker/agents/codex/history.py)（无前缀）。只有 Codex 在读取期间设置推送凭据脱敏上下文。Amp 的实时捕获与 `_RepairBuilder` 导出修复共用 `_project_block` 块投影与 `_append_record` 落盘逻辑，读取检查点与记录文件统一经 `open_history_file`（`O_NOFOLLOW` + `S_ISREG`）。Agy 从本机 transcript 分页并统一经 `parse_agy_session_id` 校验 UUID。两者的普通查询在返回前登记文件，所有只读查询均跳过登记和发布。
 
+[历史链接处理](../../app/worker/agents/history_links.py)在普通历史页返回前将用户和助手正文中的 HTTP(S) 网址转成 Markdown，沿用原页游标与字节上限。外部网址不触发文件读取。显式链接保留标签和标题，自动登记的文件用最终展示名作标签。代码、工具输出和只读查询不新增文件登记。
+
+Codex 只在录制或从原始会话恢复时按工作区绑定登记文件。读取旧记录时可转换网址，但只发布已有附件，不在当前目录查找旧路径。Agy 在返回页副本上登记，自动识别的绝对路径也必须由原会话主目录校验。Amp 无法核验原工作区，保留普通路径文字，私有附件仍走专用登记入口。已发布的离线快照不批量改写。[会话示例](../feature-walkthroughs/conversation.md#并排查看代码截图和流程图)
+
 Amp 历史实例、Agy 原生历史和各 Codex rollout 读取器分别有两个并发名额。受限读取在同步线程退出时归还名额，第三次并发读取立即报 `query_busy`。Codex 的 SQLite 分页不占 rollout 名额。
 
 ## Codex 的标准历史

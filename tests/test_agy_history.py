@@ -6,13 +6,13 @@ from pathlib import Path
 
 import pytest
 
-from app.contracts.conversation import (
-    ConversationFailure,
-)
+from app.contracts.conversation import ConversationFailure
+from app.contracts.conversation import HistoryQuery as AttemptQuery
 from app.contracts.files import FileFailure
 from app.worker.agents.agy import history as agy_history
 from app.worker.native_history import HistoryQuery
 from app.worker.runtime import WorkerRuntime
+from app.worker.state.sessions import bind_session
 from tests.worker_fixtures import worker_settings
 
 UUID = "055a398f-db14-4c5f-abbb-1bf03f8120a7"
@@ -213,3 +213,21 @@ async def test_register_and_read_links_from_primary_workspace(tmp_path, monkeypa
         await agent.register_file(Path("escape"), files, session_id=SESSION)
     with pytest.raises(FileFailure):
         await agent.register_file(Path("report"), files, session_id=SESSION.replace("055a", "155a"))
+
+    # Even absolute paths in prose must resolve against the original primary directory.
+    (checkout / "docs").mkdir()
+    (checkout / "docs/report.md").write_text("inside")
+    outside = tmp_path / "report"
+    transcript = tmp_path / "brain" / UUID / ".system_generated/logs/transcript.jsonl"
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(json.dumps({"type": "USER_INPUT", "content": f"docs/report.md {outside}"}) + "\n")
+    bind_session(worker.settings.worker_root, 1, SESSION)
+    link = "/api/files/" + "a" * 32
+
+    async def publish(register):
+        assert await files.read(await register()) == b"inside"
+        return link
+
+    monkeypatch.setattr(worker.transport, "register_file", publish)
+    result = await worker.read_history(AttemptQuery(attempt_id=1))
+    assert result.items[0].content.text == f"[report.md]({link}#name=report.md) {outside}"

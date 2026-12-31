@@ -76,13 +76,64 @@ type _Source = _TextSource | InlineMedia
 
 @dataclass(frozen=True)
 class _Destination[S: _Source]:
-    source: S
+    source: S | str  # A plain HTTP(S) URL needs no file registration.
     kind: Literal["markdown", "bare", "media"] = "markdown"
     sensitive: bool = False
 
 
-_BARE_START = re.compile(r"(?<!\S)(?:\./|/(?!/))")
-_BARE_PATH = re.compile(r"""(?:\./|/(?!/))[^\s<>\[\]()`"'\\，。；]+(?=\s|$)""")
+# Codex registers at record time. Native backends register on the returned page.
+type _Mode = Literal["record", "codex", "amp", "agy"]
+type _Register = Callable[[Path | str, str, bool], Awaitable[str]]
+
+# A parenthesis can open a prose link, but not inside a URL or after an escaped label.
+_BARE_START = re.compile(r"""(?<!\S\()(?<![^\s(（“‘"'，。；：、])[\w./]""")
+_BARE_TOKEN = re.compile(
+    r"""(?:https?://|file://|\./|/(?!/)|[\w.-]+/)[^\s<>\[\]`"'\\，。；：、！？（）“”‘’]+""", re.IGNORECASE,
+)
+_LABEL_MARKUP = re.compile(r"([\\\[\]`*~<>|]|(?<!\w)_|&(?=#?\w+;))")
+
+
+def _bare_target(value: str, mode: _Mode) -> _TextSource | str | None:
+    """Register files only at their source. Web links are formatted on page copies."""
+    if not value.isprintable() or PUBLIC_PATH.match(value):
+        return None
+    lower = value.lower()
+    if lower.startswith(("http://", "https://")):
+        if value.startswith("https://ampcode.com/user-content/"):
+            with suppress(ValueError):
+                attachment = AmpAttachmentURL(url=value)
+                return None if mode == "codex" else attachment
+        if mode != "record":
+            with suppress(ValueError):
+                url = urlsplit(value)
+                if url.hostname and (url.port is None or url.port > 0):
+                    return value
+        return None
+    if mode not in ("record", "agy") or len(value) > 1024:
+        return None
+    if lower.startswith("file://"):
+        return _local_path(value)
+    path = Path(value)
+    if not value.startswith(("/", "./")) and not path.suffix:
+        return None
+    return path if path.name and ".." not in path.parts else None
+
+
+def _prose_token(source: str, start: int) -> str:
+    """Leave sentence punctuation and enclosing parentheses outside the link."""
+    match = _BARE_TOKEN.match(source, start)
+    if not match or source.startswith(("[", "]", "\\", "`"), match.end()):
+        return ""
+    value = match.group().rstrip(".,;:!?")
+    depth = 0
+    for index, char in enumerate(value):
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            if not depth:
+                return value[:index].rstrip(".,;:!?")
+            depth -= 1
+    return "" if depth else value
 
 
 class _Positions:
@@ -101,10 +152,12 @@ class _Positions:
         return index + self.shifts[bisect_right(self.ends, index)]
 
 
-def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _Destination[_TextSource]]:
+def _destinations(text: str, mode: _Mode) -> dict[tuple[int, int], _Destination[_TextSource]]:
     """Keep original offsets for inline links and used references, even inside lists and quotes."""
     # Plain long messages have neither Markdown destinations nor bare file paths.
-    if "[" not in text and (not bare or not _BARE_START.search(text)):
+    if mode == "codex" and "://" not in text:
+        return {}
+    if "[" not in text and "/" not in text:
         return {}
     md = MarkdownIt("commonmark", {"store_labels": True, "inline_definitions": True})
     md.use(footnote_plugin, inline=False, move_to_end=False)
@@ -221,23 +274,22 @@ def _destinations(text: str, *, bare: bool = False) -> dict[tuple[int, int], _De
         if accepted and not silent and not state.linkLevel and state.src is inline_source:
             # Check the entire token even when the Markdown tokenizer splits it at punctuation.
             for prefix in _BARE_START.finditer(state.src, start, state.pos):
-                match = _BARE_PATH.match(state.src, prefix.start())
-                if not match or match.end() > state.posMax:
+                value = _prose_token(state.src, prefix.start())
+                end = prefix.start() + len(value)
+                if not value or end > state.posMax:
                     continue
-                name = match.group()
-                if PUBLIC_PATH.match(name):
-                    continue
-                if len(name) > 1024 or name.endswith((".", ",", ";", ":")) or not name.isprintable():
-                    continue
-                span = inline_positions[match.start()], inline_positions[match.end() - 1] + 1
-                spans[span] = _Destination(Path(name), "bare")
+                target = _bare_target(value, mode)
+                if target is not None:
+                    span = inline_positions[prefix.start()], inline_positions[end - 1] + 1
+                    spans[span] = _Destination(target, "bare")
         return accepted
 
-    if bare:
-        md.inline.ruler.at("text", plain)
-    md.block.ruler.at("reference", definition)
-    md.inline.ruler.at("link", destination)
-    md.inline.ruler.at("image", destination)
+    md.inline.ruler.at("text", plain)
+    # Stored Codex rows already carry their authorized file references.
+    if mode != "codex":
+        md.block.ruler.at("reference", definition)
+        md.inline.ruler.at("link", destination)
+        md.inline.ruler.at("image", destination)
     md.core.ruler.at("inline", inlines)
     md.parse(text)
     if "\r\n" not in text:
@@ -279,14 +331,14 @@ type _TextSpans = dict[tuple[int, int], _Destination[_TextSource]]
 type _Spans = dict[tuple[int, int], _Destination[_Source]]
 
 
-def _spans(item: HistoryItem, *, bare: bool = False) -> _TextSpans:
+def _spans(item: HistoryItem, mode: _Mode) -> _TextSpans:
     text = item.content.text
     if item.kind == "message" and item.role == "user":
         return {(positions[start], positions[end - 1] + 1): path
                 for part, positions in revision_markdown_parts(text)
-                for (start, end), path in _destinations(part).items()}
+                for (start, end), path in _destinations(part, mode).items()}
     if item.kind == "message" and item.role == "assistant":
-        return _destinations(text, bare=bare)
+        return _destinations(text, mode)
     return {}
 
 
@@ -301,23 +353,30 @@ def _replace[S: _Source](
     applied = []
     for (start, end), dest in sorted(spans.items(), reverse=True):
         path = dest.source
-        if end > cursor or (path not in links and not dest.sensitive):
+        if end > cursor:
             continue
-        link = links.get(path, "")
+        target = path if isinstance(path, str) else links.get(path)
+        if target is None and not dest.sensitive:
+            continue
+        link = target or ""
         if dest.kind == "media" and item.kind == "message":
             link = f"[音频]({link})" if text[start:end] == "[audio]" else f"![输入图片]({link})"
         elif dest.kind == "bare":
             # Use the finalized display name for the generated label as well.
-            link = f"[{unquote(link.partition('#name=')[2])}]({link})"
+            name = path if isinstance(path, str) else unquote(link.partition("#name=")[2])
+            label = _LABEL_MARKUP.sub(r"\\\1", name)
+            # Markdown decodes character references in both the label and destination.
+            link = re.sub(r"&(?=#?\w+;)", r"\\&", link)
+            link = f"[{label}]({link})"
         delta = len(encode(link)) - len(encode(text[start:end]))
-        if path not in links or delta > remaining:
+        if target is None or delta > remaining:
             if not dest.sensitive:
                 continue
             # A failed registration or oversized edit must not restore an encoded credential.
             link = "*" * len(text[start:end].encode())
             delta = 0
-        else:
-            applied.append(links[path])
+        elif not isinstance(path, str):
+            applied.append(target)
         remaining -= delta
         parts.extend((text[end:cursor], link))
         cursor = start
@@ -350,23 +409,33 @@ async def publish_attachments(
 
 
 async def link_history(
-    page: HistoryPage, register: Callable[[Path | str, str], Awaitable[str]], *,
-    backend: str, deadline: float,
+    page: HistoryPage, register: _Register, *,
+    backend: _Mode, deadline: float,
 ) -> HistoryPage:
     """Publish native history without changing the cached items used by native cursors."""
     async def publish(path: _TextSource) -> str:
-        value = await register(path.url, "amp") if isinstance(path, AmpAttachmentURL) else await register(path, backend)
+        if isinstance(path, AmpAttachmentURL):
+            value = await register(path.url, "amp", False)
+        else:
+            value = await register(path, backend, session_bound[path])
         return f"{value}#name={quote(path.name, safe='')}"
 
+    destinations = await asyncio.to_thread(lambda: [_spans(item, backend) for item in page.items])
+    if not any(destinations):
+        return page
     page = page.model_copy(deep=True)
-    destinations = [_spans(item) for item in page.items]
-    paths = (dest.source for spans in destinations for dest in spans.values())
-    links = await _resolve(paths, publish, deadline)
+    # A repeated target requires the original directory if any mention was inferred.
+    session_bound: dict[_TextSource, bool] = {}
+    for spans in destinations:
+        for dest in spans.values():
+            if not isinstance(dest.source, str):
+                session_bound[dest.source] = dest.kind == "bare" or session_bound.get(dest.source, False)
+    links = await _resolve(session_bound, publish, deadline)
     remaining = min(MAX_LINKED_PAGE_BYTES - sum(len(item.model_dump_json().encode()) for item in page.items),
                     512 * 1024 - len(page.model_dump_json().encode()))
     for item, spans in zip(page.items, destinations, strict=True):
         remaining, _ = _replace(item, spans, links, remaining)
-    return HistoryPage.model_validate(page.model_dump())
+    return page
 
 
 def _prepare(item: HistoryItem, live: bool) -> tuple[HistoryItem, _Spans, int]:
@@ -379,7 +448,7 @@ def _prepare(item: HistoryItem, live: bool) -> tuple[HistoryItem, _Spans, int]:
         row.content = ConversationContent(text="[history_limit]")
         row.truncated = True
         return row, {}, 0
-    spans: _Spans = dict(_spans(item, bare=True))
+    spans: _Spans = dict(_spans(item, "record"))
     if isinstance(item, LocalFileItem):
         text = item.content.text
         spans.update({
@@ -425,7 +494,8 @@ async def link_record(
     row, spans, remaining = await asyncio.to_thread(_prepare, item, live)
     if not spans:
         return row
-    handles = await _resolve((dest.source for dest in spans.values()), register, deadline)
+    paths = (dest.source for dest in spans.values() if not isinstance(dest.source, str))
+    handles = await _resolve(paths, register, deadline)
     secrets = tuple(v.get_secret_value() for v in item.file_secrets) if isinstance(item, LocalFileItem) else ()
     return await asyncio.to_thread(_finalize, row, spans, remaining, handles, secrets)
 
@@ -433,11 +503,11 @@ async def link_record(
 async def read_history(
     query: HistoryQuery, agents: Mapping[str, CodingAgent], *,
     push_tokens: set[SecretStr], deadline: float,
-    register: Callable[[Path | str, str], Awaitable[str]], publish: Callable[[str], Awaitable[str]],
+    register: _Register, publish: Callable[[str], Awaitable[str]],
 ) -> HistoryPage:
     """Apply the session's output policy even when a custom reader supplies the page."""
     sid = query.session_id or ""
-    backend = "amp" if sid.startswith("T-") else "codex"
+    backend: _Mode = "amp" if sid.startswith("T-") else "codex"
     if sid.startswith("agy-"):
         backend = "agy"
     source = agents[backend]
@@ -454,12 +524,10 @@ async def read_history(
     if query.read_only:
         # A backend name never guarantees that an injected reader filtered its response.
         page.items = [read_only_item(item, codex=backend == "codex") for item in page.items]
-    elif backend == "codex":
-        page = await publish_attachments(page, publish, deadline)
     else:
+        if backend == "codex":
+            page = await publish_attachments(page, publish, deadline)
         page = await link_history(page, register, backend=backend, deadline=deadline)
-    if backend != "codex":
-        return page
     # Revalidate mutable projections after publication and strip all worker-only metadata.
     try:
         result = HistoryPage.model_validate(page.model_dump())

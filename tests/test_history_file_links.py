@@ -249,6 +249,45 @@ async def test_only_message_markdown_destinations_are_registered(worker, tmp_pat
     assert json.loads(source.read_text().split("\n")[1])["payload"]["content"][0]["text"] == text
 
 
+async def test_history_prose_links_use_the_original_workspace(worker, tmp_path, monkeypatch):
+    # A sentence-ending punctuation mark used to hide the file from registration.
+    managed_seed(tmp_path)
+    binding = await acquire(worker.workspaces, 42)
+    cwd = worker.workspaces.get(binding).path
+    target = cwd / "报告.md"
+    target.write_text("本周结果")
+    (cwd / "demo.md").write_text("code only")
+    url = "https://example.org/doc?q=1#intro"
+    text = f'参考 {url}，详见 ./报告.md。示例 `./demo.md` [完整报告](./报告.md "下载")'
+    source = rollout(tmp_path / "codex", [
+        message("assistant", text),
+        message("user", f"({target.as_uri()}) ./missing.md \n\n```\n{url} ./demo.md\n```"),
+    ], cwd=cwd)
+    original = source.read_bytes()
+    await import_attempt(worker, source, binding=binding)
+    publish = AsyncMock(return_value=LINK)
+    monkeypatch.setattr(worker, "publish_files", publish)
+    query = HistoryQuery(attempt_id=1)
+    await worker.read_history(query.model_copy(update={"read_only": True}))
+    publish.assert_not_awaited()
+    page = await worker.read_history(query)
+    named = f"{LINK}#name={quote(target.name)}"
+    assert page.items[0].content.text == (
+        f'参考 [{url}]({url})，详见 [报告.md]({named})。示例 `./demo.md` [完整报告]({named} "下载")'
+    )
+    assert page.items[1].content.text == f"([报告.md]({named})) ./missing.md \n\n```\n{url} ./demo.md\n```"
+    publish.assert_awaited_once()
+    handle = publish.await_args.args[0]
+    assert await worker.files.read(handle) == target.read_bytes()
+    assert await worker.read_history(query) == page
+    assert source.read_bytes() == original
+
+    replacement = await acquire(worker.workspaces, 43, previous=binding)
+    (worker.workspaces.get(replacement).path / target.name).write_text("其他任务")
+    with pytest.raises(FileFailure):
+        await worker.files.read(handle)
+
+
 async def test_codex_relative_file_links_use_session_workspace_on_each_page(worker, tmp_path, monkeypatch):
     managed_seed(tmp_path)
     binding = await acquire(worker.workspaces, 42)
@@ -306,7 +345,8 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
 async def test_amp_repeat_and_next_page_keep_native_cursor_and_cache(worker, monkeypatch):
     # Browsing old Amp sessions must work on a Codex worker with no current assignment.
     assert worker.executions == {}
-    first_text = "[报告](/tmp/report%23draft.md)"
+    url = "https://example.org/wiki/A_(B)"
+    first_text = f"[报告](/tmp/report%23draft.md) ({url}). <{url}> ./local.md"
 
     stub_amp_export(monkeypatch, [
         {"protocolMessageID": "one", "role": "assistant", "content": [{"type": "text", "text": first_text}]},
@@ -321,7 +361,8 @@ async def test_amp_repeat_and_next_page_keep_native_cursor_and_cache(worker, mon
     native = await asyncio.to_thread(worker._agents["amp"].read_history, NativeQuery(session_id=AMP_SESSION, **query.model_dump()))
     assert (await worker.read_history(readonly)).items[0].content.text == first_text
     page = await worker.read_history(query)
-    assert page.items[0].content.text == f"[报告]({LINK}#name=report%23draft.md)"
+    assert page.items[0].content.text == f"[报告]({LINK}#name=report%23draft.md) ([{url}]({url})). <{url}> ./local.md"
+    worker.register_file.assert_awaited_once()
     assert page.next_cursor == native.next_cursor
     assert native.items[0].content.text == first_text
     assert await asyncio.to_thread(worker._agents["amp"].read_history, NativeQuery(session_id=AMP_SESSION, **query.model_dump())) == native
@@ -792,13 +833,18 @@ async def test_final_link_budget_preserves_the_record(worker, tmp_path, monkeypa
         assert [row[0] for row in db.execute("SELECT seq FROM history_items ORDER BY seq")] == [0, len(first)]
 
 
-async def test_history_preserves_external_file_urls(worker, tmp_path):
-    text = f"[manual](https://docs.example{LINK})"
+async def test_history_preserves_external_file_urls(worker, tmp_path, monkeypatch):
+    # A path in a URL cannot grant access to a local file, even inside parentheses.
+    url = "https://docs.example/guide(./demo.md)?a=1&b=2"
+    text = f"[manual](https://docs.example{LINK}) {url}"
+    register = AsyncMock()
+    monkeypatch.setattr(HistoryStore, "register_files", register)
     await import_attempt(worker, rollout(tmp_path / "codex", [message("assistant", text)]))
     stored, = worker.history_store.export_jsonl(1)
     assert json.loads(stored)["content"]["text"] == text
     page = await worker.read_history(HistoryQuery(attempt_id=1))
-    assert page.items[0].content.text == text
+    assert page.items[0].content.text == text.replace(url, f"[{url}]({url})")
+    register.assert_not_awaited()
 
 
 async def test_live_over_limit_preserves_following_message(worker, monkeypatch):
