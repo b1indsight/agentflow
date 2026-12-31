@@ -7,7 +7,7 @@ from typing import Annotated, Literal
 from pydantic import Field, field_validator
 
 from app.contracts.catalog import CatalogModel
-from app.contracts.conversation import ConversationError, HistoryPage, SessionId
+from app.contracts.conversation import ConversationError, HistoryPage
 from app.contracts.files import MAX_FILE_BASE64, FileError, FileId
 from app.contracts.protocol.common import ProtocolModel, ToolCall, ToolResult
 from app.domain.models import CodingBackend, WorkspaceBinding
@@ -15,8 +15,7 @@ from app.domain.models import CodingBackend, WorkspaceBinding
 
 class HistoryArguments(ProtocolModel):
     # Cursor semantics stay in HistoryQuery, yielding a query error, not a disconnect.
-    session_id: SessionId
-    attempt_id: int | None = Field(default=None, gt=0)
+    attempt_id: int = Field(strict=True, gt=0, le=2**63 - 1)
     cursor: str | None = Field(default=None, min_length=1, max_length=1024)
     read_only: bool = False
     limit: int = Field(default=100, ge=1, le=500)

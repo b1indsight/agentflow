@@ -151,7 +151,7 @@ async def test_reconnection_during_stop_joins_executor_and_preserves_original_re
             cleaning.set()
             await release.wait()
         # Returning during cancellation cleanup is not a successful job result.
-        return execution_rpc.CodingResult(session_id="session", last_message="cancelled", exit_code=0)
+        return execution_rpc.CodingResult(last_message="cancelled", exit_code=0)
 
     state, executor = ExecutionState(tmp_path, 1), fakes.StubExecutor(execute)
     owner = WorkerExecution(worker_id="w", executor=executor, state=state)
@@ -202,7 +202,7 @@ async def test_stop_and_result_acknowledgements_overlap(tmp_path, result_first):
     runtime = await worker_fixtures.worker_runtime(execution=owner)
     owner.receive(assignment())
     journal.record_started()
-    journal.complete(execution_rpc.CodingResult(session_id="s", last_message="done", exit_code=0))
+    journal.complete(execution_rpc.CodingResult(last_message="done", exit_code=0))
     fence = StopArguments(job_id=1, flow_id=1, assignment_token="token", request_id="cancel")
 
     async def script(conn):
@@ -270,7 +270,7 @@ async def test_result_ack_during_another_jobs_stop_send_preserves_both_routes(tm
         runtime.executions[job] = owner
         owner.receive(wire.assignment_args(job_id=job, flow_id=job, workspace=str(job) * 32))
         owner.state.record_started()
-        record = owner.state.complete(execution_rpc.CodingResult(session_id=str(job), last_message="done", exit_code=0))
+        record = owner.state.complete(execution_rpc.CodingResult(last_message="done", exit_code=0))
         await callbacks.send_terminal(record.terminal, None)
         fences[job] = StopArguments(job_id=job, flow_id=job, assignment_token=record.assignment_token,
                                 request_id=f"cancel-{job}")
@@ -755,7 +755,7 @@ async def test_stop_without_ack_reuses_workspace_and_reconnect_ack_preserves_new
                         effort=None, max_output_bytes=None, timeout_seconds=None):
             if context is None or context.github is None:
                 assert timeout_seconds is None
-                from app.domain.models import CodingExecutionResult
+                from app.worker.agent_models import CodingExecutionResult
                 return CodingExecutionResult("ask-session", '{"title":"Task","branch_slug":"feat/task"}', 0)
             flow_id = next(item.flow_id for item in pool.inventory()
                            if item.repository == "owner/repo" and item.workspace == cwd.name)

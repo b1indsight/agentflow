@@ -17,6 +17,7 @@ from app.domain import models
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.flow_policy import FlowEvent
 from app.persistence.flows import FlowStore
+from app.worker.agent_models import CodingExecutionResult
 from app.worker.config import WorkerSettings
 from app.worker.execution.executor import ExecutionContext, WorkerExecutor
 from app.worker.execution.lifecycle import WorkerProtocolError
@@ -261,17 +262,16 @@ async def test_shared_executor_isolates_concurrent_assignments(tmp_path, monkeyp
     async def start(self, prompt, cwd, *, model, effort, context, **kwargs):
         calls[cwd.name] = (self.backend, model, effort, context.images)
         if context.on_session_started:
-            context.on_session_started("codex-session")
-            context.on_session_started("ignored")
+            context.on_session_started(f"{self.backend}-session")
         if len(calls) == 2:
             entered.set()
         await finish.wait()
         assert push_redactions.get() == {SecretStr(f"token-{model}")}
-        return models.CodingExecutionResult(f"{self.backend}-session", "controlled stop", 1)
+        return CodingExecutionResult(f"{self.backend}-session", "controlled stop", 1)
 
     async def resume(self, session_id, *args, cwd, **kwargs):
         assert session_id == f"{calls[cwd.name][0]}-session" == f"{self.backend}-session"
-        return models.CodingExecutionResult(session_id, "controlled stop", 1)
+        return CodingExecutionResult(session_id, "controlled stop", 1)
 
     async def read_usage(self, session_id):
         assert session_id == f"{self.backend}-session"
@@ -338,9 +338,10 @@ async def test_shared_executor_isolates_concurrent_assignments(tmp_path, monkeyp
                 await runtime.wait_changed()
         results = [owner.result_for_registration() for owner in owners]
     assert owners[0].executor is owners[1].executor
-    assert [owner.context.observed_session_id for owner in owners] == [None, "codex-session"]
     assert [owner.context.agent_usage for owner in owners] == [None, execution.AgentUsage(quota_group="codex")]
-    assert [terminal.result.session_id for terminal in results] == ["amp-session", "codex-session"]
+    from app.worker.state.sessions import attempt_session
+    assert [attempt_session(root, o.state.assignment.task.attempt_id) for o in owners] == ["amp-session", "codex-session"]
+    assert all("session_id" not in terminal.result.model_dump() for terminal in results)
     assert all(terminal.result.exit_code == 1 for terminal in results)
     assert ExecutionState.scan(root) == [1, 2]
     assert ExecutionState(root, 2).load().coding_agent == "codex"
@@ -350,10 +351,7 @@ async def test_shared_executor_isolates_concurrent_assignments(tmp_path, monkeyp
     codex.on_result_accepted(execution.ResultAcceptance(job_id=2, assignment_token="token-2", state="done"))
     following = assignment(2, targets[1].workspace).model_copy(update={"job_id": 3, "assignment_token": "token-3"})
     reused, _ = runtime.receive(following)
-    assert reused is codex
-    assert reused.context.observed_session_id is None and reused.context.agent_usage is None
-    reused.context.observe_session("next-session")
-    assert reused.context.observed_session_id == "next-session"
+    assert reused is codex and reused.context.agent_usage is None
 
 
 async def test_flow_journals_isolate_unacknowledged_received_and_require_a_live_executor(tmp_path):

@@ -33,7 +33,6 @@ from app.contracts.protocol.execution import (
     RecoveryDecision,
     RecoveryDescriptor,
     RecoveryRejected,
-    SessionStarted,
     Started,
     StopAccepted,
     StopExecution,
@@ -57,12 +56,12 @@ from app.contracts.protocol.tools import (
     call_models,
 )
 from app.contracts.protocol.workspace import (
+    AttemptArchiveResult,
     FlowArchived,
     ProvisionResult,
     RenewPushCredential,
     RenewPushCredentialResult,
     RepositoryDemand,
-    SessionArchiveResult,
     SyncSkills,
     WorkspaceDiffQuery,
     WorkspaceDiffResult,
@@ -81,12 +80,12 @@ type WorkerCalls = (
 
 type WorkerResults = (
     ExecuteResult | StopResult | ConversationResult | WorkspaceDiffResult | FileResult | ProvisionResult
-    | CatalogResult | SessionArchiveResult
+    | CatalogResult | AttemptArchiveResult
 )
 
 
 type ServerCalls = (
-    SessionStarted | Started | AcceptResultRequest | AcceptStop | FileRegister
+    Started | AcceptResultRequest | AcceptStop | FileRegister
     | FlowCall | RenewPushCredential
 )
 

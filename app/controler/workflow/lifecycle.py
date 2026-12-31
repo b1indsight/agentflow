@@ -8,7 +8,6 @@ from app.contracts.protocol.execution import CodingResult, Succeeded
 from app.contracts.receipts import decode_result_inbox
 from app.contracts.result_models import ResultPending
 from app.controler.workflow.initial import initial_delivery_mismatch
-from app.controler.workflow.plans import observed_session_error
 from app.controler.workflow.revisions import (
     revision_mismatch,
 )
@@ -36,7 +35,6 @@ from app.plugins import emit_hook
 @dataclass(frozen=True)
 class ReopenProof:
     head_sha: str
-    session_id: str | None = None
 
 
 class DeliveryConflict(RuntimeError):
@@ -208,16 +206,14 @@ async def prove_reopen(
         if not isinstance(message, Succeeded):
             return None, "old coding execution failed; repository requires manual reconciliation"
         result = message.result
-        if error := observed_session_error(job, message):
-            return None, error
         if isinstance(result, CodingResult) and not job.continues_pr:
             attempt = attempts.get_current_attempt(flow)
             call = tool_calls.for_delivery(job.id, result.delivery_receipt)
-            if (attempt is None or result.exit_code != 0 or not result.session_id
+            if (attempt is None or result.exit_code != 0
                     or initial_delivery_mismatch(job, attempt, result,
                                                 delivery.model_copy(update={"state": DeliveryState.OPEN}), call)):
                 return None, "INITIAL delivery incomplete; manual reconciliation required"
-            proof = ReopenProof(delivery.head_sha, result.session_id)
+            proof = ReopenProof(delivery.head_sha)
         elif isinstance(result, CodingResult):
             task = JobStore.frozen_coding(job)
             if (revision_mismatch(task, result) or task.attempt_id != flow.current_attempt_id
@@ -233,7 +229,7 @@ async def prove_reopen(
                     and not await Repository(installation, flow.repo).compare_commits(baseline, commit)):
                 return None, "old revision does not advance its coding baseline"
             head = commit if task.purpose == "code" and not result.input_request else delivery.head_sha
-            proof = ReopenProof(head, result.session_id)
+            proof = ReopenProof(head)
         else:
             return None, "unexpected coding result; manual reconciliation required"
     ref = await repo_api.fetch_ref(installation, flow.repo, delivery.branch)
@@ -255,12 +251,6 @@ def record_reopen(
     delivery.state, delivery.head_sha = DeliveryState.OPEN, proof.head_sha
     delivery.version += 1
     attempts.update_delivery(delivery)
-    if proof.session_id is not None:
-        attempt = attempts.get_current_attempt(flow)
-        if attempt is None:
-            raise ValueError("reopen attempt disappeared")
-        attempt.codex_session_id = proof.session_id
-        attempts.update_attempt(attempt)
 
 
 def record_merge(

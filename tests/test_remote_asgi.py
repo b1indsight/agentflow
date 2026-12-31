@@ -10,6 +10,7 @@ from typer.testing import CliRunner
 from app.cli import app
 from app.contracts.protocol import common, execution, tools
 from app.contracts.protocol.messages import Inventory, Register, Registered, parse_server_message
+from app.contracts.protocol.queries import ConversationQuery, ConversationResult
 from app.contracts.protocol.workspace import RepositoryDemand
 from app.controler.http.api import create_app
 from app.controler.runtime import ServerRuntime
@@ -116,11 +117,22 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
                 inference=None,
             ).model_dump_json()
         )
+        def receive():
+            while True:
+                incoming = parse_server_message(socket.receive_text())
+                if not incoming.payload or not isinstance(incoming.payload[0], ConversationQuery):
+                    return incoming
+                query, = incoming.payload
+                reply = ConversationResult(
+                    **common.result_header(query.message_id), method="worker.history", error="history_unavailable",
+                )
+                socket.send_text(worker_message(reply, epoch=incoming.connection_epoch).model_dump_json())
+
         ready = False
         assignment = None
         epoch = None
         while assignment is None:
-            message = parse_server_message(socket.receive_text())
+            message = receive()
             if isinstance(message, Registered):
                 ready = True
             for item in message.payload:
@@ -160,7 +172,7 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
         )
         socket.send_text(worker_message(unknown, tool, epoch=epoch).model_dump_json())
         while True:
-            message = parse_server_message(socket.receive_text())
+            message = receive()
             if message.payload:
                 error, = message.payload
                 assert isinstance(error, tools.FlowToolResponse) and error.error_kind is tools.FlowToolErrorKind.INVALID_REQUEST
@@ -169,7 +181,7 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
                 )
                 break
         while True:
-            message = parse_server_message(socket.receive_text())
+            message = receive()
             if message.payload:
                 receipt, = message.payload
                 assert isinstance(receipt, tools.FlowToolResponse) and receipt.reply_to == tool.message_id
@@ -179,7 +191,7 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
             job_id=work.job_id,
             assignment_token=work.assignment_token,
             result=execution.CodingResult(
-                session_id="session-1", last_message="done", exit_code=0,
+                last_message="done", exit_code=0,
                 output=CodingOutput(summary="done", addressed=[], deferred=[]), branch=work.task.branch,
                 commit_sha="abc123", remote_sha="abc123",
                 delivery_receipt=receipt.result,
@@ -204,7 +216,7 @@ def test_real_asgi_websocket_completes_a_postgresql_job(
         )
         socket.send_text(worker_message(outcome, acceptance, epoch=epoch).model_dump_json())
         while True:
-            message = parse_server_message(socket.receive_text())
+            message = receive()
             if message.payload:
                 assert len(message.payload) == 1 and message.connection_epoch == epoch
                 accepted = message.payload[0]

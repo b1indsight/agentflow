@@ -30,7 +30,6 @@ from app.worker.workspace.vcs import VcsExecutionContext, VcsOutcome, VcsVerific
 from tests import wire
 from tests.async_helpers import managed_tasks, wait_signal
 from tests.fakes import QueueConnection, ScriptedConnection, StubExecutor
-from tests.test_conversation_history import SESSION
 from tests.worker_fixtures import run_worker, worker_runtime, worker_settings
 from tests.worker_storage import journal_json
 
@@ -48,7 +47,7 @@ def owner(journal):
     owner = WorkerExecution(worker_id="w", executor=StubExecutor(expect_repo="owner/repo"), state=journal)
     journal.record_received(wire.assignment_args())
     journal.record_started()
-    journal.complete(execution.CodingResult(session_id="session", last_message="done", exit_code=0))
+    journal.complete(execution.CodingResult(last_message="done", exit_code=0))
     journal.acknowledge(5, JobState.DONE)
     return owner
 
@@ -61,7 +60,7 @@ async def _call_open_pr(
         "flow.open_pr", {"title": "Implement", "body": "Done"}, vcs_outcome=OUTCOME
     )
     assert result == DELIVERY
-    return execution.CodingResult(session_id="session-1", last_message="done", exit_code=0)
+    return execution.CodingResult(last_message="done", exit_code=0)
 
 
 def _track_execution_reads(monkeypatch):
@@ -222,7 +221,7 @@ async def test_completion_between_register_and_ready_is_persisted_without_reexec
 
     async def execute(_task, _secret, _tool_caller):
         await finish.wait()
-        return execution.CodingResult(session_id="session-1", last_message="push-secret", exit_code=0)
+        return execution.CodingResult(last_message="push-secret", exit_code=0)
 
     executor = StubExecutor(execute, expect_repo="owner/repo")
     owner = WorkerExecution(worker_id="worker-1", executor=executor, state=journal)
@@ -305,7 +304,7 @@ async def test_worker_redacts_echoed_push_capability_before_journal_and_wire(
         message = "command echoed push-secret and rotated-secret"
         if fails:
             raise RuntimeError(message)
-        return execution.CodingResult(session_id="session", last_message=message, exit_code=0)
+        return execution.CodingResult(last_message=message, exit_code=0)
 
     owner = WorkerExecution(worker_id="worker-1", executor=StubExecutor(execute), state=journal)
     client = await worker_runtime(worker_token="worker-secret", execution=owner)
@@ -471,7 +470,7 @@ async def test_cancelled_disconnected_tool_does_not_leak_into_resumed_or_next_as
                 await asyncio.gather(call, return_exceptions=True)
                 cancelled.set()
             if finish_before_reconnect:
-                return execution.CodingResult(session_id="session-1", last_message="timed out", exit_code=124)
+                return execution.CodingResult(last_message="timed out", exit_code=124)
         return await _call_open_pr(task, secret, tool_caller)
 
     orig_record_received = journal.record_received
@@ -626,7 +625,7 @@ async def test_completed_disconnected_executor_is_journaled_before_recovery(
     executor = (
         StubExecutor(error=RuntimeError("push-secret was echoed"))
         if fails
-        else StubExecutor(result=execution.CodingResult(session_id="session", last_message="push-secret", exit_code=0))
+        else StubExecutor(result=execution.CodingResult(last_message="push-secret", exit_code=0))
     )
     owner = WorkerExecution(worker_id="worker-a", executor=executor, state=journal)
     owner.receive(wire.assignment_args())
@@ -658,7 +657,7 @@ async def test_tool_cancelled_after_borrow_is_not_sent_or_blocking_completion(
             await caller
         if subsequent_call:
             return await _call_open_pr(task, secret, tool_caller)
-        return execution.CodingResult(session_id="session-1", last_message="done", exit_code=0)
+        return execution.CodingResult(last_message="done", exit_code=0)
 
     owner = WorkerExecution(
         worker_id="worker-1", executor=StubExecutor(execute, expect_repo="owner/repo"), state=journal
@@ -719,7 +718,7 @@ async def test_tool_cancelled_while_history_holds_driver_is_not_sent(journal):
         queued.set()
         with pytest.raises(asyncio.CancelledError):
             await caller
-        return execution.CodingResult(session_id="session-1", last_message="done", exit_code=0)
+        return execution.CodingResult(last_message="done", exit_code=0)
 
     owner = WorkerExecution(
         worker_id="worker", executor=StubExecutor(execute, expect_repo="owner/repo"), state=journal
@@ -730,7 +729,7 @@ async def test_tool_cancelled_while_history_holds_driver_is_not_sent(journal):
     client = await worker_runtime(
         worker_token="test",
         execution=owner,
-        read_history=lambda query: HistoryPage(session_id=query.session_id),
+        read_history=lambda query: HistoryPage(attempt_id=query.attempt_id),
     )
     connection = QueueConnection(on_send=on_send)
     try:
@@ -744,7 +743,7 @@ async def test_tool_cancelled_while_history_holds_driver_is_not_sent(journal):
                     ),
                 ).model_dump_json()
             )
-            query = wire.history_query(SESSION)
+            query = wire.history_query(1)
             await connection.incoming.put(wire.server_message(query, epoch="new").model_dump_json())
             await asyncio.wait_for(write_started.wait(), 1)
             call_ready.set()
@@ -816,7 +815,7 @@ async def test_mcp_shutdown_consumes_late_tool_response_before_delivering_result
                 await connection.tool_ready.wait()
             await asyncio.gather(request, return_exceptions=True)
         closed.set()
-        return execution.CodingResult(session_id="session-1", last_message="Codex timed out", exit_code=124)
+        return execution.CodingResult(last_message="Codex timed out", exit_code=124)
 
     owner = WorkerExecution(worker_id="worker-1", executor=StubExecutor(execute), state=journal)
     client = await worker_runtime(worker_token="token", execution=owner)
@@ -844,7 +843,7 @@ async def test_result_ack_reads_journal_once(journal, monkeypatch):
     runtime.receive(wire.assignment_args(workspace=runtime.workspaces.inventory()[1].workspace))
     load.assert_called_once_with()
     journal.record_started()
-    terminal = journal.complete(execution.CodingResult(session_id="s", last_message="done", exit_code=0)).terminal
+    terminal = journal.complete(execution.CodingResult(last_message="done", exit_code=0)).terminal
     session = Mock(epoch="epoch-1", send=AsyncMock())
     connection = WorkerConnectionState()
     workspace = WorkerWorkspaceCallbacks(
@@ -906,7 +905,7 @@ async def _seed_settled_flows(tmp_path):
         )
         settled.state.record_received(settled_args)
         settled.state.record_started()
-        settled.state.complete(execution.CodingResult(session_id=f"s-{flow_id}", last_message="ok", exit_code=0))
+        settled.state.complete(execution.CodingResult(last_message="ok", exit_code=0))
         settled.state.acknowledge(flow_id, JobState.DONE)
         runtime.executions[flow_id] = settled
     return runtime, slots
@@ -920,7 +919,7 @@ async def _active_flow(runtime, slot, *, flow_id=30, job_id=300, token="tok-300"
     async def hold(*args, **kwargs):
         started.set()
         await release.wait()
-        return execution.CodingResult(session_id=f"s-{job_id}", last_message="done", exit_code=0)
+        return execution.CodingResult(last_message="done", exit_code=0)
 
     active = WorkerExecution(
         worker_id=runtime.worker_id, executor=StubExecutor(hold),
@@ -1104,7 +1103,6 @@ async def test_state_callbacks_flush_authorize_and_duplicate_execute_skip_settle
         # Stale job_id pointing to a Flow now running job 300 must not emit SessionStarted or read SQLite.
         state_cb._jobs[999].execution = active
         state_cb._jobs[999].authorized = True
-        active.context.observed_session_id = "sid-300"
         await state_cb.flush_execution()
         session.send.assert_not_awaited()
         decode.assert_not_called()
@@ -1183,7 +1181,7 @@ async def test_lookup_rejects_replaced_worker_root_before_reporting_missing(tmp_
 
 async def test_flow_archived_uses_bounded_pool_without_consuming_session_watches(tmp_path):
     """worker.flow_archived uses ConnectionTaskPool(key=message_id) without consuming Session watches."""
-    from app.contracts.protocol.workspace import FlowArchived, SessionArchiveResult
+    from app.contracts.protocol.workspace import AttemptArchiveResult, FlowArchived
 
     runtime = WorkerRuntime(worker_settings(tmp_path, worker_id="w", worker_token="test"))
     release = asyncio.Event()
@@ -1201,7 +1199,7 @@ async def test_flow_archived_uses_bounded_pool_without_consuming_session_watches
         return True
 
     runtime.archive_session = archive_session  # type: ignore[method-assign]
-    sent: list[SessionArchiveResult] = []
+    sent: list[AttemptArchiveResult] = []
 
     async def send(message):
         sent.extend(message.payload)
@@ -1216,10 +1214,12 @@ async def test_flow_archived_uses_bounded_pool_without_consuming_session_watches
     calls = [
         FlowArchived(
             **call_header(), method="worker.flow_archived", flow_id=i, attempt_id=i,
-            session_id=f"T-00000000-0000-0000-0000-00000000000{i}",
         )
         for i in range(1, 6)
     ]
+    from app.worker.state.sessions import bind_session
+    for i in range(1, 6):
+        bind_session(runtime.settings.worker_root, i, f"T-00000000-0000-0000-0000-00000000000{i}")
     await business.on_flow_archived(calls[0], wire.server_message(calls[0], epoch="epoch-1"))
     # Replaying an in-flight request ID is rejected by ConnectionTaskPool's key without launching a second run.
     await business.on_flow_archived(calls[0], wire.server_message(calls[0], epoch="epoch-1"))
@@ -1229,8 +1229,8 @@ async def test_flow_archived_uses_bounded_pool_without_consuming_session_watches
     session.watch.assert_not_called()
     # Duplicate key (calls[0]) and pool overflow (calls[4]) both immediately reply busy without extra invocations.
     assert [(item.reply_to, item.error_message) for item in sent] == [
-        (calls[0].message_id, "worker could not archive session"),
-        (calls[4].message_id, "worker could not archive session"),
+        (calls[0].message_id, "worker could not archive Attempt"),
+        (calls[4].message_id, "worker could not archive Attempt"),
     ]
 
     await asyncio.wait_for(started.wait(), 5)
@@ -1243,7 +1243,7 @@ async def test_flow_archived_uses_bounded_pool_without_consuming_session_watches
     assert len(invocations) == 4
     completed_by_reply = {item.reply_to: item for item in sent[2:]}
     assert completed_by_reply[calls[0].message_id].error_message is None
-    assert completed_by_reply[calls[1].message_id].error_message == "worker could not archive session"
+    assert completed_by_reply[calls[1].message_id].error_message == "worker could not archive Attempt"
     assert completed_by_reply[calls[2].message_id].error_message is None
     assert completed_by_reply[calls[3].message_id].error_message is None
     await business.aclose()

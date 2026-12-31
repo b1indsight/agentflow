@@ -11,13 +11,13 @@ from dataclasses import dataclass, field
 from loguru import logger
 from pydantic import ValidationError
 
-from app.contracts.conversation import CODEX_THREAD_ID
-from app.domain.models import CodingExecutionResult, SessionUnavailable
 from app.domain.steps import TaskSteps, UpdateSteps
+from app.worker.agent_models import CodingExecutionResult, SessionUnavailable
 from app.worker.agents.base import CliCodingAgent
 from app.worker.agents.cli_launcher import CliLauncher
 from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.history_store import HistoryStore
+from app.worker.native_history import CODEX_THREAD_ID
 
 # Suppress redundant per-token streaming deltas until live streaming is wired up,
 # keeping bounded RPC stdout volume comparable to `codex exec --json`.

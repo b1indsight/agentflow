@@ -244,7 +244,7 @@ class ScriptedSocket(_ScriptedPeer):
         if self._step == 3:
             done = execution.Succeeded(
                 job_id=work.job_id, assignment_token=work.assignment_token,
-                result=execution.CodingResult(session_id="session-1", last_message="failed", exit_code=1),
+                result=execution.CodingResult(last_message="failed", exit_code=1),
             )
             return wire.worker_message(*wire.terminal_items(done), epoch=epoch).model_dump_json()
         raise self._disconnect_error
@@ -315,7 +315,7 @@ class StubExecutor:
         expect_repo: str | None = None, block_forever: bool = False,
     ) -> None:
         self._fn, self._error = fn, error
-        self._result = result or execution.CodingResult(session_id="session-1", last_message="done", exit_code=0)
+        self._result = result or execution.CodingResult(last_message="done", exit_code=0)
         self._expect_repo, self._block_forever = expect_repo, block_forever
         self.invocations, self.started, self.cancelled = 0, asyncio.Event(), asyncio.Event()
 

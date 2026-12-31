@@ -20,7 +20,8 @@ from loguru import logger
 
 from app.contracts.conversation import Attachment, ConversationFailure, HistoryItem
 from app.contracts.files import FileFailure
-from app.domain.models import SessionBusy, WorkspaceBinding
+from app.domain.models import WorkspaceBinding
+from app.worker.agent_models import SessionBusy
 from app.worker.agents.history_file import AmpAttachmentURL
 from app.worker.agents.history_links import link_record
 from app.worker.async_utils import shield_join

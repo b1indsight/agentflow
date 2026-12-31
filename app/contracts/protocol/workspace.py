@@ -81,23 +81,14 @@ class SyncSkills(ToolCall):
 
 
 class FlowArchived(ToolCall):
-    """An attempt has been archived. Upgraded pending notices may only identify its session."""
+    """Release Worker resources for a completed Attempt."""
 
     method: Literal["worker.flow_archived"]
-    flow_id: int | None = Field(gt=0)
-    attempt_id: int | None = Field(gt=0)
-    session_id: str | None
-
-    @model_validator(mode="after")
-    def _identity(self) -> Self:
-        if (self.flow_id is None) != (self.attempt_id is None):
-            raise ValueError("flow and attempt IDs must appear together")
-        if self.flow_id is None and not self.session_id:
-            raise ValueError("a legacy archive notification must identify its session")
-        return self
+    flow_id: int = Field(gt=0)
+    attempt_id: int = Field(gt=0)
 
 
-class SessionArchiveResult(ToolResult):
+class AttemptArchiveResult(ToolResult):
     method: Literal["worker.flow_archived"]
     error_message: str | None = None
 

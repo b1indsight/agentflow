@@ -19,7 +19,6 @@ from app.contracts.conversation import (
     MAX_HISTORY_TOOL_FIELD,
     ConversationContent,
     HistoryItem,
-    HistoryQuery,
 )
 from app.contracts.files import MAX_FILE_BASE64, MAX_FILE_BYTES, FileFailure
 from app.contracts.input_images import decode_image
@@ -35,6 +34,7 @@ from app.worker.history_redaction import (
     tool_summary,
     unsafe_call_id,
 )
+from app.worker.native_history import HistoryQuery
 from app.worker.transfer import InlineMedia
 from app.worker.workspace.credentials import credential_values
 

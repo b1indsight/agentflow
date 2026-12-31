@@ -10,7 +10,7 @@ from loguru import logger
 from psycopg import Error as DatabaseError
 from psycopg_pool import PoolTimeout
 
-from app.contracts.conversation import ConversationFailure, HistoryItem, SessionHistory
+from app.contracts.conversation import AttemptHistory, ConversationFailure, HistoryItem
 from app.controler.github_sync.issues import IssueService, IssueTarget
 from app.controler.workers.conversation import ConversationService
 from app.github import GitHubApp, GitHubError, Repository, retry_delay
@@ -117,7 +117,7 @@ class ConsoleSynchronizer:
                     if self.history_root is not None and checkpoint:
                         checkpoint = _HISTORY_CURSOR + checkpoint
                     limitations: list[str] = []
-                    items = [self._worker(item, page.sessions[0], claim) for item in page.items]
+                    items = [self._worker(item, page.attempts[0], claim) for item in page.items]
                     if any(item.truncated for item in page.items):
                         limitations.append("worker_source_truncated")
                     await self.db(
@@ -129,7 +129,7 @@ class ConsoleSynchronizer:
                             more=page.has_more,
                             limitations=limitations,
                             unavailable_reason=page.unavailable_reason,
-                            sessions=page.sessions,
+                            attempts=page.attempts,
                         )
                     )
                 elif claim.source.startswith(("commit.check_runs:", "commit.statuses:")):
@@ -188,7 +188,7 @@ class ConsoleSynchronizer:
             )
 
     @staticmethod
-    def _worker(item: HistoryItem, session: SessionHistory, claim: SyncClaim) -> Observation:
+    def _worker(item: HistoryItem, attempt: AttemptHistory, claim: SyncClaim) -> Observation:
         timestamp = item.timestamp
         timestamp_unknown = timestamp is None
         try:
@@ -198,11 +198,9 @@ class ConsoleSynchronizer:
         except ValueError:
             occurred = claim.created_at
             timestamp_unknown = True
-        # The source identity/generation, not the current job, owns these historic records.
+        # The Attempt, not the current job, owns these historic records.
         metadata: dict[str, str | int | bool | None] = {
-            "attempt_id": session.attempt_id,
-            "session_id": session.session_id,
-            "session_generation": session.session_generation,
+            "attempt_id": attempt.attempt_id,
             "record_id": item.id,
             "role": item.role,
             "source_truncated": item.truncated,
@@ -221,8 +219,8 @@ class ConsoleSynchronizer:
                 arguments_available=item.content.arguments is not None,
             )
         return Observation(
-            key=session.archive_key(item.id),
-            attempt_id=session.attempt_id,
+            key=attempt.archive_key(item.id),
+            attempt_id=attempt.attempt_id,
             source="worker",
             kind=item.kind,
             occurred_at=occurred,

@@ -94,7 +94,7 @@ async def prepare_revision(
             if retry_status is not None:
                 task_content = payload["retry_context"]
             elif "agent_task_request_id" not in payload:
-                # Automated reviews keep their task snapshot. User replies already have it in session.
+                # Automated reviews keep their task snapshot. Replies reuse the existing Attempt.
                 task_content = await reads.task_content(job, flow, repository)
     except GitHubError as exc:
         raise PreparationReadFailure(exc) from exc
@@ -171,7 +171,7 @@ async def prepare_revision(
             flow_id=flow.id, attempt_id=attempt.id, repo=flow.repo, issue_number=flow.issue_number,
             task_content=content, images=images, branch=delivery.branch, base_branch=remote.base_branch,
             purpose=purpose, pr_number=number,
-            previous_head_sha=delivery.head_sha, resume_session_id=attempt.codex_session_id,
+            previous_head_sha=delivery.head_sha,
         )
         return jobs.freeze_coding(current, turn, review_head_sha=review_head)
 
@@ -234,7 +234,6 @@ def revision_plan(
     base = base.model_copy(
         update={
             "run": RunUpdate(
-                session_id=result.session_id,
                 exit_code=result.exit_code,
             )
         }
@@ -255,7 +254,6 @@ def revision_plan(
             or task.attempt_id != attempt.id or delivery.head_sha != task.previous_head_sha
             or delivery.state is not DeliveryState.OPEN
             or delivery.pr_number != task.pr_number or delivery.branch != task.branch
-            or attempt.codex_session_id != task.resume_session_id
             or execution is None or execution.released_at is not None
             or execution.worker_id != job.assigned_worker_id):
         return failed_plan(base, "revision assignment is no longer current")
@@ -324,10 +322,8 @@ def revision_plan(
 
 
 def revision_mismatch(task: CodingTask, result: CodingResult) -> str | None:
-    if result.exit_code or result.output is None or not result.session_id or result.failure_stage:
+    if result.exit_code or result.output is None or result.failure_stage:
         return "coding turn lacks successful execution evidence"
-    if result.session_id != task.resume_session_id:
-        return "coding turn resumed a different session"
     if result.delivery_receipt is not None:
         return "existing PR turn cannot create a PR"
     if result.input_request is not None:

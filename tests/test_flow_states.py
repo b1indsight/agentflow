@@ -209,7 +209,7 @@ async def test_failed_initial_attempt_stops_workspace_before_resume(
     (workspace / "README.md").write_text("unfinished old-round changes")
     (workspace / "unfinished.txt").write_text("untracked old-round changes")
     terminal = state.complete(
-        CodingResult(session_id=None, last_message="failed", exit_code=1)
+        CodingResult(last_message="failed", exit_code=1)
     ).terminal
     assert (
         store.assignments.record_assignment_result(job.id, "worker-a", "first", "epoch", terminal)

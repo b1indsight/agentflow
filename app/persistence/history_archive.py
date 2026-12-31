@@ -77,8 +77,12 @@ class HistoryWriter:
             "display": hashlib.sha256(display_history(record).encode()).hexdigest(),
         }
 
+    @staticmethod
+    def encode(record: HistoryItem) -> bytes:
+        return record.model_dump_json().encode() + b"\n"
+
     def add(self, record: HistoryItem) -> Reference:
-        line = record.model_dump_json().encode() + b"\n"
+        line = self.encode(record)
         if len(line) > _MAX_LINE:
             raise HistoryWriteError
         ref = self._reference(self.offset + len(self.data), line, record)
@@ -177,7 +181,6 @@ class ArchivedHistory:
     root: Path
     flow_id: int
     attempt_id: int
-    session_id: str
     version: int
     slots: tuple[HistorySlot, ...]
 
@@ -200,5 +203,5 @@ class ArchivedHistory:
         except ConsoleFailure as exc:
             raise ConversationFailure("history_unavailable") from exc
         return HistoryPage(
-            session_id=self.session_id, items=items, next_cursor=str(after), has_more=start + len(items) < len(self.slots),
+            attempt_id=self.attempt_id, items=items, next_cursor=str(after), has_more=start + len(items) < len(self.slots),
         )

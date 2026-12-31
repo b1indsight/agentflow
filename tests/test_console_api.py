@@ -622,7 +622,7 @@ async def test_usage_stream_keeps_attempt_totals_separate_when_worker_quota_is_u
             assert update["tokens"]["total_tokens"] == count
     ready = json.loads((await anext(server.frames(expires))).split("data: ")[1])
     assert ready["agent_usage"] == {"codex:w": [window.model_dump()]}
-    assert {key: value["tokens"]["total_tokens"] for key, value in ready["session_usage"].items()} == {"7": 30, "8": 20}
+    assert {key: value["tokens"]["total_tokens"] for key, value in ready["attempt_usage"].items()} == {"7": 30, "8": 20}
 
 
 async def test_flow_stream_replay_window_without_database():
@@ -890,7 +890,6 @@ def test_console_and_every_public_read_require_owner_before_io(console_runtime, 
 def flow_ready_for_agent_task(store, issue_flow):
     attempt = store.attempts.get_current_attempt(issue_flow)
     assert attempt is not None
-    attempt.codex_session_id = "original-session"
     store.attempts.update_attempt(attempt)
     register_worker(store, "worker-1", repo=issue_flow.repo, epoch="epoch")
     initial = enqueue_job(store, issue_flow.id, JobKind.INITIAL)
@@ -947,7 +946,7 @@ async def test_append_agent_task_delivers_to_existing_pr_and_records_input_once(
     task = await subject.prepare(assigned)
     assert task.turn.model_dump() == turn
     assert task.flow_id == flow.id and task.attempt_id == flow.current_attempt_id
-    assert task.resume_session_id == "original-session" and task.branch == "flow/7"
+    assert task.branch == "flow/7"
     assert task.pr_number == 17 and messages[0]["body"] in task.task_content
     assert task.images == body.get("images", [])
     assert task.purpose == "code"
@@ -964,7 +963,6 @@ async def test_append_agent_task_delivers_to_existing_pr_and_records_input_once(
     assert store.attempts.get_delivery(flow.id).head_sha == "new"
     assert not store.attempts.get_current_attempt(flow).awaiting_input
     assert store.flows.get_flow(flow.id).state is FlowState.REVIEW
-    assert store.attempts.get_current_attempt(flow).codex_session_id == "original-session"
     with TestClient(create_app(console_runtime)) as client:
         assert client.post(path, json=body, headers=headers).status_code == 200
         assert client.post(path, json=body | {"instruction": "不同要求"},
@@ -1712,7 +1710,6 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     assert JobSchedulingService(store.database).assign_job("worker-a", "assignment-1", "epoch-1")
     attempt = store.attempts.get_current_attempt(issue_flow)
     assert attempt is not None
-    attempt.codex_session_id = SESSION
     store.attempts.update_attempt(attempt)
 
     def stamped(role: str, text: str, seconds: int) -> dict:
@@ -1768,7 +1765,9 @@ async def test_additional_tools_preserves_eof_cursor_and_surfaces_appended_messa
     async def query(worker_id, request):
         assert worker_id == "worker-a"
         seen_cursors.append(request.cursor)
-        return reader.read_history(request)
+        from app.worker.native_history import HistoryQuery
+        native = HistoryQuery(session_id=SESSION, **request.model_dump())
+        return reader.read_history(native).for_attempt(native)
 
     root = tmp_path / "controller"
     conversations = ConversationService(SimpleNamespace(query=query), database=store._db, history_root=root)

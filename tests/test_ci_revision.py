@@ -127,7 +127,7 @@ async def test_manual_ci_retry_after_head_change_preserves_separate_browser_job(
     assert service.retry(flow)
     retry = await subject.prepare(JobSchedulingService(store.database).assign_job("worker-a", "retry", "epoch"))
     assert isinstance(retry, CodingTask) and "Retry status" in retry.task_content
-    assert retry.resume_session_id == task.resume_session_id
+    assert retry.attempt_id == task.attempt_id
     assert note not in retry.task_content
     assert job.payload["instruction"] in retry.task_content
     assert any((j.payload or {}).get("instruction") == note and j.state is JobState.QUEUED

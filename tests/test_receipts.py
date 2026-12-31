@@ -12,6 +12,7 @@ from app.contracts import receipts
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import result_header
 from app.contracts.protocol.messages import parse_worker_message
+from app.persistence.attempt_upgrade import convert_receipt
 
 DIGEST = "7d5ffce4a80c24063e4b20afae27f1eb2b9b2ff35c2e4457ce28ba5371199e8e"
 
@@ -150,6 +151,10 @@ def test_legacy_inbox_preserves_baseline_outcomes(
         "connection_epoch": "epoch-1",
         "result": result,
     }
+    if "session_id" in result:
+        terminal = json.loads(json.dumps(terminal))
+        digest = convert_receipt(terminal, digest)
+        result = {k: v for k, v in result.items() if k != "session_id"}
     decode = partial(receipts.decode_result_inbox, job_id=5, assignment_token="assignment-1", result_digest=digest)
     inbox = decode(terminal)
     assert inbox.version == 1 and inbox.source == "worker"
@@ -213,7 +218,7 @@ def test_control_inbox_cannot_claim_worker_success_or_worker_authority() -> None
         "type": "succeeded",
         "job_id": 5,
         "assignment_token": "assignment-1",
-        "result": {"kind": "initial", "session_id": "s", "last_message": "done", "exit_code": 0},
+        "result": {"kind": "initial", "last_message": "done", "exit_code": 0},
     }
     digest = execution.terminal_digest(execution.Succeeded.model_validate(success))
     cases: list[dict[str, JsonValue]] = [

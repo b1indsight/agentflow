@@ -26,12 +26,11 @@ def initial_plan(
     base = base.model_copy(
         update={
             "run": RunUpdate(
-                session_id=result.session_id,
                 exit_code=result.exit_code,
             )
         }
     )
-    if result.exit_code != 0 or not result.session_id:
+    if result.exit_code != 0:
         stage = f"，阶段={result.failure_stage}" if result.failure_stage else ""
         reason = f"编码失败（exit={result.exit_code}{stage}）"
         if result.failure_detail:
@@ -89,8 +88,6 @@ def initial_delivery_mismatch(
         return "successful coding turn reports an execution failure"
     if result.output is None or result.output.addressed or result.output.deferred:
         return "coding turn without feedback requires an unscoped summary"
-    if attempt.codex_session_id and result.session_id != attempt.codex_session_id:
-        return "coding session changed within attempt"
     if result.input_request is not None:
         if delivery.state is not DeliveryState.NONE or result.delivery_receipt is not None:
             return "input request conflicts with PR delivery"

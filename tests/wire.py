@@ -77,10 +77,10 @@ def assignment_args(
     )
 
 
-def history_query(session_id: str, *, attempt_id: int | None = None, cursor: str | None = None) -> queries.ConversationQuery:
+def history_query(attempt_id: int, *, cursor: str | None = None) -> queries.ConversationQuery:
     return queries.ConversationQuery(
         **common.call_header(), method="worker.history",
-        arguments=queries.HistoryArguments(session_id=session_id, attempt_id=attempt_id, cursor=cursor),
+        arguments=queries.HistoryArguments(attempt_id=attempt_id, cursor=cursor),
     )
 
 

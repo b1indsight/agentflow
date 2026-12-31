@@ -6,13 +6,16 @@ from pathlib import Path
 
 import pytest
 
-from app.contracts.conversation import ConversationFailure, HistoryQuery
+from app.contracts.conversation import (
+    ConversationFailure,
+)
 from app.contracts.turn_content import render_turn_message
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult
 from app.worker.agents.codex import CodexAgent
 from app.worker.agents.codex import history as codex_history
 from app.worker.agents.codex.history import CodexRollouts
 from app.worker.agents.history_store import HistoryStore
+from app.worker.native_history import HistoryQuery
 from app.worker.transfer import WorkerFileService
 
 SESSION = "019eac3b-a60c-7a93-a442-3718f660fc8c"

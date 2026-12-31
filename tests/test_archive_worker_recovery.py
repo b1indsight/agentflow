@@ -90,7 +90,7 @@ async def test_modern_merge_stops_original_worker_before_reusing_only_its_genera
         sibling.bind_workspace(other)
         sibling.record_terminal(execution.Succeeded(
             job_id=sibling_job.id, assignment_token="other-token",
-            result=execution.CodingResult(session_id="sibling-session", last_message="", exit_code=0),
+            result=execution.CodingResult(last_message="", exit_code=0),
         ))
         sibling.acknowledge(sibling_job.id, JobState.DONE)
         for item in pool.inventory():

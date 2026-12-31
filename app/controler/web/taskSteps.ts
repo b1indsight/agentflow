@@ -131,28 +131,19 @@ export async function latestChecklist(
       record.deleted
     )
       continue;
-    const { attempt_id, session_id, session_generation, call_id } =
-      record.metadata;
-    if (
-      attempt_id !== attempt ||
-      typeof session_id !== "string" ||
-      !session_id ||
-      typeof session_generation !== "number" ||
-      typeof call_id !== "string" ||
-      !call_id
-    )
+    const { attempt_id, call_id } = record.metadata;
+    if (attempt_id !== attempt || typeof call_id !== "string" || !call_id)
       continue;
-    const pair = JSON.stringify([session_id, session_generation, call_id]);
     if (
       record.kind === "tool_result" &&
       record.step &&
       record.step !== "call"
     ) {
-      results.set(pair, record.step);
+      results.set(call_id, record.step);
     }
     if (record.kind !== "tool_call") continue;
-    const counts = results.get(pair);
-    results.delete(pair);
+    const counts = results.get(call_id);
+    results.delete(call_id);
     if (!counts || record.step !== "call") continue;
     const { key, version } = record;
     const cached =

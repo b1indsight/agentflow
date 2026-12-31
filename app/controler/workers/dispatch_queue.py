@@ -85,12 +85,12 @@ class Execution:
 
 
 @dataclass(eq=False)
-class SessionArchiveCall:
+class AttemptArchiveCall:
     job: Job
     request: FlowArchived
 
 
-QueueEntry = Execution | SessionArchiveCall | SyncSkills
+QueueEntry = Execution | AttemptArchiveCall | SyncSkills
 
 
 class DispatchQueue:

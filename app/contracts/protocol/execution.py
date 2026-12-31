@@ -9,7 +9,6 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Discriminator, Field, Tag, model_validator
 
-from app.contracts.conversation import CODEX_THREAD_ID
 from app.contracts.input_images import InputImage
 from app.contracts.protocol.common import (
     ClaimIdentity,
@@ -106,7 +105,6 @@ class AskTask(ProtocolModel):
 class PreparationOutput(ProtocolModel):
     title: str | None = Field(default=None, min_length=1, max_length=256)
     branch_slug: str | None = Field(default=None, min_length=3, max_length=48)
-    session_id: str | None = None
 
 
 type AskOutput = PreparationOutput | StandaloneAskOutput
@@ -136,7 +134,7 @@ class CodingTask(ProtocolModel):
     branch: str
     base_branch: str = "main"
     remote: str = "origin"
-    resume_session_id: str | None = Field(default=None, exclude_if=lambda v: v is None)
+    continue_attempt: bool = Field(default=False, exclude_if=lambda value: not value)
     previous_head_sha: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
@@ -173,7 +171,6 @@ class CodingTaskResult(ProtocolModel):
 class InitialTaskResult(CodingTaskResult):
     """Original combined-job receipt, including its historical digest."""
 
-    session_id: str | None
     last_message: str
     exit_code: int
     failure_stage: str | None = None
@@ -191,7 +188,6 @@ class InitialTaskResult(CodingTaskResult):
 
 class CodingResult(CodingTaskResult):
     """One worker-verified coding turn, identified by the enclosing assignment."""
-    session_id: str | None
     last_message: str
     exit_code: int
     output: CodingOutput | None = None
@@ -392,15 +388,6 @@ class RecoveryRejected(ToolCall):
     arguments: RecoveryRejectedArguments
 
 
-class SessionIdentity(ExecutionIdentity):
-    session_id: str = Field(pattern=rf"^{CODEX_THREAD_ID}$")
-
-
-class SessionStarted(_ExecutionCall):
-    method: Literal["server.session_started"]
-    arguments: SessionIdentity
-
-
 class Started(_ExecutionCall):
     method: Literal["server.execution_started"]
     arguments: ExecutionIdentity
@@ -417,7 +404,7 @@ class AcceptStop(_ExecutionCall):
 
 
 class UsageWindow(ProtocolModel):
-    """One quota window sampled from the coding agent's local session."""
+    """One quota window sampled from the coding agent."""
 
     used_percent: float = Field(strict=True, ge=0, le=100)
     window_minutes: int = Field(strict=True, gt=0, le=525600)
@@ -428,7 +415,7 @@ TokenCount = Annotated[int, Field(strict=True, ge=0, le=2**53 - 1)]
 
 
 class TokenUsage(ProtocolModel):
-    """Session totals. Cached input and reasoning output are included in their respective totals."""
+    """Attempt totals. Cached input and reasoning output are included in their respective totals."""
 
     input_tokens: TokenCount
     cached_input_tokens: TokenCount

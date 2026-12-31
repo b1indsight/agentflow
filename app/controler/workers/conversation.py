@@ -14,19 +14,18 @@ from pydantic import ValidationError
 from app.communication.gateway import Gateway
 from app.communication.requests import BoundedQueryBroker
 from app.contracts.conversation import (
+    AttemptHistory,
     ConversationFailure,
     ConversationPage,
     HistoryItem,
     HistoryPage,
     HistoryQuery,
-    SessionHistory,
 )
 from app.contracts.protocol.common import call_header
 from app.contracts.protocol.messages import ServerMessageUnion, WorkerMessageUnion
 from app.contracts.protocol.queries import ConversationQuery, ConversationResult, HistoryArguments
 from app.contracts.protocol.tools import FlowHistoryPage, FlowHistoryQuery
 from app.controler.workers.history import (
-    AttemptIdentity,
     HistoryCursors,
     HistorySource,
 )
@@ -66,15 +65,16 @@ class ConversationBroker(BoundedQueryBroker[ConversationFailure]):
         # Other results sharing the delivery do not consume this page's byte allowance.
         selected = message.model_copy(update={"payload": [response]})
         if (
-            page.session_id != request.arguments.session_id
+            page.attempt_id != request.arguments.attempt_id
             or len(page.items) > request.arguments.limit
             or len(selected.model_dump_json().encode()) > 512 * 1024
             or (page.has_more and page.next_cursor is None)
-            or any(not item.id.startswith(f"{page.session_id}:") for item in page.items)
+            or any(not item.id.startswith(f"{page.attempt_id}:") or not item.id.partition(":")[2]
+                   for item in page.items)
         ):
             raise ConversationFailure("invalid_response")
         try:
-            HistoryQuery(session_id=page.session_id, cursor=page.next_cursor)
+            HistoryQuery(attempt_id=page.attempt_id, cursor=page.next_cursor)
         except (ConversationFailure, ValidationError) as exc:
             raise ConversationFailure("invalid_response") from exc
         return page
@@ -90,7 +90,7 @@ class ConversationService:
         self.broker = broker
         self._cursors = HistoryCursors()
 
-    def _resolve(self, flow_id: int) -> tuple[str | None, list[AttemptIdentity]]:
+    def _resolve(self, flow_id: int) -> tuple[str | None, list[int]]:
         flow = self.flows.get_flow(flow_id)
         if flow is None:
             raise ConversationFailure("flow_not_found")
@@ -99,20 +99,10 @@ class ConversationService:
         execution = self.flows.get_flow_execution(flow_id)
         if execution is None:
             return None, []
-        attempts: dict[str, AttemptIdentity] = {}
-        for attempt in self.attempts.list_attempts(flow_id):
-            if not (session := attempt.codex_session_id):
-                continue
-            try:
-                HistoryQuery(session_id=session, attempt_id=attempt.id)
-            except ValidationError as exc:
-                raise ConversationFailure("history_unreadable") from exc
-            # Native backends share session files. Codex stores each Attempt independently.
-            key = session if session.startswith(("T-", "agy-")) else f"attempt:{attempt.id}"
-            attempts.setdefault(key, AttemptIdentity(attempt.id, session, attempt.session_generation))
+        attempts = [attempt.id for attempt in self.attempts.list_attempts(flow_id)]
         if len(attempts) > 128:
             raise ConversationFailure("history_limit")
-        return execution.worker_id, list(attempts.values())
+        return execution.worker_id, attempts
 
     async def read_flow_history(
         self, query: FlowHistoryQuery, resolve: Callable[[], HistorySource],
@@ -122,10 +112,10 @@ class ConversationService:
     async def iter_items(self, attempt_id: int) -> AsyncIterator[HistoryItem]:
         """Read the selected Attempt without traversing earlier or later Attempts."""
         attempt = await asyncio.to_thread(self.attempts.get_attempt, attempt_id)
-        if not attempt or not attempt.codex_session_id:
-            raise ConversationFailure("no_session")
+        if not attempt:
+            raise ConversationFailure("history_unavailable")
         archive = await asyncio.to_thread(
-            self.activity.archived_history, attempt.flow_id, attempt.id, attempt.codex_session_id, attempt.session_generation,
+            self.activity.archived_history, attempt.flow_id, attempt.id,
         )
         cursor = None
         while True:
@@ -137,20 +127,18 @@ class ConversationService:
             cursor = page.next_cursor
 
     async def read(self, flow_id: int, cursor: str | None, limit: int) -> ConversationPage:
-        """Read one session per sync page; control owns cross-session continuation."""
+        """Read one Attempt per sync page; control owns cross-Attempt continuation."""
         worker_id, attempts = await asyncio.to_thread(self._resolve, flow_id)
         if worker_id is None or not attempts:
             if cursor:
                 raise ConversationFailure("cursor_invalid")
             return ConversationPage(
                 flow_id=flow_id,
-                unavailable_reason="no_worker" if worker_id is None else "no_session",
+                unavailable_reason="no_worker" if worker_id is None else "no_attempt",
             )
         fingerprint = hashlib.sha256(
-            json.dumps(["file-links-v4-revision-context", flow_id, attempts]).encode()
+            json.dumps(["attempt-history-v1", flow_id, attempts]).encode()
         ).hexdigest()
-        # Invalidate pre-link archive checkpoints once, using the existing bounded
-        # cursor-invalid recovery. The worker's native cursor/digest never changes.
         index, inner_cursor = 0, None
         if cursor is not None:
             try:
@@ -168,14 +156,13 @@ class ConversationService:
             except (ValueError, TypeError) as exc:
                 raise ConversationFailure("cursor_invalid") from exc
         target = attempts[index]
-        assert target.session_id
         try:
-            query = HistoryQuery(session_id=target.session_id, attempt_id=target.attempt_id, cursor=inner_cursor, limit=limit)
+            query = HistoryQuery(attempt_id=target, cursor=inner_cursor, limit=limit)
         except ValidationError as exc:
             raise ConversationFailure("cursor_invalid" if inner_cursor is not None else "history_unreadable") from exc
         gap = None
         try:
-            owner = await asyncio.to_thread(self.attempts.session_worker, target.attempt_id)
+            owner = await asyncio.to_thread(self.attempts.attempt_worker, target)
             if owner is None:
                 raise ConversationFailure("worker_unavailable")
             page = await self.broker.query(owner, query)
@@ -188,12 +175,11 @@ class ConversationService:
             gap = exc.code
             page = None
         # Only control attaches trusted Flow/Attempt attribution to worker records.
-        attribution = target._asdict()
         next_index, next_inner = index, page.next_cursor if page else None
         has_more = page.has_more if page else False
         if not has_more and index + 1 < len(attempts):
             next_index, next_inner, has_more = index + 1, None, True
-        # At the final session, retain its EOF cursor so later polls see appended records.
+        # At the final Attempt, retain its EOF cursor so later polls see appended records.
         next_cursor = base64.urlsafe_b64encode(
             json.dumps(
                 [fingerprint, next_index, next_inner],
@@ -202,10 +188,10 @@ class ConversationService:
         return ConversationPage(
             flow_id=flow_id,
             items=page.items if page else [],
-            sessions=[
-                SessionHistory.model_validate(
+            attempts=[
+                AttemptHistory.model_validate(
                     {
-                        **attribution,
+                        "attempt_id": target,
                         "status": page.status if page else gap,
                         "starts_at_beginning": inner_cursor is None,
                         "reached_end": page is not None and not page.has_more,

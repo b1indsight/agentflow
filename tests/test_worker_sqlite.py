@@ -108,7 +108,7 @@ def test_mixed_worker_directory_imports_atomically_and_only_once(tmp_path: Path)
                 {"mode": "start", "session_id": "s", "exit_code": 0, "failure": None}
             ]
             assert json.loads(row["stopped"])["request_id"] == "stop-1"
-            assert db.execute("PRAGMA user_version").fetchone()[0] == 11
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 12
         assert ExecutionState.scan(tmp_path) == [3]
         links.write_text("{}")
     finally:
@@ -158,6 +158,20 @@ def assert_receipt_upgrade(tmp_path, state, assignment, receipt, digest, acknowl
     with pytest.raises(ExecutionStateError, match="settled assignment"):
         state.record_received(assignment)
     assert state.record_received(assignment_args(job_id=6)).job_id == 6
+
+
+def test_v11_upgrade_preserves_settled_coding_receipt(tmp_path):
+    state = ExecutionState(tmp_path, 3)
+    assignment = assignment_args()
+    state.record_received(assignment)
+    receipt = {"type": "succeeded", "job_id": assignment.job_id, "assignment_token": assignment.assignment_token,
+               "result": {"kind": "coding", "session_id": "s", "exit_code": 0}}
+    digest = terminal_digest(receipt)
+    with transaction(tmp_path, write=True) as db:
+        db.execute("PRAGMA user_version=11")
+        db.execute("UPDATE executions SET state='succeeded',terminal=?,result_digest=?,acknowledged=1",
+                   (json.dumps(receipt), digest))
+    assert_receipt_upgrade(tmp_path, state, assignment, receipt, digest, True)
 
 
 @pytest.mark.parametrize("kind", ["coding", "revision"])
@@ -344,7 +358,7 @@ def test_upgrade_v4_to_v5_merges_selected_workspace_columns(tmp_path: Path, sele
     with transaction(tmp_path) as db:
         columns = {row["name"] for row in db.execute("PRAGMA table_info(executions)")}
         assert "workspace_bound" in columns and not (columns & {"selected_repository", "selected_workspace", "selected_generation"})
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 12
 
 
 def test_upgrade_ask_only_v6_creates_history_tables(tmp_path):
@@ -355,7 +369,7 @@ def test_upgrade_ask_only_v6_creates_history_tables(tmp_path):
         legacy_executions(db)
         db.execute("PRAGMA user_version=6")
     with transaction(tmp_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 12
         assert not db.execute("SELECT * FROM history_items").fetchall()
         assert not db.execute("SELECT * FROM history_attachments").fetchall()
 
@@ -414,7 +428,7 @@ def test_finalizes_links_and_anonymous_ids_before_assigning_offsets(tmp_path, ve
         legacy_executions(db)
         db.execute(f"PRAGMA user_version={version}")
     with transaction(tmp_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 12
         first, tail = db.execute("SELECT seq,item FROM history_items ORDER BY seq")
         assert not db.execute("SELECT 1 FROM history_attachments WHERE seq=?", (tail[0],)).fetchone()
         assert first[0] == 0 and tail[0] == len(first[1].encode()) + 1
@@ -546,7 +560,7 @@ def test_v10_upgrade_keeps_history_offsets(tmp_path):
     assert record.workspace.workspace == slot
     assert [(v.mode, v.session_id) for v in record.invocations] == [("start", "original"), ("resume", "second")]
     with transaction(tmp_path) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 11
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 12
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='executions_active'").fetchone()
         assert not {row["name"] for row in db.execute("PRAGMA table_info(executions)")} & {
             "deleted", "revision_phase", "fallback_consumed", "retire_after_ack", "cleanup_verified",

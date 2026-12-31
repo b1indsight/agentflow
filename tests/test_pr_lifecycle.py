@@ -489,7 +489,7 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
                            job_id=job.id, name="flow.open_pr", arguments={"title": "Title", "body": "Body"})
     store.tool_calls.complete("initial", prepared)
     assert store.assignments.start_assignment(job.id, attempt.id, "worker", "token", "epoch")
-    result = CodingResult(session_id="session-1", last_message="done", exit_code=0,
+    result = CodingResult(last_message="done", exit_code=0,
         output=models.CodingOutput(summary="done", addressed=[], deferred=[]), branch=delivery.branch, commit_sha="abc123", remote_sha="abc123",
         delivery_receipt=prepared)
     terminal = Succeeded(job_id=job.id, assignment_token="token", result=result)
@@ -511,7 +511,6 @@ async def test_initial_close_before_final_commit_keeps_identity_without_authoriz
     await check(store, flow, github)
     assert store.attempts.get_delivery(flow.id).state is models.DeliveryState.CLOSED
     assert store.flows.get_flow(flow.id).archive_reason is models.ArchiveReason.ABANDONED
-    assert store.attempts.get_current_attempt(flow).codex_session_id is None
 
 
 async def test_close_retires_unstarted_assignment_once(store, lifecycle_flow, lifecycle_resources, monkeypatch):

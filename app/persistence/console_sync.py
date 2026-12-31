@@ -8,13 +8,13 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, Field
 
-from app.contracts.conversation import HistoryItem, SessionHistory
+from app.contracts.conversation import AttemptHistory, HistoryItem
 from app.github.console import ConsoleObservation, Observation
 from app.persistence.activity import ActivityStore
 from app.persistence.database import LIVE_FLOW_SQL, Database, Repository, Row
 from app.persistence.history_archive import HistoryWriteError, HistoryWriter
 
-_WORKER_AVAILABILITY = ("no_worker", "no_session", "not_found", "unsupported")
+_WORKER_AVAILABILITY = ("no_worker", "no_attempt", "not_found", "unsupported")
 
 
 def _enqueue_sources(tx: Database, flow_id: int, sources: Sequence[str], now: datetime) -> None:
@@ -45,17 +45,12 @@ class SyncClaim(BaseModel):
     activity_version: int
 
 
-def worker_progress(tx: Database, flow_id: int, attempt_id: int, legacy: str | None) -> Row | None:
+def worker_progress(tx: Database, flow_id: int, attempt_id: int) -> Row | None:
     source = f"worker:{attempt_id}"
     previous = tx.one(
         "SELECT reason,worker_scan_clean,cursor FROM console_sync"
         " WHERE flow_id=%s AND source=%s FOR UPDATE", (flow_id, source),
     )
-    if previous is None and legacy:
-        previous = tx.one(
-            "UPDATE console_sync SET source=%s WHERE flow_id=%s AND source=%s"
-            " RETURNING reason,worker_scan_clean,cursor", (source, flow_id, legacy),
-        )
     if (not previous or previous["cursor"] in (None, "0")) and tx.exists(
         "SELECT 1 FROM console_activity WHERE flow_id=%s AND attempt_id=%s"
         " AND source='worker' AND metadata ? '_history'", (flow_id, attempt_id),
@@ -181,7 +176,7 @@ class ConsoleSyncStore(Repository):
         more: bool,
         limitations: list[str],
         unavailable_reason: str | None = None,
-        sessions: Sequence[SessionHistory] = (),
+        attempts: Sequence[AttemptHistory] = (),
         history_root: Path | None = None,
         records: Sequence[HistoryItem] = (),
         children: tuple[str, ...] | list[str] = (),
@@ -197,8 +192,8 @@ class ConsoleSyncStore(Repository):
             )
             if source is None:
                 return False
-            if claim.source == "worker" and (items or sessions):
-                attempt_ids = {session.attempt_id for session in sessions}
+            if claim.source == "worker" and (items or attempts):
+                attempt_ids = {attempt.attempt_id for attempt in attempts}
                 for item in items:
                     if item.attempt_id is None:
                         raise ValueError("missing worker Attempt identity")
@@ -211,7 +206,7 @@ class ConsoleSyncStore(Repository):
                 }
                 if attempt_ids != owned:
                     raise ValueError("worker Attempt does not belong to Flow")
-                if items and (history_root is None or len(sessions) != 1 or len(items) != len(records)):
+                if items and (history_root is None or len(attempts) != 1 or len(items) != len(records)):
                     raise ValueError("missing worker history records")
             else:
                 ConsoleSyncStore(tx).publish_remote(
@@ -219,30 +214,27 @@ class ConsoleSyncStore(Repository):
                 )
             now = tx.now()
             # Each non-queued Attempt row tracks coverage and its local byte cursor.
-            for session in sessions:
-                child_source = f"worker:{session.attempt_id}"
-                previous = worker_progress(
-                    tx, claim.flow_id, session.attempt_id,
-                    f"{child_source}:{session.session_generation}:{session.session_id}",
-                )
+            for attempt in attempts:
+                child_source = f"worker:{attempt.attempt_id}"
+                previous = worker_progress(tx, claim.flow_id, attempt.attempt_id)
                 local_cursor = previous["cursor"] if previous else None
-                if history_root is not None and (records or session.status == "available"):
-                    writer = HistoryWriter(history_root, claim.flow_id, session.attempt_id, local_cursor)
+                if history_root is not None and (records or attempt.status == "available"):
+                    writer = HistoryWriter(history_root, claim.flow_id, attempt.attempt_id, local_cursor)
                     archive = ActivityStore(tx)
                     for item, record in zip(items, records, strict=True):
-                        if item.attempt_id != session.attempt_id:
+                        if item.attempt_id != attempt.attempt_id:
                             raise ValueError("worker history belongs to another Attempt")
-                        local_id = record.id.removeprefix(session.session_id + ":")
+                        local_id = record.id.removeprefix(f"{attempt.attempt_id}:")
                         archive.append_worker(claim.flow_id, item, writer, record.model_copy(update={"id": local_id}))
                     local_cursor = writer.flush()
-                scan_clean = session.status == "available" and (
-                    session.starts_at_beginning
+                scan_clean = attempt.status == "available" and (
+                    attempt.starts_at_beginning
                     or (previous is not None and previous["worker_scan_clean"])
                 )
                 reason = previous["reason"] if previous is not None else None
-                if session.status != "available":
-                    reason = session.status
-                elif session.reached_end and scan_clean:
+                if attempt.status != "available":
+                    reason = attempt.status
+                elif attempt.reached_end and scan_clean:
                     reason = None
                 available = reason is None
                 tx.exec(
@@ -252,22 +244,22 @@ class ConsoleSyncStore(Repository):
                     " worker_scan_clean=excluded.worker_scan_clean,cursor=excluded.cursor,"
                     " last_success_at=coalesce(excluded.last_success_at,console_sync.last_success_at)",
                     (claim.flow_id, child_source, "available" if available else "partial",
-                     reason, now if available else None, scan_clean and not session.reached_end, local_cursor),
+                     reason, now if available else None, scan_clean and not attempt.reached_end, local_cursor),
                 )
             _enqueue_sources(tx, claim.flow_id, children, now)
             repeat = not more and source["dirty"]
             next_cursor = None if repeat and claim.source != "worker" else cursor
             previous_limitations = set(source["limitations"])
             if claim.source == "worker":
-                # claim() restarts old, unscoped availability flags at the first session.
+                # claim() restarts old, unscoped availability flags at the first attempt.
                 previous_limitations.difference_update(_WORKER_AVAILABILITY)
                 if not more and tx.exists(
                     "SELECT 1 FROM console_sync WHERE flow_id=%s AND source LIKE %s"
                     " AND status!='available' LIMIT 1",
                     (claim.flow_id, "worker:%"),
                 ):
-                    # A later clean session cannot repair an earlier missing one.
-                    # The next event/explicit refresh retries the complete session pass.
+                    # A later clean attempt cannot repair an earlier missing one.
+                    # The next event/explicit refresh retries the complete attempt pass.
                     next_cursor = None
             # A clean page or incremental EOF does not repair earlier coverage gaps.
             limitations = sorted(previous_limitations | set(limitations))

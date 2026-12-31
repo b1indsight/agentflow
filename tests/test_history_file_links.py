@@ -12,7 +12,12 @@ from urllib.parse import quote
 
 import pytest
 
-from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
+from app.contracts.conversation import (
+    ConversationFailure,
+    HistoryItem,
+    HistoryPage,
+    HistoryQuery,
+)
 from app.contracts.files import FileFailure
 from app.contracts.input_images import image_ref
 from app.contracts.turn_content import render_turn_message
@@ -23,8 +28,11 @@ from app.worker.agents.codex.converter import CodexHistoryConverter
 from app.worker.agents.codex.history import CodexHistory, CodexRollouts
 from app.worker.agents.history_links import MAX_LINKED_PAGE_BYTES
 from app.worker.agents.history_store import HistoryRecovery, HistoryStore
+from app.worker.native_history import HistoryPage as NativePage
+from app.worker.native_history import HistoryQuery as NativeQuery
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import transaction
+from app.worker.state.sessions import bind_session
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_conversation_history import (
     AMP_SESSION,
@@ -72,13 +80,13 @@ async def test_user_images_and_duplicate_events_do_not_block_history(worker, tmp
     monkeypatch.setattr(HistoryStore, "register_files", register)
     monkeypatch.setattr(worker, "publish_files", AsyncMock(return_value=LINK))
     await import_attempt(worker, path)
-    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, limit=1))
+    page = await worker.read_history(HistoryQuery(attempt_id=1, limit=1))
     result, = page.items
     assert result.role == "user" and page.has_more
     assert f"[notes]({LINK}#name=notes.txt)" in result.content.text
     assert f"![输入图片]({LINK}#name=" in result.content.text
     assert result.content.text.endswith(f".{kind})") and "base64" not in page.model_dump_json()
-    tail = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=page.next_cursor))
+    tail = await worker.read_history(HistoryQuery(attempt_id=1, cursor=page.next_cursor))
     assert [item.content.text for item in tail.items] == ["after"] and path.read_bytes() == original
 
 
@@ -95,7 +103,7 @@ async def test_audio_history_survives_large_private_fields(server_runtime, tmp_p
     row["payload"]["content"].extend([block, {"type": "input_text", "text": "end"}])
     path = rollout(tmp_path / "codex", [{"private": "x" * 400000, **row}, message("assistant", "after")])
     original = path.read_bytes()
-    query = HistoryQuery(attempt_id=1, session_id=SESSION, limit=1)
+    query = HistoryQuery(attempt_id=1, limit=1)
     root, _ = managed_seed(tmp_path)
     async with connected_files(server_runtime, root) as (worker, _, http, _frames):
         await import_attempt(worker, path, binding=await acquire(worker.workspaces, 42))
@@ -107,7 +115,7 @@ async def test_audio_history_survives_large_private_fields(server_runtime, tmp_p
         assert (await http.get(url)).content == data
         assert (await http.get(url, headers={"cf-access-jwt-assertion": "invalid"})).status_code == 401
         assert await worker.read_history(query) == page
-        tail = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=page.next_cursor))
+        tail = await worker.read_history(HistoryQuery(attempt_id=1, cursor=page.next_cursor))
         assert tail.items[0].content.text == "after" and path.read_bytes() == original
         saved, = root.rglob("*.wav")
         with saved.open("ab") as file:
@@ -133,7 +141,7 @@ async def test_tool_audio_mixed_with_images_and_invalid_recordings(worker, tmp_p
     monkeypatch.setattr(HistoryStore, "register_files", register)
     monkeypatch.setattr(worker, "publish_files", AsyncMock(return_value=LINK))
     await import_attempt(worker, path)
-    item, = (await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))).items
+    item, = (await worker.read_history(HistoryQuery(attempt_id=1))).items
     assert item.call_id == "audio" and item.kind == "tool_result"
     bad, sound, text, picture, large = item.content.text.splitlines()
     assert bad == large == "[audio]" and text == "next"
@@ -148,7 +156,7 @@ async def test_composer_image_and_bad_attachment_preserve_history_limits(worker,
     bad = message("user", "still readable")
     bad["payload"]["content"].append({"type": "input_image", "image_url": "data:image/png;base64," + "!" * 300_000})
     await import_attempt(worker, rollout(tmp_path / "codex", [item, bad, message("assistant", "after")]))
-    query = HistoryQuery(attempt_id=1, session_id=SESSION)
+    query = HistoryQuery(attempt_id=1)
     page = await worker.read_history(query)
     assert [i.content.text for i in page.items] == ["[image]\n" + image_ref(url), "still readable\n[image]", "after"]
     item["payload"]["content"].append({"type": "input_text", "text": "x" * 1_100_000})
@@ -184,7 +192,7 @@ async def test_oversized_tool_screenshots_use_local_file_registration(worker, tm
     monkeypatch.setattr(HistoryStore, "register_files", register)
     monkeypatch.setattr(worker, "publish_files", publish)
     await import_attempt(worker, path)
-    query = HistoryQuery(attempt_id=1, session_id=SESSION, limit=1)
+    query = HistoryQuery(attempt_id=1, limit=1)
     masked = await worker.read_history(query.model_copy(update={"read_only": True}))
     assert not registered and "capture" not in masked.model_dump_json() and "private" not in masked.model_dump_json()
     assert not list(worker.settings.worker_root.rglob("*.png"))
@@ -196,7 +204,7 @@ async def test_oversized_tool_screenshots_use_local_file_registration(worker, tm
     assert [registered[url.removeprefix("/api/files/").split("#")[0]] for url in links] == sequence
     assert len(registered) == 3 and len(first.model_dump_json()) < 4096
     assert await worker.read_history(query) == first
-    tail = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=first.next_cursor))
+    tail = await worker.read_history(HistoryQuery(attempt_id=1, cursor=first.next_cursor))
     assert [item.content.text for item in tail.items] == ["after screenshots"]
     assert not tail.has_more and path.read_bytes() == original
 
@@ -233,7 +241,7 @@ async def test_only_message_markdown_destinations_are_registered(worker, tmp_pat
     monkeypatch.setattr(HistoryStore, "register_files", register)
     monkeypatch.setattr(worker, "publish_files", AsyncMock(return_value=LINK))
     await import_attempt(worker, source)
-    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
+    page = await worker.read_history(HistoryQuery(attempt_id=1))
     named = LINK + "#name=%E6%8A%A5%E5%91%8A%20%28100%25%29.md"
     expected = text.replace(f"]({escaped} ", f"]({named} ").replace(f"<{uri}>", f"<{named}>")
     assert page.items[0].content.text == expected
@@ -261,9 +269,9 @@ async def test_codex_relative_file_links_use_session_workspace_on_each_page(work
     publish = AsyncMock(return_value=LINK)
     monkeypatch.setattr(worker, "publish_files", publish)
     await import_attempt(worker, source, binding=binding)
-    query = HistoryQuery(attempt_id=1, session_id=SESSION, limit=1)
+    query = HistoryQuery(attempt_id=1, limit=1)
     first = await worker.read_history(query)
-    second = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, cursor=first.next_cursor, limit=1))
+    second = await worker.read_history(HistoryQuery(attempt_id=1, cursor=first.next_cursor, limit=1))
     named = LINK + "#name=local%20notes.md"
     expected = text.replace("./local%20notes.md", named).replace("](local%20notes.md)", f"]({named})")
     assert first.items[0].content.text == second.items[0].content.text == expected
@@ -306,18 +314,19 @@ async def test_amp_repeat_and_next_page_keep_native_cursor_and_cache(worker, mon
     ])
 
     monkeypatch.setattr(worker, "register_file", AsyncMock(return_value=LINK))
-    query = HistoryQuery(session_id=AMP_SESSION, limit=1)
+    bind_session(worker.settings.worker_root, 1, AMP_SESSION)
+    query = HistoryQuery(attempt_id=1, limit=1)
     readonly = query.model_copy(update={"read_only": True})
     assert (await worker.read_history(readonly)).status == "not_found"
-    native = await asyncio.to_thread(worker._agents["amp"].read_history, query)
+    native = await asyncio.to_thread(worker._agents["amp"].read_history, NativeQuery(session_id=AMP_SESSION, **query.model_dump()))
     assert (await worker.read_history(readonly)).items[0].content.text == first_text
     page = await worker.read_history(query)
     assert page.items[0].content.text == f"[报告]({LINK}#name=report%23draft.md)"
     assert page.next_cursor == native.next_cursor
     assert native.items[0].content.text == first_text
-    assert await asyncio.to_thread(worker._agents["amp"].read_history, query) == native
+    assert await asyncio.to_thread(worker._agents["amp"].read_history, NativeQuery(session_id=AMP_SESSION, **query.model_dump())) == native
     assert await worker.read_history(query) == page
-    following = await worker.read_history(HistoryQuery(session_id=AMP_SESSION, cursor=page.next_cursor))
+    following = await worker.read_history(HistoryQuery(attempt_id=1, cursor=page.next_cursor))
     assert following.items[0].content.text == "second"
 
 
@@ -346,8 +355,9 @@ async def test_private_amp_images_register_without_downloading_or_trusting_sourc
         await import_attempt(worker, rollout(tmp_path / "codex", [message("assistant", text)]))
         monkeypatch.setattr(worker, "publish_files", AsyncMock(return_value=LINK))
     session_id = AMP_SESSION if history_backend == "amp" else SESSION
-    query = HistoryQuery(attempt_id=1, session_id=session_id)
-    native = await asyncio.to_thread(worker._agents[history_backend].read_history, query)
+    bind_session(worker.settings.worker_root, 1, session_id)
+    query = HistoryQuery(attempt_id=1)
+    native = await asyncio.to_thread(worker._agents[history_backend].read_history, NativeQuery(session_id=session_id, **query.model_dump()))
     page = await worker.read_history(query)
     named = f"{LINK}#name=screen.png"
     assert page.items[0].content.text == text.replace(f"<{full}>", f"<{named}>").replace(
@@ -370,7 +380,7 @@ async def test_revision_context_and_request_register_only_rendered_images(worker
     await import_attempt(worker, rollout(tmp_path / "codex", [message("user", prompt)]))
     register = AsyncMock(return_value=LINK)
     monkeypatch.setattr(worker, "publish_files", register)
-    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
+    page = await worker.read_history(HistoryQuery(attempt_id=1))
     assert page.items[0].content.text == prompt.replace(url, f"{LINK}#name=preview.png")
     register.assert_awaited_once()
 
@@ -393,7 +403,7 @@ async def test_registration_deadline_and_failure_keep_partial_text(worker, tmp_p
         return LINK
 
     monkeypatch.setattr(worker, "publish_files", register)
-    page = await asyncio.wait_for(worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION)), 1)
+    page = await asyncio.wait_for(worker.read_history(HistoryQuery(attempt_id=1)), 1)
     missing = "*" * len(f"{LINK}#name=missing")
     slow = "*" * len(f"{LINK}#name=slow")
     assert page.items[0].content.text == f"[好]({LINK}#name=good) [失败]({missing}) [慢]({slow})"
@@ -405,7 +415,7 @@ async def test_expanding_short_links_never_overflows_item_or_page(worker, tmp_pa
     monkeypatch.setattr(HistoryStore, "register_files", AsyncMock(side_effect=lambda path: path.name))
     await import_attempt(worker, rollout(tmp_path / "codex", [message("assistant", text), message("user", "[ok](/x)")]))
     monkeypatch.setattr(worker, "publish_files", AsyncMock(return_value=LINK))
-    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
+    page = await worker.read_history(HistoryQuery(attempt_id=1))
     assert page.items[0].content.text == text.replace("(/x)", f"({LINK}#name=x)")
     assert page.items[1].content.text == f"[ok]({LINK}#name=x)"
     assert not page.items[0].truncated
@@ -413,10 +423,10 @@ async def test_expanding_short_links_never_overflows_item_or_page(worker, tmp_pa
     # A nearly full UTF-8 source page cannot grow just because each item has space.
     body = "中" * 2600 + " [x](/x)" * 35
     await import_attempt(worker, rollout(tmp_path / "codex", [message("assistant", body)] * 40))
-    query = HistoryQuery(attempt_id=1, session_id=SESSION)
-    native = await asyncio.to_thread(worker._agents["codex"].read_history, query)
+    query = HistoryQuery(attempt_id=1)
+    native = await asyncio.to_thread(worker._agents["codex"].read_history, NativeQuery(session_id=SESSION, **query.model_dump()))
     page = await worker.read_history(query)
-    assert [item.id for item in page.items] == [item.id for item in native.items]
+    assert [item.id for item in page.items] == [item.id.replace(SESSION + ":", "1:") for item in native.items]
     assert page.next_cursor == native.next_cursor
     assert sum(len(item.model_dump_json().encode()) for item in page.items) <= MAX_LINKED_PAGE_BYTES
     texts = "".join(item.content.text for item in page.items)
@@ -433,7 +443,7 @@ async def test_file_count_and_duplicate_targets_are_bounded(worker, tmp_path, mo
     ]))
     publish = AsyncMock(return_value=LINK)
     monkeypatch.setattr(worker, "publish_files", publish)
-    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
+    page = await worker.read_history(HistoryQuery(attempt_id=1))
     assert publish.await_count == 16
     assert page.items[1].content.text == "[extra](" + "*" * len(f"{LINK}#name=extra") + ")"
     assert page.items[0].content.text.count(LINK) == 17
@@ -516,7 +526,7 @@ async def test_absolute_checkout_link_requires_original_session(worker, tmp_path
     source = rollout(tmp_path / "codex", [message("assistant", text)], cwd=cwd)
     await import_attempt(worker, source, binding=binding)
     monkeypatch.setattr(worker, "publish_files", AsyncMock(return_value=LINK))
-    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, limit=1))
+    page = await worker.read_history(HistoryQuery(attempt_id=1, limit=1))
     assert page.items[0].content.text == text.replace(f"{cwd}/report", LINK + "#name=report")
 
 
@@ -612,7 +622,7 @@ async def test_attempt_history_is_independent_of_session_queries(worker, tmp_pat
             await writer.append([item, item])
         assert list(store.export_jsonl(attempt)) == [item.model_dump_json().encode() + b"\n"]
     assert not list(store.export_jsonl(3))
-    query = HistoryQuery(attempt_id=1, session_id=SESSION)
+    query = HistoryQuery(attempt_id=1)
     assert (await worker.read_history(query)).items[0].content.text == "local"
     path = rollout(tmp_path / "codex", [message("assistant", "native")])
     assert (await worker.read_history(query)).items[0].content.text == "local"
@@ -627,7 +637,7 @@ async def test_attempt_history_is_independent_of_session_queries(worker, tmp_pat
     assert HistoryItem.model_validate_json(next(store.export_jsonl(1))).content.text == "native"
     assert list(store.export_jsonl(2)) == [item.model_dump_json().encode() + b"\n"]
     assert (await worker.read_history(query)).items[0].content.text == "native"
-    assert (await worker.read_history(HistoryQuery(attempt_id=3, session_id=SESSION))).status == "not_found"
+    assert (await worker.read_history(HistoryQuery(attempt_id=3))).status == "not_found"
 
 
 async def test_recording_close_finishes_active_append_and_rejects_late_writes(worker, monkeypatch):
@@ -722,7 +732,7 @@ async def test_expanded_redactions_fit_history_contract(worker, tmp_path, monkey
     await import_attempt(worker, source)
     monkeypatch.setenv("AGENTFLOW_PUSH_TOKEN", secret)
     for read_only in (False, True):
-        page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, read_only=read_only))
+        page = await worker.read_history(HistoryQuery(attempt_id=1, read_only=read_only))
         entry, = HistoryPage.model_validate_json(page.model_dump_json()).items
         assert entry.kind == "tool_call" and entry.call_id and entry.timestamp
         assert secret not in page.model_dump_json()
@@ -732,11 +742,11 @@ async def test_expanded_redactions_fit_history_contract(worker, tmp_path, monkey
 
 async def test_invalid_final_history_page_is_a_query_failure(worker, monkeypatch):
     # A bad post-publication field must not escape to the connection driver.
-    query = HistoryQuery(attempt_id=1, session_id=SESSION)
+    query = HistoryQuery(attempt_id=1)
     bad = HistoryItem(id="bad", role="assistant", kind="message", content={"text": "content"})
     bad.timestamp = "x" * 65
     monkeypatch.setattr("app.worker.agents.history_links.publish_attachments", AsyncMock(side_effect=[
-        HistoryPage(session_id=SESSION, items=[bad]), HistoryPage(session_id=SESSION),
+        NativePage(session_id=None, items=[bad]), NativePage(session_id=None),
     ]))
     with pytest.raises(ConversationFailure, match="history_unreadable"):
         await worker.read_history(query)
@@ -754,7 +764,7 @@ async def test_unsafe_tool_ids_have_only_fixed_summaries(worker, tmp_path, monke
     }} for key, kind in entries])
     await import_attempt(worker, source)
     monkeypatch.setenv("AGENTFLOW_PUSH_TOKEN", "secret")
-    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
+    page = await worker.read_history(HistoryQuery(attempt_id=1))
     assert [(item.kind, item.call_id, item.content.model_dump(exclude_none=True)) for item in page.items] == [
         (kind, None, {"text": kind}) for _, kind in entries
     ]
@@ -787,7 +797,7 @@ async def test_history_preserves_external_file_urls(worker, tmp_path):
     await import_attempt(worker, rollout(tmp_path / "codex", [message("assistant", text)]))
     stored, = worker.history_store.export_jsonl(1)
     assert json.loads(stored)["content"]["text"] == text
-    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
+    page = await worker.read_history(HistoryQuery(attempt_id=1))
     assert page.items[0].content.text == text
 
 
@@ -801,7 +811,7 @@ async def test_live_over_limit_preserves_following_message(worker, monkeypatch):
     event = {"method": "turn/completed", "params": {"turn": turn, "threadId": SESSION}}
     async with worker.history_store.recording(_BINDING, 1) as writer:
         await writer.append(CodexHistoryConverter().convert(SESSION, event))
-    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
+    page = await worker.read_history(HistoryQuery(attempt_id=1))
     first, last = page.items
     assert first.truncated and first.content.text == "[history_limit]"
     assert last.content.text == "done"
@@ -885,12 +895,14 @@ async def test_runtime_filters_read_only_history_from_replacement_codex(worker, 
         HistoryItem(id="3", role="assistant", kind="message", content={"text": f"[file]({LINK})"}),
     ]
     agent = Mock()
-    agent.read_history.return_value = HistoryPage(session_id=SESSION, items=items)
+    for item in items:
+        item.id = "1:" + item.id
+    agent.read_history.return_value = NativePage(session_id=None, items=items)
     monkeypatch.setitem(worker._agents, "codex", agent)
     register, publish = AsyncMock(), AsyncMock()
     monkeypatch.setattr(worker, "register_file", register)
     monkeypatch.setattr(worker, "publish_files", publish)
-    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, read_only=True))
+    page = await worker.read_history(HistoryQuery(attempt_id=1, read_only=True))
     register.assert_not_called()
     publish.assert_not_called()
     assert [item.call_id for item in page.items[:2]] == [hashlib.sha256(b"raw").hexdigest()] * 2
@@ -909,7 +921,7 @@ async def test_read_only_page_charges_stored_pairing_key_once(worker, tmp_path, 
     with transaction(worker.history_store.root, write=True) as db:
         db.execute("UPDATE history_items SET item=? WHERE attempt_id=1 AND seq=0",
                    (stored.replace(original, pairing_key),))
-    query = HistoryQuery(attempt_id=1, session_id=SESSION, read_only=True)
+    query = HistoryQuery(attempt_id=1, read_only=True)
     together = await worker.read_history(query)
     assert together.items[0].call_id == pairing_key
     assert type(together.items[0]) is HistoryItem
@@ -919,9 +931,9 @@ async def test_read_only_page_charges_stored_pairing_key_once(worker, tmp_path, 
     monkeypatch.setattr("app.worker.agents.codex.history.MAX_PAGE", size - 1)
     first = await worker.read_history(query)
     assert first.has_more and first.items == together.items[:1]
-    tail = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, read_only=True, cursor=first.next_cursor))
+    tail = await worker.read_history(HistoryQuery(attempt_id=1, read_only=True, cursor=first.next_cursor))
     assert tail.items == together.items[1:]
-    regular = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION, limit=1))
+    regular = await worker.read_history(HistoryQuery(attempt_id=1, limit=1))
     assert pairing_key not in regular.model_dump_json()
     assert regular.items[0].call_id == "c" and regular.items[0].content.text == "private"
 
@@ -956,7 +968,7 @@ async def test_encoded_filename_uses_turn_credentials_before_storage(worker, tmp
     assert json.loads(tail)["content"]["text"] == "done"
     with transaction(store.root) as db:
         assert db.execute("SELECT max(seq) FROM history_items").fetchone()[0] == len(first)
-    page = await worker.read_history(HistoryQuery(attempt_id=1, session_id=SESSION))
+    page = await worker.read_history(HistoryQuery(attempt_id=1))
     assert page.items[0].content.text == f"[file]({LINK}#name={masked})"
 
 

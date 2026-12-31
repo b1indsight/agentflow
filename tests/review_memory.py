@@ -21,7 +21,7 @@ def review_context(batch_id: int = 1) -> ReviewContext:
 
 def judge_decision(verdict: TriageVerdict, context: ReviewContext | None = None) -> JudgeDecision:
     return JudgeDecision(context_digest=(context or review_context()).digest,
-                         session_id="test-session", model="fake", verdict=verdict)
+                         request_id="test-session", model="fake", verdict=verdict)
 
 
 def feedback_threads(feedback: list[ReviewFeedback]) -> list[ReviewThread]:

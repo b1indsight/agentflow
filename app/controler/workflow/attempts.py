@@ -181,8 +181,10 @@ class AttemptService:
             for key in ("turn", "notification_batch", "coding"):
                 if key in initial.payload:
                     details[key] = initial.payload[key]
+        continue_attempt = False
         if "coding" in details:
             original = CodingTask.model_validate(details["coding"])
+            continue_attempt = original.continue_attempt
             text = original.task_content
         else:
             content = flow.task_content
@@ -199,7 +201,7 @@ class AttemptService:
             text = content
         task = self.prepare_coding(
             flow, attempt, turn=details.get("turn"), notification_batch=details.get("notification_batch"),
-            task_content=text, images=inputs.images_for(flow.id, text),
+            task_content=text, images=inputs.images_for(flow.id, text), continue_attempt=continue_attempt,
         )
         if task.pr_number is not None:
             details["pr_number"] = task.pr_number
@@ -210,13 +212,13 @@ class AttemptService:
     @staticmethod
     def prepare_coding(
         flow: Flow, attempt: Attempt, *, task_content: str, images: list[str], turn: TurnContext | None = None,
-        notification_batch: NotificationBatch | None = None,
+        notification_batch: NotificationBatch | None = None, continue_attempt: bool = False,
     ) -> CodingTask:
         """Build the worker input from the prepared Attempt and this dispatch's user content."""
         delivery = attempt.delivery
         assert delivery is not None and delivery.base_branch is not None
         return CodingTask(
-            turn=turn, notification_batch=notification_batch,
+            turn=turn, notification_batch=notification_batch, continue_attempt=continue_attempt,
             flow_id=flow.id,
             attempt_id=attempt.id,
             repo=flow.repo,
@@ -224,7 +226,6 @@ class AttemptService:
             task_content=task_content,
             images=images,
             pr_number=delivery.pr_number,
-            resume_session_id=attempt.codex_session_id,
             previous_head_sha=delivery.head_sha,
             branch=delivery.branch,
             base_branch=delivery.base_branch,

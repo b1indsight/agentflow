@@ -71,7 +71,7 @@ assert not sys.stdin.read()
         original = await asyncio.wait_for(contexts.get(), 10)
         await wait_until((tmp_path / "running").exists)
         job = store.jobs.lifecycle_job(target.id)
-        assert job.started_at and not job.observed_session_id
+        assert job.started_at and "observed_session_id" not in job.model_dump()
         if separate:
             store.workers.drain(worker.worker_id, True)
             root = tmp_path / "caller"
@@ -100,17 +100,16 @@ assert not sys.stdin.read()
             )
 
         before = activity()
-        assert (await read())["status"] == "no_session"
+        assert (await read())["status"] == "history_unavailable"
         if separate:
             # Discover the session while disconnected. Only authorization on the new
             # connection may make it visible, and the agent must not start twice.
             await link.aclose()
+        from app.worker.state.sessions import attempt_session
         (tmp_path / "announce").touch()
         if separate:
-            await wait_until(lambda: worker.executions[target.id].context.observed_session_id == SESSION)
-            assert store.jobs.get_job(job.id).observed_session_id is None
+            await wait_until(lambda: attempt_session(worker.settings.worker_root, target.required_attempt_id) == SESSION)
             await stack.enter_async_context(remote_connection(server, worker))
-        await wait_until(lambda: store.jobs.get_job(job.id).observed_session_id == SESSION)
         assert (await read())["status"] == "history_unavailable"
         escaped = f"\\u{ord(echoed[0]):04x}{echoed[1:]}"
         path = rollout(tmp_path / "codex", [
@@ -120,15 +119,13 @@ assert not sys.stdin.read()
         ])
         await import_attempt(worker, path, target.required_attempt_id, flow_id=target.id)
         assert (await read(limit=2))["status"] == "history_unavailable"
-        with pytest.raises(ConversationFailure, match="no_session"):
+        with pytest.raises(ConversationFailure, match="history_unavailable"):
             await anext(server.conversations.iter_items(target.required_attempt_id))
         assert activity() == before
-        assert store.attempts.get_current_attempt(target).codex_session_id is None
         assert store.jobs.get_job(job.id).state == JobState.RUNNING
         (tmp_path / "release").write_text(f"flow:{other.id}")
         await wait_until(lambda: store.jobs.get_job(job.id).result_applied_at is not None)
         assert store.jobs.get_job(job.id).state == JobState.DONE
-        assert store.attempts.get_current_attempt(target).codex_session_id == SESSION
         assert (await read())["status"] == "history_unavailable"
         await publish_history_page(store, server, target.id)
         first = await read(limit=2)
@@ -172,43 +169,16 @@ assert not sys.stdin.read()
             assert (await read(cursor=delta["next_cursor"]))["items"][0]["text"] == "Checked"
 
 
-def test_session_observation_is_fenced_and_idempotent(store, prepared_initial):
-    from tests.test_conversation_e2e import OTHER_SESSION
+def test_worker_pins_attempt_across_restart(tmp_path):
+    from app.worker.state.database import ExecutionStateError
+    from app.worker.state.sessions import attempt_session, bind_session
 
-    _, _, _, request, _ = prepared_initial
-    job = store.jobs.get_job(request.arguments.job_id)
-    observe = store.assignments.observe_session
-    for identity in [("other", "token", "epoch"), ("worker-a", "expired", "epoch"), ("worker-a", "token", "old")]:
-        observe(job.id, *identity, OTHER_SESSION)
-    assert store.jobs.get_job(job.id) == job
-    for sid in (SESSION, SESSION, OTHER_SESSION):
-        observe(job.id, "worker-a", "token", "epoch", sid)
-    assert store.jobs.get_job(job.id) == job.model_copy(update={"observed_session_id": SESSION})
-
-
-@pytest.mark.parametrize("outcome", ["late", "conflict", "missing", "failure"])
-async def test_session_confirmation_and_terminal_replay(store, prepared_initial, outcome):
-    from tests.test_conversation_e2e import OTHER_SESSION
-    from tests.test_coordinator import accept_result
-
-    flow, subject, github, request, result = prepared_initial
-    job = store.jobs.get_job(request.arguments.job_id)
-    observe = store.assignments.observe_session
-    if outcome != "late":
-        observe(job.id, "worker-a", "token", "epoch", SESSION)
-    result.session_id = {"conflict": OTHER_SESSION, "missing": None}.get(outcome, SESSION)
-    if outcome == "failure":
-        result.exit_code = 1
-    assert accept_result(subject, job, result) == "pending"
-    if outcome == "late":
-        observe(job.id, "worker-a", "token", "epoch", OTHER_SESSION)
-        assert store.jobs.get_job(job.id).observed_session_id is None
-    state = await subject.results.apply(job.id)
-    assert state == (JobState.DONE if outcome == "late" else JobState.FAILED)
-    assert accept_result(subject, job, result) == "applied"
-    assert bool(github.opened) == (outcome == "late")
-    expected = SESSION if outcome in ("failure", "late") else None
-    assert store.attempts.get_current_attempt(flow).codex_session_id == expected
+    bind_session(tmp_path, 1, SESSION)
+    bind_session(tmp_path, 1, SESSION)
+    with pytest.raises(ExecutionStateError):
+        bind_session(tmp_path, 1, "different")
+    assert attempt_session(tmp_path, 1) == SESSION
+    assert attempt_session(tmp_path, 2) is None
 
 
 @pytest.mark.parametrize("race", ["stop", "removed", "error"])
@@ -276,11 +246,9 @@ async def test_explicit_history_grant_does_not_grant_fork(store, prepared_initia
     job = JobSchedulingService(store.database).assign_job("worker-b", "other", "epoch")
     assert job.flow_id == target.id
     attempt = store.attempts.get_current_attempt(target)
-    attempt.codex_session_id = SESSION
-    store.attempts.update_attempt(attempt)
     archive = Mock(version=1, attempt_id=attempt.id)
-    archive.page.return_value = HistoryPage(session_id=SESSION, next_cursor="1", items=[
-        HistoryItem(id=f"{SESSION}:1", role="user", kind="message", content={"text": "published"}),
+    archive.page.return_value = HistoryPage(attempt_id=attempt.id, next_cursor="1", items=[
+        HistoryItem(id=f"{attempt.id}:1", role="user", kind="message", content={"text": "published"}),
     ])
 
     async def read(runtime, cursor=None):
@@ -324,12 +292,11 @@ async def test_history_requires_live_caller_and_pinned_target(store, prepared_in
         return await runtime.tools.read_flow_history(call, service, "worker-a", "epoch")
 
     attempt = store.attempts.get_current_attempt(flow)
-    attempt.codex_session_id = SESSION
     store.attempts.update_attempt(attempt)
     broker = AsyncMock(side_effect=AssertionError("unexpected Worker query"))
     monkeypatch.setattr(service.broker, "query", broker)
     assert (await read(flow.id)).status == "history_unavailable"
-    page = HistoryPage(session_id=SESSION, next_cursor="1")
+    page = HistoryPage(attempt_id=attempt.id, next_cursor="1")
     archive = Mock(version=1, attempt_id=attempt.id)
     archive.page.return_value = page
     monkeypatch.setattr(service.activity, "archived_history", Mock(return_value=archive))
@@ -341,9 +308,9 @@ async def test_history_requires_live_caller_and_pinned_target(store, prepared_in
     with pytest.raises(ConversationFailure, match="cursor_invalid"):
         await read(flow.id, cursor="forged")
     broker.assert_not_awaited()
+    generation = store.flows.get_flow_execution(flow.id).generation
     cursor = (await read(flow.id)).next_cursor
-    attempt.session_generation += 1
-    store.attempts.update_attempt(attempt)
+    store.database.exec("UPDATE flow_executions SET generation=generation+1 WHERE flow_id=%s", (flow.id,))
     with pytest.raises(ConversationFailure, match="cursor_invalid"):
         await read(flow.id, cursor=cursor)
     archive.page.assert_called_once()
@@ -352,8 +319,7 @@ async def test_history_requires_live_caller_and_pinned_target(store, prepared_in
     # A changed source invalidates both an in-flight page and a failed archive read.
     for offline in (False, True):
         def change_source(*_, offline=offline):
-            attempt.session_generation += 1
-            store.attempts.update_attempt(attempt)
+            store.database.exec("UPDATE flow_executions SET generation=generation+1 WHERE flow_id=%s", (flow.id,))
             if offline:
                 raise ConversationFailure("history_unavailable")
             return page
@@ -361,6 +327,8 @@ async def test_history_requires_live_caller_and_pinned_target(store, prepared_in
         archive.page.side_effect = change_source
         with pytest.raises(ConversationFailure, match="cursor_invalid"):
             await read(flow.id)
+
+    store.database.exec("UPDATE flow_executions SET generation=%s WHERE flow_id=%s", (generation, flow.id))
 
     def stop_during_read(*_):
         request_stop(store, flow.id)

@@ -137,8 +137,8 @@ def test_default_is_pinned_across_retry_and_reopen_can_select_again(store: Store
     finish(store, retry)
     service.cancel(flow)
     reopened = service.resume(flow, expected_attempt_id=attempt.id, coding_agent="agy")
-    assert [(a.coding_agent, a.codex_session_id) for a in store.attempts.list_attempts(flow.id)] == [
-        ("amp", None), ("agy", None),
+    assert [a.coding_agent for a in store.attempts.list_attempts(flow.id)] == [
+        "amp", "agy",
     ]
     assert claim(store, token="reopen").attempt_id == reopened.required_attempt_id != attempt.id
 

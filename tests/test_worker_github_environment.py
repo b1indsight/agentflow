@@ -10,7 +10,8 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr
 
-from app.domain.models import CodingExecutionContext, PushCapability
+from app.domain.models import PushCapability
+from app.worker.agent_models import CodingExecutionContext
 from app.worker.agents.codex import CodexAgent
 from app.worker.workspace.credentials import (
     git_credential_environment,

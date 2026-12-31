@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.domain.ask import AskMessage
-from app.domain.models import CodingExecutionContext, CodingExecutionResult
+from app.worker.agent_models import CodingExecutionContext, CodingExecutionResult
 from app.worker.agents import base
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent

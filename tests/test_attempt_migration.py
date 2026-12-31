@@ -1,0 +1,129 @@
+"""A controller restart upgrades published v72 history without opening Worker storage."""
+
+import json
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+from psycopg.types.json import Jsonb
+
+from app.contracts.conversation import ConversationContent, HistoryItem
+from app.contracts.protocol.execution import terminal_digest
+from app.contracts.receipts import decode_result_inbox
+from app.persistence.activity import ActivityStore
+from app.persistence.attempt_archives import AttemptArchiveStore
+from app.persistence.history_archive import HistoryWriter
+from tests.flow_fixtures import activity_record
+from tests.test_conversation_history import SESSION
+
+
+@pytest.mark.isolated_schema
+async def test_controller_startup_preserves_published_history_and_receipts(store, completed_open_initial, tmp_path):
+    flow, _, _, request, _ = completed_open_initial
+    attempt, job = flow.required_attempt_id, request.arguments.job_id
+    record = HistoryItem(id="recorded:1", role="assistant", kind="message", content=ConversationContent(text="hello"))
+    writer = HistoryWriter(tmp_path, flow.id, attempt, None)
+    ref = writer.add(record)
+    offset = writer.flush()
+    with store.database.connection() as c:
+        c.execute("""
+            ALTER INDEX attempt_archive_job_identity RENAME TO worker_archive_job_identity;
+            ALTER TABLE jobs DROP CONSTRAINT ck_jobs_kind_fields;
+            ALTER TABLE jobs ADD CONSTRAINT ck_jobs_kind_fields CHECK(
+                (target_worker_id IS NOT NULL) = (kind='session_archive')
+            );
+        """)
+        # The retired columns are preserved even when they disagree with the old receipt.
+        c.execute("UPDATE attempts SET codex_session_id='legacy',session_generation=7 WHERE id=%s", (attempt,))
+        c.execute("UPDATE jobs SET observed_session_id='legacy-observation' WHERE id=%s", (job,))
+        payload = c.execute("SELECT result_payload FROM jobs WHERE id=%s", (job,)).fetchone()["result_payload"]
+        payload["terminal"]["result"]["session_id"] = SESSION
+        old = terminal_digest(payload["terminal"])
+        c.execute("UPDATE jobs SET result_payload=%s,result_digest=%s,"
+                  "payload=jsonb_set(payload,'{coding,resume_session_id}',to_jsonb(%s::text)) WHERE id=%s",
+                  (Jsonb(payload), old, SESSION, job))
+        c.execute("UPDATE result_applications SET digest=%s,plan=jsonb_set(jsonb_set(plan,"
+                  "'{run,session_id}',to_jsonb(%s::text)),'{digest}',to_jsonb(%s::text)) WHERE job_id=%s",
+                  (old, SESSION, old, job))
+        c.execute("INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)"
+                  " VALUES ('session_archive','queued','worker-a',%s,now(),now())",
+                  (Jsonb({"flow_id": flow.id, "attempt_id": attempt, "session_id": None}),))
+        c.execute("INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)"
+                  " VALUES ('session_archive','done','worker-a',%s,now(),now())",
+                  (Jsonb({"flow_id": flow.id, "attempt_id": attempt, "session_id": SESSION}),))
+        c.execute("INSERT INTO console_activity(flow_id,version,key,attempt_id,source,kind,occurred_at,updated_at,"
+                  "author,title,body,metadata,digest) VALUES(%s,100,%s,%s,'worker','message',now(),now(),"
+                  "'assistant','test','',%s,'old')",
+                  (flow.id, f"worker:{attempt}:0:{SESSION}:recorded:0000000000000000001", attempt, Jsonb({
+                      "session_id": SESSION, "session_generation": 0, "record_id": f"{SESSION}:recorded:1", "_history": ref,
+                  })))
+        c.execute("UPDATE console_flows SET activity_version=100 WHERE flow_id=%s", (flow.id,))
+        c.execute("UPDATE console_sync SET pending=false,status='available',cursor='old-page'"
+                  " WHERE flow_id=%s AND source='worker'", (flow.id,))
+        c.execute("INSERT INTO console_sync(flow_id,source,pending,status,cursor,last_success_at)"
+                  " VALUES (%s,%s,false,'available',%s,now())", (flow.id, f"worker:{attempt}:0:{SESSION}", offset))
+        c.execute("UPDATE jobs SET result_digest='corrupt' WHERE id=%s", (job,))
+    with pytest.raises(ValueError, match="checksum mismatch"):
+        store.init_db()
+    # A late failure rolls back the index, view, history keys and Job updates together.
+    with store.database.connection() as c:
+        assert c.execute("SELECT kind FROM jobs WHERE kind='session_archive'").fetchone()
+        assert c.execute("SELECT metadata FROM console_activity WHERE version=100").fetchone()["metadata"]["session_id"] == SESSION
+        c.execute("UPDATE jobs SET result_digest=%s WHERE id=%s", (old, job))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        starts = [pool.submit(store.init_db) for _ in range(2)]
+        for start in starts:
+            start.result(timeout=10)
+    store.init_db()
+    selected = store.attempts.get_current_attempt(flow)
+    assert "legacy" not in selected.model_dump_json()
+    store.attempts.update_attempt(selected)
+    with store.database.connection() as c:
+        assert c.execute("SELECT codex_session_id,session_generation FROM attempts WHERE id=%s", (attempt,)).fetchone() == {
+            "codex_session_id": "legacy", "session_generation": 7,
+        }
+        assert c.execute("SELECT observed_session_id FROM jobs WHERE id=%s", (job,)).fetchone() == {
+            "observed_session_id": "legacy-observation",
+        }
+    current = store.jobs.get_job(job)
+    assert store.jobs.frozen_coding(current).continue_attempt
+    assert SESSION not in current.model_dump_json()
+    assert store.results.get_plan(job).digest == current.result_digest
+    decode_result_inbox(current.result_payload, job_id=job, assignment_token=current.assignment_token,
+                        result_digest=current.result_digest)
+    cleanup, = AttemptArchiveStore(store.database).pending("worker-a")
+    assert cleanup.payload == {"attempt_id": attempt, "flow_id": flow.id}
+    row = store.database.one("SELECT key,metadata FROM console_activity WHERE version=100")
+    assert row["key"] == f"worker:{attempt}:recorded:0000000000000000001"
+    assert row["metadata"]["record_id"] == f"{attempt}:recorded:1"
+    assert SESSION not in json.dumps(row)
+    reader = ActivityStore(store.database, tmp_path)
+    assert any(item.key == row["key"] and item.body == "hello" for item in reader.page(flow.id).items)
+    assert reader.content(flow.id, row["key"], 100, 0).text == "hello"
+    page = reader.archived_history(flow.id, attempt).page(None, 20)
+    assert [(item.id, item.content.text) for item in page.items] == [(f"{attempt}:recorded:1", "hello")]
+    assert store.database.scalar("SELECT cursor FROM console_sync WHERE flow_id=%s AND source='worker'", (flow.id,)) is None
+    assert store.database.scalar("SELECT cursor FROM console_sync WHERE flow_id=%s AND source=%s",
+                                 (flow.id, f"worker:{attempt}")) == offset
+    # The first refresh after cutover starts on page one. Existing bytes must stay published only once.
+    writer = HistoryWriter(tmp_path, flow.id, attempt, offset)
+    item = activity_record(flow, row["key"], "worker", "message", "assistant", attempt_id=attempt, body="hello")
+    assert not ActivityStore(store.database).append_worker(flow.id, item, writer, record)
+    assert writer.flush() == offset
+
+
+@pytest.mark.isolated_schema
+def test_controller_upgrade_requires_settled_work(store):
+    with store.database.connection() as c:
+        c.execute("ALTER INDEX attempt_archive_job_identity RENAME TO worker_archive_job_identity")
+        c.execute("INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)"
+                  " VALUES ('attempt_archive','running','worker-a','{}',now(),now())")
+    with pytest.raises(ValueError, match="finish running jobs"):
+        store.init_db()
+    with store.database.connection() as c:
+        c.execute("DELETE FROM jobs WHERE state='running'")
+        c.execute("INSERT INTO amp_thread_archives VALUES ('worker-a','pending')")
+    with pytest.raises(ValueError, match="archive queues"):
+        store.init_db()
+    with store.database.connection() as c:
+        c.execute("DELETE FROM amp_thread_archives")
+    store.init_db()

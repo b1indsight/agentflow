@@ -9,16 +9,17 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.protocol import execution as execution_rpc
 from app.contracts.protocol.common import StopArguments
 from app.contracts.turn import NotificationBatch, NotificationMember, TurnContext
 from app.contracts.turn_content import coding_failure_status
 from app.domain import models
 from app.domain.delivery_models import PreparedDelivery
+from app.worker.agent_models import CodingExecutionResult, SessionBusy, SessionUnavailable
 from app.worker.agents.base import AgentPrompt, CodingAgent, cli_prompt
 from app.worker.execution.executor import ExecutionContext, WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution
+from app.worker.native_history import HistoryPage, HistoryQuery
 from app.worker.state.execution import ExecutionState
 from app.worker.workspace.vcs import VcsOutcome, VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces
@@ -51,23 +52,23 @@ class RecordingAgent(CodingAgent):
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
         output_schema=None, context=None, model=None, effort=None, max_output_bytes: int,
-    ) -> models.CodingExecutionResult:
+    ) -> CodingExecutionResult:
         """Script native execution while retaining the shared start/resume checks."""
         prompt = cli_prompt(prompt)
         if session_id is not None:
             self.resumed.append((session_id, prompt))
-            return models.CodingExecutionResult(session_id, "revision done", 0)
+            return CodingExecutionResult(session_id, "revision done", 0)
         self.started.append((prompt, cwd))
         return await self.finish(context)
 
-    async def finish(self, context) -> models.CodingExecutionResult:
+    async def finish(self, context) -> CodingExecutionResult:
         if context is not None and context.mcp_url is not None:
             async with httpx.AsyncClient(trust_env=False) as client:
                 result = await call_mcp(client, context, "open_pr", title="Implement", body="Done")
                 assert result["status"] == "prepared"
                 if context.task_steps:
                     assert context.task_steps.update({"steps": []}) is None
-        return models.CodingExecutionResult(
+        return CodingExecutionResult(
             session_id="session-1",
             last_message=models.CodingOutput(
                 summary="initial done",
@@ -81,9 +82,9 @@ class BackendlessAgent(RecordingAgent):
     async def _run(
         self, prompt: AgentPrompt, cwd: Path, *, session_id: str | None = None,
         output_schema=None, context=None, model=None, effort=None, max_output_bytes: int,
-    ) -> models.CodingExecutionResult:
+    ) -> CodingExecutionResult:
         # Valid JSON gets past the shared check but still lacks required VCS evidence.
-        return models.CodingExecutionResult(
+        return CodingExecutionResult(
             session_id=session_id or "session-1",
             last_message='{"summary":"claimed success"}',
             exit_code=0,
@@ -161,14 +162,15 @@ async def test_busy_session_does_not_consume_original_prompt(tmp_path, initial_w
     # An occupied session has not received this request. A correction would omit the user input.
     journal, pool = initial_workspace
     task = journal.assignment.task
-    task.resume_session_id = "session-1"
+    from app.worker.state.sessions import bind_session
+    bind_session(journal.worker_root, task.attempt_id, "session-1")
     agent = RecordingAgent()
-    resume = AsyncMock(side_effect=models.SessionBusy)
+    resume = AsyncMock(side_effect=SessionBusy)
     monkeypatch.setattr(agent, "resume", resume)
     executor = WorkerExecutor(agent, workspaces=pool)
     result = await executor.execute(task, assignment_secret(), context=ExecutionContext(journal), tool_caller=RecordingToolCaller())
-    assert result.exit_code and result.failure_detail == "session busy"
-    assert result.session_id == task.resume_session_id and not agent.started
+    assert result.exit_code and result.failure_detail == "Attempt busy"
+    assert "session_id" not in result.model_dump() and not agent.started
     resume.assert_awaited_once()
 
 
@@ -176,7 +178,8 @@ async def test_busy_session_does_not_consume_original_prompt(tmp_path, initial_w
 async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path, initial_workspace, monkeypatch, batched):
     journal, pool = initial_workspace
     task = journal.assignment.task
-    task.resume_session_id = "session-1"
+    from app.worker.state.sessions import bind_session
+    bind_session(journal.worker_root, task.attempt_id, "session-1")
     if batched:
         members = [
             NotificationMember(
@@ -205,7 +208,7 @@ async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path
             assert prompt.count(member.message) == 1
     else:
         assert task.turn.model_dump_json() in prompt
-    assert session == task.resume_session_id and prompt.endswith("# Current request\n" + task.task_content)
+    assert session == "session-1" and prompt.endswith("# Current request\n" + task.task_content)
     assert task.branch in prompt and "# VCS guidance" not in prompt and "# Task" not in prompt
     assert resume.await_args_list[0].kwargs["context"].images == (PNG_IMAGE,)
     checklist = resume.await_args_list[0].kwargs["context"].task_steps
@@ -226,16 +229,16 @@ async def test_missing_completion_precedes_vcs_checks(tmp_path, initial_workspac
     class Agent(RecordingAgent):
         async def start(self, task, cwd, **kwargs):
             assert "finish" in task
-            return models.CodingExecutionResult("session-1", output, 0)
+            return CodingExecutionResult("session-1", output, 0)
 
         async def resume(self, session_id, prompt, *, context, **kwargs):
             assert "[delivery]: finish or open_pr required" in prompt
             assert "finish" in prompt
             if pause_on_retry:
-                return models.CodingExecutionResult(session_id, models.CodingOutput(
+                return CodingExecutionResult(session_id, models.CodingOutput(
                     summary="done", addressed=[], deferred=[], finish=models.TurnFinish(message="Paused"),
                 ).model_dump_json(), 0)
-            return models.CodingExecutionResult(session_id, output, 0)
+            return CodingExecutionResult(session_id, output, 0)
 
     executor = WorkerExecutor(Agent(), workspaces=pool)
     result = await executor.execute(journal.assignment.task, assignment_secret(), context=ExecutionContext(journal), tool_caller=UnexpectedFlowTools())
@@ -252,10 +255,12 @@ async def test_selected_agent_usage_failure_preserves_coding_result(tmp_path, in
     journal.assignment.task.coding_agent = "amp"
     selected = RecordingAgent()
     selected.backend = "amp"
+    from app.worker.state.sessions import bind_session
+    bind_session(journal.worker_root, journal.assignment.task.attempt_id, "session-1")
     sample = AsyncMock(side_effect=FileNotFoundError())
     monkeypatch.setattr(selected, "read_usage", sample)
     executor = WorkerExecutor(RecordingAgent(), workspaces=pool, allowed_agents={"amp": selected})
-    result = execution_rpc.CodingResult(session_id="session-1", last_message="done", exit_code=0)
+    result = execution_rpc.CodingResult(last_message="done", exit_code=0)
     monkeypatch.setattr(executor, "_run_coding_turns", AsyncMock(return_value=result))
     context = ExecutionContext(journal)
     assert await executor.execute(journal.assignment.task, assignment_secret(), context=context, tool_caller=RecordingToolCaller()) is result
@@ -282,8 +287,8 @@ async def test_selected_cli_unavailable_does_not_fall_back_to_default(tmp_path, 
 async def test_initial_preserves_execution_failure_details(tmp_path, initial_workspace, detail):
     # INITIAL previously discarded the adapter's safe diagnostic before terminal persistence.
     agent = RecordingAgent()
-    agent.start = AsyncMock(return_value=models.CodingExecutionResult("session-1", "", 124, detail))
-    agent.resume = AsyncMock(return_value=models.CodingExecutionResult("session-1", "", 124, detail))
+    agent.start = AsyncMock(return_value=CodingExecutionResult("session-1", "", 124, detail))
+    agent.resume = AsyncMock(return_value=CodingExecutionResult("session-1", "", 124, detail))
     journal, pool = initial_workspace
     task = journal.assignment.task
     result = await WorkerExecutor(agent, workspaces=pool,
@@ -329,17 +334,17 @@ async def test_initial_corrects_completion_in_original_session(
             if problem in {"finish-after-delivery", "schema-after-delivery", "changed-after-delivery"}:
                 await self.finish(context)
                 if problem == "finish-after-delivery":
-                    return models.CodingExecutionResult("session-1", json.dumps({
+                    return CodingExecutionResult("session-1", json.dumps({
                         **json.loads(output), "finish": {"message": "Hold"},
                     }), 0)
-                return models.CodingExecutionResult("session-1", "invalid output push-token", 0)
+                return CodingExecutionResult("session-1", "invalid output push-token", 0)
             if problem in {"verification-timeout", "verification-command"}:
                 return await self.finish(context)
             if problem == "dirty":
                 (cwd / "leftover").write_text("unfinished")
             if problem == "execution-timeout":
-                return models.CodingExecutionResult("session-1", "", 124, "agent timed out", "timeout")
-            return models.CodingExecutionResult("session-1", output, 0)
+                return CodingExecutionResult("session-1", "", 124, "agent timed out", "timeout")
+            return CodingExecutionResult("session-1", output, 0)
 
         async def resume(self, session_id, prompt, *, cwd, output_schema=None, context=None):
             self.resumed.append((session_id, prompt))
@@ -366,7 +371,7 @@ async def test_initial_corrects_completion_in_original_session(
                     )
             if problem in {"finish-after-delivery", "schema-after-delivery", "changed-after-delivery",
                            "verification-timeout", "verification-command"} or repair_base != "captured":
-                return models.CodingExecutionResult(session_id, output, 0)
+                return CodingExecutionResult(session_id, output, 0)
             return await self.finish(context)
 
     deliveries = []
@@ -460,12 +465,12 @@ async def test_initial_correction_does_not_cross_execution_authority(
         async def resume(self, session_id, prompt, **kwargs):
             self.resumed.append((session_id, prompt))
             if boundary == "session-busy":
-                raise models.SessionBusy
+                raise SessionBusy
             if boundary == "session-rejected":
-                raise models.SessionUnavailable("private adapter diagnostic")
+                raise SessionUnavailable("private adapter diagnostic")
             if boundary == "cancelled":
                 raise asyncio.CancelledError
-            return models.CodingExecutionResult("another-session", "invalid output", 0)
+            return CodingExecutionResult("another-session", "invalid output", 0)
 
     agent = Agent()
     execution = WorkerExecutor(agent, workspaces=pool).execute(
@@ -568,7 +573,7 @@ async def test_initial_resumes_unfinished_work_with_new_credentials_after_25_hou
                 env=vcs_cmd.vcs_environment() | git_credential_environment(context.github), capture_output=True, text=True)
             assert first.returncode and "expired" in first.stderr
             (cwd / "README.md").write_text("unfinished changes\n")
-            return models.CodingExecutionResult("session-1", first.stderr, first.returncode)
+            return CodingExecutionResult("session-1", first.stderr, first.returncode)
 
         async def resume(self, session_id, prompt, *, cwd, output_schema=None, context=None):
             assert session_id == "session-1" and cwd == self.started[0][1]
@@ -644,7 +649,7 @@ async def test_stop_preserves_edits_until_next_initial_prepares_new_generation(
         async def start(self, task, cwd, **kwargs):
             (cwd / "README.md").write_text("stopped tracked edit")
             (cwd / "untracked").write_text("stopped untracked edit")
-            return models.CodingExecutionResult("session", "stopped", 1)
+            return CodingExecutionResult("session", "stopped", 1)
 
     executor = WorkerExecutor(Agent(), workspaces=pool)
     received = journal.assignment
@@ -730,7 +735,7 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
         async def start(self, task, cwd, *, context=None, **kwargs):
             assert context is not None and context.read_only is True
             (cwd / "dirty.txt").write_text("oops")
-            return models.CodingExecutionResult("ask-dirty", '{"title":"Bad","branch_slug":"fix/dirty"}', 0)
+            return CodingExecutionResult("ask-dirty", '{"title":"Bad","branch_slug":"fix/dirty"}', 0)
 
     ignored = repo / ".agents/skills"
     ignored.mkdir(parents=True, exist_ok=True)
@@ -750,14 +755,14 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
         async def start(self, task, cwd, *, context=None, **kwargs):
             assert context is not None and context.read_only is True
             assert not (cwd / "dirty.txt").exists() and (cwd / ".agents/skills/kept").read_text() == "skill"
-            return models.CodingExecutionResult("ask-clean", '{"title":"Good","branch_slug":"fix/clean"}', 0)
+            return CodingExecutionResult("ask-clean", '{"title":"Good","branch_slug":"fix/clean"}', 0)
 
     retry_context = start_ask("retry", 12, ask_named)
     retried = await WorkerExecutor(CleanAskAgent(), workspaces=pool).execute(
         ask_named, None, context=retry_context, tool_caller=RecordingToolCaller(),
     )
     assert retried == execution_rpc.AskResult(
-        output=execution_rpc.PreparationOutput(title="Good", branch_slug="fix/clean", session_id="ask-clean"),
+        output=execution_rpc.PreparationOutput(title="Good", branch_slug="fix/clean"),
     )
 
 
@@ -773,7 +778,7 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
 ])
 def test_push_failure_status_explains_verification_without_raw_details(detail, hint):
     result = execution_rpc.CodingResult(
-        session_id=None, last_message="private", exit_code=65, failure_stage="push", failure_detail=detail,
+        last_message="private", exit_code=65, failure_stage="push", failure_detail=detail,
     )
     status = coding_failure_status(result)
     assert status.startswith("推送校验失败（push，退出码 65）。")

@@ -431,7 +431,7 @@ export function subscribeFlowEvents({
     initialized = true;
     refreshList();
   };
-  let usage: UsageSnapshot = { windows: new Map(), sessions: {} };
+  let usage: UsageSnapshot = { windows: new Map(), attempts: {} };
   events.addEventListener("agent.usage.v1", (event: MessageEvent<string>) => {
     const {
       quota_key,
@@ -448,21 +448,21 @@ export function subscribeFlowEvents({
       windows: windows
         ? new Map(usage.windows).set(quota_key, windows)
         : usage.windows,
-      sessions: { ...usage.sessions, [attempt_id]: { quota_key, tokens } },
+      attempts: { ...usage.attempts, [attempt_id]: { quota_key, tokens } },
     };
     onUsage(usage);
   });
   events.addEventListener("ready", (event: MessageEvent<string>) => {
     const {
       agent_usage,
-      session_usage,
+      attempt_usage,
     }: {
       agent_usage?: Record<string, UsageWindow[]>;
-      session_usage?: UsageSnapshot["sessions"];
+      attempt_usage?: UsageSnapshot["attempts"];
     } = JSON.parse(event.data);
     usage = {
       windows: new Map(Object.entries(agent_usage ?? {})),
-      sessions: session_usage ?? {},
+      attempts: attempt_usage ?? {},
     };
     onUsage(usage);
     snapshot();

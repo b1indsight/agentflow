@@ -13,11 +13,15 @@ from unittest.mock import AsyncMock
 import pytest
 from pydantic import SecretStr
 
-from app.contracts.conversation import ConversationFailure, HistoryQuery
+from app.contracts.conversation import (
+    ConversationFailure,
+)
 from app.contracts.turn_content import render_turn_message
-from app.domain.models import CodingExecutionContext, PushCapability
+from app.domain.models import PushCapability
+from app.worker.agent_models import CodingExecutionContext
 from app.worker.agents.amp import AmpCodingAgent, AmpProcessResult, amp_environment
 from app.worker.execution.prompts import build_initial_prompt
+from app.worker.native_history import HistoryQuery
 from app.worker.workspace.git_identity import configure_git_identity
 from tests.fakes import python_cli
 from tests.flow_fixtures import PNG_IMAGE
@@ -630,7 +634,7 @@ def test_amp_history_rejects_non_regular_files_without_blocking(tmp_path, target
     # Run inside a bounded subprocess so a blocking-open regression fails fast instead of hanging pytest.
     script = (
         "from pathlib import Path\n"
-        "from app.contracts.conversation import ConversationFailure, HistoryQuery\n"
+        "from app.contracts.conversation import ConversationFailure\nfrom app.worker.native_history import HistoryQuery\n"
         "from app.worker.agents.amp import AmpCodingAgent\n"
         f"agent = AmpCodingAgent(history_root=Path({str(root)!r}))\n"
         "try:\n"

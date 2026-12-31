@@ -16,11 +16,10 @@ from app.contracts.conversation import (
     ConversationContent,
     ConversationFailure,
     HistoryItem,
-    HistoryPage,
-    HistoryQuery,
 )
 from app.contracts.turn_content import history_text
 from app.worker.history_redaction import FILE_URL
+from app.worker.native_history import HistoryPage, HistoryQuery
 from app.worker.transfer import InlineMedia
 from app.worker.workspace.filesystem import open_directory
 

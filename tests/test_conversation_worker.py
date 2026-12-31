@@ -20,7 +20,7 @@ from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from tests.async_helpers import managed_tasks
 from tests.fakes import QueueConnection, StubExecutor
-from tests.test_conversation_history import SESSION, import_attempt, rollout
+from tests.test_conversation_history import import_attempt, rollout
 from tests.wire import assignment_args, history_query, registered, server_message
 from tests.worker_fixtures import run_worker, worker_runtime
 
@@ -35,7 +35,7 @@ async def test_history_does_not_block_separate_registration(tmp_path, registered
     def read_history(query):
         started.set()
         assert release.wait(timeout=5)
-        return HistoryPage(session_id=query.session_id)
+        return HistoryPage(attempt_id=query.attempt_id)
 
     state = ExecutionState(tmp_path, 3)
     client = await worker_runtime(
@@ -45,7 +45,7 @@ async def test_history_does_not_block_separate_registration(tmp_path, registered
         ),
         read_history=read_history,
     )
-    query = history_query(SESSION)
+    query = history_query(1)
     if registered_first:
         await connection.incoming.put(registered(epoch="e1").model_dump_json())
         await connection.incoming.put(server_message(query, epoch="e1").model_dump_json())
@@ -67,7 +67,7 @@ async def test_history_does_not_block_separate_registration(tmp_path, registered
             assert isinstance(result, ConversationResult)
             assert result.reply_to == query.message_id
             assert result.page is not None
-            assert result.page.session_id == SESSION
+            assert result.page.attempt_id == 1
     finally:
         release.set()
 
@@ -88,7 +88,7 @@ async def test_history_reply_masks_task_push_tokens_without_rewriting_rollout(tm
     await import_attempt(client, source)
     original = source.read_bytes()
     connection = QueueConnection()
-    query = history_query(SESSION, attempt_id=1)
+    query = history_query(1)
     async with managed_tasks(run_worker(client, connection)):
         await connection.receive_message()  # Registration request.
         await connection.incoming.put(server_message(query, epoch="e1").model_dump_json())
@@ -132,7 +132,7 @@ async def test_history_is_bounded_and_disconnect_joins_pending_reads(tmp_path, m
             files_closed.add(file_id)
 
     monkeypatch.setattr(type(client.files), "read", read_file)
-    requests = [history_query(SESSION) for _ in range(3)]
+    requests = [history_query(1) for _ in range(3)]
     async with managed_tasks(run_worker(client, connection)):
         await connection.receive_message()  # Register.
         await connection.incoming.put(registered(epoch="old").model_dump_json())
@@ -156,20 +156,20 @@ async def test_history_is_bounded_and_disconnect_joins_pending_reads(tmp_path, m
     assert released == [True, True]
 
     async def available(query):
-        return HistoryPage(session_id=query.session_id)
+        return HistoryPage(attempt_id=query.attempt_id)
 
     monkeypatch.setattr(client, "read_history", available)
     connection = QueueConnection()
     async with managed_tasks(run_worker(client, connection)):
         await connection.receive_message()
         await connection.incoming.put(registered(epoch="new").model_dump_json())
-        query = history_query(SESSION)
+        query = history_query(1)
         await connection.incoming.put(server_message(query, epoch="new").model_dump_json())
         response = await connection.receive_message()
         assert response.connection_epoch == "new"
         result = response.payload[0]
         assert isinstance(result, ConversationResult) and result.reply_to == query.message_id
-        assert result.page == HistoryPage(session_id=SESSION)
+        assert result.page == HistoryPage(attempt_id=1)
 
         async def available_file(*args, **kwargs):
             return b"new"
@@ -190,7 +190,7 @@ async def test_bad_cursor_returns_correlated_query_error(tmp_path):
         worker_token="token",
         execution=WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=state),
     )
-    request = history_query(SESSION, cursor="invalid-base64")
+    request = history_query(1, cursor="invalid-base64")
     async with managed_tasks(run_worker(client, connection)):
         await connection.outgoing.get()  # Register must be the first outbound message.
         await connection.incoming.put(server_message(request, epoch="epoch").model_dump_json())
@@ -224,7 +224,7 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
     client = await worker_runtime(
         worker_token="test",
         execution=owner,
-        read_history=lambda query: HistoryPage(session_id=query.session_id),
+        read_history=lambda query: HistoryPage(attempt_id=query.attempt_id),
     )
     fence = StopArguments(
         job_id=work.job_id, flow_id=work.flow_id, assignment_token=work.assignment_token, request_id="stop",
@@ -256,7 +256,7 @@ async def test_handshake_stop_allows_history_but_rejection_retains_started_evide
                 assert not client.connected
                 return
             await asyncio.wait_for(cleaning.wait(), 1)
-            query = history_query(SESSION)
+            query = history_query(1)
             await connection.incoming.put(server_message(query, epoch="new").model_dump_json())
             message = await connection.receive_message()
             assert message.connection_epoch == "new" and len(message.payload) == 1
@@ -299,7 +299,7 @@ async def test_ready_triggers_terminal_replay_without_decision_and_fences_ack_ep
     state = ExecutionState(tmp_path, 3)
     state.record_received(work)
     state.record_started()
-    state.complete(execution.CodingResult(session_id=SESSION, last_message="done", exit_code=0))
+    state.complete(execution.CodingResult(last_message="done", exit_code=0))
     owner = WorkerExecution(worker_id="worker", executor=SimpleNamespace(), state=state)
     client = await worker_runtime(worker_token="test", execution=owner)
     connection = QueueConnection()
@@ -314,7 +314,7 @@ async def test_ready_triggers_terminal_replay_without_decision_and_fences_ack_ep
         await connection.incoming.put(
             ServerMessage(**receipt_header, control=None, payload=[]).model_dump_json()
         )
-        barrier = history_query(SESSION)
+        barrier = history_query(1)
         await connection.incoming.put(server_message(barrier, epoch="query-only").model_dump_json())
         response = await connection.receive_message()
         assert len(response.payload) == 1 and isinstance(response.payload[0], ConversationResult)

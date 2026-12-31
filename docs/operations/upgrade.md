@@ -1,12 +1,24 @@
 # 当前版本部署与重启
 
+## 从 v72 迁移至 v73
+
+**控制端和各 Worker 启动时分别升级。** 控制端只需访问原 PostgreSQL 和历史目录，无需挂载 Worker 根目录或手动运行会话迁移脚本。空库可直接启动。尚未完成 Ask 迁移的早期 v72 部署，先用 `c2eedcf8` 的源码完成下节步骤。
+
+1. **在旧版上收尾。** 暂停派发新任务，等执行结束、回执结清、旧归档队列清空。停止旧控制端、Worker 和其他写入方。备份 PostgreSQL 和控制端历史目录，各 Worker 在本机备份原根目录。
+2. **启动 v73 控制端。** 确认数据库账号有 DDL 权限。[首次启动](../../app/persistence/database.py)会锁定相关表，在同一事务内校验旧回执、更新任务和历史索引。保留 `attempts.codex_session_id`、`attempts.session_generation` 和 `jobs.observed_session_id` 的原值。发现未结清任务或校验失败时，升级会回滚。用旧版处理未结工作或核对备份后再启动。[自动升级逻辑](../../app/persistence/attempt_upgrade.py)
+3. **在各台机器上启动 v73 Worker。** 保留原身份和目录，Worker 首次打开本地数据库时自动升级到 [SQLite v12](../architecture/worker-storage.md)。两端都使用[协议 v73](../../app/contracts/protocol/common.py)。核对 Worker 上线和控制台历史后恢复调度。
+
+**历史可读范围。** 从首页重新打开旧任务，即使原 Worker 离线，控制台也能读取已同步到控制端的历史。升级不会补齐仅留在 Worker 上的内容，也不为旧 Attempt 恢复续聊绑定。需要继续旧任务时，重新开工创建新 Attempt。新任务的续聊绑定保存在执行它的 Worker 本机。[历史读取和重复启动测试](../../tests/test_attempt_migration.py)
+
+升级成功后如需回退，恢复升级前的数据库、历史目录、各 Worker 备份和对应版本的程序。
+
 ## 从 v72 的 main 一次性迁移 Ask
 
 已有数据库以 `main` 提交 `db0bdeca` 的 v72 结构为起点。**先迁移，再启动新版控制端。** 新建空库可直接启动。仍在使用 v71 的库先用 `db0bdeca` 完成当时的升级。即使已经运行 v72，库里仍可能留有更早的回执。
 
 1. 停止新任务派发，等待执行结束，停掉旧控制端、Worker 和其他写入方。备份 PostgreSQL，先用恢复出的副本演练。新旧控制端的槽位字段和完成通知通道不同，不能混用。
-2. 在新版源码根目录运行[迁移脚本](../../scripts/migrate_ask.py)。把示例里的 `ask_target` 换成指向目标数据库和正确 schema 的 libpq 服务名，使用能修改表和视图的账号。第一条命令只读，检查 `pending` 报告中的独立 Ask 数、待转换回执数和关联结果计划数。
-3. 核对备份和预检结果后执行第二条命令。脚本在同一事务中获取排他锁、重新校验并写入。成功返回 `migrated`，再次检查应返回 `current`。在正式库重复相同步骤，再启动新版控制端和 Worker。
+2. 在 `c2eedcf8` 的源码根目录运行 `scripts/migrate_ask.py`。把示例里的 `ask_target` 换成指向目标数据库和正确 schema 的 libpq 服务名，使用能修改表和视图的账号。第一条命令只读，检查 `pending` 报告中的独立 Ask 数、待转换回执数和关联结果计划数。
+3. 核对备份和预检结果后执行第二条命令。脚本在同一事务中获取排他锁、重新校验并写入。成功返回 `migrated`，再次检查应返回 `current`。在正式库重复相同步骤，再继续上节的 v73 迁移。
 
 ```bash
 uv run --locked python -m scripts.migrate_ask --database-url 'service=ask_target'
@@ -38,7 +50,7 @@ agentflow worker-import
 
 ## 协议与数据库版本
 
-当前 serve 与 worker 使用[协议 v58](../../app/contracts/protocol/common.py#L13)。从旧版升级时，排空正在执行的任务，同时替换两端，再恢复调度。新消息包含会话发现通知、跨 Flow 历史查询、只读历史选项、Flow 信息查询和 PR 合并。控制端启动时为现有 v3 库的 jobs 表添加可空的 `observed_session_id`，并创建防止重复合并的 `pr_merge_writes` 表，无需回填或迁移 Worker journal。确认服务账号有 DDL 权限。
+当前 serve 与 worker 使用[协议 v73](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
 
 早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
 

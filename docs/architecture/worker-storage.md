@@ -1,10 +1,10 @@
 # Worker 需要持久化哪些数据？SQLite 适合存什么？
 
-每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库版本 11 包含以下表。
+每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库版本 12 包含以下表。
 
 | 表 | 保存内容 | 读写单位 |
 |---|---|---|
-| `kv` | worker ID、工作区库存、技能版本和安装记录 | 仓库槽位、各仓库的技能版本和每个已安装技能分别有自己的键。 |
+| `kv` | worker ID、Attempt 与本地会话的绑定、工作区库存、技能版本和安装记录 | 仓库槽位、各仓库的技能版本和每个已安装技能分别有自己的键。 |
 | `executions` | 各 Flow 最近一次分配的执行证据 | 以 `flow_id` 为主键。Job ID、状态、ACK、摘要等各占一列，终态、停止回执、Agent 调用列表和工作区绑定等复合值各自存为 JSON。 |
 | `file_links` | 文件句柄、注册后端和来源身份 | 以句柄为主键，按来源索引查重。旧链接继续使用原句柄。新交付使用 `shared` 快照和 `received` 副本，保存绑定、Attempt、绝对路径、设备和 inode。读取旧记录时忽略 `size_bytes`，接收响应仍返回实际大小。旧 `workspace` 后端保持原绑定约束。`history` 保存工作区绑定、文件类别、相对路径、设备和 inode。控制台链接不能复用此句柄。跨仓授权只保存在 Controller，Worker 不缓存收件权限。 |
 | `history_items` | 脱敏、替换链接后的标准条目 | 主键为 `(flow_id, attempt_id, seq)`，每个 Attempt 独立去重，`seq` 从零开始，记录该行在 JSONL 导出中的起始字节偏移。 |
@@ -17,6 +17,8 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 协议 v66 在 Worker 主行记录跨仓库执行上限，旧库补列默认 10。控制端统计同一 Worker 所有仓库目录行非空的 `current_job_id`，包含已领取待准备、清单缺失但尚未安全释放的分配。默认推理目录和仅保留绑定的工作区不占名额。结果应用和停止回执沿用[原分配身份校验](../../app/persistence/stops.py)，无需维护额外计数器。
 
 ## 会话读取
+
+[绑定表项](../../app/worker/state/sessions.py)使用 `kv` 的 `attempt/{attempt_id}/session` 键。首次写入后，同一 Attempt 只能重复登记相同的原生 ID。续聊、修订、历史查询和归档都从本机取回该值。已有 Codex 记录可直接按 Attempt 查询。备份时保留完整 Worker 根目录。
 
 Runtime 提供查询截止时间、执行中的凭据集合和文件操作。共享入口按会话 ID 选择 [Amp](../../app/worker/agents/amp/history.py)（`T-`）、[Agy](../../app/worker/agents/agy/history.py)（`agy-`）或 [Codex](../../app/worker/agents/codex/history.py)（无前缀）。只有 Codex 在读取期间设置推送凭据脱敏上下文。Amp 的实时捕获与 `_RepairBuilder` 导出修复共用 `_project_block` 块投影与 `_append_record` 落盘逻辑，读取检查点与记录文件统一经 `open_history_file`（`O_NOFOLLOW` + `S_ISREG`）。Agy 从本机 transcript 分页并统一经 `parse_agy_session_id` 校验 UUID。两者的普通查询在返回前登记文件，所有只读查询均跳过登记和发布。
 
@@ -157,7 +159,7 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 
 **同一身份可以换卷。** `workspace/root` 和执行记录的 `root_identity` 保存写入时的路径、设备号和 inode。新进程按 `worker/id` 打开整份数据，不要求当前挂载与历史值相同。推理目录和仓库槽位的 `directory_identity` 仍区分已创建与未创建或已移除的目录。Worker 首次访问已登记的目录时在内存中记录当前设备号和 inode，随后拒绝在本次运行期间被替换的目录。旧版 JSON 导入仍需在原根目录执行。见[迁移示例](../feature-walkthroughs/recovery.md#同一-worker-id-迁移到新目录)。
 
-每个 Flow 可以独立读写和查询执行记录。[启动扫描](../../app/worker/state/execution.py)只加载 `archive_task IS NULL` 的记录；运行期按 Job 定位优先命中内存分配，重启恢复先核验已固定的根目录身份再回退为单条标量 SQL `flow_for_job`，接单槽位占用检查仅核对内存中含活跃任务的执行并在保持 v11 表结构的前提下通过 `has_unsettled_workspace` 先用标量条件排除终态行、再对极少数非终态候选行调用规范解码 `read_execution` 校验 `workspace` 与 `stopped` 证据，在不跨 `await` 缓存 `ExecutionRecord` 的前提下避免对已结算历史 Flow 做线性全量解码。收到停止确认后，Worker 保留工作区内容和本地证据。下一次初始化会核对代次并准备目录。SQLite 的单写者限制要求事务保持简短。[恢复](../../app/worker/state/execution.py) · [工作区复用](../../app/worker/workspace/workspaces.py) · [SQLite 事务](https://www.sqlite.org/transactional.html)
+每个 Flow 可以独立读写和查询执行记录。[启动扫描](../../app/worker/state/execution.py)只加载 `archive_task IS NULL` 的记录；运行期按 Job 定位优先命中内存分配，重启恢复先核验已固定的根目录身份再回退为单条标量 SQL `flow_for_job`，接单槽位占用检查仅核对内存中含活跃任务的执行并通过 `has_unsettled_workspace` 先用标量条件排除终态行、再对极少数非终态候选行调用规范解码 `read_execution` 校验 `workspace` 与 `stopped` 证据，在不跨 `await` 缓存 `ExecutionRecord` 的前提下避免对已结算历史 Flow 做线性全量解码。收到停止确认后，Worker 保留工作区内容和本地证据。下一次初始化会核对代次并准备目录。SQLite 的单写者限制要求事务保持简短。[恢复](../../app/worker/state/execution.py) · [工作区复用](../../app/worker/workspace/workspaces.py) · [SQLite 事务](https://www.sqlite.org/transactional.html)
 
 ## JSON 与 SQLite 初版的本地实测
 
@@ -185,7 +187,7 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 
 ## 迁移与验证
 
-新库直接建 v11。v3–v10 库首次打开时，在同一写事务内按原版本升级，最后更新 `user_version`。v10 已按字节索引历史，升级时不改历史和附件。迁移先检查旧归档退休标记，再清除墓碑和部分索引，重建执行表。保留 `archive_task` 和 `acknowledged_terminal`，归档行仍可按 Flow 读取，启动扫描跳过归档任务。
+新库直接建 v12。升级 v11 时，已确认的旧版终态转入 `acknowledged_terminal`，保留原始摘要。升级前须结清回执。各 Worker 首次打开数据库时在本机自动升级，旧 Attempt 的续聊绑定不会重建。见[升级步骤](../operations/upgrade.md#从-v72-迁移至-v73)。v3–v10 库首次打开时，在同一写事务内按原版本升级，最后更新 `user_version`。v10 已按字节索引历史，升级时不改历史和附件。迁移先检查旧归档退休标记，再清除墓碑和部分索引，重建执行表。保留 `archive_task` 和 `acknowledged_terminal`，归档行仍可按 Flow 读取，启动扫描跳过归档任务。
 
 [旧格式转换](../../app/worker/state/legacy.py)由数据库升级和离线导入共用。旧槽位的 `slot_id` 改为 `workspace`，嵌套绑定与槽位的仓库、目录编号和代次一致时才提取 `flow_id`。代次兼容旧清单中的整数字符串。升级提交前按启动时的规则检查清单，包括 Worker 身份、根目录记录和槽位约束。缺失必需记录、格式损坏或绑定冲突都会回滚整次升级。旧调用的 `fallback` 归入 `start`，移除 `after_push_expiry`。后续只向 `executions.invocations` 追加明细，保留已有的 `job/<id>/invocation/<n>` 键。回退 v10 前需恢复升级前的备份。
 

@@ -28,7 +28,7 @@ def test_journal_persists_terminal_result_until_ack(tmp_path: Path) -> None:
     terminal = execution_rpc.Succeeded(
         job_id=assignment.job_id,
         assignment_token=assignment.assignment_token,
-        result=execution_rpc.CodingResult(session_id="session-1", last_message="done", exit_code=0),
+        result=execution_rpc.CodingResult(last_message="done", exit_code=0),
     )
     journal.record_terminal(terminal)
 
@@ -179,7 +179,7 @@ async def test_owner_reuses_tool_future_and_matches_original_item(tmp_path: Path
 
     async def execute(*args: object, **kwargs: object) -> execution_rpc.ExecutionResult:
         await blocked.wait()
-        return execution_rpc.CodingResult(session_id="s", last_message="done", exit_code=0)
+        return execution_rpc.CodingResult(last_message="done", exit_code=0)
 
     executor.execute.side_effect = execute
     changed = asyncio.Event()
@@ -336,7 +336,7 @@ async def test_reject_recovery_without_active_run_does_not_fence_next_execution(
     state = ExecutionState(tmp_path, 7)
     executor = Mock()
     executor.execute = AsyncMock(
-        return_value=execution_rpc.CodingResult(session_id="s2", last_message="ok", exit_code=0),
+        return_value=execution_rpc.CodingResult(last_message="ok", exit_code=0),
     )
     owner = WorkerExecution(worker_id="worker", executor=executor, state=state)
     first = assignment_args(job_id=10, flow_id=7, assignment_token="tok-1")

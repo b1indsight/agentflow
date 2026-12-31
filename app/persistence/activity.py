@@ -158,7 +158,7 @@ class ActivityStore(Repository):
         self.history_root = history_root
 
     def archived_history(
-        self, flow_id: int, attempt_id: int, session_id: str, generation: int, previous: int = 0,
+        self, flow_id: int, attempt_id: int, previous: int = 0,
     ) -> ArchivedHistory:
         """Open a published snapshot. Readiness belongs to the publisher."""
         if self.history_root is None:
@@ -171,19 +171,16 @@ class ActivityStore(Repository):
             " count(DISTINCT coalesce(a.metadata->'_history'->>'public',a.version::text)) AS projections"
             " FROM console_activity a"
             " JOIN attempts t ON t.id=a.attempt_id AND t.flow_id=a.flow_id"
-            " AND t.codex_session_id=a.metadata->>'session_id'"
-            " AND t.session_generation::text=a.metadata->>'session_generation'"
             " JOIN console_sync s ON s.flow_id=a.flow_id AND s.source='worker'"
             " JOIN console_sync c ON c.flow_id=a.flow_id AND c.source=%s"
             " WHERE a.flow_id=%s AND a.attempt_id=%s AND a.source='worker'"
-            " AND a.metadata->>'session_id'=%s AND a.metadata->>'session_generation'=%s"
             " AND NOT s.pending AND s.status IN ('available','partial')"
             " AND c.status='available' AND c.last_success_at IS NOT NULL AND NOT c.worker_scan_clean"
             " GROUP BY a.key)"
             " SELECT first,latest,indexed,(first<=%s AND latest>%s AND projections>1) AS changed,"
             " metadata->>'record_id' AS record_id,metadata->'_history' AS ref"
             " FROM slots JOIN console_activity ON flow_id=%s AND version=latest ORDER BY first LIMIT %s",
-            (f"worker:{attempt_id}", flow_id, attempt_id, session_id, str(generation),
+            (f"worker:{attempt_id}", flow_id, attempt_id,
              previous, previous, flow_id, MAX_HISTORY_SLOTS + 1),
             model=HistorySlot,
         )
@@ -194,7 +191,7 @@ class ActivityStore(Repository):
         version = max(slot.latest for slot in slots)
         if version < previous or any(slot.changed for slot in slots):
             raise ConversationFailure("cursor_invalid")
-        return ArchivedHistory(self.history_root, flow_id, attempt_id, session_id, version, tuple(slots))
+        return ArchivedHistory(self.history_root, flow_id, attempt_id, version, tuple(slots))
 
     def append_worker(self, flow_id: int, item: Observation, writer: HistoryWriter, record: HistoryItem) -> bool:
         if item.source != "worker" or not item.attempt_id or item.key.startswith("flow:"):
@@ -294,8 +291,6 @@ class ActivityStore(Repository):
         # PostgreSQL TEXT/JSONB cannot store NUL. Keep its visible escape and disclose
         # the encoding; hash the original so a literal escape is a different version.
         content = item.model_dump(mode="json", exclude={"source"})
-        if record is not None and item.kind != "message":
-            content["history"] = record.model_dump(mode="json")
         alias = activity_alias(item.key) if item.source == "workflow_result" else None
         item = _escape_nul(item)
         stored_alias = alias.replace("\0", "\\u0000") if alias else None
@@ -324,7 +319,8 @@ class ActivityStore(Repository):
             if previous and previous["parent_key"] and item.parent_key is None:
                 item = item.model_copy(update={"parent_key": previous["parent_key"]})
                 content["parent_key"] = previous["parent_key"]
-            digest = _digest(content)
+            # The Attempt-local JSONL line stays stable across changes to transport IDs and display metadata.
+            digest = hashlib.sha256(HistoryWriter.encode(record)).hexdigest() if record is not None else _digest(content)
             # Worker slots, thread resolution and check enrichment have no remote revision clock.
             # Keep A→B→A transitions; repeated reads of the current A are still idempotent.
             if item.source == "worker" or item.kind in ("thread", "check"):

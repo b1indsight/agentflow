@@ -4,8 +4,8 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.domain.models import CodingExecutionContext
 from app.worker import permissions as access
+from app.worker.agent_models import CodingExecutionContext
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.cli_launcher import CliLauncherFactory

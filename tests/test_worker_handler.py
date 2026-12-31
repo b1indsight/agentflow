@@ -23,7 +23,6 @@ from tests import wire, worker_fixtures
 from tests.async_helpers import managed_tasks
 from tests.fakes import ScriptedSocket, Socket
 from tests.flow_fixtures import enqueue_job, sql_exec
-from tests.test_conversation_history import SESSION
 from tests.test_workflow_transactions import accepted_coding
 from tests.workspace_fixtures import register_worker, report_settled
 
@@ -268,7 +267,7 @@ async def test_overlapping_replacements_do_not_republish_old_route(store, server
             worker_fixtures.serve_socket(handler, first, worker_id="worker-1")
         ) as tasks:
             assert isinstance(await next_business(first), messages.Registered)
-            query = asyncio.create_task(broker.query("worker-1", HistoryQuery(session_id=SESSION)))
+            query = asyncio.create_task(broker.query("worker-1", HistoryQuery(attempt_id=1)))
             await next_business(first)
             tasks.spawn(worker_fixtures.serve_socket(handler, second, worker_id="worker-1"))
             await asyncio.wait_for(closing.wait(), 2)

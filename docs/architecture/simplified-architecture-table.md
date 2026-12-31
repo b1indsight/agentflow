@@ -61,7 +61,7 @@ flowchart TD
       └─ arguments
          ├─ flow_id，job_id=42，assignment_token=T       E = execution_call_id(42, T)
          ├─ workspace，generation               这次可以使用哪个目录及其代次
-         ├─ task                                任务正文、分支、要恢复的 session 等
+         ├─ task                                任务正文、分支、Attempt 和续接要求 等
          └─ secret，model，effort                本次的可选执行参数
    ```
 
@@ -180,7 +180,7 @@ Issue 锁覆盖查重、创建 Flow、选定 Attempt 和首次入队。[存储�
 | 职责 | 方法 | 使用时机 |
 |---|---|---|
 | 创建与定位轮次 | `create`、`get_attempt`、`get_current_attempt`、`list_attempts` | 已知 Attempt ID 时直接读取。持有 Flow 快照时按快照选中的 ID 读取，即使后来重新开工，也能定位原轮次。 |
-| 编码会话 | `session_worker`、`update_attempt` | 查找会话所在的 worker，或更新会话与修订进度。写入范围限于会话字段和更新时间。 |
+| 执行轮次 | `attempt_worker`、`update_attempt` | 查找执行该 Attempt 的 Worker，或更新本轮修订进度。 |
 | 准备与更新交付 | `bind_delivery`、`update_delivery` | 重新开工可以先绑定工作分支，编码准备再补基线分支。后续 PR 状态和提交 SHA 通过 `update_delivery` 保存。 |
 | 定位交付 | `get_delivery`、`get_delivery_by_pr` | 按 Flow ID 读取数据库当前选中的交付，或按仓库和 PR 号定位原轮次。已加载的轮次直接使用 `attempt.delivery`。 |
 

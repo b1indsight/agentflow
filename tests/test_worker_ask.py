@@ -9,7 +9,7 @@ import pytest
 from app.contracts.protocol.ask import WorkspaceAskInput, WorkspaceAskOutput
 from app.contracts.protocol.execution import PreparationInput, PreparationOutput
 from app.domain.ask import AskMessage, StandaloneAskInput
-from app.domain.models import CodingExecutionContext, CodingExecutionResult
+from app.worker.agent_models import CodingExecutionContext, CodingExecutionResult
 from app.worker.execution.ask import AskRunner
 from app.worker.execution.preparation import apply_preparation, preparation_request
 from app.worker.workspace.skill import SkillMetadata, WorkspaceSkills
@@ -48,7 +48,7 @@ async def test_workspace_ask_keeps_schema_outside_checkout_and_cleans_up(tmp_pat
         output = await call
         assert isinstance(output, WorkspaceAskOutput)
         assert output.parse_for(request) == {}
-        assert output.session_id == "workspace-session" and output.model == "actual"
+        assert "session_id" not in output.model_dump() and output.model == "actual"
     assert not agent.start.await_args.kwargs["output_schema"].parent.exists()
 
 
@@ -75,11 +75,11 @@ def test_existing_branch_preparation_only_selects_local_candidates():
 
     # A hallucinated name must not leave even the valid part of the selection linked.
     with pytest.raises(VcsVerificationError, match="invalid skill selection"):
-        apply_preparation(task, candidates, skills, {"skills": ["review", "unknown"]}, "session")
+        apply_preparation(task, candidates, skills, {"skills": ["review", "unknown"]})
     skills.link_selected.assert_not_called()
-    result = apply_preparation(task, candidates, skills, {"skills": ["review"]}, "session")
+    result = apply_preparation(task, candidates, skills, {"skills": ["review"]})
     skills.link_selected.assert_called_once_with(["review"])
-    assert result == PreparationOutput(session_id="session")
+    assert result == PreparationOutput()
 
 
 def test_preparation_request_includes_unavailable_branches_feedback_only_when_naming():

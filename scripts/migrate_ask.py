@@ -25,6 +25,7 @@ from app.domain.ask import AskFailure, AskInvocation, StandaloneAskInput, Standa
 from app.domain.models import Job
 from app.persistence.console_schema import CONSOLE_FACTS_VIEW
 from app.persistence.database import (
+    ALIASED_JOB_COLUMNS,
     FLOW_TABLES,
     Row,
     require_current_schema,
@@ -112,8 +113,8 @@ def migrate_jobs(c: Connection[Row], *, apply: bool) -> Row:
     jobs = receipts = plans = 0
     with c.cursor(name="ask_migration") as rows:
         rows.itersize = 64
-        rows.execute("""
-            SELECT j.*, r.digest AS plan_digest, r.plan
+        rows.execute(f"""
+            SELECT {ALIASED_JOB_COLUMNS}, r.digest AS plan_digest, r.plan
             FROM jobs j LEFT JOIN result_applications r ON r.job_id=j.id
             WHERE j.budget IS NOT NULL ORDER BY j.id
         """)

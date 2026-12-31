@@ -65,7 +65,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
     invalidateList: (id) => invalidations.push(id),
     onUsage: (snapshot) => {
       usage.push(snapshot.windows.get("codex:w")?.[0].used_percent);
-      totals.push(snapshot.sessions[7]?.tokens?.total_tokens);
+      totals.push(snapshot.attempts[7]?.tokens?.total_tokens);
     },
     refreshDetail: () => {
       void getFlow(open!, undefined, false);
@@ -97,7 +97,7 @@ test("Flow events revalidate only the open detail and ready restores snapshots",
     new MessageEvent("ready", {
       data: JSON.stringify({
         agent_usage: { "codex:w": [window] },
-        session_usage: {
+        attempt_usage: {
           7: { quota_key: "codex:w", tokens: { total_tokens: 10 } },
         },
       }),

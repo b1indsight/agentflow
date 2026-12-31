@@ -38,10 +38,16 @@ from app.domain.models import (
 from app.domain.prerequisites import UpstreamEvidence
 from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
-from app.persistence.database import Database, Repository, required
+from app.persistence.attempt_archives import AttemptArchiveStore
+from app.persistence.database import JOB_COLUMNS, Database, Repository, required
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
-from app.persistence.session_archives import SessionArchiveStore
 
+_DELIVERY_FIELDS = ",".join(
+    f"delivery_{name}" for name in FlowDelivery.model_fields if name not in ("flow_id", "attempt_id")
+)
+_DELIVERY_COLUMNS = f"id,flow_id,{_DELIVERY_FIELDS}"
+_ATTEMPT_COLUMNS = ",".join(name for name in Attempt.model_fields if name != "delivery") + "," + _DELIVERY_FIELDS
+_SELECTED_DELIVERY_COLUMNS = ",".join(f"a.{name}" for name in _DELIVERY_COLUMNS.split(","))
 _EXECUTION_FIELDS = "flow_id,worker_id,workspace,generation,bound_at,released_at"
 
 
@@ -79,7 +85,7 @@ _DELIVERY_ROW = kwargs_row(_delivery_row)
 
 
 class AttemptStore(Repository):
-    """Persist attempts, session progress, and delivery state."""
+    """Persist attempts, turn progress, and delivery state."""
 
     def create(
         self, flow_id: int, *, coding_agent: CodingBackend | None, created_at: datetime, coding_model: str | None = None,
@@ -88,12 +94,13 @@ class AttemptStore(Repository):
         if self._db._bound_connection is None:
             raise RuntimeError("Attempt creation requires a workflow transaction")
         return required(self._db.one(
-            "INSERT INTO attempts(flow_id,coding_agent,coding_model,created_at,updated_at) VALUES (%s,%s,%s,%s,%s) RETURNING *",
+            "INSERT INTO attempts(flow_id,coding_agent,coding_model,created_at,updated_at)"
+            f" VALUES (%s,%s,%s,%s,%s) RETURNING {_ATTEMPT_COLUMNS}",
             (flow_id, coding_agent, coding_model, created_at, created_at), row_factory=_ATTEMPT_ROW,
         ))
 
     def get_attempt(self, attempt_id: int) -> Attempt | None:
-        return self._db.one("SELECT * FROM attempts WHERE id=%s", (attempt_id,), row_factory=_ATTEMPT_ROW)
+        return self._db.one(f"SELECT {_ATTEMPT_COLUMNS} FROM attempts WHERE id=%s", (attempt_id,), row_factory=_ATTEMPT_ROW)
 
     def get_current_attempt(self, flow: Flow) -> Attempt:
         """Load the Attempt selected by this Flow snapshot, not a later replacement."""
@@ -101,11 +108,12 @@ class AttemptStore(Repository):
 
     def list_attempts(self, flow_id: int) -> list[Attempt]:
         return self._db.all(
-            "SELECT * FROM attempts WHERE flow_id=%s ORDER BY created_at,id", (flow_id,), row_factory=_ATTEMPT_ROW,
+            f"SELECT {_ATTEMPT_COLUMNS} FROM attempts WHERE flow_id=%s ORDER BY created_at,id",
+            (flow_id,), row_factory=_ATTEMPT_ROW,
         )
 
-    def session_worker(self, attempt_id: int) -> str | None:
-        """Resolve the session owner, falling back to the worker that initialized its workspace."""
+    def attempt_worker(self, attempt_id: int) -> str | None:
+        """Resolve the Attempt owner, falling back to the worker that initialized its workspace."""
         return self._db.scalar(
             "SELECT assigned_worker_id FROM jobs WHERE attempt_id=%s AND kind IN ('initial','coding','revision')"
             " AND assigned_worker_id IS NOT NULL ORDER BY (kind='initial'), id DESC LIMIT 1", (attempt_id,),
@@ -114,7 +122,7 @@ class AttemptStore(Repository):
     def initial_sha(self, attempt_id: int, execution: FlowExecution) -> str | None:
         """Only a verified initialization receipt can pin a fork's starting commit."""
         job = self._db.one(
-            "SELECT * FROM jobs WHERE attempt_id=%s AND kind='initial' AND state='done'"
+            f"SELECT {JOB_COLUMNS} FROM jobs WHERE attempt_id=%s AND kind='initial' AND state='done'"
             " AND assigned_worker_id=%s AND workspace=%s AND generation=%s ORDER BY id DESC LIMIT 1",
             (attempt_id, execution.worker_id, execution.workspace, execution.generation), model=Job,
         )
@@ -130,14 +138,14 @@ class AttemptStore(Repository):
         raise ValueError("invalid initialization receipt")
 
     def update_attempt(self, attempt: Attempt) -> None:
-        """Update session progress independently of any concurrent delivery changes."""
+        """Update turn progress independently of any concurrent delivery changes."""
         attempt.updated_at = self._db.now()
         self._db.exec(
-            "UPDATE attempts SET codex_session_id=%s, revision_cycles=%s,"
-            " awaiting_input=%s,session_generation=%s,last_revision_summary=%s,"
+            "UPDATE attempts SET revision_cycles=%s,"
+            " awaiting_input=%s,last_revision_summary=%s,"
             " updated_at=%s WHERE id=%s",
-            (attempt.codex_session_id, attempt.revision_cycles, attempt.awaiting_input,
-             attempt.session_generation, attempt.last_revision_summary, attempt.updated_at, attempt.id),
+            (attempt.revision_cycles, attempt.awaiting_input,
+             attempt.last_revision_summary, attempt.updated_at, attempt.id),
         )
 
     def bind_delivery(self, attempt_id: int, branch: str, *, base_branch: str | None = None) -> FlowDelivery:
@@ -148,10 +156,11 @@ class AttemptStore(Repository):
             " delivery_state=COALESCE(delivery_state,%s),delivery_version=COALESCE(delivery_version,0),"
             " delivery_created_at=COALESCE(delivery_created_at,%s),delivery_updated_at=%s"
             " WHERE id=%s AND (delivery_branch IS NULL OR"
-            " (delivery_branch=%s AND delivery_base_branch IS NULL AND %s::text IS NOT NULL)) RETURNING *",
+            " (delivery_branch=%s AND delivery_base_branch IS NULL AND %s::text IS NOT NULL))"
+            f" RETURNING {_DELIVERY_COLUMNS}",
             (branch, base_branch, DeliveryState.NONE, now, now, attempt_id, branch, base_branch),
             row_factory=_DELIVERY_ROW,
-        ) or required(self._db.one("SELECT * FROM attempts WHERE id=%s", (attempt_id,), row_factory=_DELIVERY_ROW))
+        ) or required(self._db.one(f"SELECT {_DELIVERY_COLUMNS} FROM attempts WHERE id=%s", (attempt_id,), row_factory=_DELIVERY_ROW))
         if delivery.branch != branch:
             raise ValueError(f"attempt {attempt_id} is already bound to branch {delivery.branch}")
         return delivery
@@ -159,14 +168,14 @@ class AttemptStore(Repository):
     def get_delivery(self, flow_id: int) -> FlowDelivery | None:
         """Read only the selected attempt's delivery, including while archived."""
         return self._db.one(
-            "SELECT * FROM attempts WHERE delivery_branch IS NOT NULL"
+            f"SELECT {_DELIVERY_COLUMNS} FROM attempts WHERE delivery_branch IS NOT NULL"
             " AND id=(SELECT current_attempt_id FROM flows WHERE id=%s)", (flow_id,),
             row_factory=_DELIVERY_ROW,
         )
 
     def selected_deliveries(self, ids: list[int]) -> dict[int, FlowDelivery]:
         rows = self._db.all(
-            "SELECT a.* FROM attempts a JOIN flows f ON f.current_attempt_id=a.id"
+            f"SELECT {_SELECTED_DELIVERY_COLUMNS} FROM attempts a JOIN flows f ON f.current_attempt_id=a.id"
             " WHERE f.id=ANY(%s) AND a.delivery_branch IS NOT NULL",
             (ids,), row_factory=_DELIVERY_ROW,
         )
@@ -175,7 +184,7 @@ class AttemptStore(Repository):
     def get_delivery_by_pr(self, repo: str, pr_number: int) -> FlowDelivery | None:
         """Find the original delivery even if the flow has since selected a new attempt."""
         rows = self._db.all(
-            "SELECT * FROM attempts WHERE delivery_pr_number=%s AND delivery_branch IS NOT NULL"
+            f"SELECT {_DELIVERY_COLUMNS} FROM attempts WHERE delivery_pr_number=%s AND delivery_branch IS NOT NULL"
             " AND flow_id IN (SELECT id FROM flows WHERE NOT history_only AND lower(repo)=lower(%s)) LIMIT 2",
             (pr_number, repo), row_factory=_DELIVERY_ROW,
         )
@@ -648,7 +657,7 @@ class FlowStore(Repository):
         self.transition(flow, FlowEvent.ATTEMPT_ARCHIVED, now=flow.archived_at)
         attempts = AttemptStore(self._db)
         attempt = attempts.get_current_attempt(flow)
-        SessionArchiveStore(self._db).enqueue(attempts.session_worker(attempt.id), flow.id, attempt.id, attempt.codex_session_id)
+        AttemptArchiveStore(self._db).enqueue(attempts.attempt_worker(attempt.id), flow.id, attempt.id)
         self.release_flow_execution(flow.id)
 
     def observe_archived_merge(

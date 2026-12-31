@@ -106,14 +106,13 @@ async def test_merged_initial_retry_keeps_execution_facts_without_reopening(
     if exit_code == 0:
         result = initial_result.model_copy(
             update={
-                "session_id": task.resume_session_id,
                 "baseline_sha": task.previous_head_sha,
                 "delivery_receipt": None,
             }
         )
     else:
         result = CodingResult(
-            session_id="retry-session", last_message="failed", exit_code=exit_code
+            last_message="failed", exit_code=exit_code
         )
     terminal = Succeeded(job_id=job.id, assignment_token="retry-token", result=result)
     digest = terminal_digest(terminal)
@@ -132,7 +131,6 @@ async def test_merged_initial_retry_keeps_execution_facts_without_reopening(
     report_settled(store, job.id, epoch="epoch-b")
     assert store.flows.get_flow_execution(flow.id).released_at is None
     assert JobSchedulingService(store.database).assign_job("worker-b", "late-coding", "epoch-b") is None
-    assert store.attempts.get_attempt(task.attempt_id).codex_session_id == "initial-session"
     accepted = store.jobs.get_job(job.id)
     assert accepted.result_digest == digest and accepted.result_applied_at is not None
     assert accepted.result_payload == ResultInbox(source="worker", terminal=terminal).model_dump(
@@ -561,7 +559,7 @@ async def test_codex_restart_before_ack_replays_without_opening_twice(
     monkeypatch.setenv("CASE", "success")
     turn = await server.start("task", tmp_path)
     assert turn.exit_code == 0 and turn.session_id
-    result = prepared.model_copy(update={"session_id": turn.session_id, "last_message": turn.last_message})
+    result = prepared.model_copy(update={"last_message": turn.last_message})
     state.complete(result)
     await apply_result(subject, job, result)
     assert len(github.opened) == 1

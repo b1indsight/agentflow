@@ -11,7 +11,10 @@ from typing import BinaryIO
 from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
-from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
+from app.contracts.conversation import (
+    ConversationFailure,
+    HistoryItem,
+)
 from app.contracts.files import FileFailure
 from app.worker.agents.history_file import (
     MAX_LINE,
@@ -23,6 +26,7 @@ from app.worker.agents.history_file import (
     masked_message,
     open_history_file,
 )
+from app.worker.native_history import HistoryPage, HistoryQuery
 from app.worker.workspace.credentials import credential_values, redact_agent_text
 
 # Other native steps can contain model context, summaries or internal instructions.
@@ -147,6 +151,7 @@ def _anchor(file: BinaryIO, offset: int, part: int) -> str:
 
 def _page(file: BinaryIO, query: HistoryQuery, *, compact: bool) -> HistoryPage:
     """Resume at a JSONL byte offset and, for a split planner step, its item index."""
+    assert query.session_id is not None
     offset, identity = query.position
     part = 0
     if identity is not None:
@@ -210,7 +215,7 @@ def agy_working_directory(session_id: str) -> Path:
 
 def read_agy_history(query: HistoryQuery) -> HistoryPage:
     """Read the requested agy UUID using the worker account's CLI data directory."""
-    native = parse_agy_session_id(query.session_id)
+    native = parse_agy_session_id(query.session_id or "")
     if native is None:
         return HistoryPage(session_id=query.session_id, status="unsupported")
     try:

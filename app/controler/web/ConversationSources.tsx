@@ -58,7 +58,7 @@ const limitationLabels: Record<string, string> = {
   worker_source_truncated: "部分执行会话内容已在来源端截断。",
 };
 const reasonLabels: Record<string, string> = {
-  no_session: "尚无执行会话",
+  no_attempt: "尚无执行记录",
   no_worker: "尚未绑定 Worker",
   no_installation: "尚未关联 GitHub App 安装",
   authentication: "认证失败",
@@ -75,16 +75,16 @@ const reasonLabels: Record<string, string> = {
   unsupported: "会话格式暂不支持",
 };
 
-function isEmptySession(source: SourceStatus) {
+function isEmptyAttempt(source: SourceStatus) {
   return (
     source.source === "worker" &&
     source.status === "unavailable" &&
-    (source.reason === "no_session" || source.reason === "no_worker")
+    (source.reason === "no_attempt" || source.reason === "no_worker")
   );
 }
 
 function needsAttention(source: SourceStatus) {
-  if (isEmptySession(source)) return false;
+  if (isEmptyAttempt(source)) return false;
   if (source.status === "unavailable") return true;
   return (
     source.status === "partial" &&
@@ -109,7 +109,7 @@ export function SourceList({ sources }: { sources: SourceStatus[] }) {
       </p>
       <ul className="source-list" aria-label="数据来源明细">
         {sources.map((source) => {
-          const empty = isEmptySession(source);
+          const empty = isEmptyAttempt(source);
           const queued =
             source.status === "pending" || source.status === "syncing";
           const historyOnly =
@@ -181,7 +181,7 @@ export function ConversationSources({
 }) {
   if (!sources.length) return null;
   const failures = sources.filter(needsAttention);
-  const emptySession = sources.find(isEmptySession);
+  const emptyAttempt = sources.find(isEmptyAttempt);
   const syncing = sources.some(
     (source) => source.status === "pending" || source.status === "syncing",
   );
@@ -212,11 +212,11 @@ export function ConversationSources({
           </button>
         </div>
       )}
-      {emptySession && (
+      {emptyAttempt && (
         <p className="conversation-source-empty" role="status">
-          {emptySession.reason === "no_session"
-            ? "尚无执行会话"
-            : "尚未绑定 Worker，暂不读取执行会话"}
+          {emptyAttempt.reason === "no_attempt"
+            ? "尚无执行记录"
+            : "尚未绑定 Worker，暂不读取执行记录"}
         </p>
       )}
       <details className="conversation-source-details">

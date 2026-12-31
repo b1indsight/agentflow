@@ -39,10 +39,9 @@ from tests.workspace_fixtures import register_worker
 
 
 def session_history(flow, status="available", *, second=False, reached_end=True):
-    return conversation.SessionHistory(
+    return conversation.AttemptHistory(
         attempt_id=flow.required_attempt_id,
-        session_id="12345678-1234-1234-1234-123456789" + ("def" if second else "abc"),
-        session_generation=0, status=status, starts_at_beginning=True, reached_end=reached_end,
+        status=status, starts_at_beginning=True, reached_end=reached_end,
     )
 
 
@@ -168,7 +167,7 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     )})
     conversations.read = AsyncMock(
         return_value=conversation.ConversationPage(
-            flow_id=issue_flow.id, items=[item, tool, result], sessions=[session_history(issue_flow)],
+            flow_id=issue_flow.id, items=[item, tool, result], attempts=[session_history(issue_flow)],
             next_cursor="eof-checkpoint"
         )
     )
@@ -186,7 +185,7 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     activity = ActivityStore(store.database, tmp_path)
     first = activity.page(issue_flow.id)
     message = next(i for i in first.items if i.source == "worker" and i.kind == "message")
-    assert message.key == f"worker:{attempt.id}:0:record-1"
+    assert message.key == f"worker:{attempt.id}:record-1"
     assert message.attempt_id == message.model_dump()["attempt_id"] == attempt.id
     assert activity.versions(issue_flow.id, message.key).items[0].attempt_id == attempt.id
     assert message.body == "worker display body\\u0000"
@@ -217,7 +216,7 @@ async def test_worker_is_actively_queried_and_eof_checkpoint_survives_refresh(
     records = path.read_bytes().splitlines()
     assert [conversation.HistoryItem.model_validate_json(row) for row in records] == [item, tool, result]
     assert activity.page(issue_flow.id).snapshot == first.snapshot
-    [answer] = [i for i in first.items if i.key == f"worker:{attempt.id}:0:record-3"]
+    [answer] = [i for i in first.items if i.key == f"worker:{attempt.id}:record-3"]
     assert (answer.source, answer.author) == ("worker", "assistant")
     assert answer.body == "Done\n\n待澄清：\n\n- First?\n- Second?"
 
@@ -334,7 +333,7 @@ def test_worker_freshness_and_current_error_are_separate_from_session_coverage(
     ]:
         claim = sync.claim()
         assert claim and claim.source == "worker" and claim.cursor == (None if more else "second")
-        assert sync.finish(claim, [], cursor=cursor, more=more, limitations=[], sessions=[page])
+        assert sync.finish(claim, [], cursor=cursor, more=more, limitations=[], attempts=[page])
         if more:
             now += timedelta(minutes=1)
     console = ConsoleStore(store._db)
@@ -351,9 +350,9 @@ def test_worker_freshness_and_current_error_are_separate_from_session_coverage(
     assert source.last_success_at == now
 
 
-@pytest.mark.parametrize("reason", ["no_worker", "no_session"])
+@pytest.mark.parametrize("reason", ["no_worker", "no_attempt"])
 async def test_worker_availability_recovers_without_a_permanent_coverage_gap(
-    store: Store, issue_flow, reason: Literal["no_worker", "no_session"]
+    store: Store, issue_flow, reason: Literal["no_worker", "no_attempt"]
 ) -> None:
     # Startup without an assignment/session is temporary, unlike truncated history.
     only_worker(store._db)
@@ -397,10 +396,10 @@ async def test_missing_session_recovers_only_after_that_session_is_reread(
     only_worker(store._db)
     sql_exec(store, "UPDATE console_sync SET dirty=FALSE")
     first = session_history(issue_flow, status, reached_end=status in ("not_found", "unsupported"))
-    tail = conversation.ConversationPage(flow_id=issue_flow.id, sessions=[session_history(reopened, second=True)], next_cursor="eof")
+    tail = conversation.ConversationPage(flow_id=issue_flow.id, attempts=[session_history(reopened, second=True)], next_cursor="eof")
 
     async def scan(session):
-        start = conversation.ConversationPage(flow_id=issue_flow.id, sessions=[session], has_more=True, next_cursor="second")
+        start = conversation.ConversationPage(flow_id=issue_flow.id, attempts=[session], has_more=True, next_cursor="second")
         await sync_worker_page(store, issue_flow, start, None)
         return await sync_worker_page(store, issue_flow, tail, "second")
 
@@ -431,11 +430,11 @@ async def test_session_gap_survives_clean_pages_until_complete_clean_rescan(stor
     console = ConsoleStore(store._db)
     unsupported = session_history(issue_flow, "unsupported", reached_end=False)
     clean = session_history(issue_flow, reached_end=False)
-    unsupported_start = conversation.ConversationPage(flow_id=issue_flow.id, sessions=[unsupported], next_cursor="middle", has_more=True)
-    clean_restart = unsupported_start.model_copy(update={"sessions": [clean]})
+    unsupported_start = conversation.ConversationPage(flow_id=issue_flow.id, attempts=[unsupported], next_cursor="middle", has_more=True)
+    clean_restart = unsupported_start.model_copy(update={"attempts": [clean]})
     clean_tail = conversation.ConversationPage(
         flow_id=issue_flow.id, next_cursor="eof",
-        sessions=[session_history(issue_flow).model_copy(update={"starts_at_beginning": False})],
+        attempts=[session_history(issue_flow).model_copy(update={"starts_at_beginning": False})],
     )
 
     async def read_page(page, *, expected_cursor):
@@ -470,7 +469,7 @@ async def test_session_gap_survives_clean_pages_until_complete_clean_rescan(stor
     assert source.status == "available" and source.reason is None
 
 
-@pytest.mark.parametrize("legacy", ["no_worker", "no_session", "not_found", "unsupported"])
+@pytest.mark.parametrize("legacy", ["no_worker", "no_attempt", "not_found", "unsupported"])
 async def test_legacy_availability_limitations_force_a_fresh_scan_and_clear(
     store: Store, issue_flow, legacy: str
 ) -> None:
@@ -479,7 +478,7 @@ async def test_legacy_availability_limitations_force_a_fresh_scan_and_clear(
         "UPDATE console_sync SET cursor='old-eof',limitations=%s WHERE source='worker'",
         (Jsonb([legacy]),),
     )
-    page = conversation.ConversationPage(flow_id=issue_flow.id, next_cursor="new-eof", sessions=[session_history(issue_flow)])
+    page = conversation.ConversationPage(flow_id=issue_flow.id, next_cursor="new-eof", attempts=[session_history(issue_flow)])
     source = await sync_worker_page(store, issue_flow, page, None)
     assert source.status == "available" and source.reason is None
     assert source.limitations == []
@@ -667,14 +666,14 @@ async def test_history_write_failure_preserves_checkpoint_and_replays_old_summar
     sql_exec(store, "UPDATE console_sync SET cursor='old-summary' WHERE source='worker'")
     session = session_history(issue_flow)
     page = conversation.ConversationPage(
-        flow_id=issue_flow.id, sessions=[session], next_cursor="end",
+        flow_id=issue_flow.id, attempts=[session], next_cursor="end",
         items=[conversation.HistoryItem(
             id="first", role="assistant", kind="message", content=conversation.ConversationContent(text="saved"),
         )],
     )
     conversations = Mock(spec=ConversationService)
     conversations.read = AsyncMock(return_value=page)
-    legacy = f"worker:{session.attempt_id}:0:{session.session_id}"
+    legacy = f"worker:{session.attempt_id}"
     sql_exec(store, "INSERT INTO console_sync(flow_id,source,pending,status) VALUES(%s,%s,FALSE,'available')",
              (issue_flow.id, legacy))
     root = tmp_path / "history"
@@ -742,11 +741,11 @@ async def test_worker_body_versions_use_immutable_jsonl_ranges(store, issue_flow
         claim = sync.store.claim()
         assert claim and claim.source == "worker"
         record = conversation.HistoryItem(
-            id=f"{session.session_id}:recorded:1", role="assistant", kind="message",
+            id="recorded:1", role="assistant", kind="message",
             content=conversation.ConversationContent(text=text),
         )
         conversations.read = AsyncMock(return_value=conversation.ConversationPage(
-            flow_id=flow_id, sessions=[session], items=[record], next_cursor="tail",
+            flow_id=flow_id, attempts=[session], items=[record], next_cursor="tail",
         ))
         await sync.handle(claim)
 
@@ -786,15 +785,15 @@ async def test_inline_worker_migration_preserves_snapshot_and_legacy_progress(st
         # Model an existing pre-index row, bypassing the new public write guard.
         reader._append(flow_id, activity_record(
             issue_flow, f"worker:{key}", "worker", "message", "assistant",
-            body=key, attempt_id=attempt_id, metadata={"record_id": key, "session_generation": 0, "session_id": "old"},
+            body=key, attempt_id=attempt_id, metadata={"record_id": key},
         ))
     reader._append(flow_id, activity_record(
         issue_flow, "worker:tool", "worker", "tool_result", "tool", body="preview", attempt_id=attempt_id,
-        metadata={"record_id": "old:tool", "session_generation": 0, "session_id": "old", "summary_truncated": True},
+        metadata={"record_id": f"{attempt_id}:tool", "summary_truncated": True},
     ))
     path = tmp_path / str(flow_id) / f"{attempt_id}.jsonl"
     sql_exec(store, "INSERT INTO console_sync(flow_id,source,pending,reason) VALUES(%s,%s,FALSE,'not_found')",
-             (flow_id, f"worker:{attempt_id}:0:old"))
+             (flow_id, f"worker:{attempt_id}"))
     before = reader.page(flow_id)
     assert all(not item.body and not item.body_length for item in before.items if item.source == "worker")
     first = next(item for item in before.items if item.key == "worker:first")
@@ -830,25 +829,24 @@ async def test_inline_worker_migration_preserves_snapshot_and_legacy_progress(st
 async def test_unified_archive_reads_latest_slots_without_worker(store, issue_flow, tmp_path, monkeypatch):
     from app.contracts.protocol.tools import FlowHistoryQuery, ForkFlow
     from app.controler.workers.flow.fork_history import select_history
-    from app.controler.workers.history import AttemptIdentity, HistorySource
+    from app.controler.workers.history import HistorySource
     from app.domain.models import FlowExecution
 
     flow_id = issue_flow.id
     session = session_history(issue_flow)
     attempt = store.attempts.get_current_attempt(issue_flow)
-    attempt.codex_session_id = session.session_id
     store.attempts.update_attempt(attempt)
     broker = AsyncMock()
     service = ConversationService(broker, database=store.database, history_root=tmp_path)
     source = HistorySource(
         1, FlowExecution(flow_id=flow_id, worker_id="offline", workspace="x", generation=1),
-        AttemptIdentity(attempt.id, session.session_id, 0),
+        attempt.id,
     )
     link = "/api/files/" + "a" * 32
 
     def record(index, text, kind="message", role="assistant"):
         return conversation.HistoryItem(
-            id=f"{session.session_id}:recorded:{index}", role=role, kind=kind,
+            id=f"recorded:{index}", role=role, kind=kind,
             call_id="private" if kind != "message" else None,
             content=conversation.ConversationContent(text=text),
         )
@@ -858,7 +856,7 @@ async def test_unified_archive_reads_latest_slots_without_worker(store, issue_fl
         sql_exec(store, "UPDATE console_sync SET next_at=now(),dirty=FALSE WHERE source='worker'")
         responses = Mock()
         responses.read = AsyncMock(return_value=conversation.ConversationPage(
-            flow_id=flow_id, sessions=[session], items=items, next_cursor="tail",
+            flow_id=flow_id, attempts=[session], items=items, next_cursor="tail",
         ))
         sync = ConsoleSynchronizer(Mock(), responses, database=store.database, history_root=tmp_path)
         claim = sync.store.claim()
@@ -872,7 +870,7 @@ async def test_unified_archive_reads_latest_slots_without_worker(store, issue_fl
     # One index query pins all pages even if a slot is revised between reads.
     database = Mock(wraps=store.database)
     reader = ActivityStore(database, tmp_path)
-    snapshot = reader.archived_history(flow_id, attempt.id, session.session_id, 0)
+    snapshot = reader.archived_history(flow_id, attempt.id)
     assert snapshot is not None
     page = snapshot.page(None, 2)
     assert page.has_more and page.items[0].content.text == "old"
@@ -886,7 +884,7 @@ async def test_unified_archive_reads_latest_slots_without_worker(store, issue_fl
     with monkeypatch.context() as patch:
         patch.setattr("app.persistence.activity.MAX_HISTORY_SLOTS", 4)
         with pytest.raises(conversation.ConversationFailure, match="history_limit"):
-            reader.archived_history(flow_id, attempt.id, session.session_id, 0)
+            reader.archived_history(flow_id, attempt.id)
     assert service.activity.page(flow_id).total == 5
 
     async def read(cursor=None):

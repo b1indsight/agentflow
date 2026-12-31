@@ -49,7 +49,7 @@ import { test, within } from "./locators";
 
 /** Adjacent call/result records share an ID even when a page starts mid-pair. */
 function toolFields(
-  session_id: string,
+  attempt_id: number,
   index: number,
   call_id = `call-${Math.floor(index / 2)}`,
 ) {
@@ -59,7 +59,7 @@ function toolFields(
     kind: result ? "tool_result" : "tool_call",
     author: result ? "tool" : "assistant",
     title: result ? "tool_result" : "exec",
-    metadata: { attempt_id: 1, session_id, session_generation: 0, call_id },
+    metadata: { attempt_id, call_id },
   };
 }
 
@@ -2969,8 +2969,8 @@ test("overview sources explain sync progress separately from historical gaps", a
   page,
   ui,
 }) => {
-  // A new sync retains its last result: pending + no_session must not claim
-  // there is still no session, and a history gap must not look like a read error.
+  // A new sync retains its last result: pending + no_attempt must not claim
+  // there is still no Attempt, and a history gap must not look like a read error.
   const sources: SourceStatus[] = [
     sourceStatus("github", "pending", "2026-10-20T06:42:31.689912Z", [
       "remote_deleted_or_pre_ingestion_versions_unrecoverable",
@@ -2986,7 +2986,7 @@ test("overview sources explain sync progress separately from historical gaps", a
       "reaction_removals_have_no_webhook_or_revision_clock",
     ]),
     sourceStatus("issue.timeline", "available", "2026-10-20T06:42:32.505066Z"),
-    sourceStatus("worker", "pending", null, [], "no_session"),
+    sourceStatus("worker", "pending", null, [], "no_attempt"),
   ];
   await mockJson(page, "**/api/flows/42", {
     ...flow,
@@ -3007,9 +3007,9 @@ test("overview sources explain sync progress separately from historical gaps", a
   );
   await expect(within(list).exactText("历史记录受限")).toHaveCount(2);
   await expect(list).toContainText("无法完整追踪表情回应的移除记录。");
-  await expect(list).toContainText("上次读取：尚无执行会话");
+  await expect(list).toContainText("上次读取：尚无执行记录");
   await expect(list).toContainText("上次成功同步：暂无记录");
-  await expect(list).not.toContainText("no_session");
+  await expect(list).not.toContainText("no_attempt");
   await expect(list).not.toContainText("unrecoverable");
   await expect(within(list).exactText("读取失败")).toHaveCount(0);
   for (const width of [1440, 390]) {
@@ -3024,7 +3024,7 @@ test("conversation sources keep routine diagnostics collapsed and surface action
   page,
   ui,
 }) => {
-  // Historical coverage limits and a not-yet-created worker session are normal
+  // Historical coverage limits and a not-yet-created Attempt are normal
   // on a new flow; an actual read failure must still be visible and retryable.
   const historyLimit = "pre_ingestion_edits_and_deleted_bodies_unrecoverable";
   const historyExplanation = "无法恢复首次采集前的正文编辑历史和已删除的正文。";
@@ -3083,16 +3083,16 @@ test("conversation sources keep routine diagnostics collapsed and surface action
   await page.setViewportSize({ width: 1440, height: 900 });
   sources = [
     sources[0],
-    { ...sources[1], status: "unavailable", reason: "no_session" },
+    { ...sources[1], status: "unavailable", reason: "no_attempt" },
   ];
   await refreshWorkspace(page);
-  await expect(status.getByRole("status")).toHaveText("尚无执行会话");
+  await expect(status.getByRole("status")).toHaveText("尚无执行记录");
   await expect(warning).toHaveCount(0);
   await shot(page, "sources-empty");
   sources = [sources[0], { ...sources[1], reason: "no_worker" }];
   await refreshWorkspace(page);
   await expect(status.getByRole("status")).toHaveText(
-    "尚未绑定 Worker，暂不读取执行会话",
+    "尚未绑定 Worker，暂不读取执行记录",
   );
   await expect(warning).toHaveCount(0);
 
@@ -3561,7 +3561,7 @@ test("conversation keeps loading when fast pages extend the same collapsed tool 
   const items: ActivityItem[] = Array.from({ length: 61 }, (_, index) => {
     const body = index === 60 ? "工具活动之后的正文" : `工具记录 ${index}`;
     return activityItem({
-      ...toolFields("fast-tools", index),
+      ...toolFields(1, index),
       key: `fast-tool-${index}`,
       title: "exec",
       body,
@@ -3696,7 +3696,7 @@ for (const scenario of [
           body,
           author: "assistant",
           ...(tools && {
-            ...toolFields("steady-tools", n),
+            ...toolFields(1, n),
             title: "exec",
             ...(message && { kind: "message", author: "assistant" }),
           }),
@@ -4816,8 +4816,6 @@ test("a Codex poll updates the original tool call in folded and expanded history
     title: author === "assistant" ? "exec" : "message",
     metadata: {
       attempt_id: 1,
-      session_id: "thread",
-      session_generation: 0,
       call_id,
     },
   }));
@@ -4853,7 +4851,7 @@ test("Codex command sessions render as historical snapshots", async ({
       ...activity,
       key: "session-" + index,
       source: "worker",
-      metadata: { attempt_id: 1, session_id: "thread", session_generation: 0 },
+      metadata: { attempt_id: 1 },
       kind: "message",
       title: "message",
       author: index === records.length - 1 ? "user" : "developer",
@@ -5077,11 +5075,9 @@ test("consecutive authors share identity while conversation bodies render safe M
   page,
   ui,
 }) => {
-  // Codex emits multiple developer instructions in one session; page boundaries must not repeat identity.
+  // Codex emits multiple developer instructions in one Attempt; page boundaries must not repeat identity.
   const context = {
     attempt_id: 1,
-    session_id: "session-a",
-    session_generation: 0,
   };
   const message = (key: string, author: string, body: string) =>
     workerMsg(key, body, { author, metadata: context });
@@ -5114,7 +5110,7 @@ test("consecutive authors share identity while conversation bodies render safe M
     message("instructions-c", "developer", "间隔其他作者后重新显示作者栏。"),
     {
       ...message("other-session", "developer", "不同会话不合并。"),
-      metadata: { ...context, session_id: "session-b" },
+      metadata: { ...context, attempt_id: 2 },
     },
     {
       ...message("unattributed", "developer", "缺少归属不合并。"),
@@ -5592,11 +5588,9 @@ test("assistant tools share one compact activity bar across pages without crossi
   const errors = collectPageErrors(page);
   const context = {
     attempt_id: 1,
-    session_id: "session-a",
-    session_generation: 0,
   };
   const session = { metadata: context };
-  const otherSession = { metadata: { ...context, session_id: "session-b" } };
+  const otherSession = { metadata: { ...context, attempt_id: 2 } };
   const items = [
     activityItem({
       key: "label",
@@ -5739,7 +5733,7 @@ for (const kind of ["tool", "operation"] as const) {
           body,
           occurred_at: atOffset(n * 1000),
           ...(kind === "tool"
-            ? toolFields("folded-history", n)
+            ? toolFields(1, n)
             : {
                 source: n % 2 ? "pr.timeline" : "issue.timeline",
                 kind: "event",
@@ -5797,7 +5791,7 @@ for (const change of [
         body_length: body.length,
         ...(tool
           ? toolFields(
-              session,
+              unrelated ? 2 : 1,
               member,
               `${session}-call-${Math.floor(member / 2)}`,
             )
@@ -5940,9 +5934,7 @@ for (const reading of [
         key: `reentry-${n}`,
         occurred_at: atOffset(n * 1000),
         body,
-        ...(tool
-          ? toolFields("tab-reentry", n)
-          : { author: n % 2 ? "reviewer" : "owner" }),
+        ...(tool ? toolFields(1, n) : { author: n % 2 ? "reviewer" : "owner" }),
       });
     });
     await mockActivityPages(page, records);
@@ -6093,7 +6085,7 @@ test("long tool activity remains bounded and readable across virtual windows", a
     rereads.push(`${start}:${url.searchParams.get("snapshot")}`);
     return generatedActivityPage(start, 321, (n) => {
       const body = n === 320 ? "本次执行全部完成" : `工具记录 ${n}`;
-      const tool = toolFields("long-tools", n);
+      const tool = toolFields(1, n);
       return activityItem({
         ...tool,
         key: `tool-run-${n}`,
@@ -6175,11 +6167,7 @@ for (const [expandedRows, width] of [
         key: `visibility-${n}`,
         body,
         ...(tool && {
-          ...toolFields(
-            "visibility",
-            n,
-            `visibility-call-${Math.floor(n / 2)}`,
-          ),
+          ...toolFields(1, n, `visibility-call-${Math.floor(n / 2)}`),
           title: "exec",
         }),
       });
@@ -8499,7 +8487,7 @@ test("the status line ends with 5h and weekly quota on desktop and mobile", asyn
       "6,737",
       "28,260,214",
     ]);
-    await shot(details, `session-tokens-${width}`);
+    await shot(details, `attempt-tokens-${width}`);
     await page.keyboard.press("Escape");
     await expect(details).toBeHidden();
   }
@@ -8530,7 +8518,7 @@ test("Agy shows session totals and the matching model quota after reconnect", as
         { window_minutes: 10080, used_percent: 55, resets_at: 2100000000 },
       ],
     },
-    session_usage: {
+    attempt_usage: {
       73: {
         quota_key: "agy-gemini:worker-1",
         tokens: {
@@ -8958,8 +8946,6 @@ for (const width of [1440, 390]) {
       attempt_id: flow.current_attempt_id,
       metadata: {
         attempt_id: flow.current_attempt_id,
-        session_id: "session",
-        session_generation: 0,
       },
     };
     const items = [
@@ -9046,7 +9032,7 @@ test("Codex task progress reads the pinned remainder and scrolls only its checkl
   const attempt_id = flow.current_attempt_id;
   const owner = {
     attempt_id,
-    metadata: { attempt_id, session_generation: 0, session_id: "a" },
+    metadata: { attempt_id },
   };
   const steps = Array.from({ length: 8 }, (_, i) => ({
     title: i === 0 ? "检查".repeat(1050) : "任务 " + i,

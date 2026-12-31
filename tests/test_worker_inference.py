@@ -25,11 +25,12 @@ from app.controler.workflow.ask import AskJobs, JobPending
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.preparation import ExecutionInputs
 from app.domain import ask
-from app.domain.models import CodingExecutionResult, FlowPriority, JobKind, JobState
+from app.domain.models import FlowPriority, JobKind, JobState
 from app.github import Batch, GitHubError, GitHubErrorKind
 from app.github import repositories as repo_api
 from app.persistence.console import ConsoleStore
 from app.persistence.database import required
+from app.worker.agent_models import CodingExecutionResult
 from app.worker.agents.bub import BubCodingAgent
 from app.worker.agents.codex import CodexAgent
 from app.worker.config import WorkerSettings

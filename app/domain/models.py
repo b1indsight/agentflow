@@ -5,19 +5,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
     JsonValue,
-    SecretStr,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -27,7 +23,6 @@ from pydantic_core import PydanticUseDefault
 from app.domain import utcnow
 from app.domain.ask import (
     ExecutionBudget,
-    FailureCode,
     InferenceCapability,
 )
 from app.domain.attempts import (  # noqa: F401 -- public model imports
@@ -41,8 +36,7 @@ from app.domain.attempts import (  # noqa: F401 -- public model imports
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.identity import IdentityRef
 from app.domain.jobs import CodingPurpose, JobKind, JobState
-from app.domain.steps import TaskSteps
-from app.github.apps import PushCapability
+from app.github.apps import PushCapability  # noqa: F401 -- public model import
 
 # --------------------------------------------------------------------------- 枚举
 
@@ -262,7 +256,6 @@ class Job(BaseModel):
     generation: int | None = None
     assignment_token: str | None = None
     started_at: datetime | None = None
-    observed_session_id: str | None = None
     dispatch_authorized_at: datetime | None = None
     lease_expires_at: datetime | None = None
     recovery_deadline: datetime | None = None
@@ -288,9 +281,9 @@ class Job(BaseModel):
     def _kind_fields(self) -> Job:
         if (self.flow_id is None) != (self.attempt_id is None):
             raise ValueError("Flow and Attempt provenance must be present together")
-        if self.kind is JobKind.SESSION_ARCHIVE:
+        if self.kind is JobKind.ATTEMPT_ARCHIVE:
             if self.target_worker_id is None or self.flow_id is not None or self.budget is not None:
-                raise ValueError("session archive jobs require a target worker and independent lifecycle")
+                raise ValueError("Attempt archive jobs require a target worker and independent lifecycle")
         elif self.budget is not None:
             if self.kind is not JobKind.ASK or not (self.payload or {}).get("ask") or self.target_worker_id is not None:
                 raise ValueError("a frozen inference call requires a standalone Ask payload")
@@ -331,7 +324,7 @@ class Job(BaseModel):
     @property
     def required_flow_id(self) -> int:
         """Workspace jobs and local merge notices belong to a Flow."""
-        if self.budget is not None or self.kind is JobKind.SESSION_ARCHIVE or self.flow_id is None:
+        if self.budget is not None or self.kind is JobKind.ATTEMPT_ARCHIVE or self.flow_id is None:
             raise ValueError(f"{self.kind.value} jobs have no coding Flow authority")
         return self.flow_id
 
@@ -411,47 +404,6 @@ class WorkerView(BaseModel):
     connection_epoch: str | None = None
     lease_expires_at: datetime | None = None
     last_disconnect_reason: str | None = None
-
-
-# ---------------------------------------------------------------- 非持久化 dataclass
-
-
-@dataclass
-class CodingExecutionResult:
-    """One CodingAgent execution, shared by coding and answer-only callers."""
-
-    session_id: str | None
-    last_message: str
-    exit_code: int
-    failure_detail: str | None = None
-    failure_kind: Literal["timeout"] | FailureCode | None = None
-    backend: str | None = None
-    model: str | None = None
-    retry_after_seconds: float | None = None
-
-
-class SessionBusy(RuntimeError):
-    """The original session is occupied. No prompt was submitted."""
-
-
-class SessionUnavailable(RuntimeError):
-    """Adapter proved resume was rejected before any model or tool execution."""
-
-
-@dataclass(frozen=True)
-class CodingExecutionContext:
-    """Ephemeral per-run capabilities; never persist or log this value."""
-
-    github: PushCapability | None = None
-    mcp_url: str | None = None
-    mcp_token: SecretStr | None = None
-    images: tuple[str, ...] = ()
-    skill_dirs: tuple[Path, ...] = ()
-    keep_session: bool = True
-    read_only: bool = False
-    on_session_started: Callable[[str], None] | None = None
-    history_owner: tuple[WorkspaceBinding, int] | None = None
-    task_steps: TaskSteps | None = None
 
 
 # ------------------------------------------------------------ 跨模型 JSON 契约（pydantic）

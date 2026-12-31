@@ -8,7 +8,6 @@ from pathlib import Path
 
 import pytest
 
-from app.contracts.conversation import HistoryQuery
 from app.contracts.protocol.execution import CodingResult, Succeeded
 from app.contracts.protocol.tools import FlowSearchPage, FlowSearchQuery, LiveQuery
 from app.domain.delivery_models import PreparedDelivery
@@ -16,6 +15,7 @@ from app.domain.models import JobState, ReviewItemKind, VcsKind, utcnow
 from app.domain.review_models import ReviewFeedback
 from app.worker.agents.agy import AgyAgent
 from app.worker.execution.executor import ExecutionContext, WorkerExecutor
+from app.worker.native_history import HistoryQuery
 from app.worker.workspace.vcs import VcsOutcome
 from tests.test_worker_executor import assignment_secret
 from tests.test_worker_executor import (
@@ -67,7 +67,9 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
         first = await executor.execute(task, assignment_secret(), context=ExecutionContext(journal), tool_caller=delivery)
     assert isinstance(first, CodingResult)
     assert first.exit_code == 0, (first.failure_stage, first.failure_detail)
-    assert first.session_id and first.session_id.startswith("agy-")
+    from app.worker.state.sessions import attempt_session
+    sid = attempt_session(journal.worker_root, task.attempt_id)
+    assert sid and sid.startswith("agy-")
     assert journal.coding_vcs(task.attempt_id) == VcsKind.GIT
     assert first.branch == task.branch
     assert first.delivery_receipt is not None
@@ -85,7 +87,6 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
                               path="counter.py", updated_at=utcnow(),
                               body="Support increment(value, amount=1). Run a check for increment(4, 3) == 7.")
     revision = task.model_copy(update={"pr_number": 1, "previous_head_sha": first.commit_sha,
-                                      "resume_session_id": first.session_id,
                                       "task_content": f"Apply feedback {feedback.model_dump_json()}"})
     journal.record_received(assignment.model_copy(update={
         "job_id": assignment.job_id + 1, "assignment_token": "revision", "task": revision,
@@ -95,7 +96,7 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
         second = await executor.execute(revision, assignment_secret(), context=ExecutionContext(journal), tool_caller=delivery)
     assert isinstance(second, CodingResult)
     assert second.exit_code == 0, (second.failure_stage, second.failure_detail)
-    assert second.session_id == first.session_id
+    assert attempt_session(journal.worker_root, task.attempt_id) == sid
     assert second.baseline_sha == first.commit_sha and second.commit_sha != first.commit_sha
     assert second.commit_sha == second.remote_sha
     assert await _run(remote, "git", "rev-parse", branch_ref) == second.commit_sha
@@ -111,7 +112,7 @@ async def test_agy_delivers_and_revises_with_real_cli(tmp_path: Path, initial_wo
     items = []
     while True:
         history = await asyncio.to_thread(agent.read_history, HistoryQuery(
-            session_id=first.session_id, limit=8, cursor=cursor,
+            session_id=sid, limit=8, cursor=cursor,
         ))
         assert history.status == "available"
         items.extend(history.items)

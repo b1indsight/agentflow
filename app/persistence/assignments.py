@@ -8,7 +8,6 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
-from loguru import logger
 from psycopg.rows import class_row
 from psycopg.types.json import Jsonb
 
@@ -53,6 +52,8 @@ from app.domain.scheduling.resources import (
     SchedulingDemand,
 )
 from app.persistence.database import (
+    ALIASED_JOB_COLUMNS,
+    JOB_COLUMNS,
     LIVE_FLOW_SQL,
     Database,
     Repository,
@@ -300,7 +301,7 @@ class AssignmentStore(Repository):
             " WHERE flow_id=%s AND attempt_id=%s AND kind='initial' AND state='queued'"
             " AND payload->'placement'->'demand' IS NOT NULL AND attempt=0"
             " AND NOT EXISTS (SELECT FROM flow_executions b WHERE b.flow_id=jobs.flow_id"
-            " AND b.released_at IS NULL) RETURNING *",
+            f" AND b.released_at IS NULL) RETURNING {JOB_COLUMNS}",
             (self._db.now(), flow.id, flow.required_attempt_id), model=Job,
         )
 
@@ -345,7 +346,7 @@ class AssignmentStore(Repository):
 
     def pending_assessments(self) -> list[PendingAssessment]:
         rows = self._db.all(f"""
-            SELECT j.*,f.priority,b.flow_id IS NOT NULL AS previously_bound,
+            SELECT {ALIASED_JOB_COLUMNS},f.priority,b.flow_id IS NOT NULL AS previously_bound,
                    CASE WHEN j.payload->'placement' IS NULL THEN f.task_content END AS task_content,
                    {_RESOURCE_REPORTS} AS resource_reports
             FROM jobs j JOIN flows f ON f.id=j.flow_id JOIN attempts a ON a.id=j.attempt_id
@@ -541,10 +542,10 @@ class AssignmentStore(Repository):
         assigned = self._db.one(
             "UPDATE jobs SET state='running',assigned_worker_id=%s,assignment_token=%s,"
             " workspace=%s,generation=%s,"
-            " started_at=NULL,observed_session_id=NULL,dispatch_authorized_at=NULL,last_error=NULL,attempt=attempt+1,"
+            " started_at=NULL,dispatch_authorized_at=NULL,last_error=NULL,attempt=attempt+1,"
             " heartbeat_at=%s,lease_expires_at=%s,recovery_deadline=NULL,result_payload=NULL,"
             " result_digest=NULL,result_received_at=NULL,result_applied_at=NULL,updated_at=%s,budget=%s"
-            " WHERE id=%s AND state='queued' RETURNING *",
+            f" WHERE id=%s AND state='queued' RETURNING {JOB_COLUMNS}",
             (worker_id, token, workspace, generation, now,
              now + self._db.lease_duration, now,
              Jsonb(budget.model_dump(mode="json")) if budget else None, job.id),
@@ -621,38 +622,10 @@ class AssignmentStore(Repository):
             return tx.one(
                 "UPDATE jobs SET dispatch_authorized_at=COALESCE(dispatch_authorized_at,%s),"
                 " lease_expires_at=%s, budget=%s, updated_at=%s"
-                " WHERE id=%s RETURNING *",
+                f" WHERE id=%s RETURNING {JOB_COLUMNS}",
                 (now, lease, Jsonb(call.model_dump(mode="json")) if call else None,
                  now, job_id), model=Job,
             )
-
-    def observe_session(self, job_id: int, worker_id: str, token: str, epoch: str, session_id: str) -> None:
-        """Keep a read hint only. Never start, renew or resume an assignment here."""
-        with self._locked_workspace_job(job_id) as locked:
-            if locked is None:
-                return
-            tx, _, flow = locked
-            job = tx.one(
-                f"SELECT * FROM jobs WHERE {ACTIVE_ASSIGNMENT_SQL} AND {_ASSIGNMENT_FLOW}"
-                " AND kind='coding' AND started_at IS NOT NULL AND result_received_at IS NULL"
-                " AND lease_expires_at>%s AND recovery_deadline IS NULL FOR UPDATE",
-                (job_id, worker_id, token, epoch, tx.now()), model=Job,
-            )
-            if job is None or job.attempt_id is None or StopStore(tx).has_pending(job.required_flow_id):
-                return
-            binding = FlowStore(tx).get_flow_execution(job.required_flow_id)
-            if (flow is None or flow.archive_reason or not flow.accepts(JobKind.CODING)
-                    or binding is None or binding.released_at is not None or binding.worker_id != worker_id
-                    or (binding.workspace, binding.generation) != (job.workspace, job.generation)):
-                return
-            attempt = AttemptStore(tx).get_current_attempt(flow)
-            if attempt.coding_agent != "codex":
-                return
-            if any(sid and sid != session_id for sid in (attempt.codex_session_id, job.observed_session_id)):
-                logger.warning("Ignoring conflicting session observation for job {}", job_id)
-                return
-            if job.observed_session_id is None:
-                tx.exec("UPDATE jobs SET observed_session_id=%s WHERE id=%s", (session_id, job_id))
 
     def start_assignment(
         self, job_id: int, attempt_id: int | None, worker_id: str, token: str, connection_epoch: str = "",
@@ -786,7 +759,7 @@ class AssignmentStore(Repository):
         with self._db.transaction() as tx:
             tx.lock_worker(worker_id)
             row = tx.one(
-                "SELECT * FROM jobs WHERE id=%s AND assigned_worker_id=%s AND assignment_token=%s"
+                f"SELECT {JOB_COLUMNS} FROM jobs WHERE id=%s AND assigned_worker_id=%s AND assignment_token=%s"
                 " AND EXISTS (SELECT 1 FROM workers WHERE worker_id=%s"
                 " AND repository IS NULL AND connection_epoch=%s) FOR UPDATE",
                 (job_id, worker_id, token, worker_id, connection_epoch), model=Job,
@@ -1010,7 +983,7 @@ class AssignmentStore(Repository):
             # facts and updates in this transaction, and lock selected jobs before
             # deciding so a received result cannot be overwritten by a stale read.
             candidates = tx.all(
-                "SELECT jobs.*, EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=jobs.flow_id"
+                f"SELECT {JOB_COLUMNS}, EXISTS (SELECT 1 FROM execution_stops s WHERE s.flow_id=jobs.flow_id"
                 " AND s.state!='confirmed') AS has_pending_stop FROM jobs"
                 f" WHERE {WRITABLE_JOB_SQL} AND kind IN {WORKSPACE_KINDS_SQL}"
                 " AND ((budget IS NOT NULL AND state IN ('queued','running'))"

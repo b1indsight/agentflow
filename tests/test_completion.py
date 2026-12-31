@@ -60,7 +60,7 @@ class TestCompletion:
     async def finish(self, job, summary, notify=None):
         task = self.subject.load_coding_task(job)
         output = revision_output(summary=summary, finish={"message": "Review report", "notify": notify})
-        result = verified_result(task, output=output, session_id=f"session-{job.flow_id}", input_request="Review report")
+        result = verified_result(task, output=output, input_request="Review report")
         assert await apply_result(self.subject, job, result) is JobState.DONE
         report_settled(self.store, job.id, epoch="epoch")
         NotificationConsumer(self.store.database, lambda: None).sweep()
@@ -83,7 +83,7 @@ class TestCompletion:
             addressed=[{"item_id": 1, "version": 1, "comment_id": 1, "note": "Done"}],
         )
         result = verified_result(self.subject.load_coding_task(job), output=output,
-                                 session_id=f"session-{job.flow_id}", input_request="Review report")
+                                 input_request="Review report")
         assert await apply_result(self.subject, job, result) is JobState.FAILED
         report_settled(store, job.id, epoch="epoch")
         assert service.retry(store.flows.get_flow(self.child_id))

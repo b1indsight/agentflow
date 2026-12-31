@@ -17,4 +17,4 @@ class WorkspaceAskInput(AskInput):
 
 
 class WorkspaceAskOutput(AskOutput):
-    session_id: str | None = None
+    pass

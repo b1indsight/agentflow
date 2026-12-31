@@ -12,14 +12,14 @@ from typing import ClassVar, Literal, Protocol
 from pydantic import JsonValue
 
 from app.contracts.catalog import CatalogModel
-from app.contracts.conversation import HistoryPage, HistoryQuery
 from app.contracts.files import FileFailure
 from app.contracts.input_images import decode_image, image_ref
 from app.contracts.protocol.execution import AgentUsage
 from app.domain.ask import AskMessage
 from app.domain.json import strict_json
-from app.domain.models import CodingExecutionContext, CodingExecutionResult
+from app.worker.agent_models import CodingExecutionContext, CodingExecutionResult
 from app.worker.agents.cli_launcher import CliLauncher, CliLauncherFactory, ExecutionAccess
+from app.worker.native_history import HistoryPage, HistoryQuery
 from app.worker.permissions import PermissionProfile
 from app.worker.transfer import WorkerFileService, read_local_file
 from app.worker.workspace.credentials import (

@@ -27,7 +27,6 @@ from app.contracts.protocol.execution import (
     ExecuteResult,
     RecoveryRejected,
     RecoveryRejectedArguments,
-    SessionStarted,
     Started,
     StopExecution,
     StopResult,
@@ -49,12 +48,13 @@ from app.contracts.protocol.workspace import RenewPushCredential, SyncSkills
 from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
 from app.controler.workers.assignment_dispatch import AssignmentDispatch
+from app.controler.workers.attempt_archives import AttemptArchives
 from app.controler.workers.completion import PreparedResult, PreparedStop, WorkerCompletion
 from app.controler.workers.dispatch_queue import (
+    AttemptArchiveCall,
     DispatchQueue,
     Execution,
     Resource,
-    SessionArchiveCall,
 )
 from app.controler.workers.provisioning import WorkspaceProvisioning
 from app.controler.workers.recovery import (
@@ -65,15 +65,14 @@ from app.controler.workers.recovery import (
 )
 from app.controler.workers.registration import WorkerRegistration
 from app.controler.workers.replies import CriticalReplies
-from app.controler.workers.session_archives import SessionArchives
 from app.controler.workflow.coordinator import JobCoordinator
 from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
 from app.controler.workflow.results import ResultApplication
 from app.domain.models import Job, JobState
 from app.persistence.assignments import AssignmentStore
+from app.persistence.attempt_archives import AttemptArchiveStore
 from app.persistence.database import Database
 from app.persistence.jobs import JobStore
-from app.persistence.session_archives import SessionArchiveStore
 from app.persistence.stops import StopIntent, StopStore
 from app.persistence.workers import WorkerStore
 from app.telemetry.metrics import Metrics
@@ -147,14 +146,13 @@ class ServerCallbacks:
 
     def bind(self, routes: Dispatcher[WorkerMessageUnion]) -> None:
         self.routes = routes
-        routes.register("server.session_started", SessionStarted, self.on_session_started)
         routes.register("server.execution_started", Started, self.on_started)
         routes.before_wait(self._claim_jobs)
         self.provisioning = WorkspaceProvisioning(
             self.worker_id, self.epoch, self.assignments, routes, self._send, self.session.wake, self.heartbeat_timeout,
         )
-        self.session_archives = SessionArchives(
-            SessionArchiveStore(self.database), self.worker_id, self.epoch, self.dispatch, routes,
+        self.attempt_archives = AttemptArchives(
+            AttemptArchiveStore(self.database), self.worker_id, self.epoch, self.dispatch, routes,
             lambda: self.registered and self.register.execute, self._send,
         )
         routes.register("server.accept_result", AcceptResultRequest, self.on_accept_result)
@@ -314,8 +312,8 @@ class ServerCallbacks:
             await self.provisioning.poll()
         now = asyncio.get_running_loop().time()
         until = now + self.poll_interval
-        if self.session_archives.reply_deadline is not None:
-            until = min(until, self.session_archives.reply_deadline)
+        if self.attempt_archives.reply_deadline is not None:
+            until = min(until, self.attempt_archives.reply_deadline)
         active = any(e.inputs is None for e in self.dispatch.executions(workspace_only=False))
         self.session.set_receive_timeout(self.heartbeat_timeout if active else None)
         return until
@@ -324,8 +322,8 @@ class ServerCallbacks:
         for _, head in self.dispatch.heads(fair=True):
             if isinstance(head, SyncSkills):
                 continue
-            if isinstance(head, SessionArchiveCall):
-                if await self.session_archives.dispatch(head):
+            if isinstance(head, AttemptArchiveCall):
+                if await self.attempt_archives.dispatch(head):
                     return True
                 continue
             if not head.ready:
@@ -365,7 +363,7 @@ class ServerCallbacks:
     def should_refresh_deadline(self, message: WorkerMessageUnion) -> bool:
         """Decide liveness for an authorized, current message before handling its payload."""
         return message.control is not None or any(
-            (item.execution() is not None and not isinstance(item, (RenewPushCredential, SessionStarted)))
+            (item.execution() is not None and not isinstance(item, RenewPushCredential))
             or (isinstance(item, ExecuteResult) and not item.requires_ack
                 and self.completion.result_owner(item) is not None)
             for item in message.payload
@@ -441,15 +439,6 @@ class ServerCallbacks:
         pending.extend(intents.values())  # Durable stops can precede recovery of their claims.
         for request in pending:
             await self._begin_stop(request)
-
-    async def on_session_started(self, item: SessionStarted, message: WorkerMessageUnion) -> None:
-        args = item.arguments
-        if self.registered:
-            self.recovery.synchronize(args.job_id, args.assignment_token)
-        if self.matches_current(args.job_id, args.assignment_token) and not self.is_stopping(args.job_id):
-            self.assignments.observe_session(
-                args.job_id, self.worker_id, args.assignment_token, self.epoch, args.session_id,
-            )
 
     async def on_started(self, item: Started, message: WorkerMessageUnion) -> None:
         self.assignment_dispatch.started(item.arguments.job_id, item.arguments.assignment_token)

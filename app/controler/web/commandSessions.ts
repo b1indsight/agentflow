@@ -93,23 +93,15 @@ export function commandEvent(entry: ActivityItem): CommandEvent | undefined {
   }
 }
 
-/** Match only within one worker session generation. A poll updates the original call. */
+/** Match only within one Attempt. A poll updates the original call. */
 export function commandTracker() {
   const sessions = new Map<string, Map<string, CommandStatus>>();
   function scope(entry: ActivityIdentity) {
-    const { attempt_id, session_id, session_generation } = entry.metadata;
-    if (
-      typeof attempt_id !== "number" ||
-      typeof session_id !== "string" ||
-      !session_id ||
-      typeof session_generation !== "number"
-    )
-      return;
+    const { attempt_id } = entry.metadata;
+    if (typeof attempt_id !== "number") return;
     return JSON.stringify([
       entry.attempt_id,
       attempt_id,
-      session_id,
-      session_generation,
       entry.prior,
       entry.parent_key,
     ]);

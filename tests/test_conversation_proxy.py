@@ -101,7 +101,7 @@ async def answer(socket, page=None, error=None):
     response = ConversationResult(
         **result_header(request.message_id),
         method="worker.history",
-        page=page if page is not None or error is not None else conversation.HistoryPage(session_id=SESSION),
+        page=page if page is not None or error is not None else conversation.HistoryPage(attempt_id=1),
         error=error,
     )
     await socket.incoming.put(worker_message(response, epoch=message.connection_epoch).model_dump_json())
@@ -125,7 +125,7 @@ async def test_disconnect_timeout_and_cancellation_cleanup(
         await socket.write_started.wait()
     if failure == "timeout":
         broker.timeout = 0.02
-    query = asyncio.create_task(broker.query("worker", conversation.HistoryQuery(session_id=SESSION)))
+    query = asyncio.create_task(broker.query("worker", conversation.HistoryQuery(attempt_id=1)))
     if phase == "reply":
         await socket.sent.get()
     elif phase == "write":
@@ -155,9 +155,9 @@ async def test_disconnect_timeout_and_cancellation_cleanup(
         assert registration.session.closed
         _, socket = await history_connection(peers, epoch="new")
     broker.timeout = 1
-    again = asyncio.create_task(broker.query("worker", conversation.HistoryQuery(session_id=SESSION)))
+    again = asyncio.create_task(broker.query("worker", conversation.HistoryQuery(attempt_id=1)))
     await answer(socket)
-    assert (await again).session_id == SESSION
+    assert (await again).attempt_id == 1
 
 
 @pytest.mark.parametrize("write_complete", [False, True])
@@ -168,7 +168,7 @@ async def test_reply_then_eof_requires_a_completed_write(history_connection, wri
         response = ConversationResult(
             **result_header(request.message_id),
             method="worker.history",
-            page=conversation.HistoryPage(session_id=SESSION),
+            page=conversation.HistoryPage(attempt_id=1),
         )
         sock.incoming.put_nowait(worker_message(response, epoch="epoch").model_dump_json())
         sock.incoming.put_nowait(ConnectionError("EOF"))
@@ -181,11 +181,11 @@ async def test_reply_then_eof_requires_a_completed_write(history_connection, wri
     await history_connection(peers, socket=Socket(on_send=on_send))
     if write_complete:
         assert (
-            await asyncio.wait_for(broker.query("worker", conversation.HistoryQuery(session_id=SESSION)), 1)
-        ).session_id == SESSION
+            await asyncio.wait_for(broker.query("worker", conversation.HistoryQuery(attempt_id=1)), 1)
+        ).attempt_id == 1
     else:
         with pytest.raises(conversation.ConversationFailure, match="worker_unavailable"):
-            await asyncio.wait_for(broker.query("worker", conversation.HistoryQuery(session_id=SESSION)), 1)
+            await asyncio.wait_for(broker.query("worker", conversation.HistoryQuery(attempt_id=1)), 1)
     assert not broker._inflight
 
 
@@ -199,7 +199,7 @@ async def test_explicit_close_fails_waiter_while_serial_driver_is_busy(history_c
     peers = Gateway()
     broker = ConversationBroker(peers)
     registration, socket = await history_connection(peers, before_message=block)
-    query = asyncio.create_task(broker.query("worker", conversation.HistoryQuery(session_id=SESSION)))
+    query = asyncio.create_task(broker.query("worker", conversation.HistoryQuery(attempt_id=1)))
     try:
         await answer(socket)
         await entered.wait()
@@ -217,25 +217,25 @@ async def test_replacement_connection_and_busy_limit(history_connection) -> None
     peers = Gateway[messages.WorkerMessageUnion, messages.ServerMessageUnion]()
     broker = ConversationBroker(peers)
     old, old_socket = await history_connection(peers, epoch="old")
-    first = asyncio.create_task(broker.query("worker", conversation.HistoryQuery(session_id=SESSION)))
+    first = asyncio.create_task(broker.query("worker", conversation.HistoryQuery(attempt_id=1)))
     await old_socket.sent.get()
     new, socket = await history_connection(peers, epoch="new")
     with pytest.raises(conversation.ConversationFailure, match="worker_unavailable"):
         await first
     queries = [
-        asyncio.create_task(broker.query("worker", conversation.HistoryQuery(session_id=SESSION)))
+        asyncio.create_task(broker.query("worker", conversation.HistoryQuery(attempt_id=1)))
         for _ in range(4)
     ]
     try:
         # Let the requests occupy their four slots without replying yet.
         await asyncio.sleep(0)
         with pytest.raises(conversation.ConversationFailure, match="query_busy"):
-            await broker.query("worker", conversation.HistoryQuery(session_id=SESSION))
+            await broker.query("worker", conversation.HistoryQuery(attempt_id=1))
         await peers.unregister(old)
         assert peers.get("worker") is new
         for _ in queries:
             await answer(socket)
-        assert all(page.session_id == SESSION for page in await asyncio.gather(*queries))
+        assert all(page.attempt_id == 1 for page in await asyncio.gather(*queries))
     finally:
         for query in queries:
             query.cancel()
@@ -247,22 +247,22 @@ async def test_global_admission_spans_sessions_and_is_reusable(history_connectio
     broker = ConversationBroker(peers)
     sockets = [(await history_connection(peers, worker=str(i)))[1] for i in range(17)]
     queries = [
-        asyncio.create_task(broker.query(str(i), conversation.HistoryQuery(session_id=SESSION)))
+        asyncio.create_task(broker.query(str(i), conversation.HistoryQuery(attempt_id=1)))
         for i in range(16)
         for _ in range(4)
     ]
     try:
         await asyncio.sleep(0)
         with pytest.raises(conversation.ConversationFailure, match="query_busy"):
-            await broker.query("16", conversation.HistoryQuery(session_id=SESSION))
+            await broker.query("16", conversation.HistoryQuery(attempt_id=1))
         assert sockets[16].sent.empty()
         for socket in sockets[:16]:
             for _ in range(4):
                 await answer(socket)
         await asyncio.gather(*queries)
-        last = asyncio.create_task(broker.query("16", conversation.HistoryQuery(session_id=SESSION)))
+        last = asyncio.create_task(broker.query("16", conversation.HistoryQuery(attempt_id=1)))
         await answer(sockets[16])
-        assert (await last).session_id == SESSION
+        assert (await last).attempt_id == 1
         assert not broker._inflight
     finally:
         for query in queries:
@@ -280,16 +280,16 @@ async def test_worker_pages_are_validated_after_correlation(history_connection, 
     _, socket = await history_connection(peers)
     query = asyncio.create_task(
         broker.query(
-            "worker", conversation.HistoryQuery(session_id=SESSION, limit=100 if defect == "bytes" else 1)
+            "worker", conversation.HistoryQuery(attempt_id=1, limit=100 if defect == "bytes" else 1)
         )
     )
-    page = conversation.HistoryPage(session_id=SESSION)
+    page = conversation.HistoryPage(attempt_id=1)
     if defect == "session":
-        page.session_id = "019eac3b-a60c-7a93-a442-3718f660fc8d"
+        page.attempt_id = 2
     elif defect in ("limit", "bytes", "item_id"):
         page.items = [
             conversation.HistoryItem(
-                id=f"{SESSION}:0" if defect != "item_id" else "other:0",
+                id="1:0" if defect != "item_id" else "2:0",
                 role="assistant",
                 kind="message",
                 content=conversation.ConversationContent(text="x" * 8192 if defect == "bytes" else "hi"),
@@ -330,17 +330,14 @@ async def test_service_resolves_existing_database_metadata_and_released_binding(
     register_worker(store, "worker-1", repo=flow.repo, epoch="epoch")
     enqueue_job(store, flow.id, JobKind.INITIAL)
     assert JobSchedulingService(store.database).assign_job("worker-1", "assignment", "epoch") is not None
-    assert (await service.read(flow.id, None, 100)).unavailable_reason == "no_session"
-    attempt.codex_session_id = SESSION
-    store.attempts.update_attempt(attempt)
     ControlService(database=store.database).cancel(flow)
     assert store.flows.get_flow_execution(flow.id).released_at is not None
-    query = AsyncMock(return_value=conversation.HistoryPage(session_id=SESSION))
+    query = AsyncMock(return_value=conversation.HistoryPage(attempt_id=1))
     monkeypatch.setattr(broker, "query", query)
     await service.read(flow.id, None, 100)
     args = query.call_args.args
     assert args[0] == "worker-1"
-    assert args[1].session_id == SESSION
+    assert args[1].attempt_id == 1
 
 
 async def test_control_owns_session_order_attribution_and_tail(store, completed_open_initial, tmp_path, monkeypatch):
@@ -357,9 +354,6 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
     register_worker(store, "worker-b", repo=flow.repo, epoch="next")
     assert JobSchedulingService(store.database).assign_job("worker-b", "new-assignment", "next")
     attempts = [store.attempts.get_current_attempt(f) for f in (flow, reopened)]
-    for attempt, session, generation in zip(attempts, (SESSION, OTHER), (0, 1), strict=True):
-        attempt.codex_session_id, attempt.session_generation = session, generation
-        store.attempts.update_attempt(attempt)
     calls = []
     offline = set()
     failure = "worker_unavailable"
@@ -368,11 +362,13 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
     await import_attempt(reader, second_path, attempts[1].id)
 
     async def query(worker_id, request):
-        assert worker_id == ("worker-a" if request.session_id == SESSION else "worker-b")
+        assert worker_id == ("worker-a" if request.attempt_id == attempts[0].id else "worker-b")
         if worker_id in offline:
             raise conversation.ConversationFailure(failure)
         calls.append(request)
-        return reader.read_history(request)
+        from app.worker.native_history import HistoryQuery
+        native = HistoryQuery(session_id=SESSION, **request.model_dump())
+        return reader.read_history(native).for_attempt(native)
 
     service = ConversationService(
         SimpleNamespace(query=query), database=store.database,
@@ -384,10 +380,12 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
         "file-links-v4-revision-context", flow.id, [[attempts[0].id, SESSION, 0], [attempts[1].id, OTHER, 1]],
     ]).encode()).hexdigest()
     checkpoint = base64.urlsafe_b64encode(json.dumps([scope, 1, None]).encode()).decode()
-    assert first.next_cursor == checkpoint
+    with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
+        await service.read(flow.id, checkpoint, 100)
+    checkpoint = first.next_cursor
     second = await service.read(flow.id, checkpoint, 100)
     assert len(calls) == 2 and not second.has_more
-    assert len(second.sessions) == 1 and second.sessions[0].session_id == OTHER
+    assert len(second.attempts) == 1 and second.attempts[0].attempt_id == attempts[1].id
     with second_path.open("a") as file:
         file.write(json.dumps(message("assistant", "tail")) + "\n")
     await import_attempt(reader, second_path, attempts[1].id)
@@ -397,16 +395,12 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
     other_flow = store.flows.create_flow(flow.repo, flow.issue_number + 1, flow.installation_id)
     with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
         await service.read(other_flow.id, tail.next_cursor, 100)
-    attempts[1].session_generation += 1
-    store.attempts.update_attempt(attempts[1])
-    with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
-        await service.read(flow.id, tail.next_cursor, 100)
     # A disconnected owner or interrupted recording must not hide a later live session.
     for failure in ("worker_unavailable", "history_unavailable"):
         offline.add("worker-a")
         gap = await service.read(flow.id, None, 100)
-        assert not gap.items and gap.has_more and not gap.sessions[0].reached_end
-        assert (gap.sessions[0].attempt_id, gap.sessions[0].status) == (attempts[0].id, failure)
+        assert not gap.items and gap.has_more and not gap.attempts[0].reached_end
+        assert (gap.attempts[0].attempt_id, gap.attempts[0].status) == (attempts[0].id, failure)
         live = await service.read(flow.id, gap.next_cursor, 100)
         assert [i.content.text for i in live.items] == ["two", "tail"]
         offline.add("worker-b")
@@ -419,13 +413,13 @@ async def test_control_owns_session_order_attribution_and_tail(store, completed_
     await import_attempt(reader, second_path, attempts[1].id)
     missing = await service.read(flow.id, None, 100)
     assert missing.items == [] and missing.has_more
-    assert missing.sessions[0].status == "not_found"
+    assert missing.attempts[0].status == "not_found"
     resumed = await service.read(flow.id, missing.next_cursor, 100)
-    assert resumed.sessions[0].session_id == OTHER
+    assert resumed.attempts[0].attempt_id == attempts[1].id
     assert type(resumed.items[0]) is conversation.HistoryItem
-    for sessions in ([], [*missing.sessions, *resumed.sessions]):
-        with pytest.raises(ValueError, match="single session"):
-            conversation.ConversationPage(flow_id=flow.id, items=resumed.items, sessions=sessions)
+    for sessions in ([], [*missing.attempts, *resumed.attempts]):
+        with pytest.raises(ValueError, match="single Attempt"):
+            conversation.ConversationPage(flow_id=flow.id, items=resumed.items, attempts=sessions)
     with pytest.raises(conversation.ConversationFailure, match="cursor_invalid"):
         await service.read(flow.id, base64.urlsafe_b64encode(b'{"index":0}').decode(), 100)
 
@@ -435,7 +429,7 @@ async def pending_history(history_connection):
     peers = Gateway()
     broker = ConversationBroker(peers)
     _, socket = await history_connection(peers)
-    query = asyncio.create_task(broker.query("worker", conversation.HistoryQuery(session_id=SESSION)))
+    query = asyncio.create_task(broker.query("worker", conversation.HistoryQuery(attempt_id=1)))
     message = messages.parse_server_message(await socket.sent.get())
     return socket, query, message
 
@@ -450,7 +444,7 @@ def history_reply(message):
     return ConversationResult(
         **result_header(message.payload[0].message_id),
         method="worker.history",
-        page=conversation.HistoryPage(session_id=SESSION),
+        page=conversation.HistoryPage(attempt_id=1),
     )
 
 
@@ -461,7 +455,7 @@ async def test_history_size_ignores_other_items_and_preserves_their_delivery(pen
     response = history_reply(message)
     marker = terminal("x" * (600 * 1024))
     await socket.incoming.put(worker_message(response, marker, epoch="epoch").model_dump_json())
-    assert (await asyncio.wait_for(query, 1)).session_id == SESSION
+    assert (await asyncio.wait_for(query, 1)).attempt_id == 1
     assert await asyncio.wait_for(socket.delivered.get(), 1) == marker
 
 
@@ -472,10 +466,10 @@ async def test_history_size_includes_shared_header(pending_history, ack_header):
         **result_header(message.payload[0].message_id),
         method="worker.history",
         page=conversation.HistoryPage(
-            session_id=SESSION,
+            attempt_id=1,
             items=[
                 conversation.HistoryItem(
-                    id=f"{SESSION}:{i}",
+                    id=f"1:{i}",
                     role="assistant",
                     kind="message",
                     content=conversation.ConversationContent(text=""),
@@ -523,4 +517,4 @@ async def test_same_method_wrong_reply_or_epoch_cannot_finish_query(
     assert await socket.delivered.get() == marker
     assert not query.done()
     await socket.incoming.put(worker_message(right, epoch="epoch").model_dump_json())
-    assert (await query).session_id == SESSION
+    assert (await query).attempt_id == 1

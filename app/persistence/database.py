@@ -17,6 +17,7 @@ from psycopg.rows import RowFactory, class_row, dict_row
 from psycopg_pool import ConnectionPool
 
 from app.domain.models import WORKING_STATES, Flow, Job, utcnow
+from app.persistence.attempt_upgrade import upgrade_attempt_history
 from app.persistence.console_schema import (
     ACTIVITY_INDEXES,
     CONSOLE_ENQUEUE,
@@ -52,6 +53,10 @@ def enum_values_sql(values: Iterable[str]) -> str:
     """Render fixed domain constants for SQL predicates at module load time."""
     return "(" + ",".join(sql.Literal(str(value)).as_string() for value in sorted(values)) + ")"
 
+
+# Keep unused database columns out of both SELECT and RETURNING, including locked rows.
+JOB_COLUMNS = ",".join(f"jobs.{name}" for name in Job.model_fields)
+ALIASED_JOB_COLUMNS = ",".join(f"j.{name}" for name in Job.model_fields)
 
 LIVE_FLOW_SQL = f"NOT f.history_only AND f.state IN {enum_values_sql(WORKING_STATES)} AND f.archive_reason IS NULL"
 
@@ -265,6 +270,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
 
 
 def require_current_schema(connection: Connection[Row], relations: dict[str, str]) -> None:
+    if "worker_archive_job_identity" in relations:
+        raise ValueError("pending Attempt history upgrade on controller startup")
     if pending := _pending_schema_updates(connection, relations):
         raise ValueError(f"pending schema update: {pending[0]}")
 
@@ -416,7 +423,7 @@ class Database:
         """Lock a job after its workflow has been locked in the same transaction."""
         connection = self._tx_connection("job lock requires a workflow transaction")
         with connection.cursor(row_factory=class_row(Job)) as cursor:
-            return cursor.execute("SELECT * FROM jobs WHERE id=%s FOR UPDATE", (job_id,)).fetchone()
+            return cursor.execute(f"SELECT {JOB_COLUMNS} FROM jobs WHERE id=%s FOR UPDATE", (job_id,)).fetchone()
 
     def lock_worker(self, worker_id: str) -> None:
         """Keep assignment writers ordered worker -> job/binding, like workflow completion."""
@@ -439,7 +446,13 @@ class Database:
         """Apply all schema declarations on bootstrap, or only pending updates on v3."""
         with self.connection() as connection:
             relations = schema_relations(connection)
+            if "worker_archive_job_identity" in relations:
+                # Serialize concurrent v72 startups before schema probes take shared locks.
+                connection.execute("LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE")
+                relations = schema_relations(connection)
             statements = _pending_schema_updates(connection, relations) if relations else SCHEMAS
+            if "worker_archive_job_identity" in relations:
+                upgrade_attempt_history(connection, relations)
             for schema in statements:
                 connection.execute(schema)
 

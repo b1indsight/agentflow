@@ -1453,14 +1453,14 @@ svg {
 .status-line .links {
   margin-right: auto;
 }
-.session-tokens {
+.attempt-tokens {
   padding: 4px 0;
   border: 0;
   background: transparent;
   color: var(--accent);
   font: inherit;
 }
-.session-tokens:hover {
+.attempt-tokens:hover {
   color: var(--accent-hover);
 }
 .token-details {
@@ -1496,7 +1496,7 @@ svg {
   border-top: 1px solid var(--line);
   font-weight: 600;
 }
-.session-tokens,
+.attempt-tokens,
 .agent-usage {
   display: inline-flex;
   align-items: center;

@@ -20,7 +20,8 @@ async def resume_with_history(store, service, worker, flow, session, backend):
     """Archive an assigned Attempt with readable history, then resume the same Flow."""
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt is not None
-    attempt.codex_session_id = session
+    from app.worker.state.sessions import bind_session
+    bind_session(worker.settings.worker_root, attempt.id, session)
     store.attempts.update_attempt(attempt)
     await worker.workspaces.provision(flow.repo)
     slots = worker.workspaces.inventory()
@@ -90,7 +91,8 @@ async def test_worker_history_finishes_while_execution_is_paused(
     first_attempt = flow.required_attempt_id
     flow = await resume_with_history(store, service, worker, flow, session, backend)
     continuation = required(store.attempts.get_current_attempt(flow))
-    continuation.codex_session_id, continuation.session_generation = other_session, 1
+    from app.worker.state.sessions import bind_session
+    bind_session(worker.settings.worker_root, continuation.id, other_session)
     store.attempts.update_attempt(continuation)
     if backend == "codex":
         from app.domain.models import WorkspaceBinding
@@ -150,24 +152,23 @@ async def test_worker_history_finishes_while_execution_is_paused(
             assert first.items[0].role == "user"
             if backend == "codex":
                 assert "[PR feedback](/api/files/" in first.items[0].content.text
-            assert first.sessions[0].starts_at_beginning
-            assert not first.sessions[0].reached_end
+            assert first.attempts[0].starts_at_beginning
+            assert not first.attempts[0].reached_end
             release.set()
             await wait_until(lambda: store.flows.get_flow(flow.id).state.value == "review")
             second = await runtime.conversations.read(flow.id, first.next_cursor, 100)
             assert second.items[0].content.text == "Fixed"
             assert second.has_more
-            assert not second.sessions[0].starts_at_beginning
-            assert second.sessions[0].reached_end
+            assert not second.attempts[0].starts_at_beginning
+            assert second.attempts[0].reached_end
             third = await runtime.conversations.read(flow.id, second.next_cursor, 100)
-            source, = third.sessions
-            assert (source.attempt_id, source.session_id, source.session_generation) == (
-                continuation.id, other_session, 1,
-            )
+            source, = third.attempts
+            assert source.attempt_id == continuation.id
+            assert "session_id" not in third.model_dump_json()
             assert third.items[0].content.text == "Follow-up"
             assert not third.has_more
             assert source.starts_at_beginning and source.reached_end
             assert not broker._inflight
-            assert worker.executions[flow.id].state.load().terminal.result.session_id == other_session
+            assert "session_id" not in worker.executions[flow.id].state.load().terminal.result.model_dump()
     finally:
         release.set()

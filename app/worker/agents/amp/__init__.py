@@ -19,13 +19,10 @@ from pydantic import JsonValue, TypeAdapter, ValidationError
 from app.contracts.catalog import CatalogModel
 from app.contracts.conversation import (
     ConversationFailure,
-    HistoryPage,
-    HistoryQuery,
-    SessionId,
 )
 from app.contracts.files import MAX_FILE_BYTES, FileFailure
 from app.contracts.turn_content import add_backend_instructions
-from app.domain.models import CodingExecutionContext, CodingExecutionResult
+from app.worker.agent_models import CodingExecutionContext, CodingExecutionResult
 from app.worker.agents.amp.history import MAX_RECOVERY, AmpHistory, Capture
 from app.worker.agents.base import (
     CliCodingAgent,
@@ -37,6 +34,7 @@ from app.worker.agents.cli_process import ProcessResult as AmpProcessResult
 from app.worker.agents.cli_process import run_cli_process
 from app.worker.agents.history_file import AmpAttachmentURL
 from app.worker.agents.model_catalog import read_model_catalog
+from app.worker.native_history import HistoryPage, HistoryQuery, SessionId
 from app.worker.permissions import PermissionProfile
 from app.worker.transfer import WorkerFileService
 from app.worker.workspace.git_identity import disables_amp_coauthor
@@ -91,10 +89,12 @@ class _AmpStream:
         *,
         require_shell: bool = True,
         capture: Capture | None = None,
+        on_session_started: Callable[[str], None] | None = None,
     ) -> None:
         self._expected = expected
         self._require_shell = require_shell
         self._capture = capture
+        self._on_session_started = on_session_started
         self._buffer = bytearray()
         self._init_seen = False
         self.initialized = False
@@ -196,6 +196,8 @@ class _AmpStream:
                 return
             if self._expected is None:
                 self.initialized_thread = thread_id
+                if self._on_session_started:
+                    self._on_session_started(thread_id)
             self.session_id = thread_id
             if self._capture is not None:
                 self._capture.event(event)
@@ -434,7 +436,10 @@ class AmpCodingAgent(CliCodingAgent):
                 args.extend(["--effort", effort])
         capture = (self._history.capture(session_id, prompt, run.secrets)
                    if self._history and persistent else None)
-        stream = _AmpStream(session_id, require_shell=run.access == "write", capture=capture)
+        stream = _AmpStream(
+            session_id, require_shell=run.access == "write", capture=capture,
+            on_session_started=context.on_session_started if context else None,
+        )
         complete = False
         try:
             process = await run.launcher.run(

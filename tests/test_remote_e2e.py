@@ -26,6 +26,7 @@ from app.github import repositories as repo_api
 from app.github.models import pull_requests as pr_api
 from app.persistence.database import required
 from app.persistence.workers import SettingsStore, TextSetting
+from app.worker.agent_models import CodingExecutionResult
 from app.worker.errors import VcsVerificationError
 from app.worker.runtime import WorkerRuntime
 from app.worker.state.database import KeyValue
@@ -114,7 +115,7 @@ def remote_flow(
                     payload["branch_slug"] = slug
                 if "skills" in props:
                     payload["skills"] = []
-                return models.CodingExecutionResult("ask-session", json.dumps(payload), 0)
+                return CodingExecutionResult("ask-session", json.dumps(payload), 0)
             self.models.append(model)
             self.efforts.append(effort)
             self.started.append((task, cwd))
@@ -249,7 +250,7 @@ async def test_coding_completion_pushes_quota_without_persisting_it(store, remot
     assert "total_tokens" not in json.dumps(job.result_payload)
     assert "used_percent" not in json.dumps(job.result_payload)
     ready = await anext(events.frames(expires))
-    assert json.loads(ready.split("data: ")[1])["session_usage"][str(attempt_id)]["tokens"] == tokens.model_dump()
+    assert json.loads(ready.split("data: ")[1])["attempt_usage"][str(attempt_id)]["tokens"] == tokens.model_dump()
     assert json.loads(ready.split("data: ")[1])["agent_usage"] == {"codex:worker-1": [window.model_dump()]}
 
 
@@ -275,7 +276,7 @@ async def test_running_worker_obtains_replacement_over_current_connection(store,
         _git("checkout", "-b", branch, cwd=cwd)
         _git("commit", "--allow-empty", "-m", "original", cwd=cwd)
         clock += timedelta(hours=25)
-        return models.CodingExecutionResult("session-1", "push failed", 1)
+        return CodingExecutionResult("session-1", "push failed", 1)
 
     async def resumed_push(session, prompt, *, cwd, context, **kwargs):
         assert session == "session-1" and cwd == agent.started[0][1]
@@ -465,7 +466,7 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
         persisted.result_payload, job_id=job.id, assignment_token=persisted.assignment_token,
         result_digest=persisted.result_digest,
     ).terminal
-    assert terminal == journal.terminal and terminal.result.session_id == "session-1"
+    assert terminal == journal.terminal and "session_id" not in terminal.result.model_dump()
     assert required(store.flows.get_flow(flow.id)).state is models.FlowState.REVIEW
     delivery = required(store.attempts.get_delivery(flow.id))
     assert delivery.state is models.DeliveryState.OPEN and delivery.pr_number == 17
@@ -507,7 +508,7 @@ async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeyp
         if next_action == "early_input":
             # A delegated result can arrive through the input queue before the worker's terminal.
             await submit_input()
-        return models.CodingExecutionResult("session-1", models.CodingOutput(
+        return CodingExecutionResult("session-1", models.CodingOutput(
             summary="initial done", addressed=[], deferred=[],
             finish=models.TurnFinish(message="Waiting for verification", notify=["user:owner-id"]),
         ).model_dump_json(), 0)
@@ -556,6 +557,8 @@ async def test_initial_yields_until_input_or_archive(store, remote_flow, monkeyp
             await wait_until(lambda: store.attempts.get_delivery(flow.id).pr_number is not None)
             assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind.value == "initial"]) == 1
             assert len([j for j in store.jobs.list_jobs(flow.id) if j.kind.value == "coding"]) == 2
+            followup = next(j for j in store.jobs.list_jobs(flow.id) if j.kind.value == "coding" and j.id != job.id)
+            assert store.jobs.frozen_coding(followup).continue_attempt
             assert len(agent.started) == 1 and len(github.opened) == 1
         else:
             response = await console.post(f"/api/flows/{flow.id}/archive", headers=issuer.headers(), json={
@@ -577,7 +580,7 @@ async def test_existing_remote_branch_is_not_taken_over(store, remote_flow):
     before = _git("ls-remote", "origin", f"refs/heads/{branch}", cwd=seed)
 
     async def stubborn_ask(task, cwd, *, context=None, **kwargs):
-        return models.CodingExecutionResult(
+        return CodingExecutionResult(
             "ask-session", json.dumps({"title": "Implement task", "branch_slug": branch}), 0,
         )
 
@@ -609,7 +612,7 @@ async def test_existing_remote_branch_feeds_back_and_recovers_automatically(stor
         if context is None or context.github is None:
             ask_prompts.append(task)
             slug = "feat/implement-task-v2" if taken in task else taken
-            return models.CodingExecutionResult(
+            return CodingExecutionResult(
                 "ask-session", json.dumps({"title": "Implement task", "branch_slug": slug}), 0,
             )
         return await original_start(task, cwd, output_schema=output_schema, context=context, **kwargs)
@@ -756,7 +759,7 @@ async def test_skill_selection_uses_utility_model_independently_of_coding_model(
             schema = json.loads(output_schema.read_text(encoding="utf-8"))
             assert schema["properties"]["skills"]["items"]["enum"] == ["database"]
             calls.append(("ask", model, effort))
-            return models.CodingExecutionResult(
+            return CodingExecutionResult(
                 "ask-1",
                 '{"title":"Implement task","branch_slug":"feat/implement-task","skills":["database"]}',
                 0,

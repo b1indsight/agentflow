@@ -12,25 +12,25 @@ const periods = [
   { minutes: 5 * 60, label: "5h", name: "5 小时" },
   { minutes: 7 * 24 * 60, label: "周", name: "周" },
 ];
-export const emptyUsage: UsageSnapshot = { windows: new Map(), sessions: {} };
+export const emptyUsage: UsageSnapshot = { windows: new Map(), attempts: {} };
 export const UsageSnapshotContext = createContext(emptyUsage);
 
 export function AgentUsage({ flow }: { flow: FlowDetail }) {
   const usageSnapshot = useContext(UsageSnapshotContext);
   const agent = flow.current_attempt_coding_agent;
   if (!agent) return null;
-  const session = usageSnapshot.sessions[flow.current_attempt_id];
+  const attempt = usageSnapshot.attempts[flow.current_attempt_id];
   const key =
-    session?.quota_key ??
+    attempt?.quota_key ??
     (agent === "codex" && flow.worker_id
       ? `codex:${flow.worker_id}`
       : undefined);
   const windows = key ? usageSnapshot.windows.get(key) : undefined;
-  const tokens = session?.tokens;
+  const tokens = attempt?.tokens;
   return (
     <>
       {tokens && (
-        <SessionTokens key={flow.current_attempt_id} tokens={tokens} />
+        <AttemptTokens key={flow.current_attempt_id} tokens={tokens} />
       )}
       {periods.map(({ minutes, label, name }) => (
         <UsageRing
@@ -49,7 +49,7 @@ const compact = new Intl.NumberFormat("en-US", {
   maximumFractionDigits: 2,
 });
 
-function SessionTokens({ tokens }: { tokens: TokenUsage }) {
+function AttemptTokens({ tokens }: { tokens: TokenUsage }) {
   const id = useId();
   const rows = [
     ["输入", tokens.input_tokens],
@@ -62,7 +62,7 @@ function SessionTokens({ tokens }: { tokens: TokenUsage }) {
     <>
       <button
         type="button"
-        className="session-tokens"
+        className="attempt-tokens"
         popoverTarget={id}
         aria-label={`会话累计 ${tokens.total_tokens.toLocaleString("en-US")} Token，查看明细`}
       >

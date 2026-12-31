@@ -14,7 +14,10 @@ from typing import BinaryIO
 
 from pydantic import ValidationError
 
-from app.contracts.conversation import ConversationFailure, HistoryItem, HistoryPage, HistoryQuery
+from app.contracts.conversation import (
+    ConversationFailure,
+    HistoryItem,
+)
 from app.contracts.protocol.execution import AgentUsage, TokenUsage, UsageWindow
 from app.domain.models import AgentModelSettings
 from app.domain.steps import StepUpdateResult, UpdateSteps
@@ -30,6 +33,7 @@ from app.worker.agents.history_file import (
 )
 from app.worker.agents.history_store import HistoryStore
 from app.worker.history_redaction import CLIPPED_ID, redact_history_item
+from app.worker.native_history import HistoryPage, HistoryQuery
 from app.worker.workspace.credentials import credential_values
 
 _METADATA_ROWS = ("event_msg", "turn_context", "session_meta", "token_usage_record", "world_state")
@@ -211,7 +215,7 @@ def page_codex_history(
         try:
             for item, has_more in rows:
                 had_attachments = bool(item._attachments)
-                item.id = f"{query.session_id}:recorded:{offset + 1}"
+                item.id = f"{query.session_id or query.attempt_id}:recorded:{offset + 1}"
                 item = redact_history_item(item, secrets)
                 if query.read_only:
                     item = read_only_item(item, codex=True)
