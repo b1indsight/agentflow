@@ -77,7 +77,7 @@ class ControlledWorker(WorkerRuntime):
         )
 
 
-def _make_host(store, peers, subject, *, on_callbacks=None):
+def _make_host(store, peers, subject):
     state: dict[str, ServerCallbacks | None] = {"callbacks": None}
 
     async def run(host_transport):
@@ -92,8 +92,6 @@ def _make_host(store, peers, subject, *, on_callbacks=None):
             heartbeat_interval=0.05, heartbeat_timeout=10, poll_interval=0.02,
         )
         state["callbacks"] = cb
-        if on_callbacks is not None:
-            on_callbacks(cb)
         try:
             await peers.serve("worker-a", session, cb, replace=True)
         finally:
@@ -234,9 +232,6 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
             return mkdir(path, *args, **kwargs)
 
         monkeypatch.setattr(Path, "mkdir", fail_second_directory)
-        # Keep this Flow queued so only inventory, not an executor, exercises the partial pool.
-        with store.database.connection() as conn:
-            conn.execute("UPDATE jobs SET prepare_next_at=now()+interval '1 hour' WHERE id=%s", (bad_job.id,))
 
     async with _locked_worker(root, 3) as worker:
         if failure == "workspace_conflict":
@@ -249,19 +244,18 @@ async def test_provision_failure_does_not_disconnect_other_workspaces(
         send = worker_transport.send_text
 
         async def record_message(raw):
-            messages.append(wire_messages.parse_worker_message(raw))
+            message = wire_messages.parse_worker_message(raw)
+            messages.append(message)
+            # Let real demand trigger provisioning. Pause initial only as partial inventory becomes usable.
+            if (failure == "filesystem_error" and isinstance(message, wire_messages.Inventory)
+                    and any(item.repository == bad_repo for item in message.inventory)):
+                store.database.exec("UPDATE jobs SET prepare_next_at=now()+interval '1 hour' WHERE id=%s", (bad_job.id,))
             await send(raw)
 
         monkeypatch.setattr(worker_transport, "send_text", record_message)
         github = RecordingGitHub(refs={})
 
-        def patch_demand(cb):
-            if failure == "filesystem_error":
-                demand = cb.assignments.workspace_demand
-                monkeypatch.setattr(cb.assignments, "workspace_demand",
-                                    lambda *args: {bad_repo: 2, **demand(*args)})
-
-        host, _ = _make_host(store, peers, coordinator(store, github), on_callbacks=patch_demand)
+        host, _ = _make_host(store, peers, coordinator(store, github))
         host_task = asyncio.create_task(host(host_transport))
         worker_task = asyncio.create_task(worker.transport.serve(worker_transport, worker._build_callbacks))
         try:

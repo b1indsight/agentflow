@@ -73,6 +73,7 @@ from app.persistence.assignments import AssignmentStore
 from app.persistence.attempt_archives import AttemptArchiveStore
 from app.persistence.database import Database
 from app.persistence.jobs import JobStore
+from app.persistence.provisioning import ProvisionStore
 from app.persistence.stops import StopIntent, StopStore
 from app.persistence.workers import WorkerStore
 from app.telemetry.metrics import Metrics
@@ -149,7 +150,7 @@ class ServerCallbacks:
         routes.register("server.execution_started", Started, self.on_started)
         routes.before_wait(self._claim_jobs)
         self.provisioning = WorkspaceProvisioning(
-            self.worker_id, self.epoch, self.assignments, routes, self._send, self.session.wake, self.heartbeat_timeout,
+            self.worker_id, self.epoch, ProvisionStore(self.database), routes, self.session, self.heartbeat_timeout,
         )
         self.attempt_archives = AttemptArchives(
             AttemptArchiveStore(self.database), self.worker_id, self.epoch, self.dispatch, routes,
