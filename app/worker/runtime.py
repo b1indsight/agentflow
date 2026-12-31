@@ -475,8 +475,8 @@ class WorkerRuntime:
             raise ConversationFailure("history_unreadable") from None
         deadline = asyncio.get_running_loop().time() + HISTORY_TIMEOUT
 
-        async def register(path: Path | str, owner: str) -> str:
-            if isinstance(path, Path) and await asyncio.to_thread(self.files.requires_session, path):
+        async def register(path: Path | str, owner: str, session_bound: bool) -> str:
+            if session_bound or (isinstance(path, Path) and await asyncio.to_thread(self.files.requires_session, path)):
                 return await self.register_file(path, owner, session_id=sid)
             return await self.register_file(path, owner)
 
