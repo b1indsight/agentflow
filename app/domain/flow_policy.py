@@ -1,11 +1,12 @@
 """Pure Flow transitions; callers prove event eligibility under their existing locks."""
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from datetime import datetime
 from enum import StrEnum
+from typing import Literal, NamedTuple
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.domain.models import WORKING_STATES, ArchiveReason, Flow, FlowState
 
@@ -91,6 +92,9 @@ LEDGER_COLUMNS = (
     "created_at", "updated_at",
 )
 ORIGIN_KINDS = frozenset({"created", "snapshot"})
+type FlowTrigger = int | Literal[
+    "create", "resume", "archive", "finalize", "retry", "recovery", "webhook", "reconciliation",
+]
 
 
 class FlowFact(BaseModel):
@@ -102,6 +106,34 @@ class FlowFact(BaseModel):
     attempt_id: int
     occurred_at: datetime
     metadata: dict[str, str | int | bool | None]
+    # Observation only. Never unpack this into an origin or a state transition.
+    trigger: FlowTrigger | None = None
+
+
+class VersionedFlowFact(NamedTuple):
+    """One fact at its permanent position in a single Flow's activity stream."""
+
+    version: int
+    observed_at: datetime
+    fact: FlowFact
+
+
+class ReplayStep(NamedTuple):
+    """Ledger state either side of an event, including same-state writes."""
+
+    version: int
+    observed_at: datetime
+    fact: FlowFact
+    before: Flow | None
+    after: Flow
+
+
+class ReplayFailure(ValueError):
+    """Identify the first unusable fact without printing its payload."""
+
+    def __init__(self, version: int, reason: str) -> None:
+        super().__init__(reason)
+        self.version = version
 
 
 def task_digest(task_content: str | None) -> str | None:
@@ -114,18 +146,45 @@ def fact_kind(event: FlowEvent) -> str:
     return "archive" if event is FlowEvent.ATTEMPT_ARCHIVED else event.value
 
 
-def replay_flow(flow_id: int, facts: Sequence[FlowFact], *, task_content: str | None) -> Flow:
-    """Rebuild ledger-owned columns from the last origin fact, in version order.
+def replay_flow(flow_id: int, facts: Sequence[VersionedFlowFact], *, task_content: str | None) -> Flow:
+    """Return the final state of the same walk used for versioned diagnostics."""
+    steps = replay_steps(flow_id, facts, task_content=task_content)
+    final = next(steps).after
+    for step in steps:
+        final = step.after
+    return final
 
-    The origin records only a digest of direct task text, so the caller supplies the
-    stored text and replay rejects it unless the digest matches. Every fact after
-    the origin must be a legal, effective event; a guarded no-op or an illegal
-    event means the ledger and the policy disagree.
-    """
-    starts = [index for index, fact in enumerate(facts) if fact.kind in ORIGIN_KINDS]
-    if not starts:
+
+def replay_steps(
+    flow_id: int, facts: Sequence[VersionedFlowFact], *, task_content: str | None,
+) -> Iterator[ReplayStep]:
+    """Walk an ordered, upper-bounded ledger from its last origin, or raise on the first failure."""
+    start = next((i for i in reversed(range(len(facts))) if facts[i].fact.kind in ORIGIN_KINDS), None)
+    if start is None:
         raise ValueError(f"Flow {flow_id} ledger has no origin fact")
-    origin = facts[starts[-1]]
+    selected: set[int] = set()
+    flow: Flow | None = None
+    for version, observed_at, fact in facts[start:]:
+        before = flow
+        try:
+            if flow is None:
+                flow = _origin(flow_id, fact, task_content)
+                selected.add(fact.attempt_id)
+            else:
+                if fact.kind == FlowEvent.ATTEMPT_STARTED:
+                    if fact.attempt_id in selected:
+                        raise ValueError("start fact reuses an earlier Attempt")
+                    selected.add(fact.attempt_id)
+                flow = _apply(flow, fact)
+        except (KeyError, ValidationError) as error:
+            # Model errors may include inputs such as the direct task content.
+            raise ReplayFailure(version, "invalid ledger fields") from error
+        except ValueError as error:
+            raise ReplayFailure(version, str(error)) from error
+        yield ReplayStep(version, observed_at, fact, before, flow)
+
+
+def _origin(flow_id: int, origin: FlowFact, task_content: str | None) -> Flow:
     if origin.metadata["task_digest"] != task_digest(task_content):
         raise ValueError(f"Flow {flow_id} task content does not match its ledger digest")
     # A snapshot carries every ledger column; creation carries only the inputs.
@@ -139,13 +198,6 @@ def replay_flow(flow_id: int, facts: Sequence[FlowFact], *, task_content: str | 
     flow = Flow.model_validate({**columns, "id": flow_id, "task_content": task_content})
     if flow.current_attempt_id != origin.attempt_id:
         raise ValueError("snapshot ownership differs from its Attempt")
-    selected = {origin.attempt_id}
-    for fact in facts[starts[-1] + 1:]:
-        if fact.kind == FlowEvent.ATTEMPT_STARTED:
-            if fact.attempt_id in selected:
-                raise ValueError("start fact reuses an earlier Attempt")
-            selected.add(fact.attempt_id)
-        flow = _apply(flow, fact)
     return flow
 
 
@@ -162,12 +214,18 @@ def _apply(flow: Flow, fact: FlowFact) -> Flow:
             if fact.attempt_id == flow.current_attempt_id and flow.state is FlowState.ARCHIVED:
                 return flow.model_copy(update={"archive_reason": ArchiveReason.SUCCEEDED})
             return flow
-    event = FlowEvent.ATTEMPT_ARCHIVED if fact.kind == "archive" else FlowEvent(fact.kind)
+    try:
+        event = FlowEvent.ATTEMPT_ARCHIVED if fact.kind == "archive" else FlowEvent(fact.kind)
+    except ValueError as error:
+        raise ValueError("unknown Flow event") from error
     resumed = event is FlowEvent.ATTEMPT_STARTED
     if not resumed and fact.attempt_id != flow.current_attempt_id:
         raise ValueError(f"{fact.kind} fact has unexpected Attempt {fact.attempt_id}")
     reason_value = fact.metadata.get("archive_reason")
-    reason = ArchiveReason(reason_value) if isinstance(reason_value, str) else None
+    try:
+        reason = ArchiveReason(reason_value) if isinstance(reason_value, str) else None
+    except ValueError as error:
+        raise ValueError("invalid archive reason") from error
     state = decide_flow_state(
         flow.state, event, archive_reason=flow.archive_reason if resumed else reason
     )

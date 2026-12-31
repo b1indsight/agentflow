@@ -340,7 +340,7 @@ class ResultApplication:
                 if pending:
                     JobStore(tx).set_job_error(job_id, failure)
                     assert flow is not None
-                    FlowStore(tx).transition(flow, FlowEvent.RESULT_FAILED)
+                    FlowStore(tx).transition(flow, FlowEvent.RESULT_FAILED, trigger=job_id)
             if pending:
                 emit_hook(self.plugins, "on_flow_state", flow=flow)
                 raise ResultPending(failure)
@@ -626,7 +626,7 @@ class ResultApplication:
             return
         state = FlowState.BLOCKED if failure else plan.flow_state
         if state is FlowState.BLOCKED:
-            flows_tx.transition(flow, FlowEvent.RESULT_FAILED)
+            flows_tx.transition(flow, FlowEvent.RESULT_FAILED, trigger=job.id)
         elif state is not None:
             raise ValueError(f"unsupported result Flow outcome: {state}")
         if failure or plan.state is JobState.FAILED:
@@ -679,7 +679,7 @@ class ResultApplication:
                     attempts_tx.update_delivery(current)
             else:
                 self._commit_initial_delivery(tx, job, current, flow)
-            flows_tx.transition(flow, FlowEvent.DELIVERY_APPLIED)
+            flows_tx.transition(flow, FlowEvent.DELIVERY_APPLIED, trigger=job.id)
         if plan.batch_id is not None and batch_state is not None:
             consumed = plan.consumed
             addressed_by = None

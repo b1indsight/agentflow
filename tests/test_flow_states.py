@@ -69,7 +69,7 @@ def test_only_creation_accepts_an_absent_source_state():
                 decide_flow_state(None, event, archive_reason=None)
 
 
-def test_flow_transition_preserves_noop_and_same_state_write_semantics(store, issue_flow):
+def test_flow_transition_preserves_noop_and_same_state_write_semantics(store, issue_flow, activity):
     from app.domain.flow_policy import FlowEvent
 
     with store.flows.locked(issue_flow.id) as context:
@@ -88,13 +88,15 @@ def test_flow_transition_preserves_noop_and_same_state_write_semantics(store, is
     blocked = store.flows.get_flow(issue_flow.id)
     assert blocked.state is FlowState.BLOCKED
     assert blocked.updated_at == later + timedelta(seconds=3)
+    facts = activity.versioned_flow_facts(issue_flow.id)
+    assert [entry.fact.kind for entry in facts] == ["created", "job_claimed", "result_failed", "result_failed"]
     # A previously read queued snapshot must not write across a newer blocked state.
     with pytest.raises(ValueError, match="no longer current"), store.flows.locked(issue_flow.id) as context:
         store.flows.using(context.database).transition(issue_flow, FlowEvent.JOB_CLAIMED)
     assert store.flows.get_flow(issue_flow.id) == blocked
 
 
-def test_illegal_flow_transition_rolls_back_its_transaction(store, issue_flow):
+def test_illegal_flow_transition_rolls_back_its_transaction(store, issue_flow, activity):
     from app.domain.flow_policy import FlowEvent
 
     with pytest.raises(RuntimeError, match="transaction"):
@@ -106,6 +108,7 @@ def test_illegal_flow_transition_rolls_back_its_transaction(store, issue_flow):
         flows.transition(fresh, FlowEvent.JOB_CLAIMED)
         flows.transition(fresh, FlowEvent.ATTEMPT_STARTED)
     assert store.flows.get_flow(issue_flow.id) == issue_flow
+    assert [f.kind for f in activity.flow_facts(issue_flow.id)] == ["created"]
 
 
 def test_resume_does_not_replay_prior_feedback_or_cursors(store, service):
