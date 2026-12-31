@@ -55,12 +55,14 @@ async def _next_payload(conn: QueueConnection, item_type):
 
 
 @pytest.mark.parametrize("cleanup_ok", [True, False, "exception", "timeout"])
-async def test_attempt_archive_jobs_settle_without_a_workspace(store, server_runtime, tmp_path, monkeypatch, cleanup_ok):
+async def test_attempt_archive_jobs_settle_without_a_workspace(
+    store, issue_flow, server_runtime, tmp_path, monkeypatch, cleanup_ok,
+):
     # A late session can arrive after the original Attempt released its workspace.
     thread = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"
     archives = AttemptArchiveStore(store.database)
-    archives.enqueue("worker", 1, 1, "1" * 32)
-    archives.enqueue("worker", 1, 2, "1" * 32)
+    archives.enqueue("worker", issue_flow, 1)
+    archives.enqueue("worker", issue_flow, 2)
     other, amp = archives.pending("worker")
     calls = []
 

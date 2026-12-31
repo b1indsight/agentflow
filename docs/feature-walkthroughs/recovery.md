@@ -2,7 +2,7 @@
 
 Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 的执行现场，记录 Flow ID、Attempt、Job 和工作区代次。即使另一台机器能克隆同一仓库，也未必有原执行日志或尚未提交的文件。
 
-按[执行日志检索示例](first-delivery.md#按-flow-追踪执行)从原 Job 找到 `trace_id`。重连时 `job_recovered` 和后续 `job_result` 应沿用原 ID 与原轮次，同一 Job 不应再次启动。已提交的结果补传时，控制端记录 `job_result_replayed`。即使 Flow 已重新开工，旧结果仍按原 `attempt_id` 查询。见[控制端替换测试](../../tests/test_remote_e2e.py)和[回执重放测试](../../tests/test_worker_recovery.py)。
+按[执行日志检索示例](first-delivery.md#按-flow-追踪执行)从原 Job 找到 `trace_id`。重连时 `job_recovered` 和后续 `job_result` 应沿用原 ID 与原轮次，同一 Job 不应再次启动。已提交的结果补传时，控制端记录 `job_result_replayed`。即使 Flow 已重新开工，旧结果仍按原 `attempt_id` 查询。见[控制端替换测试](../../tests/test_remote_e2e.py)和[跨轮次回执重放测试](../../tests/test_worker_recovery.py#L273)。
 
 ## 核对本地升级与结果确认
 

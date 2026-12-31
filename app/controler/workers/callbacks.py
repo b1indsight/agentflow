@@ -112,7 +112,7 @@ class ServerCallbacks:
         self.heartbeat_interval = heartbeat_interval
         workers = WorkerStore(database)
         self.recovery = WorkerRecovery(
-            worker_id, self.epoch, self.jobs, self.stops, self.assignments, self.dispatch, metrics,
+            worker_id, self.epoch, self.jobs, self.stops, self.assignments, self.dispatch,
             workers=workers, now=database.now, interval=timedelta(seconds=poll_interval),
             transport=RecoveryTransport(
                 begin_stop=self._begin_stop,
@@ -123,7 +123,7 @@ class ServerCallbacks:
         self.registration = WorkerRegistration(worker_id, register, self.epoch, workers)
         self.completion = WorkerCompletion(
             worker_id, self.epoch, self.jobs, self.stops, self.assignments, self.dispatch,
-            self.recovery, self.registration, results, coordinator.plugins,
+            self.recovery, self.registration, results, coordinator.plugins, metrics,
         )
         self.assignment_dispatch = AssignmentDispatch(
             worker_id=worker_id, epoch=self.epoch, session=session, dispatch=self.dispatch,

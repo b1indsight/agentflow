@@ -41,7 +41,7 @@ jq -r --arg id "$trace" 'select(.trace_id == $id) | [.attempt_id, .job_id, .role
 
 按 [OpenTelemetry TraceId 规范](https://opentelemetry.io/docs/specs/otel/trace/api/#spancontext)使用非全零的 16 个随机字节，统一表示为 32 个小写十六进制字符。领域层定义 `TraceId` 的格式与生成规则。[FlowStore.insert_flow](../../app/persistence/flows.py#L330) 持久化只读的 `Flow.trace_id: TraceId`。[重新开工](../../app/controler/workflow/service.py#L221)只切换 Attempt，不生成或改写追踪 ID。
 
-[JobStore](../../app/persistence/jobs.py#L176) 在入队事务中将所属 Flow 的值写入只读的 `Job.trace_id: TraceId`。以持久化归属为准，使用推理槽的 Ask 也可能属于 Flow。[独立归档队列](../../app/persistence/attempt_archives.py#L13) 从被归档的 Flow 取得 ID，保留归档对象的原轮次。重复入队保留原记录。
+[JobStore](../../app/persistence/jobs.py#L176) 在入队事务中将所属 Flow 的值写入只读的 `Job.trace_id: TraceId`。以持久化归属为准，使用推理槽的 Ask 也可能属于 Flow。[独立归档队列](../../app/persistence/attempt_archives.py#L12) 从被归档的 Flow 取得 ID，保留归档对象的原轮次。重复入队保留原记录。
 
 ### 分派时传递追踪信息
 
@@ -55,7 +55,7 @@ jq -r --arg id "$trace" 'select(.trace_id == $id) | [.attempt_id, .job_id, .role
 
 [日志白名单](../../app/telemetry/logging.py#L39)增加合法的 `trace_id` 和正整数 `attempt_id`，保留已有的 `flow_id` 和 `job_id`。无所属轮次时省略 `attempt_id`。JSON、文本和转入的标准日志使用相同规则，不增加指标标签。
 
-在[结果事务提交后](../../app/controler/workflow/results.py#L243)记录 `job_result`，用现有原因码区分成功和失败。挂起等待重试时不报完成。[已提交结果的重放](../../app/controler/workers/recovery.py#L375)使用原关联字段和单独的 `job_result_replayed` 事件，避免把补传计为又一次完成。
+在[结果事务提交后](../../app/controler/workflow/results.py#L243)记录 `job_result`，用现有原因码区分成功和失败。挂起等待重试时不报完成。控制端[核实补传的结果已经生效](../../app/controler/workers/completion.py#L147-L151)后，按原 Job 记录 `job_result_replayed`。即使原连接的恢复记录已清理，也能按原轮次检索这次补传。
 
 ### 升级与兼容
 

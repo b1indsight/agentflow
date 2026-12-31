@@ -379,9 +379,7 @@ class ResultApplication:
                 flow.state is FlowState.ARCHIVED or current.attempt_id != flow.current_attempt_id
             ):
                 assert current.attempt_id is not None
-                AttemptArchiveStore(tx).enqueue(
-                    current.assigned_worker_id, flow.id, current.attempt_id, flow.trace_id,
-                )
+                AttemptArchiveStore(tx).enqueue(current.assigned_worker_id, flow, current.attempt_id)
             failure = None
         state = JobState.FAILED if failure else plan.state
         ask_retried: tuple[int, int] | None = None

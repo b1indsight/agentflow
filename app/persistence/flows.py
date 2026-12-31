@@ -658,7 +658,7 @@ class FlowStore(Repository):
         self.transition(flow, FlowEvent.ATTEMPT_ARCHIVED, now=flow.archived_at)
         attempts = AttemptStore(self._db)
         attempt = attempts.get_current_attempt(flow)
-        AttemptArchiveStore(self._db).enqueue(attempts.attempt_worker(attempt.id), flow.id, attempt.id, flow.trace_id)
+        AttemptArchiveStore(self._db).enqueue(attempts.attempt_worker(attempt.id), flow, attempt.id)
         self.release_flow_execution(flow.id)
 
     def observe_archived_merge(

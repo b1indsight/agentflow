@@ -269,6 +269,30 @@ async def test_applied_result_waits_for_successful_ack_without_resuming(server, 
     assert not server.recovery.pending()
 
 
+@pytest.mark.parametrize("receipt", ["applied", "conflict"])
+async def test_late_replay_uses_original_job_after_recovery_retires(server, job_events, receipt):
+    # A newer Attempt owns the dispatch slot when the old worker result arrives again.
+    server.registration.ready = True
+    server.jobs.get_job.return_value = APPLIED
+    server.assignments.record_assignment_result.return_value = receipt
+    bind_recovered_job(server, JOB.model_copy(update={"id": 8, "attempt_id": 2, "assignment_token": "t8"}))
+    result, _ = wire.terminal_items(FAILED)
+    message = wire.worker_message(result, epoch="epoch")
+    if receipt == "conflict":
+        with pytest.raises(ProtocolViolation, match="conflicts with persisted assignment facts"):
+            await server.on_unmatched_reply(result, message)
+        assert not job_events
+        server.metrics.replays.inc.assert_not_called()
+    else:
+        await server.on_unmatched_reply(result, message)
+        replay, = job_events
+        assert replay["event"] == "job_result_replayed"
+        assert (replay["trace_id"], replay["attempt_id"], replay["job_id"]) == (APPLIED.trace_id, APPLIED.attempt_id, 7)
+        server.metrics.replays.inc.assert_called_once_with()
+    assert server.matches_current(8, "t8")
+    server.results.apply.assert_not_awaited()
+
+
 async def test_live_reservation_blocks_inference_until_superseded(server):
     server.registration.ready = True
     server._dispatch_one = AsyncMock(return_value=False)

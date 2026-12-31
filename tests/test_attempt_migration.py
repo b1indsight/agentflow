@@ -9,10 +9,11 @@ from psycopg.types.json import Jsonb
 from app.contracts.conversation import ConversationContent, HistoryItem
 from app.contracts.protocol.execution import terminal_digest
 from app.contracts.receipts import decode_result_inbox
+from app.domain.models import JobKind
 from app.persistence.activity import ActivityStore
 from app.persistence.attempt_archives import AttemptArchiveStore
 from app.persistence.history_archive import HistoryWriter
-from tests.flow_fixtures import activity_record
+from tests.flow_fixtures import activity_record, enqueue_job
 from tests.test_conversation_history import SESSION
 
 
@@ -186,6 +187,27 @@ async def test_upgrade_preserves_ask_preparation(store, completed_open_initial, 
     assert store.results.get_plan(job).digest == current.result_digest != old
     decode_result_inbox(current.result_payload, job_id=job, assignment_token=current.assignment_token,
                         result_digest=current.result_digest)
+
+
+@pytest.mark.isolated_schema
+def test_trace_backfill_skips_console_refresh_only_during_upgrade(store, issue_flow):
+    # Each refresh ranks the Attempt's Jobs, even when only tracing metadata changed.
+    job = enqueue_job(store, issue_flow.id, JobKind.INITIAL)
+    with store.database.connection() as c:
+        c.execute("""
+            ALTER TABLE flows DROP COLUMN trace_id;
+            ALTER TABLE jobs DROP COLUMN trace_id;
+            CREATE TABLE refresh_calls (flow_id BIGINT);
+            CREATE OR REPLACE FUNCTION console_refresh(identity BIGINT, baseline BOOLEAN DEFAULT FALSE)
+            RETURNS VOID LANGUAGE SQL AS $$ INSERT INTO refresh_calls VALUES ($1) $$;
+        """)
+    store.init_db()
+    assert store.jobs.get_job(job.id).trace_id == store.flows.get_flow(issue_flow.id).trace_id
+    assert store.database.scalar("SELECT count(*) FROM refresh_calls") == 0
+    with store.database.connection() as c:
+        c.execute("UPDATE flows SET updated_at=updated_at WHERE id=%s", (issue_flow.id,))
+        c.execute("UPDATE jobs SET updated_at=updated_at WHERE id=%s", (job.id,))
+    assert store.database.scalar("SELECT count(*) FROM refresh_calls") == 2
 
 
 @pytest.mark.isolated_schema

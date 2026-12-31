@@ -594,12 +594,29 @@ CREATE TABLE IF NOT EXISTS task_schedules (
 TRACE_SCHEMA = """
 ALTER TABLE flows ADD COLUMN IF NOT EXISTS trace_id TEXT;
 ALTER TABLE jobs ADD COLUMN IF NOT EXISTS trace_id TEXT;
-UPDATE flows SET trace_id=replace(gen_random_uuid()::text, '-', '') WHERE trace_id IS NULL;
-UPDATE jobs j SET trace_id=f.trace_id FROM flows f
-WHERE j.trace_id IS NULL AND f.id=COALESCE(j.flow_id,
-    CASE WHEN j.kind IN ('attempt_archive','session_archive') THEN (j.payload->>'flow_id')::bigint END);
-UPDATE jobs SET trace_id=replace(gen_random_uuid()::text, '-', '')
-WHERE trace_id IS NULL AND flow_id IS NULL AND kind='ask';
+-- Trace IDs do not affect console facts. Avoid ranking all Jobs once per updated row.
+-- Fresh schemas and offline imports may not have installed the triggers yet.
+DO $$
+DECLARE
+    target regclass;
+    targets regclass[] := ARRAY(
+        SELECT tgrelid::regclass FROM pg_trigger WHERE tgrelid IN ('flows'::regclass, 'jobs'::regclass)
+        AND tgname='console_fact_changed' AND tgenabled='O'
+    );
+BEGIN
+    FOREACH target IN ARRAY targets LOOP
+        EXECUTE format('ALTER TABLE %s DISABLE TRIGGER console_fact_changed', target);
+    END LOOP;
+    UPDATE flows SET trace_id=replace(gen_random_uuid()::text, '-', '') WHERE trace_id IS NULL;
+    UPDATE jobs j SET trace_id=f.trace_id FROM flows f
+    WHERE j.trace_id IS NULL AND f.id=COALESCE(j.flow_id,
+        CASE WHEN j.kind IN ('attempt_archive','session_archive') THEN (j.payload->>'flow_id')::bigint END);
+    UPDATE jobs SET trace_id=replace(gen_random_uuid()::text, '-', '')
+    WHERE trace_id IS NULL AND flow_id IS NULL AND kind='ask';
+    FOREACH target IN ARRAY targets LOOP
+        EXECUTE format('ALTER TABLE %s ENABLE TRIGGER console_fact_changed', target);
+    END LOOP;
+END $$;
 ALTER TABLE flows ALTER COLUMN trace_id SET NOT NULL;
 ALTER TABLE jobs ALTER COLUMN trace_id SET NOT NULL;
 """
