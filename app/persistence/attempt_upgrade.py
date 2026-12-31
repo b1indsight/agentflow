@@ -28,7 +28,11 @@ def convert_receipt(inbox: dict[str, Any], digest: str) -> str:
     terminal = {k: v for k, v in old.items() if k not in ("connection_epoch", "protocol_version")}
     if not matches_terminal_digest(terminal, digest):
         raise ValueError("old receipt checksum mismatch")
-    _remove_session_fields(terminal["result"])
+    result = terminal["result"]
+    _remove_session_fields(result)
+    # Before v69, Ask stored preparation fields directly on the result.
+    if result.get("kind") == "ask" and result.keys() == {"kind", "title", "branch_slug"}:
+        result["output"] = {"title": result.pop("title"), "branch_slug": result.pop("branch_slug")}
     return terminal_digest(terminal)
 
 
