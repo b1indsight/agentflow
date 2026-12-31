@@ -3,6 +3,7 @@
 import hmac
 from dataclasses import dataclass, field
 
+from loguru import logger
 from pluggy import PluginManager
 
 from app.communication.server_protocol import ProtocolViolation
@@ -35,6 +36,8 @@ from app.persistence.assignments import AssignmentStore
 from app.persistence.jobs import JobStore
 from app.persistence.stops import StopIntent, StopStore
 from app.plugins import emit_hook
+from app.telemetry.logging import job_fields
+from app.telemetry.metrics import Metrics
 
 
 @dataclass(frozen=True)
@@ -68,6 +71,7 @@ class WorkerCompletion:
     registration: WorkerRegistration
     results: ResultApplication
     plugins: PluginManager
+    metrics: Metrics | None
     # Historical handshakes have no live execution to own their validated receipt.
     _historical: dict[str, tuple[StopIntent, StopResult]] = field(default_factory=dict, init=False)
 
@@ -140,8 +144,12 @@ class WorkerCompletion:
             raise ProtocolViolation("result conflicts with persisted assignment facts")
         if item.requires_ack:
             self.recovery.update(RecoveryUpdate(self.epoch, job.id, item.assignment_token, "result_received"))
-            if (receipt != "applied" and job.kind is JobKind.CODING
-                    and item.agent_usage and job.result_digest is None):
+            if receipt == "applied":
+                # The original recovery entry can be gone by the time a verified replay arrives.
+                if self.metrics is not None:
+                    self.metrics.replays.inc()
+                logger.bind(**job_fields(job), event="job_result_replayed", reason_code="ok", epoch=self.epoch).info("")
+            elif job.kind is JobKind.CODING and item.agent_usage and job.result_digest is None:
                 assert job.attempt_id is not None
                 emit_hook(self.plugins, "on_agent_usage",
                           worker_id=self.worker_id, attempt_id=job.attempt_id, usage=item.agent_usage)

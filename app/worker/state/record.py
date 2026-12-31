@@ -23,6 +23,7 @@ from app.contracts.protocol.execution import (
     matches_terminal_digest,
 )
 from app.domain.models import CodingBackend, WorkspaceBinding
+from app.domain.tracing import TraceId
 
 _INTEGER = TypeAdapter(StrictInt)
 
@@ -40,6 +41,8 @@ class ExecutionRecord(ProtocolModel):
     version: Annotated[Literal[5], BeforeValidator(_INTEGER.validate_python)] = 5
     coding_agent: CodingBackend | None = None
     job_id: int
+    trace_id: TraceId | None = None
+    attempt_id: int | None = Field(default=None, gt=0)
     flow_id: int | None
     assignment_token: str
     state: Literal["received", "started", "succeeded", "failed"]

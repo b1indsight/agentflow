@@ -55,12 +55,14 @@ async def _next_payload(conn: QueueConnection, item_type):
 
 
 @pytest.mark.parametrize("cleanup_ok", [True, False, "exception", "timeout"])
-async def test_attempt_archive_jobs_settle_without_a_workspace(store, server_runtime, tmp_path, monkeypatch, cleanup_ok):
+async def test_attempt_archive_jobs_settle_without_a_workspace(
+    store, issue_flow, server_runtime, tmp_path, monkeypatch, cleanup_ok,
+):
     # A late session can arrive after the original Attempt released its workspace.
     thread = "T-01a15d70-eb3d-722c-9f6d-563dd65eb0a8"
     archives = AttemptArchiveStore(store.database)
-    archives.enqueue("worker", 1, 1)
-    archives.enqueue("worker", 1, 2)
+    archives.enqueue("worker", issue_flow, 1)
+    archives.enqueue("worker", issue_flow, 2)
     other, amp = archives.pending("worker")
     calls = []
 
@@ -339,6 +341,7 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
                                  messages=[AskMessage(**m) for m in messages], output_schema={"type": "string"},
                                  max_output_bytes=64, timeout_seconds=5)
             arguments = AssignmentArguments(
+                trace_id="1" * 32,
                 job_id=job_id, assignment_token="token", task=AskTask(input=task), model=model, effort=effort,
             )
             await conn.incoming.put(assignment_message(arguments).model_dump_json())
@@ -346,10 +349,13 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
                 async with asyncio.timeout(2):
                     while not calls:
                         await asyncio.sleep(.01)
-                await conn.incoming.put(assignment_message(arguments).model_dump_json())
+                # A trace correction on a live claim must not generate a competing busy result.
+                replay = arguments.model_copy(update={"trace_id": "2" * 32, "trace_attempt_id": 7})
+                await conn.incoming.put(assignment_message(replay).model_dump_json())
                 # A distinct claim is refused while the first is still running.
                 busy_id = execution_call_id(99, "other")
                 other = AssignmentArguments(
+                    trace_id="1" * 32,
                     job_id=99, assignment_token="other",
                     task=AskTask(input=task.model_copy(update={"request_id": busy_id})),
                 )
@@ -393,6 +399,7 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
         task = StandaloneAskInput(request_id=execution_call_id(2, "token-2"),
                              messages=[AskMessage(role="user", content="Name this task")])
         arguments = AssignmentArguments(
+            trace_id="1" * 32,
             job_id=2, assignment_token="token-2", task=AskTask(input=task, coding_agent="codex"),
             model="gpt-6-luna", effort="low",
         )
@@ -406,6 +413,7 @@ async def test_runtime_inference_routes_requested_backend_and_rejects_unauthoriz
         unauthorized_task = StandaloneAskInput(request_id=execution_call_id(3, "token-3"),
                                           messages=[AskMessage(role="user", content="Denied")])
         denied = AssignmentArguments(
+            trace_id="1" * 32,
             job_id=3, assignment_token="token-3", task=AskTask(input=unauthorized_task, coding_agent="amp"),
         )
         await conn.incoming.put(assignment_message(denied).model_dump_json())

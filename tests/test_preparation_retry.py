@@ -109,7 +109,8 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     requests = []
     for job_id, flow_id in ((1, 10), (2, 10), (3, 20)):
         args = assignment_args(job_id=job_id, flow_id=flow_id)
-        job = Mock(id=job_id, kind=JobKind.CODING, uses_workspace=True, budget=None, required_flow_id=flow_id, assignment_token=args.assignment_token,
+        job = Mock(id=job_id, kind=JobKind.CODING, uses_workspace=True, budget=None, trace_id=f"{flow_id:032x}",
+                   flow_id=flow_id, required_flow_id=flow_id, assignment_token=args.assignment_token,
                    state=JobState.RUNNING, assigned_worker_id="worker", workspace=args.workspace,
                    generation=args.generation, attempt_id=args.task.attempt_id)
         jobs[job_id] = job
@@ -122,6 +123,7 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
             messages=[AskMessage(role="user", content="Summarize")],
         )
         jobs[job_id] = Mock(id=job_id, kind=JobKind.ASK, flow_id=flow_id, assignment_token=f"token-{job_id}",
+                            trace_id=f"{flow_id or job_id:032x}", attempt_id=flow_id,
                             state=JobState.RUNNING, assigned_worker_id="worker", workspace="default", generation=1,
                             uses_workspace=False, payload={"ask": AskTask(input=task).model_dump(mode="json")},
                             budget=Mock(invocation=AskInvocation(

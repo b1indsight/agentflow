@@ -17,7 +17,7 @@ from app.persistence.assignments import AssignmentStore
 from app.persistence.jobs import JobStore
 from app.persistence.stops import StopIntent, StopStore
 from app.persistence.workers import WorkerStore
-from app.telemetry.metrics import Metrics
+from app.telemetry.logging import job_fields
 
 _TERMINAL = (JobState.DONE, JobState.FAILED)
 
@@ -186,7 +186,6 @@ class WorkerRecovery:
     stops: StopStore
     assignments: AssignmentStore
     dispatch: DispatchQueue
-    metrics: Metrics | None
     transport: RecoveryTransport
     workers: WorkerStore
     now: Callable[[], datetime]
@@ -369,15 +368,12 @@ class WorkerRecovery:
             raise ProtocolViolation("assignment cannot be synchronized")
         if action is RecoveryAction.REPLAY_APPLIED:
             self.verify_stored_result(job.id, token)
-            if self.metrics is not None:
-                self.metrics.replays.inc()
-            logger.bind(event="job_result", reason_code="ok", job_id=job.id, flow_id=job.flow_id,
-                        worker_id=self.worker_id, epoch=self.epoch).info("")
             self.dispatch.ensure(job.required_flow_id, job_id, token).bind(job)
             return
         if not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch):
             raise ProtocolViolation("assignment can no longer be resumed")
         self.dispatch.ensure(job.required_flow_id, job_id, token).bind(job)
+        logger.bind(**job_fields(job), event="job_recovered", reason_code="ok", epoch=self.epoch).info("")
         if digest is None:
             self.transport.expect_result(job_id, token)
             self._record(replace(entry, result=RecoveryResult.RESUMED, reason=None))

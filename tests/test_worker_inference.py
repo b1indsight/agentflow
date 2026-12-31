@@ -847,6 +847,13 @@ def test_only_current_assignment_can_authorize_standalone_ask_once(store, infere
     assert store.jobs.get_job(queued.id) == claimed
 
     authorized = required(authorize(queued.id, "worker-a", "token", "epoch"))
+    args = ExecuteRequest.from_job(authorized, AskTask.from_job(authorized)).arguments
+    assert args.trace_id == queued.trace_id
+    assert args.flow_id is None and not args.journaled
+    assert args.log_attempt_id == queued.attempt_id
+    if with_flow:
+        assert args.trace_id == store.flows.get_flow(flow_id).trace_id
+        assert args.log_attempt_id is not None
     assert authorized.attempt == 1 and authorized.dispatch_authorized_at is not None
     assert authorized.lease_expires_at >= claimed.lease_expires_at
     assert authorize(queued.id, "worker-a", "token", "epoch") is None

@@ -18,7 +18,9 @@ import app.controler.config as server_config
 import app.controler.runtime as server_runtime
 import app.telemetry.metrics as metrics_module
 from app import cli
+from app.communication.dispatch import Dispatcher
 from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult
+from app.contracts.protocol.queries import ConversationQuery
 from app.controler.config import ServerSettings
 from app.controler.http.api import create_app
 from app.controler.workflow.job_scheduling import JobSchedulingService
@@ -30,17 +32,21 @@ from app.persistence.github_sync import PR_SOURCE
 from app.persistence.metrics import read_snapshot
 from app.telemetry.logging import configure_logging
 from app.telemetry.metrics import Metrics
+from app.worker.transport.framing import WorkerConnectionState
+from app.worker.transport.state import WorkerStateCallbacks
+from tests import wire
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.sync_fixtures import due_checks
 from tests.workspace_fixtures import register_worker
 
 
-async def test_logs_isolate_concurrent_context_and_never_render_exception_payload():
+async def test_logs_isolate_concurrent_context_and_never_render_exception_values():
     output = io.StringIO()
     configure_logging('serve', 'json', output)
 
     async def task(flow_id):
-        with logger.contextualize(flow_id=flow_id, assignment_token='secret-token'):
+        with logger.contextualize(flow_id=flow_id, attempt_id=flow_id + 2, trace_id=str(flow_id) * 32,
+                                  assignment_token='secret-token'):
             await asyncio.sleep(0)
             try:
                 raise ValueError('postgres://private:password@db/payload')
@@ -50,13 +56,52 @@ async def test_logs_isolate_concurrent_context_and_never_render_exception_payloa
     try:
         await asyncio.gather(task(1), task(2))
         rows = [json.loads(line) for line in output.getvalue().splitlines()]
-        assert {row['flow_id'] for row in rows} == {1, 2}
+        assert {(row['flow_id'], row['attempt_id'], row['trace_id']) for row in rows} == {
+            (1, 3, '1' * 32), (2, 4, '2' * 32),
+        }
         assert all(row['exception_type'] == 'ValueError' for row in rows)
         assert all(row['event'] == 'job_failed' for row in rows)
+        logger.bind(trace_id='0' * 32, attempt_id=-1).info('')
+        logger.bind(trace_id='secret-token').info('')
+        for line in output.getvalue().splitlines()[2:]:
+            assert 'trace_id' not in json.loads(line) and 'attempt_id' not in json.loads(line)
         for secret in ('secret-token', 'password', 'raw prompt', 'postgres://', 'payload'):
             assert secret not in output.getvalue()
     finally:
         logger.remove()
+
+
+async def test_mixed_envelope_isolates_execution_traces(monkeypatch):
+    # Two Flow executions can share a frame with an unrelated history query.
+    connection = WorkerConnectionState()
+    connection.set_connected(True)
+    callbacks = WorkerStateCallbacks(
+        worker_id="worker", session=Mock(epoch="epoch-1"), runtime=Mock(), connection=connection, inference=None,
+    )
+
+    async def observe(item, message):
+        logger.info("handled")
+
+    monkeypatch.setattr(callbacks, "on_execute", observe)
+    routes = Dispatcher()
+    callbacks.bind(routes)
+    routes.register("worker.history", ConversationQuery, observe)
+    routes.freeze()
+    first = wire.assignment_args(flow_id=1, job_id=11, attempt_id=21)
+    second = wire.assignment_args(flow_id=2, job_id=12, attempt_id=22).model_copy(update={"trace_id": "2" * 32})
+    message = wire.server_message(
+        wire.assignment_message(first).payload[0], wire.assignment_message(second).payload[0], wire.history_query(23),
+    )
+    output = io.StringIO()
+    configure_logging("worker", "json", output)
+    try:
+        await routes.route(message).run()
+    finally:
+        logger.remove()
+    rows = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [(r.get("trace_id"), r.get("flow_id"), r.get("job_id"), r.get("attempt_id")) for r in rows] == [
+        (first.trace_id, 1, 11, 21), (second.trace_id, 2, 12, 22), (None, None, None, None),
+    ]
 
 
 @pytest.mark.parametrize('error_type', [psycopg.errors.CheckViolation, PoolTimeout])
@@ -236,7 +281,8 @@ def test_serve_preserves_sanitized_uvicorn_logging(monkeypatch, capsys, output_f
             # ASGI failures need their innermost code locations, not just Uvicorn's log site.
             fail_request(24)
         except RuntimeError:
-            logging.getLogger("uvicorn.error").exception("raw exception payload")
+            with logger.contextualize(trace_id="a" * 32, attempt_id=8):
+                logging.getLogger("uvicorn.error").exception("raw exception payload")
 
     monkeypatch.setattr(cli.uvicorn, "run", initialize_server)
     try:
@@ -250,6 +296,8 @@ def test_serve_preserves_sanitized_uvicorn_logging(monkeypatch, capsys, output_f
                 dict(field.split('=', 1) for field in line.split())
                 for line in output.getvalue().splitlines()]
         assert {row["level"] for row in rows} == {"INFO", "ERROR"}
+        assert rows[-1]["trace_id"] == "a" * 32 and str(rows[-1]["attempt_id"]) == "8"
+        assert "trace_id" not in rows[0]
         assert rows[-1]["exception_type"] == "RuntimeError"
         frames = rows[-1]['exception_trace'].split('|')
         assert len(frames) == 16

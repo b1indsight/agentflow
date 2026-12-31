@@ -24,7 +24,8 @@ def legacy(postgresql_url):
         c.execute("""
             DROP VIEW console_facts;
             DROP TABLE flowtool_schema_version;
-            ALTER TABLE flows DROP history_only;
+            ALTER TABLE flows DROP history_only, DROP trace_id;
+            ALTER TABLE jobs DROP trace_id;
             DROP TRIGGER preserve_job_owner ON jobs;
             ALTER TABLE jobs DROP CONSTRAINT ck_jobs_kind_fields, ADD COLUMN inference JSONB;
             DROP INDEX ux_jobs_ask_request;

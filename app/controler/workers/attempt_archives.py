@@ -4,6 +4,8 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from functools import partial
 
+from loguru import logger
+
 from app.communication.dispatch import Dispatcher
 from app.contracts.protocol.common import call_header
 from app.contracts.protocol.messages import WorkerMessageUnion
@@ -32,7 +34,7 @@ class AttemptArchives:
             return
         for job in self.store.pending(self.worker_id, occupied=(flow for flow, _ in self.queue.heads()), limit=1):
             assert job.payload is not None
-            request = FlowArchived(**call_header(), method="worker.flow_archived", **job.payload)
+            request = FlowArchived(**call_header(), method="worker.flow_archived", trace_id=job.trace_id, **job.payload)
             self.current = AttemptArchiveCall(job, request)
             self.queue.enqueue(self.current.request.flow_id, self.current)
 
@@ -46,6 +48,7 @@ class AttemptArchives:
         self.reply_deadline = asyncio.get_running_loop().time() + 60  # Amp CLI timeout is 20 seconds.
         self.routes.expect_reply(entry.request, AttemptArchiveResult, partial(self.on_result, entry),
                                  on_rejected=partial(self.finish, entry))
+        self._log(entry, "job_dispatched", "ok")
         await self.send(entry.request)
         return True
 
@@ -53,9 +56,16 @@ class AttemptArchives:
         await self.finish(entry, result.error_message)
 
     async def finish(self, entry: AttemptArchiveCall, error: str | None) -> None:
-        self.store.finish(entry.job.id, self.worker_id, entry.request.message_id, self.epoch, error)
+        if self.store.finish(entry.job.id, self.worker_id, entry.request.message_id, self.epoch, error):
+            self._log(entry, "job_result", "execution_failed" if error is not None else "ok")
         self.routes.forget_reply(entry.request.message_id)
         self.remove(entry)
+
+    def _log(self, entry: AttemptArchiveCall, event: str, reason: str) -> None:
+        # An independent cleanup owns no workspace. Its request identifies the archived Attempt.
+        logger.bind(event=event, reason_code=reason, trace_id=entry.job.trace_id,
+                    flow_id=entry.request.flow_id, attempt_id=entry.request.attempt_id,
+                    worker_id=self.worker_id, job_id=entry.job.id).info("")
 
     def remove(self, entry: AttemptArchiveCall) -> None:
         self.queue.remove(entry.request.flow_id, entry)

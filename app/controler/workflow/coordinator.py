@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from uuid import uuid4
 
+from loguru import logger
 from pluggy import PluginManager
 
 from app.contracts.protocol.common import MAX_PAYLOAD_ITEMS
@@ -52,6 +53,7 @@ from app.persistence.reviews import ReviewStore
 from app.persistence.stops import StopStore
 from app.persistence.workers import SettingsStore, WorkerStore
 from app.plugins import emit_hook, get_plugin_manager
+from app.telemetry.logging import job_fields
 
 
 @dataclass
@@ -121,9 +123,10 @@ class JobCoordinator:
             )
             if claimed is None:
                 break
-            task = asyncio.create_task(self._initialize_and_enqueue(
-                connection, claimed, worker, token, epoch, enqueue,
-            ))
+            with logger.contextualize(**job_fields(claimed)):
+                task = asyncio.create_task(self._initialize_and_enqueue(
+                    connection, claimed, worker, token, epoch, enqueue,
+                ))
             connection.pending[token] = (claimed, task)
             task.add_done_callback(lambda _: wake())
             if not claimed.uses_workspace:

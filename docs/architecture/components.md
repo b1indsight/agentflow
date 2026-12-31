@@ -151,6 +151,12 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 fork 与普通创建共用[创建事务](../../app/controler/workers/flow/service.py#L174-L217)，都向调用方的 `child_flow_ids` 追加新 ID。[事务加锁](../../app/persistence/database.py#L286-L320)先锁调用方的 Worker，再按 ID 升序锁定调用方和分叉来源，避免相互 fork 时反向加锁。复核调用方、源 Attempt 和工作区绑定后，[Attempt 存储](../../app/persistence/flows.py)读取同一工作区代次的成功初始化记录，用[回执解码器](../../app/contracts/receipts.py)核对任务、分配令牌及摘要。[VCS 模块](../../app/domain/vcs.py)统一校验提交标识，Worker 检出和复用工作区时还会核对指定提交。新 Flow 沿用源分支，仅使用已校验回执中的 SHA 固定提交。回执没有 SHA 时直接按分支初始化。创建完成后，原 MCP 调用返回 `flow_id`。
 
+### 追踪一次 Flow 的所有执行
+
+[FlowStore](../../app/persistence/flows.py) 创建 Flow 时生成符合 [OpenTelemetry 格式](../../app/domain/tracing.py)的 `trace_id`。新一轮沿用原值。普通 Job 和独立归档任务在入队时保存这个 ID。无所属 Flow 的 Ask 单独生成。追踪字段不参与分配校验、工作区授权、终态摘要或指标标签。
+
+[执行请求](../../app/contracts/protocol/execution.py)携带 Job 的 `trace_id`。Worker 从工作区任务取 `attempt_id`，有归属的推理槽请求另带 `trace_attempt_id`，归档沿用原轮次。控制端按已验证分配取回 Job。两端按单条调用绑定日志上下文，同一消息批次内的不同任务相互隔离。[日志输出](../../app/telemetry/logging.py)对 JSON、文本和标准日志统一校验字段。详见[检索示例](../feature-walkthroughs/first-delivery.md#按-flow-追踪执行)和[恢复流程](../feature-walkthroughs/recovery.md)。
+
 ### 分到一个位置，不等于已经启动进程
 
 1. **领取。** 控制端轮询时调用 [`JobSchedulingService.assign_job(worker_id, token, connection_epoch, execute=…, blocked_flows=…)`](../../app/controler/workflow/job_scheduling.py)。三个身份参数分别表示哪台机器、哪次分配、哪条连接。调度器先计算[首次工作区选择](#首次工作区选择)，再领取本机可执行的工作。工作区沿用原 Flow 的绑定，默认槽位可执行无需仓库的 Ask。返回 `None` 表示本次没有领到匹配的工作；返回 `Job` 只意味着分配已记录。

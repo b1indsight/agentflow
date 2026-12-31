@@ -23,9 +23,9 @@ from app.contracts.protocol.execution import (
 from app.contracts.receipts import ResultInbox
 from app.domain.ask import AskFailure, AskInvocation, StandaloneAskInput, StandaloneAskOutput
 from app.domain.models import Job
+from app.domain.tracing import new_trace_id
 from app.persistence.console_schema import CONSOLE_FACTS_VIEW
 from app.persistence.database import (
-    ALIASED_JOB_COLUMNS,
     FLOW_TABLES,
     Row,
     require_current_schema,
@@ -34,7 +34,7 @@ from app.persistence.database import (
     schema_relations,
 )
 from app.persistence.jobs import JobStore
-from app.persistence.schema import JOB_KIND_CONSTRAINT
+from app.persistence.schema import JOB_KIND_CONSTRAINT, TRACE_SCHEMA
 
 
 class StoredInferenceResult(ToolResult):
@@ -71,6 +71,9 @@ def _normalize(row: Row) -> Job:
     raw = budget.pop("current_task", None)
     if budget.get("validation") == "flow_naming":
         budget["validation"] = "text"
+    # A read-only scan can predate the Flow trace backfill. This value is never persisted.
+    if "trace_id" not in row:
+        row = {**row, "trace_id": new_trace_id()}
     job = Job.model_validate({**row, "budget": budget})
     task = AskTask.from_job(job)
     call = job.budget
@@ -113,8 +116,8 @@ def migrate_jobs(c: Connection[Row], *, apply: bool) -> Row:
     jobs = receipts = plans = 0
     with c.cursor(name="ask_migration") as rows:
         rows.itersize = 64
-        rows.execute(f"""
-            SELECT {ALIASED_JOB_COLUMNS}, r.digest AS plan_digest, r.plan
+        rows.execute("""
+            SELECT j.*, r.digest AS plan_digest, r.plan
             FROM jobs j LEFT JOIN result_applications r ON r.job_id=j.id
             WHERE j.budget IS NOT NULL ORDER BY j.id
         """)
@@ -205,6 +208,7 @@ def migrate(database_url: str, *, apply: bool = False) -> Row:
             c.execute(CONSOLE_FACTS_VIEW)
             c.execute(JOB_KIND_CONSTRAINT)
             c.execute("ALTER TABLE jobs DROP COLUMN inference")
+            c.execute(TRACE_SCHEMA)
             require_current_schema(c, schema_relations(c))
         return {"status": "migrated" if apply else "pending", "applied": apply, **counts}
 

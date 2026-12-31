@@ -22,7 +22,7 @@ from app.contracts.protocol.execution import (
     requires_journal,
     terminal_digest,
 )
-from app.contracts.receipts import ResultInbox
+from app.contracts.receipts import ResultInbox, decode_result_inbox
 from app.domain.ask import AskFailure, InferenceCapability, StandaloneAskInput
 from app.domain.attempts import SUPERSEDING_DELIVERY_STATES
 from app.domain.flow_policy import FlowEvent
@@ -778,8 +778,18 @@ class AssignmentStore(Repository):
                     return "rejected"
                 if source == "control" and row.started_at is not None:
                     return "rejected"
-            if row.result_digest is not None:
-                if row.result_digest != digest:
+            if row.result_digest is not None or row.result_payload is not None:
+                # The digest covers the terminal, not its author. A control failure cannot
+                # become a worker replay while waiting for application or after it commits.
+                if row.result_digest != digest or row.result_payload is None:
+                    return "conflict"
+                try:
+                    stored_inbox = decode_result_inbox(
+                        row.result_payload, job_id=row.id, assignment_token=token, result_digest=digest,
+                    )
+                except ValueError:
+                    return "conflict"
+                if stored_inbox.source != source:
                     return "conflict"
                 return "applied" if row.result_applied_at is not None else "pending"
             if isinstance(terminal, Succeeded) and execution_result_kind(terminal.result) != row.execution_kind:

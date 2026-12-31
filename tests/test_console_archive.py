@@ -311,20 +311,22 @@ def test_resume_starts_new_attempt_without_overwriting_archive_or_conversation(s
     assert second_archive is not None and second_archive.metadata["archive_reason"] == "abandoned"
 
 
-def test_attempt_archive_requeues_on_reconnect_and_ignores_late_receipt(store):
+def test_attempt_archive_requeues_on_reconnect_and_ignores_late_receipt(store, flow):
     archives = AttemptArchiveStore(store.database)
-    archives.enqueue("worker", 1, 2)
+    archives.enqueue("worker", flow, flow.required_attempt_id)
     job, = archives.pending("worker")
     register_worker(store, "worker", epoch="first")
     assert archives.claim(job, "old-call", "first")
 
     register_worker(store, "worker", epoch="second")
-    assert archives.pending("worker")[0].id == job.id
+    requeued, = archives.pending("worker")
+    assert requeued.id == job.id
+    assert (requeued.payload["flow_id"], requeued.trace_id) == (flow.id, flow.trace_id)
     assert archives.claim(job, "new-call", "second")
     archives.finish(job.id, "worker", "old-call", "first", None)
     assert store.jobs.get_job(job.id).state is JobState.RUNNING
     archives.finish(job.id, "worker", "new-call", "second", None)
-    archives.enqueue("worker", 1, 2)
+    archives.enqueue("worker", flow, flow.required_attempt_id)
     assert store.jobs.get_job(job.id).state is JobState.DONE
     assert not archives.pending("worker")
 
@@ -349,6 +351,7 @@ def test_archive_is_visible_before_stop_receipt_and_only_original_worker_gets_th
     assert not archives.pending("another-worker")
     cleanup, = archives.pending("w")
     assert cleanup.payload == {"flow_id": flow.id, "attempt_id": attempt.id}
+    assert cleanup.trace_id == flow.trace_id
     control.cancel(store.flows.get_flow(flow.id))
     assert archives.pending("w") == [cleanup]
     assert store.stops.pending_for_worker("w") == [stop]

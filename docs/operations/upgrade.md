@@ -1,5 +1,13 @@
 # 当前版本部署与重启
 
+## 从 v73 迁移至 v74
+
+控制端和 Worker 的执行及归档消息新增必填的 `trace_id`。暂停派发，停止旧版服务，备份 PostgreSQL 和各 Worker 根目录。先启动一个新版控制端，等它完成回填，再启动其余控制端和新版 Worker。协议版本不匹配时无法注册。
+
+- PostgreSQL 升级会锁表，为已有 Flow 和 Job 回填追踪 ID。升级前可在备份上演练，按数据量预留维护时间。旧归档缺少 `flow_id` 时，先按 Attempt 查找所属 Flow。无法确认归属的已结清归档和独立 Ask 各自获得一个 `trace_id`，保留原有归属字段。
+- Worker 自动升级到 [SQLite v13](../architecture/worker-storage.md#迁移与验证)。旧执行记录仍可补传，控制端用原 Job 关联。升级前已写出的日志保持原样。
+- 用 `agentflow workers` 确认上线，再按[日志检索示例](../feature-walkthroughs/first-delivery.md#按-flow-追踪执行)验证两端，恢复派发。需要回退时同时恢复两端备份和对应版本的程序。
+
 ## 从 v72 迁移至 v73
 
 **控制端和各 Worker 启动时分别升级。** 控制端只需访问原 PostgreSQL 和历史目录，无需挂载 Worker 根目录或手动运行会话迁移脚本。空库可直接启动。尚未完成 Ask 迁移的早期 v72 部署，先用 `c2eedcf8` 的源码完成下节步骤。
@@ -50,7 +58,7 @@ agentflow worker-import
 
 ## 协议与数据库版本
 
-当前 serve 与 worker 使用[协议 v73](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
+当前 serve 与 worker 使用[协议 v74](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
 
 早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
 

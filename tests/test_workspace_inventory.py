@@ -50,6 +50,7 @@ def assignment(flow: int, workspace: str, generation: int = 1) -> execution.Assi
 
 def init_assignment(flow: int, workspace: str, generation: int = 1) -> execution.AssignmentArguments:
     return execution.AssignmentArguments(
+        trace_id="1" * 32,
         job_id=flow, flow_id=flow, assignment_token=f"token-{flow}", workspace=workspace, generation=generation,
         task=execution.WorkspaceInitTask(flow_id=flow, attempt_id=flow, repo="owner/repo",
                                base_branch="main"),
