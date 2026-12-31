@@ -349,7 +349,9 @@ async def test_runtime_inference_uses_shared_agent_with_call_local_configuration
                 async with asyncio.timeout(2):
                     while not calls:
                         await asyncio.sleep(.01)
-                await conn.incoming.put(assignment_message(arguments).model_dump_json())
+                # A trace correction on a live claim must not generate a competing busy result.
+                replay = arguments.model_copy(update={"trace_id": "2" * 32, "trace_attempt_id": 7})
+                await conn.incoming.put(assignment_message(replay).model_dump_json())
                 # A distinct claim is refused while the first is still running.
                 busy_id = execution_call_id(99, "other")
                 other = AssignmentArguments(

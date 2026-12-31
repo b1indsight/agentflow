@@ -338,6 +338,12 @@ class AssignmentArguments(ClaimIdentity):
     generation: int | None = Field(default=None, strict=True, gt=0)
     secret: WirePushCapability | None = None
 
+    def is_redelivery_of(self, previous: Self | None) -> bool:
+        """Compare the entire claim and execution inputs except for log correlation."""
+        return previous is not None and self == previous.model_copy(update={
+            "trace_id": self.trace_id, "trace_attempt_id": self.trace_attempt_id,
+        })
+
     @property
     def log_attempt_id(self) -> int | None:
         """Include Flow-owned inference without conferring workspace authority."""

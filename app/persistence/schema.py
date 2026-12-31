@@ -598,23 +598,31 @@ ALTER TABLE jobs ADD COLUMN IF NOT EXISTS trace_id TEXT;
 -- Fresh schemas and offline imports may not have installed the triggers yet.
 DO $$
 DECLARE
-    target regclass;
-    targets regclass[] := ARRAY(
-        SELECT tgrelid::regclass FROM pg_trigger WHERE tgrelid IN ('flows'::regclass, 'jobs'::regclass)
-        AND tgname='console_fact_changed' AND tgenabled='O'
+    target pg_trigger;
+    targets pg_trigger[] := ARRAY(
+        SELECT t FROM pg_trigger t WHERE tgrelid IN ('flows'::regclass, 'jobs'::regclass)
+        AND tgname='console_fact_changed' AND tgenabled IN ('O','A')
     );
 BEGIN
     FOREACH target IN ARRAY targets LOOP
-        EXECUTE format('ALTER TABLE %s DISABLE TRIGGER console_fact_changed', target);
+        EXECUTE format('ALTER TABLE %s DISABLE TRIGGER console_fact_changed', target.tgrelid::regclass);
     END LOOP;
     UPDATE flows SET trace_id=replace(gen_random_uuid()::text, '-', '') WHERE trace_id IS NULL;
     UPDATE jobs j SET trace_id=f.trace_id FROM flows f
     WHERE j.trace_id IS NULL AND f.id=COALESCE(j.flow_id,
         CASE WHEN j.kind IN ('attempt_archive','session_archive') THEN (j.payload->>'flow_id')::bigint END);
+    -- Some legacy cleanups retained only the Attempt. Never invent a Flow for a session-only receipt.
+    UPDATE jobs j SET trace_id=f.trace_id FROM attempts a JOIN flows f ON f.id=a.flow_id
+    WHERE j.trace_id IS NULL AND j.kind IN ('attempt_archive','session_archive')
+        AND j.payload->>'flow_id' IS NULL AND a.id=(j.payload->>'attempt_id')::bigint;
     UPDATE jobs SET trace_id=replace(gen_random_uuid()::text, '-', '')
-    WHERE trace_id IS NULL AND flow_id IS NULL AND kind='ask';
+    WHERE trace_id IS NULL AND flow_id IS NULL AND (
+        kind='ask' OR (kind IN ('attempt_archive','session_archive') AND state IN ('done','failed')
+                       AND payload->>'flow_id' IS NULL)
+    );
     FOREACH target IN ARRAY targets LOOP
-        EXECUTE format('ALTER TABLE %s ENABLE TRIGGER console_fact_changed', target);
+        EXECUTE format('ALTER TABLE %s ENABLE %s TRIGGER console_fact_changed',
+                       target.tgrelid::regclass, CASE WHEN target.tgenabled='A' THEN 'ALWAYS' ELSE '' END);
     END LOOP;
 END $$;
 ALTER TABLE flows ALTER COLUMN trace_id SET NOT NULL;

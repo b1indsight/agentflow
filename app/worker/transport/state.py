@@ -445,7 +445,7 @@ class WorkerStateCallbacks:
         existing = self._jobs.get(arguments.job_id)
         # Redelivery must not produce a competing busy receipt while the original claim is active.
         if (existing is not None and existing.execution is not None
-                and existing.execution.state.assignment == arguments and existing.execution.has_active_task):
+                and existing.execution.has_active_task and arguments.is_redelivery_of(existing.execution.state.assignment)):
             return
         if not arguments.journaled and (arguments.job_id in self._jobs or any(
                 j.execution is not None and not j.execution.state.journaled for j in self._jobs.values())):

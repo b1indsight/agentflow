@@ -1138,6 +1138,17 @@ async def test_state_callbacks_flush_authorize_and_duplicate_execute_skip_settle
         assert 1 not in state_cb._jobs
 
 
+async def test_workspace_redelivery_ignores_only_tracing_metadata(tmp_path):
+    # A replay must preserve the original journal without accepting changed execution inputs.
+    runtime, slots = await _seed_settled_flows(tmp_path)
+    async with _active_flow(runtime, slots[0]) as (active, original):
+        replay = original.model_copy(update={"trace_id": "2" * 32})
+        execution, record = runtime.receive(replay)
+        assert execution is active and record.trace_id == original.trace_id
+        with pytest.raises(WorkerProtocolError, match="changed its execution target"):
+            runtime.receive(replay.model_copy(update={"model": "other-model"}))
+
+
 async def test_restart_job_lookup_decodes_only_target_row(tmp_path, monkeypatch):
     """After restart with empty in-memory assignments, execution_for decodes only the target row."""
 

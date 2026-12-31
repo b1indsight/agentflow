@@ -10,6 +10,7 @@ from app.contracts.conversation import ConversationContent, HistoryItem
 from app.contracts.protocol.execution import terminal_digest
 from app.contracts.receipts import decode_result_inbox
 from app.domain.models import JobKind
+from app.domain.tracing import valid_trace_id
 from app.persistence.activity import ActivityStore
 from app.persistence.attempt_archives import AttemptArchiveStore
 from app.persistence.history_archive import HistoryWriter
@@ -190,6 +191,36 @@ async def test_upgrade_preserves_ask_preparation(store, completed_open_initial, 
 
 
 @pytest.mark.isolated_schema
+def test_settled_session_archives_keep_real_ownership_or_get_an_independent_trace(store, issue_flow):
+    # The v45 Amp queue migration carried only the worker and session for outstanding cleanups.
+    with store.database.connection() as c:
+        c.execute("""
+            ALTER TABLE jobs DROP COLUMN trace_id;
+            ALTER TABLE flows DROP COLUMN trace_id;
+            ALTER INDEX attempt_archive_job_identity RENAME TO worker_archive_job_identity;
+            ALTER TABLE jobs DROP CONSTRAINT ck_jobs_kind_fields;
+            ALTER TABLE jobs ADD CONSTRAINT ck_jobs_kind_fields CHECK (
+                (target_worker_id IS NOT NULL) = (kind='session_archive')
+            );
+        """)
+        for worker, state, attempt in [
+            ("a", "done", None), ("b", "failed", None), ("c", "done", issue_flow.required_attempt_id),
+        ]:
+            c.execute("INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)"
+                      " VALUES ('session_archive',%s,%s,%s,now(),now())",
+                      (state, worker, Jsonb({"flow_id": None, "attempt_id": attempt, "session_id": SESSION})))
+    store.init_db()
+    query = "SELECT flow_id,payload,trace_id FROM jobs WHERE kind='attempt_archive' ORDER BY target_worker_id"
+    rows = store.database.all(query)
+    assert all(row["flow_id"] is None and row["payload"]["flow_id"] is None for row in rows)
+    ids = [row["trace_id"] for row in rows]
+    assert len(set(ids)) == 3 and all(map(valid_trace_id, ids))
+    assert ids[2] == store.flows.get_flow(issue_flow.id).trace_id
+    store.init_db()
+    assert store.database.all(query) == rows
+
+
+@pytest.mark.isolated_schema
 def test_trace_backfill_skips_console_refresh_only_during_upgrade(store, issue_flow):
     # Each refresh ranks the Attempt's Jobs, even when only tracing metadata changed.
     job = enqueue_job(store, issue_flow.id, JobKind.INITIAL)
@@ -197,6 +228,7 @@ def test_trace_backfill_skips_console_refresh_only_during_upgrade(store, issue_f
         c.execute("""
             ALTER TABLE flows DROP COLUMN trace_id;
             ALTER TABLE jobs DROP COLUMN trace_id;
+            ALTER TABLE jobs ENABLE ALWAYS TRIGGER console_fact_changed;
             CREATE TABLE refresh_calls (flow_id BIGINT);
             CREATE OR REPLACE FUNCTION console_refresh(identity BIGINT, baseline BOOLEAN DEFAULT FALSE)
             RETURNS VOID LANGUAGE SQL AS $$ INSERT INTO refresh_calls VALUES ($1) $$;
@@ -204,6 +236,8 @@ def test_trace_backfill_skips_console_refresh_only_during_upgrade(store, issue_f
     store.init_db()
     assert store.jobs.get_job(job.id).trace_id == store.flows.get_flow(issue_flow.id).trace_id
     assert store.database.scalar("SELECT count(*) FROM refresh_calls") == 0
+    assert store.database.scalar("SELECT tgenabled FROM pg_trigger WHERE tgrelid='jobs'::regclass"
+                                 " AND tgname='console_fact_changed'") == "A"
     with store.database.connection() as c:
         c.execute("UPDATE flows SET updated_at=updated_at WHERE id=%s", (issue_flow.id,))
         c.execute("UPDATE jobs SET updated_at=updated_at WHERE id=%s", (job.id,))

@@ -4,7 +4,7 @@
 
 控制端和 Worker 的执行及归档消息新增必填的 `trace_id`。暂停派发，停止旧版服务，备份 PostgreSQL 和各 Worker 根目录。先启动一个新版控制端，等它完成回填，再启动其余控制端和新版 Worker。协议版本不匹配时无法注册。
 
-- PostgreSQL 升级会锁表，为已有 Flow 和 Job 回填追踪 ID。升级前可在备份上演练，按数据量预留维护时间。独立 Ask 按 Job 分配 ID。
+- PostgreSQL 升级会锁表，为已有 Flow 和 Job 回填追踪 ID。升级前可在备份上演练，按数据量预留维护时间。旧归档缺少 `flow_id` 时，先按 Attempt 查找所属 Flow。无法确认归属的已结清归档和独立 Ask 各自获得一个 `trace_id`，保留原有归属字段。
 - Worker 自动升级到 [SQLite v13](../architecture/worker-storage.md#迁移与验证)。旧执行记录仍可补传，控制端用原 Job 关联。升级前已写出的日志保持原样。
 - 用 `agentflow workers` 确认上线，再按[日志检索示例](../feature-walkthroughs/first-delivery.md#按-flow-追踪执行)验证两端，恢复派发。需要回退时同时恢复两端备份和对应版本的程序。
 

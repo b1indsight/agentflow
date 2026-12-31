@@ -51,7 +51,7 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 
 断线后，两边各自掌握一部分证据。新控制端启动时[调用 `recover_abandoned_assignments`](../../app/controler/runtime.py)，[在数据库事务内](../../app/persistence/workers.py)把 worker 标为离线，并为可能已经执行的[作业记录恢复期限](../../app/persistence/workers.py)。工作区绑定没有独立的恢复期限。即使作业超时，[控制端仍保留绑定](../../app/persistence/assignments.py)，直到确认可以安全释放。原 worker 重新注册时，[`WorkerExecution.recovery()`](../../app/worker/execution/lifecycle.py)先收集刚刚结束的执行，再从本地记录生成恢复说明，包括执行器是否还在；[注册消息](../../app/worker/transport/state.py)只带上尚未获确认的记录。断开网络没有删除这些记录。[同一场景的断言](../../tests/test_remote_e2e.py)检查断线时执行器仍活着，重连后原结果获确认，编码调用总数仍是一。
 
-注册发布且断线清理回调安装后，控制端根据工作区当前分配和待确认停止请求[建立对账单](../../app/controler/workers/recovery.py#L196)。连接 epoch 限定本轮对账范围，同一 Job 换 token 后属于另一项分配。拒绝旧报告不会结清当前分配。若[建账查询失败](../../tests/test_worker_handler.py#L408)，连接关闭时仍会清理本轮账单和在线状态，Worker 收不到注册成功回复。
+注册发布且断线清理回调安装后，控制端根据工作区当前分配和待确认停止请求[建立对账单](../../app/controler/workers/recovery.py#L196)。连接 epoch 限定本轮对账范围，同一 Job 换 token 后属于另一项分配。拒绝旧报告不会结清当前分配。若[建账查询失败](../../tests/test_worker_handler.py#L436)，连接关闭时仍会清理本轮账单和在线状态，Worker 收不到注册成功回复。
 
 [控制端处理每页恢复记录](../../app/controler/workers/recovery.py#L223)时，先按 Job 查待确认的停止请求。若未命中且 Worker 带回停止请求 ID，再按 Worker 和请求 ID 查原请求。找到就继续停止握手。其余记录才查 Job，核对工作区任务类型、Worker、分配令牌和双方已有的结果摘要。身份不符或摘要冲突时拒绝恢复。
 
@@ -59,9 +59,9 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 
 [Worker](../../app/worker/transport/state.py) 重新查看原执行器和日志。仍在运行的任务立即发送心跳。已经完成的任务同时补发执行结果和确认请求，包括注册期间刚完成的任务。各任务独立发送，无需等待其他任务的确认。心跳逐条写入，便于对端及时处理传输确认。首轮心跳及待反馈结果写出后，Worker 才对执行器发布连接就绪，同步期间发起的凭据续期会在原连接上等待就绪，等待和请求共用 25 秒超时。断线后请求失败，不会转发到新连接。
 
-[首条有效消息](../../app/controler/workers/callbacks.py)触发核对。停止握手优先。对于活跃执行或尚未应用的结果，控制端先[原子恢复分配](../../app/persistence/assignments.py#L441)，再接回原任务。若结果已应用且摘要一致，控制端重新核验持久化回执并确认，不再应用结果。Worker 收到匹配确认后才把本地日志标为已确认。从注册报告通过校验起，控制端为等待心跳或结果的 Flow 保留队列位置，防止当前连接抢先接收同一 Flow 的推理或覆盖原日志。其他符合条件的 Worker 仍可接收该 Flow 的推理。原分配失效时释放占位。其他 Flow 仍可派发。
+[首条有效消息](../../app/controler/workers/callbacks.py)触发核对。停止握手优先。对于活跃执行或尚未应用的结果，控制端先[原子恢复分配](../../app/persistence/assignments.py#L441)，再接回原任务。控制端先核对已存回执的摘要和来源。若失败回执由控制端写入，即使 Worker 补传了[内容相同的失败](../../tests/test_worker_handler.py#L356)，控制端也会拒绝这次补传，原回执仍由后台处理。已生效的 Worker 回执通过核验后直接确认，不再应用结果。Worker 收到匹配确认后才把本地日志标为已确认。从注册报告通过校验起，控制端为等待心跳或结果的 Flow 保留队列位置，防止当前连接抢先接收同一 Flow 的推理或覆盖原日志。其他符合条件的 Worker 仍可接收该 Flow 的推理。原分配失效时释放占位。其他 Flow 仍可派发。
 
-若结果已提交但确认写入失败，原执行继续占据队首。同一 Flow 的后继任务须等[确认成功](../../tests/test_worker_handler.py#L769)后才能派发。写入期间登记停止时，确认成功只释放 Job，停止记录和已收到的回执保留至停止确认发送成功。`MissingExecution` 表示没有待确认的执行日志，校验并持久化后直接结清。检查[并发与失败用例](../../tests/test_worker_recovery.py#L476)可验证旧回复不会释放等待期间替换的新执行。
+若结果已提交但确认写入失败，原执行继续占据队首。同一 Flow 的后继任务须等[确认成功](../../tests/test_worker_handler.py#L782)后才能派发。写入期间登记停止时，确认成功只释放 Job，停止记录和已收到的回执保留至停止确认发送成功。`MissingExecution` 表示没有待确认的执行日志，校验并持久化后直接结清。检查[并发与失败用例](../../tests/test_worker_recovery.py#L476)可验证旧回复不会释放等待期间替换的新执行。
 
 如果旧的停止确认已从回复缓存淘汰，Worker 可以[重传停止回执和确认请求](../../tests/test_worker_recovery.py#L332)。控制端核对数据库里的原停止请求和回执，保留此次握手的证据直到写入成功。即使相同 Job 和令牌已有新的队列记录，这次回复也不会释放新记录或撤销它的路由。
 

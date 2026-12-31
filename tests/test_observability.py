@@ -18,7 +18,9 @@ import app.controler.config as server_config
 import app.controler.runtime as server_runtime
 import app.telemetry.metrics as metrics_module
 from app import cli
+from app.communication.dispatch import Dispatcher
 from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult
+from app.contracts.protocol.queries import ConversationQuery
 from app.controler.config import ServerSettings
 from app.controler.http.api import create_app
 from app.controler.workflow.job_scheduling import JobSchedulingService
@@ -30,6 +32,9 @@ from app.persistence.github_sync import PR_SOURCE
 from app.persistence.metrics import read_snapshot
 from app.telemetry.logging import configure_logging
 from app.telemetry.metrics import Metrics
+from app.worker.transport.framing import WorkerConnectionState
+from app.worker.transport.state import WorkerStateCallbacks
+from tests import wire
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.sync_fixtures import due_checks
 from tests.workspace_fixtures import register_worker
@@ -64,6 +69,39 @@ async def test_logs_isolate_concurrent_context_and_never_render_exception_values
             assert secret not in output.getvalue()
     finally:
         logger.remove()
+
+
+async def test_mixed_envelope_isolates_execution_traces(monkeypatch):
+    # Two Flow executions can share a frame with an unrelated history query.
+    connection = WorkerConnectionState()
+    connection.set_connected(True)
+    callbacks = WorkerStateCallbacks(
+        worker_id="worker", session=Mock(epoch="epoch-1"), runtime=Mock(), connection=connection, inference=None,
+    )
+
+    async def observe(item, message):
+        logger.info("handled")
+
+    monkeypatch.setattr(callbacks, "on_execute", observe)
+    routes = Dispatcher()
+    callbacks.bind(routes)
+    routes.register("worker.history", ConversationQuery, observe)
+    routes.freeze()
+    first = wire.assignment_args(flow_id=1, job_id=11, attempt_id=21)
+    second = wire.assignment_args(flow_id=2, job_id=12, attempt_id=22).model_copy(update={"trace_id": "2" * 32})
+    message = wire.server_message(
+        wire.assignment_message(first).payload[0], wire.assignment_message(second).payload[0], wire.history_query(23),
+    )
+    output = io.StringIO()
+    configure_logging("worker", "json", output)
+    try:
+        await routes.route(message).run()
+    finally:
+        logger.remove()
+    rows = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [(r.get("trace_id"), r.get("flow_id"), r.get("job_id"), r.get("attempt_id")) for r in rows] == [
+        (first.trace_id, 1, 11, 21), (second.trace_id, 2, 12, 22), (None, None, None, None),
+    ]
 
 
 @pytest.mark.parametrize('error_type', [psycopg.errors.CheckViolation, PoolTimeout])

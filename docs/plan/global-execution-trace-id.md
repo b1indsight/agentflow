@@ -45,9 +45,9 @@ jq -r --arg id "$trace" 'select(.trace_id == $id) | [.attempt_id, .job_id, .role
 
 ### 分派时传递追踪信息
 
-[ExecuteRequest.from_job](../../app/contracts/protocol/execution.py#L404) 从已授权 Job 填入 `AssignmentArguments.trace_id: TraceId`。工作区任务沿用任务中的 `attempt_id`。对于[没有工作区身份的 Ask](../../app/contracts/protocol/execution.py#L101)，分配参数增加可空的 `trace_attempt_id: int | None`，仅在 Job 有所属轮次而任务不携带轮次时填写。它不改变工作区绑定或恢复资格。[归档调用](../../app/contracts/protocol/workspace.py#L83) 增加 `FlowArchived.trace_id: TraceId`，沿用已有的 `attempt_id`。
+[ExecuteRequest.from_job](../../app/contracts/protocol/execution.py#L410) 从已授权 Job 填入 `AssignmentArguments.trace_id: TraceId`。工作区任务沿用任务中的 `attempt_id`。对于[没有工作区身份的 Ask](../../app/contracts/protocol/execution.py#L101)，分配参数增加可空的 `trace_attempt_id: int | None`，仅在 Job 有所属轮次而任务不携带轮次时填写。它不改变工作区绑定或恢复资格。[归档调用](../../app/contracts/protocol/workspace.py#L83) 增加 `FlowArchived.trace_id: TraceId`，沿用已有的 `attempt_id`。
 
-接收端拒绝格式错误或全零的追踪 ID。控制端处理心跳、工具调用、停止和结果时，从已核验分配关系的 Job 读取原轮次，不用 Flow 当前轮次替代。追踪信息只用于观测，不参与鉴权、幂等、结果摘要或模型输入。
+接收端拒绝格式错误或全零的追踪 ID。原分配仍在内存时，Worker [识别重复派发](../../app/contracts/protocol/execution.py#L341)会忽略 `trace_id` 和 `trace_attempt_id`，其余分配参数必须一致。[重启后](../../app/worker/runtime.py#L426-L438)，Worker 只能按本地日志核对 Job、分配令牌、工作区绑定和编码代理。控制端处理心跳、工具调用、停止和结果时，从已核验分配关系的 Job 读取原轮次，不用 Flow 当前轮次替代。追踪信息只用于观测，不参与鉴权、幂等、结果摘要或模型输入。
 
 ### 记录每一步和它所属的轮次
 
@@ -55,13 +55,13 @@ jq -r --arg id "$trace" 'select(.trace_id == $id) | [.attempt_id, .job_id, .role
 
 [日志白名单](../../app/telemetry/logging.py#L39)增加合法的 `trace_id` 和正整数 `attempt_id`，保留已有的 `flow_id` 和 `job_id`。无所属轮次时省略 `attempt_id`。JSON、文本和转入的标准日志使用相同规则，不增加指标标签。
 
-在[结果事务提交后](../../app/controler/workflow/results.py#L243)记录 `job_result`，用现有原因码区分成功和失败。挂起等待重试时不报完成。控制端[核实补传的结果已经生效](../../app/controler/workers/completion.py#L147-L151)后，按原 Job 记录 `job_result_replayed`。即使原连接的恢复记录已清理，也能按原轮次检索这次补传。
+在[结果事务提交后](../../app/controler/workflow/results.py#L243)记录 `job_result`，用现有原因码区分成功和失败。挂起等待重试时不报完成。控制端[在同一事务内核对回执摘要和来源](../../app/persistence/assignments.py#L781-L794)。控制端生成的失败回执即使内容相同，也不进入 Worker 确认流程。只有已生效的 Worker 回执补传时，才按原 Job 记录 `job_result_replayed`。即使原连接的恢复记录已清理，也能按原轮次检索这次补传。
 
 ### 升级与兼容
 
-- PostgreSQL 为每个历史 Flow 补一个 ID，再按原 Flow 回填所有轮次的 Job。归档任务按载荷里的 `flow_id` 回填，无归属的独立 Ask 逐条生成。重复升级不改已有值，不改写历史日志或收据。
+- PostgreSQL 为每个历史 Flow 补一个 ID，再按原 Flow 回填所有轮次的 Job。归档任务优先按载荷里的 `flow_id` 回填，缺失时按 Attempt 查找所属 Flow。[无法确认归属的已结清归档](../../tests/test_attempt_migration.py#L194)和独立 Ask 各自获得一个追踪 ID。重复升级不改已有值，不改写历史日志或收据。
 - [协议 v74](../../app/contracts/protocol/common.py#L13) 拒绝未知字段。新增必填字段随协议升版，控制端和 Worker 需协调升级，版本不符在握手时拒绝。Worker 为新建的[本地执行记录](../../app/worker/state/record.py#L37)保存 `trace_id` 和原 `attempt_id`。历史记录缺值仍可恢复，Worker 省略缺失字段，控制端通过原 Job 关联，避免补造第二个 ID。
-- 参见[组件与消息流](../architecture/components.md#L154)、[工作端存储](../architecture/worker-storage.md)及上述两份操作指南。验证覆盖[远程执行](../../tests/test_remote_e2e.py#L936)、跨轮次恢复、历史回填和[并发日志隔离](../../tests/test_observability.py#L38)用例。
+- 参见[组件与消息流](../architecture/components.md#L154)、[工作端存储](../architecture/worker-storage.md)及上述两份操作指南。验证覆盖[远程执行](../../tests/test_remote_e2e.py#L936)、跨轮次恢复、历史回填和[混合消息的日志隔离](../../tests/test_observability.py#L74)用例。
 
 ## 取舍
 
