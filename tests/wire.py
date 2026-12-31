@@ -149,7 +149,7 @@ def accept_stop(fence: common.StopArguments, result: execution.StopResult) -> ex
 def terminal_items(terminal: execution.TerminalPayload) -> tuple[execution.ExecuteResult, execution.AcceptResultRequest]:
     identity = execution.terminal_id(terminal)
     payload = terminal.result if isinstance(terminal, execution.Succeeded) else None
-    assert not isinstance(payload, (execution.InitialTaskResult, execution.ArchiveResult))
+    assert not isinstance(payload, (execution.InitialTaskResult, execution.HistoricalRevisionResult, execution.ArchiveResult))
     result = execution.ExecuteResult(
         **common.result_header(execution.execution_call_id(terminal.job_id, terminal.assignment_token), identity),
         method="worker.execute", job_id=terminal.job_id, assignment_token=terminal.assignment_token,

@@ -37,6 +37,7 @@ from app.contracts.protocol.execution import (
     ExecuteResult,
     ExecutionStopped,
     Failed,
+    HistoricalRevisionResult,
     InitialTaskResult,
     RecoveryRejected,
     Started,
@@ -614,7 +615,7 @@ class WorkerStateCallbacks:
     async def send_terminal(self, terminal: TerminalPayload, agent_usage: AgentUsage | None) -> None:
         """Publish job results on this session. Only workspace journals require an acceptance call."""
         result_payload = terminal.result if isinstance(terminal, Succeeded) else None
-        if isinstance(result_payload, (InitialTaskResult, ArchiveResult)):
+        if isinstance(result_payload, (InitialTaskResult, HistoricalRevisionResult, ArchiveResult)):
             raise WorkerProtocolError("Historical execution receipts cannot be dispatched")
         if isinstance(result_payload, WorkspaceInitResult) and self._workspace is not None:
             # Publish any generation advance before a continuation can be dispatched.
