@@ -21,6 +21,7 @@ from pydantic import ValidationError
 from app import github
 from app.domain.models import ArchiveReason, DeliveryState
 from app.github import repositories as repo_api
+from app.snapshot_cli import app as snapshot_app
 from app.worker.cli import app as worker_app
 
 if TYPE_CHECKING:
@@ -36,6 +37,7 @@ app.add_typer(project_app, name="project")
 
 inbox_app = typer.Typer(help="durable webhook 运维")
 app.add_typer(inbox_app, name="inbox")
+app.add_typer(snapshot_app, name="snapshot")
 
 
 @inbox_app.command("status")
