@@ -128,6 +128,12 @@ _SERVER_ONLY = {"app.controler", "app.worker", "app.persistence", "app.telemetry
     }),
     ("worker", {"app.controler", "app.persistence", "app.github", "app.telemetry.metrics",
                 "psycopg", "githubkit", "app.contracts.control"}),
+    ("worker/permissions.py", {"app.worker.agents", "app.worker.sandbox"}),
+    ("worker/sandbox", {"app.worker.agents"}),
+    ("worker/agents/cli_process.py", {
+        "app.worker.permissions", "app.worker.sandbox", "app.worker.agents.cli_launcher",
+    }),
+    ("worker/agents/cli_launcher.py", _CODING_BACKENDS),
     ("worker/errors.py", {"app"}),
     ("worker/async_utils.py", {"app"}),
     ("worker/state", {"app.worker.workspace", "app.worker.agents", "app.worker.execution",

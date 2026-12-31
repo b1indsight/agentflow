@@ -30,14 +30,14 @@ from app.worker.agents.amp.history import MAX_RECOVERY, AmpHistory, Capture
 from app.worker.agents.base import (
     CliCodingAgent,
     CliRunContext,
-    ExecutionAccess,
     write_images,
 )
+from app.worker.agents.cli_launcher import CliLauncherFactory, ExecutionAccess
 from app.worker.agents.cli_process import ProcessResult as AmpProcessResult
 from app.worker.agents.cli_process import run_cli_process
 from app.worker.agents.history_file import AmpAttachmentURL
 from app.worker.agents.model_catalog import read_model_catalog
-from app.worker.permissions import FULL_ACCESS, PermissionProfile
+from app.worker.permissions import PermissionProfile
 from app.worker.transfer import WorkerFileService
 from app.worker.workspace.git_identity import disables_amp_coauthor
 
@@ -273,11 +273,12 @@ class AmpCodingAgent(CliCodingAgent):
     extra_env: ClassVar[Mapping[str, str]] = MappingProxyType({"AMP_SKIP_UPDATE_CHECK": "1"})
 
     def __init__(self, *, trusted_host: bool = False, timeout: float = 1200.0,
-                 max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS,
+                 max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile | None = None,
+                 launcher_factory: CliLauncherFactory | None = None,
                  history_root: Path | None = None):
         super().__init__(
             trusted_host=trusted_host, timeout=timeout,
-            max_output_bytes=max_output_bytes, permissions=permissions,
+            max_output_bytes=max_output_bytes, permissions=permissions, launcher_factory=launcher_factory,
         )
         self._history = AmpHistory(history_root) if history_root else None
 
@@ -357,19 +358,13 @@ class AmpCodingAgent(CliCodingAgent):
     @staticmethod
     async def run_process(
         args: list[str], *, cwd: Path | None = None, env: dict[str, str] | None = None,
-        input_text: str | None = None, timeout: float = 1200,
+        timeout: float = 1200,
         max_stdout: int = 8 * 1024 * 1024,
         timeout_kind: Literal["total", "idle"] = "total",
         max_file_bytes: int | None = None,
         stream_stdout: Callable[[bytes], None] | None = None,
     ) -> AmpProcessResult:
-        """Supervise coding, read-only exports and downloads with bounded pipes and cleanup.
-
-        Prompts travel on stdin, never argv. Coding selects idle time since the
-        last nonempty stdout/stderr read; read-only calls retain total deadlines.
-        Downloads impose a kernel file-size limit before exec, without an unsafe
-        preexec_fn in this multithreaded worker. Coding authorization stays in _run.
-        """
+        """Run thread maintenance with bounded pipes and an optional download size limit."""
         command = [AMP_BIN, *args]
         if max_file_bytes is not None:
             command = [
@@ -381,7 +376,7 @@ class AmpCodingAgent(CliCodingAgent):
             ]
         return await run_cli_process(
             command, cwd=cwd, env=env if env is not None else amp_environment(),
-            input_data=input_text, timeout=timeout, max_stdout=max_stdout, timeout_kind=timeout_kind,
+            timeout=timeout, max_stdout=max_stdout, timeout_kind=timeout_kind,
             stream_stdout=stream_stdout,
         )
 
@@ -396,7 +391,7 @@ class AmpCodingAgent(CliCodingAgent):
         return None
 
     async def _run_cli(
-        self, prompt: str, cwd: Path, *, session_id: str | None,
+        self, prompt: str, *, session_id: str | None,
         output_schema: Path | None, context: CodingExecutionContext | None,
         model: str | None, effort: str | None, run: CliRunContext,
     ) -> CodingExecutionResult:
@@ -419,7 +414,7 @@ class AmpCodingAgent(CliCodingAgent):
             paths = write_images(context.images, run.run_dir)
             extra += "\n\nView the attached task images with view_media:\n" + "\n".join(map(str, paths))
         prompt = add_backend_instructions(prompt, extra)
-        if context and context.github and await disables_amp_coauthor(cwd):
+        if context and context.github and await disables_amp_coauthor(run.launcher.cwd):
             run.environment["AMP_DISABLE_AMP_COAUTHOR_TRAILER"] = "1"
         args = (["threads", "continue", session_id] if session_id else []) + [
             "--mcp-config", json.dumps(mcp), "--executor", "local",
@@ -442,9 +437,9 @@ class AmpCodingAgent(CliCodingAgent):
         stream = _AmpStream(session_id, require_shell=run.access == "write", capture=capture)
         complete = False
         try:
-            process = await AmpCodingAgent.run_process(
-                args, cwd=cwd, env=run.environment, input_text=prompt,
-                timeout=self.timeout, timeout_kind="idle", stream_stdout=stream.feed,
+            process = await run.launcher.run(
+                [AMP_BIN, *args], env=run.environment, input_data=prompt,
+                timeout=self.timeout, stream_stdout=stream.feed,
             )
         except asyncio.CancelledError:
             if session_id is None:

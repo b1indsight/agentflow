@@ -24,11 +24,12 @@ from app.worker.agents.base import (
     mcp_endpoint,
     write_images,
 )
+from app.worker.agents.cli_launcher import CliLauncherFactory
 from app.worker.agents.codex.app_server import run_app_server
 from app.worker.agents.codex.history import CodexRollouts, page_codex_history, read_usage
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import read_model_catalog
-from app.worker.permissions import FULL_ACCESS, PermissionProfile
+from app.worker.permissions import PermissionProfile
 
 CODEX_BIN = "codex"
 
@@ -51,11 +52,12 @@ class CodexAgent(CliCodingAgent):
     trusted_host_requirement = "Codex trusted-host full-access execution"
 
     def __init__(self, *, trusted_host: bool = False, timeout: float = 1200.0,
-                 max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile = FULL_ACCESS,
+                 max_output_bytes: int = 8 * 1024 * 1024, permissions: PermissionProfile | None = None,
+                 launcher_factory: CliLauncherFactory | None = None,
                  history_store: HistoryStore | None = None):
         super().__init__(
             trusted_host=trusted_host, timeout=timeout,
-            max_output_bytes=max_output_bytes, permissions=permissions,
+            max_output_bytes=max_output_bytes, permissions=permissions, launcher_factory=launcher_factory,
         )
         self._history_store = history_store
         self._rollouts = CodexRollouts()
@@ -87,13 +89,13 @@ class CodexAgent(CliCodingAgent):
         return page_codex_history(query, rows)
 
     async def _run_cli(
-        self, prompt: str, cwd: Path, *, session_id: str | None,
+        self, prompt: str, *, session_id: str | None,
         output_schema: Path | None, context: CodingExecutionContext | None,
         model: str | None, effort: str | None, run: CliRunContext,
     ) -> CodingExecutionResult:
         """Supervise one isolated Codex App Server stdio process per execution."""
         sandbox = "danger-full-access" if run.access == "write" else "read-only"
-        thread: dict = {"cwd": str(cwd), "approvalPolicy": "never", "sandbox": sandbox}
+        thread: dict = {"cwd": str(run.launcher.cwd), "approvalPolicy": "never", "sandbox": sandbox}
         if session_id is not None:
             if model is None:
                 try:
@@ -126,7 +128,8 @@ class CodexAgent(CliCodingAgent):
 
         async with recording as writer:
             return await run_app_server(
-                args, cwd=cwd, environment=run.environment, secrets=run.secrets, history=writer,
+                args, launcher=run.launcher, environment=run.environment,
+                secrets=run.secrets, history=writer,
                 session_id=session_id, thread=thread, turn=turn, model=model,
                 timeout=self.timeout, max_output_bytes=run.max_output_bytes,
                 on_session_started=context.on_session_started if context else None,

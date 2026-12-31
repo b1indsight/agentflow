@@ -84,6 +84,10 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 [执行器](../../app/worker/execution/executor.py)通过同一个[编码接口](../../app/worker/agents/base.py)启动或恢复 Codex、Amp、Agy。新会话使用本次任务指定的编码设置，恢复已有会话不会把后来的全局默认设置强加给它。
 
+[WorkerRuntime](../../app/worker/runtime.py) 为三个驱动注入同一个[启动器工厂](../../app/worker/agents/cli_launcher.py)。每次开始或恢复调用时，`CliCodingAgent` 根据工作目录和调用模式绑定一个独立的 `CliLauncher`。三个驱动按 `CliRunContext.access` 设置原生工具权限，再通过本次调用的启动器运行命令。共享 Agent 不保存任务目录或本次授权。
+
+启动器在每次启动前将最终命令、绑定目录和 [Worker 权限](../../app/worker/permissions.py) 交给[平台兼容层](../../app/worker/sandbox/__init__.py)，把返回的命令交给[进程执行模块](../../app/worker/agents/cli_process.py)。当前默认策略为 `FULL_ACCESS`，兼容层原样返回命令，不增加系统隔离。受限策略在清空旧进程记录前被拒绝。模型目录查询、用量查询、Amp 线程维护与附件下载、Bub 继续直接使用进程执行模块。
+
 工作区准备和独立推理共用[单轮 Ask 输入输出](../../app/domain/ask.py)。输入包含消息、可选的输出 Schema、字节预算和超时。输出通过请求 ID 和摘要关联输入，`parse_for` 检查字节数并按需严格解析 JSON，字段语义由调用方校验。独立 Ask 的 `StandaloneAskInput` 要求有限超时，`StandaloneAskOutput` 检查输出是否匹配本次请求。[工作区准备](../../app/worker/execution/preparation.py)根据本地技能快照组装提示词，使用[带图片和会话标识的扩展协议](../../app/contracts/protocol/ask.py)。两条路径在 Agent Worker 中共用[单轮执行入口](../../app/worker/execution/ask.py)，统一传递模型设置、输出上限和超时，并关联请求与结果。独立推理保留消息角色，不传工作区上下文。工作区准备使用原始提示词、图片和技能目录，临时 Schema 文件写在仓库外。
 
 协议 v72 中，工作区准备和独立推理都通过 [JobStore.enqueue_ask](../../app/persistence/jobs.py) 入队。原始输入冻结在 `jobs.payload.ask`，失败消费状态记录在 `jobs.failure_consumed`。详见[两类 Ask 的验收表](ask-acceptance.md)。调度器选择槽位后，控制端在派发队列中登记同一种执行记录。两类任务的调用 ID 都由 Job ID 和分配令牌生成。独立 Ask 在 `jobs.budget.invocation` 中记录请求 ID 和超时，结合冻结输入还原本次调用并校验回执。旧格式由[离线迁移脚本](../../scripts/migrate_ask.py)一次性转换。控制端通过 [worker.execute 和 worker.stop](../../app/contracts/protocol/execution.py) 派发和停止任务。
