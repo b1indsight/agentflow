@@ -183,23 +183,15 @@ const statusDie = (
   </span>
 );
 
-const inboxPhases = phases.filter(([p]) => p === "blocked" || p === "review");
-const sidebarGroups: {
-  key: string;
-  label: string;
-  members: (readonly [Phase, string])[];
-}[] = [
+const phaseLabels = Object.fromEntries(phases);
+const sidebarGroups = [
   {
     key: "inbox",
     label: "Inbox",
-    members: inboxPhases,
+    members: ["blocked", "review", "running", "queued"],
   },
-  ...phases.map((phase) => ({
-    key: phase[0],
-    label: phase[1],
-    members: [phase],
-  })),
-];
+  { key: "archived", label: phaseLabels.archived, members: ["archived"] },
+] as const;
 const flowTabs = [
   { value: "overview", label: "概览" },
   { value: "conversation", label: "会话" },
@@ -627,9 +619,9 @@ function Detail({
         </div>
         <SidebarList columns={columns}>
           {sidebarGroups.map(({ key, label, members }) => {
-            const group = members.flatMap(([p]) => columns[p].items);
+            const group = members.flatMap((p) => columns[p].items);
             const inbox = key === "inbox";
-            const count = members.reduce((total, [p]) => total + counts[p], 0);
+            const count = members.reduce((total, p) => total + counts[p], 0);
             return (
               <SavedDetails
                 open={key !== "archived"}
@@ -651,8 +643,8 @@ function Detail({
                 >
                   {(i) => (
                     <button
-                      data-slide-id={inbox ? undefined : group[i].id}
-                      data-inbox-id={inbox ? group[i].id : undefined}
+                      data-slide-id={group[i].id}
+                      title={flowLabel(group[i])}
                       className={`flow-tab phase-${group[i].phase}${group[i].id === id ? " active" : ""}`}
                       aria-current={group[i].id === id ? "page" : undefined}
                       onClick={() => {
@@ -678,12 +670,11 @@ function Detail({
                 {inbox &&
                   !group.length &&
                   members.every(
-                    ([p]) =>
+                    (p) =>
                       !columns[p].busy && !columns[p].error && !columns[p].next,
-                  ) && (
-                    <p className="inbox-note">当前筛选下暂无待人工处理的任务</p>
-                  )}
-                {members.map(([p, phaseLabel]) => {
+                  ) && <p className="inbox-note">当前筛选下暂无未归档任务</p>}
+                {members.map((p) => {
+                  const phaseLabel = phaseLabels[p];
                   const c = columns[p];
                   const label = c.error
                     ? `重试读取${phaseLabel}任务`
@@ -759,10 +750,10 @@ type SidebarListProps = {
   children: ReactNode;
 };
 
-// Phase rows move between lists. Headings and Inbox copies keep their DOM identity.
+// Flow IDs survive moves within Inbox and across lists. Controls keep their DOM identity.
 type VisibleRows = Map<
-  string | HTMLElement,
-  { row: HTMLElement; group: Element; center: number }
+  number | HTMLElement,
+  { row: HTMLElement; center: number }
 >;
 
 /** Read both layouts around the React commit, before the browser paints the new group. */
@@ -785,9 +776,8 @@ class SidebarList extends Component<SidebarListProps, {}, VisibleRows | null> {
       )
         continue;
       // Empty group headings have less padding, so align their text by center.
-      rows.set(row.dataset.slideId ?? row, {
+      rows.set(row.dataset.slideId ? Number(row.dataset.slideId) : row, {
         row,
-        group: row.closest("details")!,
         center: rect.top + rect.height / 2,
       });
     }
@@ -809,12 +799,21 @@ class SidebarList extends Component<SidebarListProps, {}, VisibleRows | null> {
     before?: VisibleRows | null,
   ) {
     if (!before?.size) return;
-    // A phase change replaces the source button even when its destination is
-    // collapsed or offscreen. Same-phase refreshes keep the active slide.
-    const removed = [...before].some(
-      ([id, { row }]) => typeof id === "string" && !row.isConnected,
-    );
-    if (!removed) return;
+    // A keyed Inbox row survives a phase change. Track the Flow even when
+    // its destination is collapsed or outside the rendered window.
+    const previousPhase = new Map<number, Phase>();
+    for (const [phase] of phases) {
+      for (const item of previous.columns[phase].items)
+        previousPhase.set(item.id, phase);
+    }
+    const changed = new Set<number>();
+    for (const [phase] of phases) {
+      for (const item of this.props.columns[phase].items) {
+        const from = previousPhase.get(item.id);
+        if (from && from !== phase) changed.add(item.id);
+      }
+    }
+    if (!changed.size) return;
 
     const timing = {
       duration: 320,
@@ -827,28 +826,15 @@ class SidebarList extends Component<SidebarListProps, {}, VisibleRows | null> {
     })) {
       if (animation.id === timing.id) animation.cancel();
     }
-    const after = this.visibleRows();
-    const moved = [...after].some(([id, { group }]) => {
+    for (const [id, { row, center }] of this.visibleRows()) {
       const from = before.get(id);
-      return from && from.group !== group;
-    });
-    if (!moved) return;
-
-    // A clipped or virtualized Inbox entry may already belong to the list.
-    const previousInbox = new Set(
-      inboxPhases.flatMap(([phase]) =>
-        previous.columns[phase].items.map((item) => item.id),
-      ),
-    );
-    for (const [id, { row, group, center }] of after) {
-      const from = before.get(id);
+      const moving = typeof id === "number" && changed.has(id);
       if (!from) {
-        // Retargeting movement must not interrupt an ongoing fade.
+        // A previously clipped Inbox row is not a new arrival.
         if (
-          group.classList.contains("rail-inbox") &&
+          row.closest(".rail-inbox") &&
           (row.classList.contains("inbox-note") ||
-            (row.dataset.inboxId &&
-              !previousInbox.has(Number(row.dataset.inboxId))))
+            (moving && previousPhase.get(id) === "archived"))
         )
           row.animate(
             { opacity: [0, 0, 1] },
@@ -861,7 +847,7 @@ class SidebarList extends Component<SidebarListProps, {}, VisibleRows | null> {
       row.animate(
         {
           transform: [`translateY(${offset}px)`, "translateY(0)"],
-          zIndex: from.group === group ? "auto" : [1, 1],
+          zIndex: moving ? [1, 1] : "auto",
         },
         timing,
       );

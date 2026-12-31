@@ -32,9 +32,8 @@ function consoleLocators(page: Page) {
   return {
     ...within(page),
     railTabs: (phase: Phase) =>
-      page.locator(`.rail-group.phase-${phase} .flow-tab`),
-    railCount: (phase: Phase) =>
-      page.locator(`.rail-group.phase-${phase} .count`),
+      page.locator(`.rail-group .flow-tab.phase-${phase}`),
+    archived: page.locator(".rail-group.phase-archived"),
     cards: (phase: Phase) => page.locator(`.column.phase-${phase} .card`),
     article: (key: string) => page.locator(`article[data-entry="${key}"]`),
     entry: (key: string) => page.locator(`[data-entry="${key}"]`),
