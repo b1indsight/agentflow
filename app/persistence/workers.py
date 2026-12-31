@@ -22,10 +22,10 @@ from app.domain.models import (
     WorkspaceInventory,
 )
 from app.domain.scheduling.resources import ResourceSnapshot
-from app.persistence.attempt_archives import AttemptArchiveStore
 from app.persistence.database import Database, Repository, Row, required
 from app.persistence.jobs import WORKSPACE_KINDS_SQL, WRITABLE_JOB_SQL, JobStore
 from app.persistence.scheduling import WaitStore
+from app.persistence.worker_jobs import requeue_worker_jobs
 
 
 class SettingsConflict(Exception):
@@ -344,7 +344,7 @@ def _fence_recovery(
     tx: Database, deadline: datetime | None, now: datetime, worker_id: str | None = None,
 ) -> None:
     """Fence lost assignments under worker locks. Replacement preserves existing workspace deadlines."""
-    AttemptArchiveStore(tx).requeue_disconnected(worker_id)
+    requeue_worker_jobs(tx, worker_id)
     candidates = tx.all(
         "SELECT id,flow_id FROM jobs"
         f" WHERE kind IN {WORKSPACE_KINDS_SQL} AND state='running' AND {WRITABLE_JOB_SQL}"

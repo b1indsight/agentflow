@@ -35,7 +35,7 @@ from app.domain.attempts import (  # noqa: F401 -- public model imports
 )
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.identity import IdentityRef
-from app.domain.jobs import CodingPurpose, JobKind, JobState
+from app.domain.jobs import WORKER_JOB_KINDS, CodingPurpose, JobKind, JobState
 from app.github.apps import PushCapability  # noqa: F401 -- public model import
 
 # --------------------------------------------------------------------------- 枚举
@@ -199,7 +199,7 @@ class Flow(BaseModel):
 
     def accepts(self, kind: JobKind) -> bool:
         """Finalization never authorizes more coding, even if its PR is reopened."""
-        if self.history_only or kind is JobKind.ARCHIVE:
+        if self.history_only or kind is JobKind.ARCHIVE or kind in WORKER_JOB_KINDS:
             return False
         return self.state in WORKING_STATES and self.archive_reason is None
 
@@ -281,11 +281,14 @@ class Job(BaseModel):
     def _kind_fields(self) -> Job:
         if (self.flow_id is None) != (self.attempt_id is None):
             raise ValueError("Flow and Attempt provenance must be present together")
-        if self.kind is JobKind.ATTEMPT_ARCHIVE:
-            if self.target_worker_id is None or self.flow_id is not None or self.budget is not None:
-                raise ValueError("Attempt archive jobs require a target worker and independent lifecycle")
+        if self.kind in WORKER_JOB_KINDS:
+            if (self.target_worker_id is None or self.flow_id is not None or self.budget is not None
+                    or self.payload is None or self.workspace is not None or self.generation is not None):
+                raise ValueError("Worker jobs require a target and payload without a Flow or slot")
+        elif self.target_worker_id is not None:
+            raise ValueError("only Worker jobs can target a worker")
         elif self.budget is not None:
-            if self.kind is not JobKind.ASK or not (self.payload or {}).get("ask") or self.target_worker_id is not None:
+            if self.kind is not JobKind.ASK or not (self.payload or {}).get("ask"):
                 raise ValueError("a frozen inference call requires a standalone Ask payload")
         elif self.flow_id is None:
             raise ValueError("coding jobs require a Flow and cannot contain inference")
@@ -324,7 +327,7 @@ class Job(BaseModel):
     @property
     def required_flow_id(self) -> int:
         """Workspace jobs and local merge notices belong to a Flow."""
-        if self.budget is not None or self.kind is JobKind.ATTEMPT_ARCHIVE or self.flow_id is None:
+        if self.budget is not None or self.kind in WORKER_JOB_KINDS or self.flow_id is None:
             raise ValueError(f"{self.kind.value} jobs have no coding Flow authority")
         return self.flow_id
 

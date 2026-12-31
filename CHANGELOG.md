@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- 控制端将 `worker.provision` 记为持久化 Job。断线后按最新库存和配额重新领取，容量请求不占执行槽。[核对恢复结果](docs/feature-walkthroughs/recovery.md#核对容量任务是否恢复)
+
 - Flow 详情侧栏只保留 Inbox 和已归档。Inbox 按受阻、待审核、进行中、待处理排序，任务状态变化时保留整行滑动和立方体动效。
 
 - Flow 搜索和历史读取默认限同一 GitHub App 安装下的同仓库任务。管理员可用 `AGENTFLOW_FLOW_READ_RULES` 为单个 Flow 开放一个或多个跨仓目标，授权不扩展到 Fork。[配置和验证](docs/feature-walkthroughs/first-delivery.md#验证-flow-搜索范围)

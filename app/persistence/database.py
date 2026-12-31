@@ -34,9 +34,11 @@ from app.persistence.schema import (
     FILE_GRANTS,
     GITHUB_SYNC_UPGRADE,
     JOB_FLOW_KIND_INDEX,
+    JOB_KIND_CONSTRAINT,
     MERGE_SCHEMA,
     NOTIFY_SCHEMA,
     NOTIFY_UPGRADE,
+    PROVISION_INDEX,
     REVIEW_BATCH_JOB_INDEX,
     SCHEDULING_EDGE_UPGRADE,
     SCHEDULING_SCHEMA,
@@ -247,6 +249,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
     if (not {"ix_console_activity_attempt_key", "ux_console_flow_evidence"} <= relations.keys()
             or connection.execute(OBSOLETE_ACTIVITY_INDEXES).fetchone()):
         updates.append(ACTIVITY_INDEXES)
+    if "ux_jobs_active_provision" not in relations:
+        updates.extend((JOB_KIND_CONSTRAINT, PROVISION_INDEX))
     if "ix_jobs_flow_kind" not in relations:
         updates.append(JOB_FLOW_KIND_INDEX)
     if ("flows", "priority") not in columns or ("flows", "depends_on") not in columns:
@@ -446,8 +450,8 @@ class Database:
         """Apply all schema declarations on bootstrap, or only pending updates on v3."""
         with self.connection() as connection:
             relations = schema_relations(connection)
-            if "worker_archive_job_identity" in relations:
-                # Serialize concurrent v72 startups before schema probes take shared locks.
+            if "worker_archive_job_identity" in relations or ("jobs" in relations and "ux_jobs_active_provision" not in relations):
+                # Serialize jobs constraint upgrades before schema probes take shared locks.
                 connection.execute("LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE")
                 relations = schema_relations(connection)
             statements = _pending_schema_updates(connection, relations) if relations else SCHEMAS

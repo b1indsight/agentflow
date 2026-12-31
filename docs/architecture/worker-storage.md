@@ -16,6 +16,14 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 协议 v66 在 Worker 主行记录跨仓库执行上限，旧库补列默认 10。控制端统计同一 Worker 所有仓库目录行非空的 `current_job_id`，包含已领取待准备、清单缺失但尚未安全释放的分配。默认推理目录和仅保留绑定的工作区不占名额。结果应用和停止回执沿用[原分配身份校验](../../app/persistence/stops.py)，无需维护额外计数器。
 
+## 控制端怎样记录工作区容量任务？
+
+[ProvisionStore](../../app/persistence/provisioning.py) 将 `worker_provision` 写入控制端 PostgreSQL 的 `jobs`。同一 `target_worker_id` 和 `payload.repository` 只能有一条 queued 或 running 记录。`target_count` 是仓库配额扣除缺报但仍受保护的目录后的绝对目标。任务没有 Flow、Attempt 或执行槽。排队中的 initial 可以在收到库存后立即领取，无需等容量回执。
+
+[WorkerJobStore](../../app/persistence/worker_jobs.py) 与 Attempt 归档共用分配及结算逻辑。领取时核对 Worker 当前连接和库存代次，写入 RPC 消息 ID 作为 `assignment_token`。结果必须匹配运行中的 Job、任务类型、Worker、令牌和当前连接代次。连接替换、断开或控制端启动时，[WorkerStore](../../app/persistence/workers.py) 清除运行中任务的分配并重新排队。
+
+现有 v3 库在[控制端启动](../../app/persistence/database.py)时锁定 jobs 表，更新类型约束并创建部分唯一索引 `ux_jobs_active_provision`。升级前应为表锁和索引创建留出时间。原有内存请求由新连接按库存重新计算。Worker 协议和 SQLite 无需升级。
+
 ## 会话读取
 
 [绑定表项](../../app/worker/state/sessions.py)使用 `kv` 的 `attempt/{attempt_id}/session` 键。首次写入后，同一 Attempt 只能重复登记相同的原生 ID。续聊、修订、历史查询和归档都从本机取回该值。已有 Codex 记录可直接按 Attempt 查询。备份时保留完整 Worker 根目录。
