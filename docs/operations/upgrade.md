@@ -1,9 +1,5 @@
 # 当前版本部署与重启
 
-## 从 v74 迁移至 v75
-
-追加任务和工作流结果新增文件预览字段。控制端和 Worker 都会拒绝未知的协议字段，需要一起升级到[协议 v75](../../app/contracts/protocol/common.py)。暂停派发，等在途任务结清，更新两端并确认 Worker 上线后恢复派发。本次无需迁移数据库。旧消息中已有的文件链接可以打开，未登记的本地路径不会回填。
-
 ## 从 v73 迁移至 v74
 
 控制端和 Worker 的执行及归档消息新增必填的 `trace_id`。暂停派发，停止旧版服务，备份 PostgreSQL 和各 Worker 根目录。先启动一个新版控制端，等它完成回填，再启动其余控制端和新版 Worker。协议版本不匹配时无法注册。
@@ -62,7 +58,7 @@ agentflow worker-import
 
 ## 协议与数据库版本
 
-当前 serve 与 worker 使用[协议 v75](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
+当前 serve 与 worker 使用[协议 v74](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
 
 早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
 

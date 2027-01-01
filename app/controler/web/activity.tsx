@@ -625,9 +625,7 @@ function MessageBody({
     }
   }
   const onFileOpen =
-    (entry.source === "worker" ||
-      entry.source === "workflow_result" ||
-      entry.source === "agent_task") &&
+    (entry.source === "worker" || entry.source === "workflow_result") &&
     typeof openFile === "function"
       ? openFile
       : undefined;

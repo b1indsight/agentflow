@@ -40,7 +40,7 @@ from app.worker.agent_models import (
 )
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.history_file import AmpAttachmentURL
-from app.worker.agents.history_links import activity_files
+from app.worker.agents.history_links import link_result
 from app.worker.execution.ask import AskExecutionError, AskRunner
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
 from app.worker.execution.merge_check import JobMergeCheck
@@ -317,11 +317,11 @@ class WorkerExecutor:
                     execution, task, capability, tool_caller, agent, assignment, workspace,
                     vcs_context, skill_dirs, answer_sha, session_id,
                 )
-                if register := self.register_activity:
+                if result.output and (register := self.register_activity):
                     try:
-                        result.activity_files = await activity_files(
-                            task, result, lambda source: register(assignment.binding, source),
-                        )
+                        display = await link_result(result.output, lambda source: register(assignment.binding, source))
+                        if display:
+                            result.last_message = display
                     except (ExceptionGroup, OSError, RuntimeError, ValueError) as error:
                         # Preview availability must not change the outcome of an executed turn.
                         logger.debug("activity files unavailable: {}", type(error).__name__)

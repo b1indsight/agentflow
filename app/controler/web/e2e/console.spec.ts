@@ -7345,7 +7345,7 @@ test("direct Flow cards use Flow IDs for null titles and preserve PR and Issue i
 });
 
 for (const width of [1440, 390]) {
-  test(`worker file links open from task and result messages at ${width}px`, async ({
+  test(`worker file links open from results but not task messages at ${width}px`, async ({
     page,
     ui,
   }) => {
@@ -7373,7 +7373,8 @@ for (const width of [1440, 390]) {
       route.fulfill({ body: "内容已更新" }),
     );
     await page.goto("/console/#flow/42/conversation");
-    await ui.exactLink("输入文件").press("Enter");
+    await expect(ui.exactText("输入文件")).not.toHaveAttribute("href");
+    await ui.exactLink("结果文件").press("Enter");
     await expect(ui.fileSource).toHaveText("内容已更新");
     await expect(ui.exactTab("report.txt")).toBeFocused();
     if (width === 390) await ui.exactTab("会话").click();
@@ -7385,7 +7386,7 @@ for (const width of [1440, 390]) {
     );
     await expect(ui.fileSource).toHaveText("内容已更新");
     await expectNoOverflow(page);
-    await shot(page, `task-result-file-${width}`);
+    await shot(page, `workflow-result-file-${width}`);
   });
 
   test(`worker file viewer failure preserves the draft at ${width}px`, async ({

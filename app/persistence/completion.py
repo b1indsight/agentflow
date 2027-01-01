@@ -92,7 +92,7 @@ class CompletionStore(Repository):
         return self._db.exists(
             "SELECT FROM jobs WHERE attempt_id=%s AND state IN ('queued','running')"
             " UNION ALL SELECT FROM console_activity WHERE flow_id=%s AND attempt_id=%s"
-            " AND source='agent_task' AND NOT metadata ? 'file_preview' AND version>%s",
+            " AND source='agent_task' AND version>%s",
             (child.required_attempt_id, child.id, child.required_attempt_id, version),
         )
 

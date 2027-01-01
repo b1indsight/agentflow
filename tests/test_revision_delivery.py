@@ -953,6 +953,5 @@ async def test_review_question_keeps_its_feedback_versions_after_user_reply(revi
     continued = await subject.prepare(replacement)
     assert continued.purpose == task.purpose
     assert continued.attempt_id == task.attempt_id
-    assert continued.instruction_length == len("Use five")
     assert continued.task_content.endswith("# Current request\nUse five")
     assert "# Original task" not in continued.task_content

@@ -385,10 +385,6 @@ class ControlService:
             elif members:
                 payload["turn"] = members[0].turn.model_dump(mode="json")
             NotificationStore(tx).activated(requests or [payload["agent_task_request_id"]])
-        else:
-            # Forwarded notices retain the sender's references. Only a direct instruction
-            # should resolve paths against the receiving workspace.
-            payload["instruction_length"] = len(payload["instruction"])
         paused = jobs.lifecycle_job(flow.id) if attempt.awaiting_input else None
         prior = reviews.batch_for_job(paused) if paused else None
         if paused and prior:
@@ -403,7 +399,6 @@ class ControlService:
             task = AttemptService.prepare_coding(flow, attempt, task_content=text, turn=payload.get("turn"),
                                                  notification_batch=payload.get("notification_batch"),
                                                  images=AgentInputStore(tx).images_for(flow.id, text), continue_attempt=True)
-            task.instruction_length = payload.get("instruction_length")
             payload["coding"] = task.model_dump(mode="json")
         else:
             payload["pr_number"] = delivery.pr_number

@@ -1109,7 +1109,7 @@ def test_codex_rollout_converter_excludes_live_only_block_types():
     assert item.role == "system" and item.content.text == "[masked]"
 
 
-async def test_task_and_result_files_are_registered_in_the_executing_workspace(store, remote_flow, monkeypatch):
+async def test_result_links_use_the_executing_workspace_and_leave_agent_tasks_unchanged(store, remote_flow, monkeypatch):
     from uuid import uuid4
 
     from app.controler.events.notifications import NotificationConsumer
@@ -1143,13 +1143,12 @@ async def test_task_and_result_files_are_registered_in_the_executing_workspace(s
         NotificationConsumer(store.database, lambda: "user:owner-id").sweep()
         rows = activity.page(flow.id).items
         task, = [item for item in rows if item.source == "agent_task"]
-        assert task.previous_version is None
-        assert task.body.startswith("查看 [文档](/api/files/")
-        file_id = task.body.split("/api/files/")[1].split("#")[0]
-        link = f"/api/files/{file_id}#name=README.md"
-        assert task.body == instruction.replace("README.md", link)
-        assert await runtime.files.read(file_id) == b"implemented\n"
+        assert task.body == instruction
+        assert task == next(item for item in before.items if item.source == "agent_task")
         results = [item.body for item in rows if item.source == "workflow_result" and "🔎" in item.body]
+        file_id = results[0].split("/api/files/")[1].split("#")[0]
+        link = f"/api/files/{file_id}#name=README.md"
+        assert await runtime.files.read(file_id) == b"implemented\n"
         assert results == [f"🔎 [查看]({link})\n\n文件 [README.md]({link})"] * 2
         assert activity.page(flow.id, snapshot=before.snapshot).items == before.items
         runtime.service.append_agent_task(flow.id, instruction, request_id)
@@ -1157,26 +1156,31 @@ async def test_task_and_result_files_are_registered_in_the_executing_workspace(s
         assert len([job for job in store.jobs.list_jobs(flow.id) if job.kind.value == "coding"]) == 2
 
 
-async def test_activity_files_only_scan_the_instruction_and_displayed_result():
+async def test_result_links_only_change_the_final_display_message():
     from pathlib import Path
 
-    from app.contracts.activity_files import body_digest, linked_body
-    from app.contracts.protocol.execution import CodingResult, CodingTask
-    from app.worker.agents.history_links import activity_files
+    from app.domain.models import CodingOutput, TurnFinish
+    from app.worker.agents.history_links import link_result
 
-    instruction = "![图](./图.png) [外链](https://example.test/doc) `./example.md`"
-    task = CodingTask(
-        flow_id=1, attempt_id=1, repo="owner/repo", issue_number=None, branch="branch", pr_number=4,
-        task_content=render_turn_message("[context](secret.txt)", instruction),
-        instruction_length=len(instruction),
-    )
-    answer = "[图](./图.png) [已有](" + LINK + ")"
-    result = CodingResult(last_message="[debug](log.txt)", exit_code=0, input_request=answer)
+    message = "![图](./图.png) [外链](https://example.test/doc) `./example.md`"
+    summary = "[图](./图.png) [已有](" + LINK + ")"
+    output = CodingOutput(summary=summary, addressed=[], deferred=[], finish=TurnFinish(message=message))
     register = AsyncMock(return_value=LINK)
-    files = await activity_files(task, result, register)
+    display = CodingOutput.model_validate_json(await link_result(output, register))
     register.assert_awaited_once_with(Path("图.png"))
-    for body in (instruction, answer):
-        assert linked_body(body, files[body_digest(body)]) == body.replace("./图.png", f"{LINK}#name=%E5%9B%BE.png")
+    for original, linked in [(message, display.finish.message), (summary, display.summary)]:
+        assert linked == original.replace("./图.png", f"{LINK}#name=%E5%9B%BE.png")
+    assert output.finish.message == message and output.summary == summary
     unavailable = AsyncMock(side_effect=FileFailure("worker_unavailable"))
-    assert await activity_files(task, result, unavailable) == {}
-    assert "activity_files" not in result.model_dump()
+    assert await link_result(output, unavailable) is None
+
+
+async def test_result_link_expansion_keeps_finish_within_its_limit():
+    from app.domain.models import CodingOutput, TurnFinish
+    from app.worker.agents.history_links import link_result
+
+    message = "x" * 3990 + " [文](a.md)"
+    output = CodingOutput(summary="文件 ./a.md", addressed=[], deferred=[], finish=TurnFinish(message=message))
+    display = CodingOutput.model_validate_json(await link_result(output, AsyncMock(return_value=LINK)))
+    assert display.finish.message == message
+    assert display.summary == f"文件 [a.md]({LINK}#name=a.md)"

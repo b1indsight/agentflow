@@ -22,7 +22,6 @@ from mdit_py_plugins.footnote import footnote_plugin
 from pydantic import SecretStr, ValidationError
 from pydantic_core import to_json
 
-from app.contracts.activity_files import ActivityFile, bare_file_link, body_digest
 from app.contracts.conversation import (
     MAX_HISTORY_CONTENT,
     Attachment,
@@ -31,8 +30,8 @@ from app.contracts.conversation import (
     HistoryItem,
 )
 from app.contracts.files import FileFailure
-from app.contracts.protocol.execution import CodingResult, CodingTask
 from app.contracts.turn_content import revision_markdown_parts
+from app.domain.models import CodingOutput
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.history_file import (
     MAX_LOCAL_FILES,
@@ -92,6 +91,7 @@ _BARE_START = re.compile(r"""(?<!\S\()(?<![^\s(（“‘"'，。；：、])[\w./
 _BARE_TOKEN = re.compile(
     r"""(?:https?://|file://|\./|/(?!/)|[\w.-]+/)[^\s<>\[\]`"'\\，。；：、！？（）“”‘’]+""", re.IGNORECASE,
 )
+_LABEL_MARKUP = re.compile(r"([\\\[\]`*~<>|]|(?<!\w)_|&(?=#?\w+;))")
 
 
 def _bare_target(value: str, mode: _Mode) -> _TextSource | str | None:
@@ -344,11 +344,10 @@ def _spans(item: HistoryItem, mode: _Mode) -> _TextSpans:
 
 
 def _replace[S: _Source](
-    item: HistoryItem, spans: Mapping[tuple[int, int], _Destination[S]], links: Mapping[S, str], remaining: int,
-    encode: Callable[[str], bytes] = to_json,
-) -> tuple[int, list[str]]:
-    """Apply non-overlapping edits within the encoded byte budget and return links in source order."""
-    text = item.content.text
+    text: str, spans: Mapping[tuple[int, int], _Destination[S]], links: Mapping[S, str], remaining: int,
+    *, size: Callable[[str], int] = lambda value: len(to_json(value)), message: bool = True,
+) -> tuple[str, int, list[str]]:
+    """Apply non-overlapping edits within the size budget and return links in source order."""
     cursor = len(text)
     parts: list[str] = []
     applied = []
@@ -360,11 +359,16 @@ def _replace[S: _Source](
         if target is None and not dest.sensitive:
             continue
         link = target or ""
-        if dest.kind == "media" and item.kind == "message":
+        if dest.kind == "media" and message:
             link = f"[音频]({link})" if text[start:end] == "[audio]" else f"![输入图片]({link})"
         elif dest.kind == "bare":
-            link = bare_file_link(link, path if isinstance(path, str) else None)
-        delta = len(encode(link)) - len(encode(text[start:end]))
+            # Use the finalized display name for the generated label as well.
+            name = path if isinstance(path, str) else unquote(link.partition("#name=")[2])
+            label = _LABEL_MARKUP.sub(r"\\\1", name)
+            # Markdown decodes character references in both the label and destination.
+            link = re.sub(r"&(?=#?\w+;)", r"\\&", link)
+            link = f"[{label}]({link})"
+        delta = size(link) - size(text[start:end])
         if target is None or delta > remaining:
             if not dest.sensitive:
                 continue
@@ -378,26 +382,21 @@ def _replace[S: _Source](
         cursor = start
     if parts:
         parts.append(text[:cursor])
-        item.content.text = "".join(reversed(parts))
-    return remaining, list(dict.fromkeys(reversed(applied)))
+        text = "".join(reversed(parts))
+    return text, remaining, list(dict.fromkeys(reversed(applied)))
 
 
-async def activity_files(
-    task: CodingTask, result: CodingResult, register: Callable[[_TextSource], Awaitable[str]],
-) -> dict[str, list[ActivityFile]]:
-    """Publish only the displayed turn bodies, never GitHub or frozen prompt context."""
-    bodies = []
-    if body := result.activity_body():
-        bodies.append(body)
-    if task.instruction_length:
-        bodies.append(task.task_content[-task.instruction_length:])
-    if not bodies:
-        return {}
+async def link_result(
+    output: CodingOutput, register: Callable[[_TextSource], Awaitable[str]],
+) -> str | None:
+    """Render a final message for the console without changing the structured business result."""
+    def collect() -> tuple[_TextSpans, _TextSpans]:
+        return (_destinations(output.finish.message, "record") if output.finish else {},
+                _destinations(output.summary, "record"))
 
-    def collect() -> dict[str, _TextSpans]:
-        return {body_digest(body): _destinations(body, "record") for body in bodies}
-
-    documents = await asyncio.to_thread(collect)
+    message, summary = await asyncio.to_thread(collect)
+    if not message and not summary:
+        return None
     secrets = credential_values(os.environ)
 
     async def publish(source: _TextSource) -> str:
@@ -406,21 +405,18 @@ async def activity_files(
         link = await register(source)
         return f"{link}#name={quote(source.name, safe='')}"
 
-    sources = (dest.source for spans in documents.values() for dest in spans.values()
+    sources = (dest.source for spans in (message, summary) for dest in spans.values()
                if not isinstance(dest.source, str))
     links = await _resolve(sources, publish, asyncio.get_running_loop().time() + 5)
-    files: dict[str, list[ActivityFile]] = {}
-    remaining = 64 * 1024
-    for digest, spans in documents.items():
-        for (start, end), dest in spans.items():
-            if isinstance(dest.source, str) or not (link := links.get(dest.source)):
-                continue
-            # Repeated references must not consume the terminal frame budget.
-            remaining -= len(link) + 128
-            if remaining < 0:
-                return files
-            files.setdefault(digest, []).append(ActivityFile(start=start, end=end, link=link, bare=dest.kind == "bare"))
-    return files
+    if not links:
+        return None
+
+    display = output.model_copy(deep=True)
+    if display.finish:
+        text = display.finish.message
+        display.finish.message, _, _ = _replace(text, message, links, 4000 - len(text), size=len)
+    display.summary, _, _ = _replace(output.summary, summary, links, 64 * 1024)
+    return display.model_dump_json() if display != output else None
 
 
 async def publish_attachments(
@@ -471,7 +467,7 @@ async def link_history(
     remaining = min(MAX_LINKED_PAGE_BYTES - sum(len(item.model_dump_json().encode()) for item in page.items),
                     512 * 1024 - len(page.model_dump_json().encode()))
     for item, spans in zip(page.items, destinations, strict=True):
-        remaining, _ = _replace(item, spans, links, remaining)
+        item.content.text, remaining, _ = _replace(item.content.text, spans, links, remaining)
     return page
 
 
@@ -519,7 +515,9 @@ def _finalize(row: HistoryItem, spans: _Spans, remaining: int, handles: dict[_So
             attachments[key] = local_attachment(handle, path.name, media, row.content.text, secrets)
         links[path] = attachments[key].link
     by_link = {ref.link: ref for ref in attachments.values()}
-    _, applied = _replace(row, spans, links, remaining, str.encode)
+    row.content.text, _, applied = _replace(
+        row.content.text, spans, links, remaining, size=lambda value: len(value.encode()), message=row.kind == "message",
+    )
     row._attachments = [by_link[key] for key in applied]
     return row
 

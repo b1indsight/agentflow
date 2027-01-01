@@ -797,22 +797,26 @@ test("only original file destinations in eligible messages become detail actions
     assert.match(html, /<img src="https:\/\/images.example.test\/preview.png"/);
     assert.doesNotMatch(html, /<img[^>]*src="https:\/\/console.example.test/);
   }
-  for (const source of ["agent_task", "workflow_result"]) {
-    const links = (html: string) => html.match(/<a\b[^>]*>[^<]*<\/a>/g);
-    assert.deepEqual(
-      links(render(source, null)),
-      links(render("worker", null)),
-    );
-    const history = renderToStaticMarkup(
-      <OpenWorkerFile value="history-only">
-        <ActivityView
-          entry={record("files", { kind: "message", body, source })}
-        />
-      </OpenWorkerFile>,
-    );
-    assert.doesNotMatch(history, /href="[^"]*\/api\/files\//);
+  const links = (html: string) => html.match(/<a\b[^>]*>[^<]*<\/a>/g);
+  assert.deepEqual(
+    links(render("workflow_result", null)),
+    links(render("worker", null)),
+  );
+  const history = renderToStaticMarkup(
+    <OpenWorkerFile value="history-only">
+      <ActivityView
+        entry={record("files", {
+          kind: "message",
+          body,
+          source: "workflow_result",
+        })}
+      />
+    </OpenWorkerFile>,
+  );
+  assert.doesNotMatch(history, /href="[^"]*\/api\/files\//);
+  for (const source of ["flow", "agent_task"]) {
+    assert.doesNotMatch(render(source, null), /href="\/api\/files\//);
   }
-  assert.doesNotMatch(render("flow", null), /href="\/api\/files\//);
   const github = render(
     "pr.comments",
     "https://github.com/owner/repo/issues/1",

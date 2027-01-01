@@ -128,7 +128,7 @@ def record(tx: Database, flow: Flow, job: Job, delivery: FlowDelivery, plan: Res
         flow_id=flow.id, attempt_id=delivery.attempt_id, job_id=job.id, reference=event,
         installation_id=flow.installation_id, repo=flow.repo, repo_id=remote.repo_id, number=number,
         branch=delivery.branch, base=base, head=head, automatic=automatic, summary=plan.review_summary,
-        message=message, result_files=[file.shifted(len(message) + 2) for file in plan.result_files],
+        message=message, display_body=f"{message}\n\n{plan.display_body}" if plan.display_body else None,
     )
     NotificationStore(tx).record(event_type=REVIEW, event_id=event,
                                  payload=notice.model_dump(mode="json"), recipients=targets)
