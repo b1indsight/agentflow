@@ -9410,11 +9410,11 @@ test("worker file annotations relocate a later source group and reject stale tex
   await selectForNote(last);
   await ui.exactButton("批注").click();
   await page.getByLabel("批注内容", { exact: true }).fill("请解释这一行");
-  await stillShot(page, "annotations-popup");
+  await stillShot(page, "annotations-source-inline");
   await ui.exactButton("添加批注").click();
   await ui.exactButton("关闭 notes.txt").click();
   await page.getByRole("tab", { name: /^批注/ }).click();
-  await ui.exactButton("L201").click();
+  await ui.exactButton("定位原文：L201").click();
   await expect(last).toBeInViewport();
   await expect(ui.exactButton("查看批注：请解释这一行")).toBeInViewport();
   body = body.replace("最后一行", "已经修改");
@@ -9441,11 +9441,15 @@ for (const width of [1440, 390]) {
     await page.route("**/api/files/*", (route) =>
       route.fulfill({
         body: route.request().url().endsWith(ids[0])
-          ? "# 实施方案\n\n新增**数据库**表。"
-          : "// 源码\nconst value = 12;",
+          ? "# 实施方案\n\n## 存储层\n\n新增**数据库**表。\n\n## 接口层\n\n沿用现有的任务提交接口。"
+          : "// 源码\nconst value = 12;\nexport { value };",
       }),
     );
-    const bodies: { instruction: string; request_id: string }[] = [];
+    const bodies: {
+      instruction: string;
+      request_id: string;
+      images?: string[];
+    }[] = [];
     await page.route("**/api/flows/42/agent-tasks", (route) => {
       bodies.push(route.request().postDataJSON());
       return bodies.length === 1
@@ -9457,11 +9461,48 @@ for (const width of [1440, 390]) {
     await ordinary.fill("会话未发送");
     const notes = page.getByRole("tab", { name: /^批注/ });
     await expect(notes).toHaveCount(0);
-    async function add(source: Locator, text: string) {
+    async function add(
+      source: Locator,
+      next: Locator,
+      text: string,
+      kind: string,
+    ) {
+      const before = (await next.boundingBox())!.y;
       await selectForNote(source);
-      await ui.exactButton("批注").click();
-      await page.getByLabel("批注内容", { exact: true }).fill(text);
-      await ui.exactButton("添加批注").click();
+      const plus = ui.exactButton("批注");
+      await expect(plus).toBeVisible();
+      const line = (await source.boundingBox())!;
+      const gutter = (await plus.boundingBox())!;
+      expect(gutter.y + gutter.height / 2).toBeGreaterThanOrEqual(line.y);
+      expect(gutter.y + gutter.height / 2).toBeLessThanOrEqual(
+        line.y + line.height,
+      );
+      if (kind === "markdown")
+        await stillShot(page, `annotations-selection-${width}`);
+      await plus.click();
+      const inline = ui.form("添加行内批注");
+      const input = inline.getByLabel("批注内容");
+      await expect(input).toBeFocused();
+      await input.fill(text);
+      await expect
+        .poll(async () => {
+          const box = (await inline.boundingBox())!;
+          const after = (await next.boundingBox())!;
+          return box.y >= line.y + line.height && after.y >= box.y + box.height;
+        })
+        .toBe(true);
+      await expectNoOverflow(page);
+      await stillShot(page, `annotations-${kind}-${width}`);
+      if (kind === "markdown") {
+        await input.press("Escape");
+        await expect(inline).toHaveCount(0);
+        await expect(notes).toHaveCount(0);
+        await selectForNote(source);
+        await plus.click();
+        await input.fill(text);
+        await input.press("Control+Enter");
+      } else await ui.exactButton("添加批注").click();
+      await expect.poll(async () => (await next.boundingBox())!.y).toBe(before);
       await expect(ui.exactButton("查看批注：" + text)).toBeVisible();
       await expect
         .poll(() => page.evaluate(() => CSS.highlights.get("file-note")?.size))
@@ -9469,11 +9510,21 @@ for (const width of [1440, 390]) {
     }
     await ui.exactLink("打开0").click();
     await ui.exactButton("预览").click();
-    await add(page.locator(".file-markdown p"), "为什么需要新表？");
+    await add(
+      page.locator(".file-markdown p").first(),
+      page.getByRole("heading", { name: /接口层/ }),
+      "为什么需要新表？",
+      "markdown",
+    );
     await expect(notes).toHaveText("批注 1");
     await ui.exactButton("关闭 plan.md").click();
     await ui.exactLink("打开1").click();
-    await add(page.locator(".code-line-text").nth(1), "改为 24");
+    await add(
+      page.locator(".code-line-text").nth(1),
+      page.locator(".code-line-text").nth(2),
+      "改为 24",
+      "code",
+    );
     await ui.exactButton("查看批注：改为 24").click();
     await expect(notes).toHaveAttribute("data-state", "active");
     await expect(page.locator(".note-row").last()).toBeFocused();
@@ -9482,12 +9533,32 @@ for (const width of [1440, 390]) {
     await page.getByLabel("编辑批注内容").fill("改为 36");
     await ui.exactButton("保存").click();
     await page.getByLabel("批注补充说明").fill("按顺序处理");
-    await ui.exactButton("Markdown 预览").click();
+    await ui.exactButton("定位原文：Markdown 预览").click();
     await expect(ui.exactButton("查看批注：为什么需要新表？")).toBeInViewport();
     if (width === 390) await notes.click();
     await expectNoOverflow(page);
     await stillShot(page, `annotations-${width}`);
-    await ui.exactButton("提交批注").click();
+    const composer = ui.form("提交文件批注");
+    const extra = composer.getByLabel("批注补充说明");
+    const height = (await extra.boundingBox())!.height;
+    await composer
+      .getByRole("button", { name: "调整输入框高度" })
+      .press("ArrowUp");
+    await expect
+      .poll(async () => (await extra.boundingBox())!.height)
+      .toBeGreaterThan(height);
+    const png = await page.evaluate(() =>
+      document.createElement("canvas").toDataURL(),
+    );
+    await composer.locator('input[type="file"]').setInputFiles({
+      name: "说明.png",
+      mimeType: "image/png",
+      buffer: Buffer.from(png.split(",")[1], "base64"),
+    });
+    await expect(
+      composer.getByRole("button", { name: "移除 说明.png" }),
+    ).toBeVisible();
+    await extra.press("Control+Enter");
     await expect(ui.exactButton("重试提交")).toBeEnabled();
     await expect(page.getByLabel("批注补充说明")).toHaveValue("按顺序处理");
     await stillShot(page, `annotations-error-${width}`);
@@ -9496,6 +9567,7 @@ for (const width of [1440, 390]) {
     await expect(ordinary).toHaveValue("会话未发送");
     expect(bodies).toHaveLength(2);
     expect(bodies[0]).toEqual(bodies[1]);
+    expect(bodies[0].images).toEqual([png]);
     for (const part of [
       "plan.md",
       ids[0],

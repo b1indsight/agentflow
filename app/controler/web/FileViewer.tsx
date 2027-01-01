@@ -47,10 +47,12 @@ function failureMessage(error: Error) {
 
 /** Reveal source in bounded steps; virtualize groups of physical lines so a wrapped line keeps one gutter. */
 function FileSource({
+  draftLine,
   jump,
   text,
   filename,
 }: {
+  draftLine?: number;
   jump?: AnnotationControls["jump"];
   text: string;
   filename: string | null;
@@ -76,8 +78,9 @@ function FileSource({
     "0px 0px 160px",
   );
   // Restore only the portion already revealed when the user made the note.
-  const pinIndex = jump?.start.line
-    ? Math.floor((jump.start.line - 1) / CODE_LINES)
+  const pinnedLine = draftLine ?? jump?.start.line;
+  const pinIndex = pinnedLine
+    ? Math.floor((pinnedLine - 1) / CODE_LINES)
     : undefined;
   useLayoutEffect(() => {
     if (jump?.sourceEnd)
@@ -230,6 +233,7 @@ export default function FileViewer({
 }) {
   const [rendered, setRendered] = useState(false);
   const editor = useRef<HTMLDivElement>(null);
+  const [draftLine, setDraftLine] = useState<number>();
   const jump = annotations?.jump;
   useLayoutEffect(() => {
     if (jump) setRendered(jump.start.line === undefined);
@@ -296,6 +300,7 @@ export default function FileViewer({
                 key={String(rendered)}
                 editor={editor}
                 file={{ id: linkId, name: filename }}
+                pinLine={setDraftLine}
                 controls={annotations}
                 markdown={rendered}
               />
@@ -356,6 +361,7 @@ export default function FileViewer({
                 <>
                   {state.size === 0 && <p>空文件</p>}
                   <FileSource
+                    draftLine={draftLine}
                     jump={jump}
                     text={state.preview.text}
                     filename={filename}

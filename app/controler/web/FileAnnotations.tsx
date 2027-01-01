@@ -1,6 +1,12 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
-import { Check, MessageSquarePlus, MessageSquareText, X } from "lucide-react";
+import { Check, Plus, MessageSquareText, X } from "lucide-react";
 import { Button } from "./components/ui/button";
 import type { WorkerFile } from "./files";
 
@@ -72,13 +78,16 @@ export function FileAnnotations({
   file,
   controls,
   markdown,
+  pinLine,
 }: {
   editor: RefObject<HTMLDivElement | null>;
   file: WorkerFile;
   controls: AnnotationControls;
   markdown: boolean;
+  pinLine: (line?: number) => void;
 }) {
-  const [selection, setSelection] = useState<Anchor>();
+  const [selection, setSelection] = useState<{ anchor: Anchor; top: number }>();
+  const form = useRef<HTMLFormElement>(null);
   const [draft, setDraft] = useState<Anchor>();
   const [comment, setComment] = useState("");
   const { notes, jump, disabled } = controls;
@@ -88,6 +97,7 @@ export function FileAnnotations({
 
   useEffect(() => {
     function read() {
+      if (draft) return;
       const s = document.getSelection();
       const range = s?.rangeCount && !s.isCollapsed ? s.getRangeAt(0) : null;
       const root = editor.current;
@@ -99,11 +109,20 @@ export function FileAnnotations({
           const sourceEnd =
             root.querySelector<HTMLElement>(".numbered-code")?.dataset
               .sourceEnd;
+          const rects = range.getClientRects();
+          const rect = rects[rects.length - 1];
+          if (!rect) return setSelection(undefined);
           setSelection({
-            start,
-            end,
-            quote,
-            sourceEnd: sourceEnd ? Number(sourceEnd) : undefined,
+            top:
+              rect.top -
+              root.getBoundingClientRect().top +
+              (rect.height - 24) / 2,
+            anchor: {
+              start,
+              end,
+              quote,
+              sourceEnd: sourceEnd ? Number(sourceEnd) : undefined,
+            },
           });
           return;
         }
@@ -112,7 +131,57 @@ export function FileAnnotations({
     }
     document.addEventListener("selectionchange", read);
     return () => document.removeEventListener("selectionchange", read);
-  }, [editor]);
+  }, [editor, draft]);
+
+  // Keep the editor outside the selectable text. Reserve room below the
+  // physical source line or Markdown block without changing saved DOM paths.
+  useLayoutEffect(() => {
+    const root = editor.current;
+    const box = form.current;
+    if (!draft || !root || !box) return;
+    const range = locate(root, draft);
+    if (!range) {
+      setDraft(undefined);
+      return;
+    }
+    const end = range.endContainer;
+    const el = end instanceof Element ? end : end.parentElement;
+    const block = el?.closest<HTMLElement>(
+      ".code-line-text, p, pre, li, table, h1, h2, h3, h4, h5, h6, summary, .file-markdown",
+    );
+    if (!block || !root.contains(block)) {
+      setDraft(undefined);
+      return;
+    }
+    pinLine(draft.end.line);
+    const registry = globalThis.CSS?.highlights;
+    if (registry) {
+      if (!registry.has("note-selection"))
+        registry.set("note-selection", new Highlight());
+      registry.get("note-selection")!.add(range);
+    }
+    const margin = block.style.marginBottom;
+    const position = () => {
+      block.style.marginBottom = box.offsetHeight + 16 + "px";
+      box.style.top =
+        block.getBoundingClientRect().bottom -
+        root.getBoundingClientRect().top +
+        8 +
+        "px";
+    };
+    position();
+    box.querySelector("textarea")?.focus({ preventScroll: true });
+    box.scrollIntoView({ block: "nearest" });
+    const observer = new ResizeObserver(position);
+    observer.observe(box);
+    observer.observe(root);
+    return () => {
+      observer.disconnect();
+      block.style.marginBottom = margin;
+      registry?.get("note-selection")?.delete(range);
+      pinLine();
+    };
+  }, [draft, editor, pinLine]);
 
   useEffect(() => {
     const root = editor.current;
@@ -136,7 +205,8 @@ export function FileAnnotations({
         if (!range) continue;
         ranges.push(range);
         const rect = range.getClientRects()[0];
-        if (rect) next.push({ note, top: rect.top - top });
+        if (rect)
+          next.push({ note, top: rect.top - top + (rect.height - 28) / 2 });
       }
       if (highlights && ranges.length) {
         if (!highlights.has("file-note"))
@@ -189,82 +259,92 @@ export function FileAnnotations({
   }
   return (
     <>
-      {selection && !draft && (
-        <Button
-          className="btn ghost"
-          disabled={disabled}
-          onMouseDown={(e) => e.preventDefault()}
-          onClick={() => {
-            setDraft(selection);
-            document.getSelection()?.removeAllRanges();
-          }}
-        >
-          <MessageSquarePlus />
-          批注
-        </Button>
-      )}
-      {draft && (
-        <form
-          className="note-popup"
-          onKeyDown={(e) => {
-            if (e.key === "Escape") close();
-          }}
-          onSubmit={(e) => {
-            e.preventDefault();
-            if (disabled || !comment.trim()) return;
-            controls.add({
-              ...draft,
-              id: crypto.randomUUID(),
-              file,
-              comment: comment.trim(),
-            });
-            close();
-          }}
-        >
-          <blockquote>{draft.quote}</blockquote>
-          <textarea
-            autoFocus
-            aria-label="批注内容"
-            placeholder="写下修改建议或问题"
-            value={comment}
-            onChange={(e) => setComment(e.target.value)}
-          />
-          <div className="note-actions">
-            <Button
-              type="button"
-              className="btn ghost"
-              aria-label="取消批注"
-              title="取消批注"
-              onClick={close}
-            >
-              <X />
-            </Button>
-            <Button
-              type="submit"
-              className="btn"
-              disabled={disabled || !comment.trim()}
-            >
-              <Check />
-              添加批注
-            </Button>
-          </div>
-        </form>
-      )}
       {missing && <span role="alert">未找到原文，请核对文件内容</span>}
       {editor.current?.parentElement &&
         createPortal(
-          marks.map(({ note, top }) => (
-            <Button
-              key={note.id}
-              className="btn ghost note-marker"
-              style={{ top }}
-              aria-label={`查看批注：${note.comment}`}
-              title={note.comment}
-              onClick={() => controls.show(note)}
-            >
-              <MessageSquareText />
-            </Button>
-          )),
+          <>
+            {selection && !draft && (
+              <Button
+                className="btn note-add"
+                aria-label="批注"
+                title="添加批注"
+                style={{ top: selection.top }}
+                disabled={disabled}
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => {
+                  setDraft(selection.anchor);
+                  document.getSelection()?.removeAllRanges();
+                }}
+              >
+                <Plus />
+              </Button>
+            )}
+            {draft && (
+              <form
+                ref={form}
+                aria-label="添加行内批注"
+                className="note-inline"
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing) return;
+                  if (e.key === "Escape") close();
+                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault();
+                    e.currentTarget.requestSubmit();
+                  }
+                }}
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  if (disabled || !comment.trim()) return;
+                  controls.add({
+                    ...draft,
+                    id: crypto.randomUUID(),
+                    file,
+                    comment: comment.trim(),
+                  });
+                  close();
+                }}
+              >
+                <textarea
+                  aria-label="批注内容"
+                  placeholder="写下修改建议或问题"
+                  value={comment}
+                  onChange={(e) => setComment(e.target.value)}
+                />
+                <div className="note-actions">
+                  <small>Ctrl / ⌘ + Enter 添加</small>
+                  <Button
+                    type="button"
+                    className="btn ghost"
+                    aria-label="取消批注"
+                    title="取消批注"
+                    onClick={close}
+                  >
+                    <X />
+                  </Button>
+                  <Button
+                    type="submit"
+                    className="btn"
+                    disabled={disabled || !comment.trim()}
+                  >
+                    <Check />
+                    添加批注
+                  </Button>
+                </div>
+              </form>
+            )}
+            {marks.map(({ note, top }) => (
+              <Button
+                key={note.id}
+                className="btn ghost note-marker"
+                style={{ top }}
+                aria-label={`查看批注：${note.comment}`}
+                title={note.comment}
+                onClick={() => controls.show(note)}
+              >
+                <MessageSquareText />
+              </Button>
+            ))}
+          </>,
           editor.current.parentElement,
         )}
     </>

@@ -2,16 +2,15 @@ import { useEffect, useRef, useState } from "react";
 import {
   Check,
   ChevronRight,
-  FileSearch,
+  ArrowUpRight,
   Pencil,
-  Send,
   Trash2,
   X,
 } from "lucide-react";
 import { Button } from "./components/ui/button";
 import type { FileNote } from "./FileAnnotations";
-import { errorMessage, useMountedRef } from "./hooks";
-import { draftLimit } from "./AgentTaskInput";
+import { useMountedRef } from "./hooks";
+import { AgentTaskInput } from "./AgentTaskInput";
 
 function locationLabel({ start, end }: FileNote) {
   if (!start.line) return "Markdown 预览";
@@ -33,7 +32,7 @@ function noteInstruction(groups: Map<string, FileNote[]>, extra: string) {
   const parts = [
     "请结合补充说明逐条处理文件批注，回答问题并执行已授权的修改。引用原文仅供定位，请核对当前文件，无法确认位置时请说明。",
   ];
-  if (extra.trim()) parts.push("补充说明\n" + extra.trim());
+  if (extra) parts.push("补充说明\n" + extra);
   for (const [id, group] of groups) {
     parts.push(`## ${group[0].file.name ?? "未命名文件"}（文件 ID ${id}）`);
     for (const [i, note] of group.entries()) {
@@ -60,18 +59,16 @@ export function NotesPanel({
   disabled: boolean;
   update: (notes: FileNote[]) => void;
   locate: (note: FileNote) => void;
-  submit: (instruction: string, requestId: string) => Promise<void>;
+  submit: (
+    instruction: string,
+    requestId: string,
+    files: File[],
+  ) => Promise<void>;
 }) {
-  const [extra, setExtra] = useState("");
   const [edit, setEdit] = useState<FileNote>();
-  const [error, setError] = useState("");
-  const [sending, setSending] = useState(false);
-  const request = useRef<{ text: string; id: string }>(null);
   const panel = useRef<HTMLDivElement>(null);
   const mounted = useMountedRef();
   const groups = groupNotes(notes);
-  const text = noteInstruction(groups, extra);
-  const over = text.length - draftLimit;
   useEffect(() => {
     if (!active || !focus) return;
     const row = panel.current?.querySelector<HTMLElement>(
@@ -82,22 +79,6 @@ export function NotesPanel({
     row.focus({ preventScroll: true });
     row.scrollIntoView({ block: "center" });
   }, [active, focus]);
-
-  async function send() {
-    if (disabled || sending || over > 0 || edit) return;
-    setSending(true);
-    setError("");
-    if (request.current?.text !== text)
-      request.current = { text, id: crypto.randomUUID() };
-    try {
-      await submit(text, request.current.id);
-      if (mounted.current) update([]);
-    } catch (err) {
-      if (mounted.current) setError(errorMessage(err, "提交失败，请重试。"));
-    } finally {
-      if (mounted.current) setSending(false);
-    }
-  }
 
   return (
     <div ref={panel} hidden={!active} className="notes-panel">
@@ -125,14 +106,17 @@ export function NotesPanel({
                   tabIndex={-1}
                 >
                   <div className="note-actions">
-                    <Button
-                      className="btn ghost note-location"
+                    <button
+                      type="button"
+                      className="note-location"
+                      aria-label={`定位原文：${locationLabel(note)}`}
                       title="定位原文"
                       onClick={() => locate(note)}
                     >
-                      <FileSearch />
-                      {locationLabel(note)}
-                    </Button>
+                      {note.start.line && <span>{locationLabel(note)}</span>}
+                      <span className="note-quote">{note.quote}</span>
+                      <ArrowUpRight aria-hidden="true" />
+                    </button>
                     {edit?.id === note.id ? (
                       <>
                         <Button
@@ -186,7 +170,6 @@ export function NotesPanel({
                       </>
                     )}
                   </div>
-                  <blockquote>{note.quote}</blockquote>
                   {edit?.id === note.id ? (
                     <textarea
                       autoFocus
@@ -208,34 +191,18 @@ export function NotesPanel({
           );
         })}
       </div>
-      <div className="note-submit">
-        <textarea
-          aria-label="批注补充说明"
-          placeholder="补充说明，例如只回答问题，暂不修改代码…"
-          disabled={disabled}
-          value={extra}
-          onChange={(e) => setExtra(e.target.value)}
-        />
-        {over > 0 && (
-          <p role="alert">
-            打包后超过 {draftLimit} 字符上限，请缩短 {over} 个字符后再提交。
-          </p>
-        )}
-        {error && <p role="alert">{error}</p>}
-        <div className="note-actions">
-          <span>
-            {groups.size} 个文件 · {notes.length} 条批注
-          </span>
-          <Button
-            className="btn"
-            disabled={!!edit || disabled || sending || over > 0}
-            onClick={send}
-          >
-            <Send />
-            {sending ? "正在提交…" : error ? "重试提交" : "提交批注"}
-          </Button>
-        </div>
-      </div>
+      <AgentTaskInput
+        mode="active"
+        hidden={!active}
+        busy={disabled || !!edit}
+        formatNotes={(extra) => noteInstruction(groups, extra)}
+        onSubmit={async (instruction, requestId, files) => {
+          await submit(instruction, requestId, files);
+          if (mounted.current) update([]);
+        }}
+      >
+        <span className="composer-agent">{notes.length} 条批注</span>
+      </AgentTaskInput>
     </div>
   );
 }
