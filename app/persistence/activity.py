@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from psycopg.types.json import Jsonb
-from pydantic import Field
+from pydantic import Field, TypeAdapter, ValidationError
 
 from app.contracts.console import (
     ActivityItem,
@@ -23,7 +23,13 @@ from app.contracts.conversation import ConversationFailure, HistoryItem
 from app.contracts.input_images import image_ref
 from app.contracts.turn import TurnContext
 from app.domain.ask import InferenceSummary
-from app.domain.flow_policy import ORIGIN_KINDS, FlowFact
+from app.domain.flow_policy import (
+    ORIGIN_KINDS,
+    FlowFact,
+    FlowTrigger,
+    ReplayFailure,
+    VersionedFlowFact,
+)
 from app.domain.models import Flow
 from app.github.console import Observation, display_body
 from app.github.text import visible_text
@@ -57,9 +63,18 @@ _FLOW_FACT_TITLES = {
     "archive_correction": "归档结果自动更正",
     "titled": "标题已生成",
 }
+_TRIGGER: TypeAdapter[FlowTrigger] = TypeAdapter(FlowTrigger)
 _ATTEMPT_FACTS = frozenset({"archive", "merge", "archive_correction", "attempt_started"})
 # Keep in sync with console_preserve_evidence: every other source='flow' kind is the ledger.
 _NON_LEDGER_SQL = "('state','baseline','inference_exhausted')"
+
+
+class FactDecodeFailure(ReplayFailure):
+    """Keep the decoded prefix so callers can check for earlier replay failures."""
+
+    def __init__(self, version: int, reason: str, prefix: list[VersionedFlowFact]) -> None:
+        super().__init__(version, reason)
+        self.prefix = prefix
 
 
 class ActivityCursor(Cursor):
@@ -215,6 +230,7 @@ class ActivityStore(Repository):
         occurred_at: datetime,
         metadata: dict[str, str | int | bool | None],
         turn: TurnContext | None = None,
+        trigger: FlowTrigger | None = None,
     ) -> bool:
         """Append one immutable Flow ledger fact, sharing the ordinary publication fence.
 
@@ -252,21 +268,57 @@ class ActivityStore(Repository):
                     if previous.occurred_at != occurred_at or previous.metadata != metadata:
                         raise ValueError("conflicting immutable Flow activity")
                     return False
-            return activity._append(flow_id, item)
+            return activity._append(flow_id, item, trigger=trigger)
+
+    def activity_head(self, flow_id: int) -> int:
+        """Include non-ledger rows in the upper bound for a diagnostic read."""
+        head = self._db.scalar("SELECT activity_version FROM console_flows WHERE flow_id=%s", (flow_id,))
+        if head is None:
+            raise ValueError("missing Flow activity head")
+        return head
+
+    def versioned_flow_facts(
+        self, flow_id: int, through_version: int | None = None,
+    ) -> list[VersionedFlowFact]:
+        """Read facts in replay order, cutting off even malformed later evidence in SQL."""
+        rows = self._db.all(
+            "SELECT version,observed_at,kind,attempt_id,occurred_at,metadata FROM console_activity"
+            f" WHERE flow_id=%s AND source='flow' AND kind NOT IN {_NON_LEDGER_SQL}"
+            " AND (%s::bigint IS NULL OR version<=%s) ORDER BY version",
+            (flow_id, through_version, through_version),
+        )
+        facts: list[VersionedFlowFact] = []
+        for row in rows:
+            metadata = row["metadata"]
+            if not isinstance(metadata, dict):
+                raise FactDecodeFailure(row["version"], "invalid ledger metadata", facts)
+            trigger = metadata.pop("trigger", None)
+            if row["kind"] == "titled":
+                trigger = metadata.get("job_id")
+            elif row["kind"] in ("merge", "archive_correction"):
+                trigger = metadata.get("origin")
+            if trigger is not None:
+                try:
+                    trigger = _TRIGGER.validate_python(trigger, strict=True)
+                except ValidationError:
+                    # Unknown provenance must never invalidate an otherwise usable ledger.
+                    trigger = None
+            try:
+                fact = FlowFact.model_validate({**row, "trigger": trigger})
+            except ValidationError as error:
+                raise FactDecodeFailure(row["version"], "invalid ledger fact", facts) from error
+            facts.append(VersionedFlowFact(row["version"], row["observed_at"], fact))
+        return facts
 
     def flow_facts(self, flow_id: int) -> list[FlowFact]:
-        """Read the Flow ledger in replay order, skipping display and notice rows."""
-        return self._db.all(
-            "SELECT kind,attempt_id,occurred_at,metadata FROM console_activity"
-            f" WHERE flow_id=%s AND source='flow' AND kind NOT IN {_NON_LEDGER_SQL} ORDER BY version",
-            (flow_id,), model=FlowFact,
-        )
+        """Read just the business facts for callers that do not need their positions."""
+        return [entry.fact for entry in self.versioned_flow_facts(flow_id)]
 
     def flow_event(self, flow_id: int, attempt_id: int, kind: str) -> Observation | None:
         """Read original workflow evidence, never the folded conversation projection."""
         return self._db.one(
             "SELECT key,attempt_id,source,kind,occurred_at,updated_at,author,title,body,"
-            " url,parent_key,deleted,metadata FROM console_activity"
+            " url,parent_key,deleted,metadata-'trigger' AS metadata FROM console_activity"
             " WHERE flow_id=%s AND attempt_id=%s AND source='flow' AND kind=%s",
             (flow_id, attempt_id, kind), model=Observation,
         )
@@ -287,6 +339,7 @@ class ActivityStore(Repository):
 
     def _append(
         self, flow_id: int, item: Observation, writer: HistoryWriter | None = None, record: HistoryItem | None = None,
+        *, trigger: FlowTrigger | None = None,
     ) -> bool:
         # PostgreSQL TEXT/JSONB cannot store NUL. Keep its visible escape and disclose
         # the encoding; hash the original so a literal escape is a different version.
@@ -341,6 +394,9 @@ class ActivityStore(Repository):
             if duplicate:
                 return False
             metadata: dict[str, object] = dict(item.metadata)
+            # Attach provenance only after digest and duplicate checks.
+            if trigger is not None:
+                metadata["trigger"] = trigger
             if writer is not None and record is not None:
                 metadata["_history"] = writer.add(record)
             version = row["activity_version"] + 1

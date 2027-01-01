@@ -285,12 +285,14 @@ class Database:
 
     A transaction yields a separate context bound to one connection; repositories built
     from it share that transaction and reject access after the context exits.
+    Use pooled=False for one-shot reads that must handle connection failures synchronously.
     """
 
     def __init__(
         self,
         database_url: str,
         *,
+        pooled: bool = True,
         clock: Callable[[], datetime] = utcnow,
         lease_duration: timedelta = timedelta(seconds=60),
         recovery_grace: timedelta = timedelta(seconds=300),
@@ -312,7 +314,7 @@ class Database:
                 open=True,
                 kwargs={"row_factory": dict_row},
             ),
-        )
+        ) if pooled else None
 
     @contextmanager
     def connection(self) -> Iterator[Connection[Row]]:
@@ -321,6 +323,9 @@ class Database:
             raise RuntimeError("transaction repository used outside its context")
         if self._bound_connection is not None:
             yield self._bound_connection
+        elif self._pool is None:
+            with psycopg.connect(self.database_url, row_factory=dict_row) as connection:
+                yield connection
         else:
             with self._pool.connection() as connection:
                 yield connection
@@ -515,7 +520,8 @@ class Database:
     def close(self) -> None:
         if self._bound_connection is not None:
             raise RuntimeError("only the owning database can close the connection pool")
-        self._pool.close()
+        if self._pool is not None:
+            self._pool.close()
 
 
 class Repository:

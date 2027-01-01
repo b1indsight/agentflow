@@ -8,8 +8,8 @@
 
 1. **工作流服务**处理有业务含义的操作。例如「重新开工」要核实当前确实已归档、旧执行已释放，然后安排新的首轮作业。它知道操作涉及哪些表、该把哪些动作放进同一个事务；使用者不应把重新开工简化成改一个状态值。[重新开工入口](../../app/controler/workflow/service.py#L189-L227)
 2. **领域规则**把当前状态、业务事件和归档原因作为输入，决定该写什么状态，或本次不写。这里没有数据库查询，也不会唤醒 Worker。同一套规则在历史重放时再用一次，检查历史记录能否按所写的次序发生。[决策函数](../../app/domain/flow_policy.py#L33-L86) · [重放时的调用](../../app/domain/flow_policy.py#L153-L185)
-3. **Flow 存储与活动存储**分担一次写入：前者持有当前行和 Attempt 归属，按规则更新；后者把发生过的事按版本追加。归档、命名和创建带有不同的元数据。普通转换只要记录状态及归档字段，不需要把整个 Flow 对象在每一步都复制进账本。[状态写入](../../app/persistence/flows.py#L123-L186) · [事实写入](../../app/persistence/activity.py#L105-L149)
-4. **读取与校验工具**服务于两类读者。控制台展示当前投影及活动；运维者用 `flow history` 看记录顺序、用 `flow verify` 比对当前行。校验不调用工作流服务重新执行事件，不会再次安排作业，也不会让 PR 再合并一次。[两条 CLI 命令](../../app/cli.py#L410-L453)
+3. **Flow 存储与活动存储**分担一次写入：前者持有当前行和 Attempt 归属，按规则更新；后者把发生过的事按版本追加。归档、命名和创建带有不同的元数据。普通转换只要记录状态及归档字段，不需要把整个 Flow 对象在每一步都复制进账本。[状态写入](../../app/persistence/flows.py#L440-L488) · [事实写入](../../app/persistence/activity.py#L105-L149)
+4. **读取与校验工具**服务于两类读者。控制台展示当前投影及活动；运维者用 `flow history` 看记录顺序，用 `flow trace` 查看状态转换，用 `flow replay` 重建指定版本，用 `flow verify` 比对当前行。校验不调用工作流服务重新执行事件，不会再次安排作业，也不会让 PR 再合并一次。[诊断命令](../../app/cli.py#L447-L565)
 
 ## 一条状态、一本账、几种不同的历史
 
@@ -22,7 +22,7 @@
 | 哪个 PR 属于这轮执行？作业失败的原始结果是什么？ | 交付字段归 `attempts`，派发和终态结果归 `jobs`。心跳、租约、同步游标用于协调工作，不参与 Flow 重放。 |
 | 用户和 Agent 说了什么？ | 控制台读已采集的活动正文，编码记录由[后台同步器](conversation-api.md)从 Worker 拉取。待交付的追加任务也保存在活动表中，但由[追加任务存储](../../app/persistence/agent_inputs.py)负责交付。 |
 
-表名中的 `console_` 容易让人误以为整张表都能重建。实际上，`console_flows` 是看板投影；`console_activity` 混存不可变事实、展示快照和从外部采集的记录。应按 `source` 和 `kind` 判断一行的用途。[事实筛选与历史读取](../../app/persistence/activity.py#L150-L186) · [数据库约束](../../app/persistence/console_schema.py#L178-L242)
+表名中的 `console_` 容易让人误以为整张表都能重建。实际上，`console_flows` 是看板投影；`console_activity` 混存不可变事实、展示快照和从外部采集的记录。应按 `source` 和 `kind` 判断一行的用途。[事实筛选与历史读取](../../app/persistence/activity.py#L272-L330) · [数据库约束](../../app/persistence/console_schema.py#L178-L242)
 
 <a id="5-状态表-flows"></a>
 
@@ -30,7 +30,7 @@
 
 `created` 给出 `repo`、`issue_number`、`installation_id`，选中首个 Attempt，并以发生时间确定 `created_at`。直接创建的任务另有 `task_content`；事实只存其 SHA-256 摘要 `task_digest`，校验时仍需提供原文。`titled` 给出 `title`。状态转换决定 `state`、`archive_reason`、`archive_summary` 和 `updated_at`；`archive` 设置 `archived_at`，保留当前 Attempt；`attempt_started` 选中新 Attempt 并清空归档字段。`titled`、`merge`、`archive_correction` 不推进生命周期的 `updated_at`。[比较列与重放规则](../../app/domain/flow_policy.py#L85-L185)
 
-`id` 是数据库分配的身份。命名作业指针 `title_job_id`、Issue 展示归属 `is_issue_owner`、历史只读标志 `history_only` 和 Flow 引用 `child_flow_ids` 都不在比较列里。因此 `verify` 成功只证明账本解释了指定字段，不能用它证明 Worker、PR 或展示同步正常。[校验实现](../../app/persistence/flows.py#L209-L232)
+`id` 是数据库分配的身份。命名作业指针 `title_job_id`、Issue 展示归属 `is_issue_owner`、历史只读标志 `history_only` 和 Flow 引用 `child_flow_ids` 都不在比较列里。因此 `verify` 成功只证明账本解释了指定字段，不能用它证明 Worker、PR 或展示同步正常。[校验实现](../../app/persistence/flows.py#L507-L532)
 
 ### 同一任务里，哪几个标识会变？
 
@@ -56,7 +56,7 @@
 
 [事件与状态规则](../../app/domain/flow_policy.py#L13-L93) · [转换字段](../../app/persistence/flows.py#L177-L207) · [归档证据](../../app/persistence/flows.py#L434-L463) · [迟到合并与更正](../../app/persistence/flows.py#L482-L550)
 
-每行有 `flow_id`、`attempt_id`、`kind` 和该 Flow 的活动 `version`。**重放按版本，不按时间**：`occurred_at` 是业务发生时间，迟到的合并证据可以比已写入的归档更早；`observed_at` 是观察时间。`author` 固定为 `AgentFlow`，`title` 用于展示，`body` 不存任务原文，`digest` 是活动内容摘要，重放读取结构化的 `metadata`。[事实的构造与排序](../../app/persistence/activity.py#L105-L160)
+每行有 `flow_id`、`attempt_id`、`kind` 和该 Flow 的活动 `version`。**重放按版本，不按时间**：`occurred_at` 是业务发生时间，迟到的合并证据可以比已写入的归档更早；`observed_at` 是观察时间。`author` 默认是 `AgentFlow`，有已验证发起方的创建记录使用其来源，`title` 用于展示，`body` 不存任务原文，`digest` 是活动内容摘要，重放读取结构化的 `metadata`。[事实的构造与排序](../../app/persistence/activity.py#L216-L306)
 
 `key` 有三种形状：起点为 `flow:<id>:<kind>`，`attempt_started` / `archive` / `merge` / `archive_correction` 为 `flow:<id>:attempt:<id>:<kind>`，可重复的转换为 `flow:<id>:fact:<version>`。同一 Flow 至多一个起点；上述四种事实共用唯一索引 `ux_console_flow_evidence`，每轮每种至多一条。数据库拒绝修改、删除事实；同一轮同种事实重复追加时，时间和元数据相同则不再写，不同则报冲突。[写入去重](../../app/persistence/activity.py#L116-L149) · [索引与触发器](../../app/persistence/console_schema.py#L178-L242)
 
@@ -74,21 +74,27 @@
 
 读相邻两条同状态的记录时，先比较事件。比如同一轮已经 `running` 又收到 `job_claimed`，守卫让本次不写，所以即使通知确实到过，也不应在账本里找到第二个有效领取。相比之下，连续两个 `result_failed` 可以是两条有效写入：第二次虽然仍为 `blocked`，仍会更新发生时间并追加事实。诊断「多写了一次」需要先看事件语义，不能按目标状态去重。[时间戳与守卫测试](../../tests/test_flow_states.py#L66-L91)
 
-活动版本由整个 Flow 的活动共享。上表连续的两项事实之间完全可能夹有用户留言或展示快照，所以查询事实得到的版本号不一定相邻。版本空一格本身不是丢失事实的证据；先核对所用查询是否筛掉了其他 `source` 或 `kind`。同理，跨 Flow 的版本也没有全局先后含义。[版本头与事实查询](../../app/persistence/activity.py#L121-L159)
+活动版本由整个 Flow 的活动共享。上表连续的两项事实之间完全可能夹有用户留言或展示快照，所以查询事实得到的版本号不一定相邻。版本空一格本身不是丢失事实的证据；先核对所用查询是否筛掉了其他 `source` 或 `kind`。同理，跨 Flow 的版本也没有全局先后含义。[版本头与事实查询](../../app/persistence/activity.py#L265-L306)
 
 <a id="7-写入路径"></a>
 
 ## 一次状态变化如何落库？
 
 1. 工作流持有 Flow 行锁，把业务事件交给 `FlowStore.transition`。`decide_flow_state` 区分三件事：非法转换报错，守卫判定无动作则原样返回，合法事件即使目标状态同名也会写入并更新时间。[三种情况的测试](../../tests/test_flow_states.py#L36-L106)
-2. 存储层以当前状态和 Attempt 为条件更新 `flows`，再由 `ActivityStore.append_flow` 锁住 `console_flows` 的版本头，追加事实。事务失败时两者一起回滚；不会留下只有状态没有解释的提交。[普通转换](../../app/persistence/flows.py#L123-L186)
+2. 存储层以当前状态和 Attempt 为条件更新 `flows`，再由 `ActivityStore.append_flow` 锁住 `console_flows` 的版本头，追加事实。事务失败时两者一起回滚；不会留下只有状态没有解释的提交。[普通转换](../../app/persistence/flows.py#L440-L488)
 3. 创建时先拿到 Flow 和首个 Attempt 的 ID 才能写 `created`。归档顺序相反：先写带结论的 `archive`，再用同一业务时间推进当前状态。归档证明业务已结束，不能据此推断 Worker 已经完成清理。[归档事务](../../app/persistence/flows.py#L434-L463) · [归档证据失败时回滚](../../tests/test_flow_archive_activity.py#L182-L218)
 
-**例：重新开工时为什么要带旧 Attempt ID？** 假设 Flow 42 的第 3 号 Attempt 已归档。[控制台](../../app/controler/http/console.py#L299)调用 [ControlService.resume](../../app/controler/workflow/service.py#L189-L227)，传入 Flow 和 `expected_attempt_id=3`。服务在事务内重新读并锁住当前行，核对归档证据、工作区是否已释放，以及同一 Issue 有没有其他活动 Flow。随后调用 [FlowStore.transition(fresh, ATTEMPT_STARTED)](../../app/persistence/flows.py#L123-L155)，返回的 `Flow` 已指向新 Attempt；服务用这个返回值安排首轮 Job，提交后才唤醒调度。若同一请求因响应丢失又到达，旧 ID 已不匹配，调用者应先重新读取 Flow，不能再替用户开一轮。
+**例：重新开工时为什么要带旧 Attempt ID？** 假设 Flow 42 的第 3 号 Attempt 已归档。[控制台](../../app/controler/http/console.py#L299)调用 [ControlService.resume](../../app/controler/workflow/service.py#L189-L227)，传入 Flow 和 `expected_attempt_id=3`。服务在事务内重新读并锁住当前行，核对归档证据、工作区是否已释放，以及同一 Issue 有没有其他活动 Flow。随后调用 [FlowStore.select_attempt](../../app/persistence/flows.py#L374-L401)，返回的 `Flow` 已指向新 Attempt；服务用这个返回值安排首轮 Job，提交后才唤醒调度。若同一请求因响应丢失又到达，旧 ID 已不匹配，调用者应先重新读取 Flow，不能再替用户开一轮。
 
-上述事务也限定了谁能追加事实：[ActivityStore.append_flow](../../app/persistence/activity.py#L105-L148) 接受 `flow_id`、`attempt_id`、种类、业务时间和结构化事实。对每轮只记一次的事件，`True` 代表新增，`False` 代表已有完全相同的证据；时间或内容冲突则抛错，不能靠更换时间重试来覆盖它。如果后续入队失败，外层事务会连同新 Attempt 和 `attempt_started` 一起回滚。
+上述事务也限定了谁能追加事实：[ActivityStore.append_flow](../../app/persistence/activity.py#L216-L264) 接受 `flow_id`、`attempt_id`、种类、业务时间和结构化事实。对每轮只记一次的事件，`True` 代表新增，`False` 代表已有完全相同的证据；时间或内容冲突则抛错，不能靠更换时间重试来覆盖它。如果后续入队失败，外层事务会连同新 Attempt 和 `attempt_started` 一起回滚。
 
 例如，迟到的 webhook 表明一条此前判为 `abandoned` 的 PR 其实在归档前已合并。系统按原仓库、PR、合并时间和提交核对证据；只有 `merged_at + 1 秒 < archived_at` 才据此更正原结论。如果用户已经重新开工，旧轮次保留 `merge` 和 `archive_correction`，新轮次的状态、交付不受影响。冲突的合并证据不能覆盖旧行。[按实际合并时间判断的测试](../../tests/test_flow_archive_activity.py#L100-L180)
+
+### 触发来源和提交边界
+
+[领取作业](../../app/persistence/assignments.py#L563-L566)等操作把已确认的 Job ID 传给 `transition(trigger=...)`。创建、重开、重试等操作可记录操作名。批量恢复对同一 Flow 的同类结果只写一次，多个 Job 共同触发时记录 `recovery`。新来源在摘要和去重检查后写入 `metadata.trigger`，读取时从状态输入中取出。命名和合并证据沿用已有的 `job_id` 和 `origin`。缺少证据时显示 `unknown`，不会按发生时间关联最近的作业。[来源读取](../../app/persistence/activity.py#L272-L307) · [批量恢复](../../app/persistence/assignments.py#L994-L1032)
+
+[活动写入器](../../app/persistence/activity.py#L380-L401)持有版本头锁，在插入行时确定 `(flow_id, version)`。这是事务内的候选版本。外层事务提交后才能把它当作成功证据。需要在状态变更 Span 中使用版本时，应在事实插入处保留该行的版本和事件，回滚时丢弃。一次事务可以追加多条活动，提交后再查活动头可能已经指向另一行。[事务与回滚测试](../../tests/test_flow_states.py#L72-L111)
 
 ### 写入方要满足的前置条件
 
@@ -100,33 +106,47 @@
 
 <a id="8-重放与校验"></a>
 
-## 排查：先看历史，再校验当前行
+## 按版本查看状态和触发来源
+
+```sh
+agentflow flow trace 42 --after-version 1 --through-version 3
+agentflow flow replay 42 --through-version 2
+agentflow flow replay 42
+```
+
+假设 v1 是创建，v2 是展示记录，v3 是领取。第一条命令只输出 v3 的 JSON 行，列出事件、原 Attempt、来源、Job、业务时间和观测时间，以及前后状态与归档原因。第二条命令给出 `through_version=2`、`version=1` 和 `state=queued`。最后一条默认截至活动头，如活动头仍是 v3，状态为 `running`。[实际领取与版本跳号测试](../../tests/test_flow_replay.py#L29-L64)
+
+- [读取入口](../../app/persistence/diagnostics.py)按控制端相同的 `AGENTFLOW_DATABASE_URL` 配置打开只读、可重复读事务，只检查现有表结构。当前行、活动头和事实来自同一视图。空库或结构待升级时命令失败，不会建表或升级。
+- [versioned_flow_facts](../../app/persistence/activity.py#L272)按上限截断，按版本升序返回 `(version, observed_at, fact)`。[replay_steps](../../app/domain/flow_policy.py#L156)从区间内最近的创建或历史快照开始。下限只过滤输出，早于下限的错误仍会阻止重放。超出活动头或缺少起点会报错。只能从快照开始时，标准错误会标明可用起点。`history_only` 单独提示跳过。[历史边界测试](../../tests/test_flow_replay.py#L99)
+- 历史截止点的 `differences` 为 `null`。在活动头，`replay` 沿用 `verify` 的比对列，一致时为 `[]`，有偏差时只列字段名并非零退出。不能重放时报告 Flow、失败版本和原因，非零退出且不打印终态。新命令不导出任务正文、标题、归档摘要或原始元数据。[错误归属与正文校验](../../tests/test_flow_replay.py#L68-L96)
+
+## 查看历史和校验当前行
 
 ```sh
 agentflow flow history 42
 agentflow flow verify 42
 ```
 
-`history` 按版本列出跨 Attempt 的事件摘要，也会包含快照和通知。`verify` 则在共享锁下取出当前行，只把事实交给 `replay_flow`：从起点核对任务摘要，依序检查 Attempt 归属和状态转换是否合法，再比较上文列出的字段。省略 ID 会检查全部 Flow；有差异或无法重放时以非零退出，只报告不修复。`history_only` 的旧 Flow 单独报告为跳过，不计入通过数。[CLI](../../app/cli.py#L410-L453) · [重放函数](../../app/domain/flow_policy.py#L117-L185)
+`history` 按版本列出跨 Attempt 的事件摘要，也会包含快照和通知。`verify` 则在共享锁下取出当前行，只把事实交给 `replay_flow`：从起点核对任务摘要，依序检查 Attempt 归属和状态转换是否合法，再比较上文列出的字段。省略 ID 会检查全部 Flow；有差异或无法重放时以非零退出，只报告不修复。`history_only` 的旧 Flow 单独报告为跳过，不计入通过数。[CLI](../../app/cli.py#L447-L491) · [重放函数](../../app/domain/flow_policy.py#L149-L240)
 
-在源码里，[CLI 调用](../../app/cli.py#L419)的 [FlowStore.verify(42)](../../app/persistence/flows.py#L209-L232) 返回空字典才表示比较通过。有差异时，每列对应一对值，顺序是 **重放值、数据库当前值**；返回 `None` 表示跳过历史只读 Flow。找不到 Flow 或不能重放则抛出异常，不能把这两种情况统计为「无差异」。
+在源码里，[CLI 调用](../../app/cli.py#L456)的 [FlowStore.verify(42)](../../app/persistence/flows.py#L507-L532) 返回空字典才表示比较通过。有差异时，每列对应一对值，顺序是 **重放值、数据库当前值**；返回 `None` 表示跳过历史只读 Flow。找不到 Flow 或不能重放则抛出异常，不能把这两种情况统计为「无差异」。
 
 ### 看一份输出时，先判断是哪类结果
 
-`history` 的每一行是一份便于阅读的 JSON 摘要，只包含版本、发生时间、标题以及存在的若干业务字段。比如一项任务以「调查完成」为摘要归档后又重新开工，历史输出中应先有标题「Flow 归档」且有 `archive_summary`，再有「重新开工」；「Flow 创建」只有一次。展示命令省略内部 Attempt ID 等字段，不能把这份打印输出直接当作 `replay_flow` 的完整输入。重放需要存储层返回的种类、归属、时间和结构化元数据。[实际命令断言](../../tests/test_console_archive.py#L202-L218) · [历史打印字段](../../app/cli.py#L442-L453)
+`history` 的每一行是一份便于阅读的 JSON 摘要，只包含版本、发生时间、标题以及存在的若干业务字段。比如一项任务以「调查完成」为摘要归档后又重新开工，历史输出中应先有标题「Flow 归档」且有 `archive_summary`，再有「重新开工」；「Flow 创建」只有一次。展示命令省略内部 Attempt ID 等字段，不能把这份打印输出直接当作 `replay_flow` 的完整输入。重放需要存储层返回的种类、归属、时间和结构化元数据。[实际命令断言](../../tests/test_console_archive.py#L254-L266) · [历史打印字段](../../app/cli.py#L478-L491)
 
 对 `agentflow flow verify 42`，可以用下面三种例子区分「比较相等」「比较不等」「没能比较」：
 
-- 普通 Flow 42 有合法起点和整段事实，重放列与当前行一致，CLI 输出 `1 flow(s) match their ledger`，正常退出。若 42 是历史只读 Flow，会单独提示跳过，即使正常退出也不应把它算入这个 1。[计数和退出逻辑](../../app/cli.py#L414-L438)
-- 若事实能重放出标题 `A`，而当前行意外是 `B`，比较结果是 `title: ('A', 'B')`，CLI 的差异行将写 `ledger='A' stored='B'`，以 1 退出。若不同的是当前执行 ID，CLI 使用「当前执行与账本不一致」的专门提示。读者应先找出差异属于哪一列，保留这次查验结果；该命令不会把 `B` 改成 `A`。[比较列的生成](../../app/persistence/flows.py#L209-L232) · [差异展示](../../app/cli.py#L424-L438)
-- 若缺少起点、任务正文摘要不符，或历史中把旧 Attempt 的普通转换记到了新一轮，重放没有可信的最终行。此时看到的是异常说明而非逐列差异。先查起点与按版本排列的归属；只有查明并处理数据来源问题后，再跑比较才有意义。旧轮次的 `merge` 等专门记录有自己的规则，不能仅凭「不是当前 Attempt」就把所有此类记录判作损坏。[重放起点与归属规则](../../app/domain/flow_policy.py#L117-L185)
+- 普通 Flow 42 有合法起点和整段事实，重放列与当前行一致，CLI 输出 `1 flow(s) match their ledger`，正常退出。若 42 是历史只读 Flow，会单独提示跳过，即使正常退出也不应把它算入这个 1。[计数和退出逻辑](../../app/cli.py#L447-L475)
+- 若事实能重放出标题 `A`，而当前行意外是 `B`，比较结果是 `title: ('A', 'B')`，CLI 的差异行将写 `ledger='A' stored='B'`，以 1 退出。若不同的是当前执行 ID，CLI 使用「当前执行与账本不一致」的专门提示。读者应先找出差异属于哪一列，保留这次查验结果；该命令不会把 `B` 改成 `A`。[比较列的生成](../../app/persistence/flows.py#L507-L532) · [差异展示](../../app/cli.py#L424-L438)
+- 若缺少起点、任务正文摘要不符，或历史中把旧 Attempt 的普通转换记到了新一轮，重放没有可信的最终行。此时看到的是异常说明而非逐列差异。先查起点与按版本排列的归属；只有查明并处理数据来源问题后，再跑比较才有意义。旧轮次的 `merge` 等专门记录有自己的规则，不能仅凭「不是当前 Attempt」就把所有此类记录判作损坏。[重放起点与归属规则](../../app/domain/flow_policy.py#L149-L240)
 
 <a id="12-代价与边界"></a>
 <a id="13-后续方向"></a>
 
 ## 读不到的证据不能从状态反推
 
-账本可以解释为什么 Flow 进入某个状态，却无法从任务摘要恢复丢失的正文，也不能重建 Worker 上的工具输出。若缺少起点，重启不会用当前状态伪造一段历史；若怀疑作业错误，继续查对应 Attempt 的 `jobs`，若想看 Agent 当时的对话，转到[会话走查](../feature-walkthroughs/conversation.md)。[缺失起点的回归测试](../../tests/test_flow_states.py#L319-L337)
+账本可以解释为什么 Flow 进入某个状态，却无法从任务摘要恢复丢失的正文，也不能重建 Worker 上的工具输出。若缺少起点，重启不会用当前状态伪造一段历史；若怀疑作业错误，继续查对应 Attempt 的 `jobs`，若想看 Agent 当时的对话，转到[会话走查](../feature-walkthroughs/conversation.md)。[缺失起点的回归测试](../../tests/test_flow_states.py#L279-L296)
 
 ## 查验结果投递
 

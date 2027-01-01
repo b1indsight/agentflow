@@ -406,7 +406,7 @@ class ControlService:
             attempt.awaiting_input = False
             attempts.update_attempt(attempt)
         if failed:
-            flows.transition(flow, FlowEvent.RETRY_REQUESTED)
+            flows.transition(flow, FlowEvent.RETRY_REQUESTED, trigger=job.id)
         jobs.activate_turn(flow, job, payload)
 
     def _retry_pr_turn(self, tx: Database, flow: Flow, failed: Job) -> None:
@@ -511,7 +511,7 @@ class ControlService:
                         "retry_execution_unsettled", "original executor is not settled"
                     )
                 if fresh.archive_reason is not None:
-                    flows_tx.transition(fresh, FlowEvent.RETRY_REQUESTED)
+                    flows_tx.transition(fresh, FlowEvent.RETRY_REQUESTED, trigger="retry")
                     fresh = flows_tx.try_archive(fresh.id) or fresh
                 else:
                     # Recovery may have failed the Flow before its queued work was swept.
@@ -523,7 +523,7 @@ class ControlService:
                         raise RetryRejected(
                             "retry_delivery_merged", "a merged PR cannot retry coding or review jobs"
                         )
-                    flows_tx.transition(fresh, FlowEvent.RETRY_REQUESTED)
+                    flows_tx.transition(fresh, FlowEvent.RETRY_REQUESTED, trigger="retry")
                     if kind is JobKind.ASK and failed_job is not None:
                         execution = flows_tx.get_flow_execution(fresh.id)
                         if execution is None or execution.released_at is not None:
