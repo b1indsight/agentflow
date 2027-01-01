@@ -1107,3 +1107,76 @@ def test_codex_rollout_converter_excludes_live_only_block_types():
         offset=0,
     )
     assert item.role == "system" and item.content.text == "[masked]"
+
+
+async def test_task_and_result_files_are_registered_in_the_executing_workspace(store, remote_flow, monkeypatch):
+    from uuid import uuid4
+
+    from app.controler.events.notifications import NotificationConsumer
+    from app.domain.models import CodingOutput, FlowState, TurnFinish
+    from app.worker.agent_models import CodingExecutionResult
+
+    flow, runtime, _, worker, agent = remote_flow
+    instruction = "查看 [文档](README.md) 和 [缺失](./missing.md)"
+    request_id = str(uuid4())
+    activity = ActivityStore(store.database)
+
+    async def pause(context):
+        return CodingExecutionResult(SESSION, CodingOutput(
+            summary="ready", addressed=[], deferred=[], finish=TurnFinish(message="next", notify=[]),
+        ).model_dump_json(), 0)
+
+    async def resume(session_id, prompt, *, cwd, output_schema, context):
+        assert instruction in prompt and "/api/files/" not in prompt
+        return CodingExecutionResult(SESSION, CodingOutput(
+            summary="文件 ./README.md", addressed=[], deferred=[],
+            finish=TurnFinish(message="🔎 [查看](./README.md)", notify=["user:owner-id"]),
+        ).model_dump_json(), 0)
+
+    monkeypatch.setattr(agent, "finish", pause)
+    monkeypatch.setattr(agent, "resume", resume)
+    async with remote_connection(runtime, worker):
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
+        runtime.service.append_agent_task(flow.id, instruction, request_id)
+        before = activity.page(flow.id)
+        await wait_until(lambda: any("🔎" in item.body for item in activity.page(flow.id).items))
+        NotificationConsumer(store.database, lambda: "user:owner-id").sweep()
+        rows = activity.page(flow.id).items
+        task, = [item for item in rows if item.source == "agent_task"]
+        assert task.previous_version is None
+        assert task.body.startswith("查看 [文档](/api/files/")
+        file_id = task.body.split("/api/files/")[1].split("#")[0]
+        link = f"/api/files/{file_id}#name=README.md"
+        assert task.body == instruction.replace("README.md", link)
+        assert await runtime.files.read(file_id) == b"implemented\n"
+        results = [item.body for item in rows if item.source == "workflow_result" and "🔎" in item.body]
+        assert results == [f"🔎 [查看]({link})\n\n文件 [README.md]({link})"] * 2
+        assert activity.page(flow.id, snapshot=before.snapshot).items == before.items
+        runtime.service.append_agent_task(flow.id, instruction, request_id)
+        assert len(agent.started) == 1
+        assert len([job for job in store.jobs.list_jobs(flow.id) if job.kind.value == "coding"]) == 2
+
+
+async def test_activity_files_only_scan_the_instruction_and_displayed_result():
+    from pathlib import Path
+
+    from app.contracts.activity_files import body_digest, linked_body
+    from app.contracts.protocol.execution import CodingResult, CodingTask
+    from app.worker.agents.history_links import activity_files
+
+    instruction = "![图](./图.png) [外链](https://example.test/doc) `./example.md`"
+    task = CodingTask(
+        flow_id=1, attempt_id=1, repo="owner/repo", issue_number=None, branch="branch", pr_number=4,
+        task_content=render_turn_message("[context](secret.txt)", instruction),
+        instruction_length=len(instruction),
+    )
+    answer = "[图](./图.png) [已有](" + LINK + ")"
+    result = CodingResult(last_message="[debug](log.txt)", exit_code=0, input_request=answer)
+    register = AsyncMock(return_value=LINK)
+    files = await activity_files(task, result, register)
+    register.assert_awaited_once_with(Path("图.png"))
+    for body in (instruction, answer):
+        assert linked_body(body, files[body_digest(body)]) == body.replace("./图.png", f"{LINK}#name=%E5%9B%BE.png")
+    unavailable = AsyncMock(side_effect=FileFailure("worker_unavailable"))
+    assert await activity_files(task, result, unavailable) == {}
+    assert "activity_files" not in result.model_dump()

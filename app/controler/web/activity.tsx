@@ -625,7 +625,10 @@ function MessageBody({
     }
   }
   const onFileOpen =
-    entry.source === "worker" && typeof openFile === "function"
+    (entry.source === "worker" ||
+      entry.source === "workflow_result" ||
+      entry.source === "agent_task") &&
+    typeof openFile === "function"
       ? openFile
       : undefined;
   const partial = page.next !== null && !body.endsWith("\n");

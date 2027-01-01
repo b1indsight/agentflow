@@ -288,3 +288,22 @@ async def test_review_failure_resolves_retry_before_persistence(
     writer.assert_called_once()
     assert writer.call_args.args[2] is stop
     assert store.database.scalar("SELECT state FROM notify") == ("failed" if stop else "pending")
+
+
+async def test_review_links_follow_the_sender_without_rewriting_the_receivers_prompt(store, delegated, monkeypatch):
+    from app.persistence.activity import ActivityStore
+    from app.worker.agents.history_links import activity_files
+
+    subject, github, _, job, other = delegated
+    _, result = await prepare_delivery(store, delegated, monkeypatch, selection=["user:alice", f"flow:{other.id}"])
+    result.output = revision_output(summary="查看 [报表](report.md)")
+    link = "/api/files/" + "c" * 32
+    result.activity_files = await activity_files(subject.load_coding_task(job), result, AsyncMock(return_value=link))
+    assert await apply_result(subject, job, result) is JobState.DONE
+    await NotificationConsumer(store.database, lambda: "user:alice", github).sweep_reviews()
+
+    activity = ActivityStore(store.database)
+    for flow_id, source in ((job.flow_id, "workflow_result"), (other.id, "agent_task")):
+        assert any(row.source == source and row.body.endswith(f"查看 [报表]({link}#name=report.md)")
+                   for row in activity.page(flow_id).items)
+    assert store.jobs.list_jobs(other.id)[-1].payload["instruction"].endswith(result.output.summary)

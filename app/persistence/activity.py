@@ -11,6 +11,7 @@ from typing import Literal
 from psycopg.types.json import Jsonb
 from pydantic import Field
 
+from app.contracts.activity_files import ActivityFile, body_digest, linked_body
 from app.contracts.console import (
     ActivityItem,
     ActivityPage,
@@ -94,7 +95,8 @@ _LATEST_ORDER = "ORDER BY object_key,deleted DESC,CASE WHEN source!='worker' THE
 # Metadata-only observations do not make a comment look edited. The predecessor
 # belongs to this immutable version, never to a newer page/snapshot.
 _PREVIOUS = (
-    "CASE WHEN NOT current.deleted THEN (SELECT p.version FROM console_activity p"
+    "CASE WHEN NOT current.deleted AND NOT current.metadata ? 'file_preview'"
+    " THEN (SELECT p.version FROM console_activity p"
     " WHERE p.flow_id=current.flow_id AND p.version<current.version"
     " AND p.key IN (current.key, CASE WHEN current.source='workflow_result' THEN "
     f"{object_key_sql('current.key', alternate=True)} ELSE current.key END)"
@@ -711,10 +713,24 @@ class AgentInputStore(Repository):
         )
         return TurnContext.model_validate_json(saved) if saved else None
 
+    def link_files(self, flow_id: int, attempt_id: int, request_id: str, files: dict[str, list[ActivityFile]]) -> None:
+        """Append a display version of this assignment's input, keeping the original for idempotency."""
+        item = self._db.one(
+            "SELECT key,source,kind,attempt_id,occurred_at,updated_at,author,body,metadata FROM console_activity"
+            " WHERE flow_id=%s AND attempt_id=%s AND source='agent_task' AND key=%s ORDER BY version LIMIT 1",
+            (flow_id, attempt_id, f"agent_task:{request_id}"), model=Observation,
+        )
+        if item and (refs := files.get(body_digest(item.body))):
+            body = linked_body(item.body, refs)
+            if body != item.body:
+                ActivityStore(self._db).append(flow_id, item.model_copy(update={
+                    "body": body, "metadata": {**item.metadata, "file_preview": True},
+                }))
+
     def previous(self, flow_id: int, request_id: str) -> tuple[str, TurnContext | None] | None:
         row = self._db.one(
             "SELECT body,metadata->>'turn' AS turn FROM console_activity WHERE flow_id=%s AND source='agent_task' AND key=%s"
-            " ORDER BY version DESC LIMIT 1", (flow_id, f"agent_task:{request_id}"),
+            " AND NOT metadata ? 'file_preview' ORDER BY version DESC LIMIT 1", (flow_id, f"agent_task:{request_id}"),
         )
         if row is not None:
             return row["body"], TurnContext.model_validate_json(row["turn"]) if row["turn"] else None

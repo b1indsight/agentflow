@@ -7,6 +7,7 @@ from functools import partial
 from loguru import logger
 from pydantic import TypeAdapter, ValidationError
 
+from app.contracts.activity_files import body_digest, linked_body
 from app.contracts.turn import CodingNotice, NotificationMember, TurnContext
 from app.controler.events.consumer import (
     Callbacks,
@@ -22,7 +23,7 @@ from app.domain.identity import IdentityRef
 from app.domain.models import FlowState
 from app.github import GitHubApp, GitHubError, retry_delay
 from app.github.console import Observation
-from app.persistence.activity import ActivityStore
+from app.persistence.activity import ActivityStore, AgentInputStore
 from app.persistence.database import Database
 from app.persistence.notifications import Notification, NotificationClaim, NotificationStore
 
@@ -49,7 +50,8 @@ def _publish(tx: Database, item: Notification, state: str, reason: str = "") -> 
     ActivityStore(tx).append(notice.flow_id, Observation(
         key=f"notification:{item.request_id}", source="workflow_result", kind="message",
         attempt_id=notice.attempt_id, author="Agent", title=f"{item.recipient} · {labels[state]}",
-        body=f"{notice.message}\n\n{notice.summary}" if published else reason or labels[state],
+        body=(linked_body(f"{notice.message}\n\n{notice.summary}", notice.result_files)
+              if published else reason or labels[state]),
         occurred_at=now, updated_at=now, metadata={"job_id": job_id, "recipient": item.recipient if published else None},
     ))
 
@@ -85,9 +87,15 @@ def _deliver(tx: Database, item: Notification, owner: str | None) -> tuple[str, 
     turn = TurnContext(source=f"flow:{notice.flow_id}", source_attempt_id=notice.attempt_id,
                        request_id=str(item.request_id))
     member = NotificationMember(turn=turn, reference=notice.reference, message=notice.message, summary=notice.summary)
+    instruction = member.instruction()
     ControlService(database=tx).enqueue_locked_input(
-        tx, target, member.instruction(), turn.request_id, turn, notification=member,
+        tx, target, instruction, turn.request_id, turn, notification=member,
     )
+    if notice.result_files:
+        offset = len(instruction) - len(notice.message) - 2 - len(notice.summary)
+        AgentInputStore(tx).link_files(target.id, target.required_attempt_id, turn.request_id, {
+            body_digest(instruction): [file.shifted(offset) for file in notice.result_files],
+        })
     return "queued", ""
 
 

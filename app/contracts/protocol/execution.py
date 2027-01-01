@@ -9,6 +9,7 @@ from typing import Annotated, Literal, Self
 
 from pydantic import Discriminator, Field, Tag, model_validator
 
+from app.contracts.activity_files import ActivityFile
 from app.contracts.input_images import InputImage
 from app.contracts.protocol.common import (
     ClaimIdentity,
@@ -138,11 +139,15 @@ class CodingTask(ProtocolModel):
     branch: str
     base_branch: str = "main"
     remote: str = "origin"
+    # A PR prompt may prefix the instruction with frozen context or a stale-head warning.
+    instruction_length: int | None = Field(default=None, gt=0, exclude_if=lambda v: v is None)
     continue_attempt: bool = Field(default=False, exclude_if=lambda value: not value)
     previous_head_sha: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
     @model_validator(mode="after")
     def _answer_requires_pr(self) -> Self:
+        if self.instruction_length and self.instruction_length > len(self.task_content):
+            raise ValueError("instruction exceeds the coding prompt")
         if self.turn and self.notification_batch:
             raise ValueError("a batch has no single source")
         if self.purpose == "answer" and self.pr_number is None:
@@ -230,6 +235,7 @@ class HistoricalRevisionResult(CodingTaskResult):
 
 class CodingResult(CodingTaskResult):
     """One worker-verified coding turn, identified by the enclosing assignment."""
+    activity_files: dict[str, list[ActivityFile]] = Field(default_factory=dict, max_length=2, exclude_if=lambda v: not v)
     last_message: str
     exit_code: int
     output: CodingOutput | None = None
@@ -241,6 +247,14 @@ class CodingResult(CodingTaskResult):
     baseline_sha: str | None = None
     delivery_receipt: DeliveryReceipt | None = None
     input_request: str | None = Field(default=None, min_length=1, max_length=4000)
+
+    def activity_body(self) -> str | None:
+        """Finish messages include the summary. PR review notices prefix the summary later."""
+        if self.input_request:
+            if self.output and self.output.finish:
+                return f"{self.input_request}\n\n{self.output.summary}"
+            return self.input_request
+        return self.output.summary if self.output else None
 
 
 class ArchiveResult(ArchiveIdentity):

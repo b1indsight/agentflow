@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.contracts.activity_files import ActivityFile
 from app.contracts.protocol.execution import ArchiveResult, CodingResult
 from app.contracts.receipts import MergeArchiveNotice
 from app.domain.models import FeedbackRef, FlowDelivery, FlowState, JobState
@@ -105,6 +106,7 @@ class ResultPlan(FrozenModel):
     delivery: FlowDelivery | None = None
     input_request: str | None = None
     finish_summary: str | None = None
+    result_files: list[ActivityFile] = Field(default_factory=list, exclude_if=lambda v: not v)
     wait_for: list[int] | None = Field(default=None, exclude_if=lambda value: value is None)
     recipients: dict[str, int | None] = Field(default_factory=dict)
     review_summary: str | None = None

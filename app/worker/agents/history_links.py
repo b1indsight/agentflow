@@ -22,6 +22,7 @@ from mdit_py_plugins.footnote import footnote_plugin
 from pydantic import SecretStr, ValidationError
 from pydantic_core import to_json
 
+from app.contracts.activity_files import ActivityFile, bare_file_link, body_digest
 from app.contracts.conversation import (
     MAX_HISTORY_CONTENT,
     Attachment,
@@ -30,6 +31,7 @@ from app.contracts.conversation import (
     HistoryItem,
 )
 from app.contracts.files import FileFailure
+from app.contracts.protocol.execution import CodingResult, CodingTask
 from app.contracts.turn_content import revision_markdown_parts
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.history_file import (
@@ -90,7 +92,6 @@ _BARE_START = re.compile(r"""(?<!\S\()(?<![^\s(（“‘"'，。；：、])[\w./
 _BARE_TOKEN = re.compile(
     r"""(?:https?://|file://|\./|/(?!/)|[\w.-]+/)[^\s<>\[\]`"'\\，。；：、！？（）“”‘’]+""", re.IGNORECASE,
 )
-_LABEL_MARKUP = re.compile(r"([\\\[\]`*~<>|]|(?<!\w)_|&(?=#?\w+;))")
 
 
 def _bare_target(value: str, mode: _Mode) -> _TextSource | str | None:
@@ -362,12 +363,7 @@ def _replace[S: _Source](
         if dest.kind == "media" and item.kind == "message":
             link = f"[音频]({link})" if text[start:end] == "[audio]" else f"![输入图片]({link})"
         elif dest.kind == "bare":
-            # Use the finalized display name for the generated label as well.
-            name = path if isinstance(path, str) else unquote(link.partition("#name=")[2])
-            label = _LABEL_MARKUP.sub(r"\\\1", name)
-            # Markdown decodes character references in both the label and destination.
-            link = re.sub(r"&(?=#?\w+;)", r"\\&", link)
-            link = f"[{label}]({link})"
+            link = bare_file_link(link, path if isinstance(path, str) else None)
         delta = len(encode(link)) - len(encode(text[start:end]))
         if target is None or delta > remaining:
             if not dest.sensitive:
@@ -384,6 +380,47 @@ def _replace[S: _Source](
         parts.append(text[:cursor])
         item.content.text = "".join(reversed(parts))
     return remaining, list(dict.fromkeys(reversed(applied)))
+
+
+async def activity_files(
+    task: CodingTask, result: CodingResult, register: Callable[[_TextSource], Awaitable[str]],
+) -> dict[str, list[ActivityFile]]:
+    """Publish only the displayed turn bodies, never GitHub or frozen prompt context."""
+    bodies = []
+    if body := result.activity_body():
+        bodies.append(body)
+    if task.instruction_length:
+        bodies.append(task.task_content[-task.instruction_length:])
+    if not bodies:
+        return {}
+
+    def collect() -> dict[str, _TextSpans]:
+        return {body_digest(body): _destinations(body, "record") for body in bodies}
+
+    documents = await asyncio.to_thread(collect)
+    secrets = credential_values(os.environ)
+
+    async def publish(source: _TextSource) -> str:
+        if redact_agent_text(str(source), secrets) != str(source):
+            raise FileFailure("file_not_found")
+        link = await register(source)
+        return f"{link}#name={quote(source.name, safe='')}"
+
+    sources = (dest.source for spans in documents.values() for dest in spans.values()
+               if not isinstance(dest.source, str))
+    links = await _resolve(sources, publish, asyncio.get_running_loop().time() + 5)
+    files: dict[str, list[ActivityFile]] = {}
+    remaining = 64 * 1024
+    for digest, spans in documents.items():
+        for (start, end), dest in spans.items():
+            if isinstance(dest.source, str) or not (link := links.get(dest.source)):
+                continue
+            # Repeated references must not consume the terminal frame budget.
+            remaining -= len(link) + 128
+            if remaining < 0:
+                return files
+            files.setdefault(digest, []).append(ActivityFile(start=start, end=end, link=link, bare=dest.kind == "bare"))
+    return files
 
 
 async def publish_attachments(

@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- 追加任务和工作流结果里的文件可在会话中打开预览。Worker 在本轮执行返回时登记文件，跨 Flow 通知沿用发送方的链接。控制端与 Worker 需[一起升级至协议 v75](docs/operations/upgrade.md#从-v74-迁移至-v75)。
+
 - 目标工作分支前移后，同仓子 PR 仍可收到评审通知并通过合并资格检查。合并时继续核对已审阅的来源提交，写后验证合并结果包含预检时的目标提交。[合并走查](docs/feature-walkthroughs/continuation.md#合并指向工作分支的-pr)
 
 - Flow 详情侧栏只保留 Inbox 和已归档。Inbox 按受阻、待审核、进行中、待处理排序，任务状态变化时保留整行滑动和立方体动效。

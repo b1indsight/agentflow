@@ -4,6 +4,7 @@ from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.contracts.activity_files import ActivityFile
 from app.domain.identity import IdentityRef
 
 
@@ -32,6 +33,7 @@ class CodingNotice(BaseModel):
     reference: str = Field(min_length=1)
     message: str = Field(min_length=1)
     summary: str = Field(min_length=1)
+    result_files: list[ActivityFile] = Field(default_factory=list, exclude_if=lambda v: not v)
 
 
 class NotificationMember(BaseModel):

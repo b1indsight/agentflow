@@ -123,11 +123,12 @@ def record(tx: Database, flow: Flow, job: Job, delivery: FlowDelivery, plan: Res
     assert remote and base and head and flow.installation_id
     number = delivery.required_pr_number
     event = f"{remote.repo_id}:{number}:{delivery.attempt_id}:{head}"
+    message = f"请先复核 {flow.repo} {delivery.url} 的目标分支 {base} 和提交 {head}，仅审阅，不合并。"
     notice = ReviewNotice(
         flow_id=flow.id, attempt_id=delivery.attempt_id, job_id=job.id, reference=event,
         installation_id=flow.installation_id, repo=flow.repo, repo_id=remote.repo_id, number=number,
         branch=delivery.branch, base=base, head=head, automatic=automatic, summary=plan.review_summary,
-        message=f"请先复核 {flow.repo} {delivery.url} 的目标分支 {base} 和提交 {head}，仅审阅，不合并。",
+        message=message, result_files=[file.shifted(len(message) + 2) for file in plan.result_files],
     )
     NotificationStore(tx).record(event_type=REVIEW, event_id=event,
                                  payload=notice.model_dump(mode="json"), recipients=targets)

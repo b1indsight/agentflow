@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from loguru import logger
 from pluggy import PluginManager
 
+from app.contracts.activity_files import body_digest, linked_body
 from app.contracts.protocol.execution import (
     AskResult,
     CodingResult,
@@ -59,7 +60,7 @@ from app.domain.models import (
 from app.domain.review_models import BatchState
 from app.github import GitHubApp, GitHubError, merges
 from app.github.console import Observation
-from app.persistence.activity import ActivityStore
+from app.persistence.activity import ActivityStore, AgentInputStore
 from app.persistence.attempt_archives import AttemptArchiveStore
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
@@ -544,6 +545,12 @@ class ResultApplication:
             ):
                 return failed_plan(base, "invalid ask naming result")
             return base
+        if isinstance(result, CodingResult) and result.activity_files:
+            payload = job.payload or {}
+            if payload.get("instruction_length") and (request_id := payload.get("agent_task_request_id")):
+                AgentInputStore(tx).link_files(flow.id, job.attempt_id, request_id, result.activity_files)
+            if body := result.activity_body():
+                base = base.model_copy(update={"result_files": result.activity_files.get(body_digest(body), [])})
         if isinstance(result, CodingResult) and result.output and result.output.finish:
             finish = result.output.finish
             if result.input_request != finish.message or result.delivery_receipt:
@@ -651,7 +658,7 @@ class ResultApplication:
                     notice = CodingNotice(
                         flow_id=plan.flow_id, attempt_id=plan.attempt_id,
                         reference=origin.request_id if origin else str(job.id),
-                        message=plan.input_request, summary=plan.finish_summary or "",
+                        message=plan.input_request, summary=plan.finish_summary or "", result_files=plan.result_files,
                     )
                     NotificationStore(tx).record(
                         event_type="coding_result", event_id=str(job.id),
@@ -665,8 +672,10 @@ class ResultApplication:
                 ActivityStore(tx).append(flow.id, Observation(
                     key=job_key(job.id, "result"), source="workflow_result", kind="message",
                     attempt_id=job.attempt_id, author="Agent", title="待处理",
-                    body=(f"{plan.input_request}\n\n{plan.finish_summary}"
-                          if plan.finish_summary else plan.input_request),
+                    body=linked_body(
+                        f"{plan.input_request}\n\n{plan.finish_summary}" if plan.finish_summary else plan.input_request,
+                        plan.result_files,
+                    ),
                     occurred_at=now, updated_at=now, metadata={
                         "job_id": job.id,
                         **({"delivery_version": current.version, "summary": plan.finish_summary,
