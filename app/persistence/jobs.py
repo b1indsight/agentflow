@@ -53,6 +53,7 @@ from app.domain.recovery_policy import (
     RecoveryAction,
     decide_job_recovery,
 )
+from app.domain.tracing import new_trace_id
 from app.persistence.activity import InferenceNoticeStore
 from app.persistence.database import (
     JOB_COLUMNS,
@@ -203,8 +204,8 @@ class JobStore(Repository):
         flow_id = flow.id if flow else None
         attempt_id = flow.required_attempt_id if flow else None
         row = self._db.one(
-            "INSERT INTO jobs(flow_id,attempt_id,kind,state,attempt,payload,budget,created_at,"
-            " updated_at,source_job_id,source_key) SELECT %s,%s,%s,%s,0,%s,%s,%s,%s,%s,%s"
+            "INSERT INTO jobs(trace_id,flow_id,attempt_id,kind,state,attempt,payload,budget,created_at,"
+            " updated_at,source_job_id,source_key) SELECT %s,%s,%s,%s,%s,0,%s,%s,%s,%s,%s,%s"
             " WHERE (%s::bigint IS NULL OR EXISTS (SELECT FROM flows WHERE NOT history_only AND id=%s"
             " AND current_attempt_id=%s)) AND (%s::bigint IS NULL OR EXISTS"
             " (SELECT FROM jobs src WHERE src.id=%s AND src.attempt_id=%s))"
@@ -213,8 +214,8 @@ class JobStore(Repository):
             " WHERE jobs.attempt_id=excluded.attempt_id AND jobs.kind=excluded.kind"
             " AND jobs.payload IS NOT DISTINCT FROM excluded.payload"
             f" AND jobs.budget IS NOT DISTINCT FROM excluded.budget RETURNING {JOB_COLUMNS}",
-            (flow_id, attempt_id, kind, JobState.QUEUED, Jsonb(payload) if payload else None,
-             Jsonb(budget.model_dump(mode="json")) if budget else None, now, now,
+            (flow.trace_id if flow else new_trace_id(), flow_id, attempt_id, kind, JobState.QUEUED,
+             Jsonb(payload) if payload else None, Jsonb(budget.model_dump(mode="json")) if budget else None, now, now,
              source_job_id, source_key, flow_id, flow_id, attempt_id, source_job_id, source_job_id, attempt_id),
             model=Job,
         )

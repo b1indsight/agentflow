@@ -87,7 +87,7 @@ def test_connection_local_claim_cannot_acquire_or_persist_workspace_authority(tm
     task = execution.AskTask(
         input=StandaloneAskInput(messages=[AskMessage(role="user", content="test")])
     )
-    args = execution.AssignmentArguments(job_id=7, assignment_token="claim", task=task)
+    args = execution.AssignmentArguments(trace_id="1" * 32, job_id=7, assignment_token="claim", task=task)
     with pytest.raises(ValidationError):
         execution.AssignmentArguments.model_validate(
             {**args.model_dump(), "workspace": "a" * 32, "generation": 1}

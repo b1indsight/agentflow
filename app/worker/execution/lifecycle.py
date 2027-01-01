@@ -42,6 +42,16 @@ from app.worker.state.record import ExecutionRecord
 from app.worker.workspace.vcs import VcsOutcome
 
 
+def execution_fields(
+    work: AssignmentArguments | ExecutionRecord, worker_id: str,
+) -> dict[str, str | int | None]:
+    """Keep the same log identity when only the durable execution record survives."""
+    return {
+        "trace_id": work.trace_id, "flow_id": work.flow_id, "job_id": work.job_id, "worker_id": worker_id,
+        "attempt_id": work.log_attempt_id if isinstance(work, AssignmentArguments) else work.attempt_id,
+    }
+
+
 class FlowToolCallError(WorkerProtocolError):
     """A classified control-plane tool rejection surfaced to the local MCP caller."""
 
@@ -168,9 +178,7 @@ class WorkerExecution:
             current_process.reset(token)
 
     def _launch(self, assignment: AssignmentArguments) -> None:
-        with logger.contextualize(
-            flow_id=assignment.flow_id, job_id=assignment.job_id, worker_id=self.worker_id
-        ):
+        with logger.contextualize(**execution_fields(assignment, self.worker_id)):
             logger.bind(event="job_started", reason_code="ok").info("")
             task = asyncio.create_task(
                 self.executor.execute(assignment.task, assignment.secret, context=self.context, tool_caller=self)
@@ -221,11 +229,7 @@ class WorkerExecution:
                 outcome = exc if isinstance(exc, AskError) else AskError(AskFailure(code="backend_error"))
             else:
                 logger.bind(
-                    event="job_failed",
-                    reason_code="execution_failed",
-                    job_id=assignment.job_id,
-                    flow_id=assignment.flow_id,
-                    worker_id=self.worker_id,
+                    event="job_failed", reason_code="execution_failed", **execution_fields(assignment, self.worker_id),
                 ).opt(exception=exc).error("")
                 outcome = exc
         record = self.state.complete(outcome, record)
@@ -446,8 +450,9 @@ class WorkerExecution:
             self._stop[1].done()
             and (self._stop[1].exception() is not None or self._stop[1].result() is None)
         ):
-            task = asyncio.create_task(self._stop_execution(request))
-            task.add_done_callback(self._stop_finished)
+            with logger.contextualize(**execution_fields(record, self.worker_id)):
+                task = asyncio.create_task(self._stop_execution(request))
+                task.add_done_callback(self._stop_finished)
             self._stop = request, task
         return await asyncio.shield(self._stop[1])
 

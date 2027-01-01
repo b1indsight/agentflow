@@ -31,7 +31,7 @@ class ExecutionStateError(RuntimeError):
     """The persisted execution evidence cannot be interpreted safely."""
 
 
-_SCHEMA_VERSION = 12
+_SCHEMA_VERSION = 13
 
 # Compound protocol values retain their typed JSON representation. Scalar fields
 # are ordinary SQL values so recovery queries can filter without decoding a journal.
@@ -43,7 +43,7 @@ _COLUMNS = """
     root_identity TEXT NOT NULL, acknowledged INTEGER NOT NULL,
     workspace TEXT, workspace_bound INTEGER NOT NULL DEFAULT 0,
     execution_nonce TEXT, stopped TEXT,
-    version INTEGER NOT NULL, coding_agent TEXT
+    version INTEGER NOT NULL, coding_agent TEXT, trace_id TEXT, attempt_id INTEGER
 """
 
 
@@ -214,9 +214,12 @@ def _initialize(db: sqlite3.Connection) -> None:
             migrate_history(db)
         _upgrade_execution_storage(db)
         _upgrade_inventory(db)
-    elif version != 11:
+    elif version in (11, 12):
+        db.execute("ALTER TABLE executions ADD COLUMN trace_id TEXT")
+        db.execute("ALTER TABLE executions ADD COLUMN attempt_id INTEGER")
+    else:
         raise RuntimeError("unsupported worker database version")
-    if version:
+    if 0 < version < 12:
         # Preserve settled v72 terminal evidence byte-for-byte outside the replay protocol.
         db.execute(
             "UPDATE executions SET acknowledged_terminal=terminal, terminal=NULL"

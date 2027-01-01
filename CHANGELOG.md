@@ -10,7 +10,7 @@
 
 ## Unreleased
 
-- 控制端将 `worker.sync_skills` 记为持久化 Job，后台发布或清空完成后再结算。控制端和 Worker 需[配套升级至协议 v74](docs/operations/upgrade.md#从-v73-迁移至-v74)。
+- 控制端将 `worker.sync_skills` 记为持久化 Job，后台发布或清空完成后再结算。控制端和 Worker 需[配套升级至协议 v75](docs/operations/upgrade.md#从-v74-迁移至-v75)。
 
 - 控制端将 `worker.provision` 记为持久化 Job。断线后按最新库存和配额重新领取，容量请求不占执行槽。[核对恢复结果](docs/feature-walkthroughs/recovery.md#核对容量任务是否恢复)
 
@@ -21,6 +21,8 @@
 - 历史会话正文里的 HTTP(S) 网址会转成 Markdown 链接。Codex 和 Agy 能核验原工作区的文件路径会登记为可预览的文件链接，代码示例保持原样。[会话示例](docs/feature-walkthroughs/conversation.md#并排查看代码截图和流程图)
 
 - 控制台打开的会话在 Job 成功或失败后自动加载后续记录，保留阅读位置和输入草稿。
+
+- 同一 Flow 的控制端和 Worker 执行日志共用 `trace_id`，归档重开和断线重连后仍可按原 ID 检索。用 `attempt_id` 区分轮次，用 `job_id` 定位步骤。两端需[协调升级至协议 v74](docs/operations/upgrade.md#从-v73-迁移至-v74)。
 
 - Codex 编码任务可调用本地 `update_steps` 更新清单，同一 Attempt 续跑时自动带入最新进度。控制台读取会话历史时，在输入框上方显示可折叠的步骤和完成数。
 

@@ -8,6 +8,7 @@ from enum import StrEnum
 from pydantic import BaseModel, ConfigDict
 
 from app.domain.models import WORKING_STATES, ArchiveReason, Flow, FlowState
+from app.domain.tracing import TraceId
 
 
 class FlowEvent(StrEnum):
@@ -114,9 +115,10 @@ def fact_kind(event: FlowEvent) -> str:
     return "archive" if event is FlowEvent.ATTEMPT_ARCHIVED else event.value
 
 
-def replay_flow(flow_id: int, facts: Sequence[FlowFact], *, task_content: str | None) -> Flow:
+def replay_flow(flow_id: int, facts: Sequence[FlowFact], *, task_content: str | None, trace_id: TraceId) -> Flow:
     """Rebuild ledger-owned columns from the last origin fact, in version order.
 
+    Trace identity belongs to the stored Flow and is independent of ledger events.
     The origin records only a digest of direct task text, so the caller supplies the
     stored text and replay rejects it unless the digest matches. Every fact after
     the origin must be a legal, effective event; a guarded no-op or an illegal
@@ -136,7 +138,7 @@ def replay_flow(flow_id: int, facts: Sequence[FlowFact], *, task_content: str | 
     )
     columns.pop("task_digest")
     columns.pop("turn", None)
-    flow = Flow.model_validate({**columns, "id": flow_id, "task_content": task_content})
+    flow = Flow.model_validate({**columns, "id": flow_id, "trace_id": trace_id, "task_content": task_content})
     if flow.current_attempt_id != origin.attempt_id:
         raise ValueError("snapshot ownership differs from its Attempt")
     selected = {origin.attempt_id}

@@ -41,8 +41,8 @@ def test_upgrade_provision_schema_and_reconcile_queued_source(store):
     assert jobs.pending("a", "epoch", configured=False) == old
     with pytest.raises(UniqueViolation):
         store.database.exec(
-            "INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)"
-            " SELECT kind,'running',target_worker_id,payload,now(),now() FROM jobs WHERE id=%s", (old.id,),
+            "INSERT INTO jobs(kind,state,trace_id,target_worker_id,payload,created_at,updated_at)"
+            " SELECT kind,'running',trace_id,target_worker_id,payload,now(),now() FROM jobs WHERE id=%s", (old.id,),
         )
     with pytest.raises(CheckViolation):
         store.database.exec("""UPDATE jobs SET payload=payload || '{"token":"unsafe"}' WHERE id=%s""", (old.id,))
@@ -163,5 +163,50 @@ async def test_setting_changed_while_waiting_for_transport_lock(store, server_ru
         await sync.sync()
         assert sent == ["owner/new"]
         assert store.jobs.get_job(sync.pending.job_id).payload == {"repository": "owner/new"}
+    finally:
+        await worker.aclose()
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_clear_keeps_its_identity_until_acknowledged(store, server_runtime, recording_resources, interrupted):
+    runtime = server_runtime()
+    settings = SettingsStore(store.database)
+    settings.set_value(SOURCE, "owner/skills", expected=None)
+    runtime.github.repository_read_token = AsyncMock(return_value=SecretStr("grant"))
+    worker = await open_coding_session(runtime)
+    sync = WorkerSkillSync(worker, runtime.github)
+    sent = []
+
+    def send(message, *, is_current):
+        assert is_current()
+        call, = message.payload
+        sent.append(call)
+        if interrupted and call.source is None:
+            raise ConnectionError("lost transport")
+        return True
+
+    worker.session.send.side_effect = send
+    try:
+        await sync.sync()
+        settings.set_value(SOURCE, None, expected="owner/skills")
+        sync.request()
+        if interrupted:
+            with pytest.raises(ConnectionError):
+                await sync.sync()
+            worker.on_closed()
+            retry = store.jobs.get_job(store.database.scalar(
+                "SELECT id FROM jobs WHERE kind='worker_sync_skills' AND payload->>'repository' IS NULL",
+            ))
+            assert retry.state is JobState.QUEUED and retry.attempt == 1
+            assert retry.assignment_token is None
+        else:
+            await sync.sync()
+            clear = sync.pending
+            sync.request()
+            await sync.sync()
+            assert sync.pending is clear and len(sent) == 2
+            result = SyncSkillsResult(**result_header(clear.token), method="worker.sync_skills", error=None)
+            await worker.routes.route(worker_message(result, epoch="epoch")).run()
+            assert store.jobs.get_job(clear.job_id).state is JobState.DONE
     finally:
         await worker.aclose()

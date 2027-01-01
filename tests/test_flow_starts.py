@@ -55,6 +55,7 @@ async def test_parallel_children_and_verified_first_start(store, delegation, mon
     monkeypatch.setattr(runtime.database, "_clock", lambda: now)
     b, c = await asyncio.gather(create("dates"), create("timezone"))
     d = await create("combined", b.id, c.id)
+    assert len({parent.trace_id, b.trace_id, c.trace_id, d.trace_id}) == 4
     assert sql_one(store, "SELECT depends_on,pg_typeof(depends_on)::text AS kind FROM flows WHERE id=%s", (d.id,)) == {
         "depends_on": [str(b.id), str(c.id)], "kind": "text[]",
     }

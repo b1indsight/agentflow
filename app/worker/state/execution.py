@@ -241,7 +241,9 @@ class ExecutionState:
             raise ExecutionStateError("assignment scope mismatch")
         if not self.journaled:
             # The connection owns this record. It never enters SQLite or recovery.
-            self._memory = ExecutionRecord(job_id=assignment.job_id, flow_id=None, execution_nonce=uuid4().hex,
+            self._memory = ExecutionRecord(
+                job_id=assignment.job_id, flow_id=None, execution_nonce=uuid4().hex,
+                trace_id=assignment.trace_id, attempt_id=assignment.log_attempt_id,
                 assignment_token=assignment.assignment_token, state="received", root_identity=None)
             self.assignment = assignment
             return self._memory
@@ -283,6 +285,8 @@ class ExecutionState:
             raise ExecutionStateError("assignment target differs from original workspace")
         return ExecutionRecord(
             job_id=assignment.job_id,
+            trace_id=assignment.trace_id,
+            attempt_id=assignment.log_attempt_id,
             flow_id=self.flow_id,
             assignment_token=assignment.assignment_token,
             state="received",

@@ -1142,7 +1142,7 @@ for (const width of [1440, 390]) {
     await expect(ui.button("已到当前本地快照末尾 · 点击刷新")).toBeVisible();
     expect(
       state.reads.filter((path) => path.endsWith("/activity")),
-    ).toHaveLength(activityReads);
+    ).toHaveLength(activityReads + 1);
     await page.goForward();
     await expect(codex(page)).toBeVisible();
     await ui.button("返回看板").click();

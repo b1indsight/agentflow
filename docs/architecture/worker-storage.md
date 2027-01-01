@@ -1,6 +1,6 @@
 # Worker 需要持久化哪些数据？SQLite 适合存什么？
 
-每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库版本 12 包含以下表。
+每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库版本 13 包含以下表。
 
 | 表 | 保存内容 | 读写单位 |
 |---|---|---|
@@ -78,7 +78,7 @@ CREATE TABLE executions (
     root_identity TEXT NOT NULL, acknowledged INTEGER NOT NULL,
     workspace TEXT, workspace_bound INTEGER NOT NULL DEFAULT 0,
     execution_nonce TEXT, stopped TEXT,
-    version INTEGER NOT NULL, coding_agent TEXT
+    version INTEGER NOT NULL, coding_agent TEXT, trace_id TEXT, attempt_id INTEGER
 );
 
 CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT NOT NULL, source TEXT NOT NULL);
@@ -127,6 +127,8 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 {
   "flow_id": 3,
   "job_id": 5,
+  "trace_id": "3c9fda03ea8546f2b07f51a8be37d459",
+  "attempt_id": 8,
   "assignment_token": "assignment-1",
   "state": "started",
   "result_digest": null,
@@ -207,7 +209,9 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 
 ## 迁移与验证
 
-新库直接建 v12。升级 v11 时，已确认的旧版终态转入 `acknowledged_terminal`，保留原始摘要。升级前须结清回执。各 Worker 首次打开数据库时在本机自动升级，旧 Attempt 的续聊绑定不会重建。见[升级步骤](../operations/upgrade.md#从-v72-迁移至-v73)。v3–v10 库首次打开时，在同一写事务内按原版本升级，最后更新 `user_version`。v10 已按字节索引历史，升级时不改历史和附件。迁移先检查旧归档退休标记，再清除墓碑和部分索引，重建执行表。保留 `archive_task` 和 `acknowledged_terminal`，归档行仍可按 Flow 读取，启动扫描跳过归档任务。
+新库直接建 v13。升级 v12 时，在 `executions` 增加可空的 `trace_id` 和 `attempt_id`。新分配保存控制端提供的 Flow 追踪 ID 和原轮次，恢复日志从本地记录取值。旧记录留空，补传时由控制端查询 Job，终态和摘要不变。
+
+升级 v11 时，已确认的旧版终态转入 `acknowledged_terminal`，保留原始摘要。升级前须结清回执。各 Worker 首次打开数据库时在本机自动升级，旧 Attempt 的续聊绑定不会重建。见[升级步骤](../operations/upgrade.md#从-v72-迁移至-v73)。v3–v10 库首次打开时，在同一写事务内按原版本升级，最后更新 `user_version`。v10 已按字节索引历史，升级时不改历史和附件。迁移先检查旧归档退休标记，再清除墓碑和部分索引，重建执行表。保留 `archive_task` 和 `acknowledged_terminal`，归档行仍可按 Flow 读取，启动扫描跳过归档任务。
 
 [旧格式转换](../../app/worker/state/legacy.py)由数据库升级和离线导入共用。旧槽位的 `slot_id` 改为 `workspace`，嵌套绑定与槽位的仓库、目录编号和代次一致时才提取 `flow_id`。代次兼容旧清单中的整数字符串。升级提交前按启动时的规则检查清单，包括 Worker 身份、根目录记录和槽位约束。缺失必需记录、格式损坏或绑定冲突都会回滚整次升级。旧调用的 `fallback` 归入 `start`，移除 `after_push_expiry`。后续只向 `executions.invocations` 追加明细，保留已有的 `job/<id>/invocation/<n>` 键。回退 v10 前需恢复升级前的备份。
 

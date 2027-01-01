@@ -626,7 +626,7 @@ async def test_usage_stream_keeps_attempt_totals_separate_when_worker_quota_is_u
 
 
 async def test_flow_stream_replay_window_without_database():
-    flow = Flow(id=7, repo="owner/repo", issue_number=1, state=FlowState.RUNNING, current_attempt_id=9)
+    flow = Flow(trace_id="1" * 32, id=7, repo="owner/repo", issue_number=1, state=FlowState.RUNNING, current_attempt_id=9)
     server = FlowEventStream()
     expires = int(time.time()) + 60
 

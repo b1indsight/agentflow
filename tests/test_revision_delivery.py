@@ -99,7 +99,7 @@ async def revision_workspace(tmp_path, revision_seed, fast_server_poll, offline_
     bind_session(root, task.attempt_id, "session-1")
     journal = ExecutionState(root, 1)
     journal.record_received(
-        AssignmentArguments(job_id=1, flow_id=1, assignment_token="token", task=task, secret=secret,
+        AssignmentArguments(trace_id="1" * 32, job_id=1, flow_id=1, assignment_token="token", task=task, secret=secret,
                             workspace=binding.workspace, generation=binding.generation)
     )
     journal.record_started()
@@ -141,7 +141,7 @@ async def revision_backend(revision_workspace, request):
 def assigned_state(root, task, secret):
     state = ExecutionState(root, task.flow_id)
     binding = state.load().workspace
-    state.assignment = AssignmentArguments(job_id=1, flow_id=task.flow_id, assignment_token="token",
+    state.assignment = AssignmentArguments(trace_id="1" * 32, job_id=1, flow_id=task.flow_id, assignment_token="token",
         task=task, workspace=binding.workspace, generation=binding.generation, secret=secret)
     return state
 

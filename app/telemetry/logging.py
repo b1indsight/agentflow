@@ -11,14 +11,25 @@ from typing import TYPE_CHECKING, TextIO
 
 from loguru import logger
 
+from app.domain.tracing import valid_trace_id
+
 if TYPE_CHECKING:
     from loguru import Message, Record
 
-EVENTS = {'job_failed', 'job_started', 'job_result', 'webhook_received', 'webhook_applied',
+    from app.domain.models import Job
+
+EVENTS = {'job_dispatched', 'job_recovered', 'job_result_replayed',
+          'job_failed', 'job_started', 'job_result', 'webhook_received', 'webhook_applied',
           'worker_connected', 'worker_disconnected', 'snapshot_failed', 'application_log',
           'workspace_provision_failed'}
 REASONS = {'ok', 'execution_failed', 'database_unavailable', 'connection_lost', 'unspecified',
            'invalid_repository', 'workspace_conflict', 'filesystem_error', 'timeout', 'invalid_response'}
+
+
+def job_fields(job: Job) -> dict[str, str | int | None]:
+    """Use persisted Job ownership even when a newer Attempt has already started."""
+    return {'trace_id': job.trace_id, 'flow_id': job.flow_id, 'attempt_id': job.attempt_id,
+            'job_id': job.id, 'worker_id': job.assigned_worker_id}
 
 
 def configure_logging(role: str, output_format: str, output: TextIO | None = None) -> None:
@@ -36,6 +47,10 @@ def configure_logging(role: str, output_format: str, output: TextIO | None = Non
             'reason_code': reason if isinstance(reason, str) and reason in REASONS else 'unspecified',
             'source': f"{record['name']}:{record['function']}:{record['line']}",
         }
+        if valid_trace_id(extra.get('trace_id')):
+            row['trace_id'] = extra['trace_id']
+        if type(extra.get('attempt_id')) is int and extra['attempt_id'] > 0:
+            row['attempt_id'] = extra['attempt_id']
         for key in ('flow_id', 'job_id', 'protocol_version'):
             if type(extra.get(key)) is int:
                 row[key] = extra[key]

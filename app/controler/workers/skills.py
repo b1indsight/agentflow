@@ -51,6 +51,9 @@ class WorkerSkillSync:
         while worker.registered and self._requested:
             self._requested = False
             if self.pending:
+                # Repeated clears describe the same cleanup. Its original receipt is still required.
+                if not self._configured and self.store.repository() is None:
+                    return
                 # Even a push to the same repository can replace an in-flight clone.
                 self._finish(self.pending, "superseded")
             job = self.store.pending(worker.worker_id, worker.epoch, configured=self._configured)
@@ -70,12 +73,9 @@ class WorkerSkillSync:
                 source = SkillRepositorySource(repository=repository, token=token)
 
             call = SyncSkills(**call_header(), method="worker.sync_skills", source=source)
-            try:
-                sent = await worker.session.send_payload(call, is_current=partial(self._claim, job, call))
-            except BaseException:
-                if self.pending and self.pending.token == call.message_id:
-                    self._finish(self.pending, "send_failed")
-                raise
+            # A failed write seals the session with delivery unknown. Let disconnect requeue the
+            # claim, especially for a clear that a fresh connection would otherwise skip.
+            sent = await worker.session.send_payload(call, is_current=partial(self._claim, job, call))
             if sent:
                 self._configured = source is not None
             else:

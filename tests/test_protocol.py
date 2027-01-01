@@ -25,7 +25,7 @@ def test_agent_cannot_supply_attribution_or_malformed_recipients(fields):
 
 
 def test_execute_request_requires_a_claim_and_its_own_attempt() -> None:
-    job = Job(id=42, flow_id=1, attempt_id=2, kind=JobKind.INITIAL, state=JobState.QUEUED)
+    job = Job(trace_id="1" * 32, id=42, flow_id=1, attempt_id=2, kind=JobKind.INITIAL, state=JobState.QUEUED)
     task = execution.WorkspaceInitTask(flow_id=1, attempt_id=2, repo="owner/repo", base_branch="main")
     with pytest.raises(ValueError, match="claimed job"):
         execution.ExecuteRequest.from_job(job, task)
@@ -61,6 +61,8 @@ def message(payload: Sequence[JsonValue], **fields: JsonValue) -> dict[str, Json
 
 
 def call(method: str, arguments: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    if method == "worker.execute":
+        arguments = {"trace_id": "1" * 32, **arguments}
     return {
         "type": "tool_call",
         "message_id": "a" * 32,
@@ -251,6 +253,9 @@ def test_assignment_secret_remains_wire_only_and_flow_identity_is_checked() -> N
     assert "push-token" not in repr(parsed)
     assert "push-token" not in item.arguments.secret.model_dump_json()
     assert "push-token" in parsed.model_dump_json()
+    for invalid in ("0" * 32, "F" * 32, "a" * 31, "a" * 32 + "\n"):
+        with pytest.raises(ValidationError, match="trace_id"):
+            execution.AssignmentArguments.model_validate({**arguments, "trace_id": invalid})
     arguments["flow_id"] = 4
     with pytest.raises(ValidationError):
         messages.parse_server_message(json.dumps(message([call("worker.execute", arguments)])))
@@ -510,7 +515,7 @@ def test_infer_only_registration_cannot_claim_coding_recovery() -> None:
 @pytest.mark.parametrize("flow,attempt", [(None, None), (1, None), (None, 2)])
 def test_archive_notification_requires_complete_identity(flow, attempt):
     with pytest.raises(ValidationError):
-        FlowArchived(**call_header(), method="worker.flow_archived",
+        FlowArchived(trace_id="1" * 32, **call_header(), method="worker.flow_archived",
                      flow_id=flow, attempt_id=attempt)
 
 
@@ -619,7 +624,7 @@ def test_legacy_codex_app_server_wire_messages_normalize_to_codex() -> None:
     assert ask.coding_agent == "codex"
     task = StandaloneAskInput(messages=[AskMessage(role="user", content="hi")])
     infer = execution.ExecuteRequest.model_validate({
-        **call_header(task.request_id), "method": "worker.execute", "arguments": {"job_id": 3, "assignment_token": "tok",
+        **call_header(task.request_id), "method": "worker.execute", "arguments": {"trace_id": "1" * 32, "job_id": 3, "assignment_token": "tok",
         "task": {"kind": "ask", "coding_agent": "codex-app-server", "input": task.model_dump(mode="json")}},
     })
     assert isinstance(infer.arguments.task, execution.AskTask)

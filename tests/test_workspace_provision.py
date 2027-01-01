@@ -177,8 +177,8 @@ def test_existing_target_worker_schema_upgrades_active_provision_identity(store)
     job, = ProvisionStore(store.database).pending("a", "epoch", set(), 1)
     with pytest.raises(UniqueViolation):
         store.database.exec(
-            "INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)"
-            " SELECT kind,'running',target_worker_id,payload,now(),now() FROM jobs WHERE id=%s", (job.id,),
+            "INSERT INTO jobs(kind,state,trace_id,target_worker_id,payload,created_at,updated_at)"
+            " SELECT kind,'running',trace_id,target_worker_id,payload,now(),now() FROM jobs WHERE id=%s", (job.id,),
         )
 
 

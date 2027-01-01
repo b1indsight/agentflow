@@ -603,6 +603,46 @@ CREATE TABLE IF NOT EXISTS task_schedules (
 );
 """
 
+# Keep the upgrade replayable for both controller startup and offline ledger imports.
+TRACE_SCHEMA = """
+ALTER TABLE flows ADD COLUMN IF NOT EXISTS trace_id TEXT;
+ALTER TABLE jobs ADD COLUMN IF NOT EXISTS trace_id TEXT;
+-- Trace IDs do not affect console facts. Avoid ranking all Jobs once per updated row.
+-- Fresh schemas and offline imports may not have installed the triggers yet.
+DO $$
+DECLARE
+    target pg_trigger;
+    targets pg_trigger[] := ARRAY(
+        SELECT t FROM pg_trigger t WHERE tgrelid IN ('flows'::regclass, 'jobs'::regclass)
+        AND tgname='console_fact_changed' AND tgenabled IN ('O','A')
+    );
+BEGIN
+    FOREACH target IN ARRAY targets LOOP
+        EXECUTE format('ALTER TABLE %s DISABLE TRIGGER console_fact_changed', target.tgrelid::regclass);
+    END LOOP;
+    UPDATE flows SET trace_id=replace(gen_random_uuid()::text, '-', '') WHERE trace_id IS NULL;
+    UPDATE jobs j SET trace_id=f.trace_id FROM flows f
+    WHERE j.trace_id IS NULL AND f.id=COALESCE(j.flow_id,
+        CASE WHEN j.kind IN ('attempt_archive','session_archive') THEN (j.payload->>'flow_id')::bigint END);
+    -- Some legacy cleanups retained only the Attempt. Never invent a Flow for a session-only receipt.
+    UPDATE jobs j SET trace_id=f.trace_id FROM attempts a JOIN flows f ON f.id=a.flow_id
+    WHERE j.trace_id IS NULL AND j.kind IN ('attempt_archive','session_archive')
+        AND j.payload->>'flow_id' IS NULL AND a.id=(j.payload->>'attempt_id')::bigint;
+    UPDATE jobs SET trace_id=replace(gen_random_uuid()::text, '-', '')
+    WHERE trace_id IS NULL AND flow_id IS NULL AND (
+        kind IN ('ask','worker_provision','worker_sync_skills')
+        OR (kind IN ('attempt_archive','session_archive') AND state IN ('done','failed')
+                       AND payload->>'flow_id' IS NULL)
+    );
+    FOREACH target IN ARRAY targets LOOP
+        EXECUTE format('ALTER TABLE %s ENABLE %s TRIGGER console_fact_changed',
+                       target.tgrelid::regclass, CASE WHEN target.tgenabled='A' THEN 'ALWAYS' ELSE '' END);
+    END LOOP;
+END $$;
+ALTER TABLE flows ALTER COLUMN trace_id SET NOT NULL;
+ALTER TABLE jobs ALTER COLUMN trace_id SET NOT NULL;
+"""
+
 SCHEMAS = (
     SCHEMA,
     TASK_SCHEDULES,
@@ -613,6 +653,7 @@ SCHEMAS = (
     *COLUMN_ADDITIONS.values(),
     PROVISION_INDEX,
     SKILL_SYNC_INDEX,
+    TRACE_SCHEMA,
     SCHEDULING_SCHEMA,
     JOB_FLOW_KIND_INDEX,
     STOP_SCHEMA,

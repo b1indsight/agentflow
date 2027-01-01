@@ -4,6 +4,7 @@ from psycopg.types.json import Jsonb
 
 from app.domain.jobs import JobKind, JobState
 from app.domain.models import Job
+from app.domain.tracing import TraceId, new_trace_id
 from app.persistence.database import JOB_COLUMNS, Database, Repository
 
 
@@ -21,12 +22,12 @@ class WorkerJobStore(Repository):
 
     kind: JobKind
 
-    def _enqueue(self, worker_id: str, payload: dict) -> Job | None:
+    def _enqueue(self, worker_id: str, payload: dict, *, trace_id: TraceId | None = None) -> Job | None:
         now = self._db.now()
         return self._db.one(
-            "INSERT INTO jobs(kind,state,target_worker_id,payload,created_at,updated_at)"
-            f" VALUES(%s,'queued',%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING {JOB_COLUMNS}",
-            (self.kind, worker_id, Jsonb(payload), now, now), model=Job,
+            "INSERT INTO jobs(kind,state,trace_id,target_worker_id,payload,created_at,updated_at)"
+            f" VALUES(%s,'queued',%s,%s,%s,%s,%s) ON CONFLICT DO NOTHING RETURNING {JOB_COLUMNS}",
+            (self.kind, trace_id if trace_id is not None else new_trace_id(), worker_id, Jsonb(payload), now, now), model=Job,
         )
 
     def _lock_ready_worker(self, worker_id: str, epoch: str) -> bool:

@@ -25,7 +25,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from pydantic import SecretStr
 
 from app.contracts.protocol.common import PROTOCOL_VERSION
-from app.contracts.protocol.execution import AssignmentArguments, WorkspaceInitTask
+from app.contracts.protocol.execution import ExecuteRequest, WorkspaceInitTask
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import FlowState, PushCapability
@@ -171,15 +171,14 @@ def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
             raise RuntimeError('fixture workspace binding missing')
         store.webhooks.receive('fixture-delivery', 'ping', {}, 'a' * 64)
         journal = ExecutionState(root, flow.id)
-        journal.record_received(AssignmentArguments(
-            job_id=job.id, flow_id=flow.id, assignment_token='fixture-token',
-            workspace=job.workspace, generation=job.generation,
+        request = ExecuteRequest.from_job(
+            job,
+            task=WorkspaceInitTask(flow_id=flow.id, attempt_id=attempt_id, repo=flow.repo, base_branch='main'),
             secret=PushCapability(
                 token=SecretStr('fixture-not-a-credential'), repository=flow.repo,
                 expires_at=datetime.now(UTC), bot_login='fixture[bot]', bot_user_id=1),
-            task=WorkspaceInitTask(flow_id=flow.id, attempt_id=attempt_id, repo=flow.repo,
-                             base_branch='main'),
-        ))
+        )
+        journal.record_received(request.arguments)
         original = journal.record_started()
     finally:
         root_lock.release()
@@ -217,6 +216,7 @@ def drill(work: Path, postgres_bin: Path, revision: str) -> dict:
         restored_job = restored.jobs.get_job(job.id)
         binding = restored.flows.get_flow_execution(flow.id)
         if (restored.flows.get_flow(flow.id) != expected_flow or not restored_job
+                or not (expected_flow.trace_id == restored_job.trace_id == original.trace_id)
                 or restored_job.assignment_token != 'fixture-token'
                 or (restored_job.workspace, restored_job.generation) != (job.workspace, job.generation)
                 or binding != expected_binding

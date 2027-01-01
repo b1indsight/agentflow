@@ -148,6 +148,7 @@ def test_main_pending_receipt_keeps_original_digest_and_settles_after_upgrade(st
     sql_exec(store, """UPDATE jobs SET budget=(budget-'invocation') || jsonb_build_object('current_task',%s::jsonb)
                        WHERE id=%s""", (req.model_dump_json(), job.id))
     before, = snapshot(store)
+    sql_exec(store, "ALTER TABLE jobs DROP COLUMN trace_id")
     assert migrate(postgresql_url, apply=True)["converted_receipts"] == 0
     assert commit_result(store, job.id, JobState.DONE)
     done = store.jobs.get_job(job.id)

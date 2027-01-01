@@ -1947,6 +1947,11 @@ function Conversation({
       setJumping(false);
       return;
     }
+    // A tail check can reveal more than one page of new replies.
+    if (state.has_more) {
+      load("latest");
+      return;
+    }
     // Virtual rows can change height after the initial jump.
     let frame: number;
     let settled = 0;
@@ -1965,7 +1970,7 @@ function Conversation({
     };
     align();
     return () => cancelAnimationFrame(frame);
-  }, [jumping, root, state.busy, state.error]);
+  }, [jumping, root, state.busy, state.error, state.has_more, load]);
   const rows = useMemo(
     () => buildConversationRows(state.records, expanded),
     [state.records, expanded],
@@ -2245,7 +2250,7 @@ function Conversation({
           disabled={jumping}
           onClick={() => {
             setJumping(true);
-            if (state.has_more) load("latest");
+            if (state.has_more || !historyOnly) load("latest");
           }}
         >
           {jumping ? (

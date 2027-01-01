@@ -389,9 +389,11 @@ export function useConversation(
       controller.current = c;
       pending.current = { mode, range };
       const before = current.current;
-      const backward = mode === "latest" || mode === "previous";
+      // At a cached end, append new replies without discarding the reading window.
+      const jumpToPage = mode === "latest" && before.has_more;
+      const backward = jumpToPage || mode === "previous";
       let cursor = range ? range.cursor : before.next_cursor;
-      if (mode === "latest") cursor = null;
+      if (jumpToPage) cursor = null;
       if (mode === "previous") cursor = before.pages[0].cursor;
       if (!range) revisit.current.clear();
       put({ ...before, busy: true, error: null });
@@ -417,7 +419,9 @@ export function useConversation(
                 ? (before.snapshot ?? undefined)
                 : undefined,
             ...(mode === "refresh" && { refresh: true }),
-            ...((mode === "refresh" || mode === "tail") && {
+            ...((mode === "refresh" ||
+              mode === "tail" ||
+              (mode === "latest" && !jumpToPage)) && {
               since: before.snapshot ?? undefined,
             }),
           },
@@ -427,7 +431,7 @@ export function useConversation(
         // Replace the window on jump so skipped records never appear adjacent to the tail.
         put(
           mergeActivityPage(
-            mode === "latest" ? empty() : before,
+            jumpToPage ? empty() : before,
             page,
             backward ? (page.previous_cursor ?? null) : cursor,
             wanted.current,
@@ -516,8 +520,12 @@ export function useConversation(
     [flowId, snapshot],
   );
   useEffect(fillViewport, [state, fillViewport]);
+  const checkOnReturn = useRef(false);
+  const syncDelay = useRef(2000);
   useEffect(() => {
     cache.get(flowId); // Promote retained sessions on reactivation too.
+    checkOnReturn.current = false;
+    syncDelay.current = 2000;
     // The detail owns this watermark: a send on another tab must refresh even a cached snapshot.
     // Don't consume it when a tab switch or StrictMode aborts the in-flight read.
     let mounted = true;
@@ -537,8 +545,17 @@ export function useConversation(
       current.current.busy &&
       pending.current
     ) {
+      checkOnReturn.current =
+        !!pending.current.range || pending.current.mode === "previous";
       void read(pending.current.mode, pending.current.range);
     } else if (current.current.snapshot === null) void read("next");
+    else {
+      // A retained portal may already be restoring visible bodies. Queue a
+      // live read behind it, preserving any error that needs a specific retry.
+      const failed = current.current.error?.mode;
+      checkOnReturn.current =
+        failed !== "body" && failed !== "revisit" && failed !== "previous";
+    }
     return () => {
       mounted = false;
       controller.current?.abort();
@@ -546,39 +563,65 @@ export function useConversation(
   }, [read, toolbar, inputs, lastRefresh]);
   const job = useContext(ConversationJobFinished);
   const handled = useRef<typeof job>(null);
-  const retries = useRef(0);
   useEffect(() => {
-    // Wait for any ongoing read instead of aborting it or using its old cursor.
-    if (historyOnly || job?.flowId !== flowId || current.current.busy) return;
-    const first = handled.current !== job;
-    if (!first) {
-      // Job completion can precede publication of the last worker history page.
-      if (!retries.current) return;
-      const syncing = state.sources.some(
-        ({ source, status }) =>
-          source === "worker" && (status === "pending" || status === "syncing"),
-      );
-      if (state.error || state.has_more || !syncing) {
-        retries.current = 0;
-        return;
-      }
-    }
+    if (historyOnly || current.current.busy || state.snapshot === null) return;
+    const finished = job?.flowId === flowId && handled.current !== job;
+    const immediate = finished || checkOnReturn.current;
+    if (!immediate && state.error) return;
+
+    const syncing = state.sources.some(
+      ({ source, status }) =>
+        source === "worker" && (status === "pending" || status === "syncing"),
+    );
+    if (immediate || !syncing || state.has_more) syncDelay.current = 2000;
+
+    // At EOF a larger total can mean that records were inserted *before*
+    // our cursor. Revisit stale intervals only when we own the whole window.
+    const gap =
+      !state.has_more &&
+      !state.pages[0]?.cursor &&
+      state.total > state.records.length
+        ? state.pages.find((p) => p.snapshot !== state.snapshot)
+        : undefined;
+    if (!immediate && !state.has_more && !gap && !syncing) return;
+
     const check = () => {
       if (document.hidden) {
         document.addEventListener("visibilitychange", check, { once: true });
-      } else if (load("tail")) {
-        handled.current = job;
-        retries.current = first ? 2 : retries.current - 1;
+        return;
+      }
+      if (current.current.busy) return;
+      if (immediate) {
+        checkOnReturn.current = false;
+        if (finished) handled.current = job;
+        load("tail");
+      } else if (state.has_more) load("next");
+      else if (gap) void read("revisit", gap);
+      else {
+        syncDelay.current = Math.min(30000, syncDelay.current * 2);
+        load("tail");
       }
     };
+    // Near the edge the viewport prefetch wins. Otherwise fill in the
+    // background, yielding between pages to visible content and navigation.
     let timer: number | undefined;
-    if (first) check();
-    else timer = window.setTimeout(check, 2000);
+    // Let StrictMode's mount/cleanup pass finish before issuing a return check.
+    let cancelled = false;
+    if (immediate)
+      queueMicrotask(() => {
+        if (!cancelled) check();
+      });
+    else
+      timer = window.setTimeout(
+        check,
+        state.has_more || gap ? 1000 : syncDelay.current,
+      );
     return () => {
+      cancelled = true;
       window.clearTimeout(timer);
       document.removeEventListener("visibilitychange", check);
     };
-  }, [job, flowId, historyOnly, state, load]);
+  }, [job, flowId, historyOnly, state, load, read]);
   return {
     state,
     load,

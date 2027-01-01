@@ -45,6 +45,7 @@ from app.persistence.schema import (
     SCHEMAS,
     SKILL_SYNC_INDEX,
     TASK_SCHEDULES,
+    TRACE_SCHEMA,
     WORKER_IDENTITIES,
 )
 
@@ -193,6 +194,9 @@ def require_worker_key(connection: Connection[Row]) -> None:
         )
 
 
+_WORKER_JOB_INDEXES = {"ux_jobs_active_provision", "ux_jobs_active_skill_sync"}
+
+
 def _pending_schema_updates(connection: Connection[Row], relations: dict[str, str]) -> list[str]:
     """Validate the v3 baseline before selecting updates for this installation."""
     tables = {name for name, kind in relations.items() if kind in ("r", "p")}
@@ -250,8 +254,11 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
     if (not {"ix_console_activity_attempt_key", "ux_console_flow_evidence"} <= relations.keys()
             or connection.execute(OBSOLETE_ACTIVITY_INDEXES).fetchone()):
         updates.append(ACTIVITY_INDEXES)
-    if not {"ux_jobs_active_provision", "ux_jobs_active_skill_sync"} <= relations.keys():
-        updates.extend((JOB_KIND_CONSTRAINT, PROVISION_INDEX, SKILL_SYNC_INDEX))
+    if not _WORKER_JOB_INDEXES <= relations.keys():
+        # Adding target_worker_id and the Attempt history migration already install the constraint.
+        if ("jobs", "target_worker_id") in columns and "worker_archive_job_identity" not in relations:
+            updates.append(JOB_KIND_CONSTRAINT)
+        updates.extend((PROVISION_INDEX, SKILL_SYNC_INDEX))
     if "ix_jobs_flow_kind" not in relations:
         updates.append(JOB_FLOW_KIND_INDEX)
     if ("flows", "priority") not in columns or ("flows", "depends_on") not in columns:
@@ -268,6 +275,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         " AND NOT attisdropped AND NOT attnotnull"
     ).fetchone():
         updates.extend(BASE_BRANCH_UPGRADE)
+    if not {("flows", "trace_id"), ("jobs", "trace_id")} <= columns:
+        updates.append(TRACE_SCHEMA)
     for probe, ddl in _SCHEMA_PROBES:
         if connection.execute(probe).fetchone():
             updates.extend(ddl)
@@ -451,7 +460,8 @@ class Database:
         """Apply all schema declarations on bootstrap, or only pending updates on v3."""
         with self.connection() as connection:
             relations = schema_relations(connection)
-            if "worker_archive_job_identity" in relations or ("jobs" in relations and "ux_jobs_active_provision" not in relations):
+            if ("worker_archive_job_identity" in relations
+                    or ("jobs" in relations and not _WORKER_JOB_INDEXES <= relations.keys())):
                 # Serialize jobs constraint upgrades before schema probes take shared locks.
                 connection.execute("LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE")
                 relations = schema_relations(connection)
