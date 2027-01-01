@@ -269,6 +269,21 @@ test("utility models persist independently alongside coding models", async ({
   await expect(save(page)).toBeDisabled();
 });
 
+async function openSettingsRail(page: Page) {
+  if (page.viewportSize()!.width <= 760) {
+    await page.getByRole("button", { name: "切换设置" }).click();
+  }
+}
+
+async function selectCategory(page: Page, name: string) {
+  await openSettingsRail(page);
+  await page
+    .getByRole("navigation", { name: "设置分类" })
+    .getByRole("button", { name, exact: true })
+    .click();
+  await expect(page.getByRole("heading", { level: 1 })).toBeFocused();
+}
+
 for (const width of [1440, 390]) {
   test(`worker agent overrides are isolated, guarded and clearable at ${width}px`, async ({
     page,
@@ -309,6 +324,7 @@ for (const width of [1440, 390]) {
       return route.fulfill({ json: { workers } });
     });
     await page.goto("/console/#settings");
+    await selectCategory(page, "Worker 与编码后端");
     const panel = ui.region("Worker 与编码后端");
     const choice = within(panel).combobox("上海构建机 (worker-01)");
     const other = within(panel).combobox("worker-02");
@@ -331,6 +347,9 @@ for (const width of [1440, 390]) {
       color,
     );
     await choice.selectOption("amp");
+    await selectCategory(page, "Skill 仓库");
+    await selectCategory(page, "Worker 与编码后端");
+    await expect(choice).toHaveValue("amp");
     // A second tab changes this worker after the draft opens. No blind overwrite or retry.
     workers[0].default_coding_agent = "codex";
     await save.click();
@@ -343,6 +362,7 @@ for (const width of [1440, 390]) {
     await save.click();
     await expect(save).toBeDisabled();
     await page.reload();
+    await selectCategory(page, "Worker 与编码后端");
     await expect(choice).toHaveValue("amp");
     await panel.scrollIntoViewIfNeeded();
     await shot(page, `worker-agents-${width}`);
@@ -377,6 +397,7 @@ for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 950 });
     await server(page);
     await page.goto("/console/#settings");
+    await selectCategory(page, "显示字体");
     const form = ui.form("显示字体");
     const code = form.locator("code");
     const bodyInput = form.getByLabel("正文字体");
@@ -417,11 +438,13 @@ for (const width of [1440, 390]) {
       /^"Courier New", monospace,/,
     );
     await ui.exactLink("设置").click();
+    await selectCategory(page, "显示字体");
     await expect(bodyInput).toHaveValue("Georgia, serif");
     await expect(codeInput).toHaveValue('"Courier New", monospace');
     await codeInput.fill("");
     await apply.click();
     await page.reload();
+    await selectCategory(page, "显示字体");
     await expect(code).toHaveCSS("font-family", defaultCode);
     await expect(form).toHaveCSS("font-family", /^Georgia, serif,/);
   });
@@ -433,7 +456,8 @@ for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: 950 });
     const state = await server(page);
     await page.goto("/console/#settings");
-    const choice = page.getByLabel("Skill 仓库", { exact: true });
+    await selectCategory(page, "Skill 仓库");
+    const choice = ui.combobox("Skill 仓库");
     const submit = ui.button("保存仓库");
     await expect(choice).toBeEnabled();
     await expect(submit).toBeDisabled();
@@ -449,6 +473,7 @@ for (const width of [1440, 390]) {
     // A saved repository may no longer appear in the installation inventory.
     await mockJson(page, "**/api/flow-targets", pageOf([]));
     await page.reload();
+    await selectCategory(page, "Skill 仓库");
     await expect(choice).toHaveValue("owner/skills");
     await shot(page, `skill-selected-${width}`);
     await choice.selectOption("");
@@ -588,7 +613,9 @@ for (const width of [1440, 390]) {
       page.getByText(/预设快照|当前设置已读取|模型默认/),
     ).toHaveCount(0);
     await expect(page.getByText(/^(Codex|Amp) 推理强度$/)).toHaveCount(0);
+    await openSettingsRail(page);
     await expect(ui.exactLink("设置")).toHaveText("");
+    if (width === 390) await page.keyboard.press("Escape");
     await expect(save(page)).toBeEnabled();
     await stillShot(page, `code-agent-settings-compact-default-${width}`);
     await save(page).click();
@@ -676,6 +703,10 @@ for (const width of [1440, 390]) {
     await codex(page).selectOption("gpt-6-astra");
     await save(page).click();
     await expect(ui.alert).toContainText("设置冲突");
+    await selectCategory(page, "显示字体");
+    await selectCategory(page, "模型设置");
+    await expect(ui.alert).toContainText("设置冲突");
+    expect(state.puts).toHaveLength(2);
     await expect(save(page)).toBeDisabled();
     await expect(codex(page)).toHaveValue("gpt-6-astra");
     await expect(codexEffort(page)).toHaveValue("xhigh");
@@ -774,6 +805,7 @@ for (const outcome of [
       }
     }
     // Navigating away must not clear the uncertain-write lock and allow a blind resend.
+    await openSettingsRail(page);
     await ui.button("返回看板").click();
     await ui.exactLink("设置").click();
     await expect(ui.status).toContainText("已回读核对");
@@ -1097,6 +1129,49 @@ test("settings labels saved noncatalog efforts explicitly even for known or zero
 });
 
 for (const width of [1440, 390]) {
+  test(`settings categories preserve unsaved edits without navigation or requests at ${width}px`, async ({
+    page,
+    ui,
+  }) => {
+    await page.setViewportSize({ width, height: 720 });
+    const state = await server(page);
+    await page.goto("/console/?q=repo%3Aagentflow#settings");
+    await codex(page).selectOption("gpt-6.1-sol");
+    const reads = state.reads.length;
+    if (width === 390) {
+      await openSettingsRail(page);
+      const dialog = ui.namedDialog("设置导航");
+      await expect(dialog).toBeVisible();
+      await shot(page, "settings-drawer");
+      await within(dialog).button("显示字体").focus();
+      await page.keyboard.press("Tab");
+      await expect(ui.button("返回看板")).toBeFocused();
+      await page.keyboard.press("Escape");
+      await expect(ui.button("切换设置")).toBeFocused();
+    } else {
+      await ui.button("折叠设置侧栏").click();
+      await expect(ui.button("显示字体")).toBeHidden();
+      await shot(page, "settings-collapsed");
+      await ui.button("展开设置侧栏").click();
+    }
+    // Both controlled selects and native text inputs must survive category changes.
+    await selectCategory(page, "显示字体");
+    await expect(codex(page)).toBeHidden();
+    const body = page.getByLabel("正文字体");
+    await body.fill("Georgia, serif");
+    await selectCategory(page, "模型设置");
+    await expect(codex(page)).toHaveValue("gpt-6.1-sol");
+    await expect(save(page)).toBeInViewport();
+    await selectCategory(page, "显示字体");
+    await expect(body).toHaveValue("Georgia, serif");
+    await ui.button("保存字体").click();
+    await selectCategory(page, "模型设置");
+    await expect(ui.status).toContainText("未保存修改");
+    await expect(page).toHaveURL(/q=repo%3Aagentflow#settings$/);
+    expect(state.reads).toHaveLength(reads);
+    expect(state.puts).toHaveLength(0);
+    await expectNoOverflow(page);
+  });
   test(`settings deep links, refresh and browser navigation preserve query, board and conversation cache at ${width}px`, async ({
     page,
     ui,
@@ -1114,11 +1189,13 @@ for (const width of [1440, 390]) {
     ];
     expect([...new Set(state.reads)].sort()).toEqual(settingsPaths);
     // Development StrictMode may abort a first mount read; count only the explicit refresh delta.
+    await openSettingsRail(page);
     const initialReads = state.reads.length;
     await ui.button("刷新当前视图").click();
     await expect
       .poll(() => state.reads.slice(initialReads).sort())
       .toEqual(settingsPaths);
+    await openSettingsRail(page);
     await ui.button("返回看板").click();
     await expect(ui.button(/模型设置导航回归/)).toBeVisible();
     await expect(ui.combobox("搜索任务与筛选条件")).toHaveValue(
@@ -1145,6 +1222,7 @@ for (const width of [1440, 390]) {
     ).toHaveLength(activityReads + 1);
     await page.goForward();
     await expect(codex(page)).toBeVisible();
+    await openSettingsRail(page);
     await ui.button("返回看板").click();
     await expect(page).toHaveURL(/q=repo%3Aagentflow#board$/);
     expect(state.reads.filter((path) => path === "/api/flows")).toHaveLength(
@@ -1161,6 +1239,7 @@ for (const width of [1440, 390]) {
         .click();
     }
     await ui.exactLink("设置").click();
+    await openSettingsRail(page);
     await ui.button("返回看板").click();
     await expect(search).toHaveValue("unsubmitted search draft");
     if (width === 390)

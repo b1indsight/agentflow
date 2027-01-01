@@ -3,7 +3,7 @@ import { ArrowDown, RefreshCw } from "lucide-react";
 import { api, getFlowTargets, sendJson, settingPath } from "./api";
 import { Button } from "./components/ui/button";
 import { useAbortableEffect } from "./hooks";
-import { SettingActions, SettingSelect } from "./SettingControls";
+import { SettingBody, SettingActions, SettingSelect } from "./SettingControls";
 import type { FlowTarget } from "./types";
 
 const path = settingPath("skill-repository");
@@ -89,33 +89,43 @@ export function SkillRepositorySetting({ refresh }: { refresh: number }) {
     }
   };
 
+  const dirty = saved !== undefined && choice !== (saved ?? "");
   return (
     <form
+      className="settings-form"
+      data-dirty={dirty || undefined}
       onSubmit={(event) => {
         event.preventDefault();
         void save();
       }}
     >
-      <SettingSelect
-        label="Skill 仓库"
-        options={targets.map(({ repo }) => ({ id: repo, displayName: repo }))}
-        id={id}
-        value={choice}
-        disabled={saved === undefined || saving}
-        onChange={(event) => {
-          setChoice(event.target.value);
-          setMessage("");
-        }}
-      >
-        <option value="">不指定</option>
-      </SettingSelect>
-      <div className="settings-feedback" aria-live="polite">
-        {readError && <p className="settings-error">{readError}</p>}
-        {message && <p>{message}</p>}
-      </div>
+      <SettingBody>
+        <SettingSelect
+          label="Skill 仓库"
+          options={targets.map(({ repo }) => ({
+            id: repo,
+            displayName: repo,
+          }))}
+          id={id}
+          value={choice}
+          disabled={saved === undefined || saving}
+          onChange={(event) => {
+            setChoice(event.target.value);
+            setMessage("");
+          }}
+        >
+          <option value="">不指定</option>
+        </SettingSelect>
+      </SettingBody>
       <SettingActions
+        feedback={
+          <div className="settings-feedback" aria-live="polite">
+            {readError && <p className="settings-error">{readError}</p>}
+            {message ? <p>{message}</p> : dirty && <p>未保存修改</p>}
+          </div>
+        }
         submitLabel="保存仓库"
-        disabled={saved === undefined || saving || choice === (saved ?? "")}
+        disabled={!dirty || saving}
       >
         {next && (
           <Button

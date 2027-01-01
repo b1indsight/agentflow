@@ -93,7 +93,7 @@ import type {
   Phase,
 } from "./types";
 import { SavedDetails, WindowList } from "./windowing";
-import { focusableControls } from "./focus";
+import { useMobileRail } from "./focus";
 
 const diffTab = { id: "workspace-diff", name: "分支差异" };
 const WorkspaceDiffViewer = lazy(() => import("./WorkspaceDiffViewer"));
@@ -546,36 +546,10 @@ function Detail({
 }) {
   const { slots, active, show } = useConversationSlots(id, tab);
   const [collapsed, setCollapsed] = useState(
-      () => positions.get("collapsed") === 1,
-    ),
-    [nav, setNav] = useState(false);
-  const rail = useRef<HTMLElement>(null);
+    () => positions.get("collapsed") === 1,
+  );
+  const { nav, setNav, rail } = useMobileRail();
   useEffect(() => setNav(false), [id, refresh]);
-  useEffect(() => {
-    if (!nav) return;
-    const before = document.activeElement;
-    focusableControls(rail.current)[0]?.focus();
-    const key = (e: globalThis.KeyboardEvent) => {
-      if (e.defaultPrevented || document.querySelector("dialog:modal")) return;
-      if (e.key === "Escape") setNav(false);
-      if (e.key === "Tab") {
-        const controls = focusableControls(rail.current),
-          index = controls.findIndex((x) => x === document.activeElement);
-        if (
-          (e.shiftKey && index <= 0) ||
-          (!e.shiftKey && index === controls.length - 1)
-        ) {
-          e.preventDefault();
-          (e.shiftKey ? controls.at(-1) : controls[0])?.focus();
-        }
-      }
-    };
-    addEventListener("keydown", key);
-    return () => {
-      removeEventListener("keydown", key);
-      if (before instanceof HTMLElement) before.focus();
-    };
-  }, [nav]);
   return (
     <div
       className={`detail-shell${collapsed ? " rail-collapsed" : ""}${nav ? " nav-open" : ""}`}

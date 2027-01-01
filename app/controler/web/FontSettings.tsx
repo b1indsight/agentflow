@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Input } from "./components/ui/input";
-import { SettingActions, SettingField } from "./SettingControls";
+import { SettingBody, SettingActions, SettingField } from "./SettingControls";
 
 const fields = [
   { name: "body-font", label: "正文字体", placeholder: "默认：系统字体" },
@@ -30,10 +30,23 @@ export function restoreFonts() {
 
 export function FontSettings() {
   const [message, setMessage] = useState("");
+  const [dirty, setDirty] = useState(false);
   const style = document.documentElement.style;
   return (
     <form
+      className="settings-form"
+      data-dirty={dirty || undefined}
       aria-label="显示字体"
+      onChange={({ currentTarget }) => {
+        const data = new FormData(currentTarget);
+        setDirty(
+          fields.some(
+            ({ name }) =>
+              String(data.get(name)).trim() !==
+              style.getPropertyValue(`--${name}`).trim(),
+          ),
+        );
+      }}
       onSubmit={(event) => {
         event.preventDefault();
         const data = new FormData(event.currentTarget);
@@ -48,6 +61,7 @@ export function FontSettings() {
             persisted = false;
           }
         }
+        setDirty(!persisted);
         setMessage(
           persisted
             ? "字体已保存。"
@@ -55,50 +69,58 @@ export function FontSettings() {
         );
       }}
     >
-      <div className="settings-catalog-heading">
-        <h2>显示字体</h2>
-      </div>
-      <p className="settings-catalog-notice">
-        输入本机字体名称，多个字体用英文逗号分隔。留空恢复默认，仅保存在当前浏览器。
-      </p>
-      <p className="settings-catalog-notice">
-        默认代码字体为 GitHub 的{" "}
-        <a
-          href="https://github.com/githubnext/monaspace/tree/v1.400"
-          target="_blank"
-          rel="noreferrer"
-        >
-          Monaspace Neon
-        </a>
-        ，已内置，无需安装。次选 Microsoft Sans Serif。
-      </p>
-      <div className="settings-agent">
-        {fields.map(({ name, label, placeholder }) => (
-          <SettingField key={name} id={name} label={label}>
-            <Input
-              id={name}
-              name={name}
-              placeholder={placeholder}
-              defaultValue={style.getPropertyValue(`--${name}`)}
-              spellCheck={false}
-              onChange={({ currentTarget }) => {
-                currentTarget.setCustomValidity(
-                  validFamily(currentTarget.value.trim())
-                    ? ""
-                    : "请输入有效的字体名称或字体列表。",
-                );
-                setMessage("");
-              }}
-            />
-          </SettingField>
-        ))}
-      </div>
-      <p>
-        预览：正文 AgentFlow · <code>const flow = 42;</code>
-      </p>
-      <SettingActions submitLabel="保存字体">
-        <span aria-live="polite">{message}</span>
-      </SettingActions>
+      <SettingBody>
+        <div className="settings-catalog-heading">
+          <h2>显示字体</h2>
+        </div>
+        <p className="settings-catalog-notice">
+          输入本机字体名称，多个字体用英文逗号分隔。留空恢复默认，仅保存在当前浏览器。
+        </p>
+        <p className="settings-catalog-notice">
+          默认代码字体为 GitHub 的{" "}
+          <a
+            href="https://github.com/githubnext/monaspace/tree/v1.400"
+            target="_blank"
+            rel="noreferrer"
+          >
+            Monaspace Neon
+          </a>
+          ，已内置，无需安装。次选 Microsoft Sans Serif。
+        </p>
+        <div className="settings-agent">
+          {fields.map(({ name, label, placeholder }) => (
+            <SettingField key={name} id={name} label={label}>
+              <Input
+                id={name}
+                name={name}
+                placeholder={placeholder}
+                defaultValue={style.getPropertyValue(`--${name}`)}
+                spellCheck={false}
+                onChange={({ currentTarget }) => {
+                  currentTarget.setCustomValidity(
+                    validFamily(currentTarget.value.trim())
+                      ? ""
+                      : "请输入有效的字体名称或字体列表。",
+                  );
+                  setMessage("");
+                }}
+              />
+            </SettingField>
+          ))}
+        </div>
+        <p>
+          预览：正文 AgentFlow · <code>const flow = 42;</code>
+        </p>
+      </SettingBody>
+      <SettingActions
+        submitLabel="保存字体"
+        disabled={!dirty}
+        feedback={
+          <span aria-live="polite">
+            {message || (dirty ? "未保存修改" : "")}
+          </span>
+        }
+      />
     </form>
   );
 }

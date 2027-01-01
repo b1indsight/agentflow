@@ -165,6 +165,7 @@ svg {
 .lucide-search {
   --icon-span: 18;
 }
+.lucide-type,
 .lucide-menu,
 .lucide-terminal,
 .lucide-check {
@@ -570,30 +571,62 @@ svg {
 .create-flow-submit:enabled:hover {
   background: var(--accent-hover);
 }
-.settings-page {
+.settings-page .flow-tab {
+  line-height: 1.45;
+  padding: 10px 16px;
+  font-size: var(--text-nav);
+  color: var(--ink);
+  outline-offset: -2px;
+}
+.settings-page .flow-tab.active {
+  font-weight: 600;
+  color: var(--accent);
+}
+.settings-page:has([data-panel="models"] [data-dirty])
+  [data-category="models"]::after,
+.settings-page:has([data-panel="workers"] [data-dirty])
+  [data-category="workers"]::after,
+.settings-page:has([data-panel="repository"] [data-dirty])
+  [data-category="repository"]::after,
+.settings-page:has([data-panel="fonts"] [data-dirty])
+  [data-category="fonts"]::after {
+  content: "";
+  margin-left: auto;
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.settings-page h1 {
+  margin: 0;
+  font: inherit;
+  color: var(--muted);
+  outline: none;
+}
+.settings-page h1 span {
+  margin-inline: 6px;
+}
+.settings-page h1 strong {
+  color: var(--ink);
+  font-size: var(--text-control);
+  font-weight: 600;
+}
+.settings-page .status-line {
+  border-bottom: 0;
+}
+.settings-panel:not([hidden]),
+.settings-form {
+  display: flex;
+  flex-direction: column;
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  background: var(--paper);
-}
-.settings-content {
-  width: min(100%, 840px);
-  margin: 0 auto;
-  padding: 32px 40px 48px;
-  line-height: 1.75;
   overflow-wrap: anywhere;
 }
-.settings-heading {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin-bottom: 28px;
-}
-.settings-heading h1 {
-  margin: 0;
-  font-size: var(--text-title);
-  font-weight: 600;
-  outline: none;
+.settings-scroll {
+  overflow: auto;
+  flex: 1;
+  line-height: 1.6;
 }
 .settings-catalog-heading {
   display: flex;
@@ -602,25 +635,22 @@ svg {
 }
 .settings-catalog-heading h2 {
   margin: 0;
-  font-size: 1.25rem;
+  font-size: var(--text-body);
   font-weight: 600;
+}
+.settings-catalog-heading + .settings-catalog-notice:not(:empty) {
+  margin-top: 8px;
 }
 .settings-catalog-notice {
   font-size: var(--text-control);
   color: var(--muted);
-}
-.settings-content form:not(.settings-models),
-.settings-model-rows {
-  margin-top: 24px;
-  padding-top: 24px;
-  border-top: 1px solid var(--line);
 }
 .settings-agent {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(180px, 0.55fr);
   gap: 8px 16px;
   align-items: end;
-  margin-bottom: 24px;
+  margin-block: 16px;
 }
 .settings-worker {
   overflow-wrap: anywhere;
@@ -633,15 +663,16 @@ svg {
 .settings-worker > p {
   grid-column: 1 / -1;
 }
-.settings-model-group,
-.settings-models > section + section {
-  margin-top: 28px;
-  padding-top: 24px;
+.settings-worker + .settings-worker,
+.settings-models .content > section + section {
+  margin-top: 24px;
+  padding-top: 20px;
   border-top: 1px solid var(--line);
 }
 .settings-field label {
   display: block;
-  margin-bottom: 8px;
+  font-size: var(--text-control);
+  margin-bottom: 6px;
   font-weight: 550;
 }
 .settings-field select {
@@ -652,7 +683,7 @@ svg {
   font-size: var(--text-control);
 }
 .settings-feedback p {
-  margin: 8px 0;
+  margin: 0;
 }
 .settings-error {
   color: var(--destructive);
@@ -679,12 +710,24 @@ svg {
   margin: 0;
   font-family: var(--mono);
 }
-.settings-actions {
+.settings-footer {
+  border-top: 1px solid var(--line);
+  flex: none;
+  max-height: 50%;
+  overflow: auto;
+}
+.settings-footer .settings-actions {
   display: flex;
+  align-items: center;
   justify-content: flex-end;
   flex-wrap: wrap;
   gap: 8px;
-  margin: 20px 0 12px;
+  padding-block: 12px;
+}
+.settings-actions > :first-child {
+  flex: 1 1 160px;
+  font-size: var(--text-meta);
+  color: var(--muted);
 }
 .settings-save {
   background: var(--accent);
@@ -2976,11 +3019,15 @@ audio[controls] {
   .create-flow-dialog :is(.input-previews, .composer-agent) {
     grid-column: span 2;
   }
-  .settings-content {
-    padding: 24px 18px 32px;
+  .settings-footer .settings-actions {
+    padding-block: 8px;
+    gap: 4px;
   }
-  .settings-heading h1 {
-    font-size: 1.5rem;
+  .settings-actions > :first-child {
+    flex-basis: 100%;
+  }
+  .settings-page .rail {
+    max-width: 90%;
   }
   .settings-agent {
     grid-template-columns: minmax(0, 1fr);
