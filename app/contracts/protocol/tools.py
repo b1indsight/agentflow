@@ -543,6 +543,10 @@ _INITIAL_TOOLS = (
 _CODING_TOOLS = (
     ToolSpec(
         "register_artifact", RegisterArtifact,
+        "Use this tool when the user requests an interactive artifact or when interaction would make "
+        "the answer clearer, even if the user did not ask for one. For example, let users filter a chart, "
+        "step through an algorithm, or adjust parameters in a simulation. Prefer text or a Markdown table "
+        "when a static explanation is enough.\n\n"
         "Snapshot a self-contained UTF-8 HTML app from a workspace-relative .html or .htm path (max 2 MiB). "
         "Inline JS and CSS, no external assets or network. Use the returned artifact_ref as a Markdown "
         "destination in your reply: [Title](artifact:ID) alone in a paragraph embeds the app in this Flow. "
