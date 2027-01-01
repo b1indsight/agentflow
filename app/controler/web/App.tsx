@@ -548,8 +548,8 @@ function Detail({
   const [collapsed, setCollapsed] = useState(
     () => positions.get("collapsed") === 1,
   );
-  const { nav, setNav, rail } = useMobileRail();
-  useEffect(() => setNav(false), [id, refresh]);
+  const { nav, openNav, closeNav, rail } = useMobileRail();
+  useEffect(() => closeNav(), [id, refresh, closeNav]);
   return (
     <div
       className={`detail-shell${collapsed ? " rail-collapsed" : ""}${nav ? " nav-open" : ""}`}
@@ -610,7 +610,7 @@ function Detail({
                       className={`flow-tab phase-${group[i].phase}${group[i].id === id ? " active" : ""}`}
                       aria-current={group[i].id === id ? "page" : undefined}
                       onClick={() => {
-                        setNav(false);
+                        closeNav();
                         location.hash = `flow/${group[i].id}/${tab}`;
                       }}
                     >
@@ -679,7 +679,7 @@ function Detail({
       <button
         className="mobile-shade"
         aria-label="关闭任务导航"
-        onClick={() => setNav(false)}
+        onClick={() => closeNav()}
       />
       <DetailPanel
         resident={slots.find((slot) => slot.id === id)?.target}
@@ -694,7 +694,7 @@ function Detail({
         onChanged={onChanged}
         onBack={onBack}
         nav={nav}
-        onNav={() => setNav(true)}
+        onNav={openNav}
       />
       {slots.map((slot) => (
         <ConversationPortal
@@ -850,7 +850,7 @@ function DetailPanel({
   nav: boolean;
   resident?: ConversationSlot["target"];
   showConversation: ReturnType<typeof useConversationSlots>["show"];
-  onNav: () => void;
+  onNav: (trigger: HTMLButtonElement) => void;
 }) {
   const [freshFlow, setFlow] = useState<FlowDetail | null>(null),
     [syncError, setSyncError] = useState(""),
@@ -1265,7 +1265,7 @@ function DetailPanel({
       aria-label="切换任务"
       title="切换任务"
       aria-expanded={nav}
-      onClick={onNav}
+      onClick={({ currentTarget }) => onNav(currentTarget)}
     >
       <Menu aria-hidden="true" />
     </button>

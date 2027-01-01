@@ -30,7 +30,10 @@ export function restoreFonts() {
 
 export function FontSettings() {
   const [message, setMessage] = useState("");
-  const [dirty, setDirty] = useState(false);
+  const [edited, setEdited] = useState(false);
+  // A partial write applies both CSS values, but still needs a storage retry.
+  const [saveFailed, setSaveFailed] = useState(false);
+  const dirty = edited || saveFailed;
   const style = document.documentElement.style;
   return (
     <form
@@ -39,7 +42,7 @@ export function FontSettings() {
       aria-label="显示字体"
       onChange={({ currentTarget }) => {
         const data = new FormData(currentTarget);
-        setDirty(
+        setEdited(
           fields.some(
             ({ name }) =>
               String(data.get(name)).trim() !==
@@ -61,7 +64,8 @@ export function FontSettings() {
             persisted = false;
           }
         }
-        setDirty(!persisted);
+        setEdited(false);
+        setSaveFailed(!persisted);
         setMessage(
           persisted
             ? "字体已保存。"

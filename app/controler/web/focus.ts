@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 /** Exclude closed details descendants even when the browser retains their layout rectangles. */
 export function focusableControls(container: HTMLElement | null | undefined) {
@@ -13,17 +13,27 @@ export function focusableControls(container: HTMLElement | null | undefined) {
 export function useMobileRail() {
   const [nav, setNav] = useState(false);
   const rail = useRef<HTMLElement>(null);
-  const returnFocus = useRef<Element | null>(null);
+  const returnFocus = useRef<HTMLElement>(null);
+
+  function openNav(trigger: HTMLElement) {
+    returnFocus.current = trigger;
+    setNav(true);
+  }
+
+  const closeNav = useCallback((destination?: HTMLElement | null) => {
+    if (destination) returnFocus.current = destination;
+    setNav(false);
+  }, []);
+
   useEffect(() => {
     if (!nav) return;
-    returnFocus.current = document.activeElement;
     const desktop = matchMedia("(min-width: 761px)");
-    const close = () => setNav(false);
+    const close = () => closeNav();
     desktop.addEventListener("change", close);
     focusableControls(rail.current)[0]?.focus();
     const key = (e: globalThis.KeyboardEvent) => {
       if (e.defaultPrevented || document.querySelector("dialog:modal")) return;
-      if (e.key === "Escape") setNav(false);
+      if (e.key === "Escape") closeNav();
       if (e.key === "Tab") {
         const controls = focusableControls(rail.current),
           index = controls.findIndex((x) => x === document.activeElement);
@@ -40,9 +50,8 @@ export function useMobileRail() {
     return () => {
       removeEventListener("keydown", key);
       desktop.removeEventListener("change", close);
-      if (returnFocus.current instanceof HTMLElement)
-        returnFocus.current.focus();
+      returnFocus.current?.focus();
     };
-  }, [nav]);
-  return { nav, setNav, rail, returnFocus };
+  }, [nav, closeNav]);
+  return { nav, openNav, closeNav, rail };
 }

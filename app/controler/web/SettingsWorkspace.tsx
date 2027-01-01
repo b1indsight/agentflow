@@ -49,23 +49,23 @@ export function SettingsWorkspace({
   ];
   const [selected, setSelected] = useState(0);
   const [collapsed, setCollapsed] = useState(false);
-  const { nav, setNav, rail, returnFocus } = useMobileRail();
+  const { nav, openNav, closeNav, rail } = useMobileRail();
   const heading = useRef<HTMLHeadingElement>(null);
   const activePanel = useRef<HTMLDivElement>(null);
   const toggleLabel = collapsed ? "展开设置侧栏" : "折叠设置侧栏";
 
   useEffect(() => {
-    heading.current?.focus();
+    // Wait for the new title before focusing it. Closing the drawer already
+    // restores focus here on mobile.
+    if (document.activeElement !== heading.current) heading.current?.focus();
   }, [selected]);
-  useEffect(() => setNav(false), [refresh]);
+  useEffect(() => closeNav(), [refresh, closeNav]);
 
   function select(index: number) {
     activePanel.current?.querySelector(".settings-scroll")?.scrollTo(0, 0);
-    if (nav) {
-      returnFocus.current = heading.current;
-      setNav(false);
-    } else if (selected === index) heading.current?.focus();
     setSelected(index);
+    if (nav) closeNav(heading.current);
+    else if (selected === index) heading.current?.focus();
   }
 
   return (
@@ -102,7 +102,7 @@ export function SettingsWorkspace({
             className="btn mobile-nav"
             aria-label="关闭设置导航"
             title="关闭设置导航"
-            onClick={() => setNav(false)}
+            onClick={() => closeNav()}
           >
             <X />
           </button>
@@ -122,7 +122,7 @@ export function SettingsWorkspace({
           ))}
         </nav>
       </aside>
-      <div className="mobile-shade" onClick={() => setNav(false)} />
+      <div className="mobile-shade" onClick={() => closeNav()} />
       <main className="detail" aria-label="设置" inert={nav}>
         <header className="detail-head">
           <div className="status-line">
@@ -132,7 +132,7 @@ export function SettingsWorkspace({
               title="切换设置"
               aria-controls="settings-navigation"
               aria-expanded={nav}
-              onClick={() => setNav(true)}
+              onClick={({ currentTarget }) => openNav(currentTarget)}
             >
               <Menu />
             </button>

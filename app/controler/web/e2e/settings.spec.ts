@@ -284,6 +284,51 @@ async function selectCategory(page: Page, name: string) {
   await expect(page.getByRole("heading", { level: 1 })).toBeFocused();
 }
 
+test("a partial font save stays retryable after editing and reverting", async ({
+  page,
+  ui,
+}) => {
+  await server(page);
+  await page.goto("/console/#settings");
+  await selectCategory(page, "显示字体");
+  const body = page.getByLabel("正文字体");
+  const code = page.getByLabel("代码字体");
+  const saveFonts = ui.button("保存字体");
+  // Only the body font fits in storage. Both fonts still apply to this page.
+  await page.evaluate(() => {
+    const write = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (key, value) {
+      if (key === "agentflow.code-font") {
+        Storage.prototype.setItem = write;
+        throw new DOMException("Storage full", "QuotaExceededError");
+      }
+      write.call(this, key, value);
+    };
+  });
+  await body.fill("Georgia, serif");
+  await code.fill("Menlo, monospace");
+  await saveFonts.click();
+  await expect(page.getByText(/浏览器未能保存设置/)).toBeVisible();
+  await expect(ui.form("显示字体").locator("code")).toHaveCSS(
+    "font-family",
+    /^Menlo,/,
+  );
+  expect(
+    await page.evaluate(() => localStorage.getItem("agentflow.body-font")),
+  ).toBe("Georgia, serif");
+  expect(
+    await page.evaluate(() => localStorage.getItem("agentflow.code-font")),
+  ).toBeNull();
+  await body.fill("Arial");
+  await body.fill("Georgia, serif");
+  await expect(saveFonts).toBeEnabled();
+  await saveFonts.click();
+  await expect(saveFonts).toBeDisabled();
+  await page.reload();
+  await selectCategory(page, "显示字体");
+  await expect(code).toHaveValue("Menlo, monospace");
+});
+
 for (const width of [1440, 390]) {
   test(`worker agent overrides are isolated, guarded and clearable at ${width}px`, async ({
     page,
