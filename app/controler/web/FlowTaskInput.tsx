@@ -18,7 +18,11 @@ function Thumbnail({ file }: { file: File }) {
   return <img src={src || undefined} alt={file.name} />;
 }
 
-/** Task text shared by Flow creation and appended Agent tasks, preserving pasted line endings. */
+type Attachments =
+  | { files: File[]; onFilesChange: (files: File[]) => void }
+  | { files?: never; onFilesChange?: never };
+
+/** Shared text editor. Inline notes attach images only at batch submission. */
 export function FlowTaskInput({
   value,
   files,
@@ -31,21 +35,20 @@ export function FlowTaskInput({
 }: Omit<
   ComponentProps<"textarea">,
   "value" | "onChange" | "onPaste" | "onKeyDown"
-> & {
-  conversation?: boolean;
-  value: string;
-  files: File[];
-  onFilesChange: (files: File[]) => void;
-  onValueChange: (value: string) => void;
-  onSubmitShortcut?: () => void;
-}) {
+> &
+  Attachments & {
+    conversation?: boolean;
+    value: string;
+    onValueChange: (value: string) => void;
+    onSubmitShortcut?: () => void;
+  }) {
   const textarea = useRef<HTMLTextAreaElement>(null);
   const picker = useRef<HTMLInputElement>(null);
   const drag = useRef<{ y: number; height: number } | null>(null);
   const [error, setError] = useState("");
   const [dragging, setDragging] = useState(false);
   function addFiles(selected: File[]) {
-    if (!selected.length || props.disabled) return;
+    if (!onFilesChange || !selected.length || props.disabled) return;
     if (
       selected.some(
         (file) =>
@@ -93,7 +96,7 @@ export function FlowTaskInput({
       onDragOver={(event) => {
         if (event.dataTransfer.types.includes("Files")) {
           event.preventDefault();
-          setDragging(!props.disabled);
+          setDragging(!!onFilesChange && !props.disabled);
         }
       }}
       onDragLeave={(event) => {
@@ -160,7 +163,7 @@ export function FlowTaskInput({
           const images = Array.from(event.clipboardData.files).filter((file) =>
             file.type.startsWith("image/"),
           );
-          if (images.length) {
+          if (images.length && onFilesChange) {
             addFiles(images);
             return;
           }
@@ -199,48 +202,52 @@ export function FlowTaskInput({
             textarea.current?.focus();
         }}
       >
-        <input
-          type="file"
-          hidden
-          multiple
-          accept="image/png,image/jpeg,image/webp"
-          ref={picker}
-          disabled={props.disabled}
-          onChange={(event) => {
-            addFiles(Array.from(event.target.files ?? []));
-            event.target.value = "";
-          }}
-        />
-        <button
-          className="btn add-image"
-          type="button"
-          disabled={props.disabled}
-          title="选择图片，或在输入框中粘贴、拖入图片"
-          aria-label="添加图片"
-          onClick={() => picker.current?.click()}
-        >
-          <ImagePlus aria-hidden="true" />
-        </button>
-        {files.length > 0 && (
-          <div className="input-previews">
-            {files.map((file, index) => (
-              <span className="image-preview" key={index}>
-                <Thumbnail file={file} />
-                <button
-                  type="button"
-                  className="btn"
-                  disabled={props.disabled}
-                  aria-label={`移除 ${file.name}`}
-                  onClick={() => {
-                    setError("");
-                    onFilesChange(files.filter((_, i) => i !== index));
-                  }}
-                >
-                  <X aria-hidden="true" />
-                </button>
-              </span>
-            ))}
-          </div>
+        {onFilesChange && (
+          <>
+            <input
+              type="file"
+              hidden
+              multiple
+              accept="image/png,image/jpeg,image/webp"
+              ref={picker}
+              disabled={props.disabled}
+              onChange={(event) => {
+                addFiles(Array.from(event.target.files ?? []));
+                event.target.value = "";
+              }}
+            />
+            <button
+              className="btn add-image"
+              type="button"
+              disabled={props.disabled}
+              title="选择图片，或在输入框中粘贴、拖入图片"
+              aria-label="添加图片"
+              onClick={() => picker.current?.click()}
+            >
+              <ImagePlus aria-hidden="true" />
+            </button>
+            {files.length > 0 && (
+              <div className="input-previews">
+                {files.map((file, index) => (
+                  <span className="image-preview" key={index}>
+                    <Thumbnail file={file} />
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={props.disabled}
+                      aria-label={`移除 ${file.name}`}
+                      onClick={() => {
+                        setError("");
+                        onFilesChange(files.filter((_, i) => i !== index));
+                      }}
+                    >
+                      <X aria-hidden="true" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
+          </>
         )}
         {children}
       </div>

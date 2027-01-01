@@ -9483,7 +9483,45 @@ for (const width of [1440, 390]) {
       const inline = ui.form("添加行内批注");
       const input = inline.getByLabel("批注内容");
       await expect(input).toBeFocused();
+      const header = inline.locator("header");
+      await expect(header).toContainText(
+        kind === "markdown" ? "plan.md" : "app.ts",
+      );
+      if (kind === "code") await expect(header).toContainText("L2");
+      const cancel = header.getByRole("button", { name: "取消批注" });
+      await expect(cancel).toHaveText("Esc");
+      const submit = inline.getByRole("button", { name: "添加批注" });
+      await expect(submit).toBeDisabled();
+      await expect(
+        inline.getByRole("button", { name: "添加图片" }),
+      ).toHaveCount(0);
+      await expect(input).toHaveCSS("border-top-width", "0px");
+      const title = (await header.boundingBox())!;
+      expect((await input.boundingBox())!.y).toBeGreaterThanOrEqual(
+        title.y + title.height,
+      );
+      if (kind === "code") {
+        await cancel.click();
+        await expect(inline).toHaveCount(0);
+        await selectForNote(source);
+        await plus.click();
+      } else {
+        await stillShot(page, `annotations-empty-${width}`);
+      }
+      const startHeight = (await input.boundingBox())!.height;
+      await input.fill("多行意见\n".repeat(6));
+      await expect
+        .poll(async () => (await input.boundingBox())!.height)
+        .toBeGreaterThan(startHeight);
+      await expect
+        .poll(async () => {
+          const box = (await inline.boundingBox())!;
+          return (await next.boundingBox())!.y >= box.y + box.height;
+        })
+        .toBe(true);
       await input.fill(text);
+      await expect(submit).toBeEnabled();
+      await expect(submit).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
       await expect
         .poll(async () => {
           const box = (await inline.boundingBox())!;

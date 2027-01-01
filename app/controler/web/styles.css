@@ -3356,7 +3356,9 @@ audio[controls] {
 .note-surface:has(.note-marker) .file-editor {
   padding-right: 30px;
 }
-::highlight(note-selection),
+::highlight(note-selection) {
+  background-color: var(--selected);
+}
 ::highlight(file-note) {
   background-color: var(--selected);
   text-decoration: underline var(--accent);
@@ -3373,8 +3375,7 @@ audio[controls] {
 .note-marker.btn:hover {
   background: var(--wash);
 }
-.note-row textarea:focus-visible,
-.note-inline textarea:focus-visible {
+.note-row textarea:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }
@@ -3386,29 +3387,53 @@ audio[controls] {
   height: 24px;
   border: 2px solid var(--paper);
   padding: 0;
-  color: var(--paper);
-  background: var(--accent);
+  color: var(--accent);
+  background: var(--selected);
 }
 .note-add.btn:hover {
-  background: var(--accent-hover);
+  background: var(--wash);
 }
 .note-inline {
   position: absolute;
   z-index: 1;
-  left: 12px;
-  right: 12px;
-  padding: 12px;
-  background: var(--surface-soft);
-  color: var(--ink);
+  inset-inline: 12px;
+  background: var(--paper);
   border: 1px solid var(--line);
+  color: var(--ink);
+  font-size: var(--text-control);
   scroll-margin-block: 92px 12px;
 }
-.note-inline small {
-  margin-right: auto;
-  color: var(--muted);
-  font-size: var(--text-meta);
+.note-inline .workspace-dialog-header {
+  padding: 2px 6px 2px 20px;
 }
-.note-inline textarea,
+.note-inline .note-filename,
+.note-inline .note-lines {
+  font: var(--text-meta) var(--mono);
+  white-space: nowrap;
+}
+.note-inline .note-filename {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--ink);
+}
+.note-inline .composer-panel {
+  --toolbar-inset: 6px;
+}
+.note-inline .composer-panel textarea {
+  min-height: calc(3lh + 16px);
+  max-height: 30dvh;
+  font-size: var(--text-body);
+}
+.note-inline .note-submit {
+  margin-left: auto;
+  color: var(--accent);
+}
+.note-inline .note-submit:enabled:hover {
+  background: var(--wash);
+}
+.note-inline .note-submit kbd {
+  font: inherit;
+}
 .note-row textarea {
   field-sizing: content;
   width: 100%;
@@ -3427,9 +3452,6 @@ audio[controls] {
   justify-content: flex-end;
   gap: 4px;
   flex-wrap: wrap;
-}
-.note-inline .note-actions {
-  margin-top: 8px;
 }
 .detail-viewport[hidden] {
   display: none;
@@ -3523,11 +3545,4 @@ audio[controls] {
 }
 .note-location .lucide-arrow-up-right {
   --icon-span: 14;
-}
-.note-inline .btn[type="submit"] {
-  background: var(--accent);
-  color: var(--paper);
-}
-.note-inline .btn[type="submit"]:hover {
-  background: var(--accent-hover);
 }

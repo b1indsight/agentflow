@@ -1,13 +1,16 @@
 import {
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
-import { Check, Plus, MessageSquareText, X } from "lucide-react";
+import { FileText, Plus, MessageSquareText } from "lucide-react";
 import { Button } from "./components/ui/button";
+import { FlowTaskInput } from "./FlowTaskInput";
+import { WorkspaceDialogHeader } from "./WorkspaceDialogHeader";
 import type { WorkerFile } from "./files";
 
 type Point = { line?: number; path: number[]; offset: number };
@@ -87,6 +90,7 @@ export function FileAnnotations({
   pinLine: (line?: number) => void;
 }) {
   const [selection, setSelection] = useState<{ anchor: Anchor; top: number }>();
+  const headingId = useId();
   const form = useRef<HTMLFormElement>(null);
   const [draft, setDraft] = useState<Anchor>();
   const [comment, setComment] = useState("");
@@ -172,11 +176,18 @@ export function FileAnnotations({
     position();
     box.querySelector("textarea")?.focus({ preventScroll: true });
     box.scrollIntoView({ block: "nearest" });
-    const observer = new ResizeObserver(position);
+    // Reserving space for a growing draft resizes the observed file too.
+    // Coalesce both notifications outside the ResizeObserver delivery cycle.
+    let frame = 0;
+    const observer = new ResizeObserver(() => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(position);
+    });
     observer.observe(box);
     observer.observe(root);
     return () => {
       observer.disconnect();
+      cancelAnimationFrame(frame);
       block.style.marginBottom = margin;
       registry?.get("note-selection")?.delete(range);
       pinLine();
@@ -287,10 +298,6 @@ export function FileAnnotations({
                 onKeyDown={(e) => {
                   if (e.nativeEvent.isComposing) return;
                   if (e.key === "Escape") close();
-                  if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                    e.preventDefault();
-                    e.currentTarget.requestSubmit();
-                  }
                 }}
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -304,31 +311,48 @@ export function FileAnnotations({
                   close();
                 }}
               >
-                <textarea
-                  aria-label="批注内容"
-                  placeholder="写下修改建议或问题"
-                  value={comment}
-                  onChange={(e) => setComment(e.target.value)}
-                />
-                <div className="note-actions">
-                  <small>Ctrl / ⌘ + Enter 添加</small>
-                  <Button
-                    type="button"
-                    className="btn ghost"
-                    aria-label="取消批注"
-                    title="取消批注"
-                    onClick={close}
+                <WorkspaceDialogHeader
+                  title="批注"
+                  headingId={headingId}
+                  closeLabel="取消批注"
+                  onClose={close}
+                >
+                  <FileText aria-hidden="true" />
+                  <span
+                    className="note-filename"
+                    title={file.name ?? undefined}
                   >
-                    <X />
-                  </Button>
-                  <Button
-                    type="submit"
-                    className="btn"
-                    disabled={disabled || !comment.trim()}
+                    {file.name ?? "未命名文件"}
+                  </span>
+                  {draft.start.line && (
+                    <span className="note-lines">
+                      L{draft.start.line}
+                      {draft.end.line !== draft.start.line &&
+                        `–L${draft.end.line}`}
+                    </span>
+                  )}
+                </WorkspaceDialogHeader>
+                <div className="composer-panel">
+                  <FlowTaskInput
+                    aria-label="批注内容"
+                    placeholder="写下修改建议或问题…"
+                    value={comment}
+                    onValueChange={setComment}
+                    onSubmitShortcut={() => form.current?.requestSubmit()}
+                    conversation
+                    rows={3}
                   >
-                    <Check />
-                    添加批注
-                  </Button>
+                    <Button
+                      type="submit"
+                      className="btn note-submit"
+                      aria-label="添加批注"
+                      title="Ctrl / ⌘ + Enter 添加批注"
+                      disabled={disabled || !comment.trim()}
+                    >
+                      <Plus aria-hidden="true" />
+                      添加批注 <kbd>⌘↵</kbd>
+                    </Button>
+                  </FlowTaskInput>
                 </div>
               </form>
             )}
