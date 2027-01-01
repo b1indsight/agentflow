@@ -30,7 +30,7 @@ from app.contracts.protocol.execution import (
     WorkspaceInitTask,
 )
 from app.domain.ask import AskResponseError, StandaloneAskInput
-from app.domain.models import CodingOutput, PushCapability, VcsKind, WorkspaceBinding, utcnow
+from app.domain.models import CodingOutput, PushCapability, VcsKind, utcnow
 from app.domain.steps import TaskSteps
 from app.worker.agent_models import (
     CodingExecutionContext,
@@ -39,8 +39,6 @@ from app.worker.agent_models import (
     SessionUnavailable,
 )
 from app.worker.agents.base import CodingAgent
-from app.worker.agents.history_file import AmpAttachmentURL
-from app.worker.agents.history_links import link_result
 from app.worker.execution.ask import AskExecutionError, AskRunner
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
 from app.worker.execution.merge_check import JobMergeCheck
@@ -100,13 +98,11 @@ class WorkerExecutor:
         skills: SkillService | None = None,
         asks: AskRunner | None = None,
         allowed_agents: Mapping[str, CodingAgent] | None = None,
-        register_activity: Callable[[WorkspaceBinding, Path | AmpAttachmentURL], Awaitable[str]] | None = None,
         renew: Callable[[AssignmentArguments], Awaitable[PushCapability]] | None = None,
     ) -> None:
         self.code_agent = code_agent
         self.asks = asks or AskRunner()
         self.allowed_agents = allowed_agents or {}
-        self.register_activity = register_activity
         self.renew = renew
         self.workspaces = workspaces
         self._skills = skills or (SkillService.for_pool(workspaces) if workspaces else None)
@@ -317,14 +313,6 @@ class WorkerExecutor:
                     execution, task, capability, tool_caller, agent, assignment, workspace,
                     vcs_context, skill_dirs, answer_sha, session_id,
                 )
-                if result.output and (register := self.register_activity):
-                    try:
-                        display = await link_result(result.output, lambda source: register(assignment.binding, source))
-                        if display:
-                            result.last_message = display
-                    except (ExceptionGroup, OSError, RuntimeError, ValueError) as error:
-                        # Preview availability must not change the outcome of an executed turn.
-                        logger.debug("activity files unavailable: {}", type(error).__name__)
         if workspace is not None:
             await self._attach_coding_metadata(execution, agent, workspace, result, task)
         return result

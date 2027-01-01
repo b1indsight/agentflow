@@ -32,7 +32,6 @@ class CodingNotice(BaseModel):
     reference: str = Field(min_length=1)
     message: str = Field(min_length=1)
     summary: str = Field(min_length=1)
-    display_body: str | None = Field(default=None, exclude_if=lambda v: v is None)
 
 
 class NotificationMember(BaseModel):

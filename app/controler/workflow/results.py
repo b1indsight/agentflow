@@ -9,7 +9,6 @@ from datetime import datetime, timedelta
 
 from loguru import logger
 from pluggy import PluginManager
-from pydantic import ValidationError
 
 from app.contracts.protocol.execution import (
     AskResult,
@@ -49,7 +48,6 @@ from app.domain.branches import is_valid_branch_slug, is_valid_flow_title, reope
 from app.domain.flow_policy import FlowEvent
 from app.domain.models import (
     TERMINAL_STATES,
-    CodingOutput,
     DeliveryState,
     Flow,
     FlowDelivery,
@@ -75,21 +73,6 @@ from app.plugins import emit_hook
 from app.telemetry.logging import job_fields
 
 MAX_ASK_BRANCH_RETRIES = 2
-
-
-def _display_body(result: CodingResult) -> str | None:
-    """Only use the linked final message for display. Old receipts may contain plain diagnostics."""
-    if not result.output or result.exit_code or "/api/files/" not in result.last_message:
-        return None
-    try:
-        display = CodingOutput.model_validate_json(result.last_message)
-    except ValidationError:
-        return None
-    if display == result.output or bool(display.finish) != bool(result.output.finish):
-        return None
-    if display.finish:
-        return f"{display.finish.message}\n\n{display.summary}"
-    return display.summary
 
 
 def _coding_failure(
@@ -574,8 +557,6 @@ class ResultApplication:
                 "recipients": recipients,
             })
         if isinstance(result, CodingResult):
-            if display := _display_body(result):
-                base = base.model_copy(update={"display_body": display})
             reviewers = review_requests.reviewers(self.settings, delivery.review_recipients if delivery else None)
             if job.continues_pr:
                 plan = revision_plan(
@@ -670,7 +651,7 @@ class ResultApplication:
                     notice = CodingNotice(
                         flow_id=plan.flow_id, attempt_id=plan.attempt_id,
                         reference=origin.request_id if origin else str(job.id),
-                        message=plan.input_request, summary=plan.finish_summary or "", display_body=plan.display_body,
+                        message=plan.input_request, summary=plan.finish_summary or "",
                     )
                     NotificationStore(tx).record(
                         event_type="coding_result", event_id=str(job.id),
@@ -684,9 +665,8 @@ class ResultApplication:
                 ActivityStore(tx).append(flow.id, Observation(
                     key=job_key(job.id, "result"), source="workflow_result", kind="message",
                     attempt_id=job.attempt_id, author="Agent", title="待处理",
-                    body=plan.display_body or (
-                        f"{plan.input_request}\n\n{plan.finish_summary}" if plan.finish_summary else plan.input_request
-                    ),
+                    body=(f"{plan.input_request}\n\n{plan.finish_summary}"
+                          if plan.finish_summary else plan.input_request),
                     occurred_at=now, updated_at=now, metadata={
                         "job_id": job.id,
                         **({"delivery_version": current.version, "summary": plan.finish_summary,

@@ -7345,50 +7345,6 @@ test("direct Flow cards use Flow IDs for null titles and preserve PR and Issue i
 });
 
 for (const width of [1440, 390]) {
-  test(`worker file links open from results but not task messages at ${width}px`, async ({
-    page,
-    ui,
-  }) => {
-    await page.setViewportSize({ width, height: 900 });
-    const path = `/api/files/${"d".repeat(32)}#name=report.txt`;
-    await mockActivityPages(page, [
-      activityItem({
-        key: "agent_task:1",
-        source: "agent_task",
-        kind: "message",
-        author: "user",
-        url: null,
-        body: `查看 [输入文件](${path})`,
-      }),
-      activityItem({
-        key: "job:2:result",
-        source: "workflow_result",
-        kind: "message",
-        author: "Agent",
-        url: null,
-        body: `已更新 [结果文件](${path})`,
-      }),
-    ]);
-    await page.route("**/api/files/*", (route) =>
-      route.fulfill({ body: "内容已更新" }),
-    );
-    await page.goto("/console/#flow/42/conversation");
-    await expect(ui.exactText("输入文件")).not.toHaveAttribute("href");
-    await ui.exactLink("结果文件").press("Enter");
-    await expect(ui.fileSource).toHaveText("内容已更新");
-    await expect(ui.exactTab("report.txt")).toBeFocused();
-    if (width === 390) await ui.exactTab("会话").click();
-    await ui.exactLink("结果文件").click();
-    await expect(ui.exactTab("report.txt")).toHaveCount(1);
-    await expect(ui.exactTab("report.txt")).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-    await expect(ui.fileSource).toHaveText("内容已更新");
-    await expectNoOverflow(page);
-    await shot(page, `workflow-result-file-${width}`);
-  });
-
   test(`worker file viewer failure preserves the draft at ${width}px`, async ({
     page,
     ui,

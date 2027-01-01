@@ -32,13 +32,12 @@ from app.domain.ask import (
     AskFailure,
     InferenceCapability,
 )
-from app.domain.models import CODING_BACKENDS, CodingBackend, PushCapability, WorkspaceBinding
+from app.domain.models import CODING_BACKENDS, CodingBackend, PushCapability
 from app.worker.agents.agy import AgyAgent
 from app.worker.agents.amp import AmpCodingAgent
 from app.worker.agents.base import CodingAgent
 from app.worker.agents.cli_launcher import CliLauncherFactory
 from app.worker.agents.codex import CodexAgent
-from app.worker.agents.history_file import AmpAttachmentURL
 from app.worker.agents.history_links import read_history
 from app.worker.agents.history_store import HistoryStore
 from app.worker.agents.model_catalog import CatalogUnavailable
@@ -361,7 +360,7 @@ class WorkerRuntime:
         return WorkerExecutor(
             self.coding_agent, workspaces=self.workspaces, skills=self.skills,
             allowed_agents={name: self._agents[name] for name in self.settings.allowed_coding_agents},
-            renew=self._renew_push_credential, asks=self.asks, register_activity=self._register_activity,
+            renew=self._renew_push_credential, asks=self.asks,
         )
 
     def _create_execution(self, flow_id: int) -> WorkerExecution:
@@ -514,14 +513,6 @@ class WorkerRuntime:
         cwd = (self.workspaces.inference_path if self.settings.execute else
                Path(cleanup.enter_context(TemporaryDirectory(prefix="agentflow-infer-"))))
         return agent, cwd
-
-    async def _register_activity(self, binding: WorkspaceBinding, source: Path | AmpAttachmentURL) -> str:
-        async def prepare() -> str:
-            if isinstance(source, AmpAttachmentURL):
-                return await self.files.register_console(source.model_dump(mode="json"), "amp")
-            return await self.files.register_history(source, binding)
-
-        return await self.transport.register_file(prepare)
 
     async def register_file(
         self, source: Path | str, backend: str | None = None, *, session_id: str | None = None,

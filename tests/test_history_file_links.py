@@ -249,6 +249,59 @@ async def test_only_message_markdown_destinations_are_registered(worker, tmp_pat
     assert json.loads(source.read_text().split("\n")[1])["payload"]["content"][0]["text"] == text
 
 
+@pytest.mark.parametrize("recover", [False, True])
+async def test_coding_result_is_one_linked_history_message(worker, tmp_path, monkeypatch, recover):
+    managed_seed(tmp_path)
+    binding = await acquire(worker.workspaces, 42)
+    cwd = worker.workspaces.get(binding).path
+    target = cwd / "报告.md"
+    target.write_text("本周结果")
+    (cwd / "private.md").write_text("review metadata")
+    raw = json.dumps({
+        "finish": {"message": "查看 [报告](./报告.md)"},
+        "summary": "完成\n\n文件 ./报告.md，示例 `./private.md`。",
+        "addressed": [{"item_id": 1, "version": 1, "comment_id": 1, "note": "[备注](private.md)"}],
+        "deferred": [],
+    })
+    if recover:
+        source = rollout(tmp_path / "codex", [message("assistant", raw)], cwd=cwd)
+        await import_attempt(worker, source, binding=binding)
+    else:
+        converter = CodexHistoryConverter(())
+        item = {"type": "agentMessage", "id": "final", "text": raw}
+        async with worker.history_store.recording(binding, 1) as writer:
+            await writer.append(converter.convert(SESSION, {
+                "method": "item/completed", "params": {"threadId": SESSION, "turnId": "t", "item": item},
+            }))
+            await writer.append(converter.convert(SESSION, {
+                "method": "turn/completed", "params": {"threadId": SESSION, "turn": {"id": "t", "items": [item]}},
+            }))
+
+    (stored, [ref]), = worker.history_store.export_jsonl(1, with_attachments=True)
+    assert json.loads(stored)["content"]["text"].startswith(f"查看 [报告]({ref.link})\n\n完成")
+    assert await worker.files.read(ref.handle) == target.read_bytes()
+    publish = AsyncMock(return_value=LINK)
+    monkeypatch.setattr(worker, "publish_files", publish)
+    query = HistoryQuery(attempt_id=1)
+    page = await worker.read_history(query)
+    reply, = page.items
+    named = f"{LINK}#name={quote(target.name)}"
+    assert reply.content.text == f"查看 [报告]({named})\n\n完成\n\n文件 [报告.md]({named})，示例 `./private.md`。"
+    publish.assert_awaited_once_with(ref.handle)
+    assert await worker.read_history(query) == page
+
+
+async def test_amp_result_preserves_only_the_public_reply_and_registers_its_file(worker, monkeypatch):
+    raw = json.dumps({"summary": "[报告](report.md)", "addressed": [], "deferred": [], "input_request": "确认？"})
+    stub_amp_export(monkeypatch, [
+        {"protocolMessageID": "one", "role": "assistant", "content": [{"type": "text", "text": raw}]},
+    ])
+    bind_session(worker.settings.worker_root, 1, AMP_SESSION)
+    monkeypatch.setattr(worker, "register_file", AsyncMock(return_value=LINK))
+    reply, = (await worker.read_history(HistoryQuery(attempt_id=1))).items
+    assert reply.content.text == f"[报告]({LINK}#name=report.md)\n\n确认？"
+
+
 async def test_history_prose_links_use_the_original_workspace(worker, tmp_path, monkeypatch):
     # A sentence-ending punctuation mark used to hide the file from registration.
     managed_seed(tmp_path)
@@ -1107,80 +1160,3 @@ def test_codex_rollout_converter_excludes_live_only_block_types():
         offset=0,
     )
     assert item.role == "system" and item.content.text == "[masked]"
-
-
-async def test_result_links_use_the_executing_workspace_and_leave_agent_tasks_unchanged(store, remote_flow, monkeypatch):
-    from uuid import uuid4
-
-    from app.controler.events.notifications import NotificationConsumer
-    from app.domain.models import CodingOutput, FlowState, TurnFinish
-    from app.worker.agent_models import CodingExecutionResult
-
-    flow, runtime, _, worker, agent = remote_flow
-    instruction = "查看 [文档](README.md) 和 [缺失](./missing.md)"
-    request_id = str(uuid4())
-    activity = ActivityStore(store.database)
-
-    async def pause(context):
-        return CodingExecutionResult(SESSION, CodingOutput(
-            summary="ready", addressed=[], deferred=[], finish=TurnFinish(message="next", notify=[]),
-        ).model_dump_json(), 0)
-
-    async def resume(session_id, prompt, *, cwd, output_schema, context):
-        assert instruction in prompt and "/api/files/" not in prompt
-        return CodingExecutionResult(SESSION, CodingOutput(
-            summary="文件 ./README.md", addressed=[], deferred=[],
-            finish=TurnFinish(message="🔎 [查看](./README.md)", notify=["user:owner-id"]),
-        ).model_dump_json(), 0)
-
-    monkeypatch.setattr(agent, "finish", pause)
-    monkeypatch.setattr(agent, "resume", resume)
-    async with remote_connection(runtime, worker):
-        await wait_until(lambda: store.flows.get_flow(flow.id).state is FlowState.REVIEW)
-        runtime.service.append_agent_task(flow.id, instruction, request_id)
-        before = activity.page(flow.id)
-        await wait_until(lambda: any("🔎" in item.body for item in activity.page(flow.id).items))
-        NotificationConsumer(store.database, lambda: "user:owner-id").sweep()
-        rows = activity.page(flow.id).items
-        task, = [item for item in rows if item.source == "agent_task"]
-        assert task.body == instruction
-        assert task == next(item for item in before.items if item.source == "agent_task")
-        results = [item.body for item in rows if item.source == "workflow_result" and "🔎" in item.body]
-        file_id = results[0].split("/api/files/")[1].split("#")[0]
-        link = f"/api/files/{file_id}#name=README.md"
-        assert await runtime.files.read(file_id) == b"implemented\n"
-        assert results == [f"🔎 [查看]({link})\n\n文件 [README.md]({link})"] * 2
-        assert activity.page(flow.id, snapshot=before.snapshot).items == before.items
-        runtime.service.append_agent_task(flow.id, instruction, request_id)
-        assert len(agent.started) == 1
-        assert len([job for job in store.jobs.list_jobs(flow.id) if job.kind.value == "coding"]) == 2
-
-
-async def test_result_links_only_change_the_final_display_message():
-    from pathlib import Path
-
-    from app.domain.models import CodingOutput, TurnFinish
-    from app.worker.agents.history_links import link_result
-
-    message = "![图](./图.png) [外链](https://example.test/doc) `./example.md`"
-    summary = "[图](./图.png) [已有](" + LINK + ")"
-    output = CodingOutput(summary=summary, addressed=[], deferred=[], finish=TurnFinish(message=message))
-    register = AsyncMock(return_value=LINK)
-    display = CodingOutput.model_validate_json(await link_result(output, register))
-    register.assert_awaited_once_with(Path("图.png"))
-    for original, linked in [(message, display.finish.message), (summary, display.summary)]:
-        assert linked == original.replace("./图.png", f"{LINK}#name=%E5%9B%BE.png")
-    assert output.finish.message == message and output.summary == summary
-    unavailable = AsyncMock(side_effect=FileFailure("worker_unavailable"))
-    assert await link_result(output, unavailable) is None
-
-
-async def test_result_link_expansion_keeps_finish_within_its_limit():
-    from app.domain.models import CodingOutput, TurnFinish
-    from app.worker.agents.history_links import link_result
-
-    message = "x" * 3990 + " [文](a.md)"
-    output = CodingOutput(summary="文件 ./a.md", addressed=[], deferred=[], finish=TurnFinish(message=message))
-    display = CodingOutput.model_validate_json(await link_result(output, AsyncMock(return_value=LINK)))
-    assert display.finish.message == message
-    assert display.summary == f"文件 [a.md]({LINK}#name=a.md)"

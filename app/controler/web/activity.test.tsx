@@ -757,7 +757,7 @@ test("tool results expose standalone recording links without rendering arbitrary
   assert.doesNotMatch(render("history-only"), /<a /);
 });
 
-test("only original file destinations in eligible messages become detail actions before relative URL resolution", (t) => {
+test("only original worker file destinations become detail actions before relative URL resolution", (t) => {
   mockActivity(t, () => assert.fail("rendering must not fetch a file"));
   const id = "0123456789abcdef0123456789abcdef";
   const path = `/api/files/${id}`;
@@ -796,26 +796,6 @@ test("only original file destinations in eligible messages become detail actions
     assert.equal((html.match(/<img /g) ?? []).length, 1);
     assert.match(html, /<img src="https:\/\/images.example.test\/preview.png"/);
     assert.doesNotMatch(html, /<img[^>]*src="https:\/\/console.example.test/);
-  }
-  const links = (html: string) => html.match(/<a\b[^>]*>[^<]*<\/a>/g);
-  assert.deepEqual(
-    links(render("workflow_result", null)),
-    links(render("worker", null)),
-  );
-  const history = renderToStaticMarkup(
-    <OpenWorkerFile value="history-only">
-      <ActivityView
-        entry={record("files", {
-          kind: "message",
-          body,
-          source: "workflow_result",
-        })}
-      />
-    </OpenWorkerFile>,
-  );
-  assert.doesNotMatch(history, /href="[^"]*\/api\/files\//);
-  for (const source of ["flow", "agent_task"]) {
-    assert.doesNotMatch(render(source, null), /href="\/api\/files\//);
   }
   const github = render(
     "pr.comments",

@@ -49,7 +49,7 @@ def _publish(tx: Database, item: Notification, state: str, reason: str = "") -> 
     ActivityStore(tx).append(notice.flow_id, Observation(
         key=f"notification:{item.request_id}", source="workflow_result", kind="message",
         attempt_id=notice.attempt_id, author="Agent", title=f"{item.recipient} · {labels[state]}",
-        body=(notice.display_body or f"{notice.message}\n\n{notice.summary}") if published else reason or labels[state],
+        body=f"{notice.message}\n\n{notice.summary}" if published else reason or labels[state],
         occurred_at=now, updated_at=now, metadata={"job_id": job_id, "recipient": item.recipient if published else None},
     ))
 
