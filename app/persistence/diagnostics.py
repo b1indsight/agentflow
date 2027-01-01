@@ -5,19 +5,27 @@ from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from threading import get_ident
+from time import monotonic
 
-from psycopg import Error
-from psycopg.conninfo import conninfo_to_dict
+from psycopg import Connection, Error, sql
 
 from app.domain.flow_policy import ORIGIN_KINDS, ReplayStep, replay_flow, replay_steps
 from app.persistence.activity import ActivityStore, FactDecodeFailure
 from app.persistence.config import DatabaseSettings
-from app.persistence.database import Database, require_current_schema, schema_relations
+from app.persistence.database import Database, Row, require_current_schema, schema_relations
 from app.persistence.flows import FlowStore
 
 
+def limit_statement(connection: Connection[Row], deadline: float) -> None:
+    """Charge schema checks and all batches to the same read deadline."""
+    remaining = int((deadline - monotonic()) * 1000)
+    if remaining <= 0:
+        raise TimeoutError("snapshot timed out")
+    connection.execute(sql.SQL("SET LOCAL statement_timeout = {}").format(remaining))
+
+
 @contextmanager
-def open_diagnostic_database() -> Iterator[Database]:
+def open_diagnostic_database(database: Database | None = None, *, deadline: float | None = None) -> Iterator[Database]:
     """Yield one read-only repeatable-read transaction, checking schema without bootstrap or upgrades."""
     driver = logging.getLogger("psycopg")
     owner = get_ident()
@@ -31,15 +39,17 @@ def open_diagnostic_database() -> Iterator[Database]:
         # errors before callers can sanitize them, so open this single snapshot inline.
         driver.addFilter(other_threads)
         try:
-            settings = DatabaseSettings()  # type: ignore[call-arg]
-            conninfo_to_dict(settings.database_url)
-            db = Database(settings.database_url, pooled=False)
-            tx = stack.enter_context(db.read_snapshot())
+            if database is None:
+                settings = DatabaseSettings()  # type: ignore[call-arg]
+                database = Database(settings.database_url, pooled=False)
+            tx = stack.enter_context(database.read_snapshot())
         except (Error, ValueError, OverflowError):
             raise ValueError("invalid configuration or database connection failure") from None
         finally:
             driver.removeFilter(other_threads)
         with tx.connection() as connection:
+            if deadline is not None:
+                limit_statement(connection, deadline)
             require_current_schema(connection, schema_relations(connection))
         yield tx
 

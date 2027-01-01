@@ -66,7 +66,24 @@ _FLOW_FACT_TITLES = {
 _TRIGGER: TypeAdapter[FlowTrigger] = TypeAdapter(FlowTrigger)
 _ATTEMPT_FACTS = frozenset({"archive", "merge", "archive_correction", "attempt_started"})
 # Keep in sync with console_preserve_evidence: every other source='flow' kind is the ledger.
-_NON_LEDGER_SQL = "('state','baseline','inference_exhausted')"
+FLOW_FACT_SQL = "source='flow' AND kind NOT IN ('state','baseline','inference_exhausted')"
+
+
+def _fact_trigger(kind: str, metadata: dict[str, object]) -> FlowTrigger | None:
+    """Resolve the same optional provenance for live spans and historical replay."""
+    if kind == "titled":
+        value = metadata.get("job_id")
+    elif kind in ("merge", "archive_correction"):
+        value = metadata.get("origin")
+    else:
+        value = metadata.get("trigger")
+    if value is None:
+        return None
+    try:
+        return _TRIGGER.validate_python(value, strict=True)
+    except ValidationError:
+        # Unknown provenance must never invalidate an otherwise usable ledger.
+        return None
 
 
 class FactDecodeFailure(ReplayFailure):
@@ -283,7 +300,7 @@ class ActivityStore(Repository):
         """Read facts in replay order, cutting off even malformed later evidence in SQL."""
         rows = self._db.all(
             "SELECT version,observed_at,kind,attempt_id,occurred_at,metadata FROM console_activity"
-            f" WHERE flow_id=%s AND source='flow' AND kind NOT IN {_NON_LEDGER_SQL}"
+            f" WHERE flow_id=%s AND {FLOW_FACT_SQL}"
             " AND (%s::bigint IS NULL OR version<=%s) ORDER BY version",
             (flow_id, through_version, through_version),
         )
@@ -292,17 +309,8 @@ class ActivityStore(Repository):
             metadata = row["metadata"]
             if not isinstance(metadata, dict):
                 raise FactDecodeFailure(row["version"], "invalid ledger metadata", facts)
-            trigger = metadata.pop("trigger", None)
-            if row["kind"] == "titled":
-                trigger = metadata.get("job_id")
-            elif row["kind"] in ("merge", "archive_correction"):
-                trigger = metadata.get("origin")
-            if trigger is not None:
-                try:
-                    trigger = _TRIGGER.validate_python(trigger, strict=True)
-                except ValidationError:
-                    # Unknown provenance must never invalidate an otherwise usable ledger.
-                    trigger = None
+            trigger = _fact_trigger(row["kind"], metadata)
+            metadata.pop("trigger", None)
             try:
                 fact = FlowFact.model_validate({**row, "trigger": trigger})
             except ValidationError as error:
@@ -409,6 +417,11 @@ class ActivityStore(Repository):
                  item.url, item.parent_key, item.deleted, Jsonb(metadata), digest),
             )
             tx.exec("UPDATE console_flows SET activity_version=%s WHERE flow_id=%s", (version, flow_id))
+            if item.source == "flow" and item.kind in _FLOW_FACT_TITLES:
+                assert item.attempt_id is not None
+                source = _fact_trigger(item.kind, metadata)
+                tx.spans.transition(flow_id, item.attempt_id, version, item.kind,
+                                    source if isinstance(source, int) else None)
             if item.source == "issue.description" and not item.deleted:
                 tx.exec(
                     "UPDATE console_flows SET state_version=state_version+CASE WHEN title IS DISTINCT FROM %s"

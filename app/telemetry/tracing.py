@@ -113,6 +113,58 @@ def log_ids() -> dict[str, str]:
             "span_id": trace.format_span_id(context.span_id)}
 
 
+def _start(operation: str, attributes: dict[str, str | int | bool], parent: Context | None = None) -> trace.Span:
+    if _tracer is None:
+        return trace.INVALID_SPAN
+    try:
+        return _tracer.start_span(f"agentflow.{operation}", context=parent, attributes=attributes)
+    except Exception:  # noqa: BLE001 - isolate SDK and exporter failures
+        logger.bind(event="trace_setup_failed").warning("")
+        return trace.INVALID_SPAN
+
+
+def _end(span: trace.Span, *, committed: bool | None = None) -> None:
+    try:
+        if committed is not None:
+            span.set_attribute("agentflow.committed", committed)
+            span.set_status(trace.StatusCode.OK if committed else trace.StatusCode.ERROR)
+        span.end()
+    except Exception:  # noqa: BLE001 - isolate SDK and exporter failures
+        logger.bind(event="trace_export_failed").warning("")
+
+
+class TransactionSpans:
+    """Hold fact spans until the outer transaction commits or their savepoint rolls back."""
+
+    def __init__(self) -> None:
+        self._pending: list[trace.Span] = []
+
+    def transition(
+        self, flow_id: int, attempt_id: int, version: int, event: str, job_id: int | None,
+    ) -> None:
+        """Capture the current parent without changing the context of other facts."""
+        if _tracer is None:
+            return
+        attributes: dict[str, str | int | bool] = {
+            "agentflow.operation": "transition", "agentflow.flow_id": flow_id,
+            "agentflow.attempt_id": attempt_id, "agentflow.version": version, "agentflow.event": event,
+        }
+        if job_id is not None:
+            attributes["agentflow.job_id"] = job_id
+        span = _start("transition", attributes)
+        if span.is_recording():
+            self._pending.append(span)
+
+    def finish(self, parent: TransactionSpans | None, committed: bool) -> None:
+        """Releasing a savepoint transfers its spans, without asserting durability."""
+        if committed and parent is not None:
+            parent._pending.extend(self._pending)
+        else:
+            for span in self._pending:
+                _end(span, committed=committed)
+        self._pending.clear()
+
+
 @contextmanager
 def execution_span(
     operation: str, *, job: Job | None = None, flow_id: int | None = None,
@@ -122,7 +174,7 @@ def execution_span(
     """Use static operation names and verified IDs. Omit parent for a local child.
 
     Pass Context() for a dispatch root or remote_parent(value) for a wire boundary.
-    Attach committed facts to the yielded span before leaving the scope.
+    TransactionSpans tracks the outcome of any nested ledger writes independently.
     """
     if _tracer is None:
         yield trace.INVALID_SPAN
@@ -141,12 +193,7 @@ def execution_span(
     if (operation != "dispatch" and parent is not None
             and not trace.get_current_span(parent).get_span_context().is_valid):
         attributes["agentflow.context_missing"] = True
-    try:
-        span = _tracer.start_span(f"agentflow.{operation}", context=parent, attributes=attributes)
-    except Exception:  # noqa: BLE001 - isolate SDK and exporter failures
-        logger.bind(event="trace_setup_failed").warning("")
-        yield trace.INVALID_SPAN
-        return
+    span = _start(operation, attributes, parent)
     # The SDK's automatic exception event and status include the exception text.
     try:
         with trace.use_span(span, record_exception=False, set_status_on_exception=False):
@@ -155,7 +202,4 @@ def execution_span(
         span.set_status(trace.StatusCode.ERROR)
         raise
     finally:
-        try:
-            span.end()
-        except Exception:  # noqa: BLE001 - isolate SDK and exporter failures
-            logger.bind(event="trace_export_failed").warning("")
+        _end(span)

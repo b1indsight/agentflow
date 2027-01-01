@@ -170,7 +170,11 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 按部署和 `agentflow.flow_id` 过滤，再按 `agentflow.attempt_id`、`agentflow.job_id` 及派发次数 `agentflow.dispatch_attempt` 核对。每次授权后的派发有独立 Trace ID。沿 `agentflow.dispatch → execute → result.send → result.receive → result.apply` 查看各阶段。确认请求的 `result.accept` 也来自本次回传。应用返回后才记录 `agentflow.result_state`，执行失败与应用失败可分别判断。[并发重连测试](../../tests/test_workspace_dispatch.py)核对相邻 Span 的父 ID。
 
-同进程调用 `execution_span("固定操作名", job=job)` 继承当前 Span。没有 Job 时可传已核实的 `flow_id`、`attempt_id`、`job_id`。跨进程发送只取 `current_traceparent()`，接收为每项传 `parent=remote_parent(value)`，缺失或无效时从空上下文开始。需要关联提交事实的调用者可在事务外包住事务，提交返回后再对产出的 Span 调用 `set_attribute` 记录版本及事件。异常退出标记 ERROR，省略异常正文和堆栈。日志仅从当前已采样上下文补充 `otel_trace_id` 和 `span_id`。
+同进程调用 `execution_span("固定操作名", job=job)` 继承当前 Span。没有 Job 时可传已核实的 `flow_id`、`attempt_id`、`job_id`。跨进程发送只取 `current_traceparent()`，接收为每项传 `parent=remote_parent(value)`，缺失或无效时从空上下文开始。异常退出标记 ERROR，省略异常正文和堆栈。日志仅从当前已采样上下文补充 `otel_trace_id` 和 `span_id`。
+
+[活动存储](../../app/persistence/activity.py)写入新事实时开启 `agentflow.transition`，沿用当时的父上下文。[数据库事务](../../app/persistence/database.py)在保存点释放时把尚未结束的 Span 交给外层，最外层提交后才标记 `agentflow.committed=true`。回滚只结束相应范围的 Span。查看[账本回查](flow-ledger.md#按版本查看状态和触发来源)和[事务测试](../../tests/test_flow_replay.py)。
+
+[控制端](../../app/controler/runtime.py)调度 Prometheus 指标轮询，等待正在进行的数据库读取结束后再停机。[指标采集器](../../app/telemetry/metrics.py)缓存最近一次成功结果，抓取时只访问内存。全系统快照由[诊断入口](../../app/persistence/diagnostics.py)独立读取，不使用指标缓存。
 
 每个进程的后台队列最多保存 2048 个 Span，每批最多 128 个，调度间隔 1 秒，HTTP 超时和停机等待各 2 秒。留意 `trace_setup_failed`、`trace_queue_full` 和 `trace_export_failed`。丢弃或导出失败不触发业务重试。见[批量导出、日志隔离和队列拥塞测试](../../tests/test_observability.py)。
 

@@ -46,6 +46,7 @@ from app.persistence.schema import (
     TASK_SCHEDULES,
     WORKER_IDENTITIES,
 )
+from app.telemetry.tracing import TransactionSpans
 
 Row = dict[str, Any]
 _Params = Sequence[Any] | Mapping[str, Any]
@@ -322,6 +323,7 @@ class Database:
         self.recovery_grace = recovery_grace
         self._bound_connection: Connection[Row] | None = None
         self._transaction_closed = False
+        self.spans = TransactionSpans()
         self._read_snapshot = False
         self._pool = cast(
             ConnectionPool[Connection[Row]],
@@ -342,7 +344,7 @@ class Database:
         if self._bound_connection is not None:
             yield self._bound_connection
         elif self._pool is None:
-            with psycopg.connect(self.database_url, row_factory=dict_row) as connection:
+            with psycopg.connect(self.database_url, row_factory=dict_row, connect_timeout=10) as connection:
                 yield connection
         else:
             with self._pool.connection() as connection:
@@ -356,13 +358,19 @@ class Database:
         The view shares the pool and configuration, not mutable transaction state with callers.
         No network await belongs inside this context.
         """
-        with self.connection() as connection, connection.transaction():
-            bound = copy(self)
-            bound._bound_connection = connection
-            try:
+        bound = copy(self)
+        bound.spans = TransactionSpans()
+        committed = healthy = False
+        try:
+            with self.connection() as connection, connection.transaction():
+                bound._bound_connection = connection
                 yield bound
-            finally:
-                bound._transaction_closed = True
+                # PostgreSQL treats COMMIT on an aborted transaction as ROLLBACK.
+                healthy = connection.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
+            committed = healthy
+        finally:
+            bound._transaction_closed = True
+            bound.spans.finish(self.spans if self._bound_connection is not None else None, committed)
 
     @contextmanager
     def read_snapshot(self) -> Iterator[Database]:

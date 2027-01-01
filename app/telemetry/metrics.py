@@ -2,18 +2,16 @@
 
 from __future__ import annotations
 
-import asyncio
 import itertools
 import time
 from collections.abc import Iterator
 
-import psycopg
 from loguru import logger
 from prometheus_client import CollectorRegistry, Counter, generate_latest
 from prometheus_client.core import GaugeMetricFamily, Metric
+from pydantic import BaseModel
 
 from app.domain.jobs import JobKind
-from app.persistence.metrics import Snapshot, read_snapshot
 
 KINDS = (*JobKind, 'other')
 FAMILIES: dict[str, tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]] = {
@@ -28,6 +26,16 @@ FAMILIES: dict[str, tuple[tuple[str, ...], tuple[tuple[str, ...], ...]]] = {
     'execution_receipts': (('kind',), (KINDS,)),
     'execution_elapsed_seconds': (('kind',), (KINDS,)),
 }
+
+
+class Sample(BaseModel):
+    family: str
+    labels: list[str]
+    value: float
+
+
+class Snapshot(BaseModel):
+    samples: list[Sample]
 
 
 class Metrics:
@@ -77,16 +85,3 @@ class Metrics:
 
     def render(self) -> bytes:
         return generate_latest(self.registry)
-
-    async def run(self, database_url: str, interval: float) -> None:
-        """One in-flight query; finish its bounded connection before shutdown."""
-        while True:
-            task = asyncio.create_task(asyncio.to_thread(read_snapshot, database_url))
-            try:
-                self.accept(await asyncio.shield(task))
-            except asyncio.CancelledError:
-                await asyncio.gather(task, return_exceptions=True)
-                raise
-            except (OSError, psycopg.Error):
-                self.failed()
-            await asyncio.sleep(interval)

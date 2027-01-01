@@ -114,6 +114,8 @@ agentflow flow replay 42 --through-version 2
 agentflow flow replay 42
 ```
 
+[快照](../../app/persistence/snapshots.py)的 `fact_version` 和时间线使用同一个事实筛选条件。展示记录、旧基线和推理耗尽通知不计入事实版本。查询已提交的 `agentflow.transition` 时，按部署、Flow 和版本过滤，并要求 `agentflow.committed=true`。回滚后下一次写入可复用相同版本，失败 Span 的 `agentflow.committed` 为 `false`。
+
 假设 v1 是创建，v2 是展示记录，v3 是领取。第一条命令只输出 v3 的 JSON 行，列出事件、原 Attempt、来源、Job、业务时间和观测时间，以及前后状态与归档原因。第二条命令给出 `through_version=2`、`version=1` 和 `state=queued`。最后一条默认截至活动头，如活动头仍是 v3，状态为 `running`。[实际领取与版本跳号测试](../../tests/test_flow_replay.py#L29-L64)
 
 - [读取入口](../../app/persistence/diagnostics.py)按控制端相同的 `AGENTFLOW_DATABASE_URL` 配置打开只读、可重复读事务，只检查现有表结构。当前行、活动头和事实来自同一视图。空库或结构待升级时命令失败，不会建表或升级。

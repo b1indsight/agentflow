@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import psycopg
-from pydantic import BaseModel
 
 from app.persistence.database import stored_job_kind
 from app.persistence.github_sync import PR_RECONCILE_ELIGIBLE, PR_SOURCE
+from app.telemetry.metrics import Sample, Snapshot
 
 SNAPSHOT_TIMEOUT_MS = 2000
 
@@ -47,16 +47,6 @@ UNION ALL SELECT 'execution_receipts', kind, '', count(*) FROM jobs
 UNION ALL SELECT 'execution_elapsed_seconds', kind, '', sum(GREATEST(0,extract(epoch FROM result_received_at-started_at)))
  FROM jobs WHERE started_at IS NOT NULL AND result_received_at IS NOT NULL GROUP BY kind
 """
-
-
-class Sample(BaseModel):
-    family: str
-    labels: list[str]
-    value: float
-
-
-class Snapshot(BaseModel):
-    samples: list[Sample]
 
 
 def read_snapshot(database_url: str) -> Snapshot:

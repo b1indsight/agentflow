@@ -40,6 +40,35 @@ def diagnose(postgresql_url, monkeypatch):
     return invoke
 
 
+@pytest.mark.parametrize("savepoint", [True, False])
+def test_claim_span_waits_for_commit_and_reports_rollback(store, spans, savepoint):
+    # A failed claim can reuse its version on retry. Never identify it as the committed fact.
+    flow, job = queued_initial(store)
+
+    def claims():
+        return [s for s in spans() if s.attributes.get("agentflow.event") == "job_claimed"]
+
+    def abort(db):
+        with pytest.raises(RuntimeError, match="aborted"), db.transaction() as tx:
+            assert JobSchedulingService(tx).assign_job("w", "token", "epoch").id == job.id
+            assert not claims()
+            raise RuntimeError("aborted")
+
+    if not savepoint:
+        abort(store.database)
+    with store.database.transaction() as outer:
+        if savepoint:
+            abort(outer)
+        assert JobSchedulingService(outer).assign_job("w", "token", "epoch").id == job.id
+        failed, = claims()
+        assert not failed.attributes["agentflow.committed"]
+        assert failed.status.status_code.name == "ERROR"
+    _, committed = claims()
+    assert committed.attributes["agentflow.committed"]
+    assert committed.attributes["agentflow.version"] == failed.attributes["agentflow.version"]
+    assert committed.attributes["agentflow.attempt_id"] == flow.required_attempt_id
+
+
 def test_claim_trace_and_bounded_replay(store, activity, diagnose, monkeypatch):
     flow, job = queued_initial(store)
     origin, = activity.versioned_flow_facts(flow.id)
@@ -76,6 +105,21 @@ def test_claim_trace_and_bounded_replay(store, activity, diagnose, monkeypatch):
     assert json.loads(head.stdout)["differences"] == []
     assert diagnose("trace", flow.id, "--after-version", claim.version, "--through-version", gap).exit_code != 0
     assert diagnose("replay", flow.id, "--through-version", activity.activity_head(flow.id) + 1).exit_code != 0
+
+
+def test_reopen_preserves_the_archived_attempt_boundary(service, diagnose, spans):
+    flow = service.create_flow("owner/repo", 7, 42)
+    service.cancel(flow)
+    resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
+    events = list(map(json.loads, diagnose("trace", flow.id).stdout.splitlines()))
+    archive, = [e for e in events if e["event"] == "archive"]
+    reopen, = [e for e in events if e["event"] == "attempt_started"]
+    for event, owner in ((archive, flow), (reopen, resumed)):
+        result = diagnose("replay", flow.id, "--through-version", event["version"])
+        assert json.loads(result.stdout)["current_attempt_id"] == owner.required_attempt_id
+        span, = [s for s in spans() if s.attributes.get("agentflow.event") == event["event"]]
+        assert span.attributes["agentflow.version"] == event["version"]
+        assert span.attributes["agentflow.attempt_id"] == owner.required_attempt_id
 
 
 @pytest.mark.ledger_unverified

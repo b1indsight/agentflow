@@ -32,6 +32,8 @@ agentflow snapshot diff before.jsonl after.jsonl
 
 还可以检查等待关系、配额、租约过期、停止请求、Webhook 收件、结果应用与副作用、评审、通知、定时任务、GitHub 同步和项目投影。[对照](../../app/snapshots.py)只反映两个时点的差异，无法补全所有中间过程。
 
+按[运维手册](../operations/runbook.md#从积压定位到一次派发)将这两个版本直接传给 `flow trace` 和 `flow replay`。使用同一个数据库账号和部署。三个读取命令只需要数据库连接配置，连接时每个地址的超时为 10 秒。
+
 ## 判断数据是否可用
 
 - 查看首行的采集时间与来源。Worker 的 `last_seen_at` 表示控制端最后收到报告的时间，纯心跳刷新不产生变化。离线或缺报时 `reported_generation` 可为 `null`，工作区记录消失时标为 `unknown`，不能据此删除工作区。Worker 本机和 GitHub 实时状态均未知。

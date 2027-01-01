@@ -50,7 +50,7 @@ agentflow flow verify 42
 - 存储层提供 `versioned_flow_facts(flow_id, through_version)`，返回按版本升序的 `(version, observed_at, fact)`。沿用[账本筛选口径](../architecture/flow-ledger.md#L21)，保留事实的 `occurred_at`。版本只在一个 Flow 内可比，可以不连续。业务时间早于上一条时也按版本处理。
 - 领域层提供 `replay_steps(flow_id, facts, *, task_content)`，逐步给出版本、事件、轮次和转换前后的账本状态。原有 `replay_flow` 取同一过程的终态。来源和遥测字段与状态输入分开，禁止把观测字段混入起点模型、比较列或幂等判断。业务层已知触发 Job 时在写入处提供关联，不能按时间猜测。
 - 先按截止版本截断，再选最近的合法起点。展示区间的下限只过滤输出，前缀仍需重放。默认上限为本次读取的活动头，超出活动头或缺少起点要报错。历史快照之前缺少证据时声明可用范围。`history_only` 单列为跳过。任务原文仅在库内读取后供领域层校验摘要，输出只含允许展示的状态字段。
-- 保留 `history` 和 `verify` 的输出、退出码和锁语义。新命令使用只读连接，检查已有库结构，避开 [CLI 的初始化路径](../../app/cli.py#L106)和[自动升级](../../app/persistence/database.py#L445)。无建表权限的只读账号也应能完成采集和重放。
+- 保留 `history` 和 `verify` 的输出、退出码和锁语义。追踪、重放和快照采集共用[诊断入口](../../app/persistence/diagnostics.py)，只读取数据库配置，在一次可重复读的只读事务内检查现有结构。由[活动存储](../../app/persistence/activity.py)定义事实筛选条件，快照和重放共用。无建表权限的只读账号也应能完成采集和重放。
 
 ### 全系统快照由控制端一次读取，差异可离线计算
 
@@ -71,7 +71,7 @@ agentflow flow verify 42
 1. 实施前复核 [#439](https://github.com/b1indsight/agentflow/pull/439) 的实际合入接口。若已合入，复用其 Flow 级标识、原始轮次、作业归属和恢复逻辑。若尚未合入，按部署、Flow、Attempt 和 Job 的现有标识关联，省略缺失的全局标识，不重复迁移或另发一套 Flow ID。
 2. 遥测模块管理 SDK、采样和[批量 OTLP 导出](https://opentelemetry.io/docs/languages/python/exporters/)，默认关闭。以一次派发为一条执行链，Span 记录稳定的 `agentflow.trace_id`、Flow、Attempt、Job 和操作类型。区分跨重试不变的 Flow 标识和本次执行的 OTel Trace ID。保留原日志字段，增加 `otel_trace_id`、`span_id` 供精确跳转。单个 Flow 可查到多条执行链，避免长期持有跨数日的根 Span。
 3. [控制端派发](../../app/controler/workers/assignment_dispatch.py#L37)按作业注入 [W3C traceparent](https://opentelemetry.io/docs/languages/python/propagation/)。Worker 按分配提取上下文，执行、回传和控制端应用结果建立关联。按单项传递，不给整批[混合消息](../../app/contracts/protocol/messages.py#L170)套同一上下文。[严格协议](../../app/contracts/protocol/common.py#L32)随字段变更协调升版。恢复缺少上下文时按已验证的原 Job 关联，标明链路中断，不伪造父 Span。
-4. 在控制端的状态变更 Span 上记录 Flow ID、事实版本和事件，提交成功后才报告成功。用时间线的 `(flow_id, version)` 定位该 Span，用原始轮次和 Job 检索相关派发。重试、回滚和回执补传分别标记。遥测字段不参与权限、结果摘要和去重，不能把上下文当作身份凭证。禁传任意 baggage、原始消息和模型内容。不增加按 Flow 区分的 Prometheus 标签。导出使用有界队列，超时或丢弃可观测，导出故障不能阻塞业务事务。
+4. 活动存储在写入事实时提供 Flow ID、版本和事件。数据库事务负责传递保存点和最外层事务的结果，遥测模块在最外层提交后才将状态变更 Span 标为成功。回滚的版本可以复用，因此用时间线的 `(flow_id, version)` 只查已提交的 Span，用原始轮次和 Job 检索相关派发。重试、回滚和回执补传分别标记。遥测字段不参与权限、结果摘要和去重，不能把上下文当作身份凭证。禁传任意 baggage、原始消息和模型内容。不增加按 Flow 区分的 Prometheus 标签。导出使用有界队列，超时或丢弃可观测，导出故障不能阻塞业务事务。
 
 实现时同步更新[组件职责](../architecture/components.md)、[事实账本](../architecture/flow-ledger.md)、[工作端存储](../architecture/worker-storage.md)、[首次交付](../feature-walkthroughs/first-delivery.md)、[恢复流程](../feature-walkthroughs/recovery.md)和[运维手册](../operations/runbook.md)，在操作示例旁链接对应行为测试。
 

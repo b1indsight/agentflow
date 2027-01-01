@@ -13,14 +13,9 @@ from time import monotonic
 
 from psycopg import Connection, sql
 
-from app.persistence.activity import _NON_LEDGER_SQL
-from app.persistence.database import (
-    Database,
-    Row,
-    require_current_schema,
-    required,
-    schema_relations,
-)
+from app.persistence.activity import FLOW_FACT_SQL
+from app.persistence.database import Database, Row, required
+from app.persistence.diagnostics import limit_statement, open_diagnostic_database
 from app.snapshot_rows import ENTITIES
 from app.snapshot_rows import Row as SnapshotRow
 from app.snapshots import Header, encode_snapshot
@@ -40,7 +35,7 @@ _JOINS = {
         LEFT JOIN console_flows c ON c.flow_id=r.id
         LEFT JOIN (
             SELECT flow_id,max(version) AS fact_version FROM console_activity
-            WHERE source='flow' AND kind NOT IN {_NON_LEDGER_SQL} GROUP BY flow_id
+            WHERE {FLOW_FACT_SQL} GROUP BY flow_id
         ) ledger ON ledger.flow_id=r.id""",
     "scheduling_edges": """JOIN attempts s ON s.id=r.source_attempt
                             JOIN attempts t ON t.id=r.target_attempt""",
@@ -132,20 +127,13 @@ def _query(entity: str) -> sql.SQL:
     return sql.SQL(f"SELECT {fields} FROM {entity} r {_JOINS.get(entity, '')} ORDER BY {order}")
 
 
-def _budget(connection: Connection[Row], deadline: float) -> None:
-    remaining = int((deadline - monotonic()) * 1000)
-    if remaining <= 0:
-        raise TimeoutError("snapshot timed out")
-    connection.execute(sql.SQL("SET LOCAL statement_timeout = {}").format(remaining))
-
-
 def _rows(connection: Connection[Row], deadline: float) -> Iterator[tuple[str, SnapshotRow]]:
     for name, model in ENTITIES.items():
-        _budget(connection, deadline)
+        limit_statement(connection, deadline)
         with connection.cursor(name="snapshot_rows") as cursor:
             cursor.execute(_query(name))
             while True:
-                _budget(connection, deadline)
+                limit_statement(connection, deadline)
                 batch = cursor.fetchmany(_BATCH_SIZE)
                 if not batch:
                     break
@@ -153,13 +141,12 @@ def _rows(connection: Connection[Row], deadline: float) -> Iterator[tuple[str, S
                     yield name, model.model_validate(row)
 
 
-def capture_snapshot(database: Database) -> Generator[bytes]:
+def capture_snapshot(database: Database | None = None) -> Generator[bytes]:
     """Yield complete JSONL lines. Exhaust or close the iterator to release its transaction."""
     deadline = monotonic() + _TIMEOUT_SECONDS
-    with database.read_snapshot() as tx, tx.connection() as connection:
-        _budget(connection, deadline)
+    with open_diagnostic_database(database, deadline=deadline) as tx, tx.connection() as connection:
+        limit_statement(connection, deadline)
         connection.execute("SET LOCAL TIME ZONE 'UTC'")
-        require_current_schema(connection, schema_relations(connection))
         # Exclude user, password and connection options. Recreating the schema
         # must not silently reuse the identity of the previous controller.
         info = connection.info
@@ -175,10 +162,10 @@ def capture_snapshot(database: Database) -> Generator[bytes]:
             captured_at=tx.scalar("SELECT now()"),
         )
         yield from encode_snapshot(header, _rows(connection, deadline))
-        _budget(connection, deadline)
+        limit_statement(connection, deadline)
 
 
-def take_snapshot(database: Database, output: Path) -> None:
+def take_snapshot(database: Database | None, output: Path) -> None:
     """Publish a private file only after the read transaction and all writes succeed."""
     deadline = monotonic() + _TIMEOUT_SECONDS
     with NamedTemporaryFile(dir=output.parent, delete=False) as file:

@@ -851,7 +851,12 @@ async def test_relocated_worker_recovers_unacknowledged_result(
             assert state.load().result_digest == record.result_digest
             history = [s for s in spans() if s.attributes.get("agentflow.job_id") == record.job_id]
             assert sum(s.name == "agentflow.execute" for s in history) == 1
-            assert sum(s.name == "agentflow.result.apply" for s in history) == 1
+            applied, = [s for s in history if s.name == "agentflow.result.apply"]
+            # Losing the receipt must not generate a second delivery fact or a second transition Span.
+            delivery, = [s for s in history if s.attributes.get("agentflow.event") == "delivery_applied"]
+            assert delivery.attributes["agentflow.committed"]
+            assert delivery.parent.span_id == applied.context.span_id
+            assert delivery.context.trace_id == applied.context.trace_id
             replay, = [s for s in history if s.name == "agentflow.result.send"
                        and s.attributes.get("agentflow.replay")]
             assert replay.parent is None and replay.attributes["agentflow.context_missing"]

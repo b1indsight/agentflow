@@ -65,7 +65,7 @@ def test_draining_default_slot_traces_standalone_ask_to_its_flow(store, issue_fl
                             "through_version": version, "interval": f"({version}, {version}]"}]
 
 
-def test_claim_between_flow_and_job_reads_is_atomic_and_diff_is_offline(store, tmp_path, monkeypatch):
+def test_claim_between_flow_and_job_reads_is_atomic_and_diff_is_offline(store, tmp_path, monkeypatch, spans):
     flow, job = queued_initial(store)
     db = store.database
     before, after = tmp_path / "before", tmp_path / "after"
@@ -84,7 +84,8 @@ def test_claim_between_flow_and_job_reads_is_atomic_and_diff_is_offline(store, t
 
     monkeypatch.setenv("AGENTFLOW_DATABASE_URL", db.database_url)
     runner = CliRunner()
-    result = runner.invoke(app, ["snapshot", "take", "--output", str(after)])
+    with patch("app.persistence.database.ConnectionPool", side_effect=AssertionError("pool started")):
+        result = runner.invoke(app, ["snapshot", "take", "--output", str(after)], catch_exceptions=False)
     assert result.exit_code == 0, result.output
     assert after.stat().st_mode & 0o777 == 0o600
     assert b"secret-token" not in after.read_bytes()
@@ -102,6 +103,20 @@ def test_claim_between_flow_and_job_reads_is_atomic_and_diff_is_offline(store, t
         assert change["fields"]["state"] == {"before": "queued", "after": "running"}
     assert interval == {"flow_id": flow.id, "after_version": created, "through_version": claimed,
                         "interval": f"({created}, {claimed}]"}
+    # Follow the offline interval back to one persisted claim, even with display-only gaps.
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", db.database_url)
+    trace = runner.invoke(app, ["flow", "trace", str(flow.id), "--after-version", str(interval["after_version"]),
+                                "--through-version", str(interval["through_version"])])
+    event = json.loads(trace.stdout)
+    span, = [s for s in spans() if s.name == "agentflow.transition"
+             and s.attributes["agentflow.version"] == event["version"]]
+    assert span.attributes["agentflow.committed"]
+    assert span.attributes["agentflow.event"] == event["event"] == "job_claimed"
+    assert span.attributes["agentflow.job_id"] == event["job_id"] == job.id
+    assert span.attributes["agentflow.flow_id"] == event["flow_id"] == flow.id
+    for bound, state in (("after_version", "queued"), ("through_version", "running")):
+        replay = runner.invoke(app, ["flow", "replay", str(flow.id), "--through-version", str(interval[bound])])
+        assert json.loads(replay.stdout)["state"] == state
     assert diff_snapshots(after, after) == []
     assert store.assignments.requeue_assignment(job.id, "w", "secret-token", "epoch")
     snapshots.take_snapshot(db, after)

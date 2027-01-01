@@ -16,7 +16,6 @@ from pydantic import SecretStr
 
 import app.controler.config as server_config
 import app.controler.runtime as server_runtime
-import app.telemetry.metrics as metrics_module
 from app import cli
 from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult
 from app.controler.config import ServerSettings
@@ -157,9 +156,9 @@ async def test_snapshot_runs_off_event_loop_and_scrape_never_reads_database(monk
         calls.append(1)
         raise OSError('private database DSN')
 
-    monkeypatch.setattr(metrics_module, 'read_snapshot', blocked_read)
+    monkeypatch.setattr(server_runtime, 'read_snapshot', blocked_read)
     metrics = Metrics()
-    task = asyncio.create_task(metrics.run('unused', 15))
+    task = asyncio.create_task(server_runtime.poll_metrics(metrics, 'unused', 15))
     try:
         while not started.is_set(): await asyncio.sleep(0.001)
         for _ in range(3): assert b'agentflow_metrics_snapshot_ready 0' in metrics.render()

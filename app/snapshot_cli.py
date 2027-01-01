@@ -1,7 +1,6 @@
 """Controller snapshot commands. Offline comparison needs no database or settings."""
 
 import json
-from contextlib import closing
 from pathlib import Path
 from typing import Annotated
 
@@ -15,14 +14,10 @@ def take(output: Annotated[Path, typer.Option("--output")]) -> None:
     """Capture all persisted controller state covered by the snapshot format."""
     from psycopg import Error
 
-    from app.controler.config import ServerSettings
-    from app.persistence.database import Database
     from app.persistence.snapshots import take_snapshot
 
     try:
-        settings = ServerSettings()  # type: ignore[call-arg]
-        with closing(Database(settings.database_url)) as database:
-            take_snapshot(database, output)
+        take_snapshot(None, output)
     except TimeoutError:
         typer.echo("Snapshot timed out.", err=True)
         raise typer.Exit(1) from None

@@ -12,6 +12,8 @@
 
 - Flow 详情侧栏只保留 Inbox 和已归档。Inbox 按受阻、待审核、进行中、待处理排序，任务状态变化时保留整行滑动和立方体动效。
 
+- 支持[系统快照对照](docs/feature-walkthroughs/system-snapshots.md)和单个 Flow 的按版本追踪、重放。可选的 OpenTelemetry 链路按 Job 关联控制端和 Worker，状态变更 Span 标明事务结果。控制端与 Worker 需一起升级至协议 v75。
+
 - Flow 搜索和历史读取默认限同一 GitHub App 安装下的同仓库任务。管理员可用 `AGENTFLOW_FLOW_READ_RULES` 为单个 Flow 开放一个或多个跨仓目标，授权不扩展到 Fork。[配置和验证](docs/feature-walkthroughs/first-delivery.md#验证-flow-搜索范围)
 
 - 历史会话正文里的 HTTP(S) 网址会转成 Markdown 链接。Codex 和 Agy 能核验原工作区的文件路径会登记为可预览的文件链接，代码示例保持原样。[会话示例](docs/feature-walkthroughs/conversation.md#并排查看代码截图和流程图)
