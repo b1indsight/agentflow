@@ -172,6 +172,36 @@ def test_coding_summary_display_preserves_archives_paging_and_version_comparison
     assert activity.page(flow.id, snapshot=page.snapshot).items == page.items
 
 
+def test_archived_finish_message_precedes_summary_in_preview_and_paged_body(store, activity):
+    flow = store.flows.create_flow("octo/repo", 7, 1)
+    # Historical replies can exceed the current 4,000-character turn limit.
+    message = "## 部署步骤\n\n" + "中文😀\n" * 1050
+    payload = {
+        "summary": "部署说明", "addressed": [], "deferred": [], "input_request": None,
+        "finish": {"message": message, "notify": None},
+    }
+    original = activity_record(flow, "worker:finish", "worker", "message", "assistant", body=json.dumps(payload))
+    assert publish_activity(activity, flow, original)
+    item = activity.page(flow.id).items[0]
+    expected = message + "\n\n部署说明"
+    assert item.body == expected[:2000]
+    assert item.body_length == len(expected)
+    tail = activity.content(flow.id, item.key, item.version, len(item.body))
+    assert item.body + tail.text == expected
+    assert tail.next_offset is None
+
+
+@pytest.mark.parametrize("finish", [
+    None, "invalid", {}, {"message": 42}, {"message": "  "}, {"message": "完成"},
+])
+def test_archived_finish_without_distinct_reply_displays_summary_once(store, activity, finish):
+    flow = store.flows.create_flow("octo/repo", 7, 1)
+    raw = json.dumps({"summary": "完成", "addressed": [], "deferred": [], "finish": finish})
+    original = activity_record(flow, "worker:finish", "worker", "message", "assistant", body=raw)
+    assert publish_activity(activity, flow, original)
+    assert activity.page(flow.id).items[0].body == "完成"
+
+
 def test_summary_display_leaves_user_tool_and_non_result_json_unchanged(store, activity):
     flow = store.flows.create_flow("octo/repo", 7, 1)
     result = json.dumps({"summary": "完成", "vcs_backend_used": "git"})
