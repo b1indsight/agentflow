@@ -76,8 +76,9 @@ async def prepare_delivery(store, delegated, monkeypatch, *, selection=None, def
     ))
     receipt = await subject.tools.execute(request, worker_id="worker-b", connection_epoch="epoch")
     assert receipt.result and not db.scalar("SELECT count(*) FROM notify")
+    # A sibling PR moved the target before review routing, leaving the original base on this PR.
     remote = merges.Destination(
-        repo_id="R", default=default, method="merge", target_sha="b" * 40,
+        repo_id="R", default=default, method="merge", target_sha="c" * 40,
         pr=merges.IncomingPR(node_id="PR", number=17, base_ref=base, base_sha="b" * 40, head_ref=child.branch,
                              head_sha="abc123", state="OPEN", draft=False, checks="PENDING", mergeability="UNKNOWN",
                              merged_at=None, merge_sha=None),
@@ -142,7 +143,7 @@ async def test_no_unique_work_branch(store, delegated, monkeypatch, request):
     assert not store.database.scalar("SELECT count(*) FROM notify")
 
 
-@pytest.mark.parametrize("mode", ["auto", "retarget", "expired", "retry"])
+@pytest.mark.parametrize("mode", ["auto", "retarget", "missing", "head", "expired", "retry"])
 async def test_pr_review(store, service, delegated, monkeypatch, mode):
     subject, github, a, b, _ = delegated
     task = subject.load_coding_task(a)
@@ -150,13 +151,19 @@ async def test_pr_review(store, service, delegated, monkeypatch, mode):
     db = store.database
     remote = await deliver(store, delegated, monkeypatch, retry=mode == "retry")
     assert github.review_requests == [["carol"]]
+    # Recheck the destination and delivered source when the queued review is consumed.
+    remote.target_sha = "d" * 40
     if mode == "retarget":
         remote.pr.base_ref = "main"
+    elif mode == "missing":
+        remote.target_sha = None
+    elif mode == "head":
+        remote.pr.head_sha = "new"
     consumer = NotificationConsumer(db, lambda: None, github)
     await consumer.sweep_reviews()
     await consumer.sweep_reviews()
     rows = db.all("SELECT recipient,state FROM notify")
-    if mode == "retarget":
+    if mode in {"retarget", "missing", "head"}:
         assert rows == [{"recipient": f"flow:{a.flow_id}", "state": "failed"}]
         return
     assert rows == [{"recipient": f"flow:{a.flow_id}", "state": "queued"}]

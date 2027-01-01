@@ -215,6 +215,8 @@ B 沿用会话交付第二份报告。A 核对并留存所需文件后调用 `co
 
 A 推送工作分支 `feat/export` 后调用 `flow.create_flow(task_content="修复 CSV 转义", base_branch="feat/export", notify=[])`。B 推送修订，调用 `flow.open_pr(title="fix: escape CSV", body="Handle embedded quotes.")`，以 `finish=null` 交付。B 进入待审时，检查 GitHub 上的默认评审请求和 B 活动中的入队状态。即使 CI 尚未结束，A 也应收到含 PR 链接、分支和完整提交 ID 的一次审阅任务。A 忙时先排队，B 无需再发送指令。
 
+让 A 在 B 提交 PR 后继续推送，分别在评审请求入队前和投递前推进目标分支。只要目标分支仍存在，仓库、分支名和来源提交仍匹配，PR 记录的基线落后不会阻断评审。改投其他分支、删除目标或更换来源提交时，旧请求不得投递。
+
 首次调用时传入 `review_recipients=["flow:123","user:alice"]`，改为只请求同仓第三方和用户。可单选。传入 `[]` 关闭新增请求，省略或 null 保留默认行为。用户活动只对已验证的控制台所有者发布。配置 `AGENTFLOW_REVIEWER_LOGINS='{"user:alice":"alice-gh"}'` 后，GitHub 还会请求对应账号。未映射时不推断登录名。评审通知不赋予合并权限。参见[跨 Worker 验收](../../tests/test_pr_notifications.py)。
 
 ### 调度循环等待
