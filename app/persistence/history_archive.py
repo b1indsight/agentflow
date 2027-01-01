@@ -45,16 +45,21 @@ def display_history(item: HistoryItem) -> str:
             isinstance(result.get("addressed"), list) and isinstance(result.get("deferred"), list)
         ):
             return text
-        summary: str = result["summary"]
+        body: str = result["summary"]
+        # Older Workers archived the full result. Historical replies can exceed today's turn limits.
+        if isinstance(finish := result.get("finish"), dict):
+            message = finish.get("message")
+            if isinstance(message, str) and message.strip() and message != body:
+                body = f"{message}\n\n{body}"
         questions = result.get("needs_clarification")
         if isinstance(questions, list):
             points = [f"- {q}" for q in questions if isinstance(q, str) and q.strip(" ")]
             if points:
-                summary += "\n\n待澄清：\n\n" + "\n".join(points)
+                body += "\n\n待澄清：\n\n" + "\n".join(points)
         if isinstance(request := result.get("input_request"), str):
-            summary += "\n\n" + request
-        summary.encode()
-        return text if "\0" in summary else summary
+            body += "\n\n" + request
+        body.encode()
+        return text if "\0" in body else body
     except (ValueError, RecursionError):
         return text
 
