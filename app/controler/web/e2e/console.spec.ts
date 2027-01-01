@@ -7345,6 +7345,89 @@ test("direct Flow cards use Flow IDs for null titles and preserve PR and Issue i
 });
 
 for (const width of [1440, 390]) {
+  test(`inline artifact isolates scripts and opens in the file pane at ${width}px`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const ref = "a".repeat(32);
+    const link = `[计数器](artifact:${ref})`;
+    await mockActivityPages(page, [
+      workerMsg("worker:1", link, { author: "user" }),
+      workerMsg(
+        "worker:2",
+        `先试一下这个小应用。\n\n${link}\n\n也可以打开${link}。\n\n\`${link}\`\n\n[错误](artifact:bad)`,
+      ),
+    ]);
+    const body = `<style>body{padding:20px;color:#334155;font:16px system-ui}button{font:inherit;padding:6px 18px}</style>
+      <h3>点击次数</h3><button onclick="this.textContent=Number(this.textContent)+1">0</button>
+      <script>
+        try {parent.document.body; document.body.dataset.read="yes"} catch {document.body.dataset.read="no"}
+        fetch("/secret").catch(()=>document.body.dataset.network="blocked");
+      </script>`;
+    await page.route("**/api/flows/42/artifacts/*", (route) => {
+      expect(route.request().url()).toContain("/artifacts/" + ref);
+      const frame = route.request().resourceType() === "document";
+      return route.fulfill({
+        body,
+        contentType: frame
+          ? "text/html; charset=utf-8"
+          : "text/plain; charset=utf-8",
+        headers: {
+          "Content-Security-Policy":
+            "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; frame-ancestors 'self'",
+        },
+      });
+    });
+    await page.goto("/console/#flow/42/conversation");
+    const card = page.locator(".embedded.artifact");
+    await expect(card).toHaveCount(1);
+    const frame = card.frameLocator("iframe");
+    await expect(card.locator("iframe")).toHaveAttribute(
+      "sandbox",
+      "allow-scripts",
+    );
+    await expect(frame.locator("body")).toHaveAttribute("data-read", "no");
+    await expect(frame.locator("body")).toHaveAttribute(
+      "data-network",
+      "blocked",
+    );
+    await expect(frame.getByRole("heading")).toHaveText("点击次数");
+    await frame.getByRole("button").click();
+    await expect(frame.getByRole("button")).toHaveText("1");
+    await expectNoOverflow(page);
+    await shot(page, `artifact-inline-${width}`);
+    await card.getByRole("button", { name: "重新运行" }).click();
+    await expect(frame.getByRole("button")).toHaveText("0");
+    await card.getByRole("button", { name: "查看源码" }).click();
+    await expect(card.locator(".numbered-code")).toContainText(
+      "parent.document.body",
+    );
+    await expect(card.locator("iframe")).toHaveCount(0);
+    await shot(page, `artifact-source-${width}`);
+    await card.getByRole("button", { name: "运行应用" }).click();
+    await card.getByRole("button", { name: "在文件栏打开" }).click();
+    const panel = page.locator(".artifact:not(.embedded)");
+    await expect(panel.frameLocator("iframe").getByRole("button")).toHaveText(
+      "0",
+    );
+    await expectNoOverflow(page);
+    await shot(page, `artifact-pane-${width}`);
+    if (width === 390) await page.getByRole("tab", { name: "会话" }).click();
+    await page
+      .getByRole("link", { name: "计数器", exact: true })
+      .press("Enter");
+    await expect(page.getByRole("tab", { name: /计数器/ })).toHaveCount(1);
+    await page.route("**/api/flows/42/artifacts/*", (route) =>
+      route.fulfill({
+        status: 404,
+        json: { detail: "file_not_found" },
+      }),
+    );
+    await panel.getByRole("button", { name: "查看源码" }).click();
+    await expect(panel.getByRole("alert")).toContainText("文件不存在");
+    await shot(page, `artifact-error-${width}`);
+  });
+
   test(`worker file reply appears once alongside workflow diagnostics at ${width}px`, async ({
     page,
     ui,

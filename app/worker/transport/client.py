@@ -38,6 +38,7 @@ from app.contracts.protocol.tools import (
     ReadFile,
     ReadFileCall,
     ReadFileResult,
+    RegisterArtifact,
     RegisterFile,
     RegisterFileCall,
     RegisterFileResult,
@@ -181,7 +182,7 @@ class WorkerTransportClient:
     async def dispatch_live(
         self, execution: WorkerExecution, assignment: AssignmentArguments, query: LiveQuery,
     ) -> LiveOutcome:
-        if isinstance(query, (ReadFile, RegisterFile, ShareFile)):
+        if isinstance(query, (ReadFile, RegisterArtifact, RegisterFile, ShareFile)):
             return await self._transfer_file(execution, assignment, query)
         identity = ExecutionIdentity(job_id=assignment.job_id, assignment_token=assignment.assignment_token)
         call = query.to_call(identity)
@@ -254,7 +255,7 @@ class WorkerTransportClient:
         self,
         execution: WorkerExecution,
         assignment: AssignmentArguments,
-        query: ReadFile | RegisterFile | ShareFile,
+        query: ReadFile | RegisterArtifact | RegisterFile | ShareFile,
     ) -> dict[str, object]:
         """Dispatch MCP file tools using the caller's verified live coding lease."""
         if not isinstance(assignment.task, CodingTask) or execution.lease() is not assignment:
@@ -272,11 +273,13 @@ class WorkerTransportClient:
                 shared = await self._flow_request(share, ShareFileResult)
                 assert shared.outcome is not None
                 return shared.outcome.model_dump(exclude_none=True)
-            if isinstance(query, RegisterFile):
+            if isinstance(query, (RegisterArtifact, RegisterFile)):
+                artifact = isinstance(query, RegisterArtifact)
                 async with self._registration() as connection:
-                    handle = await self._files().register_workspace(query.path, access)
+                    handle = await self._files().register_workspace(query.path, access, artifact=artifact)
                     register = RegisterFileCall(
                         **call_header(), arguments=identity, method="flow.register_file", file_id=handle,
+                        artifact=artifact,
                     )
                     result = await self.request_server(
                         register, RegisterFileResult, timeout=10, registration=connection,
@@ -284,6 +287,8 @@ class WorkerTransportClient:
                     if result.error is not None:
                         raise FileFailure(result.error)
                     assert result.file_ref is not None
+                    if artifact:
+                        return {"artifact_ref": f"artifact:{result.file_ref}"}
                     return {"file_ref": result.file_ref}
             call = ReadFileCall(**call_header(), arguments=identity, method="flow.read_file", file_ref=query.file_ref)
             response = await self._flow_request(call, ReadFileResult)

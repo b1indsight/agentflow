@@ -93,6 +93,7 @@ class RegisteredFile(BaseModel):
     binding: WorkspaceBinding
     attempt_id: int
     file: LocalFile
+    digest: str | None = None
 
 
 def _read_workspace(root: int, path: Path, expected: LocalFile | None = None) -> tuple[LocalFile, bytes]:
@@ -219,11 +220,11 @@ class WorkerFileService:
         except (OSError, ValueError, RuntimeError, sqlite3.Error):
             raise FileFailure("file_unreadable") from None
 
-    async def register_workspace(self, source: str, access: WorkspaceAccess) -> str:
+    async def register_workspace(self, source: str, access: WorkspaceAccess, *, artifact: bool = False) -> str:
         """Resolve only within the active assignment's bound directory."""
         return await _operate(
             self._workspaces(), access.binding,
-            lambda root, directory: self._register_workspace(root, directory, access, source),
+            lambda root, directory: self._register_workspace(root, directory, access, source, artifact),
             active=access.active,
         )
 
@@ -248,7 +249,8 @@ class WorkerFileService:
                     raise FileFailure("file_not_found")
                 identity = LocalFile(path=path, device=metadata.st_dev, inode=metadata.st_ino)
                 record = RegisteredFile(binding=access.binding, attempt_id=access.attempt_id,
-                                        file=identity)
+                                        file=identity, digest=hashlib.sha256(content).hexdigest()
+                                        if kind == "artifacts" else None)
                 return self._register_source(kind, record.model_dump(mode="json"), handle=path.name), path
             except (OSError, FileFailure):
                 os.unlink(path.name, dir_fd=fd)
@@ -262,12 +264,27 @@ class WorkerFileService:
         _require_access(directory, path)
         with open_directory(self._root, directory) as fd:
             expected = record.file.model_copy(update={"path": Path(path.name)})
-            return _read_workspace(fd, expected.path, expected)[1]
+            content = _read_workspace(fd, expected.path, expected)[1]
+            if kind == "artifacts" and hashlib.sha256(content).hexdigest() != record.digest:
+                raise FileFailure("file_changed")
+            return content
 
-    def _register_workspace(self, root: int, directory: Path, access: WorkspaceAccess, source: str) -> str:
+    def _register_workspace(
+        self, root: int, directory: Path, access: WorkspaceAccess, source: str, artifact: bool,
+    ) -> str:
         path = Path(source)
-        if "://" in source:
+        if "://" in source or "\x00" in source:
             raise FileFailure("file_unreadable")
+        if artifact:
+            if path.is_absolute() or path.suffix.lower() not in {".html", ".htm"}:
+                raise FileFailure("file_unreadable")
+            _, content = self._read_bound(root, directory, access.binding, path)
+            try:
+                if not content.decode("utf-8-sig").strip() or b"\x00" in content:
+                    raise FileFailure("file_unreadable")
+            except UnicodeDecodeError:
+                raise FileFailure("file_unreadable") from None
+            return self._publish(access, "artifacts", content)[0]
         if path.is_absolute():
             folder = self._folder("received", access.binding, access.attempt_id)
             _require_access(folder, path)
@@ -369,11 +386,19 @@ class WorkerFileService:
 
     async def read(
         self, handle: str, binding: WorkspaceBinding | None = None, *,
+        artifact_attempt_id: int | None = None,
         read_console: Callable[[str, dict[str, JsonValue]], Awaitable[bytes]] | None = None,
     ) -> bytes:
         """Serve the Controller using the recorded backend, never a caller-supplied path."""
         backend, source = await asyncio.to_thread(self._lookup, handle)
         try:
+            if artifact_attempt_id is not None:
+                if backend != "artifacts" or binding is None:
+                    raise FileFailure("file_not_found")
+                record = RegisteredFile.model_validate(source)
+                if record.binding != binding or record.attempt_id != artifact_attempt_id:
+                    raise FileFailure("file_not_found")
+                return await asyncio.to_thread(self._stored, backend, record)
             if binding is not None:
                 if backend not in {"workspace", "shared"}:
                     raise FileFailure("file_not_found")
@@ -386,7 +411,7 @@ class WorkerFileService:
                     self._workspaces(), binding,
                     lambda root, directory: _read_workspace(root, workspace.file.path, workspace.file)[1],
                 )
-            if backend in {"workspace", "shared", "received"}:
+            if backend in {"workspace", "shared", "received", "artifacts"}:
                 raise FileFailure("file_not_found")
             if backend == "history":
                 return await self._read_history(HistoryFile.model_validate(source))

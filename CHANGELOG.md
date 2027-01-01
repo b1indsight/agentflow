@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- 编码 Agent 可用 `register_artifact` 保存单文件 HTML 应用，在[会话正文中运行、查看源码或展开到文件栏](docs/feature-walkthroughs/conversation.md#在回复中运行单文件应用)。控制端和 Worker 需[配套升级至协议 v77](docs/operations/upgrade.md#从-v76-迁移至-v77)。
+
 - 控制端将 `worker.sync_skills` 记为持久化 Job，后台发布或清空完成后再结算。控制端和 Worker 需[配套升级至协议 v76](docs/operations/upgrade.md#从-v75-迁移至-v76)。
 
 - 控制端将 `worker.provision` 记为持久化 Job。断线后按最新库存和配额重新领取，容量请求不占执行槽。[核对恢复结果](docs/feature-walkthroughs/recovery.md#核对容量任务是否恢复)

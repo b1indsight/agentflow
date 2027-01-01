@@ -23,6 +23,7 @@ from app.contracts.protocol.tools import (
     MergePR,
     OpenPR,
     ReadFile,
+    RegisterArtifact,
     RegisterFile,
     ShareFile,
     ToolSpec,
@@ -230,7 +231,7 @@ class WorkerMCP:
 
     @tool(MergePR, delivery_lock=True, require_unfinished=True)
     @tool(GetFlowInfo, require_unfinished=True, recheck=True)
-    @tool(ReadFile, RegisterFile, ShareFile, require_unfinished=True)
+    @tool(ReadFile, RegisterArtifact, RegisterFile, ShareFile, require_unfinished=True)
     async def _live(self, query: LiveQuery) -> LiveOutcome:
         return await self.caller.live_call(query)
 

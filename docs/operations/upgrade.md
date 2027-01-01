@@ -1,5 +1,9 @@
 # 当前版本部署与重启
 
+## 从 v76 迁移至 v77
+
+[协议 v77](../../app/contracts/protocol/common.py) 为单文件应用增加登记标记和读取时的 Attempt 校验。暂停派发，等在途任务结清后同时升级控制端和所有 Worker，确认全部重连后恢复派发。保留原 Worker 根目录和身份，备份时包含 `files/artifacts/`。无需修改数据库表结构，旧文件保持原有权限。回退前先恢复升级前的备份，避免旧版本将应用引用当成普通文件引用。
+
 ## 从 v75 迁移至 v76
 
 v76 要求 Worker 在后台技能同步结束后发回[结果](../../app/contracts/protocol/workspace.py)。v75 不发送该回执，两端严格校验协议版本，不能混跑。
@@ -72,7 +76,7 @@ agentflow worker-import
 
 ## 协议与数据库版本
 
-当前 serve 与 worker 使用[协议 v76](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
+当前 serve 与 worker 使用[协议 v77](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
 
 早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
 

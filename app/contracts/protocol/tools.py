@@ -171,6 +171,10 @@ class RegisterFile(ProtocolModel):
     path: str = Field(min_length=1, max_length=4096)
 
 
+class RegisterArtifact(ProtocolModel):
+    path: str = Field(min_length=1, max_length=4096)
+
+
 class ReadFile(ProtocolModel):
     file_ref: FileId
 
@@ -202,6 +206,7 @@ class ShareFileResult(ToolResult):
 
 class RegisterFileCall(ToolCall):
     method: Literal["flow.register_file"]
+    artifact: bool = Field(default=False, strict=True)
     arguments: ExecutionIdentity
     file_id: FileId
 
@@ -509,7 +514,7 @@ class MergeResult(ToolResult):
 
 type LiveResult = FlowCommandResult | FlowHistoryResult | FlowInfoResult | MergeResult | FlowSearchResult
 type FlowResult = ShareFileResult | RegisterFileResult | ReadFileResult | LiveResult
-type LiveQuery = FlowCommand | GetFlowInfo | MergePR | ReadFile | RegisterFile | ShareFile | FlowHistoryQuery | FlowSearchQuery
+type LiveQuery = FlowCommand | GetFlowInfo | MergePR | ReadFile | RegisterArtifact | RegisterFile | ShareFile | FlowHistoryQuery | FlowSearchQuery
 type LiveOutcome = FlowCommandOutcome | FlowInfo | MergeOutcome | dict[str, object] | FlowHistoryPage | FlowSearchPage
 
 
@@ -536,6 +541,13 @@ _INITIAL_TOOLS = (
     ),
 )
 _CODING_TOOLS = (
+    ToolSpec(
+        "register_artifact", RegisterArtifact,
+        "Snapshot a self-contained UTF-8 HTML app from a workspace-relative .html or .htm path (max 2 MiB). "
+        "Inline JS and CSS, no external assets or network. Use the returned artifact_ref as a Markdown "
+        "destination in your reply: [Title](artifact:ID) alone in a paragraph embeds the app in this Flow. "
+        "Never include secrets. Use a PR for repository changes.",
+    ),
     ToolSpec(
         "register_file", RegisterFile,
         "Snapshot a non-code workspace file (relative path) or your received file (absolute path), up to 2 MiB. Pass file_ref to "

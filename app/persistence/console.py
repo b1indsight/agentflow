@@ -496,6 +496,7 @@ class ConsoleStore(Repository):
 
 
 class FileOwner(BaseModel):
+    artifact: bool = False
     snapshot: bool = False
     installation_id: int
     attempt_id: int

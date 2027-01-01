@@ -4,7 +4,12 @@ import { CodeXml, Download, Eye, RefreshCw } from "lucide-react";
 import { MermaidPreview } from "./MermaidPreview";
 import { ApiError } from "./api";
 import { Button } from "./components/ui/button";
-import { readFile, type FilePreview, type WorkerFile } from "./files";
+import {
+  readArtifactSource,
+  readFile,
+  type FilePreview,
+  type WorkerFile,
+} from "./files";
 import { parserForFile, sourceLines } from "./fileSyntax";
 import { useAbortableEffect, useScrollSentinel } from "./hooks";
 import { CODE_LINES, textEnd, WindowList } from "./windowing";
@@ -107,6 +112,28 @@ function FileSource({
 }
 
 /** Keep static HTML in an opaque origin and block document-initiated requests. */
+export function ArtifactSource({ url }: { url: string }) {
+  const [source, setSource] = useState<string | Error | null>(null);
+  useAbortableEffect(
+    (signal) =>
+      readArtifactSource(url, signal)
+        .then((text) => {
+          if (!signal.aborted) setSource(text);
+        })
+        .catch((error: Error) => {
+          if (!signal.aborted) setSource(error);
+        }),
+    [url],
+  );
+  if (source instanceof Error)
+    return <p role="alert">{failureMessage(source)}</p>;
+  return source === null ? (
+    <p role="status">正在读取源码…</p>
+  ) : (
+    <FileSource text={source} filename="index.html" />
+  );
+}
+
 function HtmlPreview({ text }: { text: string }) {
   const srcDoc = useMemo(() => {
     // Parse inertly so links and refresh directives cannot navigate the frame.

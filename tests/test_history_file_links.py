@@ -257,8 +257,9 @@ async def test_coding_result_is_one_linked_history_message(worker, tmp_path, mon
     target = cwd / "报告.md"
     target.write_text("本周结果")
     (cwd / "private.md").write_text("review metadata")
+    artifact = "[模拟器](artifact:0123456789abcdef0123456789abcdef)"
     raw = json.dumps({
-        "finish": {"message": "查看 [报告](./报告.md)"},
+        "finish": {"message": f"查看 [报告](./报告.md)\n\n{artifact}"},
         "summary": "完成\n\n文件 ./报告.md，示例 `./private.md`。",
         "addressed": [{"item_id": 1, "version": 1, "comment_id": 1, "note": "[备注](private.md)"}],
         "deferred": [],
@@ -278,7 +279,7 @@ async def test_coding_result_is_one_linked_history_message(worker, tmp_path, mon
             }))
 
     (stored, [ref]), = worker.history_store.export_jsonl(1, with_attachments=True)
-    assert json.loads(stored)["content"]["text"].startswith(f"查看 [报告]({ref.link})\n\n完成")
+    assert json.loads(stored)["content"]["text"].startswith(f"查看 [报告]({ref.link})\n\n{artifact}\n\n完成")
     assert await worker.files.read(ref.handle) == target.read_bytes()
     publish = AsyncMock(return_value=LINK)
     monkeypatch.setattr(worker, "publish_files", publish)
@@ -286,7 +287,7 @@ async def test_coding_result_is_one_linked_history_message(worker, tmp_path, mon
     page = await worker.read_history(query)
     reply, = page.items
     named = f"{LINK}#name={quote(target.name)}"
-    assert reply.content.text == f"查看 [报告]({named})\n\n完成\n\n文件 [报告.md]({named})，示例 `./private.md`。"
+    assert reply.content.text == f"查看 [报告]({named})\n\n{artifact}\n\n完成\n\n文件 [报告.md]({named})，示例 `./private.md`。"
     publish.assert_awaited_once_with(ref.handle)
     assert await worker.read_history(query) == page
 

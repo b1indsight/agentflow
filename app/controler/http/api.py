@@ -155,14 +155,28 @@ def create_app(runtime: ServerRuntime | None = None) -> FastAPI:
             disconnect_scope.cancel()
             await asyncio.gather(query, disconnected, return_exceptions=True)
 
-    @application.get("/api/files/{link_id}", dependencies=[Depends(_require_owner)])
-    async def file_content(request: Request, link_id: str) -> Response:
-        runtime: ServerRuntime = request.app.state.runtime
+    async def file_response(request: Request, read: Coroutine[Any, Any, bytes], *, artifact: bool) -> Response:
         try:
-            done, content = await _run_until_disconnect(request, runtime.files.read(link_id))
+            done, content = await _run_until_disconnect(request, read)
             if not done:
                 return Response(status_code=499)
             assert content is not None
+            if artifact:
+                # Only frame navigations get executable HTML. Enforce isolation on the response
+                # too, even if an embedding page were to omit its sandbox attribute.
+                if request.headers.get("sec-fetch-dest") == "iframe":
+                    return Response(content, media_type="text/html", headers={
+                        "Content-Security-Policy": (
+                            "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; "
+                            "style-src 'unsafe-inline'; img-src data:; media-src data:; font-src data:; "
+                            "base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+                        ),
+                        "Permissions-Policy": "camera=(), microphone=(), geolocation=(), display-capture=()",
+                        "X-DNS-Prefetch-Control": "off",
+                    })
+                return Response(content, media_type="text/plain", headers={
+                    "Content-Security-Policy": "sandbox; default-src 'none'; frame-ancestors 'none'",
+                })
             etag = f'"{hashlib.sha256(content).hexdigest()}"'
             validators = request.headers.get("if-none-match", "")
             if validators.strip() == "*" or any(
@@ -178,7 +192,22 @@ def create_app(runtime: ServerRuntime | None = None) -> FastAPI:
             status = {"file_not_found": 404, "file_changed": 409, "file_too_large": 413,
                       "worker_unavailable": 503, "query_busy": 503,
                       "query_timeout": 504}.get(exc.code, 502)
+            if artifact and request.headers.get("sec-fetch-dest") == "iframe":
+                message = "应用不存在或已失效。" if status == 404 else "暂时无法读取应用，请稍后重新运行。"
+                return Response(message, status_code=status, media_type="text/plain", headers={
+                    "Content-Security-Policy": "sandbox; default-src 'none'; frame-ancestors 'self'",
+                })
             raise HTTPException(status, exc.code) from None
+
+    @application.get("/api/files/{link_id}", dependencies=[Depends(_require_owner)])
+    async def file_content(request: Request, link_id: str) -> Response:
+        runtime: ServerRuntime = request.app.state.runtime
+        return await file_response(request, runtime.files.read(link_id), artifact=False)
+
+    @application.get("/api/flows/{flow_id}/artifacts/{link_id}", dependencies=[Depends(_require_owner)])
+    async def artifact_content(request: Request, flow_id: int, link_id: str) -> Response:
+        runtime: ServerRuntime = request.app.state.runtime
+        return await file_response(request, runtime.files.read_artifact(flow_id, link_id), artifact=True)
 
     @application.get("/metrics")
     async def metrics(request: Request) -> Response:

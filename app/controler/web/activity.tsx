@@ -35,7 +35,13 @@ import Markdown, {
 } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { getContent, getDiff, getThread } from "./api";
-import { readFile, workerFileLink, type WorkerFile } from "./files";
+import Artifact from "./Artifact";
+import {
+  artifactUrl,
+  readFile,
+  workerFileLink,
+  type WorkerFile,
+} from "./files";
 import {
   errorMessage,
   useAbortableEffect,
@@ -291,10 +297,12 @@ export function numberFootnoteIdentifiers() {
 export const ActivityMarkdown = memo(function ActivityMarkdown({
   text,
   url: sourceUrl,
+  artifactFlow,
   onFileOpen,
 }: {
   text: string;
   url: string | null;
+  artifactFlow?: number;
   onFileOpen?: (file: WorkerFile) => void;
 }) {
   const historyOnly = useContext(OpenWorkerFile) === "history-only";
@@ -305,6 +313,34 @@ export const ActivityMarkdown = memo(function ActivityMarkdown({
   const components = useMemo<Components>(
     () => ({
       ...markdownComponents,
+      p: ({ node, children, ...props }) => {
+        const child = node?.children.length === 1 ? node.children[0] : null;
+        if (
+          artifactFlow &&
+          onFileOpen &&
+          child?.type === "element" &&
+          child.tagName === "a"
+        ) {
+          const id = child.properties["data-artifact-id"];
+          const label = child.children[0];
+          if (
+            typeof id === "string" &&
+            child.children.length === 1 &&
+            label?.type === "text"
+          ) {
+            return (
+              <Artifact
+                key={id}
+                flowId={artifactFlow}
+                id={id}
+                name={label.value}
+                onOpen={onFileOpen}
+              />
+            );
+          }
+        }
+        return <p {...props}>{children}</p>;
+      },
       img: ({ node, src, alt, title }) =>
         typeof src === "string" &&
         typeof location !== "undefined" &&
@@ -333,6 +369,27 @@ export const ActivityMarkdown = memo(function ActivityMarkdown({
         />
       ),
       a: ({ node, href, ...props }) => {
+        if (node?.properties["data-invalid-artifact"])
+          return <>{props.children}</>;
+        const artifact = node?.properties["data-artifact-id"];
+        if (typeof artifact === "string" && onFileOpen) {
+          const name =
+            typeof props.children === "string" ? props.children : "应用";
+          return (
+            <a
+              {...props}
+              href={href}
+              onClick={(event) => {
+                event.preventDefault();
+                onFileOpen({
+                  id: `artifact-${artifact}`,
+                  name,
+                  artifactId: artifact,
+                });
+              }}
+            />
+          );
+        }
         const reference = node?.properties.dataFootnoteRef !== undefined;
         if (reference || node?.properties.dataFootnoteBackref !== undefined)
           return (
@@ -391,7 +448,7 @@ export const ActivityMarkdown = memo(function ActivityMarkdown({
         );
       },
     }),
-    [footnoteLabel, onFileOpen],
+    [footnoteLabel, onFileOpen, artifactFlow],
   );
   return (
     <div ref={body} className="message-body markdown-body">
@@ -399,6 +456,21 @@ export const ActivityMarkdown = memo(function ActivityMarkdown({
         remarkPlugins={[remarkGfm, numberFootnoteIdentifiers]}
         remarkRehypeOptions={{ clobberPrefix: `${id}-` }}
         urlTransform={(url, key, node) => {
+          if (
+            artifactFlow &&
+            onFileOpen &&
+            key === "href" &&
+            node.tagName === "a" &&
+            /^artifact:[a-f0-9]{32}$/.test(url)
+          ) {
+            const artifact = url.slice("artifact:".length);
+            node.properties["data-artifact-id"] = artifact;
+            return artifactUrl(artifactFlow, artifact);
+          }
+          if (url.startsWith("artifact:")) {
+            node.properties["data-invalid-artifact"] = true;
+            return undefined;
+          }
           const safe = defaultUrlTransform(url);
           if (!safe) return undefined;
           if (
@@ -739,6 +811,13 @@ function MessageBody({
         >
           <ActivityMarkdown
             text={body}
+            artifactFlow={
+              workerMessage &&
+              entry.author === "assistant" &&
+              page.next === null
+                ? flowId
+                : undefined
+            }
             url={entry.url}
             onFileOpen={onFileOpen}
           />
