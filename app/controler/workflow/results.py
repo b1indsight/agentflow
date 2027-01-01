@@ -71,6 +71,7 @@ from app.persistence.reviews import ReviewStore
 from app.persistence.scheduling import WaitStore
 from app.plugins import emit_hook
 from app.telemetry.logging import job_fields
+from app.telemetry.tracing import execution_span, remote_parent
 
 MAX_ASK_BRANCH_RETRIES = 2
 
@@ -179,8 +180,10 @@ class ResultApplication:
             if (job.kind in {JobKind.INITIAL, JobKind.ASK}
                     and job.verify_next_at is not None and self.database.now() < job.verify_next_at):
                 raise ResultPending(job.verify_last_error or "GitHub read deferred")
-            with logger.contextualize(**job_fields(job)):
-                return await self._apply(job_id)
+            with logger.contextualize(**job_fields(job)), execution_span("result.apply", job=job) as span:
+                state = await self._apply(job_id)
+                span.set_attribute("agentflow.result_state", state.value)
+                return state
 
     def _defer_read(self, job: Job, failure: PreparationReadFailure, *, prepared: bool = False) -> bool:
         if not failure.error.retryable or job.result_received_at is None:
@@ -203,7 +206,10 @@ class ResultApplication:
             if len(jobs) < batch_size or self._recovery_cursor >= self._recovery_ceiling:
                 self._recovery_cursor = self._recovery_ceiling = 0
             async def recover(job: Job) -> None:
-                with contextlib.suppress(ResultPending):
+                with (
+                    contextlib.suppress(ResultPending),
+                    execution_span("result.recover", job=job, parent=remote_parent(None)),
+                ):
                     await self.apply(job.id)
 
             await drain_bounded(
@@ -345,7 +351,7 @@ class ResultApplication:
                 if pending:
                     JobStore(tx).set_job_error(job_id, failure)
                     assert flow is not None
-                    FlowStore(tx).transition(flow, FlowEvent.RESULT_FAILED)
+                    FlowStore(tx).transition(flow, FlowEvent.RESULT_FAILED, trigger=job_id)
             if pending:
                 emit_hook(self.plugins, "on_flow_state", flow=flow)
                 raise ResultPending(failure)
@@ -629,7 +635,7 @@ class ResultApplication:
             return
         state = FlowState.BLOCKED if failure else plan.flow_state
         if state is FlowState.BLOCKED:
-            flows_tx.transition(flow, FlowEvent.RESULT_FAILED)
+            flows_tx.transition(flow, FlowEvent.RESULT_FAILED, trigger=job.id)
         elif state is not None:
             raise ValueError(f"unsupported result Flow outcome: {state}")
         if failure or plan.state is JobState.FAILED:
@@ -682,7 +688,7 @@ class ResultApplication:
                     attempts_tx.update_delivery(current)
             else:
                 self._commit_initial_delivery(tx, job, current, flow)
-            flows_tx.transition(flow, FlowEvent.DELIVERY_APPLIED)
+            flows_tx.transition(flow, FlowEvent.DELIVERY_APPLIED, trigger=job.id)
         if plan.batch_id is not None and batch_state is not None:
             consumed = plan.consumed
             addressed_by = None

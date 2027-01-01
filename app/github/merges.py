@@ -53,8 +53,9 @@ class Destination(BaseModel):
     pr: IncomingPR | None
 
     def targets(self, branch: str) -> bool:
-        return bool(self.pr and self.pr.head_ref and self.pr.head_ref != branch
-                    and self.pr.base_ref == branch and self.pr.base_sha == self.target_sha)
+        """Match the live destination by name. GitHub's PR base can lag behind the ref."""
+        return bool(self.target_sha and self.pr and self.pr.base_ref == branch
+                    and self.pr.head_ref and self.pr.head_ref != branch)
 
 
 def _read_pr(node: dict[str, Any], repo: dict[str, Any]) -> IncomingPR | None:

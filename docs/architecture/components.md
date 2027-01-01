@@ -170,6 +170,20 @@ fork 与普通创建共用[创建事务](../../app/controler/workers/flow/servic
 
 [WorkerRuntime](../../app/worker/runtime.py) 作为装配根与执行/能力注册表复用一个执行器，负责环境校验、根锁与回调装配，并单向委托[传输客户端](../../app/worker/transport/client.py)管理 `Gateway`、WebSocket 重连、单源连接就绪态（[transport/framing.py](../../app/worker/transport/framing.py)）与出站服务端 RPC；工作区供给、技能同步与按值传入活跃执行 ID 的资源上报由仅在 `execute=True` 时挂载的[工作区回调](../../app/worker/transport/workspace.py)负责，采样调度留在会话状态层。[WorkerExecution](../../app/worker/execution/lifecycle.py) 持有本 Flow 的活跃运行对象（含运行期取消栅栏）、合并停止状态、工具请求队列和 [ExecutionState](../../app/worker/state/execution.py)。每次新分配建立独立上下文，记录调用用量，断线重连继续使用。推送凭据的脱敏范围随异步任务进入和退出；运行时、执行器、文件系统线程与 VCS 进程组的不可中断停机清理共用[异步收尾原语](../../app/worker/async_utils.py)。自更新模块[self_update.py](../../app/worker/self_update.py) 复用[releases.py](../../app/releases.py) 的固定仓库标识与有界 2 MiB GitHub JSON 拉取辅助。
 
+### 一次派发的耗时在哪里查？
+
+[遥测模块](../../app/telemetry/tracing.py)由控制端 HTTP 生命周期和 Worker CLI 分别启动。默认关闭。两端设置 `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` 为完整 OTLP/HTTP 地址（含 `/v1/traces`）后，`AGENTFLOW_OTEL_SAMPLE_RATIO` 按 Trace ID 控制根 Span 的采样比例，默认 1，范围 0 到 1。子 Span 沿用父级采样决定。设 0 时只传播未采样上下文，`OTEL_SDK_DISABLED=true` 则关闭 SDK。已有部署可在两端的 `OTEL_RESOURCE_ATTRIBUTES` 中指定相同的 `deployment.id` 或 `deployment.environment.name`，仅接受字母、数字、点、下划线和连字符，最长 128 字符。未提供时省略。
+
+按部署和 `agentflow.flow_id` 过滤，再按 `agentflow.attempt_id`、`agentflow.job_id` 及派发次数 `agentflow.dispatch_attempt` 核对。日志中的 `trace_id` 就是 OpenTelemetry Trace ID。同一 Flow 的每次派发都以新的根 Span 开始，控制端和 Worker 分别由 SDK 在本地生成 `span_id`。沿 `agentflow.dispatch → execute → result.send → result.receive → result.apply` 查看各阶段。确认请求的 `result.accept` 也来自本次回传。应用返回后才记录 `agentflow.result_state`，执行失败与应用失败可分别判断。[并发重连测试](../../tests/test_workspace_dispatch.py)核对相邻 Span 的父 ID。
+
+同进程调用 `execution_span("固定操作名", job=job)` 继承同一 Trace 下的当前 Span。没有 Job 时从所属 Flow 或执行记录取 `trace_id`、`flow_id`、`attempt_id` 和 `job_id`。跨进程发送只取 `current_traceparent()`，接收为每项传 `parent=remote_parent(value)`，父级缺失、无效或属于其他 Trace 时，按持久化身份开始新的根 Span。异常退出标记 ERROR，省略异常正文和堆栈。日志仅在当前 Span 已采样且归属一致时补充 `span_id`。
+
+[活动存储](../../app/persistence/activity.py)写入新事实时开启 `agentflow.transition`，在读取活动版本时同时取回 Flow 的 `trace_id`，即使当前没有父 Span 也能关联同一 Flow。[数据库事务](../../app/persistence/database.py)在保存点释放时把尚未结束的 Span 交给外层，最外层提交后才标记 `agentflow.committed=true`。回滚只结束相应范围的 Span。查看[账本回查](flow-ledger.md#按版本查看状态和触发来源)和[事务测试](../../tests/test_flow_replay.py)。
+
+[控制端](../../app/controler/runtime.py)调度 Prometheus 指标轮询，等待正在进行的数据库读取结束后再停机。[指标采集器](../../app/telemetry/metrics.py)缓存最近一次成功结果，抓取时只访问内存。全系统快照由[诊断入口](../../app/persistence/diagnostics.py)独立读取，不使用指标缓存。
+
+每个进程的后台队列最多保存 2048 个 Span，每批最多 128 个，调度间隔 1 秒，HTTP 超时和停机等待各 2 秒。留意 `trace_setup_failed`、`trace_queue_full` 和 `trace_export_failed`。丢弃或导出失败不触发业务重试。见[批量导出、日志隔离和队列拥塞测试](../../tests/test_observability.py)。
+
 ### Worker 重连后，谁决定如何接回执行？
 
 每条连接按 Job 保存关联执行、上报令牌、授权、会话上报状态、停止任务和两种待确认请求，并在发送会话或终态前核对 `job_id` 避免同 Flow 换单错配。校验错误按连接 epoch、方法和消息 ID 匹配。结果先获确认时继续等待停止确认。Runtime 优先命中内存分配（重启恢复先校验固定根目录身份，再回退到单条标量 SQL `flow_for_job`），读取的[执行记录](worker-storage.md)仅供同一次同步确认使用，完成任务写入的终态也保留在这份记录上；跨异步等待后重新读取。

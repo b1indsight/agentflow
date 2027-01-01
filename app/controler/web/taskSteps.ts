@@ -10,7 +10,7 @@ export const stepLabels = {
   failed: "失败",
 };
 
-type Step = { title: string; status: keyof typeof stepLabels };
+type Step = { title: string; status: keyof typeof stepLabels; depth?: number };
 type Counts = { done: number; total: number };
 export type StepEvent = "call" | Counts;
 export type Checklist = {
@@ -61,25 +61,37 @@ export function stepEvent(item: ActivityItem): StepEvent | undefined {
 
 function checkedSteps(body: string, counts: Counts): Step[] | undefined {
   const args = parse(body);
-  if (
-    !Array.isArray(args?.steps) ||
-    Object.keys(args).length !== 1 ||
-    args.steps.length !== counts.total
-  )
-    return;
+  if (!Array.isArray(args?.steps) || Object.keys(args).length !== 1) return;
+  // Keep one row per task in display order so the scroll target and counts
+  // include descendants, even after the original history body is evicted.
+  const rows: Step[] = [];
+  const stack = [{ items: args.steps, index: 0 }];
   let done = 0;
-  for (const step of args.steps) {
+  while (stack.length) {
+    const depth = stack.length - 1;
+    const group = stack[depth];
+    if (group.index === group.items.length) {
+      stack.pop();
+      continue;
+    }
+    const step = group.items[group.index++];
     if (
+      rows.length >= counts.total ||
       typeof step?.title !== "string" ||
       !step.title.trim() ||
       typeof step.status !== "string" ||
       !Object.hasOwn(stepLabels, step.status) ||
-      Object.keys(step).length !== 2
+      (step.children !== undefined && !Array.isArray(step.children)) ||
+      Object.keys(step).length !== (step.children === undefined ? 2 : 3)
     )
       return;
+    const row: Step = { title: step.title, status: step.status };
+    if (depth) row.depth = depth;
+    rows.push(row);
     if (step.status === "done") done++;
+    if (step.children?.length) stack.push({ items: step.children, index: 0 });
   }
-  if (done === counts.done) return args.steps;
+  if (rows.length === counts.total && done === counts.done) return rows;
 }
 
 async function argumentsBody(

@@ -20,7 +20,14 @@ const icons = {
 export function TaskProgress({ steps }: Pick<Checklist, "steps">) {
   const done = steps.filter((s) => s.status === "done").length;
   const complete = done === steps.length;
-  const current = steps.findIndex((s) => s.status === "in_progress");
+  const current = steps.reduce(
+    (best, step, i) =>
+      step.status === "in_progress" &&
+      (best < 0 || (step.depth ?? 0) > (steps[best].depth ?? 0))
+        ? i
+        : best,
+    -1,
+  );
   function summary() {
     if (current >= 0) return steps[current].title;
     if (complete) return "全部完成";
@@ -65,10 +72,15 @@ export function TaskProgress({ steps }: Pick<Checklist, "steps">) {
       </button>
       {open && (
         <ol ref={list}>
-          {steps.map(({ title, status }, i) => {
+          {steps.map(({ title, status, depth = 0 }, i) => {
             const Icon = icons[status];
             return (
-              <li key={i} data-status={status}>
+              <li
+                key={i}
+                data-status={status}
+                aria-level={depth + 1}
+                style={{ paddingInlineStart: `min(${depth * 16}px, 25%)` }}
+              >
                 <Icon aria-hidden="true" />
                 <span>{stepLabels[status]}</span>
                 <span>{title}</span>

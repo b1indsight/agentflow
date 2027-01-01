@@ -7345,6 +7345,55 @@ test("direct Flow cards use Flow IDs for null titles and preserve PR and Issue i
 });
 
 for (const width of [1440, 390]) {
+  test(`worker file reply appears once alongside workflow diagnostics at ${width}px`, async ({
+    page,
+    ui,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const result = activityItem({
+      source: "workflow_result",
+      kind: "message",
+      key: "job:2:result",
+      title: "待处理",
+      author: "Agent",
+      body: "本周数据已汇总。\n\n[查看报告](./report.txt)",
+    });
+    await mockActivityPages(page, [
+      workerMsg(
+        "worker:1",
+        result.body.replace(
+          "./report.txt",
+          `/api/files/${"d".repeat(32)}#name=report.txt`,
+        ),
+      ),
+      result,
+      {
+        ...result,
+        key: "notification:1",
+        title: "给你的结果",
+        metadata: { recipient: "user:owner" },
+      },
+      activityItem({
+        ...result,
+        key: "notification:2",
+        title: "通知未送达",
+        body: "目标 Flow 已归档。",
+        body_length: undefined,
+      }),
+    ]);
+    await page.route("**/api/files/*", (route) =>
+      route.fulfill({ body: "本周报告内容" }),
+    );
+    await page.goto("/console/#flow/42/conversation");
+    await expect(ui.exactText("本周数据已汇总。")).toHaveCount(1);
+    await expect(ui.exactText("目标 Flow 已归档。")).toBeVisible();
+    await expect(ui.exactText("给你的结果")).toHaveCount(0);
+    await expectNoOverflow(page);
+    await shot(page, `worker-reply-once-${width}`);
+    await ui.exactLink("查看报告").click();
+    await expect(ui.fileSource).toHaveText("本周报告内容");
+  });
+
   test(`worker file viewer failure preserves the draft at ${width}px`, async ({
     page,
     ui,
@@ -9162,15 +9211,22 @@ for (const width of [1440, 390]) {
     const items = [
       workerMsg("intro", "正在检查输入校验，并核对历史记录。", owner),
     ];
-    function append(key: string, steps: { title: string; status: string }[]) {
+    type Step = { title: string; status: string; children?: Step[] };
+    function append(
+      key: string,
+      steps: Step[],
+      counts = {
+        done: steps.filter((s) => s.status === "done").length,
+        total: steps.length,
+      },
+    ) {
       items.push(
         toolCall(key, "update_steps", JSON.stringify({ steps }), owner),
         toolResult(
           key + "-result",
           JSON.stringify({
             changed: true,
-            done: steps.filter((s) => s.status === "done").length,
-            total: steps.length,
+            ...counts,
           }),
           key,
           owner,
@@ -9220,7 +9276,32 @@ for (const width of [1440, 390]) {
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
     await expect(input).toHaveValue("请保留原有行为");
     await stillShot(page, `steps-collapsed-${width}`);
+    append(
+      "nested",
+      [
+        steps[0],
+        steps[1],
+        {
+          ...steps[2],
+          children: [
+            { title: "确认合法输入可保存", status: "done" },
+            { title: "验证空值被拒绝", status: "in_progress" },
+          ],
+        },
+      ],
+      { done: 3, total: 5 },
+    );
+    await refreshWorkspace(page);
+    await expect(toggle).toContainText("3/5");
+    await expect(toggle).toContainText("验证空值被拒绝");
     await toggle.click();
+    const child = panel.getByText("验证空值被拒绝");
+    await expect(child).toBeInViewport();
+    expect((await child.boundingBox())!.x).toBeGreaterThan(
+      (await panel.getByText("运行回归测试").boundingBox())!.x,
+    );
+    await expectNoOverflow(page);
+    await stillShot(page, `steps-nested-${width}`);
     append(
       "complete",
       steps.map((s) => ({ ...s, status: "done" })),

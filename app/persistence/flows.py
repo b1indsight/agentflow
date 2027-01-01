@@ -18,6 +18,7 @@ from app.domain.branches import flow_base_branch
 from app.domain.flow_policy import (
     LEDGER_COLUMNS,
     FlowEvent,
+    FlowTrigger,
     decide_flow_state,
     fact_kind,
     replay_flow,
@@ -392,12 +393,12 @@ class FlowStore(Repository):
         if first:
             ActivityStore(self._db).append_flow(
                 flow.id, attempt.id, fact_kind(event), occurred_at=flow.created_at,
-                turn=turn,
+                turn=turn, trigger="create",
                 metadata={"repo": flow.repo, "issue_number": flow.issue_number,
                           "installation_id": flow.installation_id, "task_digest": task_digest(flow.task_content)},
             )
         else:
-            self._record(selected, event)
+            self._record(selected, event, "resume")
         self.select_owner(selected)
         return selected
 
@@ -439,6 +440,7 @@ class FlowStore(Repository):
 
     def transition(
         self, flow: Flow, event: FlowEvent, *, now: datetime | None = None,
+        trigger: FlowTrigger | None = None,
     ) -> Flow:
         """Apply an event to fresh, prelocked facts without acquiring locks out of order.
 
@@ -471,13 +473,13 @@ class FlowStore(Repository):
         flow.state, flow.updated_at = state, now
         # archive_attempt already appended the archive evidence that records archival.
         if event is not FlowEvent.ATTEMPT_ARCHIVED:
-            self._record(flow, event)
+            self._record(flow, event, trigger)
         return flow
 
-    def _record(self, flow: Flow, event: FlowEvent) -> None:
+    def _record(self, flow: Flow, event: FlowEvent, trigger: FlowTrigger | None) -> None:
         """Append the ledger fact for a transition just written to ``flow``."""
         ActivityStore(self._db).append_flow(
-            flow.id, flow.required_attempt_id, fact_kind(event), occurred_at=flow.updated_at,
+            flow.id, flow.required_attempt_id, fact_kind(event), occurred_at=flow.updated_at, trigger=trigger,
             metadata={
                 "state": flow.state.value,
                 "archive_reason": flow.archive_reason.value if flow.archive_reason else None,
@@ -517,8 +519,14 @@ class FlowStore(Repository):
             if stored.history_only:
                 return None
             replayed = replay_flow(
-                flow_id, ActivityStore(tx).flow_facts(flow_id), task_content=stored.task_content, trace_id=stored.trace_id,
+                flow_id, ActivityStore(tx).versioned_flow_facts(flow_id),
+                task_content=stored.task_content, trace_id=stored.trace_id,
             )
+        return self.ledger_differences(replayed, stored)
+
+    @staticmethod
+    def ledger_differences(replayed: Flow, stored: Flow) -> dict[str, tuple[object, object]]:
+        """Compare only columns owned by the ledger, under the caller's consistent read."""
         return {
             column: (getattr(replayed, column), getattr(stored, column))
             for column in LEDGER_COLUMNS
@@ -644,7 +652,7 @@ class FlowStore(Repository):
             raise ValueError("cannot archive with another Attempt's delivery")
         flow.archived_at = self._db.now()
         ActivityStore(self._db).append_flow(
-            flow.id, flow.required_attempt_id, "archive", occurred_at=flow.archived_at,
+            flow.id, flow.required_attempt_id, "archive", occurred_at=flow.archived_at, trigger="archive",
             metadata={
                 "repo": flow.repo,
                 "pr_number": delivery.pr_number if delivery else None,

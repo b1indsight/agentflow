@@ -22,6 +22,7 @@ from app.worker.agents.history_file import (
     MAX_SCAN,
     HistoryPageBuilder,
     HistoryReaders,
+    assistant_text,
     check_boundary,
     masked_message,
     open_history_file,
@@ -79,6 +80,8 @@ def _items(row: dict, sid: str, offset: int, secrets: tuple[str, ...], *, compac
 
     def item(suffix: str, role: str, kind: str, value: str, *, name: str | None = None,
              call: str | None = None) -> HistoryItem:
+        if role == "assistant" and kind == "message":
+            value = assistant_text(value)
         preview = redact_agent_text(value, secrets)
         clipped = bool(row.get("truncated_fields"))
         fields = {"text": preview}

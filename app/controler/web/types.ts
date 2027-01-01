@@ -235,7 +235,9 @@ export interface ActivityIdentity extends Pick<
 > {
   command?: CommandEvent;
   step?: StepEvent;
-  metadata: Partial<Pick<ActivityItem["metadata"], "attempt_id" | "call_id">>;
+  metadata: Partial<
+    Pick<ActivityItem["metadata"], "attempt_id" | "call_id" | "recipient">
+  >;
 }
 
 /** One continuous data-defined group, with inclusive raw-record bounds. */

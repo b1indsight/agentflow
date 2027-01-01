@@ -249,6 +249,59 @@ async def test_only_message_markdown_destinations_are_registered(worker, tmp_pat
     assert json.loads(source.read_text().split("\n")[1])["payload"]["content"][0]["text"] == text
 
 
+@pytest.mark.parametrize("recover", [False, True])
+async def test_coding_result_is_one_linked_history_message(worker, tmp_path, monkeypatch, recover):
+    managed_seed(tmp_path)
+    binding = await acquire(worker.workspaces, 42)
+    cwd = worker.workspaces.get(binding).path
+    target = cwd / "报告.md"
+    target.write_text("本周结果")
+    (cwd / "private.md").write_text("review metadata")
+    raw = json.dumps({
+        "finish": {"message": "查看 [报告](./报告.md)"},
+        "summary": "完成\n\n文件 ./报告.md，示例 `./private.md`。",
+        "addressed": [{"item_id": 1, "version": 1, "comment_id": 1, "note": "[备注](private.md)"}],
+        "deferred": [],
+    })
+    if recover:
+        source = rollout(tmp_path / "codex", [message("assistant", raw)], cwd=cwd)
+        await import_attempt(worker, source, binding=binding)
+    else:
+        converter = CodexHistoryConverter(())
+        item = {"type": "agentMessage", "id": "final", "text": raw}
+        async with worker.history_store.recording(binding, 1) as writer:
+            await writer.append(converter.convert(SESSION, {
+                "method": "item/completed", "params": {"threadId": SESSION, "turnId": "t", "item": item},
+            }))
+            await writer.append(converter.convert(SESSION, {
+                "method": "turn/completed", "params": {"threadId": SESSION, "turn": {"id": "t", "items": [item]}},
+            }))
+
+    (stored, [ref]), = worker.history_store.export_jsonl(1, with_attachments=True)
+    assert json.loads(stored)["content"]["text"].startswith(f"查看 [报告]({ref.link})\n\n完成")
+    assert await worker.files.read(ref.handle) == target.read_bytes()
+    publish = AsyncMock(return_value=LINK)
+    monkeypatch.setattr(worker, "publish_files", publish)
+    query = HistoryQuery(attempt_id=1)
+    page = await worker.read_history(query)
+    reply, = page.items
+    named = f"{LINK}#name={quote(target.name)}"
+    assert reply.content.text == f"查看 [报告]({named})\n\n完成\n\n文件 [报告.md]({named})，示例 `./private.md`。"
+    publish.assert_awaited_once_with(ref.handle)
+    assert await worker.read_history(query) == page
+
+
+async def test_amp_result_preserves_only_the_public_reply_and_registers_its_file(worker, monkeypatch):
+    raw = json.dumps({"summary": "[报告](report.md)", "addressed": [], "deferred": [], "input_request": "确认？"})
+    stub_amp_export(monkeypatch, [
+        {"protocolMessageID": "one", "role": "assistant", "content": [{"type": "text", "text": raw}]},
+    ])
+    bind_session(worker.settings.worker_root, 1, AMP_SESSION)
+    monkeypatch.setattr(worker, "register_file", AsyncMock(return_value=LINK))
+    reply, = (await worker.read_history(HistoryQuery(attempt_id=1))).items
+    assert reply.content.text == f"[报告]({LINK}#name=report.md)\n\n确认？"
+
+
 async def test_history_prose_links_use_the_original_workspace(worker, tmp_path, monkeypatch):
     # A sentence-ending punctuation mark used to hide the file from registration.
     managed_seed(tmp_path)

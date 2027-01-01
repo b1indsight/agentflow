@@ -33,6 +33,7 @@ from app.contracts.protocol.tools import (
 from app.domain.ask import AskError, AskFailure
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.models import JobState
+from app.telemetry.tracing import current_traceparent, execution_span, remote_parent
 from app.worker.agents.process_identity import agent_exited, current_process, process_key
 from app.worker.async_utils import shield_join
 from app.worker.errors import WorkerProtocolError
@@ -179,12 +180,26 @@ class WorkerExecution:
 
     def _launch(self, assignment: AssignmentArguments) -> None:
         with logger.contextualize(**execution_fields(assignment, self.worker_id)):
-            logger.bind(event="job_started", reason_code="ok").info("")
-            task = asyncio.create_task(
-                self.executor.execute(assignment.task, assignment.secret, context=self.context, tool_caller=self)
-            )
+            task = asyncio.create_task(self._execute(assignment))
             self._run = _ActiveRun(task)
             task.add_done_callback(self._execution_finished)
+
+    async def _execute(self, assignment: AssignmentArguments) -> ExecutionResult:
+        with execution_span(
+            "execute", trace_id=assignment.trace_id, flow_id=assignment.flow_id, attempt_id=assignment.log_attempt_id,
+            job_id=assignment.job_id, parent=remote_parent(self.context.traceparent),
+        ):
+            self.context.traceparent = current_traceparent()
+            logger.bind(event="job_started", reason_code="ok").info("")
+            try:
+                return await self.executor.execute(
+                    assignment.task, assignment.secret, context=self.context, tool_caller=self,
+                )
+            except Exception:
+                # The completion callback runs outside this task's active span.
+                if self.state.journaled and self._run is not None and not self._run.cancel_requested:
+                    logger.bind(event="job_failed", reason_code="execution_failed").exception("")
+                raise
 
     def _execution_finished(self, task: asyncio.Task[ExecutionResult]) -> None:
         # Retrieve every exception, including when the connection disappeared before completion.
@@ -228,9 +243,6 @@ class WorkerExecution:
             if not self.state.journaled:
                 outcome = exc if isinstance(exc, AskError) else AskError(AskFailure(code="backend_error"))
             else:
-                logger.bind(
-                    event="job_failed", reason_code="execution_failed", **execution_fields(assignment, self.worker_id),
-                ).opt(exception=exc).error("")
                 outcome = exc
         record = self.state.complete(outcome, record)
         self._retire_execution()
@@ -244,13 +256,18 @@ class WorkerExecution:
         return record.recovery(executor_active=self.lease() is not None)
 
     def result_for_registration(self) -> TerminalPayload | None:
-        """Expose only unacknowledged, non-stopping completion for the Register acceptance call."""
+        """Expose only the payload to registration callers."""
+        record = self.pending_result()
+        return record.terminal if record is not None else None
+
+    def pending_result(self) -> ExecutionRecord | None:
+        """Read the terminal and its original ownership together, including after restart."""
         if self._fenced:
             return None
         record = self._collect_finished() or self.state.load()
         if record is None or record.acknowledged or record.stopped is not None:
             return None
-        return record.terminal
+        return record if record.terminal is not None else None
 
     def resume(self, message: RecoveryDecision, record: ExecutionRecord | None = None) -> None:
         """Rebind the original work without launching another execution."""

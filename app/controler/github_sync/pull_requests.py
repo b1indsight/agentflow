@@ -167,7 +167,9 @@ class PullRequestService:
                         else:
                             pause_delivery(
                                 current, attempts=attempts_tx, assignments=AssignmentStore(tx))
-                            FlowStore(tx).transition(fresh, FlowEvent.DELIVERY_BASELINE_REJECTED)
+                            FlowStore(tx).transition(
+                                fresh, FlowEvent.DELIVERY_BASELINE_REJECTED, trigger="reconciliation",
+                            )
                             diagnostic = "PR source branch changed; verified delivery is unchanged"
                 reconcile_store_tx.succeeded(flow.id, diagnostic, hint_version=check.hint_version)
             if merged:

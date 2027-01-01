@@ -36,6 +36,33 @@ from tests.worker_cpu import fixed_cpu
 from tests.workspace_fixtures import register_worker, report_settled
 
 
+@pytest.fixture
+def isolated_otel_environment(monkeypatch):
+    """Keep SDK switches, compression and collector credentials out of tracing tests."""
+    for key in tuple(os.environ):
+        if key.startswith("OTEL_") or key == "AGENTFLOW_OTEL_SAMPLE_RATIO":
+            monkeypatch.delenv(key)
+
+
+@pytest.fixture
+def spans(monkeypatch, isolated_otel_environment):
+    """Collect completed spans synchronously across both in-process protocol endpoints."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+
+    from app.telemetry import tracing
+
+    provider = TracerProvider(id_generator=tracing.ExecutionIds(), shutdown_on_exit=False)
+    exporter = InMemorySpanExporter()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(tracing, "_tracer", provider.get_tracer("agentflow"))
+    try:
+        yield exporter.get_finished_spans
+    finally:
+        provider.shutdown()
+
+
 @pytest.fixture(autouse=True)
 def worker_cpu(monkeypatch):
     """Sampler tests can restore the real calculation with synthetic inputs."""

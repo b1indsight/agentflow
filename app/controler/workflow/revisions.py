@@ -132,7 +132,7 @@ async def prepare_revision(
         if retry_status is None and payload.get("ci_head_sha", remote.head_sha) != remote.head_sha:
             # Another push may fix CI while this revision waits for a worker.
             JobStore(tx).retire_preparation(current)
-            flows_tx.transition(fresh, FlowEvent.DELIVERY_APPLIED)
+            flows_tx.transition(fresh, FlowEvent.DELIVERY_APPLIED, trigger=current.id)
             return JobState.DONE
         if retry_status is None and batch and batch.context is not None and (
             batch.context.pull_request is None

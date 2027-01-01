@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import unquote, urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 
 from app.contracts.conversation import (
     ConversationContent,
@@ -18,6 +18,7 @@ from app.contracts.conversation import (
     HistoryItem,
 )
 from app.contracts.turn_content import history_text
+from app.domain.models import CodingOutput
 from app.worker.history_redaction import FILE_URL
 from app.worker.native_history import HistoryPage, HistoryQuery
 from app.worker.transfer import InlineMedia
@@ -28,6 +29,22 @@ MAX_SCAN = 8 * 1024 * 1024
 MAX_PAGE = 256 * 1024
 MAX_LOCAL_FILES = 16
 MASKED = "[masked]"
+
+
+def assistant_text(text: str) -> str:
+    """Unwrap the public reply before redaction, clipping and Markdown file registration."""
+    if not text.lstrip().startswith("{"):
+        return text
+    try:
+        result = CodingOutput.model_validate_json(text, strict=True)
+    except ValidationError:
+        return text
+    body = result.summary
+    if result.finish and result.finish.message != body:
+        body = f"{result.finish.message}\n\n{body}"
+    if result.input_request:
+        body += f"\n\n{result.input_request}"
+    return body
 
 
 def read_only_item(item: HistoryItem, *, codex: bool) -> HistoryItem:

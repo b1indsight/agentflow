@@ -52,6 +52,7 @@ from app.persistence.database import Database, database_ready
 from app.persistence.github_sync import CI, DISCUSSIONS, PR_SOURCE
 from app.persistence.history_archive import HistoryWriteError
 from app.persistence.history_migration import HistoryMigration
+from app.persistence.metrics import read_snapshot
 from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.schedules import ScheduleStore
@@ -61,6 +62,15 @@ from app.plugins import get_plugin_manager
 from app.telemetry.logging import configure_logging
 from app.telemetry.metrics import Metrics
 from app.worker.local_inference import start_local_bub
+
+
+async def poll_metrics(metrics: Metrics, database_url: str, interval: float) -> None:
+    """Read one bounded snapshot at a time and join in-flight work on shutdown."""
+    async for _ in periodic(interval):
+        try:
+            metrics.accept(await database_work(read_snapshot, database_url))
+        except (OSError, DatabaseError):
+            metrics.failed()
 
 
 class ServerRuntime:
@@ -260,8 +270,8 @@ class ServerRuntime:
         if local_bub is not None:
             self._tasks.append(local_bub)
         if self.settings.metrics_token and self.settings.metrics_token.get_secret_value():
-            self._tasks.append(asyncio.create_task(self.metrics.run(
-                self.settings.database_url, self.settings.metrics_interval_seconds,
+            self._tasks.append(asyncio.create_task(poll_metrics(
+                self.metrics, self.settings.database_url, self.settings.metrics_interval_seconds,
             )))
         self._settle_reviews()
         self._ready = True

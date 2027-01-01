@@ -21,9 +21,11 @@ from pydantic import ValidationError
 from app import github
 from app.domain.models import ArchiveReason, DeliveryState
 from app.github import repositories as repo_api
+from app.snapshot_cli import app as snapshot_app
 from app.worker.cli import app as worker_app
 
 if TYPE_CHECKING:
+    from app.persistence.diagnostics import FlowReplay
     from app.persistence.store import Store
 
 app = typer.Typer(help="AgentFlow admin CLI")
@@ -36,6 +38,7 @@ app.add_typer(project_app, name="project")
 
 inbox_app = typer.Typer(help="durable webhook 运维")
 app.add_typer(inbox_app, name="inbox")
+app.add_typer(snapshot_app, name="snapshot")
 
 
 @inbox_app.command("status")
@@ -488,6 +491,74 @@ def flow_history(flow_id: int) -> None:
                 "state", "archive_reason", "archive_summary", "job_id", "pr_number"
             ) if item.metadata.get(key) is not None})
             typer.echo(json.dumps(row, ensure_ascii=False))
+
+
+def _read_replay(flow_id: int, through_version: int | None) -> FlowReplay:
+    from psycopg import Error
+
+    from app.domain.flow_policy import ReplayFailure
+    from app.persistence.diagnostics import open_diagnostic_database, read_flow_replay
+
+    try:
+        with open_diagnostic_database() as db:
+            replay = read_flow_replay(db, flow_id, through_version)
+    except ReplayFailure as error:
+        typer.echo(f"flow {flow_id} v{error.version}: {error}", err=True)
+        raise typer.Exit(1) from None
+    except (ValidationError, Error):
+        typer.echo(f"flow {flow_id}: invalid configuration or database read failure", err=True)
+        raise typer.Exit(1) from None
+    except ValueError as error:
+        typer.echo(f"flow {flow_id}: {error}", err=True)
+        raise typer.Exit(1) from None
+    if replay is None:
+        typer.echo(f"flow {flow_id}: history_only, 历史只读，跳过重放")
+        raise typer.Exit()
+    origin = replay.steps[0]
+    if origin.fact.kind == "snapshot":
+        typer.echo(f"flow {flow_id}: history available from snapshot v{origin.version}", err=True)
+    return replay
+
+
+@flow_app.command("trace")
+def flow_trace(
+    flow_id: int,
+    after_version: Annotated[int, typer.Option(min=0)] = 0,
+    through_version: Annotated[int | None, typer.Option(min=0)] = None,
+) -> None:
+    """按版本显示 (after-version, through-version] 内的事实及转换前后状态。"""
+    replay = _read_replay(flow_id, through_version)
+    if after_version > replay.through_version:
+        raise typer.BadParameter("after-version exceeds through-version")
+    for version, observed_at, fact, before, after in replay.steps:
+        if version <= after_version:
+            continue
+        typer.echo(json.dumps({
+            "flow_id": flow_id, "version": version, "event": fact.kind, "attempt_id": fact.attempt_id,
+            "occurred_at": fact.occurred_at.isoformat(), "observed_at": observed_at.isoformat(),
+            "job_id": fact.trigger if isinstance(fact.trigger, int) else None,
+            "source": "job" if isinstance(fact.trigger, int) else fact.trigger or "unknown",
+            "before": before.state if before else None, "after": after.state,
+            "before_archive_reason": before.archive_reason if before else None,
+            "after_archive_reason": after.archive_reason,
+        }))
+
+
+@flow_app.command("replay")
+def flow_replay(
+    flow_id: int,
+    through_version: Annotated[int | None, typer.Option(min=0)] = None,
+) -> None:
+    """只读重放至指定活动版本，默认在活动头核对当前行。"""
+    replay = _read_replay(flow_id, through_version)
+    last = replay.steps[-1]
+    typer.echo(json.dumps({
+        "flow_id": flow_id, "through_version": replay.through_version, "version": last.version,
+        "state": last.after.state, "current_attempt_id": last.after.current_attempt_id,
+        "archive_reason": last.after.archive_reason, "differences": replay.differences,
+    }))
+    if replay.differences:
+        raise typer.Exit(1)
 
 
 if __name__ == "__main__":

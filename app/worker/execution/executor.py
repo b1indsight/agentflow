@@ -81,6 +81,7 @@ class ExecutionContext:
 
     state: ExecutionState
     agent_usage: AgentUsage | None = None
+    traceparent: str | None = None
 
 
 class WorkerExecutor:

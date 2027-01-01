@@ -563,7 +563,7 @@ class AssignmentStore(Repository):
             raise ValueError("assignment lost its locked workspace generation")
         if job.uses_workspace:
             WaitStore(self._db).resume(required(flow).required_attempt_id)
-            FlowStore(self._db).transition(required(flow), FlowEvent.JOB_CLAIMED, now=now)
+            FlowStore(self._db).transition(required(flow), FlowEvent.JOB_CLAIMED, now=now, trigger=job.id)
         return required(assigned)
 
     def _workspace_job(self, job_id: int) -> Job | None:
@@ -947,7 +947,7 @@ class AssignmentStore(Repository):
             )
             if requeued == 1:
                 if flow is not None and flow.current_attempt_id == candidate.attempt_id:
-                    FlowStore(tx).transition(flow, FlowEvent.ASSIGNMENT_REQUEUED)
+                    FlowStore(tx).transition(flow, FlowEvent.ASSIGNMENT_REQUEUED, trigger=candidate.id)
                 tx.exec(
                     CLEAR_BOUND_WORKER_SLOT_SQL,
                     (worker_id, candidate.workspace, candidate.generation, candidate.id),
@@ -1002,8 +1002,9 @@ class AssignmentStore(Repository):
                 " ORDER BY id FOR UPDATE",
                 (now, now),
             )
-            resumed: set[int] = set()
-            blocked: set[int] = set()
+            # Recovery folds multiple jobs into one transition per Flow and outcome.
+            resumed: dict[int, list[int]] = {}
+            blocked: dict[int, list[int]] = {}
             providers: list[InferenceCapability] | None = None
             for row in candidates:
                 job = Job.model_validate(row)
@@ -1024,14 +1025,20 @@ class AssignmentStore(Repository):
                 if state is JobState.QUEUED and job.state is JobState.RUNNING:
                     requeued += 1
                     if job.uses_workspace:
-                        resumed.add(job.required_flow_id)
+                        resumed.setdefault(job.required_flow_id, []).append(job.id)
                 elif state is JobState.FAILED:
                     failed += 1
                     if job.uses_workspace:
-                        blocked.add(job.required_flow_id)
-            for flow_id in sorted(resumed):
-                FlowStore(tx).transition(flows[flow_id], FlowEvent.ASSIGNMENT_REQUEUED, now=now)
-            for flow_id in sorted(blocked):
-                FlowStore(tx).transition(flows[flow_id], FlowEvent.EXECUTION_UNCERTAIN, now=now)
+                        blocked.setdefault(job.required_flow_id, []).append(job.id)
+            for flow_id, ids in sorted(resumed.items()):
+                FlowStore(tx).transition(
+                    flows[flow_id], FlowEvent.ASSIGNMENT_REQUEUED, now=now,
+                    trigger=ids[0] if len(ids) == 1 else "recovery",
+                )
+            for flow_id, ids in sorted(blocked.items()):
+                FlowStore(tx).transition(
+                    flows[flow_id], FlowEvent.EXECUTION_UNCERTAIN, now=now,
+                    trigger=ids[0] if len(ids) == 1 else "recovery",
+                )
                 StopStore(tx).request(flow_id)
         return requeued, failed

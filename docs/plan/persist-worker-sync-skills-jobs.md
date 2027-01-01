@@ -10,7 +10,7 @@
 
 ## 模块与兼容性
 
-[控制端](../../app/controler/workers/skills.py)合并刷新通知，仅在发送前签发只读凭据。[存储层](../../app/persistence/worker_jobs.py)统一维护分配和回执，按 Worker 限制一个活跃同步。Worker 在后台操作结束后回复调用 ID 和有限错误码。升级 v3 数据库约束和索引，协议 v75 两端配套部署，保留既有快照和执行日志。见[存储架构](../architecture/worker-storage.md)和[升级步骤](../operations/upgrade.md)。
+[控制端](../../app/controler/workers/skills.py)合并刷新通知，仅在发送前签发只读凭据。[存储层](../../app/persistence/worker_jobs.py)统一维护分配和回执，按 Worker 限制一个活跃同步。Worker 在后台操作结束后回复调用 ID 和有限错误码。升级 v3 数据库约束和索引，协议 v76 两端配套部署，保留既有快照和执行日志。见[存储架构](../architecture/worker-storage.md)和[升级步骤](../operations/upgrade.md)。
 
 ## 取舍
 

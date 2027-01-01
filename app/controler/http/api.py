@@ -38,6 +38,7 @@ from app.controler.workers.transport import serve_worker
 from app.controler.workflow.service import FlowReadOnly
 from app.persistence.flows import FlowQuotaError
 from app.persistence.webhooks import DeliveryConflict
+from app.telemetry.tracing import tracing
 
 
 def verify_signature(secret: str, body: bytes, signature_header: str | None) -> bool:
@@ -74,12 +75,13 @@ def create_app(runtime: ServerRuntime | None = None) -> FastAPI:
         active_runtime = runtime if runtime is not None else ServerRuntime(ServerSettings())  # type: ignore[call-arg]
         application.state.runtime = active_runtime
         application.state.metrics = active_runtime.metrics
-        active_runtime.startup()
-        logger.info("AgentFlow control plane up on {}:{}", active_runtime.settings.host, active_runtime.settings.port)
-        try:
-            yield
-        finally:
-            await active_runtime.shutdown()
+        with tracing("serve"):
+            active_runtime.startup()
+            logger.info("AgentFlow control plane up on {}:{}", active_runtime.settings.host, active_runtime.settings.port)
+            try:
+                yield
+            finally:
+                await active_runtime.shutdown()
 
     application = FastAPI(title="AgentFlow", lifespan=lifespan)
     application.include_router(console_router, dependencies=[Depends(_require_owner)])

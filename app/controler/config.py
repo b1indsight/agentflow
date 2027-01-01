@@ -8,9 +8,10 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
-from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode
 
 from app.github import ProjectConfig
+from app.persistence.config import DatabaseSettings
 
 RepositoryName = Annotated[str, Field(pattern=r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")]
 
@@ -35,17 +36,10 @@ class FlowReadRule(BaseModel):
     target_flow_ids: tuple[FlowId, ...] = Field(min_length=1)
 
 
-class ServerSettings(BaseSettings):
+class ServerSettings(DatabaseSettings):
     """Secrets and tuning used only by the control-plane process."""
 
     log_format: Literal["text", "json"] = "text"
-
-    model_config = SettingsConfigDict(
-        env_prefix="AGENTFLOW_",
-        env_file=".env",
-        env_file_encoding="utf-8",
-        extra="ignore",
-    )
 
     metrics_token: SecretStr | None = None
     access_issuer: str | None = None
@@ -100,8 +94,6 @@ class ServerSettings(BaseSettings):
         ):
             raise ValueError("Projects keys must be unique owner/repository names")
         return normalized
-
-    database_url: str
 
     judge_model: str = ""
     judge_api_key: SecretStr | None = None
@@ -165,13 +157,6 @@ class ServerSettings(BaseSettings):
             if stripped.startswith("["):
                 return json.loads(stripped)
             return [item.strip() for item in value.split(",") if item.strip()]
-        return value
-
-    @field_validator("database_url")
-    @classmethod
-    def _require_database_url(cls, value: str) -> str:
-        if not value.strip():
-            raise ValueError("AGENTFLOW_DATABASE_URL is required")
         return value
 
     @field_validator("github_private_key_path", "history_root", mode="after")

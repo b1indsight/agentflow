@@ -6,6 +6,10 @@
 
 从测试仓库导出一份关闭日期列的 CSV，留作对照。记录原有列名、顺序和一条跨日记录。后面两次导出使用同一批数据。
 
+## 用账本核对首次交付
+
+在首次派发前和 PR 交付后分别[采集快照](system-snapshots.md)。按差异中的 Flow 区间运行 [trace 和 replay](../operations/runbook.md#从积压定位到一次派发)。查看 `delivery_applied` 的轮次和 Job。启用采样时，对应的已提交状态变更 Span 应挂在该 Job 的 `result.apply` 下。[回执丢失测试](../../tests/test_remote_e2e.py)还验证了补传不会产生第二次交付。
+
 ## 验证首次绑定的优先级
 
 让两台机器各留一个名额，确保两项工作都更适合第一台。暂停工作区领取，先提交非代码调研，再提交部署。等到两项定级后，先让第二台机器领取。调研应落到第二台，部署使用第一台。重新准备相同队列，交换轮询顺序，结果应一致。
@@ -33,7 +37,7 @@ trace=$(jq -r 'select(.job_id == 41 and .event == "job_started") | .trace_id' wo
 jq -r --arg id "$trace" 'select(.trace_id == $id) | [.timestamp, .attempt_id, .job_id, .role, .event, .reason_code] | @tsv' serve.jsonl worker.jsonl | sort
 ```
 
-查到的 `job_dispatched` 表示控制端已授权派发，`job_started` 表示 Worker 启动任务，`job_result` 表示结果已提交。看 `reason_code` 判断成功或失败。默认文本日志可以直接搜索 `trace_id=<值>`。这些字段用于日志检索，服务不会向 OpenTelemetry 导出 Span。
+查到的 `job_dispatched` 表示控制端已授权派发，`job_started` 表示 Worker 启动任务，`job_result` 表示结果已提交。看 `reason_code` 判断成功或失败。默认文本日志可以直接搜索 `trace_id=<值>`。[开启 OpenTelemetry](../architecture/components.md#一次派发的耗时在哪里查)后，用相同的 `trace_id` 查找两端的 Span，再按 `span_id` 定位具体操作。
 
 归档并等待工作区释放后，[重新开工](../../tests/test_flow_states.py)。用相同的 `trace_id` 查询，可以看到两轮不同的 `attempt_id`。每个[子 Flow](../../tests/test_flow_starts.py)有独立的追踪 ID。需要排查重连时，继续核对[补传记录](recovery.md)。
 
@@ -214,6 +218,8 @@ B 沿用会话交付第二份报告。A 核对并留存所需文件后调用 `co
 ## 唤醒目标分支的评审 Flow
 
 A 推送工作分支 `feat/export` 后调用 `flow.create_flow(task_content="修复 CSV 转义", base_branch="feat/export", notify=[])`。B 推送修订，调用 `flow.open_pr(title="fix: escape CSV", body="Handle embedded quotes.")`，以 `finish=null` 交付。B 进入待审时，检查 GitHub 上的默认评审请求和 B 活动中的入队状态。即使 CI 尚未结束，A 也应收到含 PR 链接、分支和完整提交 ID 的一次审阅任务。A 忙时先排队，B 无需再发送指令。
+
+让 A 在 B 提交 PR 后继续推送，分别在评审请求入队前和投递前推进目标分支。只要目标分支仍存在，仓库、分支名和来源提交仍匹配，PR 记录的基线落后不会阻断评审。改投其他分支、删除目标或更换来源提交时，旧请求不得投递。
 
 首次调用时传入 `review_recipients=["flow:123","user:alice"]`，改为只请求同仓第三方和用户。可单选。传入 `[]` 关闭新增请求，省略或 null 保留默认行为。用户活动只对已验证的控制台所有者发布。配置 `AGENTFLOW_REVIEWER_LOGINS='{"user:alice":"alice-gh"}'` 后，GitHub 还会请求对应账号。未映射时不推断登录名。评审通知不赋予合并权限。参见[跨 Worker 验收](../../tests/test_pr_notifications.py)。
 

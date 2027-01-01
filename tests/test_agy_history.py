@@ -32,6 +32,16 @@ def page(cursor=None, limit=100):
     return agy_history.read_agy_history(HistoryQuery(session_id=SESSION, cursor=cursor, limit=limit))
 
 
+def test_coding_reply_unwraps_only_assistant_results(transcript):
+    text = "已完成 [报告](report.md)"
+    raw = json.dumps({"summary": text, "addressed": [], "deferred": [], "finish": {"message": text}})
+    ordinary = json.dumps({"summary": text})
+    transcript.write_text("".join(json.dumps({"type": kind, "content": body}) + "\n" for kind, body in [
+        ("USER_INPUT", raw), ("PLANNER_RESPONSE", ordinary), ("PLANNER_RESPONSE", raw),
+    ]))
+    assert [item.content.text for item in page().items] == [raw, ordinary, text]
+
+
 @pytest.mark.parametrize("compact", [False, True])
 def test_finish_summary_is_also_an_assistant_message(transcript, compact):
     # agy can finish a turn without emitting a separate assistant reply.

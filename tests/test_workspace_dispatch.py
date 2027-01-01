@@ -120,7 +120,7 @@ async def wait_until(condition: Callable[[], bool]) -> None:
 
 @pytest.mark.parametrize("limit", [2, 3, 17])
 async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
-    store, service, tmp_path, limit, recording_resources, monkeypatch,
+    store, service, tmp_path, limit, recording_resources, monkeypatch, spans,
 ):
     # Exercise periodic release with one budget, and immediate parallel claims with ample room.
     capacity = 1 if limit == 2 else 2 * limit
@@ -180,6 +180,22 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
             binding = required(store.flows.get_flow_execution(finished_job.required_flow_id))
             assert binding.released_at is None  # Completion retains review affinity.
             assert set(worker.running) == initial - {finished}
+
+            # Concurrent claims and a fresh connection must preserve per-job parents.
+            dispatches = {s.attributes["agentflow.job_id"]: s for s in spans()
+                          if s.name == "agentflow.dispatch"}
+            assert len({dispatches[j].context.trace_id for j in initial}) == len(initial)
+            chain = {s.name: s for s in spans() if s.attributes.get("agentflow.job_id") == finished}
+            assert "agentflow.replay" not in chain["agentflow.result.send"].attributes
+            parent = dispatches[finished]
+            assert parent.context.trace_id == int(finished_job.trace_id, 16)
+            for operation in ("execute", "result.send", "result.receive", "result.apply"):
+                child = chain[f"agentflow.{operation}"]
+                assert child.parent is not None and child.parent.span_id == parent.context.span_id
+                assert child.context.trace_id == parent.context.trace_id
+                assert child.attributes["agentflow.flow_id"] == finished_job.flow_id
+                assert child.attributes["agentflow.attempt_id"] == finished_job.attempt_id
+                parent = child
 
             # Stopping one Flow must not stop its siblings; writer exit permits higher-generation reuse.
             stopped_job = required(store.jobs.get_job(stopped))

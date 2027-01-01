@@ -151,7 +151,7 @@ def finalize_flow(
         flow.archive_reason = reason
         if merged is None:
             flow.archive_summary = summary
-        flows.transition(flow, FlowEvent.FINALIZATION_REQUESTED)
+        flows.transition(flow, FlowEvent.FINALIZATION_REQUESTED, trigger="finalize")
     StopStore(tx).request(flow.id)
     AssignmentStore(tx).retire_queued_work(flow.id, reason=retirement_reason)
     if merged is not None:

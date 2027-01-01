@@ -134,6 +134,29 @@ test("identity projection preserves ownership values and missingness without ret
   assert.notEqual(identity.metadata, full.metadata);
 });
 
+test("workflow reply copies stay out of rows and provenance without shifting raw indexes", () => {
+  const result = (key: string, overrides: Partial<ActivityItem> = {}) =>
+    record(key, { source: "workflow_result", kind: "message", ...overrides });
+  const records = [
+    result("workflow_result:12"),
+    record("worker:1", { kind: "message" }),
+    result("job:13:result"),
+    result("notification:published", { metadata: { recipient: "user:owner" } }),
+    result("notification:failed", { metadata: { recipient: null } }),
+    result("job:14:result", { kind: "failure" }),
+    result("scheduling:15:opened"),
+    record("task", { source: "agent_task", kind: "message" }),
+  ].map(activityIdentity);
+  const rows = buildConversationRows(records, new Set());
+  assert.deepEqual(
+    rows.map((row) => row.kind === "body" && row.rawIndex),
+    [1, 4, 5, 6, 7],
+  );
+  assert.equal(sameActivityGroup(records[3], records[4]), false);
+  assert.equal(conversationProvenanceRange(records, 4), null);
+  assert.deepEqual(buildConversationRows(records.slice(2, 4), new Set()), []);
+});
+
 test("command snapshots only update calls with matching ownership and call ID", () => {
   // A later session can reuse a process number. A cleared snapshot carries no exit code.
   const call = record("start", {
@@ -863,6 +886,53 @@ test("CI checks show workflow, job and status beside the app without hiding summ
     );
     assert.ok(markup.includes(`class="event-action">${label}</span>`), label);
   }
+});
+
+test("nested checklist validation covers each descendant and preserves display order", async () => {
+  const metadata = { ...ownership, call_id: "nested" };
+  const leaf = { title: "Reject empty input", status: "done" };
+  const parent = { title: "Validate input", status: "in_progress" };
+  const sibling = { title: "Run tests", status: "pending" };
+  async function read(children: unknown, total = 4, done = 1) {
+    const steps = [{ ...parent, children }, sibling];
+    const state = stateFor([
+      record("call", {
+        title: "update_steps",
+        body: JSON.stringify({ steps }),
+        metadata,
+      }),
+      record("result", {
+        kind: "tool_result",
+        author: "tool",
+        body: JSON.stringify({ changed: true, total, done }),
+        metadata,
+      }),
+    ]);
+    return latestChecklist(
+      42,
+      1,
+      state.records,
+      state.items,
+      undefined,
+      new AbortController().signal,
+    );
+  }
+  const middle = { title: "Check missing fields", status: "in_progress" };
+  const children = [{ ...middle, children: [leaf] }];
+  assert.deepEqual((await read(children))?.steps, [
+    parent,
+    { ...middle, depth: 1 },
+    { ...leaf, depth: 2 },
+    sibling,
+  ]);
+  assert.equal(await read(children, 2, 0), undefined);
+  assert.equal(await read(children, 4, 0), undefined);
+  assert.equal(await read(null, 2, 0), undefined);
+  for (const extra of [{ status: "unknown" }, { title: " " }, { depth: 3 }])
+    assert.equal(
+      await read([{ ...middle, children: [{ ...leaf, ...extra }] }]),
+      undefined,
+    );
 });
 
 test("a confirmed checklist survives later turns and page eviction in the same attempt", async () => {
