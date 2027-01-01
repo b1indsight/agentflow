@@ -37,6 +37,36 @@ scrape_configs:
 该例用于受控 Compose 网络；跨主机需部署内部 TLS，配置 https/CA 和实际主机名。
 监控服务不需要 App key、worker token 或数据库密码。不得扩展 Cloudflare catch-all 来公开接口。
 
+## Grafana 运行概览
+
+看板使用已有数据源，不需要填写抓取令牌。选择一种导入方式，避免重复管理同一个看板。
+
+- 手动导入时，在 Grafana 的 **Dashboards → New → Import** 上传
+  [`agentflow-dashboard.json`](../../deploy/monitoring/agentflow-dashboard.json)。
+- 使用 kube-prometheus-stack 时，如果 Grafana 的看板 sidecar 监听 `monitoring` 命名空间中
+  带 `grafana_dashboard=1` 的 ConfigMap，可从仓库根目录运行以下命令。更新看板时重新执行即可。
+
+```bash
+kubectl -n monitoring create configmap agentflow-dashboard \
+  --from-file=deploy/monitoring/agentflow-dashboard.json --dry-run=client -o yaml \
+  | kubectl label --local -f - grafana_dashboard=1 -o yaml \
+  | kubectl apply -f -
+```
+
+打开 **AgentFlow · 运行概览**，按以下顺序检查。
+
+1. 在「指标」选 Prometheus。「采集任务」填 Serve 的 `job` 标签值，默认 `agentflow`。
+   同一采集任务只应覆盖一套 AgentFlow，避免重复统计共享数据库的快照。
+2. 先看「Prometheus 抓取」和「快照距今」。抓取异常、快照无数据或超过 60 秒时，
+   先排查采集，队列和 Worker 可能还显示旧值。平均执行耗时按各时刻保留的回执计算。
+3. 在「追踪」选接收 Serve 和 Worker 数据的 Tempo。在「Flow ID」输入数字并按回车。
+   有 Explore 权限的用户可点击底部的 Span ID 打开执行时间线。填 `0` 查看时间范围内最多 30 条匹配的链路，
+   表格只列出部分操作。Flow ID 只筛选追踪，采集任务只筛选指标。
+
+如果查不到链路，检查所选时间范围和采样设置。Serve 和 Worker 都需要设置
+`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`，指向各自可达的 OTLP HTTP 地址（含 `/v1/traces`）。
+追踪数据源缺失不影响 Prometheus 面板。看板不安装[告警规则](../../deploy/monitoring/alerts.yml)。
+
 ## 指标契约
 
 全部以 `agentflow_` 为前缀；以下省略此前缀。ID、repo、URL、异常文本不进入 label。
