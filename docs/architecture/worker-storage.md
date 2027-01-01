@@ -18,9 +18,9 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 ## 执行上下文的保存范围
 
-协议 v74 要求两端协调升级，即使关闭遥测也要使用相同版本。[执行协议](../../app/contracts/protocol/execution.py)在 `ExecuteRequest`、`ExecuteResult`、`AcceptResultRequest` 每个载荷项上分别携带可选的 W3C `traceparent`。缺失或无效时仍按原来的分配凭据、调用编号和摘要校验。没有消息级上下文，也不接受 baggage。见[混合消息和终态身份测试](../../tests/test_protocol.py)。
+[协议 v75](../../app/contracts/protocol/common.py) 要求两端协调升级，即使关闭遥测也要使用相同版本。v74 已用于 Flow 级稳定标识 `trace_id`，不支持逐项传播。[执行协议](../../app/contracts/protocol/execution.py)在 `ExecuteRequest`、`ExecuteResult`、`AcceptResultRequest` 每个载荷项上分别携带可选的 W3C `traceparent`。日志中的 `otel_trace_id` 和 `span_id` 来自当前采样的执行链，与跨派发保留的 `trace_id` 分开。缺失或无效的 `traceparent` 不影响分配凭据、调用编号和摘要校验。没有消息级上下文，也不接受 baggage。见[混合消息和终态身份测试](../../tests/test_protocol.py)。
 
-[ExecutionContext](../../app/worker/execution/executor.py) 只在内存保留本次分配的上下文。换连接时可继续用原执行 Span 关联回传，换作业时重置。SQLite 执行记录、终态摘要和回执编号都不含遥测字段，无需迁移。进程重启后从日志补传时缺少原父级，按[恢复流程](../feature-walkthroughs/recovery.md#如何区分重试和补传)核对原 Job。
+[ExecutionContext](../../app/worker/execution/executor.py) 只在内存保留本次分配的 OTel 上下文。换连接时可继续用原执行 Span 关联回传，换作业时重置。`traceparent` 不进入 SQLite 执行记录、终态摘要或回执编号，v75 无需为它迁移数据。进程重启后从日志补传时缺少原父级，按[恢复流程](../feature-walkthroughs/recovery.md#如何区分重试和补传)核对原 Job。
 
 ## 会话读取
 

@@ -237,8 +237,10 @@ def test_traceparent_is_item_local_and_never_part_of_terminal_identity():
     parsed = messages.parse_server_message(json.dumps(message(items)))
     assert [item.traceparent for item in parsed.payload] == parents
     assert parsed.payload[0].arguments == parsed.payload[1].arguments
-    with pytest.raises(ValidationError):
-        messages.parse_server_message(json.dumps(message(items, protocol_version=73)))
+    # v74 carries stable Flow IDs but does not support per-item traceparent.
+    for version in (73, 74):
+        with pytest.raises(ValidationError):
+            messages.parse_server_message(json.dumps(message(items, protocol_version=version)))
     with pytest.raises(ValidationError):
         messages.parse_server_message(json.dumps(message([{**items[0], "baggage": "secret"}])))
 
