@@ -73,6 +73,7 @@ from app.domain.ask import (
     InferenceCapability,
 )
 from app.domain.models import WorkspaceInventory
+from app.telemetry.tracing import current_traceparent, execution_span, remote_parent
 from app.worker.async_utils import shield_join
 from app.worker.errors import WorkerProtocolError
 from app.worker.execution.lifecycle import WorkerExecution, execution_fields
@@ -85,6 +86,7 @@ from app.worker.transport.workspace import WorkerWorkspaceCallbacks
 
 if TYPE_CHECKING:
     from app.worker.runtime import WorkerRuntime
+    from app.worker.state.record import ExecutionRecord
 
 RESOURCE_REPORT_INTERVAL = 15.0
 
@@ -94,6 +96,7 @@ def _accept_result(terminal: TerminalPayload) -> AcceptResultRequest:
     return AcceptResultRequest(
         **call_header(accept_result_id(identity)),
         method="server.accept_result",
+        traceparent=current_traceparent(),
         arguments=AcceptResultArguments(
             job_id=terminal.job_id,
             assignment_token=terminal.assignment_token,
@@ -108,6 +111,7 @@ class _Job:
 
     execution: WorkerExecution | None = None
     reported_token: str | None = None
+    reported_terminal: bool = False
     authorized: bool = False
     started: tuple[str, str] | None = None
     terminal: tuple[str, str] | None = None
@@ -121,11 +125,11 @@ class _Job:
             return None
         return self.execution.lease() if self.execution is not None else None
 
-    def take_terminal(self) -> TerminalPayload | None:
+    def take_terminal(self) -> ExecutionRecord | None:
         """Reserve one publication until journal acknowledgement or provider disposal."""
         if self.result_ack or self.stop is not None or self.execution is None or self.execution.lease() is not None:
             return None
-        return self.execution.result_for_registration()
+        return self.execution.pending_result()
 
     def matches(self, error: ValidationErrorResult) -> bool:
         key = error.method, error.reply_to
@@ -236,6 +240,7 @@ class WorkerStateCallbacks:
                 job = self._jobs[recovery.job_id]
                 job.execution = execution
                 job.reported_token = recovery.assignment_token
+                job.reported_terminal = recovery.result_digest is not None
         # All concrete targets must be registered before any recovery can authorize work.
         # Inventory and journal ordering are independent and may span several pages.
         for start in range(0, len(inventory), MAX_PAYLOAD_ITEMS):
@@ -391,14 +396,23 @@ class WorkerStateCallbacks:
             if not job.authorized or job.stop is not None:
                 continue
             execution = job.execution
-            if execution is not None:
-                current = execution.state.assignment
-                if current is not None and current.job_id != job_id:
-                    continue
-            terminal = job.take_terminal()
-            if terminal is not None and terminal.job_id == job_id:
-                await self.send_terminal(terminal, execution.context.agent_usage if execution else None)
-                if execution is not None and not execution.state.journaled and self._jobs.get(job_id) is job:
+            if execution is None:
+                continue
+            current = execution.state.assignment
+            if current is not None and current.job_id != job_id:
+                continue
+            record = job.take_terminal()
+            if record is not None and record.job_id == job_id:
+                terminal = record.terminal
+                assert terminal is not None
+                with execution_span(
+                    "result.send", trace_id=record.trace_id, job_id=record.job_id,
+                    flow_id=record.flow_id, attempt_id=record.attempt_id,
+                    parent=remote_parent(execution.context.traceparent),
+                    replay=job.reported_terminal,
+                ):
+                    await self.send_terminal(terminal, execution.context.agent_usage)
+                if not execution.state.journaled and self._jobs.get(job_id) is job:
                     del self._jobs[job_id]
 
     def _active_execution_ids(self) -> list[str]:
@@ -449,10 +463,14 @@ class WorkerStateCallbacks:
             return
         if not arguments.journaled and (arguments.job_id in self._jobs or any(
                 j.execution is not None and not j.execution.state.journaled for j in self._jobs.values())):
-            await self.send_terminal(Failed(
-                job_id=arguments.job_id, assignment_token=arguments.assignment_token,
-                error=AskFailure(code="busy"),
-            ), None)
+            with execution_span(
+                "result.send", trace_id=arguments.trace_id, job_id=arguments.job_id,
+                attempt_id=arguments.log_attempt_id, parent=remote_parent(call.traceparent),
+            ):
+                await self.send_terminal(Failed(
+                    job_id=arguments.job_id, assignment_token=arguments.assignment_token,
+                    error=AskFailure(code="busy"),
+                ), None)
             return
         execution, record = self.runtime.receive(arguments)
         if record.state != "received":
@@ -482,6 +500,7 @@ class WorkerStateCallbacks:
             job.started = None
             raise
         job.authorized = True
+        execution.context.traceparent = call.traceparent
         job.execution.start()
         self._observe_execution()
 
@@ -601,6 +620,7 @@ class WorkerStateCallbacks:
             job.started = job.terminal = None
             job.authorized = False
             job.reported_token = None
+            job.reported_terminal = False
         else:
             if job.stop_ack:
                 self.routes.forget_reply(job.stop_ack.message_id)
@@ -640,6 +660,7 @@ class WorkerStateCallbacks:
                 execution_call_id(terminal.job_id, terminal.assignment_token), terminal_id(terminal)
             ),
             method="worker.execute",
+            traceparent=current_traceparent(),
             job_id=terminal.job_id,
             assignment_token=terminal.assignment_token,
             result=result_payload,

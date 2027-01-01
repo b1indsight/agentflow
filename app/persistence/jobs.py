@@ -221,7 +221,7 @@ class JobStore(Repository):
         if row is None:
             raise ValueError("job does not belong to the current Attempt or conflicts with its source")
         if flow is not None and budget is None and kind is not JobKind.ARCHIVE and "awaiting_turn" not in (payload or {}):
-            FlowStore(self._db).transition(flow, FlowEvent.JOB_ENQUEUED, now=now)
+            FlowStore(self._db).transition(flow, FlowEvent.JOB_ENQUEUED, now=now, trigger=row.id)
         return row
 
     def record_merge_notice(self, flow: Flow, delivery: FlowDelivery) -> Job:
@@ -325,7 +325,7 @@ class JobStore(Repository):
         """Bind the queued browser request once its predecessor has settled, under the Flow lock."""
         self._db.exec("UPDATE jobs SET payload=%s,updated_at=%s WHERE id=%s",
                       (Jsonb(payload), self._db.now(), job.id))
-        FlowStore(self._db).transition(flow, FlowEvent.JOB_ENQUEUED)
+        FlowStore(self._db).transition(flow, FlowEvent.JOB_ENQUEUED, trigger=job.id)
 
     def awaiting_start(self, flow: Flow) -> bool:
         """Only the first INITIAL in a Flow's history releases its dependencies."""

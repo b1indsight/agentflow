@@ -16,7 +16,6 @@ from pydantic import SecretStr
 
 import app.controler.config as server_config
 import app.controler.runtime as server_runtime
-import app.telemetry.metrics as metrics_module
 from app import cli
 from app.communication.dispatch import Dispatcher
 from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult
@@ -32,6 +31,7 @@ from app.persistence.github_sync import PR_SOURCE
 from app.persistence.metrics import read_snapshot
 from app.telemetry.logging import configure_logging
 from app.telemetry.metrics import Metrics
+from app.telemetry.tracing import current_traceparent, execution_span, remote_parent, tracing
 from app.worker.transport.framing import WorkerConnectionState
 from app.worker.transport.state import WorkerStateCallbacks
 from tests import wire
@@ -40,13 +40,16 @@ from tests.sync_fixtures import due_checks
 from tests.workspace_fixtures import register_worker
 
 
-async def test_logs_isolate_concurrent_context_and_never_render_exception_values():
+async def test_logs_isolate_concurrent_context_and_never_render_exception_values(spans):
     output = io.StringIO()
     configure_logging('serve', 'json', output)
 
     async def task(flow_id):
-        with logger.contextualize(flow_id=flow_id, attempt_id=flow_id + 2, trace_id=str(flow_id) * 32,
-                                  assignment_token='secret-token'):
+        with (
+            execution_span("execute", trace_id=str(flow_id) * 32, flow_id=flow_id),
+            logger.contextualize(flow_id=flow_id, attempt_id=flow_id + 2, trace_id=str(flow_id) * 32,
+                                 assignment_token="secret-token", span_id="forged"),
+        ):
             await asyncio.sleep(0)
             try:
                 raise ValueError('postgres://private:password@db/payload')
@@ -61,6 +64,10 @@ async def test_logs_isolate_concurrent_context_and_never_render_exception_values
         }
         assert all(row['exception_type'] == 'ValueError' for row in rows)
         assert all(row['event'] == 'job_failed' for row in rows)
+        for row in rows:
+            span, = [s for s in spans() if s.attributes["agentflow.flow_id"] == row["flow_id"]]
+            assert row["trace_id"] == f"{span.context.trace_id:032x}"
+            assert row["span_id"] == f"{span.context.span_id:016x}"
         logger.bind(trace_id='0' * 32, attempt_id=-1).info('')
         logger.bind(trace_id='secret-token').info('')
         for line in output.getvalue().splitlines()[2:]:
@@ -69,6 +76,21 @@ async def test_logs_isolate_concurrent_context_and_never_render_exception_values
             assert secret not in output.getvalue()
     finally:
         logger.remove()
+
+
+def test_stale_parent_cannot_change_execution_identity_or_sampling(spans):
+    # A stale result may present a valid, unsampled parent belonging to another Flow.
+    foreign = "00-" + "1" * 32 + "-" + "2" * 16 + "-00"
+    owner = "3" * 32
+    with (
+        execution_span("result.receive", trace_id=owner, parent=remote_parent(foreign)),
+        execution_span("result.apply", trace_id=owner),
+    ):
+        pass
+    applied, received = spans()
+    assert received.parent is None and received.attributes["agentflow.context_missing"]
+    assert received.context.trace_id == applied.context.trace_id == int(owner, 16)
+    assert applied.parent.span_id == received.context.span_id
 
 
 async def test_mixed_envelope_isolates_execution_traces(monkeypatch):
@@ -194,9 +216,9 @@ async def test_snapshot_runs_off_event_loop_and_scrape_never_reads_database(monk
         calls.append(1)
         raise OSError('private database DSN')
 
-    monkeypatch.setattr(metrics_module, 'read_snapshot', blocked_read)
+    monkeypatch.setattr(server_runtime, 'read_snapshot', blocked_read)
     metrics = Metrics()
-    task = asyncio.create_task(metrics.run('unused', 15))
+    task = asyncio.create_task(server_runtime.poll_metrics(metrics, 'unused', 15))
     try:
         while not started.is_set(): await asyncio.sleep(0.001)
         for _ in range(3): assert b'agentflow_metrics_snapshot_ready 0' in metrics.render()
@@ -341,3 +363,87 @@ def test_reconcile_metrics_match_scheduler_eligibility(store, service, postgresq
     assert next(s.value for s in metrics.samples if s.family == 'reconcile_due') == len(due)
     age = next(s.value for s in metrics.samples if s.family == 'oldest_age_seconds' and s.labels == ['reconcile'])
     assert 60 <= age < 120
+
+
+@pytest.mark.parametrize("header_key", ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"])
+def test_otlp_batches_sampled_spans_and_strips_payloads(monkeypatch, isolated_otel_environment, header_key):
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+    from requests import Response
+
+    requests = []
+
+    def collect(session, **kwargs):
+        requests.append(kwargs)
+        response = Response()
+        response.status_code = 200
+        return response
+
+    monkeypatch.setattr("requests.Session.request", collect)
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.id=west,custom=secret")
+    monkeypatch.setenv(header_key, "x-marker=public-worker")
+    with tracing("serve"), execution_span("dispatch"):
+        assert current_traceparent() is None
+
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector/v1/traces")
+    monkeypatch.setenv("AGENTFLOW_OTEL_SAMPLE_RATIO", "0")
+    owner = "a" * 32
+    with tracing("serve"), execution_span("dispatch", trace_id=owner):
+        unsampled = current_traceparent()
+        assert unsampled and int(unsampled[-2:], 16) & 1 == 0
+        assert unsampled.split("-")[1] == owner
+    monkeypatch.setenv("AGENTFLOW_OTEL_SAMPLE_RATIO", "1")
+    with tracing("worker"):
+        with execution_span("execute", trace_id=owner, parent=remote_parent(unsampled)) as ignored:
+            assert not ignored.is_recording()
+        with (
+            pytest.raises(ValueError, match="secret"),
+            execution_span("execute", job_id=4, trace_id=owner),
+            execution_span("nested"),
+        ):
+            raise ValueError("secret")
+
+    batch, = requests
+    assert batch["timeout"] <= 2 and batch["url"] == "http://collector/v1/traces"
+    assert batch["headers"]["x-marker"] == "public-worker"
+    assert b"secret" not in batch["data"] and b"public-worker" not in batch["data"]
+    resource, = ExportTraceServiceRequest.FromString(batch["data"]).resource_spans
+    attrs = {item.key: item.value.string_value for item in resource.resource.attributes}
+    assert attrs["deployment.id"] == "west" and attrs["service.name"] == "agentflow-worker"
+    scope, = resource.scope_spans
+    assert len(scope.spans) == 2
+    assert {s.trace_id.hex() for s in scope.spans} == {owner}
+    assert len({s.span_id for s in scope.spans}) == 2
+    assert all(s.status.code == 2 and not s.events and not s.status.message for s in scope.spans)
+
+
+def test_stalled_export_drops_spans_without_blocking_jobs(monkeypatch, isolated_otel_environment):
+    from app.telemetry.tracing import OTLPSpanExporter
+
+    stalled, release = threading.Event(), threading.Event()
+
+    def export(exporter, spans):
+        stalled.set()
+        release.wait(5)
+        raise TimeoutError("private endpoint")
+
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector/v1/traces")
+    monkeypatch.setattr(OTLPSpanExporter, "export", export)
+    output = io.StringIO()
+    configure_logging("serve", "json", output)
+    try:
+        with tracing("serve"):
+            try:
+                for _ in range(128):
+                    with execution_span("dispatch"):
+                        pass
+                assert stalled.wait(2)
+                for _ in range(2049):
+                    with execution_span("dispatch"):
+                        pass
+                assert "trace_queue_full" in output.getvalue()
+            finally:
+                release.set()
+        assert "trace_export_failed" in output.getvalue()
+        assert "private endpoint" not in output.getvalue()
+    finally:
+        logger.remove()

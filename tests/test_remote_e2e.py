@@ -785,7 +785,7 @@ async def test_skill_selection_uses_utility_model_independently_of_coding_model(
     assert [job.kind.value for job in store.jobs.list_jobs(flow.id)] == ["initial", "ask", "coding"]
 
 
-async def test_workspace_failure_retries_initialization_before_coding(store, remote_flow, monkeypatch):
+async def test_workspace_failure_retries_initialization_before_coding(store, remote_flow, monkeypatch, spans):
     # A failed checkout must not start ask or coding; retry can reuse the reserved slot.
     flow, server, _, worker, agent = remote_flow
     prepare = worker.workspaces.prepare
@@ -803,9 +803,18 @@ async def test_workspace_failure_retries_initialization_before_coding(store, rem
             jobs = store.jobs.list_jobs(flow.id)
             assert [job.kind.value for job in jobs] == ["initial", "initial", "ask", "coding"]
             assert jobs[3].source_job_id == jobs[1].id and len(agent.started) == 1
+            retry, = [s for s in spans() if s.name == "agentflow.retry"]
+            assert retry.attributes["agentflow.flow_id"] == flow.id
+            roots = [s for s in spans() if s.name == "agentflow.dispatch"]
+            assert len(roots) == len(jobs)
+            assert {s.context.trace_id for s in [retry, *roots]} == {int(flow.trace_id, 16)}
+            assert len({s.context.span_id for s in roots}) == len(jobs)
+            assert all(s.parent is None for s in roots)
 
 
-async def test_relocated_worker_recovers_unacknowledged_result(store, service, remote_flow, tmp_path, monkeypatch):
+async def test_relocated_worker_recovers_unacknowledged_result(
+    store, service, remote_flow, tmp_path, monkeypatch, spans,
+):
     from uuid import uuid4
 
     # A volume restore after a lost ACK changes every inode, including the active checkout.
@@ -842,6 +851,22 @@ async def test_relocated_worker_recovers_unacknowledged_result(store, service, r
             state = restored.executions[flow.id].state
             await wait_until(lambda: state.load().acknowledged)
             assert state.load().result_digest == record.result_digest
+            history = [s for s in spans() if s.attributes.get("agentflow.job_id") == record.job_id]
+            assert sum(s.name == "agentflow.execute" for s in history) == 1
+            applied, = [s for s in history if s.name == "agentflow.result.apply"]
+            # Losing the receipt must not generate a second delivery fact or a second transition Span.
+            delivery, = [s for s in history if s.attributes.get("agentflow.event") == "delivery_applied"]
+            assert delivery.attributes["agentflow.committed"]
+            assert delivery.parent.span_id == applied.context.span_id
+            assert delivery.context.trace_id == applied.context.trace_id
+            replay, = [s for s in history if s.name == "agentflow.result.send"
+                       and s.attributes.get("agentflow.replay")]
+            assert replay.parent is None and replay.attributes["agentflow.context_missing"]
+            assert {s.context.trace_id for s in history} == {int(flow.trace_id, 16)}
+            assert replay.attributes["agentflow.attempt_id"] == record.attempt_id
+            recovery, = [s for s in history if s.name == "agentflow.recovery"]
+            assert recovery.attributes["agentflow.recovery_action"] == "replay_applied"
+            assert recovery.attributes["agentflow.attempt_id"] == store.jobs.get_job(record.job_id).attempt_id
             assert len(agent.started) == 1
             assert state.load().workspace == binding
             checkout = restored.workspaces.get(binding).path

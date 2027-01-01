@@ -24,6 +24,29 @@
 
 修复明确的失败后可运行 `agentflow flow retry <id>`。若修订已推送、只是通知被明确拒绝，只重试失败的通知，不重新编码；发送结果不明时先查远端回执，不盲目重发。已归档的 Flow 用 `agentflow flow resume <id>` 重新开工；无 PR 的调查可用 `agentflow flow finish <id> succeeded --summary '调查结论'` 结束。用 `agentflow flow history <id>` 查看同一 Flow 归档和重新开工前后的记录。
 
+## 从积压定位到一次派发
+
+在同一部署用只读数据库账号执行以下命令。先在 Worker 领取前后各留一份[快照](../feature-walkthroughs/system-snapshots.md)，检查每次命令的退出状态。采集失败会保留原文件。离线对照仅需两份文件。
+
+```sh
+agentflow snapshot take --output before.jsonl
+# 等待一次领取
+agentflow snapshot take --output after.jsonl
+agentflow snapshot diff before.jsonl after.jsonl
+```
+
+对照输出末尾按 Flow 给出事实区间。假设 Flow 42 的区间为 `(1, 3]`，回到同一个数据库查看这段历史，并重建两个端点的状态。
+
+```sh
+agentflow flow trace 42 --after-version 1 --through-version 3
+agentflow flow replay 42 --through-version 1
+agentflow flow replay 42 --through-version 3
+```
+
+如果 v3 为 `job_claimed`，应能看到 `queued` 变为 `running`。区间两端相同表示没有新的账本事实，直接检查 Job 和 Worker 的字段变化。区间为空值时先检查部署、采集顺序和历史范围。重放只读，不会重发任务。省略截止版本可核对当前行，`differences` 列出偏差字段。参见[联合测试](../../tests/test_snapshots.py)。
+
+开启[链路追踪](../architecture/components.md#一次派发的耗时在哪里查)后，先按部署、`agentflow.flow_id=42`、`agentflow.version=3`、`agentflow.committed=true` 查 `agentflow.transition`。再按 Job 和 Attempt 找到派发与执行记录。领取先于派发，二者共用 Flow 的 `trace_id`，可分别从各自的根 Span 查看耗时。采样、导出故障和事务回滚都可能影响查询结果，业务结论以账本为准。
+
 ## Linux systemd（手动更新）
 
 先按直接进程文档安装固定 commit 的 `/opt/agentflow/.venv`，worker 另外安装同镜像版本的

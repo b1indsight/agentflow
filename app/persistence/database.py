@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
@@ -13,6 +14,7 @@ import psycopg
 from loguru import logger
 from psycopg import Connection, sql
 from psycopg.abc import QueryNoTemplate as Query
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import RowFactory, class_row, dict_row
 from psycopg_pool import ConnectionPool
 
@@ -45,6 +47,7 @@ from app.persistence.schema import (
     TRACE_SCHEMA,
     WORKER_IDENTITIES,
 )
+from app.telemetry.tracing import TransactionSpans
 
 Row = dict[str, Any]
 _Params = Sequence[Any] | Mapping[str, Any]
@@ -283,21 +286,39 @@ class _WorkflowOwnershipChanged(Exception):
     """Retry discovery after rolling back just the locks taken by lock_workflow."""
 
 
+def _valid_conninfo(database_url: str) -> bool:
+    # libpq looks for the first raw @ before /, allowing ? in userinfo. Only
+    # after that @ does ? start the query. A second raw @ in the host can
+    # expose a password suffix during DNS resolution and pool retries.
+    if re.match(r"postgres(?:ql)?://[^/@]*@[^/?@]*@", database_url):
+        return False
+    try:
+        conninfo_to_dict(database_url)
+    except (psycopg.Error, ValueError):
+        # Raise in the caller so even __context__ cannot retain libpq's input.
+        return False
+    return True
+
+
 class Database:
     """Own database resources independently of the services and repositories using them.
 
     A transaction yields a separate context bound to one connection; repositories built
     from it share that transaction and reject access after the context exits.
+    Use pooled=False for one-shot reads that must handle connection failures synchronously.
     """
 
     def __init__(
         self,
         database_url: str,
         *,
+        pooled: bool = True,
         clock: Callable[[], datetime] = utcnow,
         lease_duration: timedelta = timedelta(seconds=60),
         recovery_grace: timedelta = timedelta(seconds=300),
     ) -> None:
+        if not _valid_conninfo(database_url):
+            raise ValueError("invalid database connection string") from None
         self.database_url = database_url
         self.listener = ControllerListener(database_url)
         self._clock = clock
@@ -305,6 +326,7 @@ class Database:
         self.recovery_grace = recovery_grace
         self._bound_connection: Connection[Row] | None = None
         self._transaction_closed = False
+        self.spans = TransactionSpans()
         self._read_snapshot = False
         self._pool = cast(
             ConnectionPool[Connection[Row]],
@@ -315,7 +337,7 @@ class Database:
                 open=True,
                 kwargs={"row_factory": dict_row},
             ),
-        )
+        ) if pooled else None
 
     @contextmanager
     def connection(self) -> Iterator[Connection[Row]]:
@@ -324,6 +346,9 @@ class Database:
             raise RuntimeError("transaction repository used outside its context")
         if self._bound_connection is not None:
             yield self._bound_connection
+        elif self._pool is None:
+            with psycopg.connect(self.database_url, row_factory=dict_row, connect_timeout=10) as connection:
+                yield connection
         else:
             with self._pool.connection() as connection:
                 yield connection
@@ -336,13 +361,19 @@ class Database:
         The view shares the pool and configuration, not mutable transaction state with callers.
         No network await belongs inside this context.
         """
-        with self.connection() as connection, connection.transaction():
-            bound = copy(self)
-            bound._bound_connection = connection
-            try:
+        bound = copy(self)
+        bound.spans = TransactionSpans()
+        committed = healthy = False
+        try:
+            with self.connection() as connection, connection.transaction():
+                bound._bound_connection = connection
                 yield bound
-            finally:
-                bound._transaction_closed = True
+                # PostgreSQL treats COMMIT on an aborted transaction as ROLLBACK.
+                healthy = connection.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
+            committed = healthy
+        finally:
+            bound._transaction_closed = True
+            bound.spans.finish(self.spans if self._bound_connection is not None else None, committed)
 
     @contextmanager
     def read_snapshot(self) -> Iterator[Database]:
@@ -518,7 +549,8 @@ class Database:
     def close(self) -> None:
         if self._bound_connection is not None:
             raise RuntimeError("only the owning database can close the connection pool")
-        self._pool.close()
+        if self._pool is not None:
+            self._pool.close()
 
 
 class Repository:

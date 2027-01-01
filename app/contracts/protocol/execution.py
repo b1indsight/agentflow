@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from typing import Annotated, Literal, Self
 
-from pydantic import Discriminator, Field, Tag, model_validator
+from pydantic import BeforeValidator, Discriminator, Field, Tag, model_validator
 
 from app.contracts.input_images import InputImage
 from app.contracts.protocol.common import (
@@ -393,11 +394,22 @@ class ResultAcceptance(ExecutionIdentity):
     state: Literal["done", "failed"]
 
 
+def _traceparent(value: object) -> str | None:
+    # Invalid metadata must never turn a valid assignment or receipt into a rejection.
+    if isinstance(value, str) and re.fullmatch(r"00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}", value):
+        return value
+    return None
+
+
+TraceParent = Annotated[str | None, BeforeValidator(_traceparent), Field(exclude_if=lambda v: v is None)]
+
+
 class ExecuteRequest(ToolCall):
     """Wire call to execute a claimed Job."""
 
     method: Literal["worker.execute"]
     arguments: AssignmentArguments
+    traceparent: TraceParent = None
 
     @model_validator(mode="after")
     def _request_identity(self) -> Self:
@@ -454,6 +466,7 @@ class Started(_ExecutionCall):
 class AcceptResultRequest(_ExecutionCall):
     method: Literal["server.accept_result"]
     arguments: AcceptResultArguments
+    traceparent: TraceParent = None
 
 
 class AcceptStop(_ExecutionCall):
@@ -496,6 +509,7 @@ def requires_journal(terminal: TerminalPayload) -> bool:
 
 class ExecuteResult(ToolResult):
     _outcome_spec = ("result", "error", "execution result requires exactly one of result or error")
+    traceparent: TraceParent = None
 
     method: Literal["worker.execute"]
     job_id: int = Field(strict=True, gt=0)

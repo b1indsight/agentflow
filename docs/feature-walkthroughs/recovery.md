@@ -210,6 +210,19 @@ self.scheduler.register(
 
 名称应长期稳定且唯一。间隔单位为秒，变更在已保存的到期点执行后生效。移除注册会停止执行，保留历史行。不要把名称改用于其他业务。Handler 自行保证业务幂等，用 `await database_work(...)` 执行同步数据库操作，避免阻塞其他任务。停机取消异步等待，已开始的线程工作会延长停机时间。若 Webhook 也要处理相同业务，让两个入口调用相同的业务方法，由业务层处理目标、事务和并发冲突，Webhook 无需修改周期进度。
 
+## 核对归档与重新开工
+
+在[时间线](../architecture/flow-ledger.md#按版本查看状态和触发来源)中找到 `archive` 和随后的 `attempt_started`。分别将两个版本传给 `flow replay --through-version`，核对 `current_attempt_id` 从旧轮次切换到新轮次。按各自的版本和轮次定位提交成功的状态变更 Span，避免把旧作业的补传归到新轮次。[归档后重新开工测试](../../tests/test_flow_replay.py)
+
+## 如何区分重试和补传
+
+在[启用追踪](../architecture/components.md#一次派发的耗时在哪里查)的环境中按部署与 Flow 筛选，核对原 Job 和 Attempt。用日志的 `trace_id` 查找整个 Flow，按 `span_id` 定位采样到的操作。未采样或导出中断时仍以已提交记录和 Worker 日志为准。
+
+- [显式重试](../../tests/test_remote_e2e.py)可看到 `agentflow.retry` 操作。新派发沿用原 Trace ID，生成新的 Span ID。同一个 Job 再次领取时派发次数增加，并标记 `agentflow.retry=true`。
+- [连接重建](../../tests/test_workspace_dispatch.py)后，仍在运行的执行器保留原上下文。控制端按分配校验恢复，`agentflow.recovery_action` 区分 `resume`、`replay` 和 `replay_applied`。心跳没有父级时，恢复操作在同一 Trace 下新建根 Span。
+- [Worker 重启后补传已应用结果](../../tests/test_remote_e2e.py)时，查 `result.send` 上的 `agentflow.replay=true` 和 `agentflow.context_missing=true`。控制端从验证过的原 Job 读取 Attempt。Worker 从执行记录取回原追踪 ID 和轮次，只补传和确认，原 Job 不会再执行或再应用一次。
+- [控制端扫描未应用结果](../../tests/test_worker_inference.py)时，`result.recover` 从空上下文开始并标记链路中断。达到退避期限后，`result.apply` 再尝试提交原结果。
+
 ## 升级后重放 Job 结果与验收请求
 
 先排空旧控制器，再由新版接管读写。旧版无法识别新键，开始写入后不能直接降级。已有活动无需回填。

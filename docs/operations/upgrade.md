@@ -1,5 +1,9 @@
 # 当前版本部署与重启
 
+## 从 v74 迁移至 v75
+
+暂停派发，协调升级控制端和所有 Worker。即使关闭追踪也需使用同一协议版本。v75 为派发、结果和确认请求逐项传递可选的 `traceparent`，沿用 v74 的持久化追踪 ID，无需额外回填。确认 Worker 全部上线后恢复派发。开启追踪时按[首次交付](../feature-walkthroughs/first-delivery.md#按-flow-追踪执行)核对日志和导出的 Span。
+
 ## 从 v73 迁移至 v74
 
 控制端和 Worker 的执行及归档消息新增必填的 `trace_id`。暂停派发，停止旧版服务，备份 PostgreSQL 和各 Worker 根目录。先启动一个新版控制端，等它完成回填，再启动其余控制端和新版 Worker。协议版本不匹配时无法注册。
@@ -58,7 +62,7 @@ agentflow worker-import
 
 ## 协议与数据库版本
 
-当前 serve 与 worker 使用[协议 v74](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
+当前 serve 与 worker 使用[协议 v75](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
 
 早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
 

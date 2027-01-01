@@ -6,6 +6,10 @@
 
 从测试仓库导出一份关闭日期列的 CSV，留作对照。记录原有列名、顺序和一条跨日记录。后面两次导出使用同一批数据。
 
+## 用账本核对首次交付
+
+在首次派发前和 PR 交付后分别[采集快照](system-snapshots.md)。按差异中的 Flow 区间运行 [trace 和 replay](../operations/runbook.md#从积压定位到一次派发)。查看 `delivery_applied` 的轮次和 Job。启用采样时，对应的已提交状态变更 Span 应挂在该 Job 的 `result.apply` 下。[回执丢失测试](../../tests/test_remote_e2e.py)还验证了补传不会产生第二次交付。
+
 ## 验证首次绑定的优先级
 
 让两台机器各留一个名额，确保两项工作都更适合第一台。暂停工作区领取，先提交非代码调研，再提交部署。等到两项定级后，先让第二台机器领取。调研应落到第二台，部署使用第一台。重新准备相同队列，交换轮询顺序，结果应一致。
@@ -33,7 +37,7 @@ trace=$(jq -r 'select(.job_id == 41 and .event == "job_started") | .trace_id' wo
 jq -r --arg id "$trace" 'select(.trace_id == $id) | [.timestamp, .attempt_id, .job_id, .role, .event, .reason_code] | @tsv' serve.jsonl worker.jsonl | sort
 ```
 
-查到的 `job_dispatched` 表示控制端已授权派发，`job_started` 表示 Worker 启动任务，`job_result` 表示结果已提交。看 `reason_code` 判断成功或失败。默认文本日志可以直接搜索 `trace_id=<值>`。这些字段用于日志检索，服务不会向 OpenTelemetry 导出 Span。
+查到的 `job_dispatched` 表示控制端已授权派发，`job_started` 表示 Worker 启动任务，`job_result` 表示结果已提交。看 `reason_code` 判断成功或失败。默认文本日志可以直接搜索 `trace_id=<值>`。[开启 OpenTelemetry](../architecture/components.md#一次派发的耗时在哪里查)后，用相同的 `trace_id` 查找两端的 Span，再按 `span_id` 定位具体操作。
 
 归档并等待工作区释放后，[重新开工](../../tests/test_flow_states.py)。用相同的 `trace_id` 查询，可以看到两轮不同的 `attempt_id`。每个[子 Flow](../../tests/test_flow_starts.py)有独立的追踪 ID。需要排查重连时，继续核对[补传记录](recovery.md)。
 

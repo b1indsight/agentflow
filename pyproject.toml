@@ -25,6 +25,8 @@ dependencies = [
     "pyyaml>=6",
     "ijson>=3.3,<4",
     "psutil>=6",
+    "opentelemetry-sdk>=1.36,<2",
+    "opentelemetry-exporter-otlp-proto-http>=1.36,<2",
 ]
 
 [project.scripts]
