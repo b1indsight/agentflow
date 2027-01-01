@@ -2240,7 +2240,7 @@ function Conversation({
           {state.busy ? "正在检查更新…" : "已到当前本地快照末尾 · 点击刷新"}
         </button>
       )}
-      {state.records.length > 0 && !state.error && (
+      {rows.length > 0 && !state.error && (
         <button
           type="button"
           className="btn jump-to-latest"
