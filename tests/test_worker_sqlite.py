@@ -314,7 +314,9 @@ async def test_claim_writes_only_the_selected_slot(tmp_path: Path) -> None:
     await prepare_workspace(pool, binding)
     with transaction(root) as db:
         assert {row[0] for row in db.execute("SELECT key FROM writes")} == {
-            "workspace/slot/" + target.workspace
+            "workspace/slot/" + target.workspace,
+            f"skill/link/{target.workspace}/agentflow-artifact",
+            f"skill/link/{target.workspace}/agentflow-style-guide",
         }
     assert pool.inventory()[-1] == sibling
 

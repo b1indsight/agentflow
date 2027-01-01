@@ -28,7 +28,7 @@ from app.worker.workspace.workspaces import (
 )
 from tests.test_vcs import _git, _git_fixture, _jj
 from tests.test_worker_github_environment import capability
-from tests.test_workspace_skills import pin_style_skill
+from tests.test_workspace_skills import BUILTIN_DIRS, BUILTINS, pin_style_skill
 from tests.worker_storage import kv_text, manifest_json, prepare_workspace
 
 
@@ -513,7 +513,7 @@ async def test_workspace_operations_recheck_ownership_after_handoff(tmp_path, ov
     name = _git("config", "user.name", cwd=successor.path)
     assert name == "current[bot]"
     reopened = await prepare_workspace(pool, target, skills=skills)
-    assert skills.directories(reopened) == (style,)
+    assert skills.directories(reopened) == (*BUILTIN_DIRS, style,)
     assert (sibling.path / "draft").read_text() == "sibling"
 
 
@@ -584,7 +584,7 @@ async def test_interrupted_skill_install_retries_only_skills(tmp_path, monkeypat
     interrupted = pool._owned(binding)
     repo = root / interrupted.relative_path
     assert interrupted.preparing and interrupted.revision
-    assert receipt.entries() == {"style": str(style)}
+    assert receipt.entries() == BUILTINS | {"style": str(style)}
     assert receipt.pinned() == sha
     links = repo / ".agents/skills"
     assert (links / "style").is_symlink() == (failure == "completion")
@@ -603,14 +603,14 @@ async def test_interrupted_skill_install_retries_only_skills(tmp_path, monkeypat
     workspace = await prepare_workspace(restarted, binding, skills=restored)
     assert workspace.baseline == interrupted.revision
     assert (repo / "README.md").read_text() == "preserve aligned checkout"
-    assert restored.directories(workspace) == (style,)
+    assert restored.directories(workspace) == (*BUILTIN_DIRS, style,)
     assert (links / "project").is_dir() and not (links / "project").is_symlink()
     assert receipt.pinned() == sha
 
     # A completed INITIAL must retain the old snapshot even when the source is disabled.
     restored.reset()
     reopened = await prepare_workspace(restarted, binding, skills=restored)
-    assert restored.directories(reopened) == (style,)
+    assert restored.directories(reopened) == (*BUILTIN_DIRS, style,)
     assert receipt.pinned() == sha
 
 

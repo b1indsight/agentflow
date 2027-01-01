@@ -41,6 +41,7 @@ from tests.github import RecordingGitHub, record_open_pull_request
 from tests.test_vcs import _git, _git_fixture
 from tests.test_worker_executor import RecordingAgent
 from tests.test_workspace_dispatch import wait_until
+from tests.test_workspace_skills import BUILTIN_DIRS
 from tests.worker_fixtures import (
     StubStandaloneAsk,
     call_mcp,
@@ -472,7 +473,7 @@ async def test_control_gateway_and_worker_client_complete_one_remote_job(store, 
         link = cwd / ".agents/skills/style"
         assert link.is_symlink() and link.resolve().is_relative_to(worker.workspaces.inference_path)
         assert (link / "SKILL.md").read_text() == original
-        assert context.skill_dirs == (link.resolve(),)
+        assert context.skill_dirs == (*BUILTIN_DIRS, link.resolve())
         async with httpx.AsyncClient(trust_env=False) as client:
             page = await call_mcp(client, context, "search_flows", q="issue:8")
         assert [row["id"] for row in page["items"]] == [flow.id] and sum(page["counts"].values()) == 1
@@ -781,6 +782,8 @@ async def test_first_new_assignment_without_a_source_ignores_previous_connection
         await wait_until(lambda: bool(agent.started))
         (_, workspace), = agent.started
         assert not (workspace / ".agents/skills/style").is_symlink()
+        for directory in BUILTIN_DIRS:
+            assert (workspace / ".agents/skills" / directory.name).resolve() == directory
         await wait_until(lambda: worker.executions[flow.id].state.load().acknowledged)
 
 
@@ -814,6 +817,7 @@ async def test_skill_selection_uses_utility_model_independently_of_coding_model(
         if context is None or context.github is None:
             assert context is not None and context.mcp_url is None and context.keep_session is False
             assert (cwd / ".agents/skills/style").is_symlink()
+            assert context.skill_dirs == (*BUILTIN_DIRS, (cwd / ".agents/skills/style").resolve())
             assert "<name>database</name>" in task and "<name>style</name>" not in task
             assert isinstance(output_schema, Path) and not output_schema.is_relative_to(cwd)
             schema = json.loads(output_schema.read_text(encoding="utf-8"))
@@ -827,9 +831,9 @@ async def test_skill_selection_uses_utility_model_independently_of_coding_model(
         calls.append(("coding", model, effort))
         assert (cwd / ".agents/skills/style").is_symlink()
         assert (cwd / ".agents/skills/database").is_symlink()
-        assert {(cwd / ".agents/skills/style").resolve(), (cwd / ".agents/skills/database").resolve()} == set(
-            context.skill_dirs
-        )
+        assert set(context.skill_dirs) == {
+            *BUILTIN_DIRS, (cwd / ".agents/skills/style").resolve(), (cwd / ".agents/skills/database").resolve(),
+        }
         return await start(task, cwd, output_schema=output_schema, context=context,
                            model=model, effort=effort, **kwargs)
 
