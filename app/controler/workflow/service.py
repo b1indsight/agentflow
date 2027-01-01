@@ -61,6 +61,7 @@ from app.persistence.stops import StopStore
 from app.persistence.webhooks import WebhookStore
 from app.persistence.workers import WorkerStore
 from app.plugins import emit_hook, get_plugin_manager
+from app.telemetry.tracing import execution_span
 
 type RetryFailureCode = Literal[
     "flow_not_found",
@@ -432,7 +433,10 @@ class ControlService:
 
     def retry(self, flow: Flow) -> bool:
         """Requeue eligible work, returning False when an active Flow needs no retry."""
-        with self.database.transaction() as tx:
+        with (
+            execution_span("retry", flow_id=flow.id, attempt_id=flow.current_attempt_id),
+            self.database.transaction() as tx,
+        ):
             attempts_tx = AttemptStore(tx)
             flows_tx = FlowStore(tx)
             jobs_tx = JobStore(tx)

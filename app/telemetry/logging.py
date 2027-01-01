@@ -11,12 +11,14 @@ from typing import TYPE_CHECKING, TextIO
 
 from loguru import logger
 
+from app.telemetry.tracing import log_ids
+
 if TYPE_CHECKING:
     from loguru import Message, Record
 
 EVENTS = {'job_failed', 'job_started', 'job_result', 'webhook_received', 'webhook_applied',
           'worker_connected', 'worker_disconnected', 'snapshot_failed', 'application_log',
-          'workspace_provision_failed'}
+          'workspace_provision_failed', 'trace_setup_failed', 'trace_export_failed', 'trace_queue_full'}
 REASONS = {'ok', 'execution_failed', 'database_unavailable', 'connection_lost', 'unspecified',
            'invalid_repository', 'workspace_conflict', 'filesystem_error', 'timeout', 'invalid_response'}
 
@@ -36,6 +38,7 @@ def configure_logging(role: str, output_format: str, output: TextIO | None = Non
             'reason_code': reason if isinstance(reason, str) and reason in REASONS else 'unspecified',
             'source': f"{record['name']}:{record['function']}:{record['line']}",
         }
+        row.update(log_ids())
         for key in ('flow_id', 'job_id', 'protocol_version'):
             if type(extra.get(key)) is int:
                 row[key] = extra[key]
@@ -87,6 +90,10 @@ def configure_logging(role: str, output_format: str, output: TextIO | None = Non
                 level = logger.level(record.levelname).name
             except ValueError:
                 pass  # Custom standard levels retain their numeric severity.
+            if record.name.startswith("opentelemetry.") and record.levelno >= logging.WARNING:
+                event = "trace_queue_full" if record.msg == "Queue full, dropping %s." else "trace_export_failed"
+                logger.patch(origin).bind(event=event).log(level, "")
+                return
             logger.patch(origin).opt(exception=record.exc_info).log(level, '')
 
     logging.basicConfig(handlers=[SanitizedHandler()], level=logging.INFO, force=True)

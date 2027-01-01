@@ -16,6 +16,12 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 协议 v66 在 Worker 主行记录跨仓库执行上限，旧库补列默认 10。控制端统计同一 Worker 所有仓库目录行非空的 `current_job_id`，包含已领取待准备、清单缺失但尚未安全释放的分配。默认推理目录和仅保留绑定的工作区不占名额。结果应用和停止回执沿用[原分配身份校验](../../app/persistence/stops.py)，无需维护额外计数器。
 
+## 执行上下文的保存范围
+
+协议 v74 要求两端协调升级，即使关闭遥测也要使用相同版本。[执行协议](../../app/contracts/protocol/execution.py)在 `ExecuteRequest`、`ExecuteResult`、`AcceptResultRequest` 每个载荷项上分别携带可选的 W3C `traceparent`。缺失或无效时仍按原来的分配凭据、调用编号和摘要校验。没有消息级上下文，也不接受 baggage。见[混合消息和终态身份测试](../../tests/test_protocol.py)。
+
+[ExecutionContext](../../app/worker/execution/executor.py) 只在内存保留本次分配的上下文。换连接时可继续用原执行 Span 关联回传，换作业时重置。SQLite 执行记录、终态摘要和回执编号都不含遥测字段，无需迁移。进程重启后从日志补传时缺少原父级，按[恢复流程](../feature-walkthroughs/recovery.md#如何区分重试和补传)核对原 Job。
+
 ## 会话读取
 
 [绑定表项](../../app/worker/state/sessions.py)使用 `kv` 的 `attempt/{attempt_id}/session` 键。首次写入后，同一 Attempt 只能重复登记相同的原生 ID。续聊、修订、历史查询和归档都从本机取回该值。已有 Codex 记录可直接按 Attempt 查询。备份时保留完整 Worker 根目录。

@@ -76,6 +76,7 @@ from app.persistence.jobs import JobStore
 from app.persistence.stops import StopIntent, StopStore
 from app.persistence.workers import WorkerStore
 from app.telemetry.metrics import Metrics
+from app.telemetry.tracing import current_traceparent, execution_span, remote_parent
 
 
 class ServerCallbacks:
@@ -332,12 +333,15 @@ class ServerCallbacks:
             if request is None:
                 self.session.wake()
                 continue
-            self.routes.expect_reply(
-                request, ExecuteResult, self.on_result,
-                on_rejected=partial(self._execution_rejected, head),
-            )
-            await self._send(request)
-            return True
+            with execution_span("dispatch", job=head.job, parent=remote_parent(None)) as span:
+                request.traceparent = current_traceparent()
+                self.routes.expect_reply(
+                    request, ExecuteResult, self.on_result,
+                    on_rejected=partial(self._execution_rejected, head),
+                )
+                sent = await self._send(request)
+                span.set_attribute("agentflow.sent", sent)
+                return True
         return False
 
     async def aclose(self) -> None:

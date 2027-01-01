@@ -112,7 +112,7 @@ async def raw_ask_worker(server):
         yield conn.outgoing, conn.incoming, ack.connection_epoch, serving
 
 
-async def test_pending_ask_result_honors_retry_after_and_resumes_coding(store, remote_flow, monkeypatch):
+async def test_pending_ask_result_honors_retry_after_and_resumes_coding(store, remote_flow, monkeypatch, spans):
     flow, server, _github, worker, _agent = remote_flow
     fetch_ref = repo_api.fetch_ref
     limited = AsyncMock(side_effect=GitHubError(
@@ -131,6 +131,13 @@ async def test_pending_ask_result_honors_retry_after_and_resumes_coding(store, r
     monkeypatch.setattr(repo_api, "fetch_ref", fetch_ref)
     await server.results.recover_pending_results()
     assert required(store.jobs.get_job(naming.id)).state is JobState.DONE
+    # An inbox sweep retries the stored result without a worker or a surviving parent.
+    history = [s for s in spans() if s.attributes.get("agentflow.job_id") == naming.id]
+    assert sum(s.name == "agentflow.execute" for s in history) == 1
+    recovered = [s for s in history if s.name == "agentflow.result.recover"][-1]
+    assert recovered.parent is None and recovered.attributes["agentflow.context_missing"]
+    applied, = [s for s in history if s.attributes.get("agentflow.result_state") == "done"]
+    assert applied.parent.span_id == recovered.context.span_id
     async with remote_connection(server, worker) as (working, serving):
         await wait_until(lambda: any(job.kind is JobKind.CODING and job.started_at is not None
                                      for job in store.jobs.list_jobs(flow.id)))

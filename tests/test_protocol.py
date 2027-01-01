@@ -230,6 +230,28 @@ def test_flow_lookup_and_merge_have_disjoint_wire_types() -> None:
         messages.parse_server_message(json.dumps(message([result("flow.merge_pr", result=info)])))
 
 
+def test_traceparent_is_item_local_and_never_part_of_terminal_identity():
+    parents = [f"00-{i:032x}-{i:016x}-01" for i in (1, 2)]
+    items = [{**execute(TASK), "message_id": f"{i:032x}", "traceparent": parent}
+             for i, parent in enumerate(parents, start=2)]
+    parsed = messages.parse_server_message(json.dumps(message(items)))
+    assert [item.traceparent for item in parsed.payload] == parents
+    assert parsed.payload[0].arguments == parsed.payload[1].arguments
+    with pytest.raises(ValidationError):
+        messages.parse_server_message(json.dumps(message(items, protocol_version=73)))
+    with pytest.raises(ValidationError):
+        messages.parse_server_message(json.dumps(message([{**items[0], "baggage": "secret"}])))
+
+    wire = result("worker.execute", **IDENTITY, error="failed")
+    original = execution.ExecuteResult.model_validate(wire)
+    for value in [*parents, "malformed", {"secret": "do not forward"}]:
+        received = execution.ExecuteResult.model_validate({**wire, "traceparent": value})
+        assert received.terminal() == original.terminal()
+        assert received.message_id == original.message_id
+        if value not in parents:
+            assert "traceparent" not in received.model_dump()
+
+
 def test_assignment_secret_remains_wire_only_and_flow_identity_is_checked() -> None:
     arguments: dict[str, JsonValue] = {
         **IDENTITY,

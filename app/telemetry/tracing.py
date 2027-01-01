@@ -1,0 +1,161 @@
+"""Process-owned OTLP tracing and per-operation W3C context propagation."""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from threading import Thread
+from typing import TYPE_CHECKING, Literal
+
+from loguru import logger
+from opentelemetry import trace
+from opentelemetry.context import Context
+from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.trace.sampling import ALWAYS_OFF, ParentBased, TraceIdRatioBased
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+
+if TYPE_CHECKING:
+    from app.domain.models import Job
+
+_propagator = TraceContextTextMapPropagator()
+_tracer: trace.Tracer | None = None
+
+
+def _provider(role: str) -> TracerProvider | None:
+    endpoint = os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+    if not endpoint or os.getenv("OTEL_SDK_DISABLED", "").lower() == "true":
+        return None
+    ratio = float(os.getenv("AGENTFLOW_OTEL_SAMPLE_RATIO", "1"))
+    if ratio == 0:
+        # Propagate an unsampled decision even to a worker sampling all new roots.
+        return TracerProvider(sampler=ALWAYS_OFF, resource=Resource({}), shutdown_on_exit=False)
+    if not 0 < ratio <= 1:
+        raise ValueError("Invalid sampling ratio")
+    # Resource.create also detects command lines, paths and arbitrary environment tags.
+    resource = {"service.name": f"agentflow-{role}"}
+    for pair in os.getenv("OTEL_RESOURCE_ATTRIBUTES", "").split(","):
+        key, _, value = pair.strip().partition("=")
+        if key in {"deployment.environment.name", "deployment.id"} and re.fullmatch(
+            r"[A-Za-z0-9_.-]{1,128}", value
+        ):
+            resource[key] = value
+    provider = TracerProvider(
+        resource=Resource(resource), sampler=ParentBased(TraceIdRatioBased(ratio)),
+        shutdown_on_exit=False,
+    )
+    provider.add_span_processor(BatchSpanProcessor(
+        OTLPSpanExporter(endpoint=endpoint, timeout=2),
+        max_queue_size=2048, max_export_batch_size=128, schedule_delay_millis=1000,
+    ))
+    return provider
+
+
+def _shutdown(provider: TracerProvider) -> None:
+    try:
+        provider.shutdown()
+    except Exception:  # noqa: BLE001 - isolate SDK and exporter failures
+        logger.bind(event="trace_export_failed").warning("")
+
+
+@contextmanager
+def tracing(role: Literal["serve", "worker"]) -> Iterator[None]:
+    """Own the process provider for the service lifetime, including a bounded drain."""
+    global _tracer
+    provider = None
+    try:
+        provider = _provider(role)
+        if provider is not None:
+            _tracer = provider.get_tracer("agentflow")
+    except Exception:  # noqa: BLE001 - isolate SDK and exporter failures
+        logger.bind(event="trace_setup_failed").warning("")
+    try:
+        yield
+    finally:
+        if provider is not None:
+            _tracer = None
+            # The SDK's shutdown may wait 30s even with a short HTTP timeout.
+            drain = Thread(target=_shutdown, args=(provider,), daemon=True)
+            try:
+                drain.start()
+                drain.join(timeout=2)
+            except RuntimeError:
+                logger.bind(event="trace_export_failed").warning("")
+            else:
+                if drain.is_alive():
+                    logger.bind(event="trace_export_failed", reason_code="timeout").warning("")
+
+
+def remote_parent(traceparent: str | None) -> Context:
+    """Start from an empty context for every transport item, even within a mixed batch."""
+    return _propagator.extract({"traceparent": traceparent} if traceparent else {}, context=Context())
+
+
+def current_traceparent() -> str | None:
+    """Propagate sampling decisions, excluding tracestate and baggage."""
+    if _tracer is None:
+        return None
+    carrier: dict[str, str] = {}
+    _propagator.inject(carrier)
+    return carrier.get("traceparent")
+
+
+def log_ids() -> dict[str, str]:
+    """Return IDs from the active sampled SDK span only, never from logging extras."""
+    context = trace.get_current_span().get_span_context()
+    if _tracer is None or not context.is_valid or not context.trace_flags.sampled:
+        return {}
+    return {"otel_trace_id": trace.format_trace_id(context.trace_id),
+            "span_id": trace.format_span_id(context.span_id)}
+
+
+@contextmanager
+def execution_span(
+    operation: str, *, job: Job | None = None, flow_id: int | None = None,
+    attempt_id: int | None = None, job_id: int | None = None, parent: Context | None = None,
+    replay: bool = False,
+) -> Iterator[trace.Span]:
+    """Use static operation names and verified IDs. Omit parent for a local child.
+
+    Pass Context() for a dispatch root or remote_parent(value) for a wire boundary.
+    Attach committed facts to the yielded span before leaving the scope.
+    """
+    if _tracer is None:
+        yield trace.INVALID_SPAN
+        return
+    attributes: dict[str, str | int | bool] = {"agentflow.operation": operation}
+    if job is not None:
+        flow_id, attempt_id, job_id = job.flow_id, job.attempt_id, job.id
+        attributes["agentflow.dispatch_attempt"] = job.attempt
+        if job.attempt > 1:
+            attributes["agentflow.retry"] = True
+    for key, value in (("flow_id", flow_id), ("attempt_id", attempt_id), ("job_id", job_id)):
+        if value is not None:
+            attributes[f"agentflow.{key}"] = value
+    if replay:
+        attributes["agentflow.replay"] = True
+    if (operation != "dispatch" and parent is not None
+            and not trace.get_current_span(parent).get_span_context().is_valid):
+        attributes["agentflow.context_missing"] = True
+    try:
+        span = _tracer.start_span(f"agentflow.{operation}", context=parent, attributes=attributes)
+    except Exception:  # noqa: BLE001 - isolate SDK and exporter failures
+        logger.bind(event="trace_setup_failed").warning("")
+        yield trace.INVALID_SPAN
+        return
+    # The SDK's automatic exception event and status include the exception text.
+    try:
+        with trace.use_span(span, record_exception=False, set_status_on_exception=False):
+            yield span
+    except BaseException:
+        span.set_status(trace.StatusCode.ERROR)
+        raise
+    finally:
+        try:
+            span.end()
+        except Exception:  # noqa: BLE001 - isolate SDK and exporter failures
+            logger.bind(event="trace_export_failed").warning("")

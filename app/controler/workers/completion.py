@@ -35,6 +35,7 @@ from app.persistence.assignments import AssignmentStore
 from app.persistence.jobs import JobStore
 from app.persistence.stops import StopIntent, StopStore
 from app.plugins import emit_hook
+from app.telemetry.tracing import execution_span, remote_parent
 
 
 @dataclass(frozen=True)
@@ -104,7 +105,10 @@ class WorkerCompletion:
         ) or item.message_id != terminal_id(terminal):
             raise ProtocolViolation("terminal has invalid execution/result identity")
         if item.requires_ack and self.registration.ready and not stopping:
-            self.recovery.synchronize(item.job_id, item.assignment_token, digest=terminal_digest(terminal))
+            self.recovery.synchronize(
+                item.job_id, item.assignment_token, digest=terminal_digest(terminal),
+                traceparent=item.traceparent,
+            )
         job = self.jobs.get_job(item.job_id)
         if (
             job is None
@@ -131,31 +135,36 @@ class WorkerCompletion:
         if job is None:
             return False
 
-        receipt = self.assignments.record_assignment_result(
-            job.id, self.worker_id, item.assignment_token, self.epoch, terminal,
-        )
-        if receipt in {"conflict", "rejected"}:
+        with execution_span(
+            "result.receive", job=job, parent=remote_parent(item.traceparent),
+            replay=job.result_received_at is not None,
+        ) as span:
+            receipt = self.assignments.record_assignment_result(
+                job.id, self.worker_id, item.assignment_token, self.epoch, terminal,
+            )
+            span.set_attribute("agentflow.receipt", receipt)
+            if receipt in {"conflict", "rejected"}:
+                if not item.requires_ack:
+                    return False  # A stale reply cannot release the default slot.
+                raise ProtocolViolation("result conflicts with persisted assignment facts")
+            if item.requires_ack:
+                self.recovery.update(RecoveryUpdate(self.epoch, job.id, item.assignment_token, "result_received"))
+                if (receipt != "applied" and job.kind is JobKind.CODING
+                        and item.agent_usage and job.result_digest is None):
+                    assert job.attempt_id is not None
+                    emit_hook(self.plugins, "on_agent_usage",
+                              worker_id=self.worker_id, attempt_id=job.attempt_id, usage=item.agent_usage)
+            if receipt != "applied":
+                try:
+                    await self.results.apply(job.id)
+                except ResultPending:
+                    if item.requires_ack:
+                        raise
+                    # Recovery retries application of the persisted result.
             if not item.requires_ack:
-                return False  # A stale reply cannot release the default slot.
-            raise ProtocolViolation("result conflicts with persisted assignment facts")
-        if item.requires_ack:
-            self.recovery.update(RecoveryUpdate(self.epoch, job.id, item.assignment_token, "result_received"))
-            if (receipt != "applied" and job.kind is JobKind.CODING
-                    and item.agent_usage and job.result_digest is None):
-                assert job.attempt_id is not None
-                emit_hook(self.plugins, "on_agent_usage",
-                          worker_id=self.worker_id, attempt_id=job.attempt_id, usage=item.agent_usage)
-        if receipt != "applied":
-            try:
-                await self.results.apply(job.id)
-            except ResultPending:
-                if item.requires_ack:
-                    raise
-                # Recovery retries application of the persisted result.
-        if not item.requires_ack:
-            assert owner is not None
-            self.release_execution(owner)
-        return True
+                assert owner is not None
+                self.release_execution(owner)
+            return True
 
     def _validate_result_call(self, call: AcceptResultRequest) -> Job:
         args = call.arguments
@@ -168,32 +177,33 @@ class WorkerCompletion:
     async def prepare_result(self, item: AcceptResultRequest) -> PreparedResult | None:
         """Only a committed terminal can be acknowledged, including durable replays."""
         job = self._validate_result_call(item)
-        token = item.arguments.assignment_token
-        if stop_for(self.dispatch, job.id) is not None:
-            self.validate_active(job.id, token)
-            return None
-        if job.result_applied_at is None and self.registration.ready:
-            self.recovery.synchronize(job.id, token, digest=job.result_digest)
-        entry = self.dispatch.get(job.id, token)
-        if job.result_applied_at is None:
-            if not self.matches_current(job.id, token):
-                raise ProtocolViolation("unapplied result is not the current assignment")
-            await self.results.apply(job.id)
-            if (self.dispatch.get(job.id, token) is not entry or not self.matches_current(job.id, token)
-                    or stop_for(self.dispatch, job.id) is not None):
+        with execution_span("result.accept", job=job, parent=remote_parent(item.traceparent)):
+            token = item.arguments.assignment_token
+            if stop_for(self.dispatch, job.id) is not None:
+                self.validate_active(job.id, token)
                 return None
-            job = self._validate_result_call(item)
-        if job.result_applied_at is None or job.state not in {JobState.DONE, JobState.FAILED}:
-            raise ProtocolViolation("result application has not committed")
-        reply = AcceptResultResponse(
-            **result_header(item.message_id),
-            method="server.accept_result",
-            result=ResultAcceptance(
-                job_id=job.id, assignment_token=token,
-                state="done" if job.state is JobState.DONE else "failed",
-            ),
-        )
-        return PreparedResult(reply, entry)
+            if job.result_applied_at is None and self.registration.ready:
+                self.recovery.synchronize(job.id, token, digest=job.result_digest, traceparent=item.traceparent)
+            entry = self.dispatch.get(job.id, token)
+            if job.result_applied_at is None:
+                if not self.matches_current(job.id, token):
+                    raise ProtocolViolation("unapplied result is not the current assignment")
+                await self.results.apply(job.id)
+                if (self.dispatch.get(job.id, token) is not entry or not self.matches_current(job.id, token)
+                        or stop_for(self.dispatch, job.id) is not None):
+                    return None
+                job = self._validate_result_call(item)
+            if job.result_applied_at is None or job.state not in {JobState.DONE, JobState.FAILED}:
+                raise ProtocolViolation("result application has not committed")
+            reply = AcceptResultResponse(
+                **result_header(item.message_id),
+                method="server.accept_result",
+                result=ResultAcceptance(
+                    job_id=job.id, assignment_token=token,
+                    state="done" if job.state is JobState.DONE else "failed",
+                ),
+            )
+            return PreparedResult(reply, entry)
 
     def receive_stop(self, item: StopResult) -> tuple[str, ...]:
         """MissingExecution has no journal and therefore needs no second exchange."""
