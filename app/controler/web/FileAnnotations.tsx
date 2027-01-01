@@ -279,8 +279,8 @@ export function FileAnnotations({
             {selection && !draft && (
               <Button
                 className="btn note-add"
-                aria-label="批注"
-                title="添加批注"
+                aria-label="为选区写批注"
+                title="为选区写批注"
                 style={{ top: selection.top }}
                 disabled={disabled}
                 onMouseDown={(e) => e.preventDefault()}
@@ -348,12 +348,12 @@ export function FileAnnotations({
                     <Button
                       type="submit"
                       className="btn note-submit"
-                      aria-label="添加批注"
-                      title="Ctrl / ⌘ + Enter 添加批注"
+                      aria-label="暂存批注"
+                      title="Ctrl / ⌘ + Enter 暂存批注，稍后在「批注」页签统一提交"
                       disabled={disabled || !comment.trim()}
                     >
                       <Plus aria-hidden="true" />
-                      添加批注 <kbd>⌘↵</kbd>
+                      暂存批注 <kbd>⌘↵</kbd>
                     </Button>
                   </FlowTaskInput>
                 </div>

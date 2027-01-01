@@ -9410,14 +9410,14 @@ for (const width of [1440, 390]) {
     await expect(last).toBeVisible();
     await last.scrollIntoViewIfNeeded();
     await selectForNote(last);
-    await ui.exactButton("批注").click();
+    await ui.exactButton("为选区写批注").click();
     await page.getByLabel("批注内容", { exact: true }).fill("请解释这一行");
     const inline = ui.form("添加行内批注");
     expect((await inline.boundingBox())!.x).toBeGreaterThanOrEqual(
       (await last.boundingBox())!.x,
     );
     await stillShot(page, `annotations-source-${width}`);
-    await ui.exactButton("添加批注").click();
+    await ui.exactButton("暂存批注").click();
     await ui.exactButton("关闭 notes.txt").click();
     await page.getByRole("tab", { name: /^批注/ }).click();
     await ui.exactButton("定位原文：L201").click();
@@ -9475,7 +9475,7 @@ for (const width of [1440, 390]) {
     ) {
       const before = (await next.boundingBox())!.y;
       await selectForNote(source);
-      const plus = ui.exactButton("批注");
+      const plus = ui.exactButton("为选区写批注");
       await expect(plus).toBeVisible();
       const line = (await source.boundingBox())!;
       const gutter = (await plus.boundingBox())!;
@@ -9501,7 +9501,12 @@ for (const width of [1440, 390]) {
       await expect(cancel).toHaveAttribute("title", "取消批注");
       await expect(cancel).toHaveText("");
       await expect(cancel.locator("svg")).toBeVisible();
-      const submit = inline.getByRole("button", { name: "添加批注" });
+      const submit = inline.getByRole("button", { name: "暂存批注" });
+      await expect(submit).toContainText("暂存批注");
+      await expect(submit).toHaveAttribute("title", /在「批注」页签统一提交/);
+      await expect(submit.locator("kbd")).toBeVisible({
+        visible: width === 1440,
+      });
       await expect(submit).toBeDisabled();
       await expect(
         inline.getByRole("button", { name: "添加图片" }),
@@ -9550,8 +9555,9 @@ for (const width of [1440, 390]) {
         await plus.click();
         await input.fill(text);
         await input.press("Control+Enter");
-      } else await ui.exactButton("添加批注").click();
+      } else await ui.exactButton("暂存批注").click();
       await expect.poll(async () => (await next.boundingBox())!.y).toBe(before);
+      expect(bodies).toHaveLength(0);
       await expect(ui.exactButton("查看批注：" + text)).toBeVisible();
       await expect
         .poll(() => page.evaluate(() => CSS.highlights.get("file-note")?.size))

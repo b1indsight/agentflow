@@ -2940,6 +2940,9 @@ audio[controls] {
   }
 }
 @media (max-width: 760px) {
+  .note-inline .note-submit kbd {
+    display: none;
+  }
   .create-flow-dialog .composer-agent {
     flex-shrink: 1;
     min-width: 0;
