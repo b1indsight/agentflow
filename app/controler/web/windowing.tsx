@@ -200,6 +200,8 @@ const RowContent = memo(function RowContent({
 });
 
 interface WindowProps {
+  /** Keep a requested source line mounted while navigating to a file annotation. */
+  pinIndex?: number;
   count: number;
   itemKey: (index: number) => RowKey;
   children: (index: number) => ReactNode;
@@ -217,6 +219,7 @@ interface WindowProps {
 
 /** Mounted rows share normal flow; only omitted intervals use estimated heights. */
 export function WindowList({
+  pinIndex,
   count,
   itemKey,
   children,
@@ -329,6 +332,7 @@ export function WindowList({
     onChange: settleLayout,
     rangeExtractor: (range) => {
       const selected = new Set<number>();
+      if (pinIndex !== undefined && pinIndex < count) selected.add(pinIndex);
       for (const key of [focusedKey, pendingKey, anchorKey]) {
         const index = key === null ? undefined : keyIndexes.get(key);
         if (index !== undefined) selected.add(index);

@@ -25,7 +25,7 @@ const composerCopy = {
   },
 };
 
-const draftLimit = 16000;
+export const draftLimit = 16000;
 
 export type AgentTaskDraft = {
   appendQuote: (quote: string) => string | undefined;
