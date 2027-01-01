@@ -18,6 +18,7 @@ from app.persistence.jobs import JobStore
 from app.persistence.stops import StopIntent, StopStore
 from app.persistence.workers import WorkerStore
 from app.telemetry.metrics import Metrics
+from app.telemetry.tracing import execution_span, remote_parent
 
 _TERMINAL = (JobState.DONE, JobState.FAILED)
 
@@ -344,7 +345,9 @@ class WorkerRecovery:
             raise ProtocolViolation("result acceptance has invalid assignment/result identity")
         return job, inbox.terminal
 
-    def synchronize(self, job_id: int, token: str, *, digest: str | None = None) -> None:
+    def synchronize(
+        self, job_id: int, token: str, *, digest: str | None = None, traceparent: str | None = None,
+    ) -> None:
         """Bind a reported execution on its first live message, never on inventory alone."""
         entry = self._entries.get((job_id, token))
         if entry is None or entry.result.settled or entry.request_id or entry.report is None:
@@ -367,20 +370,24 @@ class WorkerRecovery:
             raise ProtocolViolation("result conflicts with persisted digest")
         if job is None or action not in (RecoveryAction.RESUME, RecoveryAction.REPLAY, RecoveryAction.REPLAY_APPLIED):
             raise ProtocolViolation("assignment cannot be synchronized")
-        if action is RecoveryAction.REPLAY_APPLIED:
-            self.verify_stored_result(job.id, token)
-            if self.metrics is not None:
-                self.metrics.replays.inc()
-            logger.bind(event="job_result", reason_code="ok", job_id=job.id, flow_id=job.flow_id,
-                        worker_id=self.worker_id, epoch=self.epoch).info("")
+        with execution_span(
+            "recovery", job=job, parent=remote_parent(traceparent), replay=digest is not None,
+        ) as span:
+            span.set_attribute("agentflow.recovery_action", action.name.lower())
+            if action is RecoveryAction.REPLAY_APPLIED:
+                self.verify_stored_result(job.id, token)
+                if self.metrics is not None:
+                    self.metrics.replays.inc()
+                logger.bind(event="job_result", reason_code="ok", job_id=job.id, flow_id=job.flow_id,
+                            worker_id=self.worker_id, epoch=self.epoch).info("")
+                self.dispatch.ensure(job.required_flow_id, job_id, token).bind(job)
+                return
+            if not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch):
+                raise ProtocolViolation("assignment can no longer be resumed")
             self.dispatch.ensure(job.required_flow_id, job_id, token).bind(job)
-            return
-        if not self.assignments.resume_assignment(job_id, self.worker_id, token, self.epoch):
-            raise ProtocolViolation("assignment can no longer be resumed")
-        self.dispatch.ensure(job.required_flow_id, job_id, token).bind(job)
-        if digest is None:
-            self.transport.expect_result(job_id, token)
-            self._record(replace(entry, result=RecoveryResult.RESUMED, reason=None))
+            if digest is None:
+                self.transport.expect_result(job_id, token)
+                self._record(replace(entry, result=RecoveryResult.RESUMED, reason=None))
 
     def update(self, report: RecoveryUpdate) -> RecoveryBatch:
         """Consume only validated events for a pending assignment of this connection."""

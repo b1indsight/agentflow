@@ -285,6 +285,14 @@ def test_agent_credentials_are_backend_specific(backend, allowed):
     # One worker can launch several CLIs with different logins from the same parent environment.
     source = dict.fromkeys(("OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "Amp_Api_Key",
                             "GEMINI_API_KEY", "GOOGLE_API_KEY", "CUSTOM_MCP_TOKEN"), "test")
+    # The worker exports spans, but its collector credentials must never reach a coding CLI.
+    headers = {
+        "OTEL_EXPORTER_OTLP_HEADERS": "x-marker=public-general",
+        "OTEL_EXPORTER_OTLP_TRACES_HEADERS": "x-marker=public-traces",
+    }
+    source.update(headers)
+    validate_worker_environment(WorkerSettings(serve_ws_url=None), headers)
     environment = agent_environment(source, backend=backend)
     assert environment.keys() == allowed | {"CUSTOM_MCP_TOKEN"}
     assert credential_values(environment) == ("test",)
+    assert set(headers.values()) <= set(credential_values(source))

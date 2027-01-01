@@ -30,17 +30,21 @@ from app.persistence.github_sync import PR_SOURCE
 from app.persistence.metrics import read_snapshot
 from app.telemetry.logging import configure_logging
 from app.telemetry.metrics import Metrics
+from app.telemetry.tracing import current_traceparent, execution_span, remote_parent, tracing
 from tests.flow_fixtures import enqueue_job, sql_exec
 from tests.sync_fixtures import due_checks
 from tests.workspace_fixtures import register_worker
 
 
-async def test_logs_isolate_concurrent_context_and_never_render_exception_payload():
+async def test_logs_isolate_concurrent_context_and_never_render_exception_payload(spans):
     output = io.StringIO()
     configure_logging('serve', 'json', output)
 
     async def task(flow_id):
-        with logger.contextualize(flow_id=flow_id, assignment_token='secret-token'):
+        with (
+            execution_span("execute", flow_id=flow_id),
+            logger.contextualize(flow_id=flow_id, assignment_token="secret-token", span_id="forged"),
+        ):
             await asyncio.sleep(0)
             try:
                 raise ValueError('postgres://private:password@db/payload')
@@ -53,6 +57,10 @@ async def test_logs_isolate_concurrent_context_and_never_render_exception_payloa
         assert {row['flow_id'] for row in rows} == {1, 2}
         assert all(row['exception_type'] == 'ValueError' for row in rows)
         assert all(row['event'] == 'job_failed' for row in rows)
+        for row in rows:
+            span, = [s for s in spans() if s.attributes["agentflow.flow_id"] == row["flow_id"]]
+            assert row["otel_trace_id"] == f"{span.context.trace_id:032x}"
+            assert row["span_id"] == f"{span.context.span_id:016x}"
         for secret in ('secret-token', 'password', 'raw prompt', 'postgres://', 'payload'):
             assert secret not in output.getvalue()
     finally:
@@ -293,3 +301,83 @@ def test_reconcile_metrics_match_scheduler_eligibility(store, service, postgresq
     assert next(s.value for s in metrics.samples if s.family == 'reconcile_due') == len(due)
     age = next(s.value for s in metrics.samples if s.family == 'oldest_age_seconds' and s.labels == ['reconcile'])
     assert 60 <= age < 120
+
+
+@pytest.mark.parametrize("header_key", ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"])
+def test_otlp_batches_sampled_spans_and_strips_payloads(monkeypatch, isolated_otel_environment, header_key):
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+    from requests import Response
+
+    requests = []
+
+    def collect(session, **kwargs):
+        requests.append(kwargs)
+        response = Response()
+        response.status_code = 200
+        return response
+
+    monkeypatch.setattr("requests.Session.request", collect)
+    monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.id=west,custom=secret")
+    monkeypatch.setenv(header_key, "x-marker=public-worker")
+    with tracing("serve"), execution_span("dispatch"):
+        assert current_traceparent() is None
+
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector/v1/traces")
+    monkeypatch.setenv("AGENTFLOW_OTEL_SAMPLE_RATIO", "0")
+    with tracing("serve"), execution_span("dispatch"):
+        unsampled = current_traceparent()
+        assert unsampled and int(unsampled[-2:], 16) & 1 == 0
+    monkeypatch.setenv("AGENTFLOW_OTEL_SAMPLE_RATIO", "1")
+    with tracing("worker"):
+        with execution_span("execute", parent=remote_parent(unsampled)) as ignored:
+            assert not ignored.is_recording()
+        with (
+            pytest.raises(ValueError, match="secret"),
+            execution_span("execute", job_id=4),
+            execution_span("nested"),
+        ):
+            raise ValueError("secret")
+
+    batch, = requests
+    assert batch["timeout"] <= 2 and batch["url"] == "http://collector/v1/traces"
+    assert batch["headers"]["x-marker"] == "public-worker"
+    assert b"secret" not in batch["data"] and b"public-worker" not in batch["data"]
+    resource, = ExportTraceServiceRequest.FromString(batch["data"]).resource_spans
+    attrs = {item.key: item.value.string_value for item in resource.resource.attributes}
+    assert attrs["deployment.id"] == "west" and attrs["service.name"] == "agentflow-worker"
+    scope, = resource.scope_spans
+    assert len(scope.spans) == 2
+    assert all(s.status.code == 2 and not s.events and not s.status.message for s in scope.spans)
+
+
+def test_stalled_export_drops_spans_without_blocking_jobs(monkeypatch, isolated_otel_environment):
+    from app.telemetry.tracing import OTLPSpanExporter
+
+    stalled, release = threading.Event(), threading.Event()
+
+    def export(exporter, spans):
+        stalled.set()
+        release.wait(5)
+        raise TimeoutError("private endpoint")
+
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "http://collector/v1/traces")
+    monkeypatch.setattr(OTLPSpanExporter, "export", export)
+    output = io.StringIO()
+    configure_logging("serve", "json", output)
+    try:
+        with tracing("serve"):
+            try:
+                for _ in range(128):
+                    with execution_span("dispatch"):
+                        pass
+                assert stalled.wait(2)
+                for _ in range(2049):
+                    with execution_span("dispatch"):
+                        pass
+                assert "trace_queue_full" in output.getvalue()
+            finally:
+                release.set()
+        assert "trace_export_failed" in output.getvalue()
+        assert "private endpoint" not in output.getvalue()
+    finally:
+        logger.remove()

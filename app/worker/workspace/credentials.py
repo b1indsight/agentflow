@@ -31,18 +31,21 @@ _CREDENTIAL_OWNER: dict[str, CodingBackend] = {
     "GEMINI_API_KEY": "agy",
     "GOOGLE_API_KEY": "agy",
 }
+_OTLP_HEADER_KEYS = {"OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"}
 
 
 def credential_values(environment: Mapping[str, str]) -> tuple[str, ...]:
     """Known CLI and worker secrets, longest first so a shared prefix cannot mask a longer key."""
-    keys = {*_CREDENTIAL_OWNER, "AGENTFLOW_WORKER_TOKEN", "AGENTFLOW_PUSH_TOKEN", "AGENTFLOW_MCP_TOKEN",
-            "GH_TOKEN", "GITHUB_TOKEN"}
+    keys = {*_CREDENTIAL_OWNER, *_OTLP_HEADER_KEYS, "AGENTFLOW_WORKER_TOKEN", "AGENTFLOW_PUSH_TOKEN",
+            "AGENTFLOW_MCP_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"}
     values = {value for key, value in environment.items() if value and key.upper() in keys}
     return tuple(sorted(values, key=len, reverse=True))
 
 
 def environment_scope(key: str) -> Literal["control", "worker", "agent"]:
     """Classify each original name independently using the settings parser's case rules."""
+    if key.upper() in _OTLP_HEADER_KEYS:
+        return "worker"
     name = key.lower()
     if name in {
         "agentflow_database_url",
