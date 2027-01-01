@@ -9,13 +9,22 @@ from pydantic import BaseModel, Field
 class Step(BaseModel, extra="forbid"):
     title: str = Field(pattern=r"\S")
     status: Literal["pending", "in_progress", "done", "skipped", "failed"]
+    children: list["Step"] = Field(default_factory=list)
 
 
 class UpdateSteps(BaseModel, extra="forbid"):
     steps: list[Step]
 
     def result(self, *, changed: bool) -> "StepUpdateResult":
-        return StepUpdateResult(changed=changed, done=sum(s.status == "done" for s in self.steps), total=len(self.steps))
+        # Each parent and substep has its own status and counts once.
+        remaining = self.steps.copy()
+        done = total = 0
+        while remaining:
+            step = remaining.pop()
+            total += 1
+            done += step.status == "done"
+            remaining.extend(step.children)
+        return StepUpdateResult(changed=changed, done=done, total=total)
 
 
 class StepUpdateResult(BaseModel, extra="forbid", strict=True):

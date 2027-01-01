@@ -865,6 +865,53 @@ test("CI checks show workflow, job and status beside the app without hiding summ
   }
 });
 
+test("nested checklist validation covers each descendant and preserves display order", async () => {
+  const metadata = { ...ownership, call_id: "nested" };
+  const leaf = { title: "Reject empty input", status: "done" };
+  const parent = { title: "Validate input", status: "in_progress" };
+  const sibling = { title: "Run tests", status: "pending" };
+  async function read(children: unknown, total = 4, done = 1) {
+    const steps = [{ ...parent, children }, sibling];
+    const state = stateFor([
+      record("call", {
+        title: "update_steps",
+        body: JSON.stringify({ steps }),
+        metadata,
+      }),
+      record("result", {
+        kind: "tool_result",
+        author: "tool",
+        body: JSON.stringify({ changed: true, total, done }),
+        metadata,
+      }),
+    ]);
+    return latestChecklist(
+      42,
+      1,
+      state.records,
+      state.items,
+      undefined,
+      new AbortController().signal,
+    );
+  }
+  const middle = { title: "Check missing fields", status: "in_progress" };
+  const children = [{ ...middle, children: [leaf] }];
+  assert.deepEqual((await read(children))?.steps, [
+    parent,
+    { ...middle, depth: 1 },
+    { ...leaf, depth: 2 },
+    sibling,
+  ]);
+  assert.equal(await read(children, 2, 0), undefined);
+  assert.equal(await read(children, 4, 0), undefined);
+  assert.equal(await read(null, 2, 0), undefined);
+  for (const extra of [{ status: "unknown" }, { title: " " }, { depth: 3 }])
+    assert.equal(
+      await read([{ ...middle, children: [{ ...leaf, ...extra }] }]),
+      undefined,
+    );
+});
+
 test("a confirmed checklist survives later turns and page eviction in the same attempt", async () => {
   const metadata = { ...ownership, call_id: "one" };
   const steps = [{ title: "check", status: "in_progress" }];

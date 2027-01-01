@@ -84,14 +84,24 @@ if case == "transient_startup_rpc" and attempt == 1:
 send(id=1, result={})
 read("initialized")
 
+def check_instructions(text):
+    for requirement in (
+        "action verb and a specific target or outcome", "optional children array",
+        "explicit verification steps", "expected result", "update the checklist before doing that work",
+        "in_progress before starting", "as soon as each step finishes", "Before calling open_pr or ending the turn",
+    ):
+        assert requirement in text, requirement
+
 thread = read("thread/resume" if case in ("resume", "missing") or case.startswith("steps_") else "thread/start")
 if case == "steps":
     assert init["capabilities"]["experimentalApi"]
     tool, = thread["dynamicTools"]
     assert tool["type"] == "function" and tool["name"] == "update_steps"
     assert tool["inputSchema"]["required"] == ["steps"]
-    assert "as soon as each step finishes" in tool["description"]
-    assert "Before calling open_pr or ending the turn" in tool["description"]
+    step_schema = tool["inputSchema"]["$defs"]["Step"]
+    assert "children" not in step_schema["required"]
+    assert step_schema["properties"]["children"]["items"] == {"$ref": "#/$defs/Step"}
+    check_instructions(tool["description"])
 else:
     assert "dynamicTools" not in thread
 assert thread["cwd"] == os.getcwd()
@@ -167,18 +177,26 @@ if case.startswith("steps") or case == "resume":
         else:
             assert "Review the checklist against the current request" in prompt
             assert "next relevant unfinished step" in prompt
-            assert "as soon as each step finishes" in prompt
-            assert "Before calling open_pr or ending the turn" in prompt
+            check_instructions(prompt)
         if case in ("steps_correct", "steps_resume"):
             assert snapshot == {"steps":steps}
             assert update(steps, 45) == {"changed":False, "done":1, "total":3}
         if case in ("steps_resume", "steps_clear"):
             steps[1]["status"], steps[2]["status"] = "done", "in_progress"
+            steps[2]["children"] = [
+                {"title":"Check valid input", "status":"done"},
+                {"title":"Test invalid input", "status":"in_progress", "children":[
+                    {"title":"Confirm empty input is rejected", "status":"pending"},
+                ]},
+            ]
             if case == "steps_resume":
-                assert update(steps, 46) == {"changed":True, "done":2, "total":3}
-                update([{"title":"private", "status":"invalid"}], 47, False)
+                assert update(steps, 46) == {"changed":True, "done":3, "total":6}
+                update([dict(steps[1], children=[{"title":"private", "status":"invalid"}])], 47, False)
             else:
                 assert snapshot == {"steps":steps}
+                assert update(steps, 51) == {"changed":False, "done":3, "total":6}
+                steps[2]["children"][1]["children"][0]["status"] = "done"
+                assert update(steps, 52) == {"changed":True, "done":4, "total":6}
                 assert update([], 48) == {"changed":True, "done":0, "total":0}
         if case == "steps_empty":
             assert snapshot == {"steps":[]}
