@@ -14,7 +14,6 @@ app = typer.Typer(help="控制端一致性快照与离线对照")
 def take(output: Annotated[Path, typer.Option("--output")]) -> None:
     """Capture all persisted controller state covered by the snapshot format."""
     from psycopg import Error
-    from psycopg.conninfo import make_conninfo
 
     from app.controler.config import ServerSettings
     from app.persistence.database import Database
@@ -22,9 +21,7 @@ def take(output: Annotated[Path, typer.Option("--output")]) -> None:
 
     try:
         settings = ServerSettings()  # type: ignore[call-arg]
-        # Parse before starting the pool, whose retry logs can include malformed credentials.
-        conninfo = make_conninfo(settings.database_url)
-        with closing(Database(conninfo)) as database:
+        with closing(Database(settings.database_url)) as database:
             take_snapshot(database, output)
     except TimeoutError:
         typer.echo("Snapshot timed out.", err=True)

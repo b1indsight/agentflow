@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from threading import Barrier
+from unittest.mock import patch
 from uuid import uuid4
 
 import psycopg
@@ -27,6 +28,36 @@ from app.persistence.store import Store
 from tests.database_fixtures import reset_schema, reset_sql, temporary_schema
 from tests.flow_fixtures import apply_flow_event, commit_result, enqueue_job, sql_exec, sql_one
 from tests.workspace_fixtures import register_worker, report_settled
+
+
+@pytest.mark.parametrize("url", [
+    "postgresql://reader:public-test-marker%xx@localhost/test",
+    "postgresql://reader:public@public-test-marker@localhost/test",
+    "postgres://reader:public@public-test-marker@localhost/test",
+    "host=localhost password='public-test-marker",
+])
+def test_database_rejects_unsafe_conninfo_before_startup(url, caplog):
+    # libpq can quote malformed values or misread a password suffix as a hostname.
+    with (
+        patch("app.persistence.database.ControllerListener") as listener,
+        patch("app.persistence.database.ConnectionPool", side_effect=AssertionError("pool started")),
+        pytest.raises(ValueError, match="invalid database connection string") as error,
+    ):
+        Database(url)
+    listener.assert_not_called()
+    assert error.value.__cause__ is None and error.value.__context__ is None
+    assert "public-test-marker" not in str(error.value) + caplog.text
+
+
+@pytest.mark.parametrize("conninfo", [
+    "postgresql://reader:public%40test@localhost/db@name?application_name=a@b",
+    "postgres://reader:public%40test@localhost?application_name=a@b",
+    "host=localhost user=reader password='public@test@example'",
+])
+def test_database_preserves_valid_conninfo(conninfo):
+    with patch("app.persistence.database.ConnectionPool") as pool, closing(Database(conninfo)) as db:
+        assert db.database_url == db.listener.database_url == conninfo
+        assert pool.call_args.kwargs["conninfo"] == conninfo
 
 
 @pytest.mark.isolated_schema

@@ -4,6 +4,7 @@ import json
 from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
@@ -24,14 +25,18 @@ def rows(file: Path, name: str) -> list[dict]:
     return [row["data"] for row in map(json.loads, file.read_bytes().splitlines()) if row["type"] == name]
 
 
-def test_malformed_database_url_is_rejected_without_logging_credentials(tmp_path, monkeypatch, caplog):
-    # An invalid percent escape makes libpq include the password in its parse error.
-    marker = "public-test-marker"
-    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", f"postgresql://reader:{marker}%xx@localhost/test")
+@pytest.mark.parametrize("url", [
+    "postgresql://reader:public-test-marker%xx@localhost/test",
+    "postgresql://reader:public@public-test-marker@localhost/test",
+])
+def test_malformed_database_url_is_rejected_without_logging_credentials(url, tmp_path, monkeypatch, caplog):
+    # Pool retries could log a malformed password before the CLI handles the error.
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", url)
     output = tmp_path / "snapshot"
-    result = CliRunner().invoke(app, ["snapshot", "take", "--output", str(output)])
+    with patch("app.persistence.database.ConnectionPool", side_effect=AssertionError("pool started")):
+        result = CliRunner().invoke(app, ["snapshot", "take", "--output", str(output)], catch_exceptions=False)
     assert result.exit_code == 1 and "Snapshot failed" in result.stderr
-    assert marker not in result.output + caplog.text
+    assert "public-test-marker" not in result.stdout + result.stderr + caplog.text
     assert not output.exists()
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import copy
@@ -13,6 +14,7 @@ import psycopg
 from loguru import logger
 from psycopg import Connection, sql
 from psycopg.abc import QueryNoTemplate as Query
+from psycopg.conninfo import conninfo_to_dict
 from psycopg.rows import RowFactory, class_row, dict_row
 from psycopg_pool import ConnectionPool
 
@@ -280,6 +282,20 @@ class _WorkflowOwnershipChanged(Exception):
     """Retry discovery after rolling back just the locks taken by lock_workflow."""
 
 
+def _valid_conninfo(database_url: str) -> bool:
+    # libpq can treat a password suffix after a raw @ as a hostname in retry logs.
+    # Only count separators in the URI authority, before percent decoding.
+    authority = re.match(r"postgres(?:ql)?://([^/?]*)", database_url)
+    if authority and authority.group(1).count("@") > 1:
+        return False
+    try:
+        conninfo_to_dict(database_url)
+    except (psycopg.Error, ValueError):
+        # Raise in the caller so even __context__ cannot retain libpq's input.
+        return False
+    return True
+
+
 class Database:
     """Own database resources independently of the services and repositories using them.
 
@@ -295,6 +311,8 @@ class Database:
         lease_duration: timedelta = timedelta(seconds=60),
         recovery_grace: timedelta = timedelta(seconds=300),
     ) -> None:
+        if not _valid_conninfo(database_url):
+            raise ValueError("invalid database connection string") from None
         self.database_url = database_url
         self.listener = ControllerListener(database_url)
         self._clock = clock
