@@ -26,7 +26,7 @@
 
 - 同一 Flow 的控制端和 Worker 执行日志共用 `trace_id`，归档重开和断线重连后仍可按原 ID 检索。用 `attempt_id` 区分轮次，用 `job_id` 定位步骤。旧版部署请先核对 [v74 的数据迁移要求](docs/operations/upgrade.md#从-v73-迁移至-v74)。
 
-- Codex 编码任务可调用本地 `update_steps` 更新清单，同一 Attempt 续跑时自动带入最新进度。控制台读取会话历史时，在输入框上方显示可折叠的步骤和完成数。
+- Codex 编码任务可调用本地 `update_steps` 更新清单，支持嵌套子任务和明确的验证步骤。同一 Attempt 续跑时自动带入最新进度。控制台在输入框上方分层显示[任务清单和完成数](docs/feature-walkthroughs/conversation.md#查看-codex-任务清单)。
 
 - Flow 首次绑定工作区时按有效优先级在整个集群选机，每次选择都扣除本轮容量。每真实落选 3 次临时升一级。派生和 fork 继承直接父级的基础优先级。
 
