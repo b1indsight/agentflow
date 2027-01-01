@@ -2822,6 +2822,28 @@ pre code {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+.artifact-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-control);
+}
+.artifact.embedded {
+  margin: 12px 0;
+  border: 1px solid var(--line);
+}
+.artifact.embedded .file-toolbar {
+  position: static;
+}
+.artifact.embedded :is(.file-html, .file-editor) {
+  height: min(44dvh, 360px);
+  overflow: auto;
+}
+.artifact.embedded .numbered-code code {
+  font: inherit;
+  background: transparent;
+  padding: 0;
+}
 .file-html {
   display: block;
   width: 100%;

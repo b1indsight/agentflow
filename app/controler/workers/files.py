@@ -88,6 +88,7 @@ class FileService(BoundedQueryBroker[FileFailure]):
         if isinstance(call, RegisterFileCall):
             with self._database.transaction() as tx:
                 owner = self._owner(*self._workspace(tx, peer, call))
+                owner.artifact = call.artifact
                 link = FileLinkStore(tx).register(peer.worker_id, call.file_id, owner)
         else:
             link = FileLinkStore(self._database).register(peer.worker_id, call.file_id)
@@ -108,7 +109,7 @@ class FileService(BoundedQueryBroker[FileFailure]):
             source, job, installation = self._workspace(tx, peer, call)
             store = FileLinkStore(tx)
             link = store.get(query.file_ref)
-            if (not link or link.worker_id != peer.worker_id or link.owner is None
+            if (not link or link.worker_id != peer.worker_id or link.owner is None or link.owner.artifact
                     or not link.owner.same_assignment(self._owner(source, job, installation))):
                 raise FileFailure("file_not_found")
             if query.revoke:
@@ -128,7 +129,7 @@ class FileService(BoundedQueryBroker[FileFailure]):
             caller, _, installation = self._workspace(tx, peer, call)
             store = FileLinkStore(tx)
             record = store.get(call.file_ref)
-            if record is None or record.owner is None:
+            if record is None or record.owner is None or record.owner.artifact:
                 raise FileFailure("file_not_found")
             owner = record.owner
             binding = owner.binding
@@ -167,6 +168,28 @@ class FileService(BoundedQueryBroker[FileFailure]):
                 raise FileFailure("file_not_found")
         return await self._fetch(link)
 
+    def _resolve_artifact(self, flow_id: int, reference: str) -> FileLink:
+        with self._database.read_snapshot() as tx:
+            link = FileLinkStore(tx).get(reference)
+            if not link or not link.owner or not link.owner.artifact or link.owner.binding.flow_id != flow_id:
+                raise FileFailure("file_not_found")
+            owner = link.owner
+            flow = FlowStore(tx).get_flow(flow_id)
+            # Snapshots survive subsequent attempts, but never a move to read-only history.
+            if (not flow or flow.history_only or flow.repo != owner.binding.repository
+                    or flow.installation_id != owner.installation_id):
+                raise FileFailure("file_not_found")
+            return link
+
+    async def read_artifact(self, flow_id: int, reference: str) -> bytes:
+        if not 0 < flow_id < 2**63 or not re.fullmatch(r"[0-9a-f]{32}", reference):
+            raise FileFailure("file_not_found")
+        link = await asyncio.to_thread(self._resolve_artifact, flow_id, reference)
+        content = await self._fetch(link)
+        if link != await asyncio.to_thread(self._resolve_artifact, flow_id, reference):
+            raise FileFailure("file_not_found")
+        return content
+
     async def still_authorized(self, peer: FileCaller, call: ReadFileCall) -> bool:
         """Recheck the grant and both assignments immediately before sending bytes."""
         try:
@@ -177,7 +200,8 @@ class FileService(BoundedQueryBroker[FileFailure]):
 
     async def _fetch(self, link: FileLink) -> bytes:
         request = FileQuery(**call_header(), method="worker.file_read", file_id=link.file_id,
-                            binding=link.owner.binding if link.owner else None)
+                            binding=link.owner.binding if link.owner else None,
+                            artifact_attempt_id=link.owner.attempt_id if link.owner and link.owner.artifact else None)
         response, _ = await self.request(link.worker_id, request, FileResult)
         if response.error is not None:
             raise FileFailure(response.error)

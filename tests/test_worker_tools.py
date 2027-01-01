@@ -69,7 +69,7 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
         assert notified.status_code == 202 and not notified.content
         listed = (await client.post(server.url, headers=headers, json=request)).json()
         assert {item["name"] for item in listed["result"]["tools"]} == {
-            "open_pr", "search_flows", "read_flow_history", "register_file", "read_file", "share_file",
+            "open_pr", "search_flows", "read_flow_history", "register_artifact", "register_file", "read_file", "share_file",
             "create_flow", "fork_flow", "send_coding_command", "confirm_completion",
             "get_flow_info", "merge_pr",
         }
@@ -114,7 +114,7 @@ async def test_worker_mcp_http_open_pr_and_lifecycle(tmp_path, monkeypatch):
         assert len(deliveries) == 1
         assert server.last_vcs_outcome == outcome
         # After delivery the guard must win even when the arguments are invalid.
-        for name in ("get_flow_info", "register_file", "share_file", "read_file", "merge_pr"):
+        for name in ("get_flow_info", "register_artifact", "register_file", "share_file", "read_file", "merge_pr"):
             with pytest.raises(ValueError, match="a completion tool already succeeded"):
                 await server._dispatch({"method": "tools/call", "params": {"name": name, "arguments": {}}})
     async with httpx.AsyncClient(trust_env=False) as client:
@@ -175,7 +175,7 @@ async def test_pr_revision_can_delegate_without_reopening_pr(tmp_path):
     server = mcp.WorkerMCP(caller, context, allow_open_pr=False)
     listed = await server._dispatch({"method": "tools/list"})
     assert {tool["name"] for tool in listed["tools"]} == {
-        "read_flow_history", "register_file", "read_file", "share_file",
+        "read_flow_history", "register_artifact", "register_file", "read_file", "share_file",
         "create_flow", "fork_flow", "send_coding_command", "confirm_completion",
         "get_flow_info", "merge_pr",
     }

@@ -109,7 +109,9 @@ export function FileTab({
 }) {
   const value = `file-${file.id}`;
   const filename = file.name ?? file.id.slice(0, 8);
-  const suffix = duplicate ? ` ${file.id.slice(0, 6)}` : "";
+  const suffix = duplicate
+    ? ` ${(file.artifactId ?? file.id).slice(0, 6)}`
+    : "";
   return (
     <div
       className="file-tab"

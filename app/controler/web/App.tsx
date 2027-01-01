@@ -66,6 +66,8 @@ import { AgentTaskInput, type AgentTaskDraft } from "./AgentTaskInput";
 import { TaskProgress } from "./TaskProgress";
 import { PaneLayout, minPaneWidth } from "./PaneDivider";
 import { FileTab, FileTabRow } from "./FileTab";
+import Artifact from "./Artifact";
+import { FileViewerBoundary } from "./FileViewerBoundary";
 import type { WorkerFile } from "./files";
 import { InferenceNotices } from "./InferenceNotices";
 import { actionLabel, archiveReasonLabels, flowLabel, phases } from "./phases";
@@ -96,22 +98,6 @@ import { focusableControls } from "./focus";
 const diffTab = { id: "workspace-diff", name: "分支差异" };
 const WorkspaceDiffViewer = lazy(() => import("./WorkspaceDiffViewer"));
 const FileViewer = lazy(() => import("./FileViewer"));
-
-/** Keep a rejected lazy import or render error local to the open file tab. */
-class FileViewerBoundary extends Component<
-  { children: ReactNode; fallback: ReactNode },
-  { failed: boolean }
-> {
-  state = { failed: false };
-
-  static getDerivedStateFromError() {
-    return { failed: true };
-  }
-
-  render() {
-    return this.state.failed ? this.props.fallback : this.props.children;
-  }
-}
 
 const recordedAgent = (agent: CodingAgent | null) =>
   agent ? agentLabels[agent] : "未记录";
@@ -206,7 +192,9 @@ const route = () => {
   const base = flowTabs.find(
     ({ value }) => value === (m?.[2] ?? "conversation"),
   );
-  const fileId = m?.[2]?.match(/^file-([0-9a-f]{32}|workspace-diff)$/)?.[1];
+  const fileId = m?.[2]?.match(
+    /^file-((?:artifact-)?[0-9a-f]{32}|workspace-diff)$/,
+  )?.[1];
   const tab: Tab = fileId ? `file-${fileId}` : (base?.value ?? "conversation");
   return {
     settings: location.hash === "#settings",
@@ -1826,6 +1814,15 @@ function DetailPanel({
                               }
                             : undefined
                         }
+                      />,
+                    )
+                  ) : file.artifactId ? (
+                    target &&
+                    inPane(
+                      <Artifact
+                        flowId={id}
+                        id={file.artifactId}
+                        name={file.name ?? "应用"}
                       />,
                     )
                   ) : (

@@ -17,10 +17,65 @@ from app.persistence.console import FileLinkStore
 from app.worker.execution.lifecycle import WorkerProtocolError
 from app.worker.runtime import WorkerRuntime
 from app.worker.transfer import WorkerFileService, WorkspaceAccess
+from tests.access import AccessIssuer
 from tests.test_remote_e2e import prepare_caller, remote_connection
 from tests.test_remote_e2e import remote_flow as remote_flow  # noqa: PLC0414
 from tests.test_worker_workspaces import acquire, seeded_pool
 from tests.worker_fixtures import call_mcp, worker_settings
+
+
+async def test_artifact_snapshot_is_only_executable_in_its_flow_frame(remote_flow, monkeypatch):
+    source, server, _, worker, agent = remote_flow
+    start = agent.start
+    endpoint = asyncio.Queue()
+
+    async def run(task, cwd, *, context, **kwargs):
+        if not context or not context.github:
+            return await start(task, cwd, context=context, **kwargs)
+        await endpoint.put((context, cwd))
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(agent, "start", run)
+    async with AsyncExitStack() as stack:
+        await stack.enter_async_context(remote_connection(server, worker))
+        sender, cwd = await asyncio.wait_for(endpoint.get(), 15)
+        client = await stack.enter_async_context(httpx.AsyncClient(trust_env=False, timeout=15))
+        issuer = AccessIssuer()
+        stack.push_async_callback(issuer.auth.close)
+        app = await issuer.install(server)
+        http = await stack.enter_async_context(httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test",
+        ))
+        path = cwd / "chart.html"
+        path.write_bytes(b"\xff")
+        await call_mcp(client, sender, "register_artifact", path="../chart.html", error="file_not_found")
+        for invalid in ("chart.html", str(path), "app.js"):
+            await call_mcp(client, sender, "register_artifact", path=invalid, error="file_unreadable")
+        original = "<script>document.title='chart'</script>"
+        path.write_text(original)
+        regular = await call_mcp(client, sender, "register_file", path=path.name)
+        result = await call_mcp(client, sender, "register_artifact", path=path.name)
+        assert result["artifact_ref"].startswith("artifact:")
+        ref = result["artifact_ref"].removeprefix("artifact:")
+        path.write_text("changed")
+        path.unlink()
+        url = f"/api/flows/{source.id}/artifacts/{ref}"
+        assert (await http.get(url)).status_code in (401, 403)
+        http.headers.update(issuer.headers())
+        for denied in (f"/api/files/{ref}", f"/api/flows/{source.id + 1}/artifacts/{ref}",
+                       f"/api/flows/{source.id}/artifacts/{regular['file_ref']}"):
+            assert (await http.get(denied)).status_code == 404
+        missing = await http.get(f"/api/flows/{source.id + 1}/artifacts/{ref}", headers={"Sec-Fetch-Dest": "iframe"})
+        assert missing.status_code == 404 and "已失效" in missing.text
+        await call_mcp(client, sender, "read_file", file_ref=ref, error="file_not_found")
+        plain = await http.get(url)
+        assert plain.text == original and plain.headers["content-type"].startswith("text/plain")
+        preview = await http.get(url, headers={"Sec-Fetch-Dest": "iframe"})
+        assert preview.text == original and preview.headers["content-type"] == "text/html; charset=utf-8"
+        assert preview.headers["cache-control"] == "no-store"
+        policy = preview.headers["content-security-policy"]
+        assert "sandbox allow-scripts;" in policy and "default-src 'none'" in policy
+        assert "allow-same-origin" not in policy and "frame-ancestors 'self'" in policy
 
 
 @pytest.mark.parametrize("mode", ["cross-repo", "two-workers", "same-worker"])
@@ -211,6 +266,33 @@ async def workspace_report(tmp_path):
     received = await files.receive(access, b"report")
     handle = await files.register_workspace(received["path"], access)
     return files, access, pool.get(binding).path, received["path"], handle
+
+
+async def test_artifact_snapshots_are_private_and_bound_after_restart(workspace_report):
+    files, access, workspace, _, shared = workspace_report
+    binding = access.binding
+    app = workspace / "app.html"
+    app.write_text("第一版")
+    handle = await files.register_workspace(app.name, access, artifact=True)
+    app.write_text("第二版")
+    second = await files.register_workspace(app.name, access, artifact=True)
+    restarted = WorkerFileService(files._root, lambda: pytest.fail("snapshot requested a checkout"))
+    assert await restarted.read(handle, binding, artifact_attempt_id=1) == "第一版".encode()
+    assert await restarted.read(second, binding, artifact_attempt_id=1) == "第二版".encode()
+    for ref, attempt in ((handle, None), (handle, 2), (shared, 1)):
+        with pytest.raises(FileFailure, match="file_not_found"):
+            await restarted.read(ref, binding, artifact_attempt_id=attempt)
+    with pytest.raises(FileFailure, match="file_not_found"):
+        await restarted.read(handle)
+    snapshot = files._root / "files" / "artifacts" / str(binding.flow_id) / "1" / handle
+    with pytest.raises(FileFailure, match="file_not_found"):
+        await restarted.register_console(snapshot, "codex")
+    snapshot.write_text("改动")
+    with pytest.raises(FileFailure, match="file_changed"):
+        await restarted.read(handle, binding, artifact_attempt_id=1)
+    app.write_bytes(b"a" * (MAX_FILE_BYTES + 1))
+    with pytest.raises(FileFailure, match="file_too_large"):
+        await files.register_workspace(app.name, access, artifact=True)
 
 
 async def test_file_service_without_runtime(workspace_report):

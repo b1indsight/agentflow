@@ -62,6 +62,7 @@ class FileRegister(ToolCall):
 
 class FileQuery(ToolCall):
     method: Literal["worker.file_read"]
+    artifact_attempt_id: int | None = Field(default=None, gt=0, strict=True)
     binding: WorkspaceBinding | None = None
     file_id: FileId
 

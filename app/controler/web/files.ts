@@ -4,7 +4,27 @@ import { jsonCacheBytes, SessionCache } from "./sessionCache";
 const FILE_BYTES = 2 * 1024 * 1024;
 const fileId = /^[0-9a-f]{32}$/;
 
-export type WorkerFile = { id: string; name: string | null };
+export type WorkerFile = {
+  id: string;
+  name: string | null;
+  artifactId?: string;
+};
+
+export function artifactUrl(flowId: number, id: string) {
+  return `/api/flows/${flowId}/artifacts/${id}`;
+}
+
+export async function readArtifactSource(url: string, signal: AbortSignal) {
+  const response = await fetch(url, {
+    cache: "no-store",
+    redirect: "error",
+    signal,
+  });
+  if (!response.ok) throw await readApiError(response);
+  return new TextDecoder("utf-8", { fatal: true }).decode(
+    await readBytes(response, signal),
+  );
+}
 
 type Preview =
   | { kind: "text"; text: string }
