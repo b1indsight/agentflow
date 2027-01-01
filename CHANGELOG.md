@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- Worker 内置 [Artifact 使用说明和样式指南](docs/feature-walkthroughs/workspace-skills.md#不设置来源也有两份内置技能)。无需配置共享技能仓库，已有工作区也会在下次使用时补齐。
+
 - 编码 Agent 可用 `register_artifact` 保存单文件 HTML 应用，在[会话正文中运行、查看源码或展开到文件栏](docs/feature-walkthroughs/conversation.md#在回复中运行单文件应用)。控制端和 Worker 需[配套升级至协议 v77](docs/operations/upgrade.md#从-v76-迁移至-v77)。
 
 - 控制端将 `worker.sync_skills` 记为持久化 Job，后台发布或清空完成后再结算。控制端和 Worker 需[配套升级至协议 v76](docs/operations/upgrade.md#从-v75-迁移至-v76)。

@@ -25,6 +25,7 @@ from app.worker.workspace.vcs import VcsOutcome, VcsVerificationError
 from app.worker.workspace.workspaces import RepositoryWorkspaces
 from tests.flow_fixtures import PNG_IMAGE
 from tests.test_vcs import _git, _git_fixture
+from tests.test_workspace_skills import BUILTIN_DIRS
 from tests.wire import assignment_args
 from tests.worker_fixtures import UnexpectedFlowTools, call_mcp
 from tests.worker_storage import journal_json, manifest_json, prepare_workspace
@@ -174,6 +175,27 @@ async def test_busy_session_does_not_consume_original_prompt(tmp_path, initial_w
     resume.assert_awaited_once()
 
 
+async def test_coding_uses_packaged_skill_when_project_owns_its_name(initial_workspace, monkeypatch):
+    journal, pool = initial_workspace
+    workspace = pool.get(journal.workspace_target(journal.assignment))
+    artifact, style = BUILTIN_DIRS
+    local = workspace.path / ".agents/skills" / artifact.name
+    local.unlink()
+    local.mkdir()
+    (local / "SKILL.md").write_text("project skill")
+    agent = RecordingAgent()
+    start = AsyncMock(return_value=CodingExecutionResult("session-1", "stopped", 1))
+    monkeypatch.setattr(agent, "start", start)
+    await WorkerExecutor(agent, workspaces=pool).execute(
+        journal.assignment.task, assignment_secret(), context=ExecutionContext(journal),
+        tool_caller=RecordingToolCaller(),
+    )
+    prompt = start.await_args.args[0]
+    assert str(artifact / "SKILL.md") in prompt and str(style / "SKILL.md") not in prompt
+    assert start.await_args.kwargs["context"].skill_dirs == BUILTIN_DIRS
+    assert (local / "SKILL.md").read_text() == "project skill"
+
+
 @pytest.mark.parametrize("batched", [False, True])
 async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path, initial_workspace, monkeypatch, batched):
     journal, pool = initial_workspace
@@ -210,6 +232,7 @@ async def test_pre_pr_reply_and_corrections_do_not_repeat_initial_input(tmp_path
         assert task.turn.model_dump_json() in prompt
     assert session == "session-1" and prompt.endswith("# Current request\n" + task.task_content)
     assert task.branch in prompt and "# VCS guidance" not in prompt and "# Task" not in prompt
+    assert all(call.kwargs["context"].skill_dirs == BUILTIN_DIRS for call in resume.await_args_list)
     assert resume.await_args_list[0].kwargs["context"].images == (PNG_IMAGE,)
     checklist = resume.await_args_list[0].kwargs["context"].task_steps
     assert checklist is not None
@@ -737,11 +760,6 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
             (cwd / "dirty.txt").write_text("oops")
             return CodingExecutionResult("ask-dirty", '{"title":"Bad","branch_slug":"fix/dirty"}', 0)
 
-    ignored = repo / ".agents/skills"
-    ignored.mkdir(parents=True, exist_ok=True)
-    (ignored / ".gitignore").write_text("# FlowTool workspace links\n/.gitignore\n/kept\n")
-    (ignored / "kept").write_text("skill")
-
     ask_named = ask_short.model_copy(deep=True)
     ask_named.input.need_naming = True
     dirty_context = start_ask("dirty", 11, ask_named)
@@ -754,7 +772,10 @@ async def test_ask_short_circuits_without_candidates_and_rejects_workspace_edits
     class CleanAskAgent(RecordingAgent):
         async def start(self, task, cwd, *, context=None, **kwargs):
             assert context is not None and context.read_only is True
-            assert not (cwd / "dirty.txt").exists() and (cwd / ".agents/skills/kept").read_text() == "skill"
+            assert not (cwd / "dirty.txt").exists()
+            assert context.skill_dirs == BUILTIN_DIRS
+            for directory in BUILTIN_DIRS:
+                assert (cwd / ".agents/skills" / directory.name).resolve() == directory
             return CodingExecutionResult("ask-clean", '{"title":"Good","branch_slug":"fix/clean"}', 0)
 
     retry_context = start_ask("retry", 12, ask_named)

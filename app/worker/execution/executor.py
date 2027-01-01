@@ -29,6 +29,7 @@ from app.contracts.protocol.execution import (
     WorkspaceInitResult,
     WorkspaceInitTask,
 )
+from app.contracts.turn_content import add_backend_instructions
 from app.domain.ask import AskResponseError, StandaloneAskInput
 from app.domain.models import CodingOutput, PushCapability, VcsKind, utcnow
 from app.domain.steps import TaskSteps
@@ -54,7 +55,7 @@ from app.worker.state.record import AgentInvocationRecord
 from app.worker.state.sessions import attempt_session, bind_session
 from app.worker.workspace.checkout import require_idle_repository
 from app.worker.workspace.credentials import push_redactions, require_gh
-from app.worker.workspace.skill import SkillService
+from app.worker.workspace.skill import SkillService, unlinked_builtins
 from app.worker.workspace.vcs import (
     VcsExecutionContext,
     VcsVerificationError,
@@ -334,6 +335,11 @@ class WorkerExecutor:
     ) -> CodingResult:
         state = execution.state
         turn_prompt = build_coding_prompt(task, resuming=bool(session_id))
+        if fallback := unlinked_builtins(workspace.path):
+            turn_prompt = add_backend_instructions(
+                turn_prompt, "\n\nFor interactive HTML artifacts, read these built-in AgentFlow skills:\n"
+                + "\n".join(map(str, fallback)),
+            )
         run: CodingExecutionResult | None = None
         with _output_schema_path(CodingOutput) as schema_path:
             try:

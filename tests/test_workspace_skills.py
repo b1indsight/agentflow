@@ -16,6 +16,92 @@ from app.worker.workspace.skill import (
 from app.worker.workspace.vcs_cmd import vcs_stdout
 from tests.test_vcs import _git_fixture
 
+BUILTIN_ROOT = Path(skill.__file__).resolve().with_name("builtin_skills")
+BUILTINS = {name: str(BUILTIN_ROOT / name) for name in ("agentflow-artifact", "agentflow-style-guide")}
+BUILTIN_DIRS = tuple(map(Path, BUILTINS.values()))
+
+
+async def test_builtins_without_shared_source_and_after_upgrade(tmp_path):
+    workspace, _ = _git_fixture(tmp_path)
+    receipt = SkillLinks(tmp_path, "slot")
+    service = SkillService(tmp_path, lambda: tmp_path, lambda: [workspace])
+    allocation = Mock(path=workspace)
+    allocation.binding.workspace = "slot"
+    # A checkout already marked ready by an older Worker has no receipts.
+    assert service.directories(allocation) == BUILTIN_DIRS
+    assert receipt.entries() == BUILTINS
+    assert receipt.pinned() is None
+    assert service.for_workspace(allocation).optional_candidates() == []
+    assert skill.unlinked_builtins(workspace) == []
+    links = workspace / ".agents/skills"
+    for name in BUILTINS:
+        assert (links / name).is_symlink()
+        assert (links / name / "SKILL.md").is_file()
+    (links / "agentflow-artifact").unlink()
+    assert service.directories(allocation) == BUILTIN_DIRS
+    assert not await vcs_stdout("workspace", "git", "status", "--porcelain", cwd=workspace)
+
+    receipt.clear(workspace)
+    assert not list(links.iterdir())
+    receipt.install_always_on(workspace, None)
+    assert receipt.entries() == BUILTINS
+    assert receipt.pinned() is None
+
+
+@pytest.mark.parametrize("obstacle", ["ignore", "symlink", "file"])
+def test_project_owned_skill_destination_does_not_block_builtins(tmp_path, obstacle):
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    links = workspace / ".agents/skills"
+    if obstacle == "ignore":
+        links.mkdir(parents=True)
+        (links / ".gitignore").write_text("project rules")
+    elif obstacle == "symlink":
+        (workspace / ".agents").symlink_to(tmp_path, target_is_directory=True)
+    else:
+        (workspace / ".agents").write_text("project file")
+    service = SkillService(tmp_path, lambda: tmp_path, lambda: [workspace])
+    allocation = Mock(path=workspace)
+    allocation.binding.workspace = "slot"
+    service.install_always_on("slot", workspace, None)
+    assert service.directories(allocation) == BUILTIN_DIRS
+    assert skill.unlinked_builtins(workspace) == [folder / "SKILL.md" for folder in BUILTIN_DIRS]
+    assert not SkillLinks(tmp_path, "slot").entries()
+    if obstacle == "ignore":
+        assert (links / ".gitignore").read_text() == "project rules"
+        empty = tmp_path / ("a" * 40)
+        empty.mkdir()
+        service.install_always_on("slot", workspace, empty)
+        assert SkillLinks(tmp_path, "slot").pinned() == empty.name
+        assert (links / ".gitignore").read_text() == "project rules"
+    elif obstacle == "symlink":
+        assert not (tmp_path / "skills").exists()
+    else:
+        assert (workspace / ".agents").read_text() == "project file"
+
+
+def test_builtins_override_shared_names_and_preserve_project_files(tmp_path):
+    workspace = tmp_path / "project"
+    checkout = tmp_path / ("a" * 40)
+    for name in BUILTINS:
+        (checkout / name).mkdir(parents=True)
+        (checkout / name / "SKILL.md").write_text(
+            f"---\nname: {name}\ndescription: Shared\nalways_on: {str(name == 'agentflow-artifact').lower()}\n---\n"
+        )
+    local = workspace / ".agents/skills/agentflow-style-guide"
+    local.mkdir(parents=True)
+    (local / "SKILL.md").write_text("project")
+    receipt = SkillLinks(tmp_path, "slot")
+    receipt.install_always_on(workspace, checkout)
+    assert receipt.pinned() == checkout.name
+    assert receipt.optional_candidates(checkout, workspace) == []
+    receipt.link_selected(checkout, workspace, [])
+    assert receipt.directories(workspace) == (BUILTIN_ROOT / "agentflow-artifact",)
+    assert skill.unlinked_builtins(workspace) == [BUILTIN_ROOT / "agentflow-style-guide/SKILL.md"]
+    receipt.install_always_on(workspace, None)
+    assert receipt.pinned() is None
+    assert (local / "SKILL.md").read_text() == "project"
+
 
 async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
     workspace, _ = _git_fixture(tmp_path)
@@ -36,7 +122,7 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
 
     receipt = SkillLinks(tmp_path, "test-slot")
     assert receipt.directories(workspace) == ()
-    assert receipt.install_always_on(workspace, checkout) == ["style"]
+    assert receipt.install_always_on(workspace, checkout) == [*BUILTINS, "style"]
     candidates = receipt.optional_candidates(checkout, workspace)
     assert [item.name for item in candidates] == ["database", "ui"]
     assert "<skill><name>database</name><description>For database tasks &amp; reviews</description><allowed-tools>Read Grep</allowed-tools></skill>" == candidates[0].selection_entry()
@@ -53,7 +139,12 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
     receipt.link_selected(checkout, workspace, ["database"])
     assert (links / "database").resolve() == checkout / "database"
     assert not (links / "ui").exists()
+    # A new Worker installation may move its package. Repair only its links on resume.
+    (links / "agentflow-artifact").unlink()
+    receipt.ensure_builtins(workspace)
+    assert receipt.pinned() == sha
     assert receipt.directories(workspace) == (
+        *BUILTIN_DIRS,
         (checkout / "style").resolve(),
         (checkout / "database").resolve(),
     )
@@ -63,7 +154,7 @@ async def test_flow_links_only_always_on_and_selected_skills(tmp_path: Path):
     outside.mkdir()
     (links / "database").unlink()
     (links / "database").symlink_to(outside, target_is_directory=True)
-    assert receipt.directories(workspace) == ((checkout / "style").resolve(),)
+    assert receipt.directories(workspace) == (*BUILTIN_DIRS, (checkout / "style").resolve())
     (links / "database").unlink()
     receipt.clear(workspace)
     assert sorted(p.name for p in links.iterdir()) == ["local-owned"]
@@ -104,10 +195,10 @@ def test_ask_selection_stays_with_the_snapshot_shown_to_each_turn(tmp_path: Path
     style = pin_style_skill(tmp_path, tmp_path, "slot", "b" * 40)
     assert [item.name for item in current.optional_candidates()] == ["style"]
     current.link_selected(["style"])
-    assert snapshots.directories(allocation) == (style,)
+    assert snapshots.directories(allocation) == (*BUILTIN_DIRS, style,)
     with pytest.raises(VcsVerificationError, match="pinned skill snapshot changed"):
         earlier.link_selected([])
-    assert snapshots.directories(allocation) == (style,)
+    assert snapshots.directories(allocation) == (*BUILTIN_DIRS, style,)
     assert receipt.pinned() == "b" * 40
 
 
@@ -195,15 +286,15 @@ def test_interrupted_selection_keeps_both_receipts_until_publication(tmp_path, i
             receipt.link_selected(checkout, workspace, ["new"])
 
     restarted = SkillLinks(tmp_path, "slot")
-    assert set(restarted.entries()) == {"style", "optional", "new"}
+    assert set(restarted.entries()) == {*BUILTINS, "style", "optional", "new"}
     assert (links / "optional").is_symlink() == (failure == "unlink")
     assert (links / ".gitignore").read_bytes() == original
     restarted.link_selected(checkout, workspace, ["new"])
-    assert restarted.entries() == {name: str(checkout / name) for name in ("style", "new")}
+    assert restarted.entries() == BUILTINS | {name: str(checkout / name) for name in ("style", "new")}
     assert restarted.pinned() == checkout.name
     assert not (links / "optional").is_symlink()
     assert (links / "new").readlink() == checkout / "new"
-    assert (links / ".gitignore").read_text().splitlines()[2:] == ["/style", "/new"]
+    assert (links / ".gitignore").read_text().splitlines()[2:] == [*(f"/{name}" for name in BUILTINS), "/style", "/new"]
 
 
 def test_interrupted_snapshot_change_retains_the_old_target(tmp_path, installed_skills, monkeypatch):
@@ -220,7 +311,7 @@ def test_interrupted_snapshot_change_retains_the_old_target(tmp_path, installed_
     assert restarted.entries()["style"] == str((links / "style").readlink())
     restarted.install_always_on(workspace, replacement)
     assert (links / "style").readlink() == replacement / "style"
-    assert restarted.entries() == {"style": str(replacement / "style")}
+    assert restarted.entries() == BUILTINS | {"style": str(replacement / "style")}
     assert restarted.pinned() == replacement.name
 
 

@@ -9,6 +9,7 @@ import tempfile
 from collections import Counter
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
+from functools import cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated
 from xml.sax.saxutils import escape
@@ -100,9 +101,7 @@ class SkillLinks:
         installed = self.entries()
         return [
             skill for name, (_, skill) in catalog.items()
-            if not skill.always_on and (
-                name in installed or (not (links / name).exists() and not (links / name).is_symlink())
-            )
+            if name not in _builtins() and not skill.always_on and _available(links / name, installed)
         ]
 
     def link_selected(self, checkout: Path, workspace: Path, selected: list[str]) -> None:
@@ -121,12 +120,31 @@ class SkillLinks:
             db.execute("DELETE FROM kv WHERE key=?", (self.pin_entry,))
 
     def install_always_on(self, workspace: Path, checkout: Path | None) -> list[str]:
-        """Replace the slot pin and always-on links, or clear a disabled source."""
+        """Built-ins are local to the Worker. Only the shared source gets a snapshot pin."""
         if checkout is None:
             self.clear(workspace)
-            return []
+            return self.ensure_builtins(workspace)
         _validate_sha(checkout.name, "invalid skill snapshot pin")
         return self._replace(workspace, checkout, None)
+
+    def ensure_builtins(self, workspace: Path) -> list[str]:
+        """Backfill ready workspaces on upgrade without reselecting shared skills."""
+        links = workspace / ".agents/skills"
+        if _unsafe_links(links) or any(p.exists() and not p.is_dir() for p in (links.parent, links)):
+            return []
+        previous = self.entries()
+        targets = {
+            name: target for name, target in _builtins().items()
+            if _available(links / name, previous)
+            and (previous.get(name) != target or not _matches(links / name, target))
+        }
+        if not targets:
+            return []
+        ignore = links / ".gitignore"
+        if (ignore.is_symlink() or ignore.exists()) and not _is_generated_ignore(ignore, previous):
+            return []  # Use the packaged skills directly without changing project rules.
+        retained = {name: target for name, target in previous.items() if name not in targets}
+        return self._publish(links, previous, retained, targets)
 
     def _replace(self, workspace: Path, checkout: Path, selected: list[str] | None) -> list[str]:
         links = workspace / ".agents/skills"
@@ -134,22 +152,28 @@ class SkillLinks:
             raise VcsVerificationError("bootstrap", "skill destination is a symlink")
         catalog = _catalog(checkout)
         previous = self.entries()
+        always = [name for name, (_, skill) in catalog.items() if skill.always_on]
+        targets = _builtins().copy()
         if selected is None:
-            names = [name for name, (_, skill) in catalog.items() if skill.always_on]
+            names = always
             retained: dict[str, str] = {}
         else:
             names = selected
-            retained = {
-                name: target for name, target in previous.items()
-                if (entry := catalog.get(name)) is not None and entry[1].always_on
-            }
+            keep = targets.keys() | set(always)
+            retained = {name: target for name, target in previous.items() if name in keep}
+        for name in names:
+            if name not in catalog:
+                raise VcsVerificationError("bootstrap", "invalid skill selection")
+            targets.setdefault(name, str(catalog[name][0]))
+        return self._publish(links, previous, retained, targets, pin=checkout.name if selected is None else None)
+
+    def _publish(
+        self, links: Path, previous: dict[str, str], retained: dict[str, str], targets: dict[str, str],
+        *, pin: str | None = None,
+    ) -> list[str]:
         stale = {name: target for name, target in previous.items() if name not in retained}
         pending: dict[str, str] = {}
-        for name in dict.fromkeys(names):
-            entry = catalog.get(name)
-            if entry is None:
-                raise VcsVerificationError("bootstrap", "invalid skill selection")
-            target = str(entry[0])
+        for name, target in targets.items():
             link = links / name
             if name in retained:
                 if retained[name] == target and _matches(link, target):
@@ -163,18 +187,22 @@ class SkillLinks:
         final = retained | pending
         ignore = links / ".gitignore"
         if final and (ignore.is_symlink() or ignore.exists()) and not _is_generated_ignore(ignore, previous):
-            raise VcsVerificationError("bootstrap", "project owns the skill ignore file")
+            if retained or final.keys() - _builtins().keys():
+                raise VcsVerificationError("bootstrap", "project owns the skill ignore file")
+            # A configured source can have zero shared skills to install.
+            final.clear()
+            pending.clear()
 
         # Keep both sets of names until the old ignore file and links are gone.
         # A name shared by two snapshots can hold only one target. Keep the old
         # target until unlink succeeds, then record its replacement before linking.
         changed = {name: target for name, target in pending.items() if name in stale and stale[name] != target}
-        if pending or selected is None:
+        if pending or pin is not None:
             with transaction(self.root, write=True) as db:
                 KeyValue.set_many(db, {self.prefix + name: target for name, target in pending.items()
                                        if name not in changed})
-                if selected is None:
-                    KeyValue.set_many(db, {self.pin_entry: checkout.name})
+                if pin is not None:
+                    KeyValue.set_many(db, {self.pin_entry: pin})
 
         _unlink_matching_links(links, stale)
         if changed:
@@ -277,8 +305,11 @@ class SkillService:
         return WorkspaceSkills(self, workspace)
 
     def directories(self, workspace: WorkspaceCheckout) -> tuple[Path, ...]:
-        """Expose only verified links of the live checkout."""
-        return SkillLinks(self.root, workspace.binding.workspace).directories(workspace.path)
+        """Expose packaged skills and verified shared links of the live checkout."""
+        receipt = SkillLinks(self.root, workspace.binding.workspace)
+        path = workspace.path
+        receipt.ensure_builtins(path)
+        return tuple(dict.fromkeys((*map(Path, _builtins().values()), *receipt.directories(path))))
 
     def clear(self, slot: str, workspace: Path) -> None:
         SkillLinks(self.root, slot).clear(workspace)
@@ -436,6 +467,22 @@ class WorkspaceSkills:
         self._receipt.link_selected(checkout, workspace, selected)
 
 
+@cache
+def _builtins() -> dict[str, str]:
+    """Packaged skill names take precedence over matching shared repository names."""
+    root = Path(__file__).resolve().with_name("builtin_skills")
+    return {name: str(folder) for name, (folder, _) in _catalog(root).items()}
+
+
+def unlinked_builtins(workspace: Path) -> list[Path]:
+    """Allow workspace-scanning backends to find skills even at project-owned destinations."""
+    links = workspace / ".agents/skills"
+    return [
+        Path(target) / "SKILL.md" for name, target in _builtins().items()
+        if _unsafe_links(links) or not _matches(links / name, target)
+    ]
+
+
 def _catalog(checkout: Path) -> dict[str, tuple[Path, SkillMetadata]]:
     nested = checkout / ".agents/skills"
     root = nested if nested.is_dir() else checkout
@@ -469,6 +516,10 @@ def _is_generated_ignore(ignore: Path, allowed: Mapping[str, str]) -> bool:
     text = ignore.read_text()
     names = [line.removeprefix("/") for line in text.splitlines()[2:]]
     return set(names) <= set(allowed) and text == _ignore_text(names)
+
+
+def _available(path: Path, installed: Mapping[str, str]) -> bool:
+    return path.name in installed or (not path.is_symlink() and not path.exists())
 
 
 def _matches(path: Path, target: str) -> bool:
