@@ -352,6 +352,43 @@ async def test_reconnect_retires_unstarted_job_without_worker_ack(store, server_
     assert not recovery.build_ledger().entries
 
 
+@pytest.mark.parametrize("applied", [False, True])
+async def test_worker_cannot_replay_an_identical_control_failure(
+    store, issue_flow, server_runtime, monkeypatch, job_events, applied,
+):
+    # A restart can leave a control rejection pending when the worker sends the same failure.
+    register_worker(store, "worker", repo=issue_flow.repo, epoch="epoch")
+    job = enqueue_job(store, issue_flow.id, JobKind.INITIAL)
+    assert JobSchedulingService(store.database).assign_job("worker", "token", "epoch")
+    assert store.assignments.authorize_dispatch(job.id, "worker", "token", "epoch")
+    assert store.assignments.reject_assignment(job.id, "worker", "token", "epoch")
+    monkeypatch.setattr("app.controler.runtime.configure_logging", lambda *_: None)
+    runtime = server_runtime()
+    if applied:
+        await runtime.results.recover_pending_results()
+    register_worker(store, "worker", repo=issue_flow.repo, epoch="restart")
+    callbacks = worker_fixtures.server_callbacks(runtime, "worker", "restart")
+    callbacks.recovery.build_ledger()
+    await callbacks.recovery.reconcile([], final=True)
+    callbacks.registration.ready = True
+    before = callbacks.recovery.pending()
+    assert [entry.result for entry in before] == ([] if applied else [RecoveryResult.RETAINED])
+    stored = required(store.jobs.get_job(job.id))
+    assert (stored.result_applied_at is not None) == applied
+    result, _ = wire.terminal_items(store.jobs.read_terminal(stored))
+
+    with pytest.raises(ProtocolViolation, match="conflicts with persisted assignment facts"):
+        await callbacks.on_unmatched_reply(result, wire.worker_message(result, epoch="restart"))
+    assert callbacks.recovery.pending() == before
+    assert store.jobs.get_job(job.id) == stored
+    assert not any(event["event"] == "job_result_replayed" for event in job_events)
+    if not applied:
+        await runtime.results.recover_pending_results()
+        callbacks.recovery.reconcile_due(store.database.now() + callbacks.recovery.interval)
+        assert not callbacks.recovery.pending()
+        assert required(store.jobs.get_job(job.id)).state is JobState.FAILED
+
+
 async def test_gateway_resumes_started_assignment_under_a_new_epoch(store, server_runtime):
     job, _ = accepted_coding(store, receive=False)
     registration = worker_fixtures.recovery_registration(store, job, state="started", executor_active=True)

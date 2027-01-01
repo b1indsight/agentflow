@@ -75,6 +75,7 @@ from app.persistence.database import Database
 from app.persistence.jobs import JobStore
 from app.persistence.stops import StopIntent, StopStore
 from app.persistence.workers import WorkerStore
+from app.telemetry.logging import job_fields
 from app.telemetry.metrics import Metrics
 from app.telemetry.tracing import current_traceparent, execution_span, remote_parent
 
@@ -112,7 +113,7 @@ class ServerCallbacks:
         self.heartbeat_interval = heartbeat_interval
         workers = WorkerStore(database)
         self.recovery = WorkerRecovery(
-            worker_id, self.epoch, self.jobs, self.stops, self.assignments, self.dispatch, metrics,
+            worker_id, self.epoch, self.jobs, self.stops, self.assignments, self.dispatch,
             workers=workers, now=database.now, interval=timedelta(seconds=poll_interval),
             transport=RecoveryTransport(
                 begin_stop=self._begin_stop,
@@ -123,7 +124,7 @@ class ServerCallbacks:
         self.registration = WorkerRegistration(worker_id, register, self.epoch, workers)
         self.completion = WorkerCompletion(
             worker_id, self.epoch, self.jobs, self.stops, self.assignments, self.dispatch,
-            self.recovery, self.registration, results, coordinator.plugins,
+            self.recovery, self.registration, results, coordinator.plugins, metrics,
         )
         self.assignment_dispatch = AssignmentDispatch(
             worker_id=worker_id, epoch=self.epoch, session=session, dispatch=self.dispatch,
@@ -165,7 +166,7 @@ class ServerCallbacks:
             validation_error=self.on_error,
             published=self.on_published,
             poll=self.poll,
-            before_item=self.before_item,
+            item_scope=self.item_scope,
             failed=self.protocol.failed,
             disconnected=self.protocol.disconnected,
             closed=self.on_closed,
@@ -333,12 +334,17 @@ class ServerCallbacks:
             if request is None:
                 self.session.wake()
                 continue
-            with execution_span("dispatch", job=head.job, parent=remote_parent(None)) as span:
+            assert head.job is not None
+            with (
+                logger.contextualize(**job_fields(head.job)),
+                execution_span("dispatch", job=head.job, parent=remote_parent(None)) as span,
+            ):
                 request.traceparent = current_traceparent()
                 self.routes.expect_reply(
                     request, ExecuteResult, self.on_result,
                     on_rejected=partial(self._execution_rejected, head),
                 )
+                logger.bind(event="job_dispatched", reason_code="ok").info("")
                 sent = await self._send(request)
                 span.set_attribute("agentflow.sent", sent)
                 return True
@@ -390,7 +396,12 @@ class ServerCallbacks:
             self.recovery.synchronize(message.job_id, message.assignment_token)
         if not stale_errors and not self._validate_control(message):
             refresh = self.should_refresh_deadline(message)
-            await self.on_message(message)
+            entry = self.dispatch.active(message.job_id, message.assignment_token) if isinstance(message, Heartbeat) else None
+            if entry and entry.job:
+                with logger.contextualize(**job_fields(entry.job)):
+                    await self.on_message(message)
+            else:
+                await self.on_message(message)
         yield refresh
         if self._recovery_required:
             raise ProtocolViolation("critical protocol payload rejected; recovery required")
@@ -411,17 +422,24 @@ class ServerCallbacks:
             }:
                 raise ProtocolViolation("heartbeat belongs to an inactive assignment")
 
-    async def before_item(self, item: ToolCall | ToolResult, message: WorkerMessageUnion) -> None:
-        if isinstance(item, ValidationErrorResult):
-            return  # The error hook enforces correlation and the pre-start fence.
-        if self._recovery_required:
+    @asynccontextmanager
+    async def item_scope(self, item: ToolCall | ToolResult) -> AsyncIterator[None]:
+        """One envelope can contain calls from several unrelated executions."""
+        if not isinstance(item, ValidationErrorResult) and self._recovery_required:
             raise ProtocolViolation("critical protocol payload rejected; recovery required")
         execution = item.execution()
         if execution is None:
-            return  # Independent queries need no Started and cannot initiate execution effects.
+            yield
+            return
         if self._awaiting_start(*execution) and not isinstance(item, Started):
             raise ProtocolViolation("assignment must be acknowledged with Started")
         await self._check_stops()
+        entry = self.dispatch.active(*execution)
+        if entry and entry.job:
+            with logger.contextualize(**job_fields(entry.job)):
+                yield
+        else:
+            yield
 
     async def _check_stops(self) -> None:
         pending: list[StopIntent | StopArguments] = []

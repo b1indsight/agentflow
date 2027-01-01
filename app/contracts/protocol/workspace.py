@@ -20,6 +20,7 @@ from app.domain.models import (
     WorkspaceBinding,
     WorkspaceDiff,
 )
+from app.domain.tracing import TraceId
 
 
 class RenewPushCredential(_ExecutionCall):
@@ -84,6 +85,7 @@ class FlowArchived(ToolCall):
     """Release Worker resources for a completed Attempt."""
 
     method: Literal["worker.flow_archived"]
+    trace_id: TraceId
     flow_id: int = Field(gt=0)
     attempt_id: int = Field(gt=0)
 

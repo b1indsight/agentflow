@@ -63,7 +63,7 @@ class Dispatcher[Incoming: Message]:
         self.validation_error: Callable[[ValidationErrorResult, Incoming], Awaitable[None]]
         self.published: Callable[[], None] | None = None
         self.poll: Callable[[], Awaitable[float | None]] | None = None
-        self.before_item: Callable[[ToolCall | ToolResult, Incoming], Awaitable[None]] | None = None
+        self.item_scope: Callable[[ToolCall | ToolResult], AbstractAsyncContextManager[None]] | None = None
         self.disconnected: Callable[[Exception], Awaitable[None]] | None = None
         self.failed: Callable[[Exception], Awaitable[int]] | None = None
         self.closed: Callable[[], None] | None = None
@@ -205,7 +205,7 @@ class Dispatcher[Incoming: Message]:
         validation_error: Callable[[ValidationErrorResult, Incoming], Awaitable[None]],
         published: Callable[[], None] | None = None,
         poll: Callable[[], Awaitable[float | None]] | None = None,
-        before_item: Callable[[ToolCall | ToolResult, Incoming], Awaitable[None]] | None = None,
+        item_scope: Callable[[ToolCall | ToolResult], AbstractAsyncContextManager[None]] | None = None,
         failed: Callable[[Exception], Awaitable[int]] | None = None,
         disconnected: Callable[[Exception], Awaitable[None]] | None = None,
         closed: Callable[[], None] | None = None,
@@ -221,7 +221,7 @@ class Dispatcher[Incoming: Message]:
         self.unmatched_reply = unmatched_reply
         self.validation_error = validation_error
         self.published, self.poll = published, poll
-        self.before_item = before_item
+        self.item_scope = item_scope
         self.failed, self.closed = failed, closed
         self.disconnected = disconnected
         self.rejected = rejected
@@ -258,9 +258,11 @@ class Dispatcher[Incoming: Message]:
         async def react() -> None:
             async with self.message_scope(message) as active:
                 for item, handle in items:
-                    if self.before_item is not None:
-                        await self.before_item(item, message)
-                    await handle()
+                    if self.item_scope is None:
+                        await handle()
+                    else:
+                        async with self.item_scope(item):
+                            await handle()
             if active and self._record_activity is not None:
                 self._record_activity()
 

@@ -72,6 +72,7 @@ def assignment_args(
             bot_login="agentflow[bot]", bot_user_id=7654321,
         )
     return execution.AssignmentArguments(
+        trace_id="1" * 32,
         job_id=job_id, flow_id=flow_id, assignment_token=assignment_token,
         workspace=workspace, generation=generation, task=task, secret=secret,
     )

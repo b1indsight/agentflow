@@ -358,7 +358,7 @@ class ActivityStore(Repository):
         keys = [item.key, stored_alias] if stored_alias else [item.key]
         with self._db.transaction() as tx:
             row = tx.one(
-                "SELECT c.activity_version,f.history_only FROM console_flows c"
+                "SELECT c.activity_version,f.history_only,f.trace_id FROM console_flows c"
                 " JOIN flows f ON f.id=c.flow_id WHERE c.flow_id=%s FOR UPDATE OF c", (flow_id,),
             )
             if row is None:
@@ -420,7 +420,7 @@ class ActivityStore(Repository):
             if item.source == "flow" and item.kind in _FLOW_FACT_TITLES:
                 assert item.attempt_id is not None
                 source = _fact_trigger(item.kind, metadata)
-                tx.spans.transition(flow_id, item.attempt_id, version, item.kind,
+                tx.spans.transition(row["trace_id"], flow_id, item.attempt_id, version, item.kind,
                                     source if isinstance(source, int) else None)
             if item.source == "issue.description" and not item.deleted:
                 tx.exec(

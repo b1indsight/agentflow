@@ -28,14 +28,14 @@ def seed(store: Store, count: int) -> None:
     """Keep the real triggers and indexes, with one Attempt and one completed Job per archive."""
     with store.database.transaction() as tx:
         tx.exec("""
-            INSERT INTO flows(repo,issue_number,state,archive_reason,archived_at,created_at,updated_at)
-            SELECT 'old/repo',n,'archived','succeeded',now(),now(),now() FROM generate_series(1,%s) n
+            INSERT INTO flows(trace_id,repo,issue_number,state,archive_reason,archived_at,created_at,updated_at)
+            SELECT lpad(to_hex(n),32,'0'),'old/repo',n,'archived','succeeded',now(),now(),now() FROM generate_series(1,%s) n
         """, (count,))
         tx.exec("INSERT INTO attempts(flow_id,created_at,updated_at) SELECT id,now(),now() FROM flows")
         tx.exec("UPDATE flows f SET current_attempt_id=a.id FROM attempts a WHERE a.flow_id=f.id")
         tx.exec("""
-            INSERT INTO jobs(flow_id,attempt_id,kind,state,created_at,updated_at)
-            SELECT id,current_attempt_id,'initial','done',now(),now() FROM flows
+            INSERT INTO jobs(trace_id,flow_id,attempt_id,kind,state,created_at,updated_at)
+            SELECT trace_id,id,current_attempt_id,'initial','done',now(),now() FROM flows
         """)
     for name in ("flows", "attempts", "jobs", "console_activity", "console_flows"):
         store.database.exec(f"ANALYZE {name}")

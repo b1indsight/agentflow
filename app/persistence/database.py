@@ -44,6 +44,7 @@ from app.persistence.schema import (
     SCHEDULING_SCHEMA,
     SCHEMAS,
     TASK_SCHEDULES,
+    TRACE_SCHEMA,
     WORKER_IDENTITIES,
 )
 from app.telemetry.tracing import TransactionSpans
@@ -266,6 +267,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         " AND NOT attisdropped AND NOT attnotnull"
     ).fetchone():
         updates.extend(BASE_BRANCH_UPGRADE)
+    if not {("flows", "trace_id"), ("jobs", "trace_id")} <= columns:
+        updates.append(TRACE_SCHEMA)
     for probe, ddl in _SCHEMA_PROBES:
         if connection.execute(probe).fetchone():
             updates.extend(ddl)

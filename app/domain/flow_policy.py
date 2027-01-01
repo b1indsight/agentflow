@@ -9,6 +9,7 @@ from typing import Literal, NamedTuple
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.domain.models import WORKING_STATES, ArchiveReason, Flow, FlowState
+from app.domain.tracing import TraceId
 
 
 class FlowEvent(StrEnum):
@@ -146,9 +147,9 @@ def fact_kind(event: FlowEvent) -> str:
     return "archive" if event is FlowEvent.ATTEMPT_ARCHIVED else event.value
 
 
-def replay_flow(flow_id: int, facts: Sequence[VersionedFlowFact], *, task_content: str | None) -> Flow:
+def replay_flow(flow_id: int, facts: Sequence[VersionedFlowFact], *, task_content: str | None, trace_id: TraceId) -> Flow:
     """Return the final state of the same walk used for versioned diagnostics."""
-    steps = replay_steps(flow_id, facts, task_content=task_content)
+    steps = replay_steps(flow_id, facts, task_content=task_content, trace_id=trace_id)
     final = next(steps).after
     for step in steps:
         final = step.after
@@ -156,7 +157,7 @@ def replay_flow(flow_id: int, facts: Sequence[VersionedFlowFact], *, task_conten
 
 
 def replay_steps(
-    flow_id: int, facts: Sequence[VersionedFlowFact], *, task_content: str | None,
+    flow_id: int, facts: Sequence[VersionedFlowFact], *, task_content: str | None, trace_id: TraceId,
 ) -> Iterator[ReplayStep]:
     """Walk an ordered, upper-bounded ledger from its last origin, or raise on the first failure."""
     start = next((i for i in reversed(range(len(facts))) if facts[i].fact.kind in ORIGIN_KINDS), None)
@@ -168,7 +169,7 @@ def replay_steps(
         before = flow
         try:
             if flow is None:
-                flow = _origin(flow_id, fact, task_content)
+                flow = _origin(flow_id, fact, task_content, trace_id)
                 selected.add(fact.attempt_id)
             else:
                 if fact.kind == FlowEvent.ATTEMPT_STARTED:
@@ -184,7 +185,7 @@ def replay_steps(
         yield ReplayStep(version, observed_at, fact, before, flow)
 
 
-def _origin(flow_id: int, origin: FlowFact, task_content: str | None) -> Flow:
+def _origin(flow_id: int, origin: FlowFact, task_content: str | None, trace_id: TraceId) -> Flow:
     if origin.metadata["task_digest"] != task_digest(task_content):
         raise ValueError(f"Flow {flow_id} task content does not match its ledger digest")
     # A snapshot carries every ledger column; creation carries only the inputs.
@@ -195,7 +196,7 @@ def _origin(flow_id: int, origin: FlowFact, task_content: str | None) -> Flow:
     )
     columns.pop("task_digest")
     columns.pop("turn", None)
-    flow = Flow.model_validate({**columns, "id": flow_id, "task_content": task_content})
+    flow = Flow.model_validate({**columns, "id": flow_id, "trace_id": trace_id, "task_content": task_content})
     if flow.current_attempt_id != origin.attempt_id:
         raise ValueError("snapshot ownership differs from its Attempt")
     return flow

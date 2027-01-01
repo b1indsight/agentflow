@@ -434,7 +434,7 @@ class ControlService:
     def retry(self, flow: Flow) -> bool:
         """Requeue eligible work, returning False when an active Flow needs no retry."""
         with (
-            execution_span("retry", flow_id=flow.id, attempt_id=flow.current_attempt_id),
+            execution_span("retry", trace_id=flow.trace_id, flow_id=flow.id, attempt_id=flow.current_attempt_id),
             self.database.transaction() as tx,
         ):
             attempts_tx = AttemptStore(tx)

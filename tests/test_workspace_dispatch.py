@@ -190,6 +190,7 @@ async def test_demand_concurrent_dispatch_stop_and_result_isolate_workspaces(
             chain = {s.name: s for s in spans() if s.attributes.get("agentflow.job_id") == finished}
             assert "agentflow.replay" not in chain["agentflow.result.send"].attributes
             parent = dispatches[finished]
+            assert parent.context.trace_id == int(finished_job.trace_id, 16)
             for operation in ("execute", "result.send", "result.receive", "result.apply"):
                 child = chain[f"agentflow.{operation}"]
                 assert child.parent is not None and child.parent.span_id == parent.context.span_id

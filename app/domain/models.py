@@ -36,6 +36,7 @@ from app.domain.attempts import (  # noqa: F401 -- public model imports
 from app.domain.delivery_models import DeliveryReceipt
 from app.domain.identity import IdentityRef
 from app.domain.jobs import CodingPurpose, JobKind, JobState
+from app.domain.tracing import TraceId
 from app.github.apps import PushCapability  # noqa: F401 -- public model import
 
 # --------------------------------------------------------------------------- 枚举
@@ -150,6 +151,7 @@ class Flow(BaseModel):
     """Stable task lifecycle with either live Issue input or persisted direct content."""
 
     id: int
+    trace_id: TraceId = Field(frozen=True)
     priority: FlowPriority | None = None
     scheduling_misses: int = 0
     child_flow_ids: list[int] = Field(default_factory=lambda data: [data["id"]])
@@ -242,6 +244,7 @@ WORKSPACE_KINDS = (JobKind.INITIAL, JobKind.ASK, JobKind.CODING)
 
 class Job(BaseModel):
     id: int
+    trace_id: TraceId = Field(frozen=True)
     flow_id: int | None
     attempt_id: int | None = Field(frozen=True)
     kind: JobKind

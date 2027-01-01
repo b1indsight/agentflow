@@ -37,6 +37,7 @@ from app.domain.models import (
     Job,
 )
 from app.domain.prerequisites import UpstreamEvidence
+from app.domain.tracing import new_trace_id
 from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
 from app.persistence.attempt_archives import AttemptArchiveStore
@@ -351,9 +352,9 @@ class FlowStore(Repository):
         self.require_flow_capacity()
         now = self._db.now()
         return required(self._db.one(
-            "INSERT INTO flows(repo, issue_number, installation_id, task_content, base_branch, state,"
-            " created_at, updated_at, depends_on, priority) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
-            (repo, issue_number, installation_id, task_content, flow_base_branch(base_branch),
+            "INSERT INTO flows(trace_id, repo, issue_number, installation_id, task_content, base_branch, state,"
+            " created_at, updated_at, depends_on, priority) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *",
+            (new_trace_id(), repo, issue_number, installation_id, task_content, flow_base_branch(base_branch),
              decide_flow_state(None, FlowEvent.CREATED, archive_reason=None), now, now, [str(key) for key in ids], priority),
             model=Flow,
         ))
@@ -518,7 +519,8 @@ class FlowStore(Repository):
             if stored.history_only:
                 return None
             replayed = replay_flow(
-                flow_id, ActivityStore(tx).versioned_flow_facts(flow_id), task_content=stored.task_content,
+                flow_id, ActivityStore(tx).versioned_flow_facts(flow_id),
+                task_content=stored.task_content, trace_id=stored.trace_id,
             )
         return self.ledger_differences(replayed, stored)
 
@@ -664,7 +666,7 @@ class FlowStore(Repository):
         self.transition(flow, FlowEvent.ATTEMPT_ARCHIVED, now=flow.archived_at)
         attempts = AttemptStore(self._db)
         attempt = attempts.get_current_attempt(flow)
-        AttemptArchiveStore(self._db).enqueue(attempts.attempt_worker(attempt.id), flow.id, attempt.id)
+        AttemptArchiveStore(self._db).enqueue(attempts.attempt_worker(attempt.id), flow, attempt.id)
         self.release_flow_execution(flow.id)
 
     def observe_archived_merge(

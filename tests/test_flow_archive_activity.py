@@ -127,7 +127,10 @@ def test_delayed_old_attempt_merge_does_not_change_resumed_flow(store, activity,
     assert [job.kind for job in store.jobs.list_jobs(resumed.id)] == [JobKind.INITIAL] * 2
     assert store.attempts.get_current_attempt(archived).delivery.state is DeliveryState.MERGED
     assert store.attempts.get_delivery(resumed.id) == current_delivery
-    steps = list(replay_steps(resumed.id, activity.versioned_flow_facts(resumed.id), task_content=None))
+    steps = list(replay_steps(
+        resumed.id, activity.versioned_flow_facts(resumed.id), task_content=None, trace_id=resumed.trace_id,
+    ))
+    assert {step.after.trace_id for step in steps} == {archived.trace_id}
     archive, restart, merge, correction = steps[-4:]
     assert archive.after.state is FlowState.ARCHIVED
     assert restart.after.current_attempt_id == resumed.required_attempt_id

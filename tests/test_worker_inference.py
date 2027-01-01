@@ -133,7 +133,9 @@ async def test_pending_ask_result_honors_retry_after_and_resumes_coding(store, r
     assert required(store.jobs.get_job(naming.id)).state is JobState.DONE
     # An inbox sweep retries the stored result without a worker or a surviving parent.
     history = [s for s in spans() if s.attributes.get("agentflow.job_id") == naming.id]
-    assert sum(s.name == "agentflow.execute" for s in history) == 1
+    executed, = [s for s in history if s.name == "agentflow.execute"]
+    assert executed.attributes["agentflow.attempt_id"] == naming.attempt_id
+    assert {s.context.trace_id for s in history} == {int(flow.trace_id, 16)}
     recovered = [s for s in history if s.name == "agentflow.result.recover"][-1]
     assert recovered.parent is None and recovered.attributes["agentflow.context_missing"]
     applied, = [s for s in history if s.attributes.get("agentflow.result_state") == "done"]
@@ -854,6 +856,13 @@ def test_only_current_assignment_can_authorize_standalone_ask_once(store, infere
     assert store.jobs.get_job(queued.id) == claimed
 
     authorized = required(authorize(queued.id, "worker-a", "token", "epoch"))
+    args = ExecuteRequest.from_job(authorized, AskTask.from_job(authorized)).arguments
+    assert args.trace_id == queued.trace_id
+    assert args.flow_id is None and not args.journaled
+    assert args.log_attempt_id == queued.attempt_id
+    if with_flow:
+        assert args.trace_id == store.flows.get_flow(flow_id).trace_id
+        assert args.log_attempt_id is not None
     assert authorized.attempt == 1 and authorized.dispatch_authorized_at is not None
     assert authorized.lease_expires_at >= claimed.lease_expires_at
     assert authorize(queued.id, "worker-a", "token", "epoch") is None

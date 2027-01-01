@@ -70,6 +70,7 @@ from app.persistence.results import ResultStore, ToolCallStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.scheduling import WaitStore
 from app.plugins import emit_hook
+from app.telemetry.logging import job_fields
 from app.telemetry.tracing import execution_span, remote_parent
 
 MAX_ASK_BRANCH_RETRIES = 2
@@ -170,14 +171,16 @@ class ResultApplication:
         """
         async with self._result_locks.setdefault(job_id, asyncio.Lock()):
             job = self.jobs.get_job(job_id)
-            if job is not None and job.result_applied_at is not None:
+            if job is None:
+                raise ValueError(f"job {job_id} disappeared")
+            if job.result_applied_at is not None:
                 return job.state
-            if job and job.kind is JobKind.ARCHIVE and job.assigned_worker_id is not None:
+            if job.kind is JobKind.ARCHIVE and job.assigned_worker_id is not None:
                 raise ValueError("historical workspace archive results are read-only")
-            if (job and job.kind in {JobKind.INITIAL, JobKind.ASK}
+            if (job.kind in {JobKind.INITIAL, JobKind.ASK}
                     and job.verify_next_at is not None and self.database.now() < job.verify_next_at):
                 raise ResultPending(job.verify_last_error or "GitHub read deferred")
-            with execution_span("result.apply", job=job) as span:
+            with logger.contextualize(**job_fields(job)), execution_span("result.apply", job=job) as span:
                 state = await self._apply(job_id)
                 span.set_attribute("agentflow.result_state", state.value)
                 return state
@@ -211,7 +214,7 @@ class ResultApplication:
 
             await drain_bounded(
                 jobs, concurrency, recover,
-                on_error=lambda job: logger.exception("persisted result recovery failed for job {}", job.id),
+                on_error=lambda job: logger.bind(**job_fields(job)).exception("persisted result recovery failed"),
             )
 
     async def _apply(self, job_id: int) -> JobState:
@@ -243,6 +246,7 @@ class ResultApplication:
                 if current.attempt_id == flow.current_attempt_id:
                     flows.try_archive(flow.id)
                 flow = flows.get_flow(flow.id) or flow
+        logger.bind(event="job_result", reason_code="ok" if saved.state is JobState.DONE else "execution_failed").info("")
         self._finished(saved, saved.state, flow if effects.plan is not None else None)
         if plan is not None and flow is not None:
             self._after_commit(flow, current, plan, saved.state)
@@ -381,9 +385,7 @@ class ResultApplication:
                 flow.state is FlowState.ARCHIVED or current.attempt_id != flow.current_attempt_id
             ):
                 assert current.attempt_id is not None
-                AttemptArchiveStore(tx).enqueue(
-                    current.assigned_worker_id, flow.id, current.attempt_id,
-                )
+                AttemptArchiveStore(tx).enqueue(current.assigned_worker_id, flow, current.attempt_id)
             failure = None
         state = JobState.FAILED if failure else plan.state
         ask_retried: tuple[int, int] | None = None

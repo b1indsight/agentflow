@@ -80,7 +80,7 @@ def read_flow_replay(db: Database, flow_id: int, through_version: int | None) ->
     except FactDecodeFailure as error:
         # An earlier policy failure takes precedence over a later malformed row.
         if any(entry.fact.kind in ORIGIN_KINDS for entry in error.prefix):
-            replay_flow(flow_id, error.prefix, task_content=stored.task_content)
+            replay_flow(flow_id, error.prefix, task_content=stored.task_content, trace_id=stored.trace_id)
         raise
     if not facts:
         snapshot = db.scalar(
@@ -89,7 +89,7 @@ def read_flow_replay(db: Database, flow_id: int, through_version: int | None) ->
         )
         if snapshot is not None:
             raise ValueError(f"history available from snapshot v{snapshot} through v{head}")
-    steps = list(replay_steps(flow_id, facts, task_content=stored.task_content))
+    steps = list(replay_steps(flow_id, facts, task_content=stored.task_content, trace_id=stored.trace_id))
     differences = None
     if through == head:
         differences = list(FlowStore.ledger_differences(steps[-1].after, stored))

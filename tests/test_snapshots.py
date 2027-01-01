@@ -165,7 +165,7 @@ def test_attempt_only_job_only_and_equal_count_replacement(store, issue_flow, tm
     assert changes[-1]["flow_id"] == issue_flow.id
     assert changes[-1]["after_version"] == changes[-1]["through_version"]
     jobs = AttemptArchiveStore(db)
-    jobs.enqueue("w", issue_flow.id, attempt)
+    jobs.enqueue("w", issue_flow, attempt)
     snapshots.take_snapshot(db, before)
     db.exec("UPDATE jobs SET state='failed'")
     snapshots.take_snapshot(db, after)
@@ -173,7 +173,7 @@ def test_attempt_only_job_only_and_equal_count_replacement(store, issue_flow, tm
     assert job["entity"] == "jobs" and job["fields"]["state"]["after"] == "failed"
     assert interval["flow_id"] == issue_flow.id
     db.exec("DELETE FROM jobs")
-    jobs.enqueue("other", issue_flow.id, attempt)
+    jobs.enqueue("other", issue_flow, attempt)
     snapshots.take_snapshot(db, after)
     removed, added, interval = diff_snapshots(before, after)
     assert (removed["change"], added["change"]) == ("removed", "added")
@@ -188,8 +188,8 @@ def test_full_scope_history_and_private_payloads(store, tmp_path, service, monke
     store.flows.create_flow("another/repo", None, 42, task_content="PRIVATE task")
     with db.transaction() as tx:
         tx.exec("""
-            INSERT INTO flows(id,repo,issue_number,state,history_only,created_at,updated_at,archive_reason,archived_at)
-            VALUES (99,'old/repo',5,'archived',true,now(),now(),'abandoned',now());
+            INSERT INTO flows(id,trace_id,repo,issue_number,state,history_only,created_at,updated_at,archive_reason,archived_at)
+            VALUES (99,repeat('a',32),'old/repo',5,'archived',true,now(),now(),'abandoned',now());
             INSERT INTO attempts(id,flow_id,created_at,updated_at) VALUES(99,99,now(),now());
             UPDATE flows SET current_attempt_id=99 WHERE id=99;
             INSERT INTO flow_executions(flow_id,worker_id,workspace,generation,bound_at,released_at)

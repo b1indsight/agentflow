@@ -45,7 +45,7 @@ agentflow flow replay 42 --through-version 3
 
 如果 v3 为 `job_claimed`，应能看到 `queued` 变为 `running`。区间两端相同表示没有新的账本事实，直接检查 Job 和 Worker 的字段变化。区间为空值时先检查部署、采集顺序和历史范围。重放只读，不会重发任务。省略截止版本可核对当前行，`differences` 列出偏差字段。参见[联合测试](../../tests/test_snapshots.py)。
 
-开启[链路追踪](../architecture/components.md#一次派发的耗时在哪里查)后，先按部署、`agentflow.flow_id=42`、`agentflow.version=3`、`agentflow.committed=true` 查 `agentflow.transition`。再按 Job 和 Attempt 找到派发与执行记录。领取先于派发，两者可能拥有不同的 OTel Trace ID。采样、导出故障和事务回滚都可能影响查询结果，业务结论以账本为准。
+开启[链路追踪](../architecture/components.md#一次派发的耗时在哪里查)后，先按部署、`agentflow.flow_id=42`、`agentflow.version=3`、`agentflow.committed=true` 查 `agentflow.transition`。再按 Job 和 Attempt 找到派发与执行记录。领取先于派发，二者共用 Flow 的 `trace_id`，可分别从各自的根 Span 查看耗时。采样、导出故障和事务回滚都可能影响查询结果，业务结论以账本为准。
 
 ## Linux systemd（手动更新）
 

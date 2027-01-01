@@ -430,8 +430,9 @@ class WorkerRuntime:
             assignment.job_id, assignment.assignment_token,
         ):
             agent = None if isinstance(assignment.task, WorkspaceInitTask) else assignment.task.coding_agent
+            original = execution.state.assignment
             if previous.workspace != assignment.binding or previous.coding_agent != agent or (
-                execution.state.assignment is not None and execution.state.assignment != assignment
+                original is not None and not assignment.is_redelivery_of(original)
             ):
                 raise WorkerProtocolError("repeated assignment changed its execution target")
             return execution, previous

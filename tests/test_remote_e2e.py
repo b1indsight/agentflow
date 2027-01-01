@@ -806,7 +806,9 @@ async def test_workspace_failure_retries_initialization_before_coding(store, rem
             retry, = [s for s in spans() if s.name == "agentflow.retry"]
             assert retry.attributes["agentflow.flow_id"] == flow.id
             roots = [s for s in spans() if s.name == "agentflow.dispatch"]
-            assert len({s.context.trace_id for s in roots}) == len(jobs)
+            assert len(roots) == len(jobs)
+            assert {s.context.trace_id for s in [retry, *roots]} == {int(flow.trace_id, 16)}
+            assert len({s.context.span_id for s in roots}) == len(jobs)
             assert all(s.parent is None for s in roots)
 
 
@@ -860,6 +862,8 @@ async def test_relocated_worker_recovers_unacknowledged_result(
             replay, = [s for s in history if s.name == "agentflow.result.send"
                        and s.attributes.get("agentflow.replay")]
             assert replay.parent is None and replay.attributes["agentflow.context_missing"]
+            assert {s.context.trace_id for s in history} == {int(flow.trace_id, 16)}
+            assert replay.attributes["agentflow.attempt_id"] == record.attempt_id
             recovery, = [s for s in history if s.name == "agentflow.recovery"]
             assert recovery.attributes["agentflow.recovery_action"] == "replay_applied"
             assert recovery.attributes["agentflow.attempt_id"] == store.jobs.get_job(record.job_id).attempt_id
@@ -955,7 +959,7 @@ async def test_incoming_merge_then_own_delivery(store, remote_flow, tmp_path, mo
 
 
 async def test_running_worker_reconnects_to_new_controller_and_finishes_once(
-    store, remote_flow, server_runtime, skill_repository, monkeypatch,
+    store, remote_flow, server_runtime, skill_repository, monkeypatch, job_events,
 ):
     # Normal disconnect must not cancel the executor. Tools and terminal journal
     # replay on the new connection without a deployment pause or second execution.
@@ -995,6 +999,8 @@ async def test_running_worker_reconnects_to_new_controller_and_finishes_once(
             assert store.jobs.get_job(job.id).state is models.JobState.RUNNING
             assert store.jobs.get_job(job.id).result_received_at is None
 
+            # The replacement runs in the same process and must keep the shared event sink.
+            monkeypatch.setattr("app.controler.runtime.configure_logging", lambda *_: None)
             replacement = server_runtime(github=github)
             replacement.workers.recover_abandoned_assignments()
             monkeypatch.setattr(github, "repository_read_token", delayed_token)
@@ -1012,6 +1018,13 @@ async def test_running_worker_reconnects_to_new_controller_and_finishes_once(
             issue.set()
             await wait_until(lambda: session.load().acknowledged)
             assert len(agent.started) == 1
+            journal = session.load()
+            assert (journal.trace_id, journal.attempt_id) == (flow.trace_id, flow.required_attempt_id)
+            for current in store.jobs.list_jobs(flow.id):
+                rows = [e for e in job_events if e["job_id"] == current.id]
+                assert {"job_dispatched", "job_started", "job_result"} <= {e["event"] for e in rows}
+                assert {(e["trace_id"], e["attempt_id"]) for e in rows} == {(flow.trace_id, flow.required_attempt_id)}
+            assert any(e["event"] == "job_recovered" and e["job_id"] == job.id for e in job_events)
             assert owner.lease() is None
             assert store.jobs.get_job(job.id).state is models.JobState.DONE
             assert github.opened == ["feat/implement-task"]

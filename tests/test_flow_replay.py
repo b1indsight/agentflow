@@ -64,6 +64,8 @@ def test_claim_span_waits_for_commit_and_reports_rollback(store, spans, savepoin
         assert not failed.attributes["agentflow.committed"]
         assert failed.status.status_code.name == "ERROR"
     _, committed = claims()
+    assert committed.context.trace_id == failed.context.trace_id == int(flow.trace_id, 16)
+    assert committed.context.span_id != failed.context.span_id
     assert committed.attributes["agentflow.committed"]
     assert committed.attributes["agentflow.version"] == failed.attributes["agentflow.version"]
     assert committed.attributes["agentflow.attempt_id"] == flow.required_attempt_id
@@ -118,6 +120,8 @@ def test_reopen_preserves_the_archived_attempt_boundary(service, diagnose, spans
         result = diagnose("replay", flow.id, "--through-version", event["version"])
         assert json.loads(result.stdout)["current_attempt_id"] == owner.required_attempt_id
         span, = [s for s in spans() if s.attributes.get("agentflow.event") == event["event"]]
+        assert span.context.trace_id == int(flow.trace_id, 16)
+        assert span.attributes["agentflow.trace_id"] == flow.trace_id
         assert span.attributes["agentflow.version"] == event["version"]
         assert span.attributes["agentflow.attempt_id"] == owner.required_attempt_id
 

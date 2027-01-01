@@ -11,7 +11,7 @@
 | 谁在何时改变了 Flow 状态？ | [领取作业](../../app/persistence/assignments.py#L565)、[应用结果](../../app/controler/workflow/results.py#L682)等路径经过 [FlowStore.transition](../../app/persistence/flows.py#L439)，在业务事务内追加事实。[history](../../app/cli.py#L477) 跨轮次显示活动摘要。 | [事实查询](../../app/persistence/activity.py#L257)按版本排序但未返回版本。[普通转换](../../app/persistence/flows.py#L476)没有统一记录触发作业。需要展示版本、前后状态、轮次和有证据的触发来源。 |
 | 在某个版本，Flow 应是什么状态？ | [replay_flow](../../app/domain/flow_policy.py#L117) 从最近的创建或历史快照起算。[verify](../../app/persistence/flows.py#L505) 按账本列核对当前行，历史只读数据跳过。 | 目前只能直接核对最终结果。需要指定截止版本、定位首个失败事实，区分正常跳过、无法重放和状态偏差。 |
 | 两个时点之间，整个系统发生了什么？ | [批量 verify](../../app/cli.py#L446) 逐个 Flow 开事务。[指标快照](../../app/persistence/metrics.py#L13)给出聚合值。[数据库](../../app/persistence/database.py#L345)已支持可重复读的只读事务。 | 需在同一事务内导出实体及关联，保留每个 Flow 的事实版本。即使排队总数相同，也要看出哪两个任务交换了状态。 |
-| 一次派发在哪个环节耗时？ | 当前主线有[日志白名单](../../app/telemetry/logging.py#L39)和 [Prometheus 指标](../../app/telemetry/metrics.py#L60)。另一个 [PR #439 的设计](https://github.com/b1indsight/agentflow/blob/90174fff05cf42bb4c76b7bff52313b6b8a3f9e0/docs/plan/global-execution-trace-id.md)给同一 Flow 的多轮执行分配稳定的日志追踪 ID。 | 该设计尚未进入评估基线，范围限于日志关联。还需要真实的 Span 父子关系、跨进程传播、采样和 OTLP 导出。 |
+| 一次派发在哪个环节耗时？ | 当前主线有[日志白名单](../../app/telemetry/logging.py#L39)和 [Prometheus 指标](../../app/telemetry/metrics.py#L60)。[主线追踪标识](global-execution-trace-id.md)已覆盖同一 Flow 的多轮执行日志。 | 还需要真实的 Span 父子关系、跨进程传播、采样和 OTLP 导出。 |
 
 ## 实施步骤和验收条件
 
@@ -21,7 +21,7 @@
 | 2. 展示时间线并按版本重放 | 1 | 增加 `flow trace` 和 `flow replay`，让现有 `verify` 和新命令复用领域规则。 | 验证归档、重新开工、迟到的合并证据、版本跳号、错误归属及正文摘要不符。重放至最新版本与现有校验一致。 |
 | 3. 生成全系统快照 | 1 | 增加 `snapshot take`，在同一只读事务中分批导出状态及每个 Flow 的最后事实版本。 | 采集中途另一个事务领取作业，产物里 Flow、Job 和绑定只出现整组旧值或整组新值。失败无半份成品。 |
 | 4. 对照两份快照并回查 | 2、3 | 增加离线 `snapshot diff`。按实体报告增删和字段变化，给出受影响 Flow 的版本区间。 | 同一文件对照为空。总数不变的任务替换、仅轮次变化、只有 Job 变化都能定位。拒绝不完整或口径不兼容的文件。 |
-| 5. 串联控制端与 Worker | 1、核对 #439 最终接口 | 接入 OpenTelemetry，覆盖派发、执行、结果提交、重试和恢复。可与 2–4 并行。 | 测试收集器能按 Flow 找到两端 Span。并行 Job 不串线，补传不产生第二次执行，关闭采样或收集器离线不影响 1–4。 |
+| 5. 串联控制端与 Worker | 1、复用 #439 的稳定标识 | 接入 OpenTelemetry，覆盖派发、执行、结果提交、重试和恢复。可与 2–4 并行。 | 测试收集器能按 Flow 找到两端 Span。并行 Job 不串线，补传不产生第二次执行，关闭采样或收集器离线不影响 1–4。 |
 | 6. 联合验收与发布 | 2–5 | 用首次交付、掉线恢复、归档后重新开工串起快照、重放和链路查询，更新操作手册。 | 验证凭据和正文未导出，旧数据可读，协议升级失败可识别。用大量已归档任务测量采集耗时、峰值内存和对领取事务的影响。 |
 
 ## 验收演示
@@ -48,7 +48,7 @@ agentflow flow verify 42
 ### 单个 Flow 的状态由领域策略重建
 
 - 存储层提供 `versioned_flow_facts(flow_id, through_version)`，返回按版本升序的 `(version, observed_at, fact)`。沿用[账本筛选口径](../architecture/flow-ledger.md#L21)，保留事实的 `occurred_at`。版本只在一个 Flow 内可比，可以不连续。业务时间早于上一条时也按版本处理。
-- 领域层提供 `replay_steps(flow_id, facts, *, task_content)`，逐步给出版本、事件、轮次和转换前后的账本状态。原有 `replay_flow` 取同一过程的终态。来源和遥测字段与状态输入分开，禁止把观测字段混入起点模型、比较列或幂等判断。业务层已知触发 Job 时在写入处提供关联，不能按时间猜测。
+- 领域层提供 `replay_steps(flow_id, facts, *, task_content, trace_id)`，逐步给出版本、事件、轮次和转换前后的账本状态。原有 `replay_flow` 取同一过程的终态。来源和遥测字段与状态输入分开，禁止把观测字段混入起点模型、比较列或幂等判断。业务层已知触发 Job 时在写入处提供关联，不能按时间猜测。
 - 先按截止版本截断，再选最近的合法起点。展示区间的下限只过滤输出，前缀仍需重放。默认上限为本次读取的活动头，超出活动头或缺少起点要报错。历史快照之前缺少证据时声明可用范围。`history_only` 单列为跳过。任务原文仅在库内读取后供领域层校验摘要，输出只含允许展示的状态字段。
 - 保留 `history` 和 `verify` 的输出、退出码和锁语义。追踪、重放和快照采集共用[诊断入口](../../app/persistence/diagnostics.py)，只读取数据库配置，在一次可重复读的只读事务内检查现有结构。由[活动存储](../../app/persistence/activity.py)定义事实筛选条件，快照和重放共用。无建表权限的只读账号也应能完成采集和重放。
 
@@ -68,9 +68,9 @@ agentflow flow verify 42
 
 ### OpenTelemetry 关联执行过程，账本保留持久证据
 
-1. 实施前复核 [#439](https://github.com/b1indsight/agentflow/pull/439) 的实际合入接口。若已合入，复用其 Flow 级标识、原始轮次、作业归属和恢复逻辑。若尚未合入，按部署、Flow、Attempt 和 Job 的现有标识关联，省略缺失的全局标识，不重复迁移或另发一套 Flow ID。
-2. 遥测模块管理 SDK、采样和[批量 OTLP 导出](https://opentelemetry.io/docs/languages/python/exporters/)，默认关闭。以一次派发为一条执行链，Span 记录稳定的 `agentflow.trace_id`、Flow、Attempt、Job 和操作类型。区分跨重试不变的 Flow 标识和本次执行的 OTel Trace ID。保留原日志字段，增加 `otel_trace_id`、`span_id` 供精确跳转。单个 Flow 可查到多条执行链，避免长期持有跨数日的根 Span。
-3. [控制端派发](../../app/controler/workers/assignment_dispatch.py#L37)按作业注入 [W3C traceparent](https://opentelemetry.io/docs/languages/python/propagation/)。Worker 按分配提取上下文，执行、回传和控制端应用结果建立关联。按单项传递，不给整批[混合消息](../../app/contracts/protocol/messages.py#L170)套同一上下文。[严格协议](../../app/contracts/protocol/common.py#L32)随字段变更协调升版。恢复缺少上下文时按已验证的原 Job 关联，标明链路中断，不伪造父 Span。
+1. 复用 [#439](https://github.com/b1indsight/agentflow/pull/439) 持久化的 Flow 级标识、原始轮次、作业归属和恢复逻辑。无所属 Flow 的 Ask 保留自己的标识。重放时从存储的 Flow 读取标识，状态事实不携带它。
+2. 遥测模块管理 SDK、采样和[批量 OTLP 导出](https://opentelemetry.io/docs/languages/python/exporters/)，默认关闭。同一 Flow 的日志、OTel Trace 和 Span 属性 `agentflow.trace_id` 共用持久化的 `trace_id`。控制端和 Worker 各自生成 `span_id`，用 `traceparent` 连接同一 Trace 下的父子操作。重试和重新开工沿用 Trace ID，每次派发独立开始，避免长期持有跨数日的根 Span。
+3. [控制端派发](../../app/controler/workers/assignment_dispatch.py#L37)按作业注入 [W3C traceparent](https://opentelemetry.io/docs/languages/python/propagation/)。Worker 按分配提取上下文，执行、回传和控制端应用结果建立关联。按单项传递，不给整批[混合消息](../../app/contracts/protocol/messages.py#L170)套同一上下文。[严格协议](../../app/contracts/protocol/common.py#L32)随字段变更协调升版。恢复缺少上下文或父 Trace ID 不匹配时按已验证的原 Job 关联，标明链路中断，不伪造父 Span。
 4. 活动存储在写入事实时提供 Flow ID、版本和事件。数据库事务负责传递保存点和最外层事务的结果，遥测模块在最外层提交后才将状态变更 Span 标为成功。回滚的版本可以复用，因此用时间线的 `(flow_id, version)` 只查已提交的 Span，用原始轮次和 Job 检索相关派发。重试、回滚和回执补传分别标记。遥测字段不参与权限、结果摘要和去重，不能把上下文当作身份凭证。禁传任意 baggage、原始消息和模型内容。不增加按 Flow 区分的 Prometheus 标签。导出使用有界队列，超时或丢弃可观测，导出故障不能阻塞业务事务。
 
 实现时同步更新[组件职责](../architecture/components.md)、[事实账本](../architecture/flow-ledger.md)、[工作端存储](../architecture/worker-storage.md)、[首次交付](../feature-walkthroughs/first-delivery.md)、[恢复流程](../feature-walkthroughs/recovery.md)和[运维手册](../operations/runbook.md)，在操作示例旁链接对应行为测试。

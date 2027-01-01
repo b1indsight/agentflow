@@ -43,6 +43,16 @@ from app.worker.state.record import ExecutionRecord
 from app.worker.workspace.vcs import VcsOutcome
 
 
+def execution_fields(
+    work: AssignmentArguments | ExecutionRecord, worker_id: str,
+) -> dict[str, str | int | None]:
+    """Keep the same log identity when only the durable execution record survives."""
+    return {
+        "trace_id": work.trace_id, "flow_id": work.flow_id, "job_id": work.job_id, "worker_id": worker_id,
+        "attempt_id": work.log_attempt_id if isinstance(work, AssignmentArguments) else work.attempt_id,
+    }
+
+
 class FlowToolCallError(WorkerProtocolError):
     """A classified control-plane tool rejection surfaced to the local MCP caller."""
 
@@ -169,16 +179,14 @@ class WorkerExecution:
             current_process.reset(token)
 
     def _launch(self, assignment: AssignmentArguments) -> None:
-        with logger.contextualize(
-            flow_id=assignment.flow_id, job_id=assignment.job_id, worker_id=self.worker_id
-        ):
+        with logger.contextualize(**execution_fields(assignment, self.worker_id)):
             task = asyncio.create_task(self._execute(assignment))
             self._run = _ActiveRun(task)
             task.add_done_callback(self._execution_finished)
 
     async def _execute(self, assignment: AssignmentArguments) -> ExecutionResult:
         with execution_span(
-            "execute", flow_id=assignment.flow_id, attempt_id=assignment.task.attempt_id,
+            "execute", trace_id=assignment.trace_id, flow_id=assignment.flow_id, attempt_id=assignment.log_attempt_id,
             job_id=assignment.job_id, parent=remote_parent(self.context.traceparent),
         ):
             self.context.traceparent = current_traceparent()
@@ -248,13 +256,18 @@ class WorkerExecution:
         return record.recovery(executor_active=self.lease() is not None)
 
     def result_for_registration(self) -> TerminalPayload | None:
-        """Expose only unacknowledged, non-stopping completion for the Register acceptance call."""
+        """Expose only the payload to registration callers."""
+        record = self.pending_result()
+        return record.terminal if record is not None else None
+
+    def pending_result(self) -> ExecutionRecord | None:
+        """Read the terminal and its original ownership together, including after restart."""
         if self._fenced:
             return None
         record = self._collect_finished() or self.state.load()
         if record is None or record.acknowledged or record.stopped is not None:
             return None
-        return record.terminal
+        return record if record.terminal is not None else None
 
     def resume(self, message: RecoveryDecision, record: ExecutionRecord | None = None) -> None:
         """Rebind the original work without launching another execution."""
@@ -454,8 +467,9 @@ class WorkerExecution:
             self._stop[1].done()
             and (self._stop[1].exception() is not None or self._stop[1].result() is None)
         ):
-            task = asyncio.create_task(self._stop_execution(request))
-            task.add_done_callback(self._stop_finished)
+            with logger.contextualize(**execution_fields(record, self.worker_id)):
+                task = asyncio.create_task(self._stop_execution(request))
+                task.add_done_callback(self._stop_finished)
             self._stop = request, task
         return await asyncio.shield(self._stop[1])
 

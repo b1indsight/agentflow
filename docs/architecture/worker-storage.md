@@ -1,6 +1,6 @@
 # Worker 需要持久化哪些数据？SQLite 适合存什么？
 
-每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库版本 12 包含以下表。
+每个 worker 在自己的根目录使用一份私有数据库 `worker.sqlite3`。数据库版本 13 包含以下表。
 
 | 表 | 保存内容 | 读写单位 |
 |---|---|---|
@@ -18,7 +18,7 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 ## 执行上下文的保存范围
 
-[协议 v75](../../app/contracts/protocol/common.py) 要求两端协调升级，即使关闭遥测也要使用相同版本。v74 已用于 Flow 级稳定标识 `trace_id`，不支持逐项传播。[执行协议](../../app/contracts/protocol/execution.py)在 `ExecuteRequest`、`ExecuteResult`、`AcceptResultRequest` 每个载荷项上分别携带可选的 W3C `traceparent`。日志中的 `otel_trace_id` 和 `span_id` 来自当前采样的执行链，与跨派发保留的 `trace_id` 分开。缺失或无效的 `traceparent` 不影响分配凭据、调用编号和摘要校验。没有消息级上下文，也不接受 baggage。见[混合消息和终态身份测试](../../tests/test_protocol.py)。
+[协议 v75](../../app/contracts/protocol/common.py) 要求两端协调升级，即使关闭遥测也要使用相同版本。v74 已用于 Flow 级稳定标识 `trace_id`，不支持逐项传播。[执行协议](../../app/contracts/protocol/execution.py)在 `ExecuteRequest`、`ExecuteResult`、`AcceptResultRequest` 每个载荷项上分别携带可选的 W3C `traceparent`。执行日志与 Span 共用 `trace_id`。跨进程只接续同一 Trace 的父 Span，每个操作的 `span_id` 由本地 SDK 生成。缺失或无效的 `traceparent` 不影响分配凭据、调用编号和摘要校验。没有消息级上下文，也不接受 baggage。见[混合消息和终态身份测试](../../tests/test_protocol.py)。
 
 [ExecutionContext](../../app/worker/execution/executor.py) 只在内存保留本次分配的 OTel 上下文。换连接时可继续用原执行 Span 关联回传，换作业时重置。`traceparent` 不进入 SQLite 执行记录、终态摘要或回执编号，v75 无需为它迁移数据。进程重启后从日志补传时缺少原父级，按[恢复流程](../feature-walkthroughs/recovery.md#如何区分重试和补传)核对原 Job。
 
@@ -68,7 +68,7 @@ CREATE TABLE executions (
     root_identity TEXT NOT NULL, acknowledged INTEGER NOT NULL,
     workspace TEXT, workspace_bound INTEGER NOT NULL DEFAULT 0,
     execution_nonce TEXT, stopped TEXT,
-    version INTEGER NOT NULL, coding_agent TEXT
+    version INTEGER NOT NULL, coding_agent TEXT, trace_id TEXT, attempt_id INTEGER
 );
 
 CREATE TABLE file_links (handle TEXT PRIMARY KEY, backend TEXT NOT NULL, source TEXT NOT NULL);
@@ -117,6 +117,8 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 {
   "flow_id": 3,
   "job_id": 5,
+  "trace_id": "3c9fda03ea8546f2b07f51a8be37d459",
+  "attempt_id": 8,
   "assignment_token": "assignment-1",
   "state": "started",
   "result_digest": null,
@@ -197,7 +199,9 @@ Flow 3 的 Job 5 已开始，结果尚未产生，ACK 标记为 0。下面按列
 
 ## 迁移与验证
 
-新库直接建 v12。升级 v11 时，已确认的旧版终态转入 `acknowledged_terminal`，保留原始摘要。升级前须结清回执。各 Worker 首次打开数据库时在本机自动升级，旧 Attempt 的续聊绑定不会重建。见[升级步骤](../operations/upgrade.md#从-v72-迁移至-v73)。v3–v10 库首次打开时，在同一写事务内按原版本升级，最后更新 `user_version`。v10 已按字节索引历史，升级时不改历史和附件。迁移先检查旧归档退休标记，再清除墓碑和部分索引，重建执行表。保留 `archive_task` 和 `acknowledged_terminal`，归档行仍可按 Flow 读取，启动扫描跳过归档任务。
+新库直接建 v13。升级 v12 时，在 `executions` 增加可空的 `trace_id` 和 `attempt_id`。新分配保存控制端提供的 Flow 追踪 ID 和原轮次，恢复日志从本地记录取值。旧记录留空，补传时由控制端查询 Job，终态和摘要不变。
+
+升级 v11 时，已确认的旧版终态转入 `acknowledged_terminal`，保留原始摘要。升级前须结清回执。各 Worker 首次打开数据库时在本机自动升级，旧 Attempt 的续聊绑定不会重建。见[升级步骤](../operations/upgrade.md#从-v72-迁移至-v73)。v3–v10 库首次打开时，在同一写事务内按原版本升级，最后更新 `user_version`。v10 已按字节索引历史，升级时不改历史和附件。迁移先检查旧归档退休标记，再清除墓碑和部分索引，重建执行表。保留 `archive_task` 和 `acknowledged_terminal`，归档行仍可按 Flow 读取，启动扫描跳过归档任务。
 
 [旧格式转换](../../app/worker/state/legacy.py)由数据库升级和离线导入共用。旧槽位的 `slot_id` 改为 `workspace`，嵌套绑定与槽位的仓库、目录编号和代次一致时才提取 `flow_id`。代次兼容旧清单中的整数字符串。升级提交前按启动时的规则检查清单，包括 Worker 身份、根目录记录和槽位约束。缺失必需记录、格式损坏或绑定冲突都会回滚整次升级。旧调用的 `fallback` 归入 `start`，移除 `after_push_expiry`。后续只向 `executions.invocations` 追加明细，保留已有的 `job/<id>/invocation/<n>` 键。回退 v10 前需恢复升级前的备份。
 

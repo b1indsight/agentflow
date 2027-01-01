@@ -66,6 +66,7 @@ from app.contracts.protocol.messages import (
     WorkerPayload,
 )
 from app.contracts.protocol.tools import FlowToolResponse
+from app.contracts.protocol.workspace import FlowArchived
 from app.contracts.validation import RejectedMessage
 from app.domain.ask import (
     AskFailure,
@@ -75,7 +76,7 @@ from app.domain.models import WorkspaceInventory
 from app.telemetry.tracing import current_traceparent, execution_span, remote_parent
 from app.worker.async_utils import shield_join
 from app.worker.errors import WorkerProtocolError
-from app.worker.execution.lifecycle import WorkerExecution
+from app.worker.execution.lifecycle import WorkerExecution, execution_fields
 from app.worker.transport.framing import (
     WorkerConnectionState,
     heartbeat_message,
@@ -85,6 +86,7 @@ from app.worker.transport.workspace import WorkerWorkspaceCallbacks
 
 if TYPE_CHECKING:
     from app.worker.runtime import WorkerRuntime
+    from app.worker.state.record import ExecutionRecord
 
 RESOURCE_REPORT_INTERVAL = 15.0
 
@@ -123,11 +125,11 @@ class _Job:
             return None
         return self.execution.lease() if self.execution is not None else None
 
-    def take_terminal(self) -> TerminalPayload | None:
+    def take_terminal(self) -> ExecutionRecord | None:
         """Reserve one publication until journal acknowledgement or provider disposal."""
         if self.result_ack or self.stop is not None or self.execution is None or self.execution.lease() is not None:
             return None
-        return self.execution.result_for_registration()
+        return self.execution.pending_result()
 
     def matches(self, error: ValidationErrorResult) -> bool:
         key = error.method, error.reply_to
@@ -175,7 +177,7 @@ class WorkerStateCallbacks:
             message_scope=self.message_scope,
             unmatched_reply=self.on_unmatched_reply,
             validation_error=self.on_error,
-            before_item=self.before_item,
+            item_scope=self.item_scope,
             closed=self.on_closed,
             unrouted=self.on_unrouted,
             rejected=self.on_rejected,
@@ -196,9 +198,20 @@ class WorkerStateCallbacks:
     async def on_unrouted(self, item: ToolCall, message: ServerMessageUnion) -> None:
         raise WorkerProtocolError("unregistered message route")
 
-    async def before_item(self, item: ToolCall | ToolResult, message: ServerMessageUnion) -> None:
+    @asynccontextmanager
+    async def item_scope(self, item: ToolCall | ToolResult) -> AsyncIterator[None]:
+        """Bind trace metadata only for the duration of this incoming operation."""
         if self._recovery_required and not isinstance(item, ValidationErrorResult):
             raise WorkerProtocolError("critical protocol payload rejected; recovery required")
+        if isinstance(item, FlowArchived):
+            with logger.contextualize(trace_id=item.trace_id, attempt_id=item.attempt_id,
+                                      flow_id=item.flow_id, worker_id=self.worker_id):
+                yield
+        elif isinstance(item, ExecuteRequest):
+            with logger.contextualize(**execution_fields(item.arguments, self.worker_id)):
+                yield
+        else:
+            yield
 
     @asynccontextmanager
     async def message_scope(self, message: ServerMessageUnion) -> AsyncIterator[None]:
@@ -340,6 +353,7 @@ class WorkerStateCallbacks:
                 continue
             if execution.lease() is not None:
                 execution.resume_active(record)
+            logger.bind(event="job_recovered", reason_code="ok", **execution_fields(record, self.worker_id)).info("")
             job.authorized = True
 
     def on_closed(self) -> None:
@@ -387,12 +401,13 @@ class WorkerStateCallbacks:
             current = execution.state.assignment
             if current is not None and current.job_id != job_id:
                 continue
-            terminal = job.take_terminal()
-            if terminal is not None and terminal.job_id == job_id:
+            record = job.take_terminal()
+            if record is not None and record.job_id == job_id:
+                terminal = record.terminal
+                assert terminal is not None
                 with execution_span(
-                    "result.send", job_id=terminal.job_id,
-                    flow_id=execution.state.flow_id if execution.state.journaled else None,
-                    attempt_id=current.task.attempt_id if current else None,
+                    "result.send", trace_id=record.trace_id, job_id=record.job_id,
+                    flow_id=record.flow_id, attempt_id=record.attempt_id,
                     parent=remote_parent(execution.context.traceparent),
                     replay=job.reported_terminal,
                 ):
@@ -444,11 +459,14 @@ class WorkerStateCallbacks:
         existing = self._jobs.get(arguments.job_id)
         # Redelivery must not produce a competing busy receipt while the original claim is active.
         if (existing is not None and existing.execution is not None
-                and existing.execution.state.assignment == arguments and existing.execution.has_active_task):
+                and existing.execution.has_active_task and arguments.is_redelivery_of(existing.execution.state.assignment)):
             return
         if not arguments.journaled and (arguments.job_id in self._jobs or any(
                 j.execution is not None and not j.execution.state.journaled for j in self._jobs.values())):
-            with execution_span("result.send", job_id=arguments.job_id, parent=remote_parent(call.traceparent)):
+            with execution_span(
+                "result.send", trace_id=arguments.trace_id, job_id=arguments.job_id,
+                attempt_id=arguments.log_attempt_id, parent=remote_parent(call.traceparent),
+            ):
                 await self.send_terminal(Failed(
                     job_id=arguments.job_id, assignment_token=arguments.assignment_token,
                     error=AskFailure(code="busy"),
@@ -553,7 +571,9 @@ class WorkerStateCallbacks:
             delay = 1
             while (receipt := await execution.stop(fence)) is None:
                 if delay == 1:
-                    logger.bind(job_id=call.arguments.job_id).warning("Stop verification pending, will retry")
+                    record = execution.state.load()
+                    if record is not None and record.job_id == fence.job_id:
+                        logger.bind(**execution_fields(record, self.worker_id)).warning("Stop verification pending, will retry")
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 30)
             return receipt
