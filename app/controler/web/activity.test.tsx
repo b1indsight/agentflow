@@ -134,6 +134,29 @@ test("identity projection preserves ownership values and missingness without ret
   assert.notEqual(identity.metadata, full.metadata);
 });
 
+test("workflow reply copies stay out of rows and provenance without shifting raw indexes", () => {
+  const result = (key: string, overrides: Partial<ActivityItem> = {}) =>
+    record(key, { source: "workflow_result", kind: "message", ...overrides });
+  const records = [
+    result("workflow_result:12"),
+    record("worker:1", { kind: "message" }),
+    result("job:13:result"),
+    result("notification:published", { metadata: { recipient: "user:owner" } }),
+    result("notification:failed", { metadata: { recipient: null } }),
+    result("job:14:result", { kind: "failure" }),
+    result("scheduling:15:opened"),
+    record("task", { source: "agent_task", kind: "message" }),
+  ].map(activityIdentity);
+  const rows = buildConversationRows(records, new Set());
+  assert.deepEqual(
+    rows.map((row) => row.kind === "body" && row.rawIndex),
+    [1, 4, 5, 6, 7],
+  );
+  assert.equal(sameActivityGroup(records[3], records[4]), false);
+  assert.equal(conversationProvenanceRange(records, 4), null);
+  assert.deepEqual(buildConversationRows(records.slice(2, 4), new Set()), []);
+});
+
 test("command snapshots only update calls with matching ownership and call ID", () => {
   // A later session can reuse a process number. A cleared snapshot carries no exit code.
   const call = record("start", {

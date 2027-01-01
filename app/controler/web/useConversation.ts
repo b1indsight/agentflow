@@ -94,7 +94,7 @@ export function useConversationCached(id: number) {
 /** Project only the fields needed for grouping, provenance boundaries and logical navigation. */
 export function activityIdentity(entry: ActivityItem): ActivityIdentity {
   const metadata: ActivityIdentity["metadata"] = {};
-  for (const key of ["attempt_id", "call_id"] as const)
+  for (const key of ["attempt_id", "call_id", "recipient"] as const)
     if (Object.hasOwn(entry.metadata, key)) metadata[key] = entry.metadata[key];
   return {
     key: entry.key,

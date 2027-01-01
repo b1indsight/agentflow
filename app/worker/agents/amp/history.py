@@ -29,6 +29,7 @@ from app.worker.agents.history_file import (
     MAX_PAGE,
     HistoryPageBuilder,
     HistoryReaders,
+    assistant_text,
     check_boundary,
     fit_history_item,
     masked_message,
@@ -159,7 +160,10 @@ def _project_block(
     if kind == "thinking":
         return None
     if kind == "text" and isinstance(block, dict) and isinstance(block.get("text"), str):
-        text = redact_agent_text(block["text"], secrets)
+        text = block["text"]
+        if role == "assistant" and not automated:
+            text = assistant_text(text)
+        text = redact_agent_text(text, secrets)
         return HistoryItem(
             id=item_id, timestamp=timestamp, role="system" if automated else role,
             kind="message", content=ConversationContent(text=text),

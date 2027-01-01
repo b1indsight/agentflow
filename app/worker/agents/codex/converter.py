@@ -26,6 +26,7 @@ from app.worker.agents.history_file import (
     MASKED,
     MAX_LOCAL_FILES,
     LocalFileItem,
+    assistant_text,
     masked_message,
 )
 from app.worker.history_redaction import (
@@ -171,6 +172,8 @@ def redact_blocks(
 ) -> tuple[str, dict[tuple[int, int], InlineMedia]]:
     """Redact text before computing media spans. Composer uploads already have controller links."""
     texts = [text if text is not None else MASKED for text, _ in values]
+    if role == "assistant" and not any(url for _, url in values):
+        return redact_history_text(assistant_text("\n".join(texts)), secrets), {}
     images = role == "tool" or role == "user" and not re.search(r"^image:[a-f0-9]{64}$", "\n".join(texts), re.MULTILINE)
     parts: list[str] = []
     spans: dict[tuple[int, int], InlineMedia] = {}

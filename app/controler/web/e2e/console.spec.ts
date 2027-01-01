@@ -7345,6 +7345,55 @@ test("direct Flow cards use Flow IDs for null titles and preserve PR and Issue i
 });
 
 for (const width of [1440, 390]) {
+  test(`worker file reply appears once alongside workflow diagnostics at ${width}px`, async ({
+    page,
+    ui,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const result = activityItem({
+      source: "workflow_result",
+      kind: "message",
+      key: "job:2:result",
+      title: "待处理",
+      author: "Agent",
+      body: "本周数据已汇总。\n\n[查看报告](./report.txt)",
+    });
+    await mockActivityPages(page, [
+      workerMsg(
+        "worker:1",
+        result.body.replace(
+          "./report.txt",
+          `/api/files/${"d".repeat(32)}#name=report.txt`,
+        ),
+      ),
+      result,
+      {
+        ...result,
+        key: "notification:1",
+        title: "给你的结果",
+        metadata: { recipient: "user:owner" },
+      },
+      activityItem({
+        ...result,
+        key: "notification:2",
+        title: "通知未送达",
+        body: "目标 Flow 已归档。",
+        body_length: undefined,
+      }),
+    ]);
+    await page.route("**/api/files/*", (route) =>
+      route.fulfill({ body: "本周报告内容" }),
+    );
+    await page.goto("/console/#flow/42/conversation");
+    await expect(ui.exactText("本周数据已汇总。")).toHaveCount(1);
+    await expect(ui.exactText("目标 Flow 已归档。")).toBeVisible();
+    await expect(ui.exactText("给你的结果")).toHaveCount(0);
+    await expectNoOverflow(page);
+    await shot(page, `worker-reply-once-${width}`);
+    await ui.exactLink("查看报告").click();
+    await expect(ui.fileSource).toHaveText("本周报告内容");
+  });
+
   test(`worker file viewer failure preserves the draft at ${width}px`, async ({
     page,
     ui,

@@ -1213,6 +1213,17 @@ function ThreadReplies({
   );
 }
 
+/** Worker history owns the reply. Keep failures and delivery diagnostics in the timeline. */
+function isWorkflowReply(entry: ActivityIdentity): boolean {
+  return (
+    entry.source === "workflow_result" &&
+    entry.kind === "message" &&
+    (/^(job:\d+:result|workflow_result:\d+)$/.test(entry.key) ||
+      (entry.key.startsWith("notification:") &&
+        entry.metadata.recipient != null))
+  );
+}
+
 /** Adjacent authors share identity; worker records must also have the same explicit Attempt. */
 export function sameActivityGroup(
   left: ActivityIdentity | undefined,
@@ -1223,6 +1234,8 @@ export function sameActivityGroup(
   return Boolean(
     left &&
     right &&
+    !isWorkflowReply(left) &&
+    !isWorkflowReply(right) &&
     ((!worker && operations) || left.source === right.source) &&
     !left.deleted &&
     !right.deleted &&
@@ -1351,6 +1364,11 @@ export function buildConversationRows(
   };
   for (let first = 0; first < records.length;) {
     const entry = records[first];
+    // Keep raw page positions intact for cursors, body reloads and provenance.
+    if (isWorkflowReply(entry)) {
+      first++;
+      continue;
+    }
     const kind = isToolHistory(entry)
       ? "tool"
       : isOperationActivity(entry)
