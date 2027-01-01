@@ -32,12 +32,19 @@ _OPT_OUT_NOTIFICATIONS = (
 
 STARTUP_RETRY_DELAY = 0.25
 
+CHECKLIST_UPDATES = (
+    "Call update_steps as soon as each step finishes. Mark the current step in_progress. "
+    "Before calling open_pr or ending the turn, check every status against actual progress "
+    "and correct any discrepancies."
+)
+
 _UPDATE_STEPS = {
     "type": "function",
     "name": "update_steps",
     "description": (
         "Show progress for multi-step coding work. Send the full ordered checklist with short public "
-        "titles when starting, changing steps or revising the plan. Mark the current step in_progress. "
+        "titles when starting, changing steps or revising the plan. "
+        f"{CHECKLIST_UPDATES} "
         "Each call replaces all steps. Send [] to withdraw. Skip for simple requests."
     ),
     "inputSchema": UpdateSteps.model_json_schema(),
