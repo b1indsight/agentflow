@@ -7,7 +7,7 @@ import {
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
-import { FileText, Plus, MessageSquareText } from "lucide-react";
+import { FileText, MessageSquareText, Plus, X } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { FlowTaskInput } from "./FlowTaskInput";
 import { WorkspaceDialogHeader } from "./WorkspaceDialogHeader";
@@ -167,11 +167,12 @@ export function FileAnnotations({
     const margin = block.style.marginBottom;
     const position = () => {
       block.style.marginBottom = box.offsetHeight + 16 + "px";
-      box.style.top =
-        block.getBoundingClientRect().bottom -
-        root.getBoundingClientRect().top +
-        8 +
-        "px";
+      const anchor = block.getBoundingClientRect();
+      const bounds = root.getBoundingClientRect();
+      box.style.top = anchor.bottom - bounds.top + 8 + "px";
+      // The source grid sizes its gutter to the widest visible line number.
+      if (draft.end.line)
+        box.style.marginInlineStart = anchor.left - bounds.left + "px";
     };
     position();
     box.querySelector("textarea")?.focus({ preventScroll: true });
@@ -185,6 +186,7 @@ export function FileAnnotations({
     });
     observer.observe(box);
     observer.observe(root);
+    observer.observe(block);
     return () => {
       observer.disconnect();
       cancelAnimationFrame(frame);
@@ -315,6 +317,7 @@ export function FileAnnotations({
                   title="批注"
                   headingId={headingId}
                   closeLabel="取消批注"
+                  closeContent={<X aria-hidden="true" />}
                   onClose={close}
                 >
                   <FileText aria-hidden="true" />

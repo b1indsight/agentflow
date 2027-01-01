@@ -9390,46 +9390,52 @@ async function selectForNote(source: Locator) {
   });
 }
 
-test("worker file annotations relocate a later source group and reject stale text", async ({
-  page,
-  ui,
-}) => {
-  const id = "c".repeat(32);
-  await mockEditorLinks(page, [id], ["notes.txt"]);
-  let body = "第一段\n".repeat(200) + "最后一行";
-  await page.route("**/api/files/*", (route) => route.fulfill({ body }));
-  await page.goto("/console/#flow/42/conversation");
-  await ui.exactLink("打开0").click();
-  const root = page
-    .locator("[data-scroll-root]")
-    .filter({ has: ui.fileSource });
-  await root.evaluate((node) => (node.scrollTop = node.scrollHeight));
-  const last = ui.fileSource.getByText("最后一行", { exact: true });
-  await expect(last).toBeVisible();
-  await last.scrollIntoViewIfNeeded();
-  await selectForNote(last);
-  await ui.exactButton("批注").click();
-  await page.getByLabel("批注内容", { exact: true }).fill("请解释这一行");
-  await stillShot(page, "annotations-source-inline");
-  await ui.exactButton("添加批注").click();
-  await ui.exactButton("关闭 notes.txt").click();
-  await page.getByRole("tab", { name: /^批注/ }).click();
-  await ui.exactButton("定位原文：L201").click();
-  await expect(last).toBeInViewport();
-  await expect(ui.exactButton("查看批注：请解释这一行")).toBeInViewport();
-  body = body.replace("最后一行", "已经修改");
-  await ui.exactButton("重新读取").click();
-  await expect(page.getByText("未找到原文，请核对文件内容")).toBeVisible();
-  await expect(ui.exactButton("查看批注：请解释这一行")).toHaveCount(0);
-  await page.getByLabel("批注补充说明").fill("a".repeat(16000));
-  await expect(ui.exactButton("提交批注")).toBeDisabled();
-  await expect(page.getByText(/打包后超过/)).toBeVisible();
-  await ui.exactButton("删除批注").click();
-  await expect(ui.exactTab("会话")).toHaveAttribute("data-state", "active");
-  await expect(page.getByRole("tab", { name: /^批注/ })).toHaveCount(0);
-});
-
 for (const width of [1440, 390]) {
+  test(`worker file annotations relocate a later source group and reject stale text at ${width}px`, async ({
+    page,
+    ui,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const id = "c".repeat(32);
+    await mockEditorLinks(page, [id], ["notes.txt"]);
+    let body = "第一段\n".repeat(200) + "最后一行";
+    await page.route("**/api/files/*", (route) => route.fulfill({ body }));
+    await page.goto("/console/#flow/42/conversation");
+    await ui.exactLink("打开0").click();
+    const root = page
+      .locator("[data-scroll-root]")
+      .filter({ has: ui.fileSource });
+    await root.evaluate((node) => (node.scrollTop = node.scrollHeight));
+    const last = ui.fileSource.getByText("最后一行", { exact: true });
+    await expect(last).toBeVisible();
+    await last.scrollIntoViewIfNeeded();
+    await selectForNote(last);
+    await ui.exactButton("批注").click();
+    await page.getByLabel("批注内容", { exact: true }).fill("请解释这一行");
+    const inline = ui.form("添加行内批注");
+    expect((await inline.boundingBox())!.x).toBeGreaterThanOrEqual(
+      (await last.boundingBox())!.x,
+    );
+    await stillShot(page, `annotations-source-${width}`);
+    await ui.exactButton("添加批注").click();
+    await ui.exactButton("关闭 notes.txt").click();
+    await page.getByRole("tab", { name: /^批注/ }).click();
+    await ui.exactButton("定位原文：L201").click();
+    await expect(last).toBeInViewport();
+    await expect(ui.exactButton("查看批注：请解释这一行")).toBeInViewport();
+    body = body.replace("最后一行", "已经修改");
+    await ui.exactButton("重新读取").click();
+    await expect(page.getByText("未找到原文，请核对文件内容")).toBeVisible();
+    await expect(ui.exactButton("查看批注：请解释这一行")).toHaveCount(0);
+    if (width === 390) await page.getByRole("tab", { name: /^批注/ }).click();
+    await page.getByLabel("批注补充说明").fill("a".repeat(16000));
+    await expect(ui.exactButton("提交批注")).toBeDisabled();
+    await expect(page.getByText(/打包后超过/)).toBeVisible();
+    await ui.exactButton("删除批注").click();
+    await expect(ui.exactTab("会话")).toHaveAttribute("data-state", "active");
+    await expect(page.getByRole("tab", { name: /^批注/ })).toHaveCount(0);
+  });
+
   test(`worker file annotations batch across tabs and survive a lost response at ${width}px`, async ({
     page,
     ui,
@@ -9487,9 +9493,14 @@ for (const width of [1440, 390]) {
       await expect(header).toContainText(
         kind === "markdown" ? "plan.md" : "app.ts",
       );
-      if (kind === "code") await expect(header).toContainText("L2");
+      if (kind === "code") {
+        await expect(header).toContainText("L2");
+        expect((await inline.boundingBox())!.x).toBeGreaterThanOrEqual(line.x);
+      }
       const cancel = header.getByRole("button", { name: "取消批注" });
-      await expect(cancel).toHaveText("Esc");
+      await expect(cancel).toHaveAttribute("title", "取消批注");
+      await expect(cancel).toHaveText("");
+      await expect(cancel.locator("svg")).toBeVisible();
       const submit = inline.getByRole("button", { name: "添加批注" });
       await expect(submit).toBeDisabled();
       await expect(

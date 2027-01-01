@@ -6,6 +6,7 @@ export function WorkspaceDialogHeader({
   headingId,
   children,
   closeLabel,
+  closeContent = <kbd>Esc</kbd>,
   disabled,
   onClose,
 }: {
@@ -13,6 +14,7 @@ export function WorkspaceDialogHeader({
   headingId: string;
   children: ReactNode;
   closeLabel: string;
+  closeContent?: ReactNode;
   disabled?: boolean;
   onClose: () => void;
 }) {
@@ -29,7 +31,7 @@ export function WorkspaceDialogHeader({
         disabled={disabled}
         onClick={onClose}
       >
-        <kbd>Esc</kbd>
+        {closeContent}
       </Button>
     </header>
   );
