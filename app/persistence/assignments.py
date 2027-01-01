@@ -436,7 +436,7 @@ class AssignmentStore(Repository):
             " ORDER BY x.worker_id,x.workspace,t.id", (ids,),
         )
 
-    def workspace_demand(self, worker_id: str, epoch: str) -> dict[str, int]:
+    def workspace_demand(self, worker_id: str, epoch: str, *, repository: str | None = None) -> dict[str, int]:
         """Return absolute local targets, reserving capacity for missing protected slots."""
         return {row["repo"]: row["target"] for row in self._db.all(
             "SELECT DISTINCT f.repo,owner.repo_workspace_limit-capacity.missing AS target"
@@ -450,7 +450,8 @@ class AssignmentStore(Repository):
             " AND owner.inventory_epoch=owner.connection_epoch AND j.state='queued' AND j.kind='initial'"
             " AND NOT EXISTS (SELECT 1 FROM flow_executions e WHERE e.flow_id=f.id AND e.released_at IS NULL)"
             " AND capacity.charged < owner.repo_workspace_limit"
-            + _ELIGIBLE_JOB + " ORDER BY f.repo", (worker_id, epoch, self._db.now()),
+            " AND (%s::text IS NULL OR f.repo=%s)"
+            + _ELIGIBLE_JOB + " ORDER BY f.repo", (worker_id, epoch, repository, repository, self._db.now()),
         )}
 
     def candidates(

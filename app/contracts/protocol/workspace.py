@@ -81,6 +81,16 @@ class SyncSkills(ToolCall):
     source: SkillRepositorySource | None
 
 
+type SkillSyncError = Literal["sync_failed", "superseded"]
+
+
+class SyncSkillsResult(ToolResult):
+    """Acknowledge completion without exposing clone output or the source credential."""
+
+    method: Literal["worker.sync_skills"]
+    error: SkillSyncError | None
+
+
 class FlowArchived(ToolCall):
     """Release Worker resources for a completed Attempt."""
 

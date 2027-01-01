@@ -1,5 +1,15 @@
 # 当前版本部署与重启
 
+## 从 v75 迁移至 v76
+
+v76 要求 Worker 在后台技能同步结束后发回[结果](../../app/contracts/protocol/workspace.py)。v75 不发送该回执，两端严格校验协议版本，不能混跑。
+
+1. 暂停新派发，等旧任务和回执结清。停止旧 Worker、控制端和其他写入方，备份 PostgreSQL 及 Worker 根目录。
+2. 先启动新版控制端，保留 DDL 权限并为 `jobs` 表锁预留时间。启动时自动更新任务类型约束，为工作区预建和技能同步创建活跃任务唯一索引。两类独立任务各自生成追踪 ID，归档仍沿用所属 Flow 的追踪 ID。
+3. 用原身份和原目录启动 v76 Worker。SQLite 仍为 v13，已固定快照保持有效。有配置时注册会重新同步，旧版未跟踪的克隆不会补写历史 Job。[核对任务状态](../feature-walkthroughs/recovery.md#核对技能同步是否完成)后恢复调度。
+
+回退时停止两端并恢复升级前的备份和对应程序，避免旧控制端读到无法识别的新类型。
+
 ## 从 v74 迁移至 v75
 
 暂停派发，协调升级控制端和所有 Worker。即使关闭追踪也需使用同一协议版本。v75 为派发、结果和确认请求逐项传递可选的 `traceparent`，沿用 v74 的持久化追踪 ID，无需额外回填。确认 Worker 全部上线后恢复派发。开启追踪时按[首次交付](../feature-walkthroughs/first-delivery.md#按-flow-追踪执行)核对日志和导出的 Span。
@@ -62,7 +72,7 @@ agentflow worker-import
 
 ## 协议与数据库版本
 
-当前 serve 与 worker 使用[协议 v75](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
+当前 serve 与 worker 使用[协议 v76](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
 
 早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
 

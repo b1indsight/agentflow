@@ -12,6 +12,11 @@ class JobKind(StrEnum):
     CODING = "coding"
     ARCHIVE = "archive"  # local merge notification or historical cleanup record
     ATTEMPT_ARCHIVE = "attempt_archive"  # worker-local cleanup after an Attempt ends
+    WORKER_SYNC_SKILLS = "worker_sync_skills"
+    WORKER_PROVISION = "worker_provision"
+
+
+WORKER_JOB_KINDS = (JobKind.ATTEMPT_ARCHIVE, JobKind.WORKER_PROVISION, JobKind.WORKER_SYNC_SKILLS)
 
 
 class JobState(StrEnum):

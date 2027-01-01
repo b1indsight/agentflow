@@ -16,9 +16,25 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 协议 v66 在 Worker 主行记录跨仓库执行上限，旧库补列默认 10。控制端统计同一 Worker 所有仓库目录行非空的 `current_job_id`，包含已领取待准备、清单缺失但尚未安全释放的分配。默认推理目录和仅保留绑定的工作区不占名额。结果应用和停止回执沿用[原分配身份校验](../../app/persistence/stops.py)，无需维护额外计数器。
 
+## 控制端怎样记录工作区容量任务？
+
+[ProvisionStore](../../app/persistence/provisioning.py) 将 `worker_provision` 写入控制端 PostgreSQL 的 `jobs`。同一 `target_worker_id` 和 `payload.repository` 只能有一条 queued 或 running 记录。`target_count` 是仓库配额扣除缺报但仍受保护的目录后的绝对目标。任务没有 Flow、Attempt 或执行槽。排队中的 initial 可以在收到库存后立即领取，无需等容量回执。
+
+[WorkerJobStore](../../app/persistence/worker_jobs.py) 与 Attempt 归档共用分配及结算逻辑。领取时核对 Worker 当前连接和库存代次，写入 RPC 消息 ID 作为 `assignment_token`。结果必须匹配运行中的 Job、任务类型、Worker、令牌和当前连接代次。连接替换、断开或控制端启动时，[WorkerStore](../../app/persistence/workers.py) 清除运行中任务的分配并重新排队。
+
+现有 v3 库在[控制端启动](../../app/persistence/database.py)时锁定 jobs 表，更新类型约束并创建部分唯一索引 `ux_jobs_active_provision`。升级前应为表锁和索引创建留出时间。原有内存请求由新连接按库存重新计算。容量请求沿用原有消息格式。技能同步回执需要[两端升级至 v76](../operations/upgrade.md#从-v75-迁移至-v76)，Worker SQLite 仍为 v13。
+
+## 控制端怎样记录技能同步？
+
+[WorkerSkillSync](../../app/controler/workers/skills.py) 在执行型 Worker 注册、配置变化或技能仓库默认分支推送时合并刷新请求。它在执行派发前通知来源，凭据只在派发时临时取得。[SkillSyncStore](../../app/persistence/skill_sync.py) 复用 WorkerJobStore 的领取和结算。每台 Worker 最多一条活跃的 `worker_sync_skills`，不占 Flow 或执行槽。载荷只有 `repository`，清空时为 null。首次无配置不创建任务，重连可继续未确认的清空。若新连接未收到来源，Worker 仅在收到新工作区分配时停用之前的来源，恢复旧执行不触发重置。
+
+[Worker](../../app/worker/transport/workspace.py) 在后台发布快照或清空结束后回执。首次安装等待可用版本，后续安装可先用同仓库的最近快照，已固定版本不随同步变化。缺少凭据时仍告知仓库并回报失败。新推送可以取代同仓库未完成的任务，只有当前克隆能更新[版本指针](../../app/worker/workspace/skill.py)。
+
+同步超时沿用 Worker 心跳超时时长。过期回执和重复回执不能改写终态。超时不取消本机后台操作，失败后等待下一次刷新或重连，不在每次轮询时重试。断线或控制端重启后，重新核对配置，同一来源沿用原 Job 并换发令牌和只读凭据。
+
 ## 执行上下文的保存范围
 
-[协议 v75](../../app/contracts/protocol/common.py) 要求两端协调升级，即使关闭遥测也要使用相同版本。v74 已用于 Flow 级稳定标识 `trace_id`，不支持逐项传播。[执行协议](../../app/contracts/protocol/execution.py)在 `ExecuteRequest`、`ExecuteResult`、`AcceptResultRequest` 每个载荷项上分别携带可选的 W3C `traceparent`。执行日志与 Span 共用 `trace_id`。跨进程只接续同一 Trace 的父 Span，每个操作的 `span_id` 由本地 SDK 生成。缺失或无效的 `traceparent` 不影响分配凭据、调用编号和摘要校验。没有消息级上下文，也不接受 baggage。见[混合消息和终态身份测试](../../tests/test_protocol.py)。
+从[协议 v75](../operations/upgrade.md#从-v74-迁移至-v75) 起，执行消息支持逐项传播追踪上下文。即使关闭遥测，两端也要使用相同版本。v74 已用于 Flow 级稳定标识 `trace_id`，不支持逐项传播。[执行协议](../../app/contracts/protocol/execution.py)在 `ExecuteRequest`、`ExecuteResult`、`AcceptResultRequest` 每个载荷项上分别携带可选的 W3C `traceparent`。执行日志与 Span 共用 `trace_id`。跨进程只接续同一 Trace 的父 Span，每个操作的 `span_id` 由本地 SDK 生成。缺失或无效的 `traceparent` 不影响分配凭据、调用编号和摘要校验。没有消息级上下文，也不接受 baggage。见[混合消息和终态身份测试](../../tests/test_protocol.py)。
 
 [ExecutionContext](../../app/worker/execution/executor.py) 只在内存保留本次分配的 OTel 上下文。换连接时可继续用原执行 Span 关联回传，换作业时重置。`traceparent` 不进入 SQLite 执行记录、终态摘要或回执编号，v75 无需为它迁移数据。进程重启后从日志补传时缺少原父级，按[恢复流程](../feature-walkthroughs/recovery.md#如何区分重试和补传)核对原 Job。
 

@@ -57,7 +57,7 @@ from app.persistence.results import ResultStore
 from app.persistence.reviews import ReviewStore
 from app.persistence.schedules import ScheduleStore
 from app.persistence.webhooks import WebhookStore
-from app.persistence.workers import SettingsStore, WorkerStore
+from app.persistence.workers import WorkerStore
 from app.plugins import get_plugin_manager
 from app.telemetry.logging import configure_logging
 from app.telemetry.metrics import Metrics
@@ -220,7 +220,7 @@ class ServerRuntime:
                 blocked_ask_flows=self.blocked_ask_flows,
             )
             flow = self.create_flow_callbacks(callbacks)
-            skills = WorkerSkillSync(callbacks, SettingsStore(self.database), self.github)
+            skills = WorkerSkillSync(callbacks, self.github)
             files = ServerFileCallbacks(
                 worker_id=worker_id, session=session, files=self.files,
                 matches_current=callbacks.matches_current, is_stopping=callbacks.is_stopping,

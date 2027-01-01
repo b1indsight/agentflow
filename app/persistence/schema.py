@@ -384,11 +384,24 @@ BASE_BRANCH_UPGRADE = (
 JOB_KIND_CONSTRAINT = """
 ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_kind_fields,
   ADD CONSTRAINT ck_jobs_kind_fields CHECK (
-    (kind='attempt_archive' AND target_worker_id IS NOT NULL AND flow_id IS NULL
+    (kind IN ('attempt_archive','worker_provision','worker_sync_skills') AND target_worker_id IS NOT NULL AND flow_id IS NULL
+        AND attempt_id IS NULL AND workspace IS NULL AND generation IS NULL
+        AND (kind <> 'worker_provision' OR payload->>'repository' IS NOT NULL)
+        AND (kind <> 'worker_sync_skills' OR payload = jsonb_build_object('repository',payload->>'repository'))
         AND budget IS NULL AND payload IS NOT NULL)
     OR (target_worker_id IS NULL AND (
         (kind='ask' AND budget IS NOT NULL AND payload IS NOT NULL AND payload ? 'ask')
-        OR (kind NOT IN ('inference','attempt_archive') AND flow_id IS NOT NULL AND budget IS NULL))));
+        OR (kind NOT IN ('inference','attempt_archive','worker_provision','worker_sync_skills') AND flow_id IS NOT NULL AND budget IS NULL))));
+"""
+
+SKILL_SYNC_INDEX = """
+CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_active_skill_sync ON jobs (target_worker_id)
+  WHERE kind='worker_sync_skills' AND state IN ('queued','running');
+"""
+
+PROVISION_INDEX = """
+CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_active_provision ON jobs (target_worker_id, (payload->>'repository'))
+  WHERE kind='worker_provision' AND state IN ('queued','running');
 """
 
 ATTEMPT_ARCHIVE_INDEX = """
@@ -617,7 +630,8 @@ BEGIN
         AND j.payload->>'flow_id' IS NULL AND a.id=(j.payload->>'attempt_id')::bigint;
     UPDATE jobs SET trace_id=replace(gen_random_uuid()::text, '-', '')
     WHERE trace_id IS NULL AND flow_id IS NULL AND (
-        kind='ask' OR (kind IN ('attempt_archive','session_archive') AND state IN ('done','failed')
+        kind IN ('ask','worker_provision','worker_sync_skills')
+        OR (kind IN ('attempt_archive','session_archive') AND state IN ('done','failed')
                        AND payload->>'flow_id' IS NULL)
     );
     FOREACH target IN ARRAY targets LOOP
@@ -637,6 +651,8 @@ SCHEMAS = (
     MERGE_SCHEMA,
     WORKER_IDENTITIES,
     *COLUMN_ADDITIONS.values(),
+    PROVISION_INDEX,
+    SKILL_SYNC_INDEX,
     TRACE_SCHEMA,
     SCHEDULING_SCHEMA,
     JOB_FLOW_KIND_INDEX,

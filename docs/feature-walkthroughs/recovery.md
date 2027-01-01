@@ -16,6 +16,33 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 
 让 Worker 带着 3 份执行占用重连，将执行上限调至 2。即使清单暂缺，原分配仍占名额，恢复同一执行不重复扣减。确认一项结束后仍满额，再结束一项才可领取。若旧执行是否退出尚不明确，等待有效停止回执，不能靠断线释放名额。见[缩容与停止测试](../../tests/test_workspace_claims.py)。
 
+## 核对技能同步是否完成
+
+让执行型 Worker 连接控制端。首次无配置时不应产生任务。配置技能仓库后，观察控制端记录。
+
+```sql
+SELECT id, target_worker_id, payload->>'repository' AS repository,
+       state, attempt, last_error, result_applied_at
+FROM jobs WHERE kind = 'worker_sync_skills' ORDER BY id DESC LIMIT 10;
+```
+
+阻塞克隆时任务保持 running。向默认分支再次推送并让新版先完成，旧任务应为 failed（superseded），新任务为 done。解除旧克隆的阻塞，核对新安装仍使用新版。清空配置时应出现仓库为空的任务，等待 Worker 完成后才为 done。见[端到端测试](../../tests/test_remote_e2e.py)。
+
+同步期间断开 Worker 或重启控制端，未完成任务回到 queued。配置未变时重连应沿用原 ID，attempt 增加，迟到的旧回执无效。见[恢复、超时和升级测试](../../tests/test_worker_skill_sync.py)。
+
+## 核对容量任务是否恢复
+
+创建一个尚无目录的仓库任务，等待 Worker 完成注册。在控制端查询以下记录。
+
+```sql
+SELECT id, state, target_worker_id, payload, attempt, last_error
+FROM jobs WHERE kind = 'worker_provision' ORDER BY id DESC LIMIT 10;
+```
+
+发送时应看到 running。回执前断开，原记录回到 queued。重连后需求相同会重新领取，`attempt` 增加，旧回执无效。若库存已满或配额改变，下一轮会将过时请求标为 failed 并记录 `demand_changed`，有新目标时另行排队。成功回执记为 done，库存单独核对。
+
+[容量测试](../../tests/test_workspace_provision.py)覆盖超时和文件系统错误后的 30 秒退避。仓库冲突、无效仓库和响应校验拒绝在当前连接内停止重试，其他仓库可继续申请。重连会重置退避。已经发出的调用可能在断线后完成，Worker 按绝对数量补齐目录，控制端按新库存复核。
+
 ## 分派后没有收到 Started
 
 先核对 Job 的 `dispatch_authorized_at`。一旦授权，即使 Started 丢失，也要保留可能已执行的证据，重连后再核对日志。此时取消仍需走停止流程。见[启动确认丢失测试](../../tests/test_cancel_drain.py)。

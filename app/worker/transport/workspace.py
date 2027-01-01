@@ -8,14 +8,20 @@ from pathlib import Path
 from loguru import logger
 
 from app.communication.dispatch import Dispatcher
-from app.communication.session import Session
+from app.communication.session import Session, SessionClosed
 from app.contracts.protocol.common import MAX_PAYLOAD_ITEMS, message_header, result_header
 from app.contracts.protocol.messages import (
     Inventory,
     ServerMessageUnion,
     WorkerMessageUnion,
 )
-from app.contracts.protocol.workspace import ProvisionResult, RepositoryDemand, SyncSkills
+from app.contracts.protocol.workspace import (
+    ProvisionResult,
+    RepositoryDemand,
+    SkillSyncError,
+    SyncSkills,
+    SyncSkillsResult,
+)
 from app.domain.models import WorkspaceInventory
 from app.domain.scheduling.resources import MAX_OBSERVED_EXECUTIONS, ResourceSnapshot
 from app.worker.errors import WorkerProtocolError
@@ -49,7 +55,7 @@ class WorkerWorkspaceCallbacks:
         self.connection = connection
         self._inventory_dirty = False
         self._skills_known = False
-        self._skill_clones: set[asyncio.Task[None]] = set()
+        self._skill_receipts: set[asyncio.Task[None]] = set()
 
     def bind(self, routes: Dispatcher[ServerMessageUnion]) -> None:
         routes.register("worker.provision", RepositoryDemand, self.on_provision)
@@ -82,13 +88,27 @@ class WorkerWorkspaceCallbacks:
             raise WorkerProtocolError("skill synchronization requires completed registration")
         clone = self.skills.sync(call.source)
         self._skills_known = True
-        self._skill_clones.add(clone)
-        clone.add_done_callback(self._clone_finished)
+        receipt = asyncio.create_task(self._report_sync(call.message_id, clone))
+        self._skill_receipts.add(receipt)
+        receipt.add_done_callback(self._skill_receipts.discard)
 
-    def _clone_finished(self, clone: asyncio.Task[None]) -> None:
-        self._skill_clones.discard(clone)
-        if not clone.cancelled() and clone.exception() is not None:
-            logger.warning("skill repository sync failed; no new snapshot published")
+    async def _report_sync(self, token: str, clone: asyncio.Task[None]) -> None:
+        """Keep clone errors and credentials local. A lost reply is retried by the next connection."""
+        error: SkillSyncError | None = None
+        try:
+            await clone
+        except Exception:  # noqa: BLE001 - never serialize private diagnostics from a failed task.
+            logger.warning("skill repository sync failed")
+            error = "sync_failed"
+        if self.skills.pending is not clone:
+            error = "superseded"
+        if not self.connection.connected:
+            return
+        reply = SyncSkillsResult(**result_header(token), method="worker.sync_skills", error=error)
+        try:
+            await self.session.send(worker_payload(self.session.epoch, reply))
+        except SessionClosed:
+            return  # The session seals failed writes and the Controller requeues the job.
 
     async def on_provision(self, call: RepositoryDemand, message: ServerMessageUnion) -> None:
         if not self.connection.connected:
@@ -138,4 +158,4 @@ class WorkerWorkspaceCallbacks:
         ))
 
     async def aclose(self) -> None:
-        await asyncio.gather(*self._skill_clones, return_exceptions=True)
+        await asyncio.gather(*self._skill_receipts, return_exceptions=True)

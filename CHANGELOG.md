@@ -10,6 +10,10 @@
 
 ## Unreleased
 
+- 控制端将 `worker.sync_skills` 记为持久化 Job，后台发布或清空完成后再结算。控制端和 Worker 需[配套升级至协议 v76](docs/operations/upgrade.md#从-v75-迁移至-v76)。
+
+- 控制端将 `worker.provision` 记为持久化 Job。断线后按最新库存和配额重新领取，容量请求不占执行槽。[核对恢复结果](docs/feature-walkthroughs/recovery.md#核对容量任务是否恢复)
+
 - 会话在 Worker 历史中展示编码结果的回复正文和摘要，文件可直接预览。任务结果和已发布通知不再重复显示正文，执行失败和通知未送达的提示仍然可见。
 
 - 目标工作分支前移后，同仓子 PR 仍可收到评审通知并通过合并资格检查。合并时继续核对已审阅的来源提交，写后验证合并结果包含预检时的目标提交。[合并走查](docs/feature-walkthroughs/continuation.md#合并指向工作分支的-pr)

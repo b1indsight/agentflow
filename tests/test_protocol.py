@@ -232,6 +232,15 @@ def test_flow_lookup_and_merge_have_disjoint_wire_types() -> None:
         messages.parse_server_message(json.dumps(message([result("flow.merge_pr", result=info)])))
 
 
+def test_skill_sync_receipt_requires_newer_protocol_than_traceparent() -> None:
+    receipt = result("worker.sync_skills", error=None)
+    parsed = messages.parse_worker_message(json.dumps(message([receipt])))
+    assert parsed.payload[0].method == "worker.sync_skills"
+    # v75 supports traceparent but its Worker never acknowledges a skill refresh.
+    with pytest.raises(ValidationError, match="protocol_version"):
+        messages.parse_worker_message(json.dumps(message([receipt], protocol_version=75)))
+
+
 def test_traceparent_is_item_local_and_never_part_of_terminal_identity():
     parents = [f"00-{i:032x}-{i:016x}-01" for i in (1, 2)]
     items = [{**execute(TASK), "message_id": f"{i:032x}", "traceparent": parent}

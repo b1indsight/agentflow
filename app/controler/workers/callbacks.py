@@ -44,7 +44,7 @@ from app.contracts.protocol.messages import (
     ServerPayload,
     WorkerMessageUnion,
 )
-from app.contracts.protocol.workspace import RenewPushCredential, SyncSkills
+from app.contracts.protocol.workspace import RenewPushCredential
 from app.contracts.result_models import ResultPending
 from app.contracts.validation import HeartbeatHeaders, RejectedMessage
 from app.controler.workers.assignment_dispatch import AssignmentDispatch
@@ -73,6 +73,7 @@ from app.persistence.assignments import AssignmentStore
 from app.persistence.attempt_archives import AttemptArchiveStore
 from app.persistence.database import Database
 from app.persistence.jobs import JobStore
+from app.persistence.provisioning import ProvisionStore
 from app.persistence.stops import StopIntent, StopStore
 from app.persistence.workers import WorkerStore
 from app.telemetry.logging import job_fields
@@ -151,7 +152,7 @@ class ServerCallbacks:
         routes.register("server.execution_started", Started, self.on_started)
         routes.before_wait(self._claim_jobs)
         self.provisioning = WorkspaceProvisioning(
-            self.worker_id, self.epoch, self.assignments, routes, self._send, self.session.wake, self.heartbeat_timeout,
+            self.worker_id, self.epoch, ProvisionStore(self.database), routes, self.session, self.heartbeat_timeout,
         )
         self.attempt_archives = AttemptArchives(
             AttemptArchiveStore(self.database), self.worker_id, self.epoch, self.dispatch, routes,
@@ -285,14 +286,6 @@ class ServerCallbacks:
         self.routes.expect_reply(stop, StopResult, self.on_stopped)
         await self._send(stop)
 
-    def enqueue_message(self, message: SyncSkills) -> None:
-        """Queue a completed payload for delivery on this connection."""
-        queue = self.dispatch.entries(None)
-        # Keep skill updates in arrival order ahead of any Ask without a Flow.
-        index = next((i for i, item in enumerate(queue) if not isinstance(item, SyncSkills)), len(queue))
-        self.dispatch.enqueue(None, message, index=index)
-        self.session.wake()
-
     async def poll(self) -> float | None:
         """Check each Flow head and dispatch at most one new execution before the next wake."""
         if not self.registered:
@@ -302,10 +295,6 @@ class ServerCallbacks:
             if (entry.result in (RecoveryResult.REQUEUED, RecoveryResult.RETIRED)
                     and entry.report is not None and entry.report.state == "received"):
                 await self._send_recovery_rejection(entry.job_id, "unstarted assignment abandoned")
-        while (queue := self.dispatch.entries(None)) and isinstance(message := queue[0], SyncSkills):
-            self.dispatch.remove(None, message)
-            await self._send(message)
-
         await self._check_stops()
         if await self._dispatch_one():
             self.session.wake()
@@ -322,8 +311,6 @@ class ServerCallbacks:
 
     async def _dispatch_one(self) -> bool:
         for _, head in self.dispatch.heads(fair=True):
-            if isinstance(head, SyncSkills):
-                continue
             if isinstance(head, AttemptArchiveCall):
                 if await self.attempt_archives.dispatch(head):
                     return True

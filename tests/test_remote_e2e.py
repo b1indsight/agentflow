@@ -386,6 +386,66 @@ async def test_clearing_skills_during_token_issuance_discards_the_queued_source(
         release.set()
         await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)
         assert received == []
+        assert store.database.scalar("SELECT last_error FROM jobs WHERE kind='worker_sync_skills'") == "source_changed"
+
+
+async def test_skill_jobs_follow_publication_failure_and_clear(store, remote_flow, skill_repository, monkeypatch):
+    # A late same-repository clone must not overwrite a newer push, even when its reply was retired.
+    flow, server, github, worker, _ = remote_flow
+    settings = SettingsStore(store.database)
+    entered, release = asyncio.Event(), asyncio.Event()
+    clone = skill.clone_skills
+
+    async def slow_clone(inference, source):
+        original = await clone(inference, source)
+        entered.set()
+        await release.wait()
+        return original
+
+    def states():
+        return [(row["state"], row["last_error"]) for row in store.database.all(
+            "SELECT state,last_error FROM jobs WHERE kind='worker_sync_skills' ORDER BY id"
+        )]
+
+    async with remote_connection(server, worker):
+        await wait_until(lambda: store.flows.get_flow(flow.id).state is models.FlowState.REVIEW)
+        assert states() == []
+        settings.set_value(TextSetting.SKILL_REPOSITORY, "owner/skills", expected=None)
+        monkeypatch.setattr(skill, "clone_skills", slow_clone)
+        server.request_skill_sync()
+        try:
+            await asyncio.wait_for(entered.wait(), 5)
+            first = required(worker.skills.pending)
+            assert states() == [("running", None)]
+            published = skill_repository / "style/SKILL.md"
+            published.write_text(published.read_text() + "Updated\n")
+            _git("commit", "-am", "refresh", cwd=skill_repository)
+            monkeypatch.setattr(skill, "clone_skills", clone)
+            server.request_skill_sync()
+            await wait_until(lambda: states() == [("failed", "superseded"), ("done", None)])
+        finally:
+            release.set()
+        await first
+        # A missing grant is still a configured source. Keep its last usable snapshot.
+        monkeypatch.setattr(github, "repository_read_token", AsyncMock(
+            side_effect=GitHubError(GitHubErrorKind.NOT_FOUND, "repository_read_token"),
+        ))
+        server.request_skill_sync()
+        await wait_until(lambda: states()[-1] == ("failed", "sync_failed"))
+        async with worker.skills.acquire() as snapshot:
+            assert (snapshot / "style/SKILL.md").read_text() == published.read_text()
+        # Clearing disables future installs immediately but acknowledges only after cleanup.
+        release.clear()
+        monkeypatch.setattr(worker.skills, "_prune", lambda path: release.wait())
+        settings.set_value(TextSetting.SKILL_REPOSITORY, None, expected="owner/skills")
+        server.request_skill_sync()
+        try:
+            await wait_until(lambda: worker.skills.repository is None)
+            assert states()[-1] == ("running", None)
+        finally:
+            release.set()
+        await wait_until(lambda: states()[-1] == ("done", None))
+        assert len(states()) == 4
 
 
 @pytest.mark.parametrize("remote_flow", ["codex", "amp"], indirect=True)

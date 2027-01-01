@@ -22,7 +22,7 @@ TraceId = Annotated[StrictStr, AfterValidator(_validate)]
 
 
 def new_trace_id() -> TraceId:
-    """Create an independent trace for a new Flow or unowned Ask."""
+    """Create an independent trace for a new Flow or a Job without an owning Flow."""
     while (value := token_hex(16)) == "0" * 32:
         continue
     return value

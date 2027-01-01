@@ -6,7 +6,6 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from app.contracts.protocol.common import call_header
 from app.contracts.protocol.execution import (
     AskTask,
     AssignmentArguments,
@@ -18,12 +17,14 @@ from app.contracts.protocol.execution import (
 from app.contracts.protocol.workspace import SyncSkills
 from app.contracts.receipts import decode_result_inbox
 from app.controler.workers.dispatch_queue import Resource
+from app.controler.workers.skills import WorkerSkillSync
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.preparation import ExecutionInputs, PreparationStale
 from app.domain.ask import AskInvocation, AskMessage, StandaloneAskInput
 from app.domain.models import JobKind, JobState
 from app.github import GitHubError, GitHubErrorKind, Installation, PullRequest
 from app.persistence.assignments import AssignmentStore
+from app.persistence.workers import SettingsStore, TextSetting
 from tests.flow_fixtures import enqueue_job, pause_current_delivery, sql_exec
 from tests.test_revision_recovery import (
     pending_revision as pending_revision,  # noqa: PLC0414 - fixture re-export
@@ -95,9 +96,15 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     # A sent head must keep its place through final acceptance while other Flows advance.
     from app.communication.dispatch import Dispatcher
 
-    callbacks = server_callbacks(server_runtime(), "worker", "epoch")
+    runtime = server_runtime()
+    callbacks = server_callbacks(runtime, "worker", "epoch")
     callbacks.bind(Dispatcher())
-    callbacks.registration.ready = True
+    skills = WorkerSkillSync(callbacks, runtime.github)
+    skills.bind(callbacks.routes)
+    callbacks.routes.freeze()
+    callbacks.session.send = AsyncMock(return_value=True)
+    callbacks.on_published()
+    await callbacks.on_opened()
     callbacks._send = AsyncMock(return_value=True)
     jobs = {}
     callbacks.assignments.authorize_dispatch = Mock(side_effect=lambda job_id, *_: jobs[job_id])
@@ -116,8 +123,7 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
         jobs[job_id] = job
         callbacks.enqueue_job(job, ExecutionInputs(args.task, args.secret, args.model, args.effort))
         requests.append(ExecuteRequest.from_job(job, args.task, secret=args.secret, model=args.model, effort=args.effort))
-    skills = SyncSkills(**call_header(), method="worker.sync_skills", source=None)
-    # Both updates must pass the running worker-wide inference in arrival order.
+
     def enqueue_ask(job_id, flow_id):
         task = StandaloneAskInput(
             messages=[AskMessage(role="user", content="Summarize")],
@@ -134,14 +140,27 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
 
     running = enqueue_ask(4, None)
     running.dispatched()
-    following = SyncSkills(**call_header(), method="worker.sync_skills", source=None)
-    callbacks.enqueue_message(skills)
-    callbacks.enqueue_message(following)
-    assert not callbacks.dispatch.remove(None, skills.model_copy())
-    assert callbacks.dispatch.entries(None) == (skills, following, running)
+    # Source changes bypass a running inference and precede the next workspace assignment.
+    settings = SettingsStore(runtime.database)
+    settings.set_value(TextSetting.SKILL_REPOSITORY, "owner/skills", expected=None)
+    sent = []
+
+    def send(message, *, is_current):
+        assert is_current()
+        sent.extend(message.payload)
+        return True
+
+    callbacks.session.send.side_effect = send
+    await skills.sync()
+    settings.set_value(TextSetting.SKILL_REPOSITORY, None, expected="owner/skills")
+    skills.request()
+    await skills.sync()
+    assert all(isinstance(call, SyncSkills) for call in sent)
+    assert [call.source.repository if call.source else None for call in sent] == ["owner/skills", None]
+    assert callbacks.dispatch.entries(None) == (running,)
 
     await callbacks.poll()
-    assert [c.args[0] for c in callbacks._send.await_args_list] == [skills, following, requests[0]]
+    assert [c.args[0] for c in callbacks._send.await_args_list] == [requests[0]]
     assert [flow for flow, _ in callbacks.dispatch.heads()] == [20, None, 10]
     # A newly ready inference gets one turn before the next runnable workspace.
     assert callbacks.dispatch.remove(None, running)
@@ -158,7 +177,7 @@ async def test_poll_drains_skills_then_sends_one_runnable_flow_head(server_runti
     callbacks.dispatch.rotate(10)
     await callbacks.poll()
     assert [c.args[0] for c in callbacks._send.await_args_list] == [
-        skills, following, requests[0], inference_request, requests[2],
+        requests[0], inference_request, requests[2],
     ]
     entry = callbacks.dispatch.get(1, "assignment-1")
     assert entry is not None

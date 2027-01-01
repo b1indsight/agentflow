@@ -12,9 +12,33 @@ from app.communication.session import Session
 from app.contracts.protocol.common import MAX_PAYLOAD_ITEMS, ExecutionIdentity, call_header
 from app.contracts.protocol.execution import Started
 from app.contracts.protocol.messages import parse_worker_message
+from app.contracts.protocol.workspace import SyncSkills
 from app.controler.workers.transport import control_ack
 from tests import test_communication_session as packets
-from tests.wire import worker_message
+from tests.wire import (
+    assignment_args,
+    assignment_message,
+    history_query,
+    server_message,
+    worker_message,
+)
+
+
+def test_skill_announcement_orders_workspace_start_without_fencing_history():
+    async def ignore(*args):
+        pass
+
+    routes = Dispatcher()
+    routes.configure(opened=ignore, message_scope=lambda _: nullcontext(),
+                     unmatched_reply=ignore, validation_error=ignore, unrouted=ignore)
+    routes.freeze()
+    clear = SyncSkills(**call_header(), method="worker.sync_skills", source=None)
+    skills = routes.route(server_message(clear)).keys
+    start = routes.route(assignment_message(assignment_args())).keys
+    history = routes.route(server_message(history_query(1))).keys
+    assert skills and start and history
+    assert skills.intersection(start)
+    assert skills.isdisjoint(history)
 
 
 async def test_ready_fairness_rearm_and_read_failure_drain():

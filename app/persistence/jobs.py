@@ -37,6 +37,7 @@ from app.domain.ask import (
 )
 from app.domain.flow_policy import FlowEvent
 from app.domain.job_policy import decide_ask_cancellation, decide_settlement
+from app.domain.jobs import WORKER_JOB_KINDS
 from app.domain.json import strict_json
 from app.domain.models import (
     WORKSPACE_KINDS,
@@ -188,8 +189,8 @@ class JobStore(Repository):
         The caller locks the workflow before any job writes, or supplies a Flow
         created in the same transaction. This method never reacquires those locks.
         """
-        if kind is JobKind.ATTEMPT_ARCHIVE:
-            raise ValueError("use AttemptArchiveStore.enqueue for Attempt archive jobs")
+        if kind in WORKER_JOB_KINDS:
+            raise ValueError("use the dedicated Worker job store")
         if budget is not None:
             if kind is not JobKind.ASK or not (payload or {}).get("ask"):
                 raise ValueError("inference requires an Ask job without workspace inputs")
@@ -433,7 +434,7 @@ class JobStore(Repository):
             raise ValueError("result completion requires a locked transaction")
         if state not in (JobState.DONE, JobState.FAILED):
             raise ValueError("persisted results can only complete terminal jobs")
-        if (job.kind is JobKind.ATTEMPT_ARCHIVE or job.state is not JobState.RUNNING
+        if (job.kind in WORKER_JOB_KINDS or job.state is not JobState.RUNNING
                 or job.result_received_at is None or job.result_applied_at is not None):
             return False
         if not self._db.exists(
