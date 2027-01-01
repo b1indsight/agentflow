@@ -7,7 +7,7 @@ from enum import Enum
 
 from app.contracts.protocol.common import StopArguments
 from app.contracts.protocol.execution import StopResult, execution_call_id
-from app.contracts.protocol.workspace import FlowArchived, SyncSkills
+from app.contracts.protocol.workspace import FlowArchived
 from app.controler.workflow.preparation import ExecutionInputs
 from app.domain.models import Job
 from app.persistence.stops import StopIntent
@@ -90,7 +90,7 @@ class AttemptArchiveCall:
     request: FlowArchived
 
 
-QueueEntry = Execution | AttemptArchiveCall | SyncSkills
+QueueEntry = Execution | AttemptArchiveCall
 
 
 class DispatchQueue:
@@ -150,18 +150,13 @@ class DispatchQueue:
             self._priority.append(resource)
         self._flows[flow_id] = queue
 
-    def enqueue(self, flow_id: int | None, entry: QueueEntry, *, index: int | None = None) -> None:
-        """Append by default. An explicit position allows stable priority insertion."""
+    def enqueue(self, flow_id: int | None, entry: QueueEntry) -> None:
         if isinstance(entry, Execution) and (
             flow_id != entry.flow_id or (entry.job_id, entry.token) in self._executions
             or self.full(entry.resource)
         ):
             raise ValueError("invalid flow or duplicate execution")
-        queue = self._flows.setdefault(flow_id, deque())
-        if index is None:
-            queue.append(entry)
-        else:
-            queue.insert(index, entry)
+        self._flows.setdefault(flow_id, deque()).append(entry)
         if isinstance(entry, Execution):
             self._executions[entry.job_id, entry.token] = entry
 

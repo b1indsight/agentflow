@@ -24,6 +24,14 @@ Controller 在 [Worker 注册](../../app/controler/workers/registration.py)清�
 
 现有 v3 库在[控制端启动](../../app/persistence/database.py)时锁定 jobs 表，更新类型约束并创建部分唯一索引 `ux_jobs_active_provision`。升级前应为表锁和索引创建留出时间。原有内存请求由新连接按库存重新计算。Worker 协议和 SQLite 无需升级。
 
+## 控制端怎样记录技能同步？
+
+[WorkerSkillSync](../../app/controler/workers/skills.py) 在执行型 Worker 注册、配置变化或技能仓库默认分支推送时合并刷新请求。它在执行派发前通知来源，凭据只在派发时临时取得。[SkillSyncStore](../../app/persistence/skill_sync.py) 复用 WorkerJobStore 的领取和结算。每台 Worker 最多一条活跃的 `worker_sync_skills`，不占 Flow 或执行槽。载荷只有 `repository`，清空时为 null。首次无配置不创建任务，重连可继续未确认的清空。若新连接未收到来源，Worker 仅在收到新工作区分配时停用之前的来源，恢复旧执行不触发重置。
+
+[Worker](../../app/worker/transport/workspace.py) 在后台发布快照或清空结束后回执。首次安装等待可用版本，后续安装可先用同仓库的最近快照，已固定版本不随同步变化。缺少凭据时仍告知仓库并回报失败。新推送可以取代同仓库未完成的任务，只有当前克隆能更新[版本指针](../../app/worker/workspace/skill.py)。
+
+同步超时沿用 Worker 心跳超时时长。过期回执和重复回执不能改写终态。超时不取消本机后台操作，失败后等待下一次刷新或重连，不在每次轮询时重试。断线或控制端重启后，重新核对配置，同一来源沿用原 Job 并换发令牌和只读凭据。
+
 ## 会话读取
 
 [绑定表项](../../app/worker/state/sessions.py)使用 `kv` 的 `attempt/{attempt_id}/session` 键。首次写入后，同一 Attempt 只能重复登记相同的原生 ID。续聊、修订、历史查询和归档都从本机取回该值。已有 Codex 记录可直接按 Attempt 查询。备份时保留完整 Worker 根目录。

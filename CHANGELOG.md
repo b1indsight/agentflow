@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- 控制端将 `worker.sync_skills` 记为持久化 Job，后台发布或清空完成后再结算。控制端和 Worker 需[配套升级至协议 v74](docs/operations/upgrade.md#从-v73-迁移至-v74)。
+
 - 控制端将 `worker.provision` 记为持久化 Job。断线后按最新库存和配额重新领取，容量请求不占执行槽。[核对恢复结果](docs/feature-walkthroughs/recovery.md#核对容量任务是否恢复)
 
 - Flow 详情侧栏只保留 Inbox 和已归档。Inbox 按受阻、待审核、进行中、待处理排序，任务状态变化时保留整行滑动和立方体动效。

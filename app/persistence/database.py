@@ -43,6 +43,7 @@ from app.persistence.schema import (
     SCHEDULING_EDGE_UPGRADE,
     SCHEDULING_SCHEMA,
     SCHEMAS,
+    SKILL_SYNC_INDEX,
     TASK_SCHEDULES,
     WORKER_IDENTITIES,
 )
@@ -249,8 +250,8 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
     if (not {"ix_console_activity_attempt_key", "ux_console_flow_evidence"} <= relations.keys()
             or connection.execute(OBSOLETE_ACTIVITY_INDEXES).fetchone()):
         updates.append(ACTIVITY_INDEXES)
-    if "ux_jobs_active_provision" not in relations:
-        updates.extend((JOB_KIND_CONSTRAINT, PROVISION_INDEX))
+    if not {"ux_jobs_active_provision", "ux_jobs_active_skill_sync"} <= relations.keys():
+        updates.extend((JOB_KIND_CONSTRAINT, PROVISION_INDEX, SKILL_SYNC_INDEX))
     if "ix_jobs_flow_kind" not in relations:
         updates.append(JOB_FLOW_KIND_INDEX)
     if ("flows", "priority") not in columns or ("flows", "depends_on") not in columns:

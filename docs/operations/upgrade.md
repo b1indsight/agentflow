@@ -1,5 +1,15 @@
 # 当前版本部署与重启
 
+## 从 v73 迁移至 v74
+
+v74 要求 Worker 在后台技能同步结束后发回[结果](../../app/contracts/protocol/workspace.py)。v73 不发送该回执，两端严格校验协议版本，不能混跑。
+
+1. 暂停新派发，让旧任务和回执结清。停止旧 Worker、控制端和其他写入方，备份 PostgreSQL 及 Worker 根目录。
+2. 先启动 v74 控制端，保留 DDL 权限并为 `jobs` 表锁预留时间。启动时自动更新 v3 的任务类型约束和每台 Worker 的活跃同步唯一索引，包括已有容量任务索引的库。
+3. 用原身份和原目录启动 v74 Worker。SQLite 仍为 v12，已固定快照保持有效。有配置时注册会重新同步，旧版未跟踪的克隆不会补写历史 Job。[核对任务状态](../feature-walkthroughs/recovery.md#核对技能同步是否完成)后恢复调度。
+
+回退时停止两端并恢复升级前的备份和对应程序，避免旧控制端读到无法识别的新类型。
+
 ## 从 v72 迁移至 v73
 
 **控制端和各 Worker 启动时分别升级。** 控制端只需访问原 PostgreSQL 和历史目录，无需挂载 Worker 根目录或手动运行会话迁移脚本。空库可直接启动。尚未完成 Ask 迁移的早期 v72 部署，先用 `c2eedcf8` 的源码完成下节步骤。
@@ -50,7 +60,7 @@ agentflow worker-import
 
 ## 协议与数据库版本
 
-当前 serve 与 worker 使用[协议 v73](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
+当前 serve 与 worker 使用[协议 v74](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
 
 早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
 

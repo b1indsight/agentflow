@@ -63,6 +63,7 @@ from app.contracts.protocol.workspace import (
     RenewPushCredentialResult,
     RepositoryDemand,
     SyncSkills,
+    SyncSkillsResult,
     WorkspaceDiffQuery,
     WorkspaceDiffResult,
 )
@@ -80,7 +81,7 @@ type WorkerCalls = (
 
 type WorkerResults = (
     ExecuteResult | StopResult | ConversationResult | WorkspaceDiffResult | FileResult | ProvisionResult
-    | CatalogResult | AttemptArchiveResult
+    | CatalogResult | AttemptArchiveResult | SyncSkillsResult
 )
 
 

@@ -24,7 +24,7 @@ from app.contracts.protocol.messages import (
     WorkerMessage,
     reaction_job,
 )
-from app.contracts.protocol.workspace import ProvisionResult, RepositoryDemand
+from app.contracts.protocol.workspace import ProvisionResult, RepositoryDemand, SyncSkills
 from app.contracts.validation import RejectedMessage
 
 
@@ -243,8 +243,10 @@ class Dispatcher[Incoming: Message]:
             if isinstance(item, (RepositoryDemand, ProvisionResult)):
                 # All provisioning calls publish to the same connection inventory.
                 keys.add("inventory")
-            if isinstance(item, ValidationErrorResult):
-                fence = True  # Validation can fence all later deliveries on this connection.
+            if isinstance(item, (ValidationErrorResult, SyncSkills)):
+                # A source must be installed before subsequent assignments, even
+                # when earlier reactions are delayed. Cloning stays asynchronous.
+                fence = True
             key = reaction_job(item)
             if isinstance(item, ToolResult):
                 keys.add(item.reply_to)

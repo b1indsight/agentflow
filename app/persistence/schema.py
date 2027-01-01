@@ -384,13 +384,19 @@ BASE_BRANCH_UPGRADE = (
 JOB_KIND_CONSTRAINT = """
 ALTER TABLE jobs DROP CONSTRAINT IF EXISTS ck_jobs_kind_fields,
   ADD CONSTRAINT ck_jobs_kind_fields CHECK (
-    (kind IN ('attempt_archive','worker_provision') AND target_worker_id IS NOT NULL AND flow_id IS NULL
+    (kind IN ('attempt_archive','worker_provision','worker_sync_skills') AND target_worker_id IS NOT NULL AND flow_id IS NULL
         AND attempt_id IS NULL AND workspace IS NULL AND generation IS NULL
         AND (kind <> 'worker_provision' OR payload->>'repository' IS NOT NULL)
+        AND (kind <> 'worker_sync_skills' OR payload = jsonb_build_object('repository',payload->>'repository'))
         AND budget IS NULL AND payload IS NOT NULL)
     OR (target_worker_id IS NULL AND (
         (kind='ask' AND budget IS NOT NULL AND payload IS NOT NULL AND payload ? 'ask')
-        OR (kind NOT IN ('inference','attempt_archive','worker_provision') AND flow_id IS NOT NULL AND budget IS NULL))));
+        OR (kind NOT IN ('inference','attempt_archive','worker_provision','worker_sync_skills') AND flow_id IS NOT NULL AND budget IS NULL))));
+"""
+
+SKILL_SYNC_INDEX = """
+CREATE UNIQUE INDEX IF NOT EXISTS ux_jobs_active_skill_sync ON jobs (target_worker_id)
+  WHERE kind='worker_sync_skills' AND state IN ('queued','running');
 """
 
 PROVISION_INDEX = """
@@ -606,6 +612,7 @@ SCHEMAS = (
     WORKER_IDENTITIES,
     *COLUMN_ADDITIONS.values(),
     PROVISION_INDEX,
+    SKILL_SYNC_INDEX,
     SCHEDULING_SCHEMA,
     JOB_FLOW_KIND_INDEX,
     STOP_SCHEMA,
