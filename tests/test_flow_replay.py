@@ -1,6 +1,7 @@
 """Exercise diagnostic commands against the live PostgreSQL ledger and assignment path."""
 
 import json
+import logging
 from contextlib import closing
 
 import pytest
@@ -13,6 +14,19 @@ from app.persistence.database import Database
 from app.persistence.diagnostics import open_diagnostic_database
 from tests.flow_fixtures import activity_record, sql_exec
 from tests.test_cancel_drain import queued_initial
+
+
+@pytest.mark.parametrize("command", ["trace", "replay"])
+@pytest.mark.parametrize("authority", ["public:PUBLIC_TEST_MARKER%ZZ@127.0.0.1", "127.0.0.1:PUBLIC_TEST_MARKER"])
+def test_invalid_connection_config_stays_out_of_diagnostic_output(command, authority, monkeypatch, caplog):
+    # libpq echoes bad password escapes at parse time and misparsed ports at connection time.
+    marker = "PUBLIC_TEST_MARKER"
+    caplog.set_level(logging.DEBUG, logger="psycopg")
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", f"postgresql://{authority}/diagnostics")
+    result = CliRunner().invoke(cli.app, ["flow", command, "42"], catch_exceptions=False)
+    assert result.exit_code == 1 and not result.stdout
+    assert "invalid configuration" in result.stderr
+    assert marker not in result.stderr + caplog.text
 
 
 @pytest.fixture

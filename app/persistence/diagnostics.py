@@ -1,8 +1,13 @@
 """Read-only diagnostics on an existing controller database."""
 
+import logging
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from threading import get_ident
+
+from psycopg import Error
+from psycopg.conninfo import conninfo_to_dict
 
 from app.domain.flow_policy import ORIGIN_KINDS, ReplayStep, replay_flow, replay_steps
 from app.persistence.activity import ActivityStore, FactDecodeFailure
@@ -14,8 +19,26 @@ from app.persistence.flows import FlowStore
 @contextmanager
 def open_diagnostic_database() -> Iterator[Database]:
     """Yield one read-only repeatable-read transaction, checking schema without bootstrap or upgrades."""
-    settings = DatabaseSettings()  # type: ignore[call-arg]
-    with closing(Database(settings.database_url)) as db, db.read_snapshot() as tx:
+    driver = logging.getLogger("psycopg")
+    owner = get_ident()
+
+    def other_threads(_record: logging.LogRecord) -> bool:
+        # Driver debug logs may also echo credentials misparsed as host or port.
+        return get_ident() != owner
+
+    with ExitStack() as stack:
+        # libpq can quote credentials in parse errors. Pool workers log connection
+        # errors before callers can sanitize them, so open this single snapshot inline.
+        driver.addFilter(other_threads)
+        try:
+            settings = DatabaseSettings()  # type: ignore[call-arg]
+            conninfo_to_dict(settings.database_url)
+            db = Database(settings.database_url, pooled=False)
+            tx = stack.enter_context(db.read_snapshot())
+        except (Error, ValueError, OverflowError):
+            raise ValueError("invalid configuration or database connection failure") from None
+        finally:
+            driver.removeFilter(other_threads)
         with tx.connection() as connection:
             require_current_schema(connection, schema_relations(connection))
         yield tx
