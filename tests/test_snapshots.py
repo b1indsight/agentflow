@@ -28,6 +28,8 @@ def rows(file: Path, name: str) -> list[dict]:
 @pytest.mark.parametrize("url", [
     "postgresql://reader:public-test-marker%xx@localhost/test",
     "postgresql://reader:public@public-test-marker@localhost/test",
+    "postgresql://reader:public?test@public-test-marker@localhost/test",
+    "postgres://reader:public?test@public-test-marker@localhost/test",
 ])
 def test_malformed_database_url_is_rejected_without_logging_credentials(url, tmp_path, monkeypatch, caplog):
     # Pool retries could log a malformed password before the CLI handles the error.

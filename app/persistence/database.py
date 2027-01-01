@@ -283,10 +283,10 @@ class _WorkflowOwnershipChanged(Exception):
 
 
 def _valid_conninfo(database_url: str) -> bool:
-    # libpq can treat a password suffix after a raw @ as a hostname in retry logs.
-    # Only count separators in the URI authority, before percent decoding.
-    authority = re.match(r"postgres(?:ql)?://([^/?]*)", database_url)
-    if authority and authority.group(1).count("@") > 1:
+    # libpq looks for the first raw @ before /, allowing ? in userinfo. Only
+    # after that @ does ? start the query. A second raw @ in the host can
+    # expose a password suffix during DNS resolution and pool retries.
+    if re.match(r"postgres(?:ql)?://[^/@]*@[^/?@]*@", database_url):
         return False
     try:
         conninfo_to_dict(database_url)

@@ -34,6 +34,8 @@ from tests.workspace_fixtures import register_worker, report_settled
     "postgresql://reader:public-test-marker%xx@localhost/test",
     "postgresql://reader:public@public-test-marker@localhost/test",
     "postgres://reader:public@public-test-marker@localhost/test",
+    "postgresql://reader:public?test@public-test-marker@localhost/test",
+    "postgres://reader:public?test@public-test-marker@localhost/test",
     "host=localhost password='public-test-marker",
 ])
 def test_database_rejects_unsafe_conninfo_before_startup(url, caplog):
@@ -52,7 +54,11 @@ def test_database_rejects_unsafe_conninfo_before_startup(url, caplog):
 @pytest.mark.parametrize("conninfo", [
     "postgresql://reader:public%40test@localhost/db@name?application_name=a@b",
     "postgres://reader:public%40test@localhost?application_name=a@b",
+    "postgresql://reader:public%3Ftest%40marker@localhost?application_name=a@b@c",
+    "postgres://reader:public%3Ftest%40marker@localhost/test?password=public@a@b",
+    "postgresql://localhost/test?application_name=a@b@c",
     "host=localhost user=reader password='public@test@example'",
+    "host=localhost user=reader password='public?test@public-test-marker@localhost'",
 ])
 def test_database_preserves_valid_conninfo(conninfo):
     with patch("app.persistence.database.ConnectionPool") as pool, closing(Database(conninfo)) as db:
