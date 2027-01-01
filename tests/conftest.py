@@ -36,7 +36,15 @@ from tests.workspace_fixtures import register_worker, report_settled
 
 
 @pytest.fixture
-def spans(monkeypatch):
+def isolated_otel_environment(monkeypatch):
+    """Keep SDK switches, compression and collector credentials out of tracing tests."""
+    for key in tuple(os.environ):
+        if key.startswith("OTEL_") or key == "AGENTFLOW_OTEL_SAMPLE_RATIO":
+            monkeypatch.delenv(key)
+
+
+@pytest.fixture
+def spans(monkeypatch, isolated_otel_environment):
     """Collect completed spans synchronously across both in-process protocol endpoints."""
     from opentelemetry.sdk.trace import TracerProvider
     from opentelemetry.sdk.trace.export import SimpleSpanProcessor

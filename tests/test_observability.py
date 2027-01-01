@@ -303,7 +303,8 @@ def test_reconcile_metrics_match_scheduler_eligibility(store, service, postgresq
     assert 60 <= age < 120
 
 
-def test_otlp_batches_sampled_spans_and_strips_payloads(monkeypatch):
+@pytest.mark.parametrize("header_key", ["OTEL_EXPORTER_OTLP_HEADERS", "OTEL_EXPORTER_OTLP_TRACES_HEADERS"])
+def test_otlp_batches_sampled_spans_and_strips_payloads(monkeypatch, isolated_otel_environment, header_key):
     from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
     from requests import Response
 
@@ -317,7 +318,7 @@ def test_otlp_batches_sampled_spans_and_strips_payloads(monkeypatch):
 
     monkeypatch.setattr("requests.Session.request", collect)
     monkeypatch.setenv("OTEL_RESOURCE_ATTRIBUTES", "deployment.id=west,custom=secret")
-    monkeypatch.delenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", raising=False)
+    monkeypatch.setenv(header_key, "x-marker=public-worker")
     with tracing("serve"), execution_span("dispatch"):
         assert current_traceparent() is None
 
@@ -339,7 +340,8 @@ def test_otlp_batches_sampled_spans_and_strips_payloads(monkeypatch):
 
     batch, = requests
     assert batch["timeout"] <= 2 and batch["url"] == "http://collector/v1/traces"
-    assert b"secret" not in batch["data"]
+    assert batch["headers"]["x-marker"] == "public-worker"
+    assert b"secret" not in batch["data"] and b"public-worker" not in batch["data"]
     resource, = ExportTraceServiceRequest.FromString(batch["data"]).resource_spans
     attrs = {item.key: item.value.string_value for item in resource.resource.attributes}
     assert attrs["deployment.id"] == "west" and attrs["service.name"] == "agentflow-worker"
@@ -348,7 +350,7 @@ def test_otlp_batches_sampled_spans_and_strips_payloads(monkeypatch):
     assert all(s.status.code == 2 and not s.events and not s.status.message for s in scope.spans)
 
 
-def test_stalled_export_drops_spans_without_blocking_jobs(monkeypatch):
+def test_stalled_export_drops_spans_without_blocking_jobs(monkeypatch, isolated_otel_environment):
     from app.telemetry.tracing import OTLPSpanExporter
 
     stalled, release = threading.Event(), threading.Event()
