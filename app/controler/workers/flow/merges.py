@@ -92,7 +92,7 @@ async def _verify(repo: Repository, write: MergeWrite, remote: Destination) -> M
         return result
     sha = pr.merge_sha
     if (pr.state != "MERGED" or not pr.merged_at or pr.head_sha != write.head_sha
-            or not sha or not tip
+            or not sha or not tip or not remote.targets(write.base_ref)
             or (write.response_sha is not None and write.response_sha != sha)
             or (tip != sha and not await repo.compare_commits(sha, tip))
             or (write.base_sha != sha and not await repo.compare_commits(write.base_sha, sha))):
@@ -167,8 +167,13 @@ class MergeService:
         if not pr or pr.head_sha != head or pr.base_ref != d.branch:
             result.state, result.reason = "stale", "review_changed"
             return result
+        # An external merge predates this read. Its current tip may already descend from the merge.
+        base = pr.base_sha if pr.state == "MERGED" else remote.target_sha
+        if not base:
+            result.reason = "outside_scope_or_changed_refs"
+            return result
         write = MergeWrite(remote.repo_id, number, self.call.message_id, d.attempt_id,
-                           pr.node_id, d.branch, pr.base_sha, head)
+                           pr.node_id, d.branch, base, head)
         if pr.state == "MERGED":
             return await _verify(repo, write, remote)
         result.reason = merge_blocker(d, remote)

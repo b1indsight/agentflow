@@ -23,7 +23,7 @@ from app.github import GitHubError, GitHubErrorKind, Installation, Repository
 from app.persistence.flows import AttemptStore
 from tests.flow_fixtures import request_stop
 
-B, H, M = "b"*40, "a"*40, "c"*40
+B, H, M, T = "b"*40, "a"*40, "c"*40, "d"*40
 
 
 def github_pr(name, branch, base, head):
@@ -99,6 +99,8 @@ async def test_flow_info_is_advisory_and_same_repository_only(incoming, store):
             await f.call(GetFlowInfo(flow_id=foreign.id))
     f.read.assert_not_called()
     query = GetFlowInfo(flow_id=source_flow(store, f.flow, f.d.branch))
+    # A sibling landed after GitHub recorded the PR base. The reviewed head is unchanged.
+    f.repo["destination"]["target"]["oid"] = T
     info = await f.call(query)
     assert (info.repo, info.branch, info.base_branch) == (f.flow.repo, "fix/csv", f.d.branch)
     assert info.can_merge and (info.pr_number, info.head_sha, info.base_sha, info.checks) == (31, H, B, "SUCCESS")
@@ -117,7 +119,27 @@ async def test_merge_once_without_source_flow_or_snapshot(incoming):
     f.put.assert_awaited_once_with("owner", "repo", 31, sha=H, merge_method="merge")
 
 
-@pytest.mark.parametrize("change", ["head", "base", "owner", "deleted", "draft", "ci", "main", "conflict"])
+@pytest.mark.parametrize("preserved", [True, False])
+async def test_merge_verifies_preflight_tip_even_on_retry(incoming, monkeypatch, preserved):
+    # A sibling landed before preflight. A rewrite dropping it must fail even if B survives.
+    f = incoming
+    f.repo["destination"]["target"]["oid"] = T
+    compare = AsyncMock(side_effect=lambda base, head: (base, head) != (T, M) or preserved)
+    monkeypatch.setattr(Repository, "compare_commits", compare)
+    result = await f.call(f.query)
+    assert (result.state, result.base_sha) == ("merged" if preserved else "unknown", T)
+    compare.assert_awaited_once_with(T, M)
+
+    # Another commit can land after the PUT, before a retry verifies the original write.
+    f.repo["destination"]["target"]["oid"] = "e" * 40
+    again = await f.call(f.query)
+    assert (again.state, again.base_sha) == (result.state, T)
+    compare.assert_any_await(M, again.target_sha)
+    compare.assert_awaited_with(T, M)
+    f.put.assert_awaited_once()
+
+
+@pytest.mark.parametrize("change", ["head", "base", "owner", "deleted", "self", "draft", "ci", "main", "conflict"])
 async def test_preflight_denies_changed_pr(incoming, change):
     f = incoming
     match change:
@@ -130,7 +152,8 @@ async def test_preflight_denies_changed_pr(incoming, change):
             f.node["headRepository"]["id"] = "fork"
         case "deleted":
             f.repo["destination"] = None
-            f.node["baseRefName"] = "main"
+        case "self":
+            f.node["headRefName"] = f.d.branch
         case "draft":
             f.node["isDraft"] = True
         case "ci":
@@ -247,13 +270,16 @@ async def test_existing_pr_assignment_scope(store, completed_open_initial, purpo
         read.assert_awaited_once()
 
 
-@pytest.mark.parametrize("preserved", [True, False])
-async def test_external_merge_never_reserves_a_write(incoming, store, monkeypatch, preserved):
+@pytest.mark.parametrize("missing", [None, (B, M), (M, T)])
+async def test_external_merge_never_reserves_a_write(incoming, store, monkeypatch, missing):
     # Rewritten destination history can make an external merge unverifiable indefinitely.
     f = incoming
     f.merged()
-    monkeypatch.setattr(Repository, "compare_commits", AsyncMock(return_value=preserved))
-    assert (await f.call(f.query)).state == ("already_merged" if preserved else "unknown")
+    f.repo["destination"]["target"]["oid"] = T
+    history = {(B, M), (M, T)} - {missing}
+    compare = AsyncMock(side_effect=lambda base, head: (base, head) in history)
+    monkeypatch.setattr(Repository, "compare_commits", compare)
+    assert (await f.call(f.query)).state == ("unknown" if missing else "already_merged")
     assert not store.database.exists("SELECT 1 FROM pr_merge_writes")
     f.put.assert_not_called()
 

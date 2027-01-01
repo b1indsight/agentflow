@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- 目标工作分支前移后，同仓子 PR 仍可收到评审通知并通过合并资格检查。合并时继续核对已审阅的来源提交，写后验证合并结果包含预检时的目标提交。[合并走查](docs/feature-walkthroughs/continuation.md#合并指向工作分支的-pr)
+
 - Flow 详情侧栏只保留 Inbox 和已归档。Inbox 按受阻、待审核、进行中、待处理排序，任务状态变化时保留整行滑动和立方体动效。
 
 - Flow 搜索和历史读取默认限同一 GitHub App 安装下的同仓库任务。管理员可用 `AGENTFLOW_FLOW_READ_RULES` 为单个 Flow 开放一个或多个跨仓目标，授权不扩展到 Fork。[配置和验证](docs/feature-walkthroughs/first-delivery.md#验证-flow-搜索范围)
