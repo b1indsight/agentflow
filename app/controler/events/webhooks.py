@@ -160,7 +160,7 @@ class WebhookConsumer:
             group.create_task(self._cleanup())
 
     async def _cleanup(self) -> None:
-        async for _ in periodic(1, immediate=True):
+        async for _ in periodic(60, immediate=True):
             try:
                 await database_work(self.webhook_store.cleanup)
             except Exception as error:  # noqa: BLE001 -- retry cleanup independently

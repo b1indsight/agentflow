@@ -698,10 +698,11 @@ for (const width of [1440, 390]) {
     await update({ lifecycle: "finalizing", title: "Finishing" });
     await expect(selected.locator(".flow-tab-title")).toHaveText("Finishing");
     await expect(die).toHaveCSS("animation-name", "spin-die");
+    // Re-sorting by ID on arrival would slide the existing blocked task down.
     await update({ phase: "blocked", lifecycle: "blocked", title: "Build" });
     await expect(titles).toHaveText([
-      "Build",
       "Blocked",
+      "Build",
       "Review",
       "Run",
       "Queue",
@@ -736,11 +737,19 @@ for (const width of [1440, 390]) {
     expect(path.to).toBeLessThan(start);
     expect(path.early).toBeLessThan(start);
     expect(start - path.early).toBeLessThan((start - path.to) / 8);
-    expect(path.siblingShift).toBeGreaterThan(0);
+    expect(path.siblingShift).toBe(0);
     await expect(die).toHaveCSS("animation-name", "none");
     await expect(faces.first()).not.toHaveCSS("border-color", blue);
     await shot(page.locator(".rail"), `sidebar-dice-blocked-${width}`);
-    await update({ phase: "running", lifecycle: "running" });
+    await update({ title: "Rebuild" });
+    await expect(titles).toHaveText([
+      "Blocked",
+      "Rebuild",
+      "Review",
+      "Run",
+      "Queue",
+    ]);
+    await update({ phase: "running", lifecycle: "running", title: "Build" });
     await expect(titles).toHaveText(initial);
     await expect(die).toHaveCSS("animation-name", "spin-die");
     await expect(faces.first()).toHaveCSS("border-color", blue);
@@ -767,6 +776,7 @@ for (const width of [1440, 390]) {
       "已归档2",
     ]);
     const archived = ui.archived.locator('[aria-current="page"]');
+    await expect(ui.railTabs("archived")).toHaveText(["Done", "Build"]);
     await expect(archived).toHaveText("Build");
     expect(
       await archived.evaluate((row) => row.getAnimations().map((a) => a.id)),
@@ -809,6 +819,8 @@ test("sidebar retargets a live slide and preserves the Inbox fade", async ({
   }
   const start = await positions(0);
   await update("review");
+  expect(await positions(120)).toEqual(start);
+  await update("blocked");
   const midway = await positions(120);
   expect(midway[0]).toBeLessThan(start[0]);
   expect(midway[1]).toBeGreaterThan(start[1]);
@@ -841,7 +853,7 @@ test("sidebar keeps clipped Inbox entries visible and slides pagination controls
   page,
   ui,
 }) => {
-  // A new review pushes the partially clipped first Inbox entry fully into view.
+  // A blocked task pushes the partially clipped first review fully into view.
   let current = archivedFlow;
   await page.setViewportSize({ width: 1440, height: 600 });
   const reviews = Array.from({ length: 5 }, (_, i) =>
@@ -883,12 +895,12 @@ test("sidebar keeps clipped Inbox entries visible and slides pagination controls
   expect(scroll).toBeGreaterThan(0);
   await freezeSidebar(page);
   current = flowItem({
-    phase: "review",
-    lifecycle: "review",
+    phase: "blocked",
+    lifecycle: "blocked",
     state_version: current.state_version + 1,
   });
   await page.evaluate(() => window.dispatchEvent(new Event("online")));
-  await expect(ui.railTabs("review")).toHaveCount(6);
+  await expect(ui.railTabs("blocked")).toHaveCount(1);
   await expect(existing).toHaveCSS("opacity", "1");
   expect(await rail.evaluate((el) => el.scrollTop)).toBe(scroll);
   expect((await more.boundingBox())!.y).toBeCloseTo(top);
@@ -8687,6 +8699,7 @@ for (const pageFirst of [false, true]) {
     await expect(inbox.locator(".flow-tab.active .flow-tab-title")).toHaveText(
       "新增任务",
     );
+    await expect(ui.railTabs("running").first()).toContainText(flow.title!);
     await expect(inbox.locator(".count")).toHaveText("4");
     await expect(rail).toHaveJSProperty("scrollTop", 20);
     await transition("review", "2026-10-17T12:02:00Z");
@@ -8696,7 +8709,11 @@ for (const pageFirst of [false, true]) {
     await page.clock.fastForward(2000);
     await more.click();
     await expect(inbox.getByText("第三页")).toBeVisible();
-    await expect(ui.railTabs("running")).toHaveCount(3);
+    await expect(ui.railTabs("running").locator(".flow-tab-title")).toHaveText([
+      flow.title!,
+      "第二页",
+      "第三页",
+    ]);
     await expect(ui.railTabs("review").locator(".flow-tab-title")).toHaveText(
       "新增任务",
     );

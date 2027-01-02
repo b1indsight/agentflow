@@ -284,6 +284,15 @@ async function selectCategory(page: Page, name: string) {
   await expect(page.getByRole("heading", { level: 1 })).toBeFocused();
 }
 
+async function searchSettings(page: Page, value: string) {
+  await openSettingsRail(page);
+  await page.getByRole("button", { name: "搜索设置" }).click();
+  const search = page.getByRole("searchbox", { name: "搜索设置" });
+  await expect(search).toBeFocused();
+  await search.fill(value);
+  return search;
+}
+
 test("a partial font save stays retryable after editing and reverting", async ({
   page,
   ui,
@@ -393,8 +402,13 @@ for (const width of [1440, 390]) {
     );
     await choice.selectOption("amp");
     await selectCategory(page, "Skill 仓库");
-    await selectCategory(page, "Worker 与编码后端");
+    // Match a loaded worker by ID below the category result, even in a hidden panel.
+    const search = await searchSettings(page, "WORKER");
+    await search.press("ArrowDown");
+    await search.press("Enter");
+    await expect(choice).toBeFocused();
     await expect(choice).toHaveValue("amp");
+    expect(changes).toHaveLength(0);
     // A second tab changes this worker after the draft opens. No blind overwrite or retry.
     workers[0].default_coding_agent = "codex";
     await save.click();
@@ -1199,18 +1213,43 @@ for (const width of [1440, 390]) {
       await shot(page, "settings-collapsed");
       await ui.button("展开设置侧栏").click();
     }
-    // Both controlled selects and native text inputs must survive category changes.
-    await selectCategory(page, "显示字体");
+    // Search must reveal a hidden editor without resetting the draft or stealing field focus.
+    const search = await searchSettings(page, " 代码字体 ");
+    await search.dispatchEvent("keydown", { key: "Enter", isComposing: true });
+    await expect(search).toBeFocused();
+    await search.press("Enter");
+    const code = page.getByLabel("代码字体");
+    await expect(code).toBeFocused();
+    await expect(code).toBeInViewport();
     await expect(codex(page)).toBeHidden();
+    await searchSettings(page, "不存在的设置");
+    await search.press("Enter");
+    await expect(page.getByText("未找到设置项")).toBeVisible();
+    await shot(page, `settings-search-empty-${width}`);
+    await search.press("Escape");
+    const trigger = ui.button("搜索设置");
+    await expect(trigger).toBeFocused();
+    await trigger.click();
+    await search.fill("字体");
+    await shot(page, `settings-search-${width}`);
+    await ui.option("正文字体").click();
     const body = page.getByLabel("正文字体");
+    await expect(body).toBeFocused();
     await body.fill("Georgia, serif");
-    await selectCategory(page, "模型设置");
+    await searchSettings(page, "模型设置");
+    await search.press("Enter");
+    await expect(page.getByRole("heading", { level: 1 })).toBeFocused();
     await expect(codex(page)).toHaveValue("gpt-6.1-sol");
     await expect(save(page)).toBeInViewport();
     await selectCategory(page, "显示字体");
     await expect(body).toHaveValue("Georgia, serif");
     await ui.button("保存字体").click();
-    await selectCategory(page, "模型设置");
+    // Disabled effort selects have an accessible name but cannot take focus.
+    await searchSettings(page, "Amp 推理强度");
+    await search.press("Enter");
+    await expect(ampEffort(page)).toBeDisabled();
+    await expect(ampEffort(page)).toBeInViewport();
+    await expect(page.getByRole("heading", { level: 1 })).toBeFocused();
     await expect(ui.status).toContainText("未保存修改");
     await expect(page).toHaveURL(/q=repo%3Aagentflow#settings$/);
     expect(state.reads).toHaveLength(reads);

@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useMobileRail } from "./focus";
 import { FontSettings } from "./FontSettings";
+import { SettingsSearch, type SettingsDestination } from "./SettingsSearch";
 import { SkillRepositorySetting } from "./SkillRepositorySetting";
 import { WorkerAgentSettings } from "./WorkerAgentSettings";
 
@@ -47,25 +48,30 @@ export function SettingsWorkspace({
     },
     { key: "fonts", name: "显示字体", icon: Type, panel: <FontSettings /> },
   ];
-  const [selected, setSelected] = useState(0);
+  const [destination, setDestination] = useState<SettingsDestination>({
+    index: 0,
+  });
+  const selected = destination.index;
   const [collapsed, setCollapsed] = useState(false);
   const { nav, openNav, closeNav, rail } = useMobileRail();
   const heading = useRef<HTMLHeadingElement>(null);
+  const main = useRef<HTMLElement>(null);
   const activePanel = useRef<HTMLDivElement>(null);
   const toggleLabel = collapsed ? "展开设置侧栏" : "折叠设置侧栏";
 
   useEffect(() => {
-    // Wait for the new title before focusing it. Closing the drawer already
-    // restores focus here on mobile.
-    if (document.activeElement !== heading.current) heading.current?.focus();
-  }, [selected]);
+    // The target editor is hidden or inert until the category and drawer update.
+    const { field } = destination;
+    const target = field && !field.disabled ? field : heading.current;
+    if (document.activeElement !== target) target?.focus();
+    if (field?.disabled) field.scrollIntoView({ block: "center" });
+  }, [destination]);
   useEffect(() => closeNav(), [refresh, closeNav]);
 
-  function select(index: number) {
+  function select(next: SettingsDestination) {
     activePanel.current?.querySelector(".settings-scroll")?.scrollTo(0, 0);
-    setSelected(index);
-    if (nav) closeNav(heading.current);
-    else if (selected === index) heading.current?.focus();
+    setDestination(next);
+    if (nav) closeNav(next.field ?? heading.current);
   }
 
   return (
@@ -89,6 +95,7 @@ export function SettingsWorkspace({
           >
             <ArrowLeft />
           </button>
+          <SettingsSearch sections={sections} main={main} onSelect={select} />
           {actions}
           <button
             className="btn rail-toggle"
@@ -114,7 +121,7 @@ export function SettingsWorkspace({
               className={`flow-tab${selected === index ? " active" : ""}`}
               data-category={key}
               aria-current={selected === index ? "page" : undefined}
-              onClick={() => select(index)}
+              onClick={() => select({ index })}
             >
               <Icon />
               {name}
@@ -123,7 +130,7 @@ export function SettingsWorkspace({
         </nav>
       </aside>
       <div className="mobile-shade" onClick={() => closeNav()} />
-      <main className="detail" aria-label="设置" inert={nav}>
+      <main ref={main} className="detail" aria-label="设置" inert={nav}>
         <header className="detail-head">
           <div className="status-line">
             <button

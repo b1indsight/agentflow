@@ -1029,6 +1029,9 @@ class AssignmentStore(Repository):
                 elif state is JobState.FAILED:
                     failed += 1
                     if job.uses_workspace:
+                        # Timeouts bypass result application. The stop request still fences the writer.
+                        if job.continues_pr:
+                            ReviewStore(tx).release_failed_batch(job)
                         blocked.setdefault(job.required_flow_id, []).append(job.id)
             for flow_id, ids in sorted(resumed.items()):
                 FlowStore(tx).transition(

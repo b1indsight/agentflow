@@ -78,6 +78,28 @@ async def test_logs_isolate_concurrent_context_and_never_render_exception_values
         logger.remove()
 
 
+def test_reconnect_fields_reject_untrusted_extras():
+    # Bound context and attached exceptions must never override the reconnect allowlist.
+    output = io.StringIO()
+    configure_logging("worker", "json", output)
+    try:
+        failure = type("PrivateClassName", (Exception,), {})("private error")
+        warning = logger.bind(event="worker_reconnect_failed", reason_code="before_upgrade")
+        warning.bind(exception_type="PrivateName", http_status="403", errno=True).opt(
+            exception=failure,
+        ).warning("private message")
+        warning.bind(exception_type="InvalidStatus", http_status=600, errno="1").warning("")
+        logger.bind(event="worker_connected", exception_type="OSError", errno=1, http_status=403).info("")
+    finally:
+        logger.remove()
+    assert "private" not in output.getvalue().lower()
+    first, second, other = map(json.loads, output.getvalue().splitlines())
+    assert first["exception_type"] == "unknown"
+    assert "exception_type" not in other
+    for row in (first, second, other):
+        assert "http_status" not in row and "errno" not in row
+
+
 def test_stale_parent_cannot_change_execution_identity_or_sampling(spans):
     # A stale result may present a valid, unsampled parent belonging to another Flow.
     foreign = "00-" + "1" * 32 + "-" + "2" * 16 + "-00"

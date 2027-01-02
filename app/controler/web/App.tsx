@@ -526,13 +526,39 @@ function useConversationSlots(id: number, tab: Tab) {
   return { slots, active, show };
 }
 
+/** Preserve the order of loaded rows within each phase across ID-sorted snapshots. */
+function useSidebarColumns(columns: Record<Phase, Column>) {
+  const [previous, setPrevious] = useState({
+    source: columns,
+    ordered: columns,
+  });
+  if (previous.source === columns) return previous.ordered;
+
+  const ordered = { ...columns };
+  for (const [phase] of phases) {
+    const column = columns[phase];
+    const arrivals = new Map(column.items.map((item) => [item.id, item]));
+    const items: Column["items"] = [];
+    for (const { id } of previous.ordered[phase].items) {
+      const current = arrivals.get(id);
+      if (current) {
+        items.push(current);
+        arrivals.delete(id);
+      }
+    }
+    ordered[phase] = { ...column, items: [...items, ...arrivals.values()] };
+  }
+  setPrevious({ source: columns, ordered });
+  return ordered;
+}
+
 function Detail({
   actions,
   id,
   summary,
   status,
   tab,
-  columns,
+  columns: sourceColumns,
   counts,
   load,
   refresh,
@@ -554,6 +580,7 @@ function Detail({
   onBack: () => void;
 }) {
   const { slots, active, show } = useConversationSlots(id, tab);
+  const columns = useSidebarColumns(sourceColumns);
   const [collapsed, setCollapsed] = useState(
     () => positions.get("collapsed") === 1,
   );

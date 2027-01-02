@@ -4,6 +4,12 @@ Worker A 推送了 CSV 修改，控制端在收到确认前重启。先保留 A 
 
 按[执行日志检索示例](first-delivery.md#按-flow-追踪执行)从原 Job 找到 `trace_id`。重连时 `job_recovered` 和后续 `job_result` 应沿用原 ID 与原轮次，同一 Job 不应再次启动。已提交的结果补传时，控制端记录 `job_result_replayed`。即使 Flow 已重新开工，旧结果仍按原 `attempt_id` 查询。见[控制端替换测试](../../tests/test_remote_e2e.py)和[跨轮次回执重放测试](../../tests/test_worker_recovery.py#L273)。
 
+## 定位重连失败阶段
+
+健康文件持续更新但 `connected=false` 时，在原 Worker 的日志中查找 [`worker_reconnect_failed`](../operations/observability.md#worker-重连警告)。另一个探针收到 HTTP 101 只说明探针完成了升级。
+
+用[重连诊断测试](../../tests/test_worker_client.py)模拟同一进程的连续尝试。先拒绝升级，应看到 `before_upgrade`、`InvalidStatus` 和 `http_status=403`，日志里没有响应头或正文。随后接受升级，在发出注册请求前关闭会话，应看到 `after_upgrade` 和 `SessionClosed`。最后拒绝 TCP 连接，阶段应回到 `before_upgrade`，并带有本机的连接拒绝错误码。确认控制端收到本次注册后，再查恢复和回执。
+
 ## 核对本地升级与结果确认
 
 停机备份整个 Worker 根目录。在隔离环境使用含历史附件、旧槽位绑定和已结清记录的 v10 副本启动 Worker。只读检查 `PRAGMA user_version` 为 13，确认历史偏移和附件仍对应同一条目，已结清结果没有重发。若旧绑定与槽位代次冲突，启动应失败，库仍为 v10，原有记录和索引完整。见[升级与回滚测试](../../tests/test_worker_sqlite.py)及[离线导入说明](../architecture/worker-storage.md#迁移与验证)。

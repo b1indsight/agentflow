@@ -67,25 +67,33 @@ class WebhookStore(LeaseStore):
     def has_outstanding(self, repo: str, number: int) -> bool:
         """The scanner must not bypass an outstanding trigger or stop for this Issue."""
         return self._db.exists(
-            "SELECT 1 FROM events WHERE state != 'done' AND payload #>> '{repository,full_name}'=%s "
+            "SELECT 1 FROM events WHERE inbox_position IS NOT NULL AND processed_at IS NULL "
+            "AND payload #>> '{repository,full_name}'=%s "
             "AND payload #>> '{issue,number}'=%s LIMIT 1",
             (repo, str(number)),
         )
 
     def claim(self) -> Webhook | None:
-        # Exclude both blocked receipts and their same-target followers before picking
-        # one head per repo. Keep a live claim ahead of a newly retried older receipt.
-        # GitHub shares numbers between Issues and PRs (including PR issue_comment).
+        # Materialize blockers once per claim to avoid rescanning a busy repo for each
+        # follower. GitHub shares numbers between Issues and PRs (including PR comments).
+        # Keep a live claim ahead of a newly retried older receipt.
         return self._claim(Webhook, sql.SQL("""
+            AND head.inbox_position IS NOT NULL AND head.processed_at IS NULL
             AND head.inbox_position IN (
+                WITH blocked AS MATERIALIZED (
+                    SELECT inbox_position, payload #>> '{repository,full_name}' AS repo,
+                           COALESCE(payload #>> '{issue,number}', payload #>> '{pull_request,number}') AS number
+                    FROM events
+                    WHERE inbox_position IS NOT NULL AND processed_at IS NULL AND state='blocked'
+                )
                 SELECT DISTINCT ON (e.payload #>> '{repository,full_name}') e.inbox_position
                 FROM events e
-                WHERE e.state IN ('pending', 'processing') AND NOT EXISTS (
-                    SELECT 1 FROM events b
-                    WHERE b.state='blocked' AND b.inbox_position < e.inbox_position
-                      AND b.payload #>> '{repository,full_name}' = e.payload #>> '{repository,full_name}'
-                      AND COALESCE(b.payload #>> '{issue,number}', b.payload #>> '{pull_request,number}')
-                        = COALESCE(e.payload #>> '{issue,number}', e.payload #>> '{pull_request,number}')
+                WHERE e.inbox_position IS NOT NULL AND e.processed_at IS NULL
+                  AND e.state IN ('pending', 'processing') AND NOT EXISTS (
+                    SELECT 1 FROM blocked b
+                    WHERE b.inbox_position < e.inbox_position
+                      AND b.repo = e.payload #>> '{repository,full_name}'
+                      AND b.number = COALESCE(e.payload #>> '{issue,number}', e.payload #>> '{pull_request,number}')
                 )
                 ORDER BY e.payload #>> '{repository,full_name}', (e.state='processing') DESC, e.inbox_position
             )
@@ -116,12 +124,21 @@ class WebhookStore(LeaseStore):
         )
 
     def list(self, limit: int = 50, *, blocked: bool = False) -> list[Webhook]:
-        clause = (
-            "AND state='blocked' ORDER BY inbox_position"
-            if blocked else "ORDER BY received_at DESC,delivery_id"
-        )
+        if blocked:
+            # Sorting active positions first avoids walking completed receipts
+            # in inbox order. Fetch payloads only for the requested page.
+            return self._db.all(
+                """WITH blocked AS MATERIALIZED (
+                       SELECT inbox_position FROM events
+                       WHERE inbox_position IS NOT NULL AND processed_at IS NULL AND state='blocked'
+                   )
+                   SELECT e.* FROM events e
+                   JOIN (SELECT inbox_position FROM blocked ORDER BY inbox_position LIMIT %s) page
+                   USING (inbox_position) ORDER BY inbox_position""",
+                (limit,), model=Webhook,
+            )
         return self._db.all(
-            f"SELECT * FROM events WHERE inbox_position IS NOT NULL {clause} LIMIT %s",
+            "SELECT * FROM events WHERE inbox_position IS NOT NULL ORDER BY received_at DESC,delivery_id LIMIT %s",
             (limit,), model=Webhook,
         )
 
@@ -136,15 +153,18 @@ class WebhookStore(LeaseStore):
         """Clear completed payloads after seven days, receipts after ninety; never pending data."""
         now = self._db.now()
         with self._db.transaction() as tx:
+            # Match both keys of ix_webhook_retention. Clear the oldest payloads first
+            # so even a receipt overdue by 90 days can expire in this transaction.
             tx.exec(
                 "UPDATE events SET payload=NULL WHERE delivery_id IN "
                 "(SELECT delivery_id FROM events WHERE state='done' AND processed_at<%s "
-                "AND payload IS NOT NULL ORDER BY processed_at LIMIT 500 FOR UPDATE SKIP LOCKED)",
+                "AND (payload IS NOT NULL)::int=1 ORDER BY processed_at LIMIT 500 FOR UPDATE SKIP LOCKED)",
                 (now - timedelta(days=7),),
             )
             tx.exec(
                 "WITH expired AS (SELECT delivery_id,recorded_at FROM events WHERE state='done' AND processed_at<%s "
-                "ORDER BY processed_at LIMIT 500 FOR UPDATE SKIP LOCKED), forgotten AS ("
+                "AND (payload IS NOT NULL)::int=0 ORDER BY processed_at LIMIT 500 FOR UPDATE SKIP LOCKED), "
+                "forgotten AS ("
                 "DELETE FROM events USING expired x WHERE events.delivery_id=x.delivery_id AND x.recorded_at IS NULL) "
                 "UPDATE events SET payload=NULL,inbox_position=NULL,body_digest=NULL,received_at=NULL,state=NULL,"
                 "attempts=NULL,next_at=NULL,claim_token=NULL,claim_expires_at=NULL,processed_at=NULL,error_code=NULL "

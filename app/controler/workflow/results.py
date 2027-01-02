@@ -639,6 +639,8 @@ class ResultApplication:
         elif state is not None:
             raise ValueError(f"unsupported result Flow outcome: {state}")
         if failure or plan.state is JobState.FAILED:
+            if plan.batch_id is not None:
+                ReviewStore(tx).release_failed_batch(job)
             return
         batch_state = plan.batch_state
         current = None

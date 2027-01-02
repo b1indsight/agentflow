@@ -1,12 +1,22 @@
 import asyncio
+import errno
+import io
+import json
+import socket
+import ssl
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
 
 import httpx
 import pytest
+from loguru import logger
 from pydantic import SecretStr
+from websockets.datastructures import Headers
+from websockets.exceptions import InvalidHeader, InvalidStatus
+from websockets.http11 import Response
 
 from app.communication.dispatch import Dispatcher
+from app.communication.session import SessionClosed
 from app.contracts.conversation import HistoryPage
 from app.contracts.protocol import execution
 from app.contracts.protocol.common import call_header
@@ -15,6 +25,8 @@ from app.contracts.protocol.queries import ConversationResult
 from app.contracts.protocol.tools import FlowToolRequest
 from app.domain.delivery_models import PreparedDelivery
 from app.domain.models import JobState, VcsKind
+from app.telemetry.logging import configure_logging
+from app.worker.errors import WorkerStartupError
 from app.worker.execution.executor import WorkerExecutor
 from app.worker.execution.lifecycle import WorkerExecution, WorkerProtocolError
 from app.worker.execution.mcp import FlowToolCaller, WorkerMCP
@@ -23,6 +35,7 @@ from app.worker.state import database
 from app.worker.state.database import transaction
 from app.worker.state.execution import ExecutionState, ExecutionStateError
 from app.worker.transport.business import WorkerBusinessCallbacks
+from app.worker.transport.client import WebSocketConfig, WorkerTransportClient
 from app.worker.transport.framing import WorkerConnectionState
 from app.worker.transport.state import WorkerStateCallbacks
 from app.worker.transport.workspace import WorkerWorkspaceCallbacks
@@ -80,6 +93,106 @@ def _broken_heartbeat_connection(assignment: execution.AssignmentArguments) -> S
         hold=True,
         on_send=on_send,
     )
+
+
+@pytest.mark.parametrize("output_format", ["json", "text"])
+async def test_reconnect_diagnostics(monkeypatch, output_format):
+    # A successful upgrade can fail before registration. The next dial must start fresh.
+    client = WorkerTransportClient(execute=False, files=Mock())
+    ws = WebSocketConfig("wss://private.invalid/ws", SecretStr("private-token"), 1, 4, 0)
+    denied = Response(
+        403, "private-reason",
+        Headers({"Location": "wss://private.invalid/?token=private-query",
+                 "Set-Cookie": "session=private-cookie"}),
+        b"private-body",
+    )
+    upgraded = ScriptedConnection()
+    attempts = iter([
+        InvalidStatus(denied),
+        upgraded,
+        ConnectionRefusedError(errno.ECONNREFUSED, "private-socket-message"),
+        InvalidHeader("Set-Cookie", "private-cookie"),
+        ssl.SSLCertVerificationError(1, "private-tls"),
+        socket.gaierror(-2, "private-dns"),
+        type("PrivateExceptionName", (Exception,), {})("private-error"),
+    ])
+
+    @asynccontextmanager
+    async def connect(*args, **kwargs):
+        attempt = next(attempts, None)
+        if attempt is None:
+            raise asyncio.CancelledError
+        if isinstance(attempt, Exception):
+            raise attempt
+        yield attempt
+
+    def build_callbacks(session, cleanup):
+        raise SessionClosed("private-payload")
+
+    waits = []
+    wait_for = asyncio.wait_for
+
+    async def expire(wait, timeout):
+        waits.append(timeout)
+        return await wait_for(wait, 0)
+
+    monkeypatch.setattr("app.worker.transport.client.connect", connect)
+    monkeypatch.setattr(asyncio, "wait_for", expire)
+    output = io.StringIO()
+    configure_logging("worker", output_format, output)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            await client.run(ws=ws, build_callbacks=build_callbacks)
+    finally:
+        logger.remove()
+
+    assert waits == [1, 1, 2, 4, 4, 4, 4]
+    assert upgraded.sent == []
+    raw = output.getvalue()
+    for secret in ("private", "wss://", "Authorization", "Bearer", "Location", "Set-Cookie"):
+        assert secret.lower() not in raw.lower()
+    expected = [
+        ("before_upgrade", "InvalidStatus", {"http_status": 403}),
+        ("after_upgrade", "SessionClosed", {}),
+        ("before_upgrade", "ConnectionRefusedError", {"errno": errno.ECONNREFUSED}),
+        ("before_upgrade", "InvalidHandshake", {}),
+        ("before_upgrade", "SSLCertVerificationError", {"errno": 1}),
+        ("before_upgrade", "gaierror", {"errno": -2}),
+        ("before_upgrade", "unknown", {}),
+    ]
+    for line, (phase, kind, codes) in zip(raw.splitlines(), expected, strict=True):
+        if output_format == "json":
+            row = json.loads(line)
+        else:
+            row = dict(field.split("=", 1) for field in line.split())
+            codes = {key: str(value) for key, value in codes.items()}
+        assert row["level"] == "WARNING"
+        assert row["event"] == "worker_reconnect_failed"
+        assert row["reason_code"] == phase
+        assert row["exception_type"] == kind
+        assert {k: row[k] for k in ("errno", "http_status") if k in row} == codes
+
+
+async def test_invalid_worker_identity_does_not_retry(monkeypatch):
+    # A 101 without an authenticated identity is fatal even though the socket opened.
+    connection = ScriptedConnection(worker_id="")
+
+    @asynccontextmanager
+    async def connect(*args, **kwargs):
+        yield connection
+
+    monkeypatch.setattr("app.worker.transport.client.connect", connect)
+    client = WorkerTransportClient(execute=False, files=Mock())
+    ws = WebSocketConfig("wss://example.invalid/ws", SecretStr("test"), 1, 4, 0)
+    warnings = []
+    sink = logger.add(warnings.append, level="WARNING")
+    try:
+        with pytest.raises(WorkerStartupError):
+            await asyncio.wait_for(client.run(ws=ws, build_callbacks=Mock()), 1)
+    finally:
+        logger.remove(sink)
+    assert not warnings
+    assert connection.sent == []
 
 
 async def test_stop_during_dial_skips_registration(owner, monkeypatch):

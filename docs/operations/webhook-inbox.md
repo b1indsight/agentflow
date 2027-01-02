@@ -35,9 +35,21 @@ Issue 标签触发遇到全局配额时，收件仍返回 202。消费端回滚�
 自动重放会继续 blocked，必须人工核对 Flow/job/远端事实后单独修复；不要删除 events 强行
 重试或生成新 delivery ID，否则可能重复触发业务。原有业务事件本身不会因升级主动重放。
 
-done payload 默认 7 天后清空，相关 events 正文同时清空；inbox 身份/digest 保留 90 天。
-pending/processing/blocked 不自动清理，清理每轮最多 500 项；既有 events 去重身份继续保留。
-这是固定首版策略，不等于所有 review/result 数据的统一保留策略。
+清理任务在消费者启动时运行一次，之后每轮结束等 60 秒。空闲轮询和新投递不会提前触发清理。每轮先清空完成超过 7 天的 `events.payload`，再移除完成超过 90 天的收件身份和摘要。每步独立取最早到期的 500 项，跳过锁定行。积压需要多轮消化。已登记的业务去重身份继续保留，pending、processing 和 blocked 不自动清理。见[保留边界、批量清理与定时测试](../../tests/test_webhook_inbox.py)。
+
+### 升级收件索引
+
+升级时停止旧控制端和其他写入进程。首次启动会校验完成时间，建立未完成收件和历史清理索引后移除旧索引。大表需预留校验和建索引的锁定时间及新旧索引共存的磁盘空间。可在升级前检查异常行，不读取正文。
+
+```sql
+SELECT delivery_id, state, processed_at
+FROM events
+WHERE (state IS NOT DISTINCT FROM 'done') <> (processed_at IS NOT NULL);
+```
+
+预期返回零行。若 `ck_event_completion` 校验失败，初始化事务回滚。核实原始处理结果并修正不一致的记录后再启动，避免凭收件时间推断完成时间。
+
+### 重投与消费顺序
 
 数据库提交成功但 HTTP 响应丢失可安全重投。对从未收到的首次加标签事件，[定期扫描](../architecture/github-app.md)可凭 GitHub 时间线补建仍符合条件的开放 Issue。扫描只对仍有未完成收件的 Issue 暂缓补建，不会重放投递或解除收件阻塞。其他未送达事件仍需在 GitHub 核查补投。生产可用不代表真实业务闭环已验收，见 M5 F3。
 
