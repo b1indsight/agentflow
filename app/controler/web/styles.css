@@ -571,6 +571,12 @@ svg {
 .create-flow-submit:enabled:hover {
   background: var(--accent-hover);
 }
+.settings-page .rail-head .workspace-actions {
+  grid-column: span 3;
+}
+.settings-search-dialog {
+  border-radius: 0;
+}
 .settings-page .flow-tab {
   line-height: 1.45;
   padding: 10px 16px;
@@ -1076,6 +1082,7 @@ svg {
     width: 48px;
   }
   .rail-collapsed .workspace-actions,
+  .rail-collapsed .settings-search,
   .rail-collapsed .back,
   .rail-collapsed .rail-scroll {
     display: none;
