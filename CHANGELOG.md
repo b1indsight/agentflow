@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- 修复旧版工作区任务缺少租约时一直占位的问题。控制端重启后，未授权派发且未启动的任务可由[租约扫描重新排队](docs/feature-walkthroughs/recovery.md#分派后没有收到-started)。
+
 - **CLI 输出变更**：`agentflow flows` 默认列出最新 50 条，每页一次查询。读取全部历史的脚本需[按 ID 续读](docs/feature-walkthroughs/first-delivery.md#按页查看-flow)。`flow verify` 省略 ID 时仍校验全部 Flow。
 
 - 控制台设置页沿用详情页侧栏和固定顶栏。切换[设置分类](docs/feature-walkthroughs/README.md#切换设置分类并保留草稿)可保留未保存的输入，手机从左上角打开导航。

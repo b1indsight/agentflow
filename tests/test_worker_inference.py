@@ -869,11 +869,17 @@ def test_only_current_assignment_can_authorize_standalone_ask_once(store, infere
     assert store.jobs.get_job(queued.id) == authorized
 
 
-def test_disconnect_before_dispatch_preserves_inference_budget_and_worker_eligibility(store, inference_worker):
+@pytest.mark.parametrize("restart", [False, True])
+def test_disconnect_before_dispatch_preserves_inference_budget_and_worker_eligibility(store, inference_worker, restart):
     queued = store.jobs.enqueue_ask(AskTask(input=request()))
     claimed = required(JobSchedulingService(store.database).assign_job("worker-a", "token", "epoch", execute=False, blocked_flows=frozenset()))
 
-    store.workers.worker_disconnected("worker-a", connection_epoch="epoch")
+    if restart:
+        # Inference claims follow the disconnect policy even on a legacy database.
+        sql_exec(store, "UPDATE jobs SET lease_expires_at=NULL WHERE id=%s", (claimed.id,))
+        store.workers.recover_abandoned_assignments()
+    else:
+        store.workers.worker_disconnected("worker-a", connection_epoch="epoch")
     assert store.assignments.authorize_dispatch(claimed.id, "worker-a", "token", "epoch") is None
     restored = required(store.jobs.get_job(queued.id))
     assert restored.state is JobState.QUEUED and restored.attempt == 1

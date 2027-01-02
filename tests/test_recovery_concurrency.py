@@ -1,10 +1,12 @@
 """A slow result must leave capacity for other Flows and local scheduling sweeps."""
 
 import asyncio
+from unittest.mock import Mock
 
 import pytest
 from pydantic import ValidationError
 
+from app.communication.server_protocol import ProtocolViolation
 from app.contracts.protocol.execution import Failed
 from app.contracts.result_models import ResultPending
 from app.controler.config import ServerSettings
@@ -13,6 +15,8 @@ from app.controler.workflow.preparation import ExecutionInputs
 from app.controler.workflow.service import ControlService
 from app.domain.models import FlowState, JobState
 from app.persistence.database import required
+from tests import wire, worker_fixtures
+from tests.async_helpers import managed_tasks, wait_signal
 from tests.github import RecordingGitHub
 from tests.test_coordinator import coordinator
 from tests.workspace_fixtures import register_worker
@@ -150,8 +154,51 @@ async def test_new_arrivals_cannot_extend_a_recovery_cycle_forever(store, monkey
     assert calls == [jobs[0].id, jobs[1].id, jobs[0].id]
 
 
+async def test_takeover_during_result_application_commits_once(store, server_runtime, monkeypatch):
+    # Registration can replace the connection after receipt but before the local commit.
+    # The old handler may still commit the inbox. Only the new epoch may acknowledge it.
+    _, (job,) = await pending_results(store, 1)
+    runtime = server_runtime()
+    old = worker_fixtures.server_callbacks(runtime, job.assigned_worker_id, "epoch").completion
+    new = worker_fixtures.server_callbacks(runtime, job.assigned_worker_id, "replacement").completion
+    terminal = store.jobs.read_terminal(job)
+    result, accept = wire.terminal_items(terminal)
+    prepared, replay = asyncio.Event(), asyncio.Event()
+    prepare = runtime.results._prepare_effects
+    commit = Mock(wraps=runtime.results._commit_effects)
+
+    async def pause(current):
+        effects = await prepare(current)
+        prepared.set()
+        await replay.wait()
+        return effects
+
+    monkeypatch.setattr(runtime.results, "_prepare_effects", pause)
+    monkeypatch.setattr(runtime.results, "_commit_effects", commit)
+    async with asyncio.timeout(5), managed_tasks(old.receive_result(result)) as (original,):
+        await wait_signal(prepared, original)
+        register_worker(store, job.assigned_worker_id, repo="owner/repo", epoch="replacement")
+        replay.set()
+        assert await new.receive_result(result)
+        assert await original
+    commit.assert_called_once()
+    saved = required(store.jobs.get_job(job.id))
+    assert saved.result_digest == job.result_digest and saved.result_applied_at is not None
+    assert required(store.flows.get_flow(job.flow_id)).state is FlowState.BLOCKED
+    with pytest.raises(ProtocolViolation, match="invalid assignment/result identity"):
+        await old.prepare_result(accept)
+    assert await new.prepare_result(accept) is not None
+    conflict, _ = wire.terminal_items(terminal.model_copy(update={"error": "different"}))
+    with pytest.raises(ProtocolViolation, match="conflicts"):
+        await new.receive_result(conflict)
+    assert required(store.jobs.get_job(job.id)).result_applied_at == saved.result_applied_at
+
+
 async def test_recovery_continues_after_one_broken_result(store, monkeypatch):
     processor, jobs = await pending_results(store, 2)
+    # Startup and lease expiry can overlap retries of a failed inbox entry.
+    store.database.exec("UPDATE jobs SET lease_expires_at=created_at, recovery_deadline=created_at")
+    store.workers.recover_abandoned_assignments()
     apply = processor._apply
 
     async def broken(job_id):
@@ -163,6 +210,10 @@ async def test_recovery_continues_after_one_broken_result(store, monkeypatch):
     await processor.recover_pending_results()
     assert required(store.jobs.get_job(jobs[0].id)).result_applied_at is None
     assert required(store.jobs.get_job(jobs[1].id)).result_applied_at is not None
+    assert store.assignments.sweep_expired_assignments() == (0, 0)
+    monkeypatch.setattr(processor, "_apply", apply)
+    await processor.recover_pending_results()
+    assert required(store.jobs.get_job(jobs[0].id)).result_applied_at is not None
 
 
 async def test_runtime_sweeps_continue_while_result_recovery_waits(store, monkeypatch, server_runtime):

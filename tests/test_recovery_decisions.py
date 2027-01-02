@@ -9,7 +9,7 @@ import pytest
 
 from app.contracts.protocol.execution import ExecutionStopped, Failed
 from app.controler.workflow.job_scheduling import JobSchedulingService
-from app.domain.models import FlowState, Job, JobKind, JobState
+from app.domain.models import FlowState, Job, JobKind, JobState, WorkerStatus
 from app.domain.recovery_policy import decide_preparation_retry
 from app.github import GitHubError, GitHubErrorKind
 from tests.flow_fixtures import enqueue_job, sql_exec
@@ -33,13 +33,7 @@ def expiring(store, *, started=False):
     return flow, job
 
 
-@pytest.mark.parametrize("receipt", ["result", "stop"])
-def test_sweep_waiting_on_worker_reads_committed_receipt(store, service, monkeypatch, receipt):
-    # Serve may receive a terminal/stop receipt while the sweeper waits on the
-    # worker lock. Decisions must see the receipt, not the earlier timeout facts.
-    flow, job = expiring(store, started=True)
-    if receipt == "stop":
-        service.cancel(flow)
+def observe_worker_lock(monkeypatch):
     waiting = Event()
     execute = psycopg.Connection.execute
 
@@ -49,6 +43,49 @@ def test_sweep_waiting_on_worker_reads_committed_receipt(store, service, monkeyp
         return execute(connection, query, *args, **kwargs)
 
     monkeypatch.setattr(psycopg.Connection, "execute", observed)
+    return waiting
+
+
+@pytest.mark.parametrize("sweep_first", [True, False])
+def test_reconnect_and_sweep_preserve_live_slot(store, monkeypatch, sweep_first):
+    # Hold the first writer's transaction open until the competing connection
+    # attempts the worker lock. Both orders must leave the replacement schedulable.
+    flow, job = expiring(store)
+    store.workers.worker_disconnected("w", "network lost", "epoch")
+
+    def reconnect(db):
+        register_worker(db, "w", repo=flow.repo, epoch="new")
+
+    def sweep(db):
+        assert db.assignments.sweep_expired_assignments() == (1, 0)
+
+    first, second = (sweep, reconnect) if sweep_first else (reconnect, sweep)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with store.transaction() as tx:
+            first(tx)
+            waiting = observe_worker_lock(monkeypatch)
+            contender = pool.submit(second, store)
+            assert waiting.wait(5) and not contender.done()
+        contender.result(timeout=5)
+
+    worker, = store.workers.list_workers()
+    assert worker.connection_epoch == "new" and worker.status is WorkerStatus.ONLINE
+    claimed = JobSchedulingService(store.database).assign_job("w", "fresh", "new")
+    assert claimed is not None and claimed.id == job.id
+    assert all(slot.inventory_epoch == "new" for slot in store.workers.list_workspaces("w"))
+    store.workers.worker_disconnected("w", "late disconnect", "epoch")
+    assert store.assignments.sweep_expired_assignments() == (0, 0)
+    assert store.assignments.assignment_active(job.id, "w", "fresh", "new")
+
+
+@pytest.mark.parametrize("receipt", ["result", "stop"])
+def test_sweep_waiting_on_worker_reads_committed_receipt(store, service, monkeypatch, receipt):
+    # Serve may receive a terminal/stop receipt while the sweeper waits on the
+    # worker lock. Decisions must see the receipt, not the earlier timeout facts.
+    flow, job = expiring(store, started=True)
+    if receipt == "stop":
+        service.cancel(flow)
+    waiting = observe_worker_lock(monkeypatch)
     with ThreadPoolExecutor(max_workers=1) as pool:
         with store.transaction() as tx:
             tx.database.lock_workflow(flow.id)
