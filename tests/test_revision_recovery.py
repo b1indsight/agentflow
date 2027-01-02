@@ -47,7 +47,7 @@ from tests.github import (
 from tests.review_memory import judge_decision
 from tests.test_coordinator import apply_result, coordinator, start_coding
 from tests.test_merge import route_merge
-from tests.test_review_batches import settle
+from tests.test_review_batches import claim, feedback, ingest, settle
 from tests.test_revision_delivery import revision_output, verified_result
 from tests.workspace_fixtures import register_worker, report_settled
 
@@ -690,6 +690,44 @@ async def test_durable_result_readers_reject_corrupt_evidence_without_rewriting(
 async def prepare_followup(store, subject, token):
     job = JobSchedulingService(store.database).assign_job("worker-a", token, "epoch")
     return job, await subject.prepare(job)
+
+
+async def test_owner_turn_releases_failed_review_batch(store, clock, service, delivered_revision_flow, revision_resources):
+    # An owner input can bypass a failed review, leaving its batch to block the next input.
+    flow = delivered_revision_flow
+    subject = coordinator(store, RevisionGitHub())
+    ingest(store, flow, feedback(clock, 101, signal="request_changes"))
+    ingest(store, flow, feedback(clock, 102), "delivery-2")
+    review, = claim(store, clock)
+    job, task = await prepare_followup(store, subject, "review")
+    assert job.id == review.id
+    start_coding(store, subject, job, task.attempt_id, "review")
+    original = store.reviews.for_job(job)
+    owner = TurnContext(source="user:alice", request_id=str(uuid4()))
+    service.append_agent_task(flow.id, "Independent request", owner.request_id, turn=owner)
+    ingest(store, flow, feedback(clock, 103), "delivery-3")
+    failed = verified_result(task, exit_code=1, output=None, failure_stage="execution")
+    assert await apply_result(subject, job, failed) is models.JobState.FAILED
+    report_settled(store, job.id, epoch="epoch")
+
+    async def finish_web_turn(token, instruction):
+        job = JobSchedulingService(store.database).assign_job("worker-a", token, "epoch")
+        assert job is not None
+        assert job.payload["instruction"] == instruction
+        assert store.reviews.batch_for_job(job) is None
+        task = await subject.prepare(job)
+        start_coding(store, subject, job, task.attempt_id, token)
+        assert await apply_result(subject, job, verified_result(task)) is models.JobState.DONE
+        report_settled(store, job.id, epoch="epoch")
+
+    service.dispatch_pending_inputs()
+    await finish_web_turn("second", "Independent request")
+    service.append_agent_task(flow.id, "Next request", str(uuid4()))
+    await finish_web_turn("third", "Next request")
+
+    reclaimed, = claim(store, clock)
+    assert reclaimed.feedback[:2] == original.feedback
+    assert reclaimed.feedback[2].github_id == 103
 
 
 @pytest.mark.parametrize("prepared_initial", ["Original requirements\n\n" + image_ref(PNG_IMAGE)], indirect=True)
