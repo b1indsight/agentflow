@@ -476,6 +476,14 @@ class ReviewStore(BatchReader):
             (job.id, batch_id), model=ReviewBatch,
         ))
 
+    def release_failed_batch(self, failed: Job) -> None:
+        """Release the failed job's active batch, preserving its retry snapshot and buffered deadlines."""
+        self._db.exec(
+            "UPDATE review_batches SET state='cancelled' WHERE job_id=%s AND flow_id=%s AND attempt_id=%s"
+            " AND state IN ('ready','processing')",
+            (failed.id, failed.flow_id, failed.attempt_id),
+        )
+
     def retry(self, previous: Job, replacement: Job) -> None:
         """An explicit retry reuses its frozen inputs and preserves later buffered versions."""
         batch = self.batch_for_job(previous)

@@ -13,7 +13,7 @@ from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.service import ControlService
 from app.domain import models
 from app.domain.flow_policy import FlowEvent
-from app.domain.review_models import FeedbackUpdate
+from app.domain.review_models import BatchState, FeedbackUpdate
 from app.github import GitHubError, GitHubErrorKind
 from app.github.webhooks import normalize_webhook
 from app.persistence.database import Database
@@ -452,6 +452,17 @@ def accepted_coding(store: Store, *, receive: bool = True, started: bool = True)
             == "pending"
         )
     return store.jobs.get_job(job.id), result
+
+
+def test_expired_review_releases_batch_but_still_requires_stop(store, monkeypatch):
+    # A disconnected worker can time out without ever submitting a result to close its batch.
+    job, _ = accepted_coding(store, receive=False)
+    store.workers.worker_disconnected("worker-a", "offline", "epoch-a")
+    later = store.database.now() + timedelta(minutes=10)
+    monkeypatch.setattr(store._db, "_clock", lambda: later)
+    assert store.assignments.sweep_expired_assignments() == (0, 1)
+    assert store.reviews.for_job(job).state is BatchState.CANCELLED
+    assert store.stops.has_pending(job.flow_id)
 
 
 def test_expired_cancelled_executor_does_not_overwrite_cancelled_flow(store: Store, service, monkeypatch):
