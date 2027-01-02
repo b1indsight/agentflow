@@ -39,8 +39,7 @@ done payload 默认 7 天后清空，相关 events 正文同时清空；inbox �
 pending/processing/blocked 不自动清理，清理每轮最多 500 项；既有 events 去重身份继续保留。
 这是固定首版策略，不等于所有 review/result 数据的统一保留策略。
 
-数据库提交成功但 HTTP 响应丢失可安全重投。从未到达系统的事件仍需在 GitHub 核查补投，
-不能依赖当前服务或 Cloudflare 恢复这类数据。生产可用不代表真实业务闭环已验收，见 M5 F3。
+数据库提交成功但 HTTP 响应丢失可安全重投。对从未收到的首次加标签事件，[定期扫描](../architecture/github-app.md)可凭 GitHub 时间线补建仍符合条件的开放 Issue。扫描不会重放投递或解除收件阻塞，同仓库还有未完成的收件时会等待。其他未送达事件仍需在 GitHub 核查补投。生产可用不代表真实业务闭环已验收，见 M5 F3。
 
 同一仓库按持久接收序号消费；退避、processing 或 blocked 的旧记录会挡住后续记录，
 防止取消先完成后又被旧 trigger 复活。其他仓库继续处理。仓库 blocked 应优先诊断，

@@ -9,6 +9,7 @@ from time import monotonic
 from loguru import logger
 
 from app.controler.config import ServerSettings
+from app.controler.github_sync.issues import IssueRecovery
 from app.github import (
     GitHubApp,
     GitHubError,
@@ -26,8 +27,9 @@ CONFIRMED_INTERVAL = 86400
 class LabelSynchronizer:
     """Cache successful checks in memory; restart or uncertainty simply causes a fresh read."""
 
-    def __init__(self, github: GitHubApp, settings: ServerSettings) -> None:
+    def __init__(self, github: GitHubApp, settings: ServerSettings, *, recovery: IssueRecovery | None = None) -> None:
         self.github = github
+        self.recovery = recovery
         self._confirmed: dict[tuple[int, str], float] = {}
         self.definitions = (
             LabelDefinition(name=settings.trigger_label, color="5319e7",
@@ -75,6 +77,9 @@ class LabelSynchronizer:
         while True:
             repositories = await repo_api.fetch_repositories(installation, page=page)
             for repo in repositories.items:
+                # The daily hint covers definitions only. Assignments change between scans.
+                if self.recovery is not None:
+                    await self.recovery.scan(repo)
                 identity = (installation.installation_id, repo.full_name.casefold())
                 if self._confirmed.get(identity, 0) > monotonic():
                     continue

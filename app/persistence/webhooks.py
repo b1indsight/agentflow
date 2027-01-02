@@ -64,6 +64,13 @@ class WebhookStore(LeaseStore):
     attempts_column = "attempts"
     deadline = "next_at"
 
+    def has_outstanding(self, repo: str) -> bool:
+        """A recovery scan must respect the inbox ordering of this repository."""
+        return self._db.exists(
+            "SELECT 1 FROM events WHERE state != 'done' AND payload #>> '{repository,full_name}'=%s LIMIT 1",
+            (repo,),
+        )
+
     def claim(self) -> Webhook | None:
         return self._claim(Webhook, sql.SQL(
             "AND NOT EXISTS (SELECT 1 FROM events older WHERE older.state != 'done' "

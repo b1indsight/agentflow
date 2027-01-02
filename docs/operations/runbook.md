@@ -121,6 +121,11 @@ Prometheus 加载 `deploy/monitoring/alerts.yml`，job 名必须为 `agentflow` 
 服务 scrape 使用独立 bearer 文件、私有网络，参见观测文档；Alertmanager 接收方由部署者配置。
 告警没有自动发通知，也没有自动执行 retry/cancel/释放 binding。
 
+`AgentFlowIssueRepair` 在最近 10 分钟内有补建或检查失败时告警。按 `outcome` 区分结果，在控制端结构化日志里按 `repository`、`issue_number` 定位。仓库列表查询失败时可能没有 Issue 编号。
+
+- `recovered` 对应 `issue_flow_recovered`，用 `flow_id` 核对新任务并排查原投递，避免重复触发。
+- `failed` 对应 `issue_repair_failed`，检查异常类别、GitHub App 权限、限流和 Flow 配额。扫描会在下一轮重试。若收件箱有阻塞，先按[收件恢复流程](webhook-inbox.md)处理。
+
 规则：inbox 最老 >5m、blocked>0；queued 且无 online/busy worker 持续 2m；结果恢复/归档 >10m；
 采集快照 >60s 或从未成功；服务不可 scrape；备份失败、成功距今 >26h、监控缺失。
 除无 worker 为 2m，其余持续 1m 触发。阈值是示例，不是 SLA；长模型任务应调整。
