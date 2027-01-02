@@ -58,13 +58,18 @@ def test_full_quota_blocks_issue_until_explicit_replay(store, service):
     assert worker.sweep() == 0
     receipt, = store.webhooks.list()
     assert (receipt.state, receipt.error_code) == ("blocked", "FlowQuotaExceeded")
+    # A full quota can block multiple targets. Only followers of the same target wait.
+    receive(store.webhooks, "other", payload(8))
+    receive(store.webhooks, "follower")
+    assert worker.sweep() == 0
     service.cancel(existing)
     receive(store.webhooks)
     assert worker.sweep() == 0
     assert store.flows.get_active_flow("owner/repo", 7) is None
     assert store.webhooks.retry(receipt.delivery_id)
-    assert worker.sweep() == 1
+    assert worker.sweep() == 2
     assert store.flows.get_active_flow("owner/repo", 7) is not None
+    assert [row.delivery_id for row in store.webhooks.list(blocked=True)] == ["other"]
 
 
 def test_isolation_refusal_requires_explicit_replay_after_quota_change(store):
@@ -326,16 +331,28 @@ def test_webhook_transaction_does_not_rebind_the_root_service(store, service):
     assert flow is not None and store.flows.get_flow(flow.id) is not None
 
 
-def test_cleanup_preserves_pending_and_dedup_identity(store):
+def test_cleanup_preserves_pending_and_dedup_identity(store, postgresql_url):
+    # Old unfinished receipts must retain their bodies even after the retention window.
     receive(store.webhooks)
     consumer(store).sweep()
+    for state, number in (("blocked", 10), ("processing", 11)):
+        body = payload(number)
+        body["repository"]["full_name"] = f"owner/{state}"
+        receive(store.webhooks, state, body)
+        item = store.webhooks.claim()
+        if state == "blocked":
+            store.webhooks.fail(item, "ValueError", permanent=True)
     receive(store.webhooks, "pending", payload(8))
-    sql_exec(store, "UPDATE events SET received_at=%s, processed_at=%s WHERE delivery_id='one'",
-                 (store.database.now()-timedelta(days=8), store.database.now()-timedelta(days=8)))
+    sql_exec(store, "UPDATE events SET received_at=now()-interval '91 days', "
+                    "processed_at=processed_at-interval '8 days'")
     store.webhooks.cleanup()
     rows = {row.delivery_id: row for row in store.webhooks.list()}
     assert rows["one"].payload is None
-    assert rows["pending"].payload is not None
+    for state in ("pending", "blocked", "processing"):
+        assert rows[state].state == state and rows[state].payload is not None
+    assert {s.labels[0]: s.value for s in read_snapshot(postgresql_url).samples if s.family == "inbox"} == {
+        "pending": 1, "done": 1, "processing": 1, "blocked": 1,
+    }
     receive(store.webhooks)
     assert consumer(store).sweep() == 1  # only the pending second Issue
 
@@ -357,14 +374,20 @@ def test_receipt_expiration_keeps_only_business_registrations(store, postgresql_
     store.webhooks.cleanup()
     assert len(store.webhooks.list()) == 2
     assert not store.webhooks.event_seen("ignored")
-    now += timedelta(days=8)
+    now += timedelta(days=7)
+    store.webhooks.cleanup()
+    assert all(row.payload is not None for row in store.webhooks.list())
+    now += timedelta(seconds=1)
     store.webhooks.cleanup()
     assert all(row.payload is None for row in store.webhooks.list())
     with pytest.raises(DeliveryConflict):
         receive(store.webhooks, "registered", payload(9))
     with pytest.raises(DeliveryConflict):
         store.webhooks.receive("registered", "other", payload(), store.webhooks.list()[0].body_digest)
-    now += timedelta(days=83)
+    now += timedelta(days=83) - timedelta(seconds=1)
+    store.webhooks.cleanup()
+    assert len(store.webhooks.list()) == 2
+    now += timedelta(seconds=1)
     store.webhooks.cleanup()
     assert not store.webhooks.list()
     assert sql_all(store, "SELECT delivery_id, payload FROM events") == [
@@ -376,6 +399,31 @@ def test_receipt_expiration_keeps_only_business_registrations(store, postgresql_
     assert first.delivery_id == "first" and store.webhooks.complete(first)
     assert consumer(store).sweep() == 1 and store.webhooks.event_seen("registered")
     assert store.flows.get_active_flow("owner/repo", 7) is None
+
+
+def test_cleanup_catches_up_in_two_bounded_passes(store):
+    # After a long outage even receipts with intact payloads may already be over 90 days old.
+    sql_exec(store, """
+        INSERT INTO events(delivery_id,event_type,inbox_position,body_digest,received_at,state,
+                           attempts,next_at,processed_at,payload,recorded_at)
+        SELECT i::text,'issues',i,'digest',t,'done',1,t,t,
+               CASE WHEN i>0 THEN '{}'::jsonb END, CASE WHEN i=1 THEN t END
+        FROM (SELECT i,now()-interval '100 days'+i*interval '1 second' AS t
+              FROM generate_series(0,502) i) receipts
+    """)
+    with store.database.transaction() as tx:
+        tx.exec("SELECT 1 FROM events WHERE delivery_id='2' FOR UPDATE")
+        store.webhooks.cleanup()
+        # Both stages must skip the locked receipt and independently stop at 500.
+        assert sql_all(store, "SELECT delivery_id, payload FROM events ORDER BY delivery_id") == [
+            {"delivery_id": "1", "payload": None},
+            {"delivery_id": "2", "payload": {}},
+            {"delivery_id": "501", "payload": None},
+            {"delivery_id": "502", "payload": {}},
+        ]
+    store.webhooks.cleanup()
+    assert not store.webhooks.list()
+    assert store.webhooks.event_seen("1")
 
 
 def test_concurrent_claim_skips_locked_repository_not_just_locked_row(store):
@@ -494,6 +542,29 @@ def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, ac
     assert store.webhooks.event_seen("route")
     assert observed == ([(flow.id, "done")] if event == "pull_request" else [])
     assert statuses == ([(FlowState.ARCHIVED, "done")] if event in {"issues", "pull_request"} else [])
+
+
+async def test_cleanup_waits_a_minute_even_after_failure(store, monkeypatch):
+    # Idle polling and incoming notifications must not wake the retention task.
+    worker = consumer(store)
+    calls = []
+
+    def cleanup():
+        calls.append("cleanup")
+        if len(calls) == 1:
+            raise OperationalError("temporarily unavailable")
+
+    async def sleep(seconds):
+        calls.append(seconds)
+        worker.wakeup.set()
+        if len(calls) >= 4:
+            raise asyncio.CancelledError
+
+    monkeypatch.setattr(worker.webhook_store, "cleanup", cleanup)
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+    with pytest.raises(asyncio.CancelledError):
+        await worker._cleanup()
+    assert calls == ["cleanup", 60, "cleanup", 60]
 
 
 async def test_consumer_shutdown_waits_for_db_transaction_without_blocking_loop(store, monkeypatch):

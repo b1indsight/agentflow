@@ -233,9 +233,22 @@ CREATE TABLE IF NOT EXISTS events (
 );
 CREATE SEQUENCE IF NOT EXISTS events_inbox_position_seq OWNED BY events.inbox_position;
 CREATE UNIQUE INDEX IF NOT EXISTS ux_events_inbox_position ON events(inbox_position) WHERE inbox_position IS NOT NULL;
-CREATE INDEX IF NOT EXISTS ix_webhook_pending ON events(state, next_at, received_at) WHERE state IS NOT NULL;
-CREATE INDEX IF NOT EXISTS ix_webhook_order ON events
- ((payload #>> '{repository,full_name}'), inbox_position) WHERE state != 'done';
+"""
+
+# A receipt changes index membership only on completion, payload removal and expiry.
+# Keep state, retry deadlines and lease fields out of both keys and predicates.
+WEBHOOK_COMPLETION = """
+ALTER TABLE events DROP CONSTRAINT IF EXISTS ck_event_completion,
+ ADD CONSTRAINT ck_event_completion CHECK (
+   (state IS NOT DISTINCT FROM 'done') = (processed_at IS NOT NULL)
+ );
+"""
+WEBHOOK_INDEXES = """
+CREATE INDEX IF NOT EXISTS ix_webhook_active ON events
+ ((payload #>> '{repository,full_name}'), inbox_position)
+ WHERE inbox_position IS NOT NULL AND processed_at IS NULL;
+CREATE INDEX IF NOT EXISTS ix_webhook_retention ON events
+ (((payload IS NOT NULL)::int), processed_at) WHERE processed_at IS NOT NULL;
 """
 
 STOP_SCHEMA = """
@@ -645,6 +658,8 @@ ALTER TABLE jobs ALTER COLUMN trace_id SET NOT NULL;
 
 SCHEMAS = (
     SCHEMA,
+    WEBHOOK_COMPLETION,
+    WEBHOOK_INDEXES,
     TASK_SCHEDULES,
     NOTIFY_SCHEMA,
     FILE_GRANTS,

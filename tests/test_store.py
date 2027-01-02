@@ -87,6 +87,38 @@ def test_startup_does_not_repair_an_incomplete_current_schema(store):
 
 
 @pytest.mark.isolated_schema
+def test_webhook_index_upgrade_preserves_unfinished_receipts(store):
+    def indexes():
+        return {row["indexname"] for row in store.database.all(
+            "SELECT indexname FROM pg_indexes WHERE schemaname=current_schema() AND tablename='events'"
+        )}
+
+    expected = {"events_pkey", "ux_events_inbox_position", "ix_webhook_active", "ix_webhook_retention"}
+    assert indexes() == expected
+    store.webhooks.receive("pending", "issues", {}, "digest")
+    # Old schemas allowed a pending receipt with a completion time. Switching the
+    # lookup predicate without validation would silently hide it from consumers.
+    sql_exec(store, """
+        ALTER TABLE events DROP CONSTRAINT ck_event_completion;
+        DROP INDEX ix_webhook_active, ix_webhook_retention;
+        CREATE INDEX ix_webhook_pending ON events(state,next_at,received_at) WHERE state IS NOT NULL;
+        CREATE INDEX ix_webhook_order ON events ((payload #>> '{repository,full_name}'),inbox_position)
+          WHERE state!='done';
+        UPDATE events SET processed_at=now()
+    """)
+    old = indexes()
+    with pytest.raises(CheckViolation, match="ck_event_completion"):
+        store.init_db()
+    assert indexes() == old
+    sql_exec(store, "UPDATE events SET processed_at=NULL")
+    store.init_db()
+    assert indexes() == expected
+    assert store.webhooks.claim().delivery_id == "pending"
+    with pytest.raises(CheckViolation, match="ck_event_completion"):
+        sql_exec(store, "UPDATE events SET state='done'")
+
+
+@pytest.mark.isolated_schema
 def test_activity_indexes_on_bootstrap_and_upgrade(store):
     def indexes():
         return {row["indexname"] for row in store.database.all(
