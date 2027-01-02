@@ -102,7 +102,7 @@ def _bare_target(value: str, mode: _Mode) -> _TextSource | str | None:
         if value.startswith("https://ampcode.com/user-content/"):
             with suppress(ValueError):
                 attachment = AmpAttachmentURL(url=value)
-                return None if mode == "codex" else attachment
+                return None if mode in ("record", "codex") else attachment
         if mode != "record":
             with suppress(ValueError):
                 url = urlsplit(value)
