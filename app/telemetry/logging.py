@@ -7,6 +7,7 @@ import logging
 import re
 import sys
 from collections import deque
+from enum import StrEnum
 from typing import TYPE_CHECKING, TextIO
 
 from loguru import logger
@@ -21,11 +22,32 @@ if TYPE_CHECKING:
 
 EVENTS = {'job_dispatched', 'job_recovered', 'job_result_replayed',
           'job_failed', 'job_started', 'job_result', 'webhook_received', 'webhook_applied',
-          'worker_connected', 'worker_disconnected', 'snapshot_failed', 'application_log',
+          'worker_connected', 'worker_disconnected', 'worker_reconnect_failed',
+          'snapshot_failed', 'application_log',
           'issue_flow_recovered', 'issue_repair_failed',
           'workspace_provision_failed', 'trace_setup_failed', 'trace_export_failed', 'trace_queue_full'}
 REASONS = {'ok', 'execution_failed', 'database_unavailable', 'connection_lost', 'unspecified',
            'invalid_repository', 'workspace_conflict', 'filesystem_error', 'timeout', 'invalid_response'}
+RECONNECT_REASONS = {'before_upgrade', 'after_upgrade'}
+
+
+class ReconnectError(StrEnum):
+    """Safe exception labels for worker retries, independent of transport dependencies."""
+
+    STATUS = "InvalidStatus"
+    PROXY_STATUS = "InvalidProxyStatus"
+    HANDSHAKE = "InvalidHandshake"
+    DNS = "gaierror"
+    REFUSED = "ConnectionRefusedError"
+    RESET = "ConnectionResetError"
+    TIMEOUT = "TimeoutError"
+    CERTIFICATE = "SSLCertVerificationError"
+    TLS = "SSLError"
+    OS = "OSError"
+    CLOSED = "SessionClosed"
+    SESSION_TIMEOUT = "SessionTimeout"
+    PROTOCOL = "WorkerProtocolError"
+    UNKNOWN = "unknown"
 
 
 def job_fields(job: Job) -> dict[str, str | int | None]:
@@ -42,11 +64,15 @@ def configure_logging(role: str, output_format: str, output: TextIO | None = Non
         record: Record = message.record
         extra = record['extra']
         event = extra.get('event')
+        if not isinstance(event, str) or event not in EVENTS:
+            event = 'application_log'
+        reconnect = event == 'worker_reconnect_failed'
         reason = extra.get('reason_code')
+        reasons = RECONNECT_REASONS if reconnect else REASONS
         row: dict[str, str | int] = {
             'timestamp': record['time'].isoformat(), 'level': record['level'].name,
-            'role': role, 'event': event if isinstance(event, str) and event in EVENTS else 'application_log',
-            'reason_code': reason if isinstance(reason, str) and reason in REASONS else 'unspecified',
+            'role': role, 'event': event,
+            'reason_code': reason if isinstance(reason, str) and reason in reasons else 'unspecified',
             'source': f"{record['name']}:{record['function']}:{record['line']}",
         }
         if valid_trace_id(extra.get('trace_id')):
@@ -67,7 +93,17 @@ def configure_logging(role: str, output_format: str, output: TextIO | None = Non
         ):
             row['repository'] = repository
         exception = record['exception']
-        if exception and exception.type:
+        if reconnect:
+            # Ignore attached exceptions here: even a custom class name can contain secrets.
+            kind = extra.get('exception_type')
+            row['exception_type'] = (kind if type(kind) is ReconnectError else ReconnectError.UNKNOWN).value
+            status = extra.get('http_status')
+            if type(status) is int and 100 <= status <= 599:
+                row['http_status'] = status
+            errno = extra.get('errno')
+            if type(errno) is int:
+                row['errno'] = errno
+        elif exception and exception.type:
             row['exception_type'] = exception.type.__name__
             frames: deque[str] = deque(maxlen=16)
             traceback = exception.traceback
