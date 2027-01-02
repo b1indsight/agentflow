@@ -76,7 +76,7 @@ Worker 在记录编码结果时提取回复正文和摘要，按普通助手消�
 - `/console/#board`：五列看板、组合查询、服务端分页和各阶段全集计数，PR 优先编号。
 - `/console/#flow/<id>/conversation`：GitHub + Agent 时间线、工具摘要、Review 线程、下滑加载和末尾刷新。
 - `/console/#flow/<id>/overview`、`/jobs`：概览、来源同步状态、当前动作/下一条件与执行记录。
-- `/console/#settings`：从工作空间操作区进入，可设置 Codex / Amp 默认模型、推理强度、Skill 仓库和显示字体；刷新不会保存修改。
+- `/console/#settings`：从工作空间操作区进入，默认打开「模型设置」。在侧栏切换模型设置、Worker 与编码后端、Skill 仓库和显示字体。手机用顶栏的「切换设置」打开菜单。切换分类保留各表单草稿，不改变 URL，也不触发重新读取或保存。参见[设置页操作示例](../../../docs/feature-walkthroughs/README.md#切换设置分类并保留草稿)。
 - `/console/#flow/<id>/file-<文件ID>`：当前 Flow 内按文件名打开的编辑器页签，可切换和关闭；刷新或离开 Flow 后回到会话重新选择。
 - `/console/?q=repo%3Aagentflow+is%3Aactive+pr%3A95#board`：可分享、刷新后恢复的组合查询。
 
@@ -374,6 +374,7 @@ Job 结束时，Worker 的最后几条消息可能还在同步。只要读到末
 | ------------------------------------ | ---------------------------------------------------- |
 | `main.tsx` / `App.tsx`               | React 入口、URL、服务端筛选/分页、看板、侧栏与详情   |
 | `api.ts` / `types.ts`                | 同源可取消请求、错误与控制台 DTO；不回退到 fixture   |
+| `SettingsWorkspace.tsx`              | 设置分类、侧栏与焦点，切换时保留各编辑器             |
 | `SettingsPage.tsx`                   | 编码默认值草稿、版本冲突与未知保存结果的回读核对     |
 | `activity.tsx`                       | 作者分组、结构化活动、安全 Markdown 与原文工具输出   |
 | `FileViewer.tsx` / `files.ts`        | 详情内文件预览、精确链接识别与有界原始字节读取       |
@@ -425,7 +426,7 @@ CI=1 PLAYWRIGHT_PORT=5175 npm run test:e2e -- --workers=2 --grep 'direct Flow|cr
 CI=1 PLAYWRIGHT_PORT=5175 npm run test:e2e -- e2e/settings.spec.ts --workers=2
 ```
 
-覆盖目录刷新发现新模型、部分来源可用、目录失败时保留草稿和旧值，截图为 `catalog-{partial,failure}-{1440,390}.png`。
+覆盖桌面侧栏折叠、手机导航与键盘焦点、切换分类保留草稿和冲突状态。覆盖目录刷新发现新模型、部分来源可用、目录失败时保留草稿和旧值，截图为 `catalog-{partial,failure}-{1440,390}.png`。
 另覆盖模型清空、按 agent 保存和重载模型配置、`mid` 预选及原值保留、按模型过滤与切换兼容性、目录外当前值保留、冲突、读取/校验/权限错误、未知写入回读且不重发、
 迟到读取隔离、hash 与浏览器导航、看板搜索/手机阶段和原有会话缓存。
 1440px / 390px 默认、选择后、保存成功、读取失败、未知写入和冲突截图名为

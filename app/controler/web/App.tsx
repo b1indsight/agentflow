@@ -95,7 +95,7 @@ import type {
   Phase,
 } from "./types";
 import { SavedDetails, WindowList } from "./windowing";
-import { focusableControls } from "./focus";
+import { useMobileRail } from "./focus";
 
 const diffTab = { id: "workspace-diff", name: "分支差异" };
 const WorkspaceDiffViewer = lazy(() => import("./WorkspaceDiffViewer"));
@@ -549,36 +549,10 @@ function Detail({
 }) {
   const { slots, active, show } = useConversationSlots(id, tab);
   const [collapsed, setCollapsed] = useState(
-      () => positions.get("collapsed") === 1,
-    ),
-    [nav, setNav] = useState(false);
-  const rail = useRef<HTMLElement>(null);
-  useEffect(() => setNav(false), [id, refresh]);
-  useEffect(() => {
-    if (!nav) return;
-    const before = document.activeElement;
-    focusableControls(rail.current)[0]?.focus();
-    const key = (e: globalThis.KeyboardEvent) => {
-      if (e.defaultPrevented || document.querySelector("dialog:modal")) return;
-      if (e.key === "Escape") setNav(false);
-      if (e.key === "Tab") {
-        const controls = focusableControls(rail.current),
-          index = controls.findIndex((x) => x === document.activeElement);
-        if (
-          (e.shiftKey && index <= 0) ||
-          (!e.shiftKey && index === controls.length - 1)
-        ) {
-          e.preventDefault();
-          (e.shiftKey ? controls.at(-1) : controls[0])?.focus();
-        }
-      }
-    };
-    addEventListener("keydown", key);
-    return () => {
-      removeEventListener("keydown", key);
-      if (before instanceof HTMLElement) before.focus();
-    };
-  }, [nav]);
+    () => positions.get("collapsed") === 1,
+  );
+  const { nav, openNav, closeNav, rail } = useMobileRail();
+  useEffect(() => closeNav(), [id, refresh, closeNav]);
   return (
     <div
       className={`detail-shell${collapsed ? " rail-collapsed" : ""}${nav ? " nav-open" : ""}`}
@@ -639,7 +613,7 @@ function Detail({
                       className={`flow-tab phase-${group[i].phase}${group[i].id === id ? " active" : ""}`}
                       aria-current={group[i].id === id ? "page" : undefined}
                       onClick={() => {
-                        setNav(false);
+                        closeNav();
                         location.hash = `flow/${group[i].id}/${tab}`;
                       }}
                     >
@@ -708,7 +682,7 @@ function Detail({
       <button
         className="mobile-shade"
         aria-label="关闭任务导航"
-        onClick={() => setNav(false)}
+        onClick={() => closeNav()}
       />
       <DetailPanel
         resident={slots.find((slot) => slot.id === id)?.target}
@@ -723,7 +697,7 @@ function Detail({
         onChanged={onChanged}
         onBack={onBack}
         nav={nav}
-        onNav={() => setNav(true)}
+        onNav={openNav}
       />
       {slots.map((slot) => (
         <ConversationPortal
@@ -879,7 +853,7 @@ function DetailPanel({
   nav: boolean;
   resident?: ConversationSlot["target"];
   showConversation: ReturnType<typeof useConversationSlots>["show"];
-  onNav: () => void;
+  onNav: (trigger: HTMLButtonElement) => void;
 }) {
   const [freshFlow, setFlow] = useState<FlowDetail | null>(null),
     [syncError, setSyncError] = useState(""),
@@ -1321,7 +1295,7 @@ function DetailPanel({
       aria-label="切换任务"
       title="切换任务"
       aria-expanded={nav}
-      onClick={onNav}
+      onClick={({ currentTarget }) => onNav(currentTarget)}
     >
       <Menu aria-hidden="true" />
     </button>

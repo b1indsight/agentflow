@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useId, useRef, useState } from "react";
-import { ArrowLeft, Check, RefreshCw } from "lucide-react";
+import { Check, RefreshCw } from "lucide-react";
 import {
   ApiError,
   getModelCatalog,
@@ -8,11 +8,9 @@ import {
   updateSettings,
 } from "./api";
 import { Button } from "./components/ui/button";
-import { FontSettings } from "./FontSettings";
+import { SettingsWorkspace } from "./SettingsWorkspace";
 import { useAbortController } from "./hooks";
-import { SettingActions, SettingSelect } from "./SettingControls";
-import { SkillRepositorySetting } from "./SkillRepositorySetting";
-import { WorkerAgentSettings } from "./WorkerAgentSettings";
+import { SettingBody, SettingActions, SettingSelect } from "./SettingControls";
 import { codingAgents, agentLabels as labels } from "./types";
 import type { CodingModelSettings, ModelCatalog } from "./types";
 
@@ -127,7 +125,6 @@ export function SettingsPage({
   onBack: () => void;
 }) {
   const id = useId();
-  const heading = useRef<HTMLHeadingElement>(null);
   const request = useAbortController();
   const catalogRequest = useAbortController();
   const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
@@ -232,9 +229,6 @@ export function SettingsPage({
       catalogRequest.abort();
     };
   }, [active, refresh]);
-  useEffect(() => {
-    if (active) heading.current?.focus();
-  }, [active]);
 
   const change = (next: Draft) => {
     edits.current++;
@@ -383,31 +377,17 @@ export function SettingsPage({
 
   if (!active) return null;
   return (
-    <main className="settings-page" aria-label="设置">
-      <div className="settings-content">
-        <div className="settings-heading">
-          <Button
-            type="button"
-            className="btn"
-            aria-label="返回看板"
-            title="返回看板"
-            onClick={onBack}
-          >
-            <ArrowLeft aria-hidden="true" />
-          </Button>
-          <h1 ref={heading} tabIndex={-1}>
-            设置
-          </h1>
-          {actions}
-        </div>
-        <form
-          className="settings-models"
-          onSubmit={(event) => {
-            event.preventDefault();
-            void submit();
-          }}
-          aria-busy={pending}
-        >
+    <SettingsWorkspace actions={actions} refresh={refresh} onBack={onBack}>
+      <form
+        className="settings-form settings-models"
+        data-dirty={dirty || undefined}
+        onSubmit={(event) => {
+          event.preventDefault();
+          void submit();
+        }}
+        aria-busy={pending}
+      >
+        <SettingBody>
           {slots.map((slot) => (
             <section key={slot} aria-labelledby={`${id}-${slot}-models`}>
               <div className="settings-catalog-heading">
@@ -465,35 +445,9 @@ export function SettingsPage({
                   })
                 )}
               </div>
-              <div className="settings-model-rows">{renderAgentRows(slot)}</div>
+              {renderAgentRows(slot)}
             </section>
           ))}
-          <div className="settings-feedback">
-            <p role="status" aria-live="polite">
-              {pending
-                ? "正在保存，请勿重复提交…"
-                : loading
-                  ? "正在读取设置…"
-                  : write.kind === "notice"
-                    ? write.message
-                    : dirty
-                      ? "未保存修改"
-                      : ""}
-            </p>
-            {write.kind === "notice" && dirty && <p>未保存修改</p>}
-            {readError && (
-              <p className="settings-error" role="alert">
-                {readError}
-              </p>
-            )}
-            {(write.kind === "error" ||
-              write.kind === "conflict" ||
-              write.kind === "unknown") && (
-              <p className="settings-error" role="alert">
-                {write.message}
-              </p>
-            )}
-          </div>
           {showServer && saved && (
             <section className="settings-server" aria-label="服务器当前设置">
               <h3>服务器当前设置 · 版本 {saved.revision}</h3>
@@ -534,27 +488,52 @@ export function SettingsPage({
               </Button>
             </section>
           )}
-          <SettingActions
-            submitLabel={pending ? "正在保存…" : "保存设置"}
-            disabled={
-              !saved || !dirty || pending || loading || locked || missingEffort
-            }
+        </SettingBody>
+        <SettingActions
+          feedback={
+            <div className="settings-feedback">
+              <p role="status" aria-live="polite">
+                {pending
+                  ? "正在保存，请勿重复提交…"
+                  : loading
+                    ? "正在读取设置…"
+                    : write.kind === "notice"
+                      ? write.message
+                      : dirty
+                        ? "未保存修改"
+                        : ""}
+              </p>
+              {write.kind === "notice" && dirty && <p>未保存修改</p>}
+              {readError && (
+                <p className="settings-error" role="alert">
+                  {readError}
+                </p>
+              )}
+              {(write.kind === "error" ||
+                write.kind === "conflict" ||
+                write.kind === "unknown") && (
+                <p className="settings-error" role="alert">
+                  {write.message}
+                </p>
+              )}
+            </div>
+          }
+          submitLabel={pending ? "正在保存…" : "保存设置"}
+          disabled={
+            !saved || !dirty || pending || loading || locked || missingEffort
+          }
+        >
+          <Button
+            type="button"
+            className="btn"
+            disabled={loading || pending}
+            onClick={() => void read()}
           >
-            <Button
-              type="button"
-              className="btn"
-              disabled={loading || pending}
-              onClick={() => void read()}
-            >
-              <RefreshCw aria-hidden="true" />
-              {write.kind === "unknown" ? "回读核对" : "重新读取设置"}
-            </Button>
-          </SettingActions>
-        </form>
-        <WorkerAgentSettings refresh={refresh} />
-        <SkillRepositorySetting refresh={refresh} />
-        <FontSettings />
-      </div>
-    </main>
+            <RefreshCw aria-hidden="true" />
+            {write.kind === "unknown" ? "回读核对" : "重新读取设置"}
+          </Button>
+        </SettingActions>
+      </form>
+    </SettingsWorkspace>
   );
 }

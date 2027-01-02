@@ -86,7 +86,7 @@ export function WorkerAgentSettings({ refresh }: { refresh: number }) {
   };
 
   return (
-    <section className="settings-model-group" aria-labelledby={`${id}-workers`}>
+    <section className="content" aria-labelledby={`${id}-workers`}>
       <div className="settings-catalog-heading">
         <h2 id={`${id}-workers`}>Worker 与编码后端</h2>
         <Button
@@ -111,6 +111,7 @@ export function WorkerAgentSettings({ refresh }: { refresh: number }) {
         return (
           <form
             className="settings-agent settings-worker"
+            data-dirty={value !== saved || undefined}
             key={w.worker_id}
             aria-label={workerLabel(w)}
             onSubmit={(e) => {

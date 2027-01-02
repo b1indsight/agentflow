@@ -62,21 +62,35 @@ export function SettingSelect({
   );
 }
 
+/** Scroll the fields independently of the form's save controls and feedback. */
+export function SettingBody({ children }: PropsWithChildren) {
+  return (
+    <div className="settings-scroll">
+      <div className="content">{children}</div>
+    </div>
+  );
+}
+
 export function SettingActions({
+  feedback,
   submitLabel,
   disabled,
   children,
 }: PropsWithChildren<{
+  feedback: React.ReactNode;
   submitLabel: string;
   disabled?: boolean;
 }>) {
   return (
-    <div className="settings-actions">
-      {children}
-      <Button type="submit" className="btn settings-save" disabled={disabled}>
-        <Save aria-hidden="true" />
-        {submitLabel}
-      </Button>
-    </div>
+    <footer className="settings-footer">
+      <div className="content settings-actions">
+        {feedback}
+        {children}
+        <Button type="submit" className="btn settings-save" disabled={disabled}>
+          <Save aria-hidden="true" />
+          {submitLabel}
+        </Button>
+      </div>
+    </footer>
   );
 }
