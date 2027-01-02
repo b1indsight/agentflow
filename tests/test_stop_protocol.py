@@ -331,8 +331,10 @@ async def test_missing_or_unreadable_process_record_keeps_connection_alive(tmp_p
     heartbeat = asyncio.Event()
 
     def observe(_conn, _data, message):
-        if message.control == "heartbeat" and message.job_id == request.job_id:
-            heartbeat.set()
+        if message.control == "heartbeat" and message.job_id == request.job_id and message.stop_progress:
+            assert message.stop_progress.request_id == request.request_id
+            if message.stop_progress.reason == "ownership_unknown":
+                heartbeat.set()
 
     # The server expects traffic even if a pending stop is the only assignment.
     async def script(conn):

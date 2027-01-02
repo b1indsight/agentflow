@@ -97,6 +97,41 @@ test.beforeEach(async ({ page }) => {
   await mockDefaultApi(page);
 });
 
+for (const width of [1440, 390]) {
+  test(`archival and workspace settlement at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    let released = false;
+    await mockJson(page, /\/api\/flows\/42(?:\?.*)?$/, () => ({
+      ...archivedFlow,
+      archive_reason: "abandoned",
+      archive_summary: null,
+      cancellation: {
+        attempt_id: archivedFlow.current_attempt_id,
+        outcome: "cancelled",
+        stop: released ? "confirmed" : "pending",
+        workspace: released ? "released" : "held",
+        blockers: released ? [] : ["ownership_unknown"],
+        observed_at: now,
+        retry_after_seconds: released ? null : 2,
+        last_cleanup_failed: false,
+      },
+    }));
+    await page.goto("/#flow/42/overview");
+    const status = page.getByRole("status").filter({ hasText: "停止与回收" });
+    await expect(status).toContainText(
+      "已接收取消 · 正在停止 · 工作区仍占用 · 进程所有权待核实",
+    );
+    await expect(page.getByRole("button", { name: "重新开工" })).toBeDisabled();
+    await shot(page, `settlement-pending-${width}`);
+    released = true;
+    await refreshWorkspace(page);
+    await expect(status).toContainText("已确认停止 · 槽位已释放");
+    await expect(status).not.toContainText("重试");
+    await expect(page.getByRole("button", { name: "重新开工" })).toBeEnabled();
+    await shot(page, `settlement-released-${width}`);
+  });
+}
+
 test("循环等待随工作区恢复解除", async ({ page }) => {
   let blocked = true;
   await mockJson(page, /\/api\/flows\/42(?:\?.*)?$/, () => ({

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from loguru import logger
 
-from app.contracts.protocol.common import StopArguments, result_header
+from app.contracts.protocol.common import StopArguments, StopReasonCode, result_header
 from app.contracts.protocol.execution import (
     AssignmentArguments,
     CodingTask,
@@ -111,6 +111,7 @@ class WorkerExecution:
         self._run: _ActiveRun | None = None
         self._tool_calls: deque[PendingToolCall] = deque()
         self.context = ExecutionContext(state)
+        self.stop_reason: StopReasonCode = "stopping"
         self._stop: tuple[StopArguments, asyncio.Task[ExecutionStopped | None]] | None = None
         self._shutdown_task: asyncio.Task[None] | None = None
 
@@ -480,6 +481,7 @@ class WorkerExecution:
         if receipt is None:
             nonce = record.execution_nonce
             if nonce is None:
+                self.stop_reason = "ownership_unknown"
                 return None
             if (
                 record.state == "started"
@@ -487,15 +489,18 @@ class WorkerExecution:
                 and self.state.journaled
                 and not await asyncio.to_thread(agent_exited, self.state.worker_root, nonce)
             ):
+                self.stop_reason = "ownership_unknown"
                 return None
             execution = self._request_cancel()
             if execution is not None:
+                self.stop_reason = "waiting_exit"
                 try:
                     await asyncio.wait_for(asyncio.shield(execution), timeout=15)
                 except asyncio.CancelledError:
                     if not execution.cancelled():
                         raise
                 except Exception as exc:
+                    self.stop_reason = "cleanup_failed"
                     raise WorkerProtocolError(
                         "stop blocked: executor cleanup was not confirmed"
                     ) from exc
@@ -512,12 +517,13 @@ class WorkerExecution:
 
     def _stop_finished(self, task: asyncio.Task[ExecutionStopped | None]) -> None:
         if not task.cancelled() and task.exception() is not None:
-            logger.opt(exception=task.exception()).error("worker stop remains blocked")
+            logger.error("worker stop remains blocked ({})", self.stop_reason)
 
     def on_stop_accepted(self, accepted: StopArguments, record: ExecutionRecord | None = None) -> None:
         """Retire stop state only after the server accepts the durable receipt."""
         self.state.acknowledge_stop(accepted, record)
         self._stop = None
+        self.stop_reason = "stopping"
 
     async def shutdown(self) -> None:
         """Finish owned cleanup before returning, even if the caller is repeatedly cancelled."""

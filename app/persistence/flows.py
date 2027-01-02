@@ -43,7 +43,11 @@ from app.github import PullRequestMerge
 from app.persistence.activity import ActivityStore
 from app.persistence.attempt_archives import AttemptArchiveStore
 from app.persistence.database import JOB_COLUMNS, Database, Repository, required
-from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
+from app.persistence.results import (
+    RESOURCE_JOB_SQL,
+    UNCONFIRMED_EFFECT_SQL,
+    UNSETTLED_EXECUTION_SQL,
+)
 
 _VERIFY_BATCH_SIZE = 500
 _DELIVERY_FIELDS = ",".join(
@@ -650,11 +654,7 @@ class FlowStore(Repository):
                 " AND NOT EXISTS (SELECT 1 FROM jobs j JOIN flows f ON f.id=j.flow_id"
                 " WHERE j.flow_id=flow_executions.flow_id"
                 f" AND j.attempt_id=f.current_attempt_id AND j.budget IS NULL AND {RESOURCE_JOB_SQL}"
-                " AND (j.state='running'"
-                " OR (j.result_received_at IS NOT NULL AND j.result_applied_at IS NULL)"
-                " OR ((j.started_at IS NOT NULL OR j.dispatch_authorized_at IS NOT NULL)"
-                " AND j.result_received_at IS NULL AND NOT EXISTS (SELECT 1 FROM execution_stops s"
-                " WHERE s.job_id=j.id AND s.assignment_token=j.assignment_token AND s.state='confirmed'))))"
+                f" AND ({UNSETTLED_EXECUTION_SQL} OR (j.result_received_at IS NOT NULL AND j.result_applied_at IS NULL)))"
                 " AND NOT EXISTS (SELECT 1 FROM result_effects e JOIN jobs j ON j.id=e.job_id"
                 " JOIN flows f ON f.id=j.flow_id WHERE j.flow_id=flow_executions.flow_id"
                 f" AND j.attempt_id=f.current_attempt_id AND {RESOURCE_JOB_SQL} AND {UNCONFIRMED_EFFECT_SQL})",
@@ -788,6 +788,15 @@ class FlowStore(Repository):
                     tx.exec("UPDATE flows SET archive_reason='succeeded' WHERE id=%s", (flow_id,))
                 added = True
             return added
+
+    def mark_cancellation(self, flow: Flow) -> None:
+        """Record explicit abandonment separately from an unmerged PR closing."""
+        self._db.exec("UPDATE attempts SET cancellation_requested_at=%s WHERE id=%s",
+                      (self._db.now(), flow.required_attempt_id))
+
+    def cancellation_requested(self, attempt_id: int) -> bool:
+        return self._db.exists("SELECT 1 FROM attempts WHERE id=%s AND cancellation_requested_at IS NOT NULL",
+                               (attempt_id,))
 
     def get_cancellation_root(self, flow_id: int) -> Flow | None:
         """Require fresh snapshots for both replay detection and discovery after waiting for locks."""

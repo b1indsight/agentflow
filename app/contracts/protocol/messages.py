@@ -20,6 +20,7 @@ from app.contracts.protocol.common import (
     MessageId,
     ProtocolModel,
     ProtocolVersion,
+    StopProgress,
     ToolCall,
     ToolResult,
     ValidationErrorResult,
@@ -288,6 +289,7 @@ class Heartbeat(Message[WorkerPayload]):
     control: Literal["heartbeat"]
     job_id: int
     assignment_token: str
+    stop_progress: StopProgress | None = None
 
     @model_validator(mode="after")
     def _execution_payload(self) -> Self:

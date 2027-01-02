@@ -104,7 +104,7 @@ FROM jobs WHERE kind = 'worker_provision' ORDER BY id DESC LIMIT 10;
 
 建账、末页核对和到期复算都按[同一套数据库证据](../../app/controler/workers/recovery.py#L122)判断任务是否仍需 Worker 参与。归档可能在分页期间撤销从未授权派发、从未启动的任务。即使工作区记录已清空，末页也会重新读取原 Job。对于准备阶段由 Controller 写入的失败，首次复查若只有接收时间，就保留分配。后台应用结果后，下次复查读到终态和应用时间，确认任务从未启动，即可结清，无需等待 Worker 回执。这两类任务在建账前已终止时跳过，建账后终止时记为 `RETIRED`。仍需确认停止或接收 Worker 回执时，单凭工作区已释放不能结清。见[数据库回归测试](../../tests/test_worker_handler.py#L321)。
 
-若原机器不能回来，情况不同：控制端可能已经允许执行，只是没有收到启动确认。此时等待租约过期也不能证明命令从未运行。工作区会继续保留，任务可能需要人工核查；不要删除本地记录或另起一份任务来制造一个“空闲”位置。见[丢失启动确认的测试](../../tests/test_cancel_drain.py#L210)。
+若原机器不能回来，情况不同：控制端可能已经允许执行，只是没有收到启动确认。此时等待租约过期也不能证明命令从未运行。工作区会继续保留，任务可能需要人工核查；不要删除本地记录或另起一份任务来制造一个“空闲”位置。见[丢失启动确认的测试](../../tests/test_cancel_drain.py#L286)。
 
 ### 同样是没有新消息，控制端在等什么？
 
@@ -177,9 +177,11 @@ agentflow flow show 42
 
 ### 需要结束任务时怎样确认停止
 
+在[入口演练](../../tests/test_router.py)中，启动者移除触发标签，再在 Issue 或关联 PR 留言 `/flow stop`。Flow 和依赖任务均继续。要结束当前轮，请由控制台所有者确认放弃，或按[运维示例](../operations/cancel-drain.md)使用 CLI。原 Worker 离线时先看「停止与回收」，核对工作区仍占用，再让同一 Worker 重连。若执行器无法确认原进程归属，保留日志并等待自动重试。只有看到「槽位已释放」才能确认原绑定已经交还。[取消与对账测试](../../tests/test_cancel_drain.py)还覆盖重复请求、过期轮次、旧连接报告和远端回执缺失。
+
 若明确要结束正在执行的任务，才使用取消。取消会请求停止原进程，不能撤回已经推送的提交或已发送的评论。离线时，发出请求和确认停止之间可能相隔很久；[取消后仍保留位置的测试](../../tests/test_cancel_drain.py)覆盖了这段时间。值班处理可从[运维手册](../operations/runbook.md)查看分配与远端回写记录。
 
-取消走的是 [`ControlService.cancel` → `finish`](../../app/controler/workflow/service.py)：以当前 Attempt 请求放弃，在[保存结论时登记停止请求](../../app/controler/workflow/service.py)。worker 返回 `ExecutionStopped` 后，[`StopStore.confirm`](../../app/persistence/stops.py#L98)还要在锁内逐项核对请求 ID、当前连接、Job 和分配令牌，首次确认还要匹配工作区代次。[确认测试](../../tests/test_cancel_drain.py)先用旧连接提交回执，得到 `False`；换回当前连接才成功，重复提交同一回执也能得到确认。
+CLI 取消和控制台放弃共用 [`ControlService._finish`](../../app/controler/workflow/service.py)：以当前 Attempt 请求放弃，在[保存结论时登记停止请求](../../app/controler/workflow/service.py)。worker 返回 `ExecutionStopped` 后，[`StopStore.confirm`](../../app/persistence/stops.py#L116)还要在锁内逐项核对请求 ID、当前连接、Job 和分配令牌，首次确认还要匹配工作区代次。[确认测试](../../tests/test_cancel_drain.py)先用旧连接提交回执，得到 `False`；换回当前连接才成功，重复提交同一回执也能得到确认。
 
 若取消发生在授权派发与 Worker 接单之间，Worker 返回 `not_received`，包括首次回答前正常重启的情况。检查控制端只发一次 stop、同一连接可启动另一项任务，见[丢失派发的双端测试](../../tests/test_remote_e2e.py)。
 
@@ -189,9 +191,9 @@ agentflow flow show 42
 
 [停止回执重放测试](../../tests/test_stop_protocol.py#L289)覆盖只重启 Worker 的情况。原 Agent 还在时不会产生回执。确认进程组退出后，Worker 写入停止回执。即使确认消息丢失，再次重启也会返回同一份回执。缺少 PID 的旧任务继续[等待核实](../operations/cancel-drain.md#停止确认)。
 
-**在准备阶段取消，要看上一个实际派发过的 Job。** 如果这是第一次领取，且控制端还没有授权派发，那么 worker 没有可停的写入者。[首轮准备中取消的用例](../../tests/test_cancel_drain.py#L224)先领取，再立即取消；预期停止队列为空、原 Job 失败、位置可供另一项任务领取。即使旧的准备流程稍后返回，它也既拿不到派发许可，又不能清掉新任务的占用。但如果首轮编码已经结束，控制端正在为同一 Flow 准备修订，[修订准备中取消的用例](../../tests/test_cancel_drain.py#L67)得到的却是指向上一次已派发 Job 的停止请求，位置仍然保留。只读最新一行修订 Job 容易漏掉这段历史。
+**在准备阶段取消，要看上一个实际派发过的 Job。** 如果这是第一次领取，且控制端还没有授权派发，那么 worker 没有可停的写入者。[首轮准备中取消的用例](../../tests/test_cancel_drain.py#L300)先领取，再立即取消；预期停止队列为空、原 Job 失败、位置可供另一项任务领取。即使旧的准备流程稍后返回，它也既拿不到派发许可，又不能清掉新任务的占用。但如果首轮编码已经结束，控制端正在为同一 Flow 准备修订，[修订准备中取消的用例](../../tests/test_cancel_drain.py#L146)得到的却是指向上一次已派发 Job 的停止请求，位置仍然保留。只读最新一行修订 Job 容易漏掉这段历史。
 
-**维护交接时，分别报告业务状态与机器占用。** [归档后等待停止的场景](../../tests/test_cancel_drain.py#L190)取消一个有 PR 的 Flow 后，按仓库和 Issue 查询已经找不到活跃 Flow；按 Flow ID 检查机器绑定，却仍能看到尚未释放的位置。在停止得到确认并完成后续清理前，不要把这个目录交给另一个执行器。反过来，旧请求若只是迟到了，也不能改变新分配：[重新绑定后的回执测试](../../tests/test_cancel_drain.py#L240)先确认原停止请求，再重新开工并分配给另一台 worker；原 worker 重连时重复确认成功，新绑定及令牌都保持原样。确认回复针对的是原请求，和当前谁能写工作区是两次判断。
+**维护交接时，分别报告业务状态与机器占用。** [归档后等待停止的场景](../../tests/test_cancel_drain.py#L270)取消一个有 PR 的 Flow 后，按仓库和 Issue 查询已经找不到活跃 Flow；按 Flow ID 检查机器绑定，却仍能看到尚未释放的位置。在停止得到确认并完成后续清理前，不要把这个目录交给另一个执行器。反过来，旧请求若只是迟到了，也不能改变新分配：[重新绑定后的回执测试](../../tests/test_cancel_drain.py#L329)先确认原停止请求，再重新开工并分配给另一台 worker；原 worker 重连时重复确认成功，新绑定及令牌都保持原样。确认回复针对的是原请求，和当前谁能写工作区是两次判断。
 
 交接时给出两句话。例如「Flow 42 的本轮已归档，PR 已合并。Worker A 的原目录仍在等停止确认，暂不可复用。」下一位值班人员就能按 Job 和工作区定位剩余工作。
 

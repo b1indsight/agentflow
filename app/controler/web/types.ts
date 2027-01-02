@@ -94,7 +94,34 @@ export interface SourceStatus {
   last_success_at: string | null;
   limitations: string[];
 }
+export interface CancellationProgress {
+  attempt_id: number;
+  outcome: "cancelled" | "merged" | "closed" | "finished";
+  stop:
+    | "not_required"
+    | "not_received"
+    | "pending"
+    | "stopped"
+    | "confirmed"
+    | "unknown";
+  workspace: "unassigned" | "held" | "reclaiming" | "released" | "unknown";
+  blockers: (
+    | "worker_offline"
+    | "ownership_unknown"
+    | "waiting_exit"
+    | "cleanup_failed"
+    | "pending_result"
+    | "remote_effect"
+    | "execution_unsettled"
+    | "binding_unknown"
+  )[];
+  observed_at: string | null;
+  retry_after_seconds: number | null;
+  last_cleanup_failed: boolean;
+}
+
 export interface FlowDetail extends FlowSummary {
+  cancellation?: CancellationProgress | null;
   scheduling_alert?: {
     waiting_seconds: number;
     slots: {

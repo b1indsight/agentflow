@@ -72,7 +72,13 @@ import Artifact from "./Artifact";
 import { FileViewerBoundary } from "./FileViewerBoundary";
 import type { WorkerFile } from "./files";
 import { InferenceNotices } from "./InferenceNotices";
-import { actionLabel, archiveReasonLabels, flowLabel, phases } from "./phases";
+import {
+  actionLabel,
+  cancellationLabel,
+  archiveReasonLabels,
+  flowLabel,
+  phases,
+} from "./phases";
 import { SearchBox } from "./SearchBox";
 import { matchesSearch, parseSearch } from "./search";
 import { SettingsPage } from "./SettingsPage";
@@ -1142,6 +1148,12 @@ function DetailPanel({
   const historyOnly = flow?.history_only;
   const [stepHost, setStepHost] = useState<HTMLDivElement | null>(null);
   const badge = flow && applyStatus(flow, status);
+  const progress =
+    freshFlow?.cancellation?.attempt_id === badge?.current_attempt_id
+      ? freshFlow?.cancellation
+      : null;
+  const awaitingRelease =
+    progress?.workspace === "held" || progress?.workspace === "reclaiming";
   const stepAttempt =
     badge?.lifecycle === "running" &&
     !historyOnly &&
@@ -1210,7 +1222,7 @@ function DetailPanel({
         // Upstream changes can update a wait reason without bumping this Flow's version.
         if (
           signal !== latestRead.current &&
-          value.action === "waiting_dependencies" &&
+          (value.action === "waiting_dependencies" || value.cancellation) &&
           value.state_version === acceptedDetail.current?.state_version
         )
           return;
@@ -1500,9 +1512,31 @@ function DetailPanel({
                                 <span className="eyebrow">当前动作</span>
                                 <h2>{actionLabel(flow)}</h2>
                                 <p>{freshFlow.reason}</p>
+                                {progress && (
+                                  <div role="status" className="next-step">
+                                    <span>停止与回收</span>
+                                    <p>{cancellationLabel(progress)}</p>
+                                    {progress.last_cleanup_failed &&
+                                      !progress.blockers.includes(
+                                        "cleanup_failed",
+                                      ) && (
+                                        <p>上次执行器清理失败，重连后重试。</p>
+                                      )}
+                                    {progress.retry_after_seconds && (
+                                      <p>
+                                        本次重试间隔为{" "}
+                                        {progress.retry_after_seconds} 秒
+                                      </p>
+                                    )}
+                                  </div>
+                                )}
                                 <div className="next-step">
                                   <span>下一步条件</span>
-                                  <p>{freshFlow.next_condition}</p>
+                                  <p>
+                                    {awaitingRelease
+                                      ? "等待原工作区释放后再重新开工。"
+                                      : freshFlow.next_condition}
+                                  </p>
                                 </div>
                                 <div className="round-actions">
                                   {(flow.lifecycle === "blocked" ||
@@ -1528,7 +1562,9 @@ function DetailPanel({
                                       </p>
                                       <AttemptAgentSelect
                                         value={reopenAgent}
-                                        disabled={pending !== null}
+                                        disabled={
+                                          pending !== null || awaitingRelease
+                                        }
                                         onChange={(agent) =>
                                           setReopenChoice({
                                             attempt: flow.current_attempt_id,
@@ -1539,7 +1575,9 @@ function DetailPanel({
                                       <Button
                                         className="btn"
                                         aria-describedby="resume-hint"
-                                        disabled={pending !== null}
+                                        disabled={
+                                          pending !== null || awaitingRelease
+                                        }
                                         onClick={() => void submit("resume")}
                                       >
                                         <RefreshCw />

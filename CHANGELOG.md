@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- 主动取消 Flow 改由管理 CLI 或控制台发起。移除标签与 GitHub 评论不再触发取消。详情和 `flow show` 分别展示停止、对账与槽位释放进度。按[协议 v78 升级说明](docs/operations/upgrade.md#从-v77-迁移至-v78)同步更新两端。
+
 - 修复旧版工作区任务缺少租约时一直占位的问题。控制端重启后，未授权派发且未启动的任务可由[租约扫描重新排队](docs/feature-walkthroughs/recovery.md#分派后没有收到-started)。
 
 - **CLI 输出变更**：`agentflow flows` 默认列出最新 50 条，每页一次查询。读取全部历史的脚本需[按 ID 续读](docs/feature-walkthroughs/first-delivery.md#按页查看-flow)。`flow verify` 省略 ID 时仍校验全部 Flow。

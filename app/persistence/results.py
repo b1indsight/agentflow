@@ -20,6 +20,13 @@ UNCONFIRMED_EFFECT_SQL = (
     " AND (e.state<>'skipped' OR e.payload->>'kind' IS DISTINCT FROM 'label')"
 )
 
+# A dispatched execution with no result needs an exact stop confirmation.
+UNSETTLED_EXECUTION_SQL = (
+    "(j.state='running' OR ((j.started_at IS NOT NULL OR j.dispatch_authorized_at IS NOT NULL)"
+    " AND j.result_received_at IS NULL AND NOT EXISTS (SELECT 1 FROM execution_stops s"
+    " WHERE s.job_id=j.id AND s.assignment_token=j.assignment_token AND s.state='confirmed')))"
+)
+
 # Only an unassigned Control notice owns no executor or directory. Keep
 # unknown/corrupt inboxes resource-blocking; terminal.type alone grants nothing.
 # Shared settlement queries use jobs AS j.

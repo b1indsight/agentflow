@@ -67,6 +67,14 @@ class Store:
             bound._bind_repositories(db)
             yield bound
 
+    @contextmanager
+    def read_snapshot(self) -> Iterator[Store]:
+        """Keep a multi-query CLI report pinned to one Attempt and its binding."""
+        with self._db.read_snapshot() as db:
+            bound = copy(self)
+            bound._bind_repositories(db)
+            yield bound
+
     def init_db(self) -> None:
         """Initialize the complete schema in its foreign-key dependency order."""
         self._db.init_db()

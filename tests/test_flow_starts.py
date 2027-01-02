@@ -590,6 +590,8 @@ async def test_unmerged_close_does_not_cancel_existing_waiter(store, delegation,
     await service.handle(store.reconcile.get(a.id))
     detail = runtime.console_store.detail
     assert detail(a.id).archive_reason == "abandoned"
+    assert detail(a.id).cancellation.outcome == "closed"
+    assert runtime.service.cancel(a).disposition == "already_finished"
     assert detail(b.id).start_wait.blocked[0].flow_id == a.id
     runtime.service.resume(a, expected_attempt_id=a.required_attempt_id)
     runtime.service.on_merged(a, normalize_webhook("pull_request", "late", merge_payload(a, merge)))

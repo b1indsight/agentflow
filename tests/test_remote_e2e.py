@@ -326,6 +326,7 @@ async def test_cancel_unreceived_dispatch_after_worker_restart(store, service, r
     async with remote_connection(server, restarted):
         await wait_until(lambda: not store.stops.pending_for_worker("worker-1"))
         assert required(store.jobs.get_job(intent.job_id)).started_at is None
+        assert server.console_store.detail(flow.id).cancellation.stop == "not_received"
         assert required(store.flows.get_flow_execution(flow.id)).released_at is not None
         other = required(control.flow_service.create_flow(
             "owner/repo", 9, 42, base_branch="trunk", priority=flow.priority,

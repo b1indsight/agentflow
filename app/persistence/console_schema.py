@@ -149,6 +149,17 @@ CREATE OR REPLACE TRIGGER console_notify_detail AFTER UPDATE OF state_version ON
  FOR EACH ROW WHEN (NEW.state_version > OLD.state_version) EXECUTE FUNCTION console_notify_detail();
 """
 
+# An archived card can stay unchanged throughout an entire stop handshake.
+SETTLEMENT_NOTIFY = """
+CREATE OR REPLACE TRIGGER console_stop_changed AFTER UPDATE ON execution_stops
+ FOR EACH ROW WHEN (NEW.state IS DISTINCT FROM OLD.state OR NEW.progress IS DISTINCT FROM OLD.progress
+                    OR NEW.progress_epoch IS DISTINCT FROM OLD.progress_epoch)
+ EXECUTE FUNCTION console_notify_detail();
+CREATE OR REPLACE TRIGGER console_binding_released AFTER UPDATE OF released_at ON flow_executions
+ FOR EACH ROW WHEN (NEW.released_at IS NOT NULL AND OLD.released_at IS NULL)
+ EXECUTE FUNCTION console_notify_detail();
+"""
+
 CONSOLE_ENQUEUE = """
 CREATE OR REPLACE FUNCTION console_enqueue_sources(identity BIGINT, sources TEXT[]) RETURNS VOID AS $$
 BEGIN
@@ -174,6 +185,12 @@ $$ LANGUAGE sql;
 CONSOLE_WORKER_CHANGED = """
 CREATE OR REPLACE FUNCTION console_worker_changed() RETURNS TRIGGER AS $$
 BEGIN
+ IF NEW.repository IS NULL AND TG_OP='UPDATE' AND
+    (NEW.connection_epoch IS DISTINCT FROM OLD.connection_epoch OR
+     (NEW.status IN ('online','busy')) IS DISTINCT FROM (OLD.status IN ('online','busy'))) THEN
+   PERFORM pg_notify('console_flow_' || md5(current_schema()),s.flow_id::text)
+   FROM execution_stops s WHERE s.worker_id=NEW.worker_id AND s.state!='confirmed';
+ END IF;
  IF NEW.repository IS NULL AND (TG_OP='INSERT' OR NEW.connection_epoch IS DISTINCT FROM OLD.connection_epoch) THEN
  PERFORM console_enqueue_sources(e.flow_id, ARRAY['worker'])
  FROM flow_executions e JOIN flows f ON f.id=e.flow_id
@@ -265,7 +282,7 @@ CREATE TABLE IF NOT EXISTS console_installation_backoff (
  installation_id BIGINT PRIMARY KEY, until_at TIMESTAMPTZ NOT NULL
 );
 
-""" + CONSOLE_ENQUEUE + CONSOLE_REFRESH + CONSOLE_NOTIFY + CONSOLE_WORKER_CHANGED + """
+""" + CONSOLE_ENQUEUE + CONSOLE_REFRESH + CONSOLE_NOTIFY + SETTLEMENT_NOTIFY + CONSOLE_WORKER_CHANGED + """
 CREATE OR REPLACE TRIGGER console_worker_changed AFTER INSERT OR UPDATE ON workers
  FOR EACH ROW EXECUTE FUNCTION console_worker_changed();
 """

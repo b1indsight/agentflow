@@ -5,9 +5,10 @@ from __future__ import annotations
 from datetime import datetime
 from uuid import uuid4
 
+from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
-from app.contracts.protocol.common import StopArguments
+from app.contracts.protocol.common import StopArguments, StopProgress
 from app.contracts.protocol.execution import ExecutionStopped, MissingExecution
 from app.contracts.receipts import matches_stop_receipt, stop_receipt_digest
 from app.domain.models import DeliveryState, FlowState
@@ -95,6 +96,22 @@ class StopStore(Repository):
             (worker_id, request_id), model=StopIntent,
         )
 
+    def observe(self, worker_id: str, epoch: str, job_id: int, token: str, progress: StopProgress) -> None:
+        """Only a current, still-pending allocation may publish diagnostic evidence."""
+        self._db.exec(
+            "UPDATE execution_stops s SET progress=%s,progress_epoch=%s,observed_at=%s"
+            " FROM workers owner,workers slot,flow_executions x,jobs j"
+            " WHERE s.request_id=%s AND s.state='pending' AND s.worker_id=%s AND s.job_id=%s AND s.assignment_token=%s"
+            " AND owner.worker_id=s.worker_id AND owner.repository IS NULL AND owner.connection_epoch=%s"
+            " AND owner.status IN ('online','busy') AND slot.worker_id=s.worker_id AND slot.workspace=s.workspace"
+            " AND slot.generation=s.generation AND x.flow_id=s.flow_id AND x.worker_id=s.worker_id"
+            " AND x.workspace=s.workspace AND x.generation=s.generation AND x.bound_at=s.binding_at AND x.released_at IS NULL"
+            " AND j.id=s.job_id AND j.flow_id=s.flow_id AND j.assignment_token=s.assignment_token"
+            " AND j.assigned_worker_id=s.worker_id AND j.workspace=s.workspace AND j.generation=s.generation",
+            (Jsonb(progress.model_dump(exclude={"request_id"})), epoch, self._db.now(),
+             progress.request_id, worker_id, job_id, token, epoch),
+        )
+
     def confirm(self, worker_id: str, receipt: ExecutionStopped | MissingExecution, connection_epoch: str) -> bool:
         """Record writer exit immediately; confirm business completion only after effects settle."""
         if receipt.flow_id is None:
@@ -156,8 +173,8 @@ class StopStore(Repository):
                         and flow.state not in {FlowState.FINALIZING, FlowState.BLOCKED, FlowState.ARCHIVED}):
                     return False
             # Required dispatched effects must converge through the existing result engine.
-            tx.exec("UPDATE execution_stops SET state='confirmed',confirmed_at=%s WHERE request_id=%s",
-                    (tx.now(), intent.request_id))
+            tx.exec("UPDATE execution_stops SET state='confirmed',confirmed_at=%s,not_received=%s WHERE request_id=%s",
+                    (tx.now(), isinstance(receipt, MissingExecution), intent.request_id))
             # Only actual Flow release advances the controller's generation.
             FlowStore(tx).try_archive(intent.flow_id)
             return True

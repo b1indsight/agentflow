@@ -15,7 +15,6 @@ from app.github.webhooks import (
     IssueChange,
     PullChange,
     Push,
-    after_issue_cutoff,
 )
 from app.persistence.database import Database
 from app.persistence.flows import AttemptStore, FlowStore
@@ -48,15 +47,8 @@ class ReceiptContext:
 def issue_trigger(ctx: ReceiptContext, fact: IssueChange, event: GitHubEvent) -> None:
     if event.sender.automated(ctx.bot_login) or not ctx.webhook_store.reserve(event.audit, None):
         return
-    repo = event.repository
-    if ctx.label_present is None or ctx.label_present != (event.action == "labeled"):
-        return
-    if event.action == "labeled":
-        ctx.service.create_flow(repo, fact.number, event.installation_id)
-    elif event.action == "unlabeled":
-        flow = ctx.flows.get_active_flow(repo, fact.number)
-        if flow:
-            ctx.service.cancel(flow)
+    if event.action == "labeled" and ctx.label_present:
+        ctx.service.create_flow(event.repository, fact.number, event.installation_id)
 
 
 def pull_request_trigger(ctx: ReceiptContext, fact: PullChange, event: GitHubEvent) -> SyncSource | None:
@@ -107,13 +99,6 @@ def feedback_trigger(ctx: ReceiptContext, fact: Feedback, event: GitHubEvent) ->
         ctx.webhook_store.reserve(event.audit, flow.id if flow else None)
         return None
     authorized = event.sender.login in ctx.settings.allowlist and event.sender.login == comment.author
-    if conversation and action == "created" and fact.stop_requested:
-        if not ctx.webhook_store.reserve(event.audit, flow.id) or not authorized:
-            return None
-        cutoff = ctx.reviews.issue_comment_cutoff(flow) if fact.number == flow.issue_number else None
-        if after_issue_cutoff(comment.created_at, cutoff):
-            ctx.service.cancel(flow)
-        return None
     if comment.github_id is None:
         raise ValueError("missing feedback id")
     # Preserve versions only where the original action supplies information

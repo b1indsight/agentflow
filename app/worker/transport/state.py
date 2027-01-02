@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import defaultdict, deque
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
@@ -18,6 +18,8 @@ from app.contracts.protocol.common import (
     MAX_PAYLOAD_ITEMS,
     ClaimIdentity,
     ExecutionIdentity,
+    StopArguments,
+    StopProgress,
     ToolCall,
     ToolResult,
     ValidationErrorResult,
@@ -55,6 +57,7 @@ from app.contracts.protocol.execution import (
     terminal_id,
 )
 from app.contracts.protocol.messages import (
+    Heartbeat,
     Inventory,
     InventoryPage,
     ProtocolError,
@@ -118,6 +121,7 @@ class _Job:
     stopped: tuple[str, str] | None = None
     result_ack: AcceptResultRequest | None = None
     stop_ack: AcceptStop | None = None
+    retry_delay: int | None = None
     stop: tuple[StopExecution, asyncio.Task[ExecutionStopped]] | None = None
 
     def lease(self) -> ClaimIdentity | None:
@@ -431,23 +435,27 @@ class WorkerStateCallbacks:
             # Capture before sampling so a concurrent dispatch cannot release its own budget.
             await workspace.report_resources(self._active_execution_ids())
 
-    def _heartbeat_assignments(self) -> Iterator[tuple[int, str]]:
-        # Stops maintain connection liveness without extending the assignment lease.
-        for stopping in self._jobs.values():
-            if stopping.stop is not None:
-                call, task = stopping.stop
+    def _stop_heartbeat(self, job: _Job, fence: StopArguments) -> Heartbeat:
+        beat = heartbeat_message(self.session.epoch, fence.job_id, fence.assignment_token)
+        if fence.flow_id is not None and job.execution is not None:
+            beat.stop_progress = StopProgress(
+                request_id=fence.request_id, reason=job.execution.stop_reason, retry_after_seconds=job.retry_delay,
+            )
+        return beat
+
+    def heartbeat(self) -> list[WorkerMessageUnion]:
+        """Keep stopping connections live without extending the assignment lease."""
+        beats: list[WorkerMessageUnion] = []
+        for job in self._jobs.values():
+            if job.stop is not None:
+                call, task = job.stop
                 if not task.done():
-                    yield call.arguments.job_id, call.arguments.assignment_token
+                    beats.append(self._stop_heartbeat(job, call.arguments))
         for job_id, job in self._jobs.items():
             assignment = job.lease()
             if assignment is not None and assignment.job_id == job_id:
-                yield assignment.job_id, assignment.assignment_token
-
-    def heartbeat(self) -> list[WorkerMessageUnion]:
-        return [
-            heartbeat_message(self.session.epoch, job_id, token)
-            for job_id, token in self._heartbeat_assignments()
-        ]
+                beats.append(heartbeat_message(self.session.epoch, assignment.job_id, assignment.assignment_token))
+        return beats
 
     async def on_execute(self, call: ExecuteRequest, message: ServerMessageUnion) -> None:
         arguments = call.arguments
@@ -569,14 +577,21 @@ class WorkerStateCallbacks:
         async def wait_for_stop() -> ExecutionStopped:
             # Only the connection owns the retry delay. Closing it leaves no polling task behind.
             delay = 1
-            while (receipt := await execution.stop(fence)) is None:
-                if delay == 1:
-                    record = execution.state.load()
-                    if record is not None and record.job_id == fence.job_id:
-                        logger.bind(**execution_fields(record, self.worker_id)).warning("Stop verification pending, will retry")
+            while True:
+                try:
+                    receipt = await execution.stop(fence)
+                except WorkerProtocolError:
+                    if execution.stop_reason == "cleanup_failed" and fence.flow_id is not None:
+                        await self.session.send(self._stop_heartbeat(job, fence))
+                    raise
+                if receipt is not None:
+                    return receipt
+                job.retry_delay = delay
+                if delay == 1 and fence.flow_id is not None:
+                    await self.session.send(self._stop_heartbeat(job, fence))
                 await asyncio.sleep(delay)
+                job.retry_delay = None
                 delay = min(delay * 2, 30)
-            return receipt
 
         task = asyncio.create_task(wait_for_stop())
         job.stop = call, task

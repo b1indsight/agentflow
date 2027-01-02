@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 
 from pydantic import Field, JsonValue, TypeAdapter, ValidationError
 
-from app.contracts.protocol.common import ToolCall, ToolResult
+from app.contracts.protocol.common import StopProgress, ToolCall, ToolResult
 from app.contracts.protocol.messages import (
     Message,
     ServerMessageUnion,
@@ -28,6 +28,7 @@ class HeartbeatHeaders(Message[ToolCall | ToolResult]):
     control: Literal["heartbeat"]
     job_id: int
     assignment_token: str
+    stop_progress: StopProgress | None = None
 
 
 type RejectedMessage = PayloadHeaders | HeartbeatHeaders

@@ -4,7 +4,7 @@ import pytest
 from app.controler.config import ServerSettings
 from app.controler.workflow.creation import FlowService
 from app.controler.workflow.job_scheduling import JobSchedulingService
-from app.domain.models import ArchiveReason, FlowState
+from app.domain.models import FlowState
 from app.github.webhooks import normalize_webhook
 from app.persistence.activity import ActivityStore
 from app.persistence.console_sync import ConsoleSyncStore
@@ -61,42 +61,30 @@ async def test_bot_and_non_allowlisted_users_do_not_trigger(
 
 
 @pytest.mark.parametrize("label", ["flow", "Flow"])
-async def test_unlabel_and_stop_comment_cancel_active_flow(
-    router: DeliveryFixture, store: Store, label: str,
-) -> None:
+@pytest.mark.parametrize("sender", ["alice", "mallory", "agentflow-bot[bot]"])
+async def test_github_cannot_cancel_active_flow(router, store, label, sender):
+    # Even the trigger author cannot abandon the task or its dependants via public input.
     router.dispatch(normalize_webhook("issues", "create-1", issue_event(action="labeled")))
-    source = store.flows.list_flows().items[0]
-    creator = FlowService(store.database)
-    first = creator.create_flow(source.repo, None, 42, task_content="first", depends_on=[source.id])
-    assert first is not None
-    unlabel = issue_event(action="unlabeled")
+    source = store.flows.get_active_flow("owner/repo", 7)
+    bind_open_pr(store, source, source.initial_branch, 17)
+    waiter = FlowService(store.database).create_flow(source.repo, None, 42, task_content="wait", depends_on=[source.id])
+    unlabel = issue_event(action="unlabeled", sender=sender)
     unlabel["label"]["name"] = label
-    router.dispatch(normalize_webhook("issues", "cancel-1", unlabel))
-    waiter = store.flows.get_flow(first.id)
-    assert waiter is not None and waiter.archive_reason is ArchiveReason.ABANDONED
-    cancelled = store.flows.get_flow(source.id)
-    assert cancelled is not None
-    assert cancelled.state is FlowState.ARCHIVED
-    assert cancelled.archive_reason is ArchiveReason.ABANDONED
-
-    replacement = store.flows.create_flow("owner/repo", 7, installation_id=42)
-    second = creator.create_flow(source.repo, None, 42, task_content="second", depends_on=[replacement.id])
-    assert second is not None
-    stop_payload = {
-        "action": "created",
-        "repository": {"full_name": "owner/repo"},
-        "issue": {"number": 7},
-        "comment": {"id": 77, "body": "/flow stop", "user": {"login": "alice"}},
-        "sender": {"login": "alice"},
-    }
-    router.dispatch(normalize_webhook("issue_comment", "cancel-2", stop_payload))
-
-    waiter = store.flows.get_flow(second.id)
-    assert waiter is not None and waiter.archive_reason is ArchiveReason.ABANDONED
-    stopped = store.flows.get_flow(replacement.id)
-    assert stopped is not None
-    assert stopped.state is FlowState.ARCHIVED
-    assert stopped.archive_reason is ArchiveReason.ABANDONED
+    for delivery in ("remove", "remove", "redelivery"):
+        router.dispatch(normalize_webhook("issues", delivery, unlabel))
+    for number in (7, 17):
+        payload = issue_event(action="created", sender=sender, number=number)
+        if number == 17:
+            payload["issue"]["pull_request"] = {}
+        payload["comment"] = {"id": number, "body": " /flow stop ", "user": {"login": sender},
+                              "created_at": source.created_at.isoformat(), "updated_at": source.created_at.isoformat()}
+        for action in ("edited", "created", "created", "deleted"):
+            payload["action"] = action
+            router.dispatch(normalize_webhook("issue_comment", f"{number}-{action}", payload))
+    assert store.flows.get_flow(source.id).archive_reason is None
+    assert store.flows.get_flow(waiter.id).archive_reason is None
+    assert not store.stops.has_pending(source.id)
+    assert not store.reviews.pending(source.id)
 
 
 @pytest.mark.parametrize(("sender", "author"), [("mallory", "mallory"), ("alice", "mallory"), ("mallory", "alice")])
@@ -149,7 +137,7 @@ def test_late_pr_events_cannot_reach_history_or_replacement(router, store, servi
     assert archived.page(old.id) == before
     assert sync.claim() is None
     router.dispatch(normalize_webhook("issue_comment", "current-stop", {**comment, "issue": {"number": 7}}))
-    assert store.flows.get_flow(current.id).state is FlowState.ARCHIVED
+    assert store.flows.get_flow(current.id) == current
 
 
 @pytest.mark.parametrize("author", ["reviewer", "AgentFlow-bot[bot]"])
