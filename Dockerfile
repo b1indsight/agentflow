@@ -32,6 +32,8 @@ EXPOSE 8000
 CMD ["serve"]
 
 FROM runtime AS worker
+# Keep caches created by root during tool installation out of the worker's home.
+ENV HOME=/root
 ARG CODEX_VERSION=0.178.0
 ARG JJ_VERSION=0.45.1
 ARG JJ_SHA256=f35438350b5d61963aac5dd74ede510b31d6b9690769d1a6268cf058cc825f72
@@ -58,5 +60,5 @@ RUN test "$(dpkg --print-architecture)" = amd64 \
     && mkdir -p /home/agentflow/.amp \
     && chown -R 10001:10001 /home/agentflow/.amp
 USER 10001:10001
-ENV AGENTFLOW_WORKER_ROOT=/var/lib/agentflow
+ENV HOME=/home/agentflow AGENTFLOW_WORKER_ROOT=/var/lib/agentflow
 CMD ["worker"]
