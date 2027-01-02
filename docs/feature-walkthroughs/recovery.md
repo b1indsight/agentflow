@@ -47,6 +47,8 @@ FROM jobs WHERE kind = 'worker_provision' ORDER BY id DESC LIMIT 10;
 
 先核对 Job 的 `dispatch_authorized_at`。一旦授权，即使 Started 丢失，也要保留可能已执行的证据，重连后再核对日志。此时取消仍需走停止流程。见[启动确认丢失测试](../../tests/test_cancel_drain.py)。
 
+在[升级测试](../../tests/test_store.py)中，已领取的工作区 Job 缺少租约，也没有派发授权、启动记录或结果。控制端重启后查看 `lease_expires_at`，它应等于启动恢复时间。没有待确认停止请求时，首次扫描将它重新排队，下一次扫描不再重复处理。原令牌失效，新连接可领取同一个 Job。已有租约保持不变。
+
 若 Worker 在启动前拒绝执行，观察失败结果提交前后的队首。提交前保留执行和回复路由。提交后，只有连接和原执行仍匹配时才清理该执行。若取消同时发生，拒绝消息无法证明执行已停止，队首仍须保留 Stop，等待停止回执。若等待期间已换入新执行，新执行和路由应保持原样。见[拒绝、取消和连接替换测试](../../tests/test_worker_recovery.py)。
 
 ## 满额时继续、重试与重新开工
@@ -77,6 +79,8 @@ FROM jobs WHERE kind = 'worker_provision' ORDER BY id DESC LIMIT 10;
 [控制端替换测试](../../tests/test_remote_e2e.py)在准备工作区时断开连接。恢复后原任务只完成一次。判断依据见[恢复期限](../plan/remove-unused-recovery-deadlines.md)。
 
 断线后，两边各自掌握一部分证据。新控制端启动时[调用 `recover_abandoned_assignments`](../../app/controler/runtime.py)，[在数据库事务内](../../app/persistence/workers.py)把 worker 标为离线，并为可能已经执行的[作业记录恢复期限](../../app/persistence/workers.py)。工作区绑定没有独立的恢复期限。即使作业超时，[控制端仍保留绑定](../../app/persistence/assignments.py)，直到确认可以安全释放。原 worker 重新注册时，[`WorkerExecution.recovery()`](../../app/worker/execution/lifecycle.py)先收集刚刚结束的执行，再从本地记录生成恢复说明，包括执行器是否还在；[注册消息](../../app/worker/transport/state.py)只带上尚未获确认的记录。断开网络没有删除这些记录。[同一场景的断言](../../tests/test_remote_e2e.py)检查断线时执行器仍活着，重连后原结果获确认，编码调用总数仍是一。
+
+若注册恰好赶在执行结束和完成回调之间，[注册测试](../../tests/test_worker_client.py)验证写入失败后仍能重试并补传同一终态。若重连发生在控制端提交结果之前，[接管与恢复测试](../../tests/test_recovery_concurrency.py)验证本地业务变更只提交一次，只有新连接可以确认。单条结果处理失败时，其余结果继续提交，失败项留待下轮重试。
 
 注册发布且断线清理回调安装后，控制端根据工作区当前分配和待确认停止请求[建立对账单](../../app/controler/workers/recovery.py#L196)。连接 epoch 限定本轮对账范围，同一 Job 换 token 后属于另一项分配。拒绝旧报告不会结清当前分配。若[建账查询失败](../../tests/test_worker_handler.py#L436)，连接关闭时仍会清理本轮账单和在线状态，Worker 收不到注册成功回复。
 

@@ -135,7 +135,9 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 分配回收通过 [database_work](../../app/controler/tasks.py) 在线程中执行，保留 AssignmentStore 的事务和锁顺序。停机时等待线程结束再关闭连接池。业务提交和调度进度分开写，崩溃可能导致重放，见[接入与恢复演练](../feature-walkthroughs/recovery.md#定时回收与重启)。
 
-[Flow 调度](../../app/controler/workflow/scheduler.py)、结果恢复和周期评审仍使用 [periodic](../../app/controler/tasks.py)，前两项立即运行，评审先等待一个周期。Flow 调度在读取快照前订阅变更，执行期间收到的通知会合并为下一轮。等待超时后也会重建依赖图，以补偿丢失的通知或远端变化。见[并发恢复测试](../../tests/test_recovery_concurrency.py#L168-L212)。
+[启动恢复](../../app/persistence/workers.py)持有 Worker 锁时，为旧版已分配、尚未获准执行且没有结果的工作区 Job 补上缺失的租约到期时间。到期时间取本次启动时间，重复启动保留原值。是否重排仍由[扫描事务](../../app/persistence/assignments.py)根据[恢复策略](../../app/domain/recovery_policy.py)决定，清理旧槽位时保留新连接状态。见[重连与扫描并发测试](../../tests/test_recovery_decisions.py)。
+
+[Flow 调度](../../app/controler/workflow/scheduler.py)、结果恢复和周期评审仍使用 [periodic](../../app/controler/tasks.py)，前两项立即运行，评审先等待一个周期。Flow 调度在读取快照前订阅变更，执行期间收到的通知会合并为下一轮。等待超时后也会重建依赖图，以补偿丢失的通知或远端变化。见[并发恢复测试](../../tests/test_recovery_concurrency.py#L219-L265)。
 
 [FlowSchedulingService](../../app/controler/workflow/scheduler.py#L41-L73)从本轮快照构建依赖图，隔离异常环并按拓扑顺序选出直接前置都已成功的任务。仅对选中任务分批核验共同基线。没有可领取的 INITIAL 就不会触发工作区需求。
 

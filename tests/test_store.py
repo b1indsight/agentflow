@@ -791,6 +791,58 @@ def test_idle_flow_binding_is_not_released_by_recovery_timeout(lease_store):
     assert store.flows.get_flow_execution(flow.id) == execution
 
 
+def test_startup_backfills_only_unpublished_workspace_leases(lease_store):
+    # Old controllers could leave a claim without a lease. No worker may ever reconnect
+    # to release it, but dispatch authorization alone means execution was possible.
+    store, clock = lease_store
+
+    def claim(worker):
+        flow = store.flows.create_flow(f"owner/{worker}", 1, installation_id=None)
+        enqueue_job(store, flow.id, JobKind.INITIAL)
+        register_worker(store, worker, repo=flow.repo, epoch="old")
+        job = JobSchedulingService(store.database).assign_job(worker, "token", "old")
+        assert job is not None
+        return job
+
+    legacy = claim("legacy")
+    valid = claim("valid")
+    authorized = claim("authorized")
+    assert store.assignments.authorize_dispatch(authorized.id, "authorized", "token", "old")
+    started = claim("started")
+    assert store.assignments.start_assignment(started.id, started.attempt_id, "started", "token", "old")
+    pending = claim("pending")
+    terminal = execution_rpc.Failed(job_id=pending.id, assignment_token="token", error="preparation failed")
+    with store.transaction() as tx:
+        tx.database.lock_workflow(pending.flow_id)
+        tx.jobs.record_control_result(tx.database.lock_job(pending.id), terminal, terminal.error)
+    sql_exec(store, "UPDATE jobs SET lease_expires_at=NULL WHERE id<>%s", (valid.id,))
+
+    store.init_db()
+    startup = clock.now
+    store.workers.recover_abandoned_assignments()
+    assert store.jobs.get_job(legacy.id).lease_expires_at == startup
+    clock.now += timedelta(seconds=1)
+    store.workers.recover_abandoned_assignments()
+    assert store.jobs.get_job(legacy.id).lease_expires_at == startup
+    assert store.assignments.sweep_expired_assignments() == (1, 0)
+    restored = store.jobs.get_job(legacy.id)
+    assert restored.state is JobState.QUEUED
+    assert restored.assignment_token is None and restored.assigned_worker_id is None
+    assert all(w.current_job_id is None for w in store.workers.list_workspaces("legacy"))
+    assert store.assignments.sweep_expired_assignments() == (0, 0)
+    for job in (authorized, started):
+        retained = store.jobs.get_job(job.id)
+        assert retained.state is JobState.RUNNING and retained.recovery_deadline is not None
+        assert retained.lease_expires_at is None
+    pending = store.jobs.get_job(pending.id)
+    assert pending.state is JobState.RUNNING and pending.lease_expires_at is None
+    assert pending.result_received_at is not None and pending.result_applied_at is None
+    assert store.jobs.get_job(valid.id).lease_expires_at == valid.lease_expires_at
+    register_worker(store, "legacy", repo="owner/legacy", epoch="new")
+    assert not store.assignments.start_assignment(legacy.id, legacy.attempt_id, "legacy", "token", "new")
+    assert JobSchedulingService(store.database).assign_job("legacy", "fresh", "new").id == legacy.id
+
+
 def test_unstarted_assignment_is_requeued_only_after_lease_expiry(lease_store):
     store, clock = lease_store
     flow = store.flows.create_flow("owner/unstarted-lease", 32, installation_id=None)

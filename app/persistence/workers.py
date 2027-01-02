@@ -299,6 +299,16 @@ class WorkerStore(Repository):
             tx.exec("UPDATE workers SET status=%s,inference=NULL WHERE repository IS NULL", (WorkerStatus.OFFLINE,))
             WaitStore(tx).begin_recovery()
             _fence_recovery(tx, now + self._db.recovery_grace, now)
+            # Older claims may lack a lease. Only expire work that could never have
+            # reached an executor. The sweeper still owns stop checks and requeueing.
+            tx.exec(
+                "UPDATE jobs SET lease_expires_at=%s"
+                f" WHERE state='running' AND {WRITABLE_JOB_SQL} AND kind IN {WORKSPACE_KINDS_SQL}"
+                " AND budget IS NULL AND assigned_worker_id IS NOT NULL AND lease_expires_at IS NULL"
+                " AND started_at IS NULL AND dispatch_authorized_at IS NULL"
+                " AND result_received_at IS NULL AND result_applied_at IS NULL",
+                (now,),
+            )
 
     def list_workers(self) -> list[ListedWorker]:
         return self._db.all(

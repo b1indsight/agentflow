@@ -609,6 +609,29 @@ async def test_reconnection_replays_original_tool_call(journal, sent_before_disc
 
 
 @pytest.mark.parametrize("fails", [False, True])
+async def test_registration_collects_terminal_before_task_callback(journal, monkeypatch, fails):
+    # The synchronous stub wakes registration before asyncio schedules its done callback.
+    # Reconnecting in this window must never report a started job with no executor.
+    executor = StubExecutor(error=RuntimeError("failed") if fails else None)
+    owner = WorkerExecution(worker_id="worker-a", executor=executor, state=journal)
+    owner.receive(wire.assignment_args())
+    owner.start()
+    await executor.started.wait()
+    assert not owner.has_active_task and journal.load().state == "started"
+    with monkeypatch.context() as patch:
+        patch.setattr(journal, "record_terminal", Mock(side_effect=OSError("journal unavailable")))
+        with pytest.raises(OSError, match="journal unavailable"):
+            owner.recovery()
+    assert journal.load().state == "started"
+    report = owner.recovery()
+    assert report.state == ("failed" if fails else "succeeded")
+    saved = journal.load()
+    assert saved.terminal is not None and saved.result_digest == report.result_digest
+    assert owner.result_for_registration() == saved.terminal
+    assert executor.invocations == 1
+
+
+@pytest.mark.parametrize("fails", [False, True])
 async def test_completed_disconnected_executor_is_journaled_before_recovery(
     journal, monkeypatch, fails, job_events
 ):
