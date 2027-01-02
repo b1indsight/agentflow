@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- [设置页](docs/feature-walkthroughs/README.md#切换设置分类并保留草稿)左上角可搜索分类、设置项和已加载的 Worker。选中结果后自动跳到对应位置，保留未保存的修改。
+
 - [任务侧栏](docs/feature-walkthroughs/first-delivery.md#从任务详情辨认是否开工)将新建和转入的任务追加到所属阶段末尾，减少已有任务的滑动。后台刷新保留顺序，看板排序不变。
 
 - Worker 重试连接时记录 [`worker_reconnect_failed`](docs/operations/observability.md#worker-重连警告)，区分 WebSocket 升级前后失败，并在可用时提供 HTTP 状态码或系统错误码。
