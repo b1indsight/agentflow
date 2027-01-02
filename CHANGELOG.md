@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- Worker 重试连接时记录 [`worker_reconnect_failed`](docs/operations/observability.md#worker-重连警告)，区分 WebSocket 升级前后失败，并在可用时提供 HTTP 状态码或系统错误码。
+
 - 修复旧版工作区任务缺少租约时一直占位的问题。控制端重启后，未授权派发且未启动的任务可由[租约扫描重新排队](docs/feature-walkthroughs/recovery.md#分派后没有收到-started)。
 
 - **CLI 输出变更**：`agentflow flows` 默认列出最新 50 条，每页一次查询。读取全部历史的脚本需[按 ID 续读](docs/feature-walkthroughs/first-delivery.md#按页查看-flow)。`flow verify` 省略 ID 时仍校验全部 Flow。

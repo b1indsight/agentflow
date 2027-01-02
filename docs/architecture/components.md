@@ -7,6 +7,7 @@
 | GitHub 返回投递结果 | [HTTP 入口](../../app/controler/http/api.py)与[收件箱](../operations/webhook-inbox.md) | 投递 ID、事件类型、仓库 |
 | 收件记录已完成 | [事件映射与授权](../../app/controler/github_sync/triggers.py)与[创建事务](../../app/controler/workflow/creation.py) | 仓库、Issue、Flow ID |
 | Flow 已排队 | [分配存储](../../app/persistence/assignments.py)与[协调器](../../app/controler/workflow/coordinator.py) | Attempt、Job、Worker、工作区代次 |
+| Worker 仍在重试连接 | [连接客户端](../../app/worker/transport/client.py)判断升级阶段，[日志出口](../../app/telemetry/logging.py)过滤诊断字段 | [重连警告](../operations/observability.md#worker-重连警告)中的阶段、异常类别和错误码 |
 | Worker 已接单 | [执行器](../../app/worker/execution/executor.py)与[本地记录](../../app/worker/state/execution.py) | Job 与本次分配身份 |
 | 分支已经推送 | [Flow 工具](../../app/controler/workers/flow/service.py)与[结果应用](../../app/controler/workflow/results.py) | 远端 SHA、调用回执、交付版本 |
 | GitHub 已有 PR | [交付生命周期](../../app/controler/workflow/lifecycle.py)与[评审循环](review-loop.md) | PR 号、当前提交、反馈版本 |

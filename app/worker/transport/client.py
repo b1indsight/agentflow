@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import random
+import socket
+import ssl
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -11,13 +13,14 @@ from typing import Protocol
 
 from loguru import logger
 from pydantic import SecretStr
+from websockets import exceptions as ws_errors
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed
 
 from app.communication.dispatch import SessionCallbacks
 from app.communication.gateway import Gateway, Registration
 from app.communication.requests import ReplyRejected, request_reply
-from app.communication.session import Session, SessionClosed, Transport
+from app.communication.session import Session, SessionClosed, SessionTimeout, Transport
 from app.contracts.files import FileFailure, decode_file
 from app.contracts.protocol.common import ExecutionIdentity, ToolResult, call_header
 from app.contracts.protocol.execution import AssignmentArguments, CodingTask
@@ -49,6 +52,7 @@ from app.contracts.protocol.tools import (
 from app.contracts.protocol.workspace import RenewPushCredential, RenewPushCredentialResult
 from app.contracts.validation import parse_server_input
 from app.domain.models import PushCapability
+from app.telemetry.logging import ReconnectError
 from app.worker.errors import VcsVerificationError, WorkerProtocolError, WorkerStartupError
 from app.worker.execution.lifecycle import WorkerExecution
 from app.worker.transfer import WorkerFileService, WorkspaceAccess
@@ -58,6 +62,44 @@ type CallbackBuilder = Callable[
     [Session[ServerMessageUnion, WorkerMessageUnion], AsyncExitStack],
     list[SessionCallbacks[ServerMessageUnion]],
 ]
+
+
+# Match subclasses before their parents, especially SessionClosed and TLS errors under OSError.
+_RECONNECT_ERRORS = (
+    (ws_errors.InvalidStatus, ReconnectError.STATUS),
+    # websockets 14 predates HTTP proxy support.
+    (getattr(ws_errors, "InvalidProxyStatus", ()), ReconnectError.PROXY_STATUS),
+    (ws_errors.InvalidHandshake, ReconnectError.HANDSHAKE),
+    (SessionClosed, ReconnectError.CLOSED),
+    (SessionTimeout, ReconnectError.SESSION_TIMEOUT),
+    (WorkerProtocolError, ReconnectError.PROTOCOL),
+    (socket.gaierror, ReconnectError.DNS),
+    (ConnectionRefusedError, ReconnectError.REFUSED),
+    (ConnectionResetError, ReconnectError.RESET),
+    (TimeoutError, ReconnectError.TIMEOUT),
+    (ssl.SSLCertVerificationError, ReconnectError.CERTIFICATE),
+    (ssl.SSLError, ReconnectError.TLS),
+    (OSError, ReconnectError.OS),
+)
+
+
+def _warn_reconnect(error: Exception, *, upgraded: bool) -> None:
+    """Log only the retry phase, a fixed category and available numeric codes."""
+    kind = next(
+        (label for cls, label in _RECONNECT_ERRORS if isinstance(error, cls)),
+        ReconnectError.UNKNOWN,
+    )
+    status = None
+    if kind in (ReconnectError.STATUS, ReconnectError.PROXY_STATUS):
+        status = getattr(getattr(error, "response", None), "status_code", None)
+    errno = error.errno if isinstance(error, OSError) else None
+    logger.bind(
+        event="worker_reconnect_failed",
+        reason_code="after_upgrade" if upgraded else "before_upgrade",
+        exception_type=kind,
+        http_status=status if type(status) is int else None,
+        errno=errno if type(errno) is int else None,
+    ).warning("Worker connection failed, retrying")
 
 
 class Connection(Protocol):
@@ -335,6 +377,7 @@ class WorkerTransportClient:
         delay = ws.min_backoff
         try:
             while not self._shutdown_requested.is_set():
+                upgraded = False
                 try:
                     async with connect(
                         ws.url,
@@ -343,6 +386,8 @@ class WorkerTransportClient:
                             "Authorization": f"Bearer {ws.token.get_secret_value()}",
                         },
                     ) as connection:
+                        # Registration happens later, inside the session.
+                        upgraded = True
                         if self._shutdown_requested.is_set():
                             break
                         response = connection.response
@@ -361,7 +406,7 @@ class WorkerTransportClient:
                 except Exception as error:  # noqa: BLE001 — reconnect after protocol/transport loss.
                     jitter = random.uniform(1 - ws.jitter, 1 + ws.jitter)
                     wait = delay * jitter
-                    logger.warning("worker connection lost; retrying in {:.2f}s: {}", wait, error)
+                    _warn_reconnect(error, upgraded=upgraded)
                     try:
                         await asyncio.wait_for(self._shutdown_requested.wait(), timeout=wait)
                     except TimeoutError:
