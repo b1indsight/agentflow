@@ -449,8 +449,8 @@ def _prepare(item: HistoryItem, live: bool) -> tuple[HistoryItem, _Spans, int]:
         row.truncated = True
         return row, {}, 0
     spans: _Spans = dict(_spans(item, "record"))
+    text = item.content.text
     if isinstance(item, LocalFileItem):
-        text = item.content.text
         spans.update({
             span: _Destination(path, "media")
             for span, path in item.file_spans.items()
@@ -460,13 +460,26 @@ def _prepare(item: HistoryItem, live: bool) -> tuple[HistoryItem, _Spans, int]:
         secrets = credential_values(os.environ)
         if isinstance(item, LocalFileItem):
             secrets += tuple(v.get_secret_value() for v in item.file_secrets)
-        for span, dest in spans.items():
-            if isinstance(dest.source, Path):
+        masked: list[str] = []
+        cursor = 0
+        for span, dest in sorted(spans.items()):
+            if dest.kind == "bare" and isinstance(dest.source, AmpAttachmentURL):
+                # Copied URLs bypass registration, including its decoded filename redaction.
+                del spans[span]
+                start, end = span
+                decoded = unquote(text[start:end])
+                if redact_agent_text(decoded, secrets) != decoded:
+                    masked.extend((text[cursor:start], "*" * (end - start)))
+                    cursor = end
+            elif isinstance(dest.source, Path):
                 path = str(dest.source)
                 if redact_agent_text(path, secrets) != path:
                     spans[span] = _Destination(dest.source, dest.kind, sensitive=True)
+        if masked:
+            masked.append(text[cursor:])
+            text = "".join(masked)
     # Equal-width masking preserves all parsed spans, including inline media.
-    row.content.text = FILE_URL.sub(lambda m: "*" * len(m.group()), row.content.text)
+    row.content.text = FILE_URL.sub(lambda m: "*" * len(m.group()), text)
     return row, spans, remaining
 
 
