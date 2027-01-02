@@ -407,8 +407,6 @@ class ControlService:
             attempt.awaiting_input = False
             attempts.update_attempt(attempt)
         if failed:
-            # An independent owner turn supersedes the failure instead of retrying its frozen review.
-            reviews.release_failed_batch(failed)
             flows.transition(flow, FlowEvent.RETRY_REQUESTED, trigger=job.id)
         jobs.activate_turn(flow, job, payload)
 

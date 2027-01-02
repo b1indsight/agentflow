@@ -24,7 +24,7 @@ from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.controler.workflow.lifecycle import prove_reopen
 from app.controler.workflow.revisions import verify_revision_result
 from app.domain import models
-from app.domain.review_models import FeedbackUpdate
+from app.domain.review_models import BatchState, FeedbackUpdate
 from app.github import merges
 from app.github import repositories as repo_api
 from app.github.webhooks import normalize_webhook
@@ -394,6 +394,8 @@ async def test_failed_revision_retry_retains_repo_and_consumes_a_new_cycle(store
     service.retry(store.flows.get_flow(flow.id))
     replacement = JobSchedulingService(store.database).assign_job("worker-a", "new-token", "epoch")
     assert replacement.id != job.id
+    retried = store.reviews.for_job(replacement)
+    assert retried.id == batch.id and retried.state is BatchState.READY
     prepared = await subject.prepare(replacement)
     assert "alice: Fix the bound" in prepared.task_content
     assert prepared.previous_head_sha == task.previous_head_sha
@@ -458,6 +460,8 @@ async def test_rejected_revision_notification_keeps_verified_result_recoverable(
     assert store.jobs.get_job(job.id).result_applied_at is None
     assert "422" in store.jobs.get_job(job.id).last_error
     assert store.flows.get_flow(flow.id).state is models.FlowState.BLOCKED
+    # The worker delivered successfully. Only the GitHub write needs recovery.
+    assert store.reviews.for_job(job).state is BatchState.PROCESSING
     assert store.results.get_plan(job.id).pr_turn.model_dump() == result.model_dump()
     assert store.results.list_effects(job.id)[-1].state is EffectState.FAILED
     comments, reads = list(github.comments), github.reads
@@ -552,6 +556,7 @@ async def test_revision_preparation_failure_is_persisted_and_explicitly_retryabl
     assert await subject.initialize_execution(job, "worker-a", "token", "epoch") is models.JobState.FAILED
     failed = store.jobs.get_job(job.id)
     assert failed.state is models.JobState.FAILED and failed.result_applied_at is not None
+    assert store.reviews.for_job(job).state is BatchState.CANCELLED
     assert "get_pull_request" in failed.last_error
     assert ConsoleStore(store.database).jobs(flow.id).items[0].error_code == "preparation_error"
     assert store.flows.get_flow(flow.id).state is models.FlowState.BLOCKED
@@ -692,8 +697,10 @@ async def prepare_followup(store, subject, token):
     return job, await subject.prepare(job)
 
 
-async def test_owner_turn_releases_failed_review_batch(store, clock, service, delivered_revision_flow, revision_resources):
-    # An owner input can bypass a failed review, leaving its batch to block the next input.
+async def test_failed_review_releases_batch_before_owner_turn(
+    store, clock, service, delivered_revision_flow, revision_resources,
+):
+    # A failed review can leave an active batch that blocks the next input after an owner turn.
     flow = delivered_revision_flow
     subject = coordinator(store, RevisionGitHub())
     ingest(store, flow, feedback(clock, 101, signal="request_changes"))
@@ -708,6 +715,7 @@ async def test_owner_turn_releases_failed_review_batch(store, clock, service, de
     ingest(store, flow, feedback(clock, 103), "delivery-3")
     failed = verified_result(task, exit_code=1, output=None, failure_stage="execution")
     assert await apply_result(subject, job, failed) is models.JobState.FAILED
+    assert store.reviews.get_batch(original.id).state is BatchState.CANCELLED
     report_settled(store, job.id, epoch="epoch")
 
     async def finish_web_turn(token, instruction):

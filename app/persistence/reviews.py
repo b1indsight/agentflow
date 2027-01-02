@@ -477,7 +477,7 @@ class ReviewStore(BatchReader):
         ))
 
     def release_failed_batch(self, failed: Job) -> None:
-        """Retire the superseded job's batch without consuming feedback or clearing buffered deadlines."""
+        """Release the failed job's active batch, preserving its retry snapshot and buffered deadlines."""
         self._db.exec(
             "UPDATE review_batches SET state='cancelled' WHERE job_id=%s AND flow_id=%s AND attempt_id=%s"
             " AND state IN ('ready','processing')",
