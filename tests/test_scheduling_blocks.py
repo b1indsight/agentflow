@@ -54,7 +54,8 @@ async def test_waiting_parent(store, service, recording_resources, monkeypatch, 
     scan_blocks(db)
     assert console.detail(child).scheduling_alert is None
     task = subject.load_coding_task(job)
-    finish = {"message": "Waiting", "notify": []}
+    # The intent alone must not create a wait edge when no children were declared.
+    finish = {"message": "Waiting", "notify": [], "reason": "waiting_flow"}
     if mode not in ("unknown", "replace"):
         finish["wait_for"] = [child]
     output = revision_output(summary="Delegated", finish=finish)
@@ -67,6 +68,7 @@ async def test_waiting_parent(store, service, recording_resources, monkeypatch, 
         assert followup.id < job.id
         start_coding(store, subject, followup, followup.attempt_id, "token")
         finish["wait_for"] = [child] if mode == "replace" else None
+        finish.pop("reason")
         output = revision_output(summary="Updated", finish=finish)
         result = verified_result(subject.load_coding_task(followup), output=output,
                                  input_request="Waiting")
@@ -74,6 +76,7 @@ async def test_waiting_parent(store, service, recording_resources, monkeypatch, 
         report_settled(store, followup.id, epoch="epoch")
         scan_blocks(db)
         assert bool(console.detail(child).scheduling_alert) == (mode == "replace")
+        assert console.detail(parent.id).finish_reason is None
         return
     if mode == "offline":
         store.workers.worker_disconnected("worker-a", connection_epoch="epoch")

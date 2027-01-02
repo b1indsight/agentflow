@@ -1194,6 +1194,18 @@ svg {
   -webkit-line-clamp: 2;
   overflow: hidden;
 }
+.finish-label {
+  color: var(--accent);
+  font-weight: 550;
+}
+.flow-tab .finish-line {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-meta);
+  margin-top: 4px;
+}
 .flow-tab .meta {
   display: block;
   font-size: var(--text-small);
@@ -2465,6 +2477,7 @@ pre code {
   margin: 10px 0;
 }
 .execution-summary p {
+  overflow-wrap: anywhere;
   font-size: var(--text-body);
   line-height: 1.8;
   margin: 0;

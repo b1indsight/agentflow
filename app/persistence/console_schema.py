@@ -41,7 +41,9 @@ SELECT f.id, f.repo, f.issue_number, f.state AS lifecycle, f.created_at,
  a.id AS attempt_id,a.last_revision_summary,
  f.current_attempt_id,a.created_at AS attempt_started_at,f.archive_reason,
  f.archive_summary,f.archived_at,f.title AS task_title,f.history_only,
- diagnostic.*
+ diagnostic.*,
+ finish.plan->>'finish_reason' AS finish_reason,
+ left(finish.plan->>'input_request',160) AS finish_preview
 FROM flows f
 LEFT JOIN flow_executions x ON x.flow_id=f.id
 LEFT JOIN attempts a ON a.id=f.current_attempt_id
@@ -51,6 +53,12 @@ LEFT JOIN LATERAL (SELECT candidate.id, candidate.updated_at, candidate.state, c
  candidate.prepare_last_error, candidate.verify_last_error
  FROM jobs candidate WHERE flow_id=f.id AND attempt_id=f.current_attempt_id
  AND budget IS NULL AND NOT COALESCE(candidate.payload ? 'awaiting_turn',FALSE) ORDER BY updated_at DESC,id DESC LIMIT 1) j ON TRUE
+-- The frozen plan holds the version before the finish advanced delivery.
+LEFT JOIN result_applications finish ON finish.job_id=a.finish_job_id
+ AND a.awaiting_input AND f.state='review' AND f.archive_reason IS NULL AND NOT f.history_only
+ AND j.state='done' AND j.result_applied_at IS NOT NULL
+ AND finish.plan->>'attempt_id'=a.id::text
+ AND finish.plan->'delivery'->>'version'=(a.delivery_version-1)::text
 LEFT JOIN LATERAL (
  SELECT d.id AS diagnostic_job_id,d.kind AS diagnostic_kind,d.state AS diagnostic_state,
  d.started_at IS NOT NULL AS execution_started,d.recovery_deadline IS NOT NULL AS recovering,
@@ -69,7 +77,8 @@ CREATE OR REPLACE FUNCTION console_refresh(identity BIGINT, baseline BOOLEAN DEF
 RETURNS VOID AS $$
 DECLARE next_facts JSONB; previous_facts JSONB; next_version BIGINT; state_revision BIGINT;
  diagnostic_fields CONSTANT TEXT[] := ARRAY['updated_at','priority','child_flow_ids','depends_on','diagnostic_job_id','diagnostic_kind','diagnostic_state',
-   'execution_started','recovering','preparation_retry','verification_retry','result_pending','effect_failed','error_code'];
+   'execution_started','recovering','preparation_retry','verification_retry','result_pending','effect_failed','error_code',
+   'finish_reason','finish_preview'];
 BEGIN
  -- This per-Flow row is also the publication fence: allocation and archive commit together.
  INSERT INTO console_flows(flow_id,facts) VALUES(identity,'{}') ON CONFLICT DO NOTHING;
@@ -80,7 +89,7 @@ BEGIN
    -- Keep the last published card and its activity history. Classification is not a new event.
    IF previous_facts->>'history_only'='true' AND previous_facts ? 'diagnostic_job_id' THEN RETURN; END IF;
    -- Older cards may lack an Attempt or its start time, filled by the offline migration.
-   next_facts := next_facts || previous_facts || jsonb_build_object('history_only',TRUE,
+   next_facts := next_facts || (previous_facts-'finish_reason'-'finish_preview') || jsonb_build_object('history_only',TRUE,
      'current_attempt_id',next_facts->'current_attempt_id','attempt_started_at',next_facts->'attempt_started_at');
    UPDATE console_flows SET facts=next_facts,state_version=state_version+1
     WHERE flow_id=identity AND facts IS DISTINCT FROM next_facts;

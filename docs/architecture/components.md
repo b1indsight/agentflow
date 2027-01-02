@@ -299,6 +299,8 @@ Agent 登记和共享都从当前编码分配推导同一份 `worker_file_links.
 
 ### 调度循环等待报警
 
+[编码输出](../../app/domain/models.py)的可选 `finish.reason` 由 Codex、Amp 和 agy 共用。`needs_input` 表示需用户回复，`waiting_flow` 表示预期由 Flow 继续触发，`delivered` 表示已给出结果且无需回复。缺失或空值保持中性，空值从回执序列化中省略以兼容旧摘要。结果计划及活动保存原意图。成功暂停且没有排队输入时，当前 Attempt 通过 `finish_job_id` 指向结果计划。[控制台投影](../../app/persistence/console_schema.py)按当前 Attempt 和交付版本读取原因与消息预览。[新输入入队](../../app/controler/workflow/service.py)在去重后撤下引用，即使通知仍在等待批量激活。展示变化更新 `state_version`，沿用原调度、投递、等待和结清规则。
+
 [结果应用](../../app/controler/workflow/results.py)在成功暂停时把可选的 `finish.wait_for` 交给 [WaitStore](../../app/persistence/scheduling.py)，仅记录直接子 Flow 的当前 Attempt 和来源 Job。旧回执缺失该字段时保留原摘要。协议 v67 需要 Controller 和 Worker 同步升级。
 
 [Controller 扫描](../../app/controler/workflow/blocks.py)在启动、调度变更和周期补扫时读取 [AssignmentStore](../../app/persistence/assignments.py) 的资格和空闲绑定证据。只有未绑定的首次任务才会因其他 Flow 的绑定丧失全部分配路径。剔除有出路的任务后，剩余占用者必须各自显式等待集合内的结果。等待时间只用于展示。Controller 只传递受阻任务、闭环证据和容量未知的任务集合。WaitStore 统一判断派发身份、报警延续与解除，在同一事务应用锁后复核的变更，更新报警、活动和控制台版本，资源明细仅随所有者详情返回。检测不提交执行指令。

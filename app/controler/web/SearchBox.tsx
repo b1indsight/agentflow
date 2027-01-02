@@ -14,7 +14,11 @@ interface Suggestion {
 }
 const fields: Suggestion[] = [
   { value: "repo:", label: "仓库", description: "repo:owner/name" },
-  { value: "is:", label: "归档状态", description: "is:active · is:archived" },
+  {
+    value: "is:",
+    label: "任务筛选",
+    description: "is:needs-input · is:active · is:archived",
+  },
   { value: "status:", label: "执行状态", description: "status:running" },
   { value: "issue:", label: "Issue 编号", description: "issue:82" },
   { value: "pr:", label: "PR 编号", description: "pr:95" },
@@ -76,6 +80,7 @@ export function SearchBox({
           ? [
               ["active", "活跃任务"],
               ["archived", "已归档"],
+              ["needs-input", "需你回复"],
             ]
               .filter(([value]) => value.startsWith(prefix))
               .map(([value, label]) => ({

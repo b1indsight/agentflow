@@ -8,7 +8,7 @@ from psycopg.types.json import Jsonb
 from app.contracts.protocol.execution import matches_terminal_digest, terminal_digest
 from app.contracts.receipts import decode_result_inbox
 from app.persistence.console_schema import CONSOLE_FACTS_VIEW
-from app.persistence.schema import ATTEMPT_ARCHIVE_INDEX, JOB_KIND_CONSTRAINT
+from app.persistence.schema import ATTEMPT_ARCHIVE_INDEX, COLUMN_ADDITIONS, JOB_KIND_CONSTRAINT
 
 
 def _remove_session_fields(result: dict[str, Any]) -> None:
@@ -126,6 +126,7 @@ def upgrade_attempt_history(c: Connection[dict[str, Any]], relations: dict[str, 
                  " OR payload->>'session_id' IS NOT NULL) LIMIT 1").fetchone():
         raise ValueError("drain legacy archive queues before upgrading")
     # Updating Jobs fires console_refresh. Switch the view before any Job writes.
+    c.execute(COLUMN_ADDITIONS["attempts", "finish_job_id"])
     c.execute("DROP VIEW console_facts")
     c.execute(CONSOLE_FACTS_VIEW)
     c.execute(_CUTOVER)

@@ -74,6 +74,8 @@ export interface FlowSummary {
   lifecycle: FlowLifecycle;
   phase: Phase;
   action: string;
+  finish_reason?: "needs_input" | "waiting_flow" | "delivered" | null;
+  finish_preview?: string | null;
   worker_id: string | null;
   worker_historical: boolean;
   revision_cycles: number;

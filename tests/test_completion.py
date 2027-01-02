@@ -14,10 +14,11 @@ from app.controler.workflow.scheduler import FlowSchedulingService
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.github.console import Observation
 from app.persistence.activity import ActivityStore
+from app.persistence.console import ConsoleStore
 from tests.github import RecordingGitHub
 from tests.test_coordinator import apply_result, claim_coding, coordinator
 from tests.test_revision_delivery import revision_output, verified_result
-from tests.workspace_fixtures import register_worker, report_settled
+from tests.workspace_fixtures import confirm_stop, register_worker, report_settled
 
 
 def identity(job):
@@ -57,13 +58,60 @@ class TestCompletion:
         self.subject.mark_started(job, worker)
         return job
 
-    async def finish(self, job, summary, notify=None):
+    async def finish(self, job, summary, notify=None, *, reason=None):
         task = self.subject.load_coding_task(job)
-        output = revision_output(summary=summary, finish={"message": "Review report", "notify": notify})
+        output = revision_output(summary=summary, finish={"message": "Review report", "notify": notify, "reason": reason})
         result = verified_result(task, output=output, input_request="Review report")
         assert await apply_result(self.subject, job, result) is JobState.DONE
         report_settled(self.store, job.id, epoch="epoch")
         NotificationConsumer(self.store.database, lambda: None).sweep()
+
+    @pytest.mark.parametrize(("reason", "label"), [
+        ("needs_input", "需你回复"), ("waiting_flow", "等待 Flow"),
+        ("delivered", "已交付，无需回复"), (None, "编码已暂停"),
+    ])
+    async def test_inbox_only_uses_explicit_finish_reason(self, store, service, reason, label):
+        await self.finish(self.child_job, "7 rows", [], reason=reason)
+        console = ConsoleStore(store.database)
+        detail = console.detail(self.child_id)
+        assert detail.reason == label
+        assert detail.finish_reason == store.results.get_plan(self.child_job.id).finish_reason == reason
+        assert detail.finish_preview == ("Review report" if reason else None)
+        page = console.flows(q="repo:owner/repo is:needs-input", limit=1)
+        assert [row.id for row in page.items] == ([self.child_id] if reason == "needs_input" else [])
+        assert page.counts["review"] == len(page.items)
+        service.append_agent_task(self.child_id, "Continue", "reply")
+        assert console.detail(self.child_id).finish_reason is None
+        assert not console.flows(q="is:needs-input").items
+
+    async def test_inbox_pages_count_only_current_questions(self, store, service):
+        await self.finish(self.child_job, "Child", [], reason="needs_input")
+        service.append_agent_task(self.parent.id, "Clarify", "followup")
+        await self.finish(await self.start("worker-a"), "Parent", [], reason="needs_input")
+        console = ConsoleStore(store.database)
+        first = console.flows(q="is:needs-input", limit=1)
+        assert first.counts["review"] == 2 and first.next_cursor
+        assert [row.id for row in first.items] == [self.child_id]
+        # The parent receives input while its question is below the first page.
+        service.append_agent_task(self.parent.id, "Answered", "reply")
+        second = console.flows(q="is:needs-input", cursor=first.next_cursor, limit=1)
+        assert second.counts["review"] == 1 and not second.items
+
+    async def test_replayed_turn_cannot_overwrite_new_finish(self, store, service):
+        # The same assignment receipt or input request may be retried after a new question.
+        await self.finish(self.child_job, "First", [], reason="delivered")
+        service.append_agent_task(self.child_id, "Clarify", "followup")
+        await self.finish(await self.start("worker-b"), "Second", [], reason="needs_input")
+        await self.subject.results.apply(self.child_job.id)
+        service.append_agent_task(self.child_id, "Clarify", "followup")
+        assert ConsoleStore(store.database).detail(self.child_id).finish_reason == "needs_input"
+
+    async def test_queued_reply_precedes_finish(self, store, service):
+        # A reply can arrive while the agent is still composing its question.
+        service.append_agent_task(self.child_id, "Already answered", "early")
+        await self.finish(self.child_job, "7 rows", [], reason="needs_input")
+        assert store.results.get_plan(self.child_job.id).finish_reason == "needs_input"
+        assert ConsoleStore(store.database).detail(self.child_id).finish_reason is None
 
     async def request_revision(self):
         await self.finish(self.child_job, "7 rows")
@@ -240,7 +288,10 @@ class TestCompletion:
 
     async def test_user_can_finish_undelivered_result(self, store, service):
         review = await self.request_revision()
-        await self.finish(await self.start("worker-b"), "6 rows", [])
+        correction = await self.start("worker-b")
+        await self.finish(correction, "6 rows", [], reason="needs_input")
+        console = ConsoleStore(store.database)
+        assert console.detail(self.child_id).finish_reason == "needs_input"
         pending = self.confirm(review)
         assert (pending.status, pending.remaining) == ("waiting", 1)
         target = store.flows.get_flow(self.child_id)
@@ -248,15 +299,27 @@ class TestCompletion:
                        expected_attempt_id=target.required_attempt_id)
         with pytest.raises(FlowToolRejected, match="completion_unavailable"):
             self.confirm(review)
-        assert store.flows.get_flow(self.child_id).archive_summary == "Accepted by user"
+        archived = store.flows.get_flow(self.child_id)
+        assert archived.archive_summary == "Accepted by user"
+        assert not console.flows(q="is:needs-input").items
+        stop, = store.stops.pending_for_worker("worker-b")
+        assert confirm_stop(store, "worker-b", stop, "epoch")
+        service.resume(archived, expected_attempt_id=target.required_attempt_id)
+        await self.subject.results.apply(correction.id)
+        assert console.detail(self.child_id).finish_reason is None
 
     async def test_pending_notification_preserves_child_work(self, store, service):
-        await self.finish(self.child_job, "6 rows")
+        await self.finish(self.child_job, "6 rows", reason="needs_input")
+        console = ConsoleStore(store.database)
+        paused = console.detail(self.child_id)
+        assert paused.finish_reason == "needs_input"
         review = await self.start("worker-a")
         # A notification waiting for batch activation has no active Job yet.
         register_worker(store, "worker-c", repo=self.parent.repo, epoch="epoch")
         service.create_flow(self.parent.repo, None, 42, task_content="Follow up")
         await self.finish(await self.start("worker-c", initial=True), "Add totals", [f"flow:{self.child_id}"])
+        current = console.detail(self.child_id)
+        assert current.state_version > paused.state_version and current.finish_reason is None
         waiting = self.confirm(review)
         assert (waiting.status, waiting.remaining) == ("waiting", 0)
         assert store.flows.get_flow(self.child_id).state is FlowState.REVIEW

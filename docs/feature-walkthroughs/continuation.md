@@ -119,6 +119,12 @@ if (await appendOnce(message) === 200) {
 
 [协议用例](../../tests/test_protocol.py)验证两个入口拒绝混用参数，[Worker 用例](../../tests/test_worker_tools.py)验证查询不会妨碍暂停。[Controller 用例](../../tests/test_pr_merges.py)覆盖授权、外部合并和并发请求。[端到端用例](../../tests/test_remote_e2e.py)覆盖保留已有文件、Agent 手动同步和交付。
 
+## 在 Inbox 找到需要回复的任务
+
+让三个 Flow 使用同一条 `finish.message` 结束本轮，分别填写 `finish.reason` 为 `needs_input`、`waiting_flow` 和 `delivered`。打开详情侧栏，确认它们分别显示「需你回复」「等待 Flow」和「已交付，无需回复」。旧 Worker 省略原因时只显示「编码已暂停」。选择任务可在概览看预览，在会话看原文。
+
+搜索 `is:needs-input`，确认只剩第一条。回复该任务，或让子 Flow 将结果投递到它的当前 Attempt。新消息入队后任务应退出筛选，即使下一轮尚未启动。归档、重新开工或重放旧回执也不会恢复旧待办。参见[工作流测试](../../tests/test_completion.py)和[侧栏与实时更新测试](../../app/controler/web/e2e/console.spec.ts)。
+
 ## 回复当前发起方
 
 让 C 委派 B。B 将本轮 source 的值填入 finish.notify 数组，可同时加入已验证用户。省略或 null 继承本轮默认列表，空列表取消通知。检查 B 的活动与 C 的指令队列。即使 A 创建了 B，也只有明确列出的接收方收到结果。C 正忙时保留当前任务，空闲后按序执行，收到的任务默认不再通知。见[同机与跨 Worker 测试](../../tests/test_flow_history.py)和[混合投递测试](../../tests/test_revision_recovery.py)。

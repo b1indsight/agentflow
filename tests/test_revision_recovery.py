@@ -816,12 +816,16 @@ async def test_open_pr_wait_and_reply_keep_the_attempt_session_and_delivery(stor
     service.append_agent_task(flow.id, "Change the retry limit", str(uuid4()))
     job, task = await prepare_followup(store, subject, "question")
     start_coding(store, subject, job, task.attempt_id, "question")
-    result = verified_result(task, input_request="Which limit?", commit_sha=None, remote_sha=None, baseline_sha=None)
+    output = revision_output(finish={"message": "Which limit?", "reason": "needs_input"})
+    result = verified_result(task, output=output, input_request="Which limit?", commit_sha=None, remote_sha=None, baseline_sha=None)
     assert await apply_result(subject, job, result) is models.JobState.DONE
     report_settled(store, job.id, epoch="epoch")
     attempt = store.attempts.get_current_attempt(flow)
     assert attempt.awaiting_input and attempt.delivery.pr_number == task.pr_number and attempt.delivery.head_sha == task.previous_head_sha
+    console = ConsoleStore(store.database)
+    assert console.detail(flow.id).finish_reason == "needs_input"
     service.append_agent_task(flow.id, "Use five", str(uuid4()))
+    assert console.detail(flow.id).finish_reason is None
     next_job, next_task = await prepare_followup(store, subject, "reply")
     assert next_job.id != job.id and next_task.attempt_id == task.attempt_id
     assert next_task.pr_number == task.pr_number and next_task.attempt_id == task.attempt_id

@@ -67,9 +67,12 @@ def snapshot(store):
 def test_migrate_inherited_receipts_and_plans_once(store, postgresql_url):
     flow = store.flows.create_flow("owner/repo", 1, 42)
     sql_exec(store, "ALTER TABLE jobs ADD COLUMN inference JSONB")
-    sql_exec(store, CONSOLE_FACTS_VIEW.replace("SELECT candidate.id,", "SELECT candidate.inference, candidate.id,"))
+    # Offline Ask migration rebuilds the view before normal startup can add new columns.
+    old_view = CONSOLE_FACTS_VIEW.replace("a.finish_job_id", "NULL::bigint")
+    sql_exec(store, old_view.replace("SELECT candidate.id,", "SELECT candidate.inference, candidate.id,"))
     success, task, assigned = historical_job(store, flow, success=True)
     failed, _, _ = historical_job(store, flow, success=False)
+    sql_exec(store, "ALTER TABLE attempts DROP COLUMN finish_job_id")
     before = snapshot(store)
     assert migrate(postgresql_url) == {
         "status": "pending", "applied": False, "jobs": 2, "converted_receipts": 2, "updated_plans": 2,

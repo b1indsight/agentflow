@@ -559,6 +559,7 @@ class ResultApplication:
                 return failed_plan(base, "read-only assignments cannot delegate")
             base = base.model_copy(update={
                 "finish_summary": result.output.summary,
+                "finish_reason": finish.reason,
                 "wait_for": finish.wait_for,
                 "recipients": recipients,
             })
@@ -620,6 +621,7 @@ class ResultApplication:
         flows_tx = FlowStore(tx)
         delivery = attempts_tx.get_delivery(flow.id)
         retired = delivery is not None and delivery.supersedes(job.kind)
+        queued_input = bool(plan.input_request and JobStore(tx).has_queued_input(flow.required_attempt_id))
         if plan.run is not None and plan.attempt_id is not None:
             attempt = attempts_tx.get_attempt(plan.attempt_id)
             if attempt is None:
@@ -627,6 +629,7 @@ class ResultApplication:
             if not retired:
                 if plan.state is JobState.DONE and not failure:
                     attempt.awaiting_input = plan.input_request is not None
+                    attempt.finish_job_id = job.id if plan.finish_reason and not queued_input else None
                 if plan.pr_turn is not None:
                     assert plan.pr_turn.output is not None
                     attempt.last_revision_summary = plan.pr_turn.output.summary
@@ -677,8 +680,9 @@ class ResultApplication:
                           if plan.finish_summary else plan.input_request),
                     occurred_at=now, updated_at=now, metadata={
                         "job_id": job.id,
+                        **({"finish_reason": plan.finish_reason} if plan.finish_reason else {}),
                         **({"delivery_version": current.version, "summary": plan.finish_summary,
-                            "queued_input": JobStore(tx).has_queued_input(flow.required_attempt_id)}
+                            "queued_input": queued_input}
                            if plan.finish_summary and current.state is DeliveryState.NONE else {}),
                     },
                 ))

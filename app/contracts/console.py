@@ -25,6 +25,7 @@ from app.domain.models import (
     AgentModelSettings,
     ArchiveReason,
     CodingBackend,
+    FinishReason,
     FlowPriority,
     FlowState,
     WorkspaceDiff,
@@ -238,6 +239,8 @@ class FlowSummary(ConsoleModel):
     archive_summary: str | None
     phase: Phase
     action: str
+    finish_reason: FinishReason | None = None
+    finish_preview: str | None = None
     worker_id: str | None
     worker_historical: bool
     revision_cycles: int

@@ -72,7 +72,13 @@ import Artifact from "./Artifact";
 import { FileViewerBoundary } from "./FileViewerBoundary";
 import type { WorkerFile } from "./files";
 import { InferenceNotices } from "./InferenceNotices";
-import { actionLabel, archiveReasonLabels, flowLabel, phases } from "./phases";
+import {
+  actionLabel,
+  archiveReasonLabels,
+  finishLabel,
+  flowLabel,
+  phases,
+} from "./phases";
 import { SearchBox } from "./SearchBox";
 import { matchesSearch, parseSearch } from "./search";
 import { SettingsPage } from "./SettingsPage";
@@ -126,6 +132,10 @@ function applyStatus(row: FlowSummary, status?: FlowStatus): FlowSummary {
   return {
     ...row,
     ...status,
+    ...(status.current_attempt_id !== row.current_attempt_id ||
+    lifecycle !== "review"
+      ? { finish_reason: null, finish_preview: null }
+      : {}),
     phase: lifecycle === "finalizing" ? "running" : lifecycle,
   };
 }
@@ -328,6 +338,11 @@ function Board({
                             {f.scheduling_blocked && (
                               <span className="text-destructive">
                                 循环等待 ·{" "}
+                              </span>
+                            )}
+                            {finishLabel(f) && (
+                              <span className="finish-label">
+                                {finishLabel(f)} ·{" "}
                               </span>
                             )}
                             {name(f)}
@@ -650,6 +665,18 @@ function Detail({
                           {group[i].scheduling_blocked && "循环等待 · "}
                           {name(group[i])}
                         </span>
+                        {inbox && finishLabel(group[i]) && (
+                          <span
+                            className="finish-line"
+                            title={group[i].finish_preview ?? undefined}
+                          >
+                            <span className="finish-label">
+                              {finishLabel(group[i])}
+                            </span>
+                            {group[i].finish_preview &&
+                              ` · ${group[i].finish_preview}`}
+                          </span>
+                        )}
                         {inbox && (
                           <span className="meta">
                             {group[i].repo} · {ref(group[i])}
@@ -918,7 +945,12 @@ function DetailPanel({
   const [reviewEntry, setReviewEntry] = useState(0);
   const acceptDetail = (value: FlowDetail) => {
     const prior = acceptedDetail.current;
-    if (prior && value.state_version < prior.state_version) return;
+    if (
+      prior &&
+      (value.current_attempt_id < prior.current_attempt_id ||
+        value.state_version < prior.state_version)
+    )
+      return;
     acceptedDetail.current = value;
     if (mounted.current) {
       setFlow(value);
@@ -1351,6 +1383,11 @@ function DetailPanel({
         </div>
       </main>
     );
+  const detailCurrent =
+    badge.lifecycle === flow.lifecycle &&
+    badge.current_attempt_id === flow.current_attempt_id;
+  const action = detailCurrent ? actionLabel(flow) : flowLabel(badge);
+  const explanation = badge.finish_preview ?? freshFlow?.reason;
   return (
     <Tabs
       value={selectedTab}
@@ -1371,6 +1408,9 @@ function DetailPanel({
               <i className="dot" />
               {flowLabel(badge)}
             </span>
+            {finishLabel(badge) && (
+              <span className="finish-label">{finishLabel(badge)}</span>
+            )}
             <div className="links">
               <a
                 href={`https://github.com/${flow.repo}`}
@@ -1525,12 +1565,18 @@ function DetailPanel({
                                 className={`execution-summary phase-${flow.phase}`}
                               >
                                 <span className="eyebrow">当前动作</span>
-                                <h2>{actionLabel(flow)}</h2>
-                                <p>{freshFlow.reason}</p>
-                                <div className="next-step">
-                                  <span>下一步条件</span>
-                                  <p>{freshFlow.next_condition}</p>
-                                </div>
+                                <h2>{action}</h2>
+                                {detailCurrent &&
+                                  explanation &&
+                                  explanation !== action && (
+                                    <p>{explanation}</p>
+                                  )}
+                                {detailCurrent && (
+                                  <div className="next-step">
+                                    <span>下一步条件</span>
+                                    <p>{freshFlow.next_condition}</p>
+                                  </div>
+                                )}
                                 <div className="round-actions">
                                   {(flow.lifecycle === "blocked" ||
                                     (flow.lifecycle === "queued" &&

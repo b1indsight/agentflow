@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated
+from typing import Annotated, Literal
 
 from pydantic import (
     BaseModel,
@@ -460,6 +460,9 @@ class DeferredComment(FeedbackRef):
     reason: str
 
 
+type FinishReason = Literal["needs_input", "waiting_flow", "delivered"]
+
+
 class TurnFinish(BaseModel):
     """End this turn without a PR. Null recipients inherit the task defaults."""
 
@@ -471,6 +474,10 @@ class TurnFinish(BaseModel):
     model_config = ConfigDict(extra="forbid")
     message: str = Field(min_length=1, max_length=4000)
     notify: list[IdentityRef] | None = None
+    reason: FinishReason | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="Intent at turn end only. Does not affect notifications, waiting or archival.",
+    )
 
     @field_validator("message", mode="before")
     @classmethod

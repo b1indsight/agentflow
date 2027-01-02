@@ -2041,6 +2041,8 @@ for (const width of [1440, 390]) {
     await expect(ui.status).toContainText("没有匹配项");
     await search.fill("status:arch");
     await expect(ui.option(/已归档/)).toContainText("status:archived");
+    await search.fill("is:need");
+    await expect(ui.option(/需你回复/)).toContainText("is:needs-input");
     await search.fill("is:arch");
     const archivedOption = ui.option(/已归档/);
     await expect(archivedOption).toContainText("is:archived");
@@ -2058,7 +2060,7 @@ for (const width of [1440, 390]) {
     await search.fill("is:done");
     await search.press("Enter");
     await expect(ui.alert).toContainText(
-      "is: 支持 active（活跃）或 archived（已归档）。",
+      "is: 支持 active（活跃）、archived（已归档）或 needs-input（需你回复）。",
     );
     expect(new URL(page.url()).searchParams.get("q")).toBe("is:archived");
     await search.fill("");
@@ -2109,6 +2111,98 @@ for (const width of [1440, 390]) {
   });
 }
 
+for (const width of [1440, 390]) {
+  test(`Inbox shows the intent of identical finishes at ${width}px`, async ({
+    page,
+    ui,
+  }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const reasons = ["needs_input", "waiting_flow", "delivered", null] as const;
+    const paused = reasons.map((reason, index) =>
+      flowItem({
+        id: 42 + index,
+        title: `导出方案 ${index + 1}`,
+        lifecycle: "review",
+        phase: "review",
+        action: "awaiting_input",
+        finish_reason: reason,
+        finish_preview: reason && "采用方案 A？",
+        reason: "需你回复",
+        next_condition: "请查看本轮问题，在会话中回复以继续",
+      }),
+    );
+    await mockFlows(page, () => paused);
+    await page.goto("/#flow/42/overview");
+    await expect(ui.executionSummary.getByRole("heading")).toHaveText(
+      "需你回复",
+    );
+    await expect(ui.executionSummary).toContainText("采用方案 A？");
+    await openWorkspaceActions(page);
+    await expect(ui.inbox.locator(".finish-label")).toHaveText([
+      "需你回复",
+      "等待 Flow",
+      "已交付，无需回复",
+      "编码已暂停",
+    ]);
+    await expectNoOverflow(page);
+    await shot(page, `inbox-finishes-${width}`);
+  });
+}
+
+test("a stale Inbox page cannot restore a resolved question", async ({
+  page,
+  ui,
+}) => {
+  // A child result can enter the queue while the paused row is still in flight.
+  const question = flowItem({
+    lifecycle: "review",
+    phase: "review",
+    action: "awaiting_input",
+    finish_reason: "needs_input",
+    finish_preview: "采用方案 A？",
+    reason: "需你回复",
+    next_condition: "在会话中回复",
+  });
+  let detail = question;
+  await mockFlows(page, () => [detail]);
+  await mockJson(page, "**/api/flows?**", flowsPage([question]));
+  const { promise: arrived, resolve: notify } = deferred();
+  await page.route("**/api/flow-events", async (route) => {
+    await arrived;
+    await route.fulfill({
+      contentType: "text/event-stream",
+      body: 'retry: 60000\nevent: flow.detail.v1\ndata: {"flow_id":42,"payload":{}}\n\n',
+    });
+  });
+  await page.route(
+    "**/api/flow-events",
+    (route) =>
+      route.fulfill({
+        contentType: "text/event-stream",
+        body: "retry: 50\nevent: ready\ndata: {}\n\n",
+      }),
+    { times: 1 },
+  );
+  await page.goto("/?q=is%3Aneeds-input#flow/42/overview", {
+    waitUntil: "domcontentloaded",
+  });
+  await expect(ui.inbox).toContainText("需你回复");
+  detail = {
+    ...question,
+    state_version: question.state_version + 1,
+    finish_reason: null,
+    finish_preview: null,
+    reason: "编码已暂停",
+    next_condition: "可继续编码",
+  };
+  notify();
+  await expect(ui.executionSummary.getByRole("heading")).toHaveText(
+    "编码已暂停",
+  );
+  await expect(ui.inbox.locator(".flow-tab")).toHaveCount(0);
+  await expect(ui.inbox.locator(".count")).toHaveText("0");
+});
+
 test("overview identifies coding paused without a PR", async ({ page, ui }) => {
   await mockFlows(page, () => [
     flowItem({
@@ -2117,8 +2211,8 @@ test("overview identifies coding paused without a PR", async ({ page, ui }) => {
       pr_number: null,
       pr_url: null,
       action: "awaiting_input",
-      reason: "编码已暂停，未创建 PR",
-      next_condition: "有新内容时继续编码，也可以直接归档；不要求回复",
+      reason: "编码已暂停",
+      next_condition: "有新内容时可在会话中继续编码",
     }),
   ]);
   await page.goto("/#flow/42/overview");
