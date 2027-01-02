@@ -13,6 +13,17 @@ serve / worker 设置 `AGENTFLOW_LOG_FORMAT=json` 启用 JSON stdout，默认 te
 executor 的 async task 在创建时继承独立上下文；assignment_token 不允许出现在日志字段中。
 标识符也应限制日志访问权限，保留期由部署的日志系统配置。
 
+## Worker 重连警告
+
+每次连接失败并准备重试时，Worker 记录一条 `event=worker_reconnect_failed`。按 `reason_code` 判断**这次尝试**进行到了哪一步。
+
+| `reason_code` | 阶段 | 排查线索 |
+| --- | --- | --- |
+| `before_upgrade` | WebSocket 升级未完成 | `gaierror` 查 DNS，`ConnectionRefusedError` 查监听端口，`SSLCertVerificationError` 查证书。若为 `InvalidStatus` 或 `InvalidProxyStatus`，查看服务端或代理返回的 `http_status`。 |
+| `after_upgrade` | WebSocket 已打开 | 仍可能尚未注册。结合控制端注册记录，区分会话初始化失败和运行中断线。 |
+
+`exception_type` 只显示预设类别，无法归类时为 `unknown`。`http_status` 和 `errno` 只在获得有效整数时出现。按 Worker 所在系统解释错误码。警告不含异常原文、URL、请求头、响应头、凭据或报文。参见[掉线恢复演练](../feature-walkthroughs/recovery.md#定位重连失败阶段)。
+
 ## 启用 scrape
 
 仅 serve 设置独立 `AGENTFLOW_METRICS_TOKEN`（不要复用 worker token），可选

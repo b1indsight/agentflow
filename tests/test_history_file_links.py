@@ -425,6 +425,26 @@ async def test_amp_repeat_and_next_page_keep_native_cursor_and_cache(worker, mon
     assert following.items[0].content.text == "second"
 
 
+async def test_codex_bare_amp_urls_leave_room_for_workspace_report(worker, tmp_path, monkeypatch):
+    # Copied Amp URLs used to take all 16 slots ahead of a relative report in the same message.
+    managed_seed(tmp_path)
+    binding = await acquire(worker.workspaces, 42)
+    cwd = worker.workspaces.get(binding).path
+    (cwd / "report.md").write_bytes(b"results")
+    urls = "\n".join(
+        f"https://ampcode.com/user-content/attachments/{i:064x}-screen.png" for i in range(16)
+    )
+    source = rollout(tmp_path / "codex", [message("assistant", f"{urls}\n./report.md")], cwd=cwd)
+    await import_attempt(worker, source, binding=binding)
+    publish = AsyncMock(return_value=LINK)
+    monkeypatch.setattr(worker, "publish_files", publish)
+
+    page = await worker.read_history(HistoryQuery(attempt_id=1))
+    assert page.items[0].content.text == f"{urls}\n[report.md]({LINK}#name=report.md)"
+    publish.assert_awaited_once()
+    assert await worker.files.read(publish.await_args.args[0]) == b"results"
+
+
 @pytest.mark.parametrize("history_backend", ["codex", "amp"])
 @pytest.mark.parametrize("directory", ["attachments", "temporary-files"])
 async def test_private_amp_images_register_without_downloading_or_trusting_source(
@@ -435,7 +455,7 @@ async def test_private_amp_images_register_without_downloading_or_trusting_sourc
     sentinel = tmp_path / "do-not-expose.txt"
     sentinel.write_text("not an image")
     full = url + "#amp-media-source=" + quote(sentinel.as_uri(), safe="")
-    text = f'![截图](<{full}> "标题")\n\n[图片][ref]\n\n[ref]: <{url}>\n\n`![代码]({full})`'
+    text = f'![截图](<{full}> "标题")\n\n[图片][ref]\n\n[ref]: <{url}>\n\n`![代码]({full})`\n\n{url}'
 
     stub_amp_export(monkeypatch, [
         {"protocolMessageID": "one", "role": "assistant", "content": [{"type": "text", "text": text}]},
@@ -455,8 +475,9 @@ async def test_private_amp_images_register_without_downloading_or_trusting_sourc
     native = await asyncio.to_thread(worker._agents[history_backend].read_history, NativeQuery(session_id=session_id, **query.model_dump()))
     page = await worker.read_history(query)
     named = f"{LINK}#name=screen.png"
-    assert page.items[0].content.text == text.replace(f"<{full}>", f"<{named}>").replace(
-        f"<{url}>", f"<{named}>",
+    bare = f"[screen.png]({named})" if history_backend == "amp" else url
+    assert page.items[0].content.text == (
+        f'![截图](<{named}> "标题")\n\n[图片][ref]\n\n[ref]: <{named}>\n\n`![代码]({full})`\n\n{bare}'
     )
     assert page.next_cursor == native.next_cursor
     if history_backend == "amp":
@@ -1036,6 +1057,40 @@ async def test_read_only_page_charges_stored_pairing_key_once(worker, tmp_path, 
     regular = await worker.read_history(HistoryQuery(attempt_id=1, limit=1))
     assert pairing_key not in regular.model_dump_json()
     assert regular.items[0].call_id == "c" and regular.items[0].content.text == "private"
+
+
+@pytest.mark.parametrize("recover", [False, True])
+async def test_bare_amp_urls_mask_encoded_credentials_without_registration(
+    worker, tmp_path, monkeypatch, recover,
+):
+    # Copied URLs bypass attachment registration, so an encoded filename can evade plaintext redaction.
+    monkeypatch.setenv("AGENTFLOW_WORKER_TOKEN", "worker-only")
+    secrets = ("turn-only",)
+    prefix = "https://ampcode.com/user-content/attachments/" + "a" * 64 + "-"
+    turn = prefix + "turn%2Donly.png"
+    host = prefix + "worker%2donly.png"
+    safe = prefix + "team%20photo.png"
+    text = f"{turn} {safe} {host}"
+    store = worker.history_store
+    register = AsyncMock()
+    monkeypatch.setattr(HistoryStore, "register_files", register)
+    if recover:
+        path = rollout(tmp_path / "codex", [message("assistant", text)])
+        history = CodexHistory(CodexRollouts(), secrets=secrets)
+        await HistoryRecovery(store, history).recover(path, (_BINDING, 1))
+    else:
+        event = {"method": "item/completed", "params": {"threadId": SESSION, "turnId": "t",
+                 "item": {"id": "one", "type": "agentMessage", "text": text}}}
+        async with store.recording(_BINDING, 1) as writer:
+            await writer.append(CodexHistoryConverter(secrets).convert(SESSION, event))
+
+    expected = f"{'*' * len(turn)} {safe} {'*' * len(host)}"
+    (line, refs), = store.export_jsonl(1, with_attachments=True)
+    assert json.loads(line)["content"]["text"] == expected
+    assert not refs
+    register.assert_not_awaited()
+    page = await worker.read_history(HistoryQuery(attempt_id=1, read_only=True))
+    assert page.items[0].content.text == expected
 
 
 @pytest.mark.parametrize("recover", [False, True])
