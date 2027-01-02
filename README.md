@@ -87,6 +87,8 @@ uv run agentflow flow show 42
 uv run agentflow flow history 42
 ```
 
+`flows` 默认按 ID 降序显示最新 50 条，可用 `--limit` 指定 1 到 200 条。还有数据时，标准错误会打印下一页命令。读取完整列表的脚本需保留筛选条件，用本页最后一个 ID 作为 `--before-id` [继续读取](docs/feature-walkthroughs/first-delivery.md#按页查看-flow)。
+
 ## 参与开发
 
 在仓库根目录安装开发依赖并运行检查。完整测试需要 Git、jj 和独立的测试 PostgreSQL。未设置 `AGENTFLOW_TEST_DATABASE_URL` 时，依赖数据库的用例会跳过。

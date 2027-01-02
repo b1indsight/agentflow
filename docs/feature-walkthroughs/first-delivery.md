@@ -6,6 +6,19 @@
 
 从测试仓库导出一份关闭日期列的 CSV，留作对照。记录原有列名、顺序和一条跨日记录。后面两次导出使用同一批数据。
 
+## 按页查看 Flow
+
+假设未归档的 Flow 是 105、103、101，104 已归档。第一条命令显示 105 和 103，标准错误提示第二条命令。第二条只显示 101，不再提示续读。
+
+```sh
+uv run agentflow flows --active --limit 2
+uv run agentflow flows --active --limit 2 --before-id 103
+```
+
+去掉 `--active` 后，第一页会包含 104，续读时应传 `--before-id 104`。列表只显示当前 Attempt 的 PR 和修订次数。重新开工后若当前轮没有 PR，显示 `-`，即使旧轮次已经创建过 PR。[分页与重新开工测试](../../tests/test_flow_listing.py)
+
+脚本可逐页读取标准输出，取末行方括号内的 ID 作为下一页的排他上界，直到返回行数小于页大小或收到空页。每页按查询时的状态筛选，新建的更大 ID 留到刷新首页时查看。
+
 ## 用账本核对首次交付
 
 在首次派发前和 PR 交付后分别[采集快照](system-snapshots.md)。按差异中的 Flow 区间运行 [trace 和 replay](../operations/runbook.md#从积压定位到一次派发)。查看 `delivery_applied` 的轮次和 Job。启用采样时，对应的已提交状态变更 Span 应挂在该 Job 的 `result.apply` 下。[回执丢失测试](../../tests/test_remote_e2e.py)还验证了补传不会产生第二次交付。

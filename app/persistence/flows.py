@@ -10,6 +10,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from psycopg.rows import kwargs_row
+from pydantic import BaseModel
 
 from app.contracts.protocol.execution import Succeeded, WorkspaceInitResult
 from app.contracts.receipts import decode_result_inbox
@@ -44,6 +45,7 @@ from app.persistence.attempt_archives import AttemptArchiveStore
 from app.persistence.database import JOB_COLUMNS, Database, Repository, required
 from app.persistence.results import RESOURCE_JOB_SQL, UNCONFIRMED_EFFECT_SQL
 
+_VERIFY_BATCH_SIZE = 500
 _DELIVERY_FIELDS = ",".join(
     f"delivery_{name}" for name in FlowDelivery.model_fields if name not in ("flow_id", "attempt_id")
 )
@@ -51,6 +53,26 @@ _DELIVERY_COLUMNS = f"id,flow_id,{_DELIVERY_FIELDS}"
 _ATTEMPT_COLUMNS = ",".join(name for name in Attempt.model_fields if name != "delivery") + "," + _DELIVERY_FIELDS
 _SELECTED_DELIVERY_COLUMNS = ",".join(f"a.{name}" for name in _DELIVERY_COLUMNS.split(","))
 _EXECUTION_FIELDS = "flow_id,worker_id,workspace,generation,bound_at,released_at"
+
+
+class FlowListItem(BaseModel):
+    """Admin listing fields from one Flow and its selected Attempt."""
+
+    id: int
+    repo: str
+    issue_number: int | None
+    state: FlowState
+    history_only: bool
+    revision_cycles: int
+    pr_number: int | None
+
+
+@dataclass(frozen=True)
+class FlowListPage:
+    """Newest first. Pass next_before_id back with the same filter until it is None."""
+
+    items: list[FlowListItem]
+    next_before_id: int | None
 
 
 @dataclass(frozen=True)
@@ -533,9 +555,46 @@ class FlowStore(Repository):
             if getattr(replayed, column) != getattr(stored, column)
         }
 
-    def list_flows(self, *, active_only: bool = False) -> list[Flow]:
-        where = " WHERE state<>'archived'" if active_only else ""
-        return self._db.all(f"SELECT * FROM flows{where} ORDER BY id DESC", model=Flow)
+    def list_flows(
+        self, *, active_only: bool = False, limit: int = 50, before_id: int | None = None,
+    ) -> FlowListPage:
+        """Read one live page, excluding the previous page's last displayed ID."""
+        if not 1 <= limit <= 200:
+            raise ValueError("limit must be between 1 and 200")
+        if before_id is not None and not 0 < before_id < 2**63:
+            raise ValueError("before_id must be a positive bigint")
+
+        active = " AND f.state <> 'archived'" if active_only else ""
+        before = " AND f.id < %s" if before_id is not None else ""
+        params = (before_id, limit + 1) if before_id is not None else (limit + 1,)
+        # A missing selected Attempt must fail validation on revision_cycles, never
+        # silently drop a Flow or substitute another Attempt's delivery.
+        rows = self._db.all(
+            "SELECT f.id, f.repo, f.issue_number, f.state, f.history_only, a.revision_cycles,"
+            " CASE WHEN a.delivery_branch IS NOT NULL THEN a.delivery_pr_number END AS pr_number"
+            " FROM flows f LEFT JOIN attempts a ON a.id=f.current_attempt_id AND a.flow_id=f.id"
+            f" WHERE TRUE{active}{before} ORDER BY f.id DESC LIMIT %s",
+            params, model=FlowListItem,
+        )
+        if len(rows) > limit:
+            rows.pop()
+            return FlowListPage(rows, rows[-1].id)
+        return FlowListPage(rows, None)
+
+    def iter_flow_ids(self) -> Iterator[int]:
+        """Enumerate IDs in ascending batches up to the initial maximum for full verification."""
+        bounds = required(self._db.one("SELECT min(id) AS first, max(id) AS last FROM flows"))
+        first, last = bounds["first"], bounds["last"]
+        while first is not None and first <= last:
+            rows = self._db.all(
+                "SELECT id FROM flows WHERE id BETWEEN %s AND %s ORDER BY id LIMIT %s",
+                (first, last, _VERIFY_BATCH_SIZE),
+            )
+            if not rows:
+                break
+            for row in rows:
+                yield row["id"]
+            first = rows[-1]["id"] + 1
 
     def is_issue_owner(self, flow: Flow) -> bool:
         """Only the selected Flow may change the Issue's status labels."""

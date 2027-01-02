@@ -162,6 +162,23 @@ def test_bad_attempt_fails_at_first_affected_version(store, issue_flow, activity
 
 
 @pytest.mark.ledger_unverified
+def test_verify_all_reaches_drift_in_last_batch(store, monkeypatch):
+    # A display page must never cap the ledger audit. Leave an ID gap between batches.
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database.database_url)
+    monkeypatch.setattr("app.persistence.flows._VERIFY_BATCH_SIZE", 2)
+    for issue in (1, 2):
+        store.flows.create_flow("owner/repo", issue, 42)
+    sql_exec(store, "SELECT nextval(pg_get_serial_sequence('flows', 'id'))")
+    last = store.flows.create_flow("owner/repo", 3, 42)
+    runner = CliRunner()
+    result = runner.invoke(cli.app, ["flow", "verify"])
+    assert result.exit_code == 0 and result.stdout.strip() == "3 flow(s) match their ledger"
+    sql_exec(store, "UPDATE flows SET title='drift' WHERE id=%s", (last.id,))
+    result = runner.invoke(cli.app, ["flow", "verify"])
+    assert result.exit_code == 1 and f"flow {last.id} title:" in result.stderr
+
+
+@pytest.mark.ledger_unverified
 def test_replay_reports_drift_and_digest_failure_without_content(store, activity, diagnose):
     flow = store.flows.create_flow("owner/repo", None, 1, task_content="private instruction")
     origin, = activity.versioned_flow_facts(flow.id)

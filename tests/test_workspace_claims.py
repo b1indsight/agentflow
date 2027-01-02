@@ -21,7 +21,14 @@ from app.persistence.console import ConsoleStore
 from app.persistence.database import required
 from app.persistence.store import Store
 from scripts.migrate_ask import migrate
-from tests.flow_fixtures import apply_flow_event, commit_result, enqueue_job, request_stop, sql_exec
+from tests.flow_fixtures import (
+    apply_flow_event,
+    commit_result,
+    enqueue_job,
+    request_stop,
+    sql_all,
+    sql_exec,
+)
 
 
 def identity(name: str) -> str:
@@ -663,7 +670,7 @@ def test_claim_eligibility_matches_the_domain_dispatch_rules(store: Store) -> No
         claimed.add(assigned.id)
 
     # Every storable stage was really built, including the archived and concluded ones.
-    assert {flow.state for flow in store.flows.list_flows()} == set(models.FlowState)
+    assert {row["state"] for row in sql_all(store, "SELECT DISTINCT state FROM flows")} == set(models.FlowState)
     assert expected and claimed == expected
 
 

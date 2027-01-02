@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- **CLI 输出变更**：`agentflow flows` 默认列出最新 50 条，每页一次查询。读取全部历史的脚本需[按 ID 续读](docs/feature-walkthroughs/first-delivery.md#按页查看-flow)。`flow verify` 省略 ID 时仍校验全部 Flow。
+
 - 控制台设置页沿用详情页侧栏和固定顶栏。切换[设置分类](docs/feature-walkthroughs/README.md#切换设置分类并保留草稿)可保留未保存的输入，手机从左上角打开导航。
 
 - Worker 内置 [Artifact 使用说明和样式指南](docs/feature-walkthroughs/workspace-skills.md#不设置来源也有两份内置技能)。无需配置共享技能仓库，已有工作区也会在下次使用时补齐。
