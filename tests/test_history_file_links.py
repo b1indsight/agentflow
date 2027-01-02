@@ -1060,6 +1060,40 @@ async def test_read_only_page_charges_stored_pairing_key_once(worker, tmp_path, 
 
 
 @pytest.mark.parametrize("recover", [False, True])
+async def test_bare_amp_urls_mask_encoded_credentials_without_registration(
+    worker, tmp_path, monkeypatch, recover,
+):
+    # Copied URLs bypass attachment registration, so an encoded filename can evade plaintext redaction.
+    monkeypatch.setenv("AGENTFLOW_WORKER_TOKEN", "worker-only")
+    secrets = ("turn-only",)
+    prefix = "https://ampcode.com/user-content/attachments/" + "a" * 64 + "-"
+    turn = prefix + "turn%2Donly.png"
+    host = prefix + "worker%2donly.png"
+    safe = prefix + "team%20photo.png"
+    text = f"{turn} {safe} {host}"
+    store = worker.history_store
+    register = AsyncMock()
+    monkeypatch.setattr(HistoryStore, "register_files", register)
+    if recover:
+        path = rollout(tmp_path / "codex", [message("assistant", text)])
+        history = CodexHistory(CodexRollouts(), secrets=secrets)
+        await HistoryRecovery(store, history).recover(path, (_BINDING, 1))
+    else:
+        event = {"method": "item/completed", "params": {"threadId": SESSION, "turnId": "t",
+                 "item": {"id": "one", "type": "agentMessage", "text": text}}}
+        async with store.recording(_BINDING, 1) as writer:
+            await writer.append(CodexHistoryConverter(secrets).convert(SESSION, event))
+
+    expected = f"{'*' * len(turn)} {safe} {'*' * len(host)}"
+    (line, refs), = store.export_jsonl(1, with_attachments=True)
+    assert json.loads(line)["content"]["text"] == expected
+    assert not refs
+    register.assert_not_awaited()
+    page = await worker.read_history(HistoryQuery(attempt_id=1, read_only=True))
+    assert page.items[0].content.text == expected
+
+
+@pytest.mark.parametrize("recover", [False, True])
 async def test_encoded_filename_uses_turn_credentials_before_storage(worker, tmp_path, monkeypatch, recover):
     # Markdown hides the turn-only credential until the URL is decoded for local registration.
     secrets = ("turn-only",)
