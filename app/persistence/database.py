@@ -48,6 +48,8 @@ from app.persistence.schema import (
     SKILL_SYNC_INDEX,
     TASK_SCHEDULES,
     TRACE_SCHEMA,
+    WEBHOOK_COMPLETION,
+    WEBHOOK_INDEXES,
     WORKER_IDENTITIES,
 )
 from app.telemetry.tracing import TransactionSpans
@@ -231,6 +233,16 @@ def _pending_schema_updates(connection: Connection[Row], relations: dict[str, st
         raise ValueError(f"incomplete {sync_table}; inspect offline")
     require_worker_key(connection)
     updates = [ddl for column, ddl in COLUMN_ADDITIONS.items() if column not in columns]
+    if not connection.execute(
+        "SELECT 1 FROM pg_constraint WHERE conrelid='events'::regclass"
+        " AND conname='ck_event_completion' AND convalidated"
+    ).fetchone():
+        updates.append(WEBHOOK_COMPLETION)
+    if not {"ix_webhook_active", "ix_webhook_retention"} <= relations.keys():
+        updates.append(WEBHOOK_INDEXES)
+    for index in ("ix_webhook_pending", "ix_webhook_order"):
+        if index in relations:
+            updates.append(f"DROP INDEX IF EXISTS {index}")
     if upgrade_sync:
         updates.append(GITHUB_SYNC_UPGRADE)
     if "scheduling_edges" not in tables or ("scheduling_waits", "recheck_until") not in columns:

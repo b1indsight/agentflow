@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- Webhook 清理改为每轮结束后等待 60 秒。用完成时间区分未完成收件与历史数据，减少清理扫描和重试时的索引写入。首次升级请预留[校验和建索引的停写窗口](docs/operations/webhook-inbox.md#升级收件索引)。
+
 - 修复旧版工作区任务缺少租约时一直占位的问题。控制端重启后，未授权派发且未启动的任务可由[租约扫描重新排队](docs/feature-walkthroughs/recovery.md#分派后没有收到-started)。
 
 - **CLI 输出变更**：`agentflow flows` 默认列出最新 50 条，每页一次查询。读取全部历史的脚本需[按 ID 续读](docs/feature-walkthroughs/first-delivery.md#按页查看-flow)。`flow verify` 省略 ID 时仍校验全部 Flow。
