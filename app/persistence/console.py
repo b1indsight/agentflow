@@ -30,6 +30,7 @@ from app.domain.prerequisites import BaselineRequest, Prerequisites, cycle_depen
 from app.domain.scheduling.policy import evaluate
 from app.github.text import visible_text
 from app.persistence.assignments import AssignmentStore
+from app.persistence.cancellation import cancellation_status
 from app.persistence.console_page import Cursor, slice_page, source_statuses
 from app.persistence.console_schema import JOB_ERROR_CODE
 from app.persistence.database import Database, Repository, Row, required, stored_job_kind
@@ -409,7 +410,9 @@ class ConsoleStore(Repository):
             " AND j.attempt=w.dispatch_attempt AND j.attempt_id=%s", (flow_id, summary.current_attempt_id),
         )
         summary.scheduling_blocked = bool(alert)
+        settlement = cancellation_status(self._db, flow_id, summary.current_attempt_id) if summary.archive_reason else None
         return FlowDetail(
+            cancellation=settlement.progress if settlement else None,
             **summary.model_dump(),
             scheduling_alert=SchedulingAlert(
                 since=alert["since"], slots=alert["evidence"],

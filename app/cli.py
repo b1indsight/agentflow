@@ -25,6 +25,7 @@ from app.snapshot_cli import app as snapshot_app
 from app.worker.cli import app as worker_app
 
 if TYPE_CHECKING:
+    from app.persistence.cancellation import CancellationStatus
     from app.persistence.diagnostics import FlowReplay
     from app.persistence.store import Store
 
@@ -315,11 +316,25 @@ def _remaining(value: datetime | None) -> str:
     return f"{max(0, int((value - datetime.now(UTC)).total_seconds()))}s"
 
 
+def _print_settlement(status: CancellationStatus) -> None:
+    """Display only scoped identifiers and typed diagnostic codes."""
+    p = status.progress
+    retry = (f"{p.retry_after_seconds}s" if p.retry_after_seconds else
+             "on_reconnect" if "worker_offline" in p.blockers or "cleanup_failed" in p.blockers else "-")
+    typer.echo(f"  attempt={p.attempt_id} outcome={p.outcome} stop={p.stop} workspace={p.workspace}"
+               f" blockers={','.join(p.blockers) or '-'}")
+    typer.echo(f"  requested={status.requested_at or '-'} worker={status.worker_id or '-'} job={status.job_id or '-'}"
+               f" slot={status.slot or '-'} generation={status.generation or '-'} bound={status.bound_at or '-'}"
+               f" request_id_hash={status.request or '-'} epoch={status.epoch or 'disconnected'}"
+               f" last_observation={status.last_reason or '-'} observed={p.observed_at or '-'} retry={retry}")
+
+
 @flow_app.command("show")
 def flow_show(flow_id: int) -> None:
     from app.controler.workflow.archive import archive_progress
+    from app.persistence.cancellation import cancellation_status
 
-    with _store() as store:
+    with _store() as source_store, source_store.read_snapshot() as store:
         f = store.flows.get_flow(flow_id)
         if not f:
             raise typer.Exit(1)
@@ -330,11 +345,14 @@ def flow_show(flow_id: int) -> None:
         )
         if f.history_only:
             typer.echo("  历史记录 · 只读")
-        if f.task_content is not None:
+        status = cancellation_status(store.database, f.id, f.required_attempt_id) if f.archive_reason else None
+        if status:
+            _print_settlement(status)
+        if f.task_content is not None and not status:
             typer.echo(f"  task:\n{f.task_content}")
         execution = store.flows.get_flow_execution(f.id)
         delivery = store.attempts.get_delivery(f.id)
-        if execution is not None:
+        if execution is not None and not status:
             typer.echo(
                 f"  execution: worker={execution.worker_id} repo={f.repo}"
                 f" workspace={execution.workspace} generation={execution.generation}"
@@ -350,11 +368,11 @@ def flow_show(flow_id: int) -> None:
                     "  closed: finalization or baseline reconciliation required;"
                     " reopening does not authorize work"
                 )
-        check = store.reconcile.get(f.id)
+        check = store.reconcile.get(f.id) if not status else None
         if check is not None:
             typer.echo(f"  reconcile: last={check.last_success_at or '-'} next={check.next_at}"
                        f" failures={check.failures} reason={check.last_error or '-'}")
-        for source in ("issue_comments", "pr_comments", "reviews", "threads", "ci"):
+        for source in (() if status else ("issue_comments", "pr_comments", "reviews", "threads", "ci")):
             observation = store.reconcile.feedback_get(f.id, source)
             if observation is not None:
                 typer.echo(f"  feedback {source}: cursor={observation.cursor or '-'}"
@@ -368,7 +386,7 @@ def flow_show(flow_id: int) -> None:
             )
         jobs = store.jobs.list_jobs(f.id)
         if not f.history_only and delivery is not None and delivery.state is DeliveryState.MERGED:
-            typer.echo(f"  archive: {archive_progress(f, jobs, flows=store.flows)}")
+            typer.echo(f"  archive: {archive_progress(f, jobs)}")
         for job in jobs:
             recovery = _remaining(job.recovery_deadline)
             result = "received" if job.result_received_at is not None else "-"
@@ -376,6 +394,8 @@ def flow_show(flow_id: int) -> None:
                 f"  job {job.id}: kind={job.kind} state={job.state} "
                 f"worker={job.assigned_worker_id or '-'} recovery={recovery} result={result}"
             )
+            if status:
+                continue  # The settlement view exposes typed blockers, never provider errors or paths.
             if job.last_error:
                 typer.echo(f"    error: {job.last_error}")
             if job.prepare_failures:
@@ -411,13 +431,33 @@ def _run_flow_action(flow_id: int, action: Callable[[Any, Any, Any], Any], *, ca
 
 
 @flow_app.command("cancel")
-def flow_cancel(flow_id: int) -> None:
-    def run(store: Any, service: Any, flow: Any) -> bool:
-        service.cancel(flow)
-        return bool(store.stops.has_pending(flow_id))
+def flow_cancel(flow_id: int, attempt: Annotated[int | None, typer.Option(min=1)] = None) -> None:
+    """Request cancellation. Supply --attempt when retrying across a possible reopen."""
+    from psycopg import Error as DatabaseError
+    from psycopg_pool import PoolTimeout
 
-    waiting = _run_flow_action(flow_id, run)
-    typer.echo(f"flow {flow_id}: cancellation requested; stop_pending={waiting}")
+    from app.controler.workflow.service import ControlService
+    from app.persistence.cancellation import cancellation_status
+
+    try:
+        with _store() as store:
+            flow = store.flows.get_flow(flow_id)
+            if flow is None:
+                raise typer.Exit(1)
+            result = ControlService(database=store.database).cancel(flow, expected_attempt_id=attempt)
+            status = cancellation_status(store.database, flow_id, result.attempt_id)
+    except (DatabaseError, PoolTimeout, ValidationError):
+        typer.echo("Unable to verify cancellation. Check database access and refresh Flow status.", err=True)
+        raise typer.Exit(1) from None
+    except ValueError:
+        typer.echo(f"Cancellation rejected. Refresh with flow show {flow_id}", err=True)
+        raise typer.Exit(1) from None
+    if result.disposition == "stale" or not status:
+        typer.echo(f"flow {flow_id} attempt={result.attempt_id} request=stale. Refresh with flow show {flow_id}", err=True)
+        raise typer.Exit(1)
+    p = status.progress
+    typer.echo(f"flow {flow_id} attempt={result.attempt_id} request={result.disposition}"
+               f" stop_pending={p.stop in ('pending', 'stopped', 'unknown')} workspace={p.workspace}")
 
 
 @flow_app.command("retry")

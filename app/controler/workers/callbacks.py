@@ -396,6 +396,9 @@ class ServerCallbacks:
     async def on_message(self, message: WorkerMessageUnion) -> None:
         if isinstance(message, Inventory):
             await self._handle_inventory_page(message)
+        elif isinstance(message, Heartbeat) and message.stop_progress is not None:
+            if self.is_stopping(message.job_id):
+                self.stops.observe(self.worker_id, self.epoch, message.job_id, message.assignment_token, message.stop_progress)
         elif isinstance(message, Heartbeat) and not self.is_stopping(message.job_id):
             renewed = self.assignments.heartbeat_assignment(
                 message.job_id, self.worker_id, message.assignment_token, self.epoch,

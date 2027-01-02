@@ -12,7 +12,6 @@ from app.domain.models import (
     JobKind,
 )
 from app.persistence.activity import ActivityStore
-from app.persistence.flows import FlowStore
 
 
 def merge_notice_plan(
@@ -83,19 +82,16 @@ def archive_effects(
 
 
 def archive_progress(
-    flow: Flow, jobs: list[Job], *, flows: FlowStore
+    flow: Flow, jobs: list[Job]
 ) -> str:
-    """Report resource settlement independently of the local merge notification."""
+    """Report the local notification independently of resource settlement."""
     notice = next((job for job in reversed(jobs)
                    if job.kind is JobKind.ARCHIVE and job.assigned_worker_id is None
                    and job.attempt_id == flow.current_attempt_id and job.result_received_at is not None), None)
     if flow.state is FlowState.ARCHIVED:
-        binding = flows.get_flow_execution(flow.id)
-        cleanup = ("execution binding released" if binding is None or binding.released_at is not None
-                   else "workspace cleanup pending on original worker")
         notification = ("no notification intent" if notice is None
                         else "GitHub notification complete" if notice.result_applied_at is not None
                         else "GitHub notification failed; use flow retry" if notice.last_error
                         else "GitHub notification pending")
-        return f"archived; {cleanup}; {notification}"
+        return f"archived; {notification}"
     return "GitHub notification pending" if notice is not None else "waiting for execution settlement"

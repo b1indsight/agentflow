@@ -269,7 +269,7 @@ def test_poison_delivery_does_not_block_following_event_and_can_retry(store, mon
     assert store.flows.get_active_flow("owner/repo", 9) == later
 
 
-def test_blocked_trigger_keeps_stop_order_without_stalling_other_issues(store):
+def test_blocked_trigger_keeps_comment_order_without_stalling_other_issues(store):
     inbox = store.webhooks
     receive(inbox, "trigger")
     inbox.fail(inbox.claim(), "GitHubError", permanent=True)
@@ -284,7 +284,7 @@ def test_blocked_trigger_keeps_stop_order_without_stalling_other_issues(store):
     assert inbox.retry("trigger")
     assert consumer(store).sweep() == 2
     assert inbox.event_seen("stop")
-    assert store.flows.get_active_flow("owner/repo", 7) is None
+    assert store.flows.get_active_flow("owner/repo", 7) is not None
 
 
 def test_blocked_unidentified_issue_does_not_hold_the_repository(store):
@@ -541,7 +541,7 @@ def test_all_business_routes_rollback_with_receipt(store, monkeypatch, event, ac
     assert store.webhooks.list()[0].state == "done"
     assert store.webhooks.event_seen("route")
     assert observed == ([(flow.id, "done")] if event == "pull_request" else [])
-    assert statuses == ([(FlowState.ARCHIVED, "done")] if event in {"issues", "pull_request"} else [])
+    assert statuses == ([(FlowState.ARCHIVED, "done")] if event == "pull_request" else [])
 
 
 async def test_cleanup_waits_a_minute_even_after_failure(store, monkeypatch):
@@ -586,7 +586,7 @@ async def test_consumer_shutdown_waits_for_db_transaction_without_blocking_loop(
         await task
 
 
-def test_retry_cannot_be_overtaken_by_cancellation(store, monkeypatch, current_issue_labels):
+def test_retry_cannot_be_overtaken_by_unlabel(store, monkeypatch, current_issue_labels):
     trigger = ControlService.create_flow
     receive(store.webhooks, 'trigger')
     def fail(*args, **kwargs):
@@ -597,7 +597,7 @@ def test_retry_cannot_be_overtaken_by_cancellation(store, monkeypatch, current_i
     cancelled['action'] = 'unlabeled'
     receive(store.webhooks, 'cancel', cancelled)
     current_issue_labels.clear()
-    # Cancellation must wait for the older accepted trigger, including its backoff.
+    # The label removal must wait for the older accepted trigger, including its backoff.
     assert consumer(store).sweep() == 0
     monkeypatch.setattr(ControlService, 'create_flow', trigger)
     sql_exec(store, "UPDATE events SET next_at=%s WHERE state='pending'", (store.database.now(),))

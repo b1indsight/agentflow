@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, PlainSerializer, model_valida
 
 from app.domain.models import PushCapability
 
-ProtocolVersion = Literal[77]
+ProtocolVersion = Literal[78]
 PROTOCOL_VERSION: ProtocolVersion = get_args(ProtocolVersion)[0]
 
 
@@ -59,6 +59,17 @@ class StopArguments(ClaimIdentity):
 
     request_id: str = Field(min_length=1)
     flow_id: int | None = None
+
+
+type StopReasonCode = Literal["stopping", "ownership_unknown", "waiting_exit", "cleanup_failed"]
+
+
+class StopProgress(ProtocolModel):
+    """Advisory observation only. Never a stop receipt or lease renewal."""
+
+    request_id: str = Field(strict=True, min_length=1, max_length=128)
+    reason: StopReasonCode
+    retry_after_seconds: int | None = Field(default=None, strict=True, ge=1, le=30)
 
 
 class ToolCall(ProtocolModel):

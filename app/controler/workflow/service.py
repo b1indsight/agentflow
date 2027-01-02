@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 from functools import partial
 from typing import Literal
 from uuid import uuid4
@@ -92,6 +93,16 @@ class FlowReadOnly(Exception):
         super().__init__("flow_read_only")
 
 
+type Disposition = Literal["accepted", "already_requested", "merged", "already_finished", "stale"]
+
+
+@dataclass(frozen=True)
+class CancelResult:
+    flow_id: int
+    attempt_id: int
+    disposition: Disposition
+
+
 class ControlService:
     def __init__(
         self,
@@ -126,14 +137,22 @@ class ControlService:
             task_content=task_content, images=images, coding_agent=coding_agent, coding_model=coding_model,
         )
 
-    def cancel(self, flow: Flow) -> None:
-        """Request abandonment, retaining execution ownership until finalization settles."""
-        self.finish(
-            flow,
-            reason=ArchiveReason.ABANDONED,
-            summary="Explicitly abandoned",
-            expected_attempt_id=flow.required_attempt_id,
-        )
+    def cancel(self, flow: Flow, *, expected_attempt_id: int | None = None) -> CancelResult:
+        """Bind a local command to its selected Attempt, including on retries."""
+        attempt = flow.required_attempt_id if expected_attempt_id is None else expected_attempt_id
+        if attempt != flow.current_attempt_id:
+            return CancelResult(flow.id, attempt, "stale")
+        _, disposition = self._finish(flow, reason=ArchiveReason.ABANDONED, summary="Explicitly abandoned",
+                                      expected_attempt_id=attempt, descendant_scope=None)
+        return CancelResult(flow.id, attempt, disposition)
+
+    @staticmethod
+    def _prior_result(tx: Database, attempt_id: int) -> Disposition:
+        attempt = AttemptStore(tx).get_attempt(attempt_id)
+        delivery = attempt.delivery if attempt else None
+        if delivery is not None and delivery.state is DeliveryState.MERGED:
+            return "merged"
+        return "already_requested" if FlowStore(tx).cancellation_requested(attempt_id) else "already_finished"
 
     @staticmethod
     def _finish_target(flow: Flow | None, expected_attempt_id: int) -> Flow | None:
@@ -148,6 +167,15 @@ class ControlService:
         descendant_scope: str | None = None,
     ) -> list[Flow] | None:
         """Commit all conclusions together and return changed rows for a confirmed tree."""
+        changed, _ = self._finish(flow, reason=reason, summary=summary, expected_attempt_id=expected_attempt_id,
+                                  descendant_scope=descendant_scope)
+        return changed if descendant_scope is not None else None
+
+    def _finish(
+        self, flow: Flow, *, reason: ArchiveReason, summary: str, expected_attempt_id: int,
+        descendant_scope: str | None,
+    ) -> tuple[list[Flow], Disposition]:
+        """Decide the command result under the same locks as the lifecycle transition."""
         changed: list[Flow] = []
         with self.database.transaction() as tx:
             if reason is ArchiveReason.ABANDONED:
@@ -155,18 +183,18 @@ class ControlService:
                 if root is None:
                     if descendant_scope is not None:
                         raise ValueError("Already archived")
-                    return None
+                    return [], self._prior_result(tx, expected_attempt_id)
                 scope = lock_cancellation_scope(tx, root, descendant_scope)
                 root = self._finish_target(scope.root, expected_attempt_id)
                 if root is None:
-                    return None
+                    return [], self._prior_result(tx, expected_attempt_id)
                 targets, deliveries, waiters = scope.targets, scope.deliveries, scope.waiters
             else:
                 if descendant_scope is not None:
                     raise ValueError("Only abandonment can include descendants")
                 root = self._finish_target(tx.lock_workflow(flow.id), expected_attempt_id)
                 if root is None:
-                    return None
+                    return [], self._prior_result(tx, expected_attempt_id)
                 targets = {root.id: root}
                 deliveries = AttemptStore(tx).selected_deliveries([root.id])
                 waiters = {}
@@ -176,7 +204,7 @@ class ControlService:
                 result = self._finish_locked(tx, target, deliveries.get(key), reason, cause)
                 if result is None:
                     if descendant_scope is None and key == root.id:
-                        return None
+                        return [], self._prior_result(tx, expected_attempt_id)
                     raise ValueError("Target already settling")
                 changed.append(result)
         for item in changed:
@@ -186,7 +214,8 @@ class ControlService:
             else:
                 self.notify_flow_state(item)
         logger.info("flow {} finalization requested", flow.id)
-        return changed if descendant_scope is not None else None
+        root_delivery = deliveries.get(root.id)
+        return changed, "merged" if root_delivery and root_delivery.state is DeliveryState.MERGED else "accepted"
 
     @staticmethod
     def _finish_locked(tx: Database, flow: Flow, delivery: FlowDelivery | None,
@@ -204,6 +233,8 @@ class ControlService:
             validate_conclusion(tx, flow, delivery, summary)
         if flow.archive_reason is not None:
             return None
+        if reason is ArchiveReason.ABANDONED:
+            FlowStore(tx).mark_cancellation(flow)
         return finalize_flow(tx, flow, reason, summary=summary.strip() or None)
 
     @staticmethod

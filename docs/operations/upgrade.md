@@ -1,5 +1,11 @@
 # 当前版本部署与重启
 
+## 从 v77 迁移至 v78
+
+[协议 v78](../../app/contracts/protocol/common.py)增加停止心跳诊断。暂停新派发，同时更新控制端、管理 CLI 和 Worker，保留原身份、工作区和 journal，确认同版本重连后恢复派发。控制端启动时为 v3 数据库添加可空的主动取消时间、绑定轮次、未接单标记和停止观测字段。旧回执仍按原身份验证，历史证据不足时显示未知。
+
+移除触发标签和评论 `/flow stop` 不再发起取消，升级后才消费的旧投递同样适用。已有停止意图继续结算。请将依赖这两种入口的操作改为[控制台或管理 CLI](cancel-drain.md)，不要将外部评论直接转发给管理命令。
+
 ## 从 v76 迁移至 v77
 
 [协议 v77](../../app/contracts/protocol/common.py) 为单文件应用增加登记标记和读取时的 Attempt 校验。暂停派发，等在途任务结清后同时升级控制端和所有 Worker，确认全部重连后恢复派发。保留原 Worker 根目录和身份，备份时包含 `files/artifacts/`。无需修改数据库表结构，旧文件保持原有权限。回退前先恢复升级前的备份，避免旧版本将应用引用当成普通文件引用。
@@ -76,7 +82,7 @@ agentflow worker-import
 
 ## 协议与数据库版本
 
-当前 serve 与 worker 使用[协议 v77](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
+当前 serve 与 worker 使用[协议 v78](../../app/contracts/protocol/common.py)。旧版部署按上文步骤升级，确认服务账号有 DDL 权限。
 
 早期有损 fork 预览版也曾使用 v54，但消息格式不同。使用过预览版的部署请先让已受理的 fork 完成，再同时替换两端。
 

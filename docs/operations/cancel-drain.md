@@ -1,9 +1,26 @@
 # 取消、drain 与停机
 
-取消是持久的停止请求，不能撤销已经推送的 commit、已创建的 PR 或评论。
-`agentflow flow cancel <flow_id>`（也包括移除触发标签）将 Flow 标记 CANCELLED、退休 queued
-工作；已分配或状态未知的任务留下 stop intent 和 binding。输出 `stop_pending=True` 表示尚未
-确认停止。离线、lease 到期、serve 重启都不能解除这一占用。
+## 请求取消与查看进度
+
+移除触发标签、在 Issue 或 PR 里写 `/flow stop` 均不能停止工作，包括启动白名单用户的评论。控制台所有者可在 Flow 详情确认放弃，持有管理数据库权限的操作者也可使用以下命令。取消不能撤回已经推送的提交、PR 或评论。
+
+```sh
+agentflow flow cancel 41
+agentflow flow show 41
+# 仅当首次返回 attempt=82 时，按原轮次重试
+agentflow flow cancel 41 --attempt 82
+```
+
+`accepted` 表示刚受理，`already_requested` 表示此前已受理。合并优先时显示 `merged`，已有其他结论时显示 `already_finished`。轮次不符时拒绝，不要去掉 `--attempt` 自动重试。首次命令不带轮次时选择读取到的当前轮。
+
+| 观测 | 如何处理 |
+| --- | --- |
+| `pending`，`worker_offline` | 等原 Worker 带原日志重连。离线、租约到期和服务重启都不能释放槽位 |
+| `ownership_unknown`、`waiting_exit`、`cleanup_failed` | 分别核实进程归属、等待退出或检查执行器清理失败。核对 Job、槽位别名、generation、绑定时间、请求与 epoch 指纹。断线后最近观测仅供排查 |
+| `stopped`，`pending_result` 或 `remote_effect` | 执行已停止，等待结果应用或远端写入核验。不要重复执行写入 |
+| `reclaiming`、`released` | 前者仍在回收，后者表示控制端已交还槽位并推进代次。只看到归档或 `stop_pending=False` 不能证明已释放 |
+| `unassigned`、`unknown` | 前者没有分配位置，后者缺少可信证据，需要核实原记录 |
+
 发出 Assignment 前另存 dispatch authorization；Started ACK 丢失后不再将任务重排为
 “从未发送”，对应未知执行保留绑定并等待原 worker/journal。
 
@@ -11,7 +28,7 @@
 
 协议 v36 中，Worker 在启动前持久记录接单。对于未接单的分配，收到 stop 时直接返回 `not_received`，不写停止回执文件，也不清理工作区。重复 stop 或正常重启后再次收到 stop，只要仍未接单，就返回相同结果。
 
-控制端核对工作区、分配身份、启动及结果记录。接受 `not_received` 后，不再为该分配派发 stop；工作区仍受现有释放条件约束。不要删除 journal 或用不完整的快照替换运行中的 Worker 存储。
+控制端核对工作区、分配身份、启动及结果记录。接受 `not_received` 后，详情显示「Worker 已确认未接单」，不再为该分配派发 stop；工作区仍受现有释放条件约束。不要删除 journal 或用不完整的快照替换运行中的 Worker 存储。
 
 同一鉴权 WebSocket 使用 wire25 的 `worker.stop` 调用及 `[停止结果 R, server.accept_stop 调用 B]`。
 请求绑定 flow、worker、job、assignment token、binding 创建时间、当前 epoch 和独立 request ID；
@@ -41,15 +58,7 @@ Worker 将无权向其发送信号的进程组视为不归自己管理。若重�
 只有未 dispatch 的准备任务可重排；普通已 dispatch 任务记录明确失败，不自动重新运行。
 CLOSED/MERGED 的缺失 journal 仍保留原绑定，等待人工核验交付事实。
 
-执行退出后先持久保存停止证据，再清理原 workspace 的未提交修改和未跟踪文件，保留目录与
-ignored 缓存并归还空闲池；copy 和 worktree 都在原路径复用。清理成功后才发送停止凭据，
-不增加消息字段、数据库阶段或目录删除。失败保留原 journal 和控制面绑定，重连可重试；
-未知归属、锁文件和无法清理的 VCS 操作仍阻塞供人工核验，不强行接管或删除元数据。
-停止 ACK 保留 journal 的原位置证明，先持久发布 pool 结清凭据，再上报库存。清理和 ACK
-结清后推进 generation，控制端收到精确库存凭据后才允许复用，旧停止凭据不得清理新任务。
-若合并与停止清理同时发生，原 Flow 的预留原子交接到同一位置的下一代以完成 ARCHIVE，
-期间不把目录交给其他 Flow。取消不撤销远端 commit/PR。入口与权限优化由
-[#108](https://github.com/b1indsight/agentflow/issues/108) 跟踪。
+执行退出后持久保存停止证据。控制端核对回执、结果与远端事实后才能交还原位置。目录可保留到下一次初始化，详见[工作区复用](../feature-walkthroughs/recovery.md#合并后如何回收工作区)。执行器清理失败时保留原绑定和日志，重连重试，不能直接删除元数据。
 
 worker 等待当前 coroutine 退出；Codex 和 VCS 的现有取消路径会 SIGKILL 已拥有的进程组并
 等待直接子进程退出，不增加 10 秒 TERM 等待窗口。Amp 先 SIGTERM CLI、有界等待后升级
@@ -62,10 +71,7 @@ worker 等待当前 coroutine 退出；Codex 和 VCS 的现有取消路径会 SI
 blocked。恢复原 journal 不等于证明旧进程结束。不要删除 journal、改 nonce 或直接写 confirmed。
 先隔离原运行环境、检查原进程及远端操作事实，再制定人工恢复步骤；此版没有 force-release。
 
-控制面还会等结果和已 dispatch 的外部 effects 收敛。取消后只核对已发送写操作，不重发；
-结果未知就保留占用。effect 标记 skipped 时，只要已发送且没有 receipt，仍阻止
-释放。取消期间确认 PR 已合并时，保留原 binding，符合条件的原 Flow 转回 ACTIVE 只做 archive；
-不会重新运行编码。如果另一条 Flow 已占用同一 Issue，保留现场并人工处理冲突。
+取消期间仍要核对已派发的远端写入。除现有可跳过的展示标签外，已发送且缺少回执的写入即使标为 skipped 也会阻止释放。核实 PR 合并后保留合并成功结论，控制端生成独立的归档通知，原 Worker 和工作区仍受停止与结果结算约束。通知重试不重跑编码。
 
 ## Drain
 

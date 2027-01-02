@@ -66,7 +66,7 @@ Control 默认每五分钟复查评审中 PR 的当前提交。安装时可额�
 
 `AGENTFLOW_TRIGGER_LABEL`、`AGENTFLOW_IN_REVIEW_LABEL`、`AGENTFLOW_DONE_LABEL` 默认分别是 `flow`、`flow:in-review`、`flow:done`；三个名字不能为空，也不能忽略大小写后重名。[后台扫描器](../../app/controler/github_sync/labels.py)约每 300 秒枚举有效安装及非归档仓库，完整读取标签后补缺，不改已有颜色、描述，也不代人给 Issue 加标签。确认齐全后每 24 小时复查，重启后重新确认。限流会延后扫描；`/readyz` 正常不保证标签已建好。[标签核对测试](../../tests/test_github_client.py)
 
-白名单用户的 `labeled` 事件可启动任务。移除触发标签会取消该 Issue 上活动的 Flow。系统回写评审、完成状态时只增删对应标签，保留用户的其他标签。[事件映射与授权](../../app/controler/github_sync/triggers.py) · [标签操作](../../app/github/models/issues.py)
+白名单用户的 `labeled` 事件可启动任务。移除标签或在 Issue、PR 评论中写 `/flow stop` 均不能取消任务。需要停止时，请通过[控制台或管理 CLI](../operations/cancel-drain.md)操作。系统回写评审、完成状态时只增删对应标签，保留用户的其他标签。[事件映射与授权](../../app/controler/github_sync/triggers.py) · [标签操作](../../app/github/models/issues.py)
 
 同一轮仓库扫描还会分页检查带触发标签的开放 Issue。即使标签定义已缓存，仍约每 300 秒检查一次，限流时退避。对于从未关联过 Flow 的 Issue，系统从最新一页向前查找当前标签的最后一次操作。只有 Issue 仍开放、仍带该标签、最后一次操作是白名单中真人用户加标签时，才按原有配额补建。该 Issue 有未完成收件时，扫描会等到后续轮次再检查。无授权证据、已归档或已取消的任务不会因此重启。启用时也会检查历史 Issue。详见[补建和告警](../operations/runbook.md#alerts)。
 

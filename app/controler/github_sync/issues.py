@@ -43,11 +43,11 @@ class IssueService:
     @staticmethod
     def eligible(event: GitHubEvent, settings: ServerSettings, bot_login: str) -> bool:
         fact = event.fact
-        if (not isinstance(fact, IssueChange) or event.action not in {"labeled", "unlabeled"}
+        if (not isinstance(fact, IssueChange) or event.action != "labeled"
                 or not fact.label or label_key(fact.label) != label_key(settings.trigger_label)
                 or event.sender.automated(bot_login)):
             return False
-        if event.action == "labeled" and not _authorized(event.sender, settings, bot_login):
+        if not _authorized(event.sender, settings, bot_login):
             logger.warning("trigger by non-allowlisted user {} ignored", event.sender.login)
             return False
         return True

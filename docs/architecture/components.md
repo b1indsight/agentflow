@@ -28,6 +28,12 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 编码 Agent 由 Attempt 持有。创建或重新开工时明确选择的 Agent 随 Attempt 保存；未指定时，控制端在首次领取编码作业的事务里固定该 Worker 的控制台默认值或启动默认值。控制端按这个值选编码模型与推理强度，Worker 根据自己的授权列表选择适配器。任一 Flow 的选择均不修改 Worker 的进程默认值；Agent Worker 承接推理任务（含合并了可选 Skill 选择的启动命名推理）时同样跟随该 Flow 当前 Attempt 的 `coding_agent` 及对应后端的工具模型，仅在缺少 Flow/Attempt 归属或该 Worker 未授权该后端时回退到 Worker 排名第一的后端。
 
+### 取消与回收进度
+
+[GitHub 事件处理](../../app/controler/github_sync/triggers.py)保留启动与讨论同步。主动取消由管理 CLI 或控制台提交，[工作流](../../app/controler/workflow/service.py)在锁内校验 Attempt，并将主动放弃与 PR 关闭分开记录。合并和结果对账仍由交付生命周期处理。
+
+[Worker 心跳](../../app/worker/transport/state.py)携带停止诊断。[停止存储](../../app/persistence/stops.py)核对当前连接、分配和工作区代次，保存最近观测并通知详情刷新。诊断没有续租、确认或释放权限。[进度查询](../../app/persistence/cancellation.py)读取当前轮的业务结论、停止意图、结果、远端写入与绑定，分别供 CLI 和控制台展示。控制台只接收公开进度。只有[绑定释放事务](../../app/persistence/flows.py)能推进槽位代次。
+
 ### 运维命令读取 Flow
 
 [`agentflow flows`](../../app/cli.py#L149) 调用 [FlowStore.list_flows](../../app/persistence/flows.py#L558)。持久层按 ID 降序和可选的未归档条件查询，从选中的 Attempt 取得修订次数和 PR 号，跳过正文。多读的一行只用于判断能否续读。`FlowListPage` 返回本页摘要和末条展示记录的 ID，末页游标为空。CLI 负责[打印结果和下一页命令](../feature-walkthroughs/first-delivery.md#按页查看-flow)。

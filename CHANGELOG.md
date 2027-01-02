@@ -10,6 +10,8 @@
 
 ## Unreleased
 
+- 主动取消 Flow 改由管理 CLI 或控制台发起。移除标签与 GitHub 评论不再触发取消。详情和 `flow show` 分别展示停止、对账与槽位释放进度。按[协议 v78 升级说明](docs/operations/upgrade.md#从-v77-迁移至-v78)同步更新两端。
+
 - Webhook 清理改为每轮结束后等待 60 秒。用完成时间区分未完成收件与历史数据，减少清理扫描和重试时的索引写入。首次升级请预留[校验和建索引的停写窗口](docs/operations/webhook-inbox.md#升级收件索引)。
 
 - [设置页](docs/feature-walkthroughs/README.md#切换设置分类并保留草稿)左上角可搜索分类、设置项和已加载的 Worker。选中结果后自动跳到对应位置，保留未保存的修改。

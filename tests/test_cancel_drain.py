@@ -2,6 +2,7 @@ from datetime import timedelta
 
 import pytest
 
+from app.contracts.protocol.common import StopProgress
 from app.contracts.protocol.execution import ExecutionStopped, Failed
 from app.contracts.result_models import EffectState, PullRequestEffect, ResultPlan
 from app.controler.workflow.creation import FlowService
@@ -9,6 +10,8 @@ from app.controler.workflow.effects import ResultEffects
 from app.controler.workflow.job_scheduling import JobSchedulingService
 from app.domain.models import ArchiveReason, DeliveryState, FlowState, JobKind, JobState
 from app.github import PullRequest
+from app.persistence.cancellation import cancellation_status
+from app.persistence.console import ConsoleStore
 from app.plugins import get_plugin_manager
 from app.plugins.hookspecs import hookimpl
 from tests.flow_fixtures import bind_open_pr, commit_result, enqueue_job, sql_exec
@@ -48,6 +51,78 @@ def test_cancel_retains_slot_and_fence_past_recovery_timeout(store, service):
     assert store.jobs.get_job(job.id).assignment_token == "token"
 
 
+def test_cli_cancel_database_denial_does_not_leak_connection_details(store, monkeypatch):
+    from psycopg.errors import InsufficientPrivilege
+    from typer.testing import CliRunner
+
+    from app import cli
+    from app.persistence.flows import FlowStore
+
+    flow, _ = running(store)
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database.database_url)
+    def denied(*args):
+        raise InsufficientPrivilege("connection details secret123 /private/local")
+
+    monkeypatch.setattr(FlowStore, "mark_cancellation", denied)
+    result = CliRunner().invoke(cli.app, ["flow", "cancel", str(flow.id)])
+    assert result.exit_code == 1 and "Check database access" in result.output
+    assert "secret123" not in result.output and "/private/local" not in result.output
+    assert store.flows.get_flow(flow.id).archive_reason is None and not store.stops.has_pending(flow.id)
+
+
+def test_cli_retry_is_bound_to_attempt_and_hides_diagnostic_secrets(store, monkeypatch):
+    # A retry sent after a reopen must not abandon the selected replacement.
+    from typer.testing import CliRunner
+
+    from app import cli
+
+    monkeypatch.setenv("AGENTFLOW_DATABASE_URL", store.database.database_url)
+    flow, job = running(store)
+    runner = CliRunner()
+    args = ["flow", "cancel", str(flow.id)]
+    stale = runner.invoke(cli.app, [*args, "--attempt", str(flow.required_attempt_id + 1)])
+    assert stale.exit_code == 1 and "stale" in stale.output
+    assert not store.stops.has_pending(flow.id)
+    accepted = runner.invoke(cli.app, args)
+    assert accepted.exit_code == 0 and "request=accepted stop_pending=True workspace=held" in accepted.output
+    duplicate = runner.invoke(cli.app, [*args, "--attempt", str(flow.required_attempt_id)])
+    assert "request=already_requested" in duplicate.output
+    sql_exec(store, "UPDATE jobs SET last_error='/private/local/path secret123' WHERE id=%s", (job.id,))
+    stop, = store.stops.pending_for_worker("w")
+    shown = runner.invoke(cli.app, ["flow", "show", str(flow.id)])
+    assert shown.exit_code == 0 and "stop=pending workspace=held" in shown.output
+    for value in ("/private/local", "secret123", stop.workspace, stop.request_id, job.assignment_token):
+        assert value not in shown.output
+
+
+def test_progress_requires_current_fence_and_cannot_release(store, service):
+    # A delayed diagnostic from a replaced connection must not overwrite a newer observation.
+    flow, job = running(store)
+    assert service.cancel(flow).disposition == "accepted"
+    assert service.cancel(flow).disposition == "already_requested"
+    stop, = store.stops.pending_for_worker("w")
+    evidence = StopProgress(request_id=stop.request_id, reason="ownership_unknown", retry_after_seconds=2)
+    store.stops.observe("w", "epoch", job.id, "token", evidence)
+    failure = evidence.model_copy(update={"reason": "cleanup_failed"})
+    store.stops.observe("w", "old", job.id, "token", failure)
+    store.stops.observe("w", "epoch", job.id, "wrong", failure)
+    store.stops.observe("w", "epoch", job.id, "token", failure.model_copy(update={"request_id": "wrong"}))
+    progress = ConsoleStore(store.database).detail(flow.id).cancellation
+    assert progress.blockers == ["ownership_unknown"] and progress.retry_after_seconds == 2
+    assert progress.workspace == "held" and progress.stop == "pending"
+    assert stop.request_id not in progress.model_dump_json()
+    store.stops.observe("w", "epoch", job.id, "token", failure)
+    assert cancellation_status(store.database, flow.id, flow.required_attempt_id).progress.blockers == ["cleanup_failed"]
+    store.workers.worker_disconnected("w", connection_epoch="epoch")
+    disconnected = ConsoleStore(store.database).detail(flow.id).cancellation
+    assert disconnected.blockers == ["worker_offline"] and disconnected.last_cleanup_failed
+    assert disconnected.observed_at and disconnected.retry_after_seconds is None
+    register_worker(store, "w", repo=flow.repo, epoch="next")
+    assert not ConsoleStore(store.database).detail(flow.id).cancellation.blockers
+    assert store.stops.has_pending(flow.id)
+    assert store.flows.get_flow_execution(flow.id).released_at is None
+
+
 def test_confirmation_requires_current_epoch_and_exact_request(store, service):
     flow, job = running(store)
     service.cancel(flow)
@@ -64,6 +139,8 @@ def test_confirmation_requires_current_epoch_and_exact_request(store, service):
     assert stops.confirm("w", receipt, "epoch")
     assert stops.confirm("w", receipt, "epoch")
     assert store.flows.get_flow_execution(flow.id).released_at is not None
+    progress = ConsoleStore(store.database).detail(flow.id).cancellation
+    assert progress.stop == "confirmed" and progress.workspace == "released"
 
 
 def test_cancel_during_followup_preparation_stops_last_dispatched_job(store, service):
@@ -106,6 +183,8 @@ def test_never_dispatched_cancel_needs_no_stop(store, service):
     enqueue_job(store, flow.id, JobKind.INITIAL)
     service.cancel(flow)
     assert store.stops.pending_for_worker("w") == []
+    progress = ConsoleStore(store.database).detail(flow.id).cancellation
+    assert progress.stop == "not_required" and progress.workspace == "unassigned"
 
 
 @pytest.mark.parametrize("reconnect", [False, True])
@@ -120,6 +199,9 @@ async def test_merge_during_cancel_retains_binding_until_original_stop_settles(s
     assert (archived.state, archived.archive_reason) == (FlowState.ARCHIVED, ArchiveReason.SUCCEEDED)
     assert store.stops.pending_for_worker("w") == [stop]
     assert store.flows.get_flow_execution(flow.id) == binding
+    assert service.cancel(flow).disposition == "merged"
+    progress = ConsoleStore(store.database).detail(flow.id).cancellation
+    assert progress.outcome == "merged" and progress.workspace == "held"
     # The merge corrects an already archived attempt, without scheduling work.
     assert store.jobs.list_jobs(flow.id)[-1].id == job.id
     successor = store.flows.create_flow(flow.repo, 2, 1)
@@ -158,6 +240,8 @@ def test_unresolved_dispatched_effect_blocks_stop_except_skipped_status_labels(s
         assert not store.stops.confirm("w", receipt, "epoch")
         assert store.flows.get_flow_execution(flow.id).released_at is None
         assert [s.state for s in store.stops.pending_for_worker("w")] == ["stopped"]
+        progress = ConsoleStore(store.database).detail(flow.id).cancellation
+        assert progress.stop == "stopped" and "remote_effect" in progress.blockers
         assert all(w.current_job_id is None for w in store.workers.list_workspaces("w"))
         sql_exec(store, "UPDATE result_effects SET receipt='{}' WHERE job_id=%s", (job.id,))
     assert store.stops.confirm("w", receipt, "epoch")
@@ -227,6 +311,19 @@ def test_cancel_during_preparation_releases_slot_without_nonexistent_journal(sto
     assert JobSchedulingService(store.database).assign_job("w", "replacement", "epoch").id == next_job.id
     assert not store.assignments.clear_preparation(job.id, "w", "preparing", "epoch")
     assert any(w.current_job_id == next_job.id for w in store.workers.list_workspaces("w"))
+
+
+def test_cancel_new_unassigned_attempt_does_not_reuse_older_release(store, service):
+    # The binding table has a single row per Flow and retains the previous release after resume.
+    flow, _ = running(store)
+    service.cancel(flow)
+    stop, = store.stops.pending_for_worker("w")
+    assert confirm_stop(store, "w", stop, "epoch")
+    resumed = service.resume(flow, expected_attempt_id=flow.required_attempt_id)
+    assert service.cancel(resumed, expected_attempt_id=flow.required_attempt_id).disposition == "stale"
+    assert service.cancel(resumed).disposition == "accepted"
+    status = cancellation_status(store.database, flow.id, resumed.required_attempt_id)
+    assert status.progress.workspace == "unassigned" and status.request is None
 
 
 def test_confirmed_stop_can_be_reacknowledged_after_flow_rebind(store, service):

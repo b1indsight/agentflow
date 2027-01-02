@@ -256,7 +256,22 @@ class SourceStatus(ConsoleModel):
     limitations: list[str] = Field(default_factory=list)
 
 
+class CancellationProgress(ConsoleModel):
+    """Public settlement evidence for a single Attempt, without execution identities."""
+
+    attempt_id: int
+    outcome: Literal["cancelled", "merged", "closed", "finished"]
+    stop: Literal["not_required", "not_received", "pending", "stopped", "confirmed", "unknown"]
+    workspace: Literal["unassigned", "held", "reclaiming", "released", "unknown"]
+    blockers: list[Literal["worker_offline", "ownership_unknown", "waiting_exit", "cleanup_failed",
+                           "pending_result", "remote_effect", "execution_unsettled", "binding_unknown"]]
+    observed_at: datetime | None
+    retry_after_seconds: int | None
+    last_cleanup_failed: bool
+
+
 class FlowDetail(FlowSummary):
+    cancellation: CancellationProgress | None = None
     scheduling_alert: SchedulingAlert | None = None
     current_attempt_coding_agent: CodingBackend | None = None
     reason: str

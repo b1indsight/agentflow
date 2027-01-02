@@ -442,6 +442,14 @@ COLUMN_ADDITIONS = {
         "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS max_unarchived_flows"
         " INTEGER NOT NULL DEFAULT 20 CHECK (max_unarchived_flows > 0)"
     ),
+    ("execution_stops", "not_received"): "ALTER TABLE execution_stops ADD COLUMN IF NOT EXISTS not_received BOOLEAN",
+    ("execution_stops", "progress"): "ALTER TABLE execution_stops ADD COLUMN IF NOT EXISTS progress JSONB",
+    ("execution_stops", "progress_epoch"): "ALTER TABLE execution_stops ADD COLUMN IF NOT EXISTS progress_epoch TEXT",
+    ("execution_stops", "observed_at"): "ALTER TABLE execution_stops ADD COLUMN IF NOT EXISTS observed_at TIMESTAMPTZ",
+    ("attempts", "cancellation_requested_at"):
+        "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS cancellation_requested_at TIMESTAMPTZ",
+    ("flow_executions", "attempt_id"):
+        "ALTER TABLE flow_executions ADD COLUMN IF NOT EXISTS attempt_id BIGINT",
     ("attempts", "awaiting_input"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS awaiting_input BOOLEAN NOT NULL DEFAULT FALSE",
     ("flows", "base_branch"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT 'main'",
     ("flow_executions", "repo_identity"): "ALTER TABLE flow_executions ADD COLUMN IF NOT EXISTS repo_identity TEXT",
@@ -665,13 +673,13 @@ SCHEMAS = (
     FILE_GRANTS,
     MERGE_SCHEMA,
     WORKER_IDENTITIES,
+    STOP_SCHEMA,
     *COLUMN_ADDITIONS.values(),
     PROVISION_INDEX,
     SKILL_SYNC_INDEX,
     TRACE_SCHEMA,
     SCHEDULING_SCHEMA,
     JOB_FLOW_KIND_INDEX,
-    STOP_SCHEMA,
     DISPATCH_NOTIFY,
     RESULT_SCHEMA,
     REVIEW_SCHEMA,

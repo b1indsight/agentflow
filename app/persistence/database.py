@@ -28,6 +28,7 @@ from app.persistence.console_schema import (
     CONSOLE_REFRESH,
     CONSOLE_WORKER_CHANGED,
     OBSOLETE_ACTIVITY_INDEXES,
+    SETTLEMENT_NOTIFY,
 )
 from app.persistence.schema import (
     BASE_BRANCH_UPGRADE,
@@ -154,8 +155,10 @@ _SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ),
     (
         ("SELECT 1 WHERE strpos(pg_get_functiondef('console_worker_changed()'::regprocedure),"
-         " 'e.released_at IS NULL') = 0"),
-        (CONSOLE_ENQUEUE, CONSOLE_WORKER_CHANGED),
+         " 'e.released_at IS NULL') = 0 OR (SELECT count(*) FROM pg_trigger WHERE tgenabled IN ('O','A') AND"
+         " ((tgrelid='execution_stops'::regclass AND tgname='console_stop_changed')"
+         " OR (tgrelid='flow_executions'::regclass AND tgname='console_binding_released'))) <> 2"),
+        (CONSOLE_ENQUEUE, CONSOLE_WORKER_CHANGED, SETTLEMENT_NOTIFY),
     ),
     (
         ("SELECT 1 FROM pg_trigger WHERE tgenabled IN ('O','A') AND"
