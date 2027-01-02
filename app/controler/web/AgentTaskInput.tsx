@@ -39,8 +39,10 @@ export function AgentTaskInput({
   busy,
   hidden,
   children,
+  formatNotes,
 }: {
-  ref: Ref<AgentTaskDraft>;
+  ref?: Ref<AgentTaskDraft>;
+  formatNotes?: (extra: string) => string;
   children?: ReactNode;
   onSubmit: (
     instruction: string,
@@ -72,7 +74,17 @@ export function AgentTaskInput({
       edit(next);
     },
   }));
-  const { label, placeholder } = composerCopy[mode];
+  const { label, placeholder } = formatNotes
+    ? {
+        label: "批注补充说明",
+        placeholder: "补充说明，例如只回答问题，暂不修改代码…",
+      }
+    : composerCopy[mode];
+  const text = formatNotes
+    ? formatNotes(instruction.trim())
+    : instruction.trim();
+  const over = text.length - draftLimit;
+  const canSend = over <= 0 && (!!text || files.length > 0);
   const disabled = busy || status === "pending" || mode !== "active";
   const icon = {
     idle: Send,
@@ -82,17 +94,16 @@ export function AgentTaskInput({
   };
   const Icon = icon[status];
   const feedback = {
-    idle: "发送",
+    idle: formatNotes ? "提交批注" : "发送",
     pending: "正在发送…",
     sent: "消息已记录",
-    error: "重试发送",
+    error: formatNotes ? "重试提交" : "重试发送",
   }[status];
   const request = useRef<{ instruction: string; id: string } | null>(null);
   const writing = useRef(false);
   const mounted = useMountedRef();
   const send = async () => {
-    const text = instruction.trim();
-    if (writing.current || disabled || (!text && !files.length)) return;
+    if (writing.current || disabled || !canSend) return;
     writing.current = true;
     setStatus("pending");
     setError("");
@@ -120,7 +131,7 @@ export function AgentTaskInput({
     <form
       hidden={hidden}
       className="flow-input composer-panel"
-      aria-label="与 Agent 交流"
+      aria-label={formatNotes ? "提交文件批注" : "与 Agent 交流"}
       onSubmit={(event) => {
         event.preventDefault();
         void send();
@@ -155,7 +166,7 @@ export function AgentTaskInput({
           aria-label={feedback}
           title={error ? `${feedback} · ${error}` : feedback}
           data-state={status}
-          disabled={disabled || (!instruction.trim() && !files.length)}
+          disabled={disabled || !canSend}
         >
           <Icon
             aria-hidden="true"
@@ -165,6 +176,11 @@ export function AgentTaskInput({
           />
         </button>
       </FlowTaskInput>
+      {over > 0 && (
+        <span role="alert" className="composer-error">
+          打包后超过 {draftLimit} 字符上限，请缩短 {over} 个字符后再提交。
+        </span>
+      )}
       <span className={error ? "composer-error" : "sr-only"} role="status">
         {status === "idle" ? "" : error || feedback}
       </span>

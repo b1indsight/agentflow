@@ -1,4 +1,12 @@
-import { lazy, Suspense, useMemo, useRef, useState } from "react";
+import { FileAnnotations, type AnnotationControls } from "./FileAnnotations";
+import {
+  useLayoutEffect,
+  lazy,
+  Suspense,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createPortal } from "react-dom";
 import { CodeXml, Download, Eye, RefreshCw } from "lucide-react";
 import { MermaidPreview } from "./MermaidPreview";
@@ -44,9 +52,13 @@ function failureMessage(error: Error) {
 
 /** Reveal source in bounded steps; virtualize groups of physical lines so a wrapped line keeps one gutter. */
 function FileSource({
+  draftLine,
+  jump,
   text,
   filename,
 }: {
+  draftLine?: number;
+  jump?: AnnotationControls["jump"];
   text: string;
   filename: string | null;
 }) {
@@ -70,10 +82,25 @@ function FileSource({
     [text, end],
     "0px 0px 160px",
   );
+  // Restore only the portion already revealed when the user made the note.
+  const pinnedLine = draftLine ?? jump?.start.line;
+  const pinIndex = pinnedLine
+    ? Math.floor((pinnedLine - 1) / CODE_LINES)
+    : undefined;
+  useLayoutEffect(() => {
+    if (jump?.sourceEnd)
+      setEnd((end) => Math.max(end, Math.min(text.length, jump.sourceEnd!)));
+  }, [jump, text]);
   const next = starts.findIndex((start) => start > 0 && start >= end);
   return (
-    <div className="numbered-code" tabIndex={0} aria-label="文件源码">
+    <div
+      className="numbered-code"
+      data-source-end={end}
+      tabIndex={0}
+      aria-label="文件源码"
+    >
       <WindowList
+        pinIndex={pinIndex}
         count={next < 0 ? starts.length : next}
         itemKey={(i) => starts[i]}
         label="文件源码行组"
@@ -219,17 +246,25 @@ function TextPreview({
 
 /** Keep the read with its open tab, including when its preview moves into the primary panel. */
 export default function FileViewer({
+  annotations,
   linkId,
   filename,
   onOpen,
   target,
 }: {
+  annotations?: AnnotationControls;
   linkId: string;
   filename: string | null;
   onOpen: (file: WorkerFile) => void;
   target: "inline" | HTMLElement | null;
 }) {
   const [rendered, setRendered] = useState(false);
+  const editor = useRef<HTMLDivElement>(null);
+  const [draftLine, setDraftLine] = useState<number>();
+  const jump = annotations?.jump;
+  useLayoutEffect(() => {
+    if (jump) setRendered(jump.start.line === undefined);
+  }, [jump]);
   const toggleLabel = rendered ? "查看源码" : "预览";
   const ToggleIcon = rendered ? CodeXml : Eye;
   const [attempt, setAttempt] = useState(0);
@@ -284,6 +319,19 @@ export default function FileViewer({
           )}
         </div>
         <div className="file-actions">
+          {annotations &&
+            state.kind === "ready" &&
+            state.preview.kind === "text" &&
+            (!rendered || format === "markdown") && (
+              <FileAnnotations
+                key={String(rendered)}
+                editor={editor}
+                file={{ id: linkId, name: filename }}
+                pinLine={setDraftLine}
+                controls={annotations}
+                markdown={rendered}
+              />
+            )}
           {format && (
             <Button
               variant="ghost"
@@ -321,37 +369,44 @@ export default function FileViewer({
           )}
         </div>
       </div>
-      <div className="file-editor">
-        {state.kind === "loading" && <p role="status">正在读取文件…</p>}
-        {state.kind === "error" && (
-          <p role="alert">{failureMessage(state.error)}</p>
-        )}
-        {authError && <a href="/console/">重新登录 / 刷新页面</a>}
-        {state.kind === "ready" &&
-          (state.preview.kind === "text" ? (
-            format && rendered ? (
-              <TextPreview
-                onOpen={onOpen}
-                format={format}
-                text={state.preview.text}
+      <div className="note-surface">
+        <div className="file-editor" ref={editor}>
+          {state.kind === "loading" && <p role="status">正在读取文件…</p>}
+          {state.kind === "error" && (
+            <p role="alert">{failureMessage(state.error)}</p>
+          )}
+          {authError && <a href="/console/">重新登录 / 刷新页面</a>}
+          {state.kind === "ready" &&
+            (state.preview.kind === "text" ? (
+              format && rendered ? (
+                <TextPreview
+                  onOpen={onOpen}
+                  format={format}
+                  text={state.preview.text}
+                />
+              ) : (
+                <>
+                  {state.size === 0 && <p>空文件</p>}
+                  <FileSource
+                    draftLine={draftLine}
+                    jump={jump}
+                    text={state.preview.text}
+                    filename={filename}
+                  />
+                </>
+              )
+            ) : state.preview.kind === "audio" ? (
+              <audio controls src={state.preview.url} aria-label="音频预览" />
+            ) : state.preview.kind === "image" ? (
+              <img
+                className="file-image"
+                src={state.preview.url}
+                alt="文件图片预览"
               />
             ) : (
-              <>
-                {state.size === 0 && <p>空文件</p>}
-                <FileSource text={state.preview.text} filename={filename} />
-              </>
-            )
-          ) : state.preview.kind === "audio" ? (
-            <audio controls src={state.preview.url} aria-label="音频预览" />
-          ) : state.preview.kind === "image" ? (
-            <img
-              className="file-image"
-              src={state.preview.url}
-              alt="文件图片预览"
-            />
-          ) : (
-            <p>此二进制格式不支持预览，请下载原文件。</p>
-          ))}
+              <p>此二进制格式不支持预览，请下载原文件。</p>
+            ))}
+        </div>
       </div>
     </section>
   );

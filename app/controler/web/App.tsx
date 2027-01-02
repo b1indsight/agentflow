@@ -62,6 +62,8 @@ import { CreateFlow } from "./CreateFlow";
 import { AttemptAgentSelect } from "./AttemptAgentSelect";
 import { agentLabels, type CodingAgent } from "./types";
 import { AgentUsage, UsageSnapshotContext, emptyUsage } from "./AgentUsage";
+import { NotesPanel } from "./NotesPanel";
+import type { FileNote } from "./FileAnnotations";
 import { AgentTaskInput, type AgentTaskDraft } from "./AgentTaskInput";
 import { TaskProgress } from "./TaskProgress";
 import { PaneLayout, minPaneWidth } from "./PaneDivider";
@@ -181,6 +183,7 @@ const sidebarGroups = [
 const flowTabs = [
   { value: "overview", label: "概览" },
   { value: "conversation", label: "会话" },
+  { value: "notes", label: "批注" },
   { value: "jobs", label: "执行记录" },
 ] as const;
 type Tab = (typeof flowTabs)[number]["value"] | `file-${string}`;
@@ -937,6 +940,23 @@ function DetailPanel({
     }
     onChanged(value);
   };
+  const sendTask = async (
+    instruction: string,
+    requestId: string,
+    files: File[] = [],
+  ) => {
+    if (writing.current) throw new Error("正在提交其他操作，请稍候。");
+    writing.current = true;
+    setPending("agent-task");
+    try {
+      const value = await appendAgentTask(id, instruction, requestId, files);
+      acceptDetail(value);
+      if (mounted.current) setAcceptedInputs((count) => count + 1);
+    } finally {
+      writing.current = false;
+      if (mounted.current) setPending(null);
+    }
+  };
   const submit = async (
     ...[action, scope]: ["archive", string?] | ["resume" | "retry"]
   ) => {
@@ -981,6 +1001,16 @@ function DetailPanel({
   };
 
   const [panes, setPanes] = useState<FilePane[]>([{ files: [], active: null }]);
+  const [notes, setNotes] = useState<FileNote[]>([]);
+  const [focusNote, setFocusNote] = useState<FileNote>();
+  const [jump, setJump] = useState<FileNote>();
+  const hasNotes = notes.length > 0 && !flow?.history_only;
+  const canAnnotate =
+    freshFlow &&
+    !freshFlow.history_only &&
+    freshFlow.lifecycle !== "archived" &&
+    freshFlow.lifecycle !== "finalizing" &&
+    !freshFlow.archive_reason;
   const visiblePanes = flow?.history_only
     ? [{ files: [], active: null }]
     : panes;
@@ -1098,8 +1128,8 @@ function DetailPanel({
     // Open documents are local to this Flow visit; stale history entries return to the conversation.
     // Check each render: rapid Back can revisit the same tab prop before hashchange settles.
     if (
-      tab.startsWith("file-") &&
-      !activeFile &&
+      ((tab.startsWith("file-") && !activeFile) ||
+        (tab === "notes" && !hasNotes)) &&
       location.hash.endsWith(`/${tab}`)
     )
       location.replace(`#flow/${id}/conversation`);
@@ -1413,11 +1443,14 @@ function DetailPanel({
                   aria-label={column ? `文件栏 ${column}` : "Flow 详情"}
                 >
                   {!column &&
-                    flowTabs.map(({ value, label }) => (
-                      <TabsTrigger value={value} data-tab={value} key={value}>
-                        {label}
-                      </TabsTrigger>
-                    ))}
+                    flowTabs
+                      .filter((t) => t.value !== "notes" || hasNotes)
+                      .map(({ value, label }) => (
+                        <TabsTrigger value={value} data-tab={value} key={value}>
+                          {label}
+                          {value === "notes" && ` ${notes.length}`}
+                        </TabsTrigger>
+                      ))}
                   {pane.files.map((file) => (
                     <FileTab
                       key={file.id}
@@ -1456,7 +1489,25 @@ function DetailPanel({
         </header>
         <>
           <TabsContent className="primary-pane" value={selectedTab}>
-            <div className="detail-viewport">
+            {hasNotes && (
+              <NotesPanel
+                active={selectedTab === "notes"}
+                notes={notes}
+                focus={focusNote}
+                disabled={!canAnnotate || pending !== null}
+                update={(next) => {
+                  setNotes(next);
+                  if (!next.some((n) => n.id === jump?.id)) setJump(undefined);
+                  if (!next.length) openFlow(id);
+                }}
+                locate={(note) => {
+                  setJump({ ...note });
+                  openFile(note.file);
+                }}
+                submit={sendTask}
+              />
+            )}
+            <div className="detail-viewport" hidden={selectedTab === "notes"}>
               <div className="detail-body" data-scroll-root ref={detail}>
                 <section
                   className={activeFile ? "content file-content" : "content"}
@@ -1465,6 +1516,7 @@ function DetailPanel({
                   {!activeFile &&
                     (
                       {
+                        notes: null,
                         overview: freshFlow && (
                           <>
                             {!flow.history_only && (
@@ -1732,26 +1784,7 @@ function DetailPanel({
                       ? "finalizing"
                       : "active"
                 }
-                onSubmit={async (instruction, requestId, files) => {
-                  if (writing.current)
-                    throw new Error("正在提交其他操作，请稍候。");
-                  writing.current = true;
-                  setPending("agent-task");
-                  try {
-                    const value = await appendAgentTask(
-                      id,
-                      instruction,
-                      requestId,
-                      files,
-                    );
-                    acceptDetail(value);
-                    if (mounted.current)
-                      setAcceptedInputs((count) => count + 1);
-                  } finally {
-                    writing.current = false;
-                    if (mounted.current) setPending(null);
-                  }
-                }}
+                onSubmit={sendTask}
               >
                 <span className="composer-agent" title="本轮编码后端（只读）">
                   {freshFlow.current_attempt_coding_agent
@@ -1834,6 +1867,22 @@ function DetailPanel({
                       )}
                     >
                       <FileViewer
+                        annotations={
+                          canAnnotate
+                            ? {
+                                notes,
+                                disabled: pending !== null,
+                                jump:
+                                  jump?.file.id === file.id ? jump : undefined,
+                                add: (note) =>
+                                  setNotes((prev) => [...prev, note]),
+                                show: (note) => {
+                                  setFocusNote({ ...note });
+                                  location.hash = `flow/${id}/notes`;
+                                },
+                              }
+                            : undefined
+                        }
                         linkId={file.id}
                         onOpen={openFile}
                         filename={file.name}
