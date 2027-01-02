@@ -128,6 +128,17 @@ async def test_pending_receipt_takes_precedence(inventory, store, current_issue_
     assert store.database.scalar("SELECT count(*) FROM flows") == 1
 
 
+async def test_blocked_issue_only_defers_its_own_recovery(inventory, store):
+    receive(store.webhooks)
+    store.webhooks.fail(store.webhooks.claim(), "GitHubError", permanent=True)
+    inventory.pages = {None: ([7, 8], None)}
+    inventory.evidence[8, None] = issue(8, change())
+    await inventory.runtime.label_sync.sweep()
+    assert store.flows.get_active_flow("owner/repo", 7) is None
+    assert store.flows.get_active_flow("owner/repo", 8) is not None
+    assert store.webhooks.list()[0].state == "blocked"
+
+
 async def test_late_webhook_after_repair_does_not_start_another_job(inventory, store, current_issue_labels):
     await inventory.runtime.label_sync.sweep()
     flow = store.flows.get_active_flow("owner/repo", 7)

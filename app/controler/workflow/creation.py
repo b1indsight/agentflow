@@ -21,7 +21,7 @@ class FlowService:
         """Recheck history under the same reservation as webhook and operator creation."""
         with self.database.transaction() as tx:
             tx.serialize_issue(repo, number)
-            if FlowStore(tx).tracked_issues(repo, (number,)) or WebhookStore(tx).has_outstanding(repo):
+            if FlowStore(tx).tracked_issues(repo, (number,)) or WebhookStore(tx).has_outstanding(repo, number):
                 return None
             return FlowService(tx).create_flow(repo, number, installation_id)
 

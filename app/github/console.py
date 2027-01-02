@@ -556,7 +556,8 @@ async def read_source(
             kind = ""
             if source.endswith("description"):
                 response = await client.rest.issues.async_get(owner, name, number)
-                nodes = [response.parsed_data.model_dump(mode="json")]
+                # githubkit serializes absent fields such as pull_request as the string "<UNSET>".
+                nodes = [response.parsed_data.model_dump(mode="json", exclude_unset=True)]
                 if source == "issue.description":
                     node = nodes[0]
                     if node.get("number", number) != number or node.get("pull_request") is not None:

@@ -16,6 +16,7 @@ from tests import github as github_fakes
 from tests.github import (
     github_settings as settings,
 )
+from tests.webhook_fixtures import consumer, payload, receive
 
 
 def webhook_observations(event):
@@ -240,16 +241,46 @@ async def test_legacy_status_list_only_reads_the_pr_head(tmp_path, monkeypatch):
     assert [args for args, _ in listing.calls] == [("owner", "repo", head)]
 
 
-async def test_cross_referenced_timeline_events_without_ids_have_stable_distinct_keys(tmp_path, monkeypatch):
-    # GitHub's cross-reference event has no id/node_id, unlike other timeline events.
-    issue = comment(body="referencing PR") | {
+def issue_response(**changes):
+    return comment(body="referencing PR") | {
         "number": 17, "state": "closed", "title": "PR", "labels": [], "user": None,
         "milestone": None, "locked": False, "comments": 0, "closed_at": None,
         "repository_url": "https://api.github.com/repos/owner/repo",
         "labels_url": "https://api.github.com/repos/owner/repo/issues/17/labels",
         "comments_url": "https://api.github.com/repos/owner/repo/issues/17/comments",
         "events_url": "https://api.github.com/repos/owner/repo/issues/17/events",
+        **changes,
     }
+
+
+async def test_issue_labels_when_sdk_pull_request_field_is_unset(tmp_path, monkeypatch):
+    issue = issue_response(state="open", labels=[{"name": "flow"}])
+    repo = adapter(tmp_path, monkeypatch, lambda request: httpx.Response(200, json=issue))
+    page = await read_source(repo, 17, None, "issue.description")
+    assert page.issue_labels == ("flow",)
+
+
+def test_ordinary_issue_response_starts_flow_from_webhook(store, monkeypatch):
+    issue = issue_response(state="open", labels=[{"name": "flow"}])
+    github_fakes.patch_sdk(monkeypatch, lambda request: httpx.Response(200, json=issue))
+    receive(store.webhooks, "trigger", payload(17))
+    assert consumer(store).sweep() == 1
+    assert store.flows.get_active_flow("owner/repo", 17) is not None
+
+
+@pytest.mark.parametrize("changes", [
+    {"number": 18},
+    {"pull_request": dict.fromkeys(("url", "html_url", "diff_url", "patch_url"), "https://example.org/17")},
+])
+async def test_issue_labels_reject_wrong_identity(tmp_path, monkeypatch, changes):
+    repo = adapter(tmp_path, monkeypatch, lambda request: httpx.Response(200, json=issue_response(**changes)))
+    with pytest.raises(GitHubError, match="issue_identity"):
+        await read_source(repo, 17, None, "issue.description")
+
+
+async def test_cross_referenced_timeline_events_without_ids_have_stable_distinct_keys(tmp_path, monkeypatch):
+    # GitHub's cross-reference event has no id/node_id, unlike other timeline events.
+    issue = issue_response()
     events = [
         {"event": "cross-referenced", "actor": None, "source": {"type": "issue", "issue": issue},
          "created_at": f"2026-01-02T00:00:0{index}Z", "updated_at": "2026-01-02T00:00:02Z"}
