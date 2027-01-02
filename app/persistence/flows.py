@@ -445,6 +445,13 @@ class FlowStore(Repository):
             raise ValueError("Unknown Flow or read-only parent")
         return flow
 
+    def tracked_issues(self, repo: str, numbers: tuple[int, ...]) -> set[int]:
+        """Periodic repair must never restart a previously handled Issue, even after archive."""
+        return {row["issue_number"] for row in self._db.all(
+            "SELECT issue_number FROM flows WHERE repo=%s AND issue_number=ANY(%s)",
+            (repo, list(numbers)),
+        )}
+
     def get_active_flow(self, repo: str, issue_number: int | None) -> Flow | None:
         if issue_number is None:
             return None

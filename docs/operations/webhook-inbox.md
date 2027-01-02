@@ -27,7 +27,7 @@ status 仅显示身份、状态、次数、下次时间和错误类别，不输�
 retry 仅重置保留 payload 的 blocked 项，不复活 done、不抢占 processing。
 先排查并修复错误，再 retry；字段错误需要核对源事件，不能修改已接收正文掩盖身份冲突。
 
-Issue 标签触发遇到全局配额时，收件仍返回 202。消费端回滚创建，`inbox status` 显示 `state=blocked` 和 `error=FlowQuotaExceeded`。它不会自动补建，**同仓库后续事件也会等待**。运行 `agentflow flow quota` 核对用量。等待归档释放名额，或由管理员调整上限。确认原触发仍需执行后，运行 `agentflow inbox retry DELIVERY_ID`，再查状态和 Flow ID。重放时会重新检查额度。重复投递本身不会解除阻塞。见[拒绝与重放测试](../../tests/test_webhook_inbox.py)。
+Issue 标签触发遇到全局配额时，收件仍返回 202。消费端回滚创建，`inbox status` 显示 `state=blocked` 和 `error=FlowQuotaExceeded`。该 Issue 等待人工重放。其他 Issue 可以继续处理，创建 Flow 时仍受全局配额限制。运行 `agentflow flow quota` 核对用量。等待归档释放名额，或由管理员调整上限。确认原触发仍需执行后，运行 `agentflow inbox retry DELIVERY_ID`，再查状态和 Flow ID。重放时会重新检查额度。重复投递本身不会解除阻塞。见[拒绝与重放测试](../../tests/test_webhook_inbox.py)。
 
 如果 `state=blocked` 且 `error=FlowQuotaIsolationError`，请检查[控制端写入事务隔离级别](../feature-walkthroughs/first-delivery.md#确认全局剩余名额)。修正为 READ COMMITTED 并更新连接池后，再显式重放原投递。
 
@@ -39,11 +39,10 @@ done payload 默认 7 天后清空，相关 events 正文同时清空；inbox �
 pending/processing/blocked 不自动清理，清理每轮最多 500 项；既有 events 去重身份继续保留。
 这是固定首版策略，不等于所有 review/result 数据的统一保留策略。
 
-数据库提交成功但 HTTP 响应丢失可安全重投。从未到达系统的事件仍需在 GitHub 核查补投，
-不能依赖当前服务或 Cloudflare 恢复这类数据。生产可用不代表真实业务闭环已验收，见 M5 F3。
+数据库提交成功但 HTTP 响应丢失可安全重投。对从未收到的首次加标签事件，[定期扫描](../architecture/github-app.md)可凭 GitHub 时间线补建仍符合条件的开放 Issue。扫描只对仍有未完成收件的 Issue 暂缓补建，不会重放投递或解除收件阻塞。其他未送达事件仍需在 GitHub 核查补投。生产可用不代表真实业务闭环已验收，见 M5 F3。
 
-同一仓库按持久接收序号消费；退避、processing 或 blocked 的旧记录会挡住后续记录，
-防止取消先完成后又被旧 trigger 复活。其他仓库继续处理。仓库 blocked 应优先诊断，
-不能通过跳过/删除原始记录恢复吞吐；未知业务事实仍需人工核对。该保证不纠正上游乱序投递。
+同一仓库一次只处理一条投递。队首在退避或处理中时，后续投递仍会等待。进入 `blocked` 后，消费者保留原记录，暂缓同一 Issue 或 PR 编号的后续投递，按收件顺序处理其他编号。没有目标编号的阻塞记录不会拦住后续投递。
+
+例如，Issue 7 的加标签投递阻塞后，针对它的 `/flow stop` 仍会等待，Issue 8 可以正常创建 Flow。重放 Issue 7 时，消费者先完成已领取的投递，再按原顺序处理加标签和停止命令，避免旧触发在停止后创建任务。不要删除阻塞记录。该保证不纠正上游乱序投递。
 
 业务事务会根据事件类型生成一次类型化观测。控制台写入失败时，业务转换和收件确认也会回滚。排查 CI 延迟时请分别核对投递状态、交付 SHA 和远端当前提交。投递已完成只表示提示已处理，已有失败退避不会被提示覆盖。详见[评审链路](../architecture/review-loop.md)。

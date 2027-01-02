@@ -22,6 +22,7 @@ from app.controler.events.webhooks import WebhookConsumer
 from app.controler.github_sync.ci import CIService
 from app.controler.github_sync.dispatcher import GitHubSync
 from app.controler.github_sync.feedback import FeedbackService
+from app.controler.github_sync.issues import IssueRecovery
 from app.controler.github_sync.labels import LabelSynchronizer
 from app.controler.github_sync.projects import ProjectSync
 from app.controler.github_sync.pull_requests import PullRequestService
@@ -157,7 +158,9 @@ class ServerRuntime:
             concurrency=self.settings.reconcile_concurrency,
             database=database,
         )
-        self.label_sync = LabelSynchronizer(github, self.settings)
+        self.label_sync = LabelSynchronizer(
+            github, settings, recovery=IssueRecovery(settings, database, self.metrics),
+        )
         self.database = database
         self.workers = WorkerStore(database)
         self.assignments = AssignmentStore(database)

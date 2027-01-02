@@ -64,13 +64,33 @@ class WebhookStore(LeaseStore):
     attempts_column = "attempts"
     deadline = "next_at"
 
+    def has_outstanding(self, repo: str, number: int) -> bool:
+        """The scanner must not bypass an outstanding trigger or stop for this Issue."""
+        return self._db.exists(
+            "SELECT 1 FROM events WHERE state != 'done' AND payload #>> '{repository,full_name}'=%s "
+            "AND payload #>> '{issue,number}'=%s LIMIT 1",
+            (repo, str(number)),
+        )
+
     def claim(self) -> Webhook | None:
-        return self._claim(Webhook, sql.SQL(
-            "AND NOT EXISTS (SELECT 1 FROM events older WHERE older.state != 'done' "
-            "AND older.inbox_position < head.inbox_position AND "
-            "older.payload #>> '{repository,full_name}' = head.payload #>> '{repository,full_name}') "
-            "ORDER BY inbox_position"
-        ))
+        # Exclude both blocked receipts and their same-target followers before picking
+        # one head per repo. Keep a live claim ahead of a newly retried older receipt.
+        # GitHub shares numbers between Issues and PRs (including PR issue_comment).
+        return self._claim(Webhook, sql.SQL("""
+            AND head.inbox_position IN (
+                SELECT DISTINCT ON (e.payload #>> '{repository,full_name}') e.inbox_position
+                FROM events e
+                WHERE e.state IN ('pending', 'processing') AND NOT EXISTS (
+                    SELECT 1 FROM events b
+                    WHERE b.state='blocked' AND b.inbox_position < e.inbox_position
+                      AND b.payload #>> '{repository,full_name}' = e.payload #>> '{repository,full_name}'
+                      AND COALESCE(b.payload #>> '{issue,number}', b.payload #>> '{pull_request,number}')
+                        = COALESCE(e.payload #>> '{issue,number}', e.payload #>> '{pull_request,number}')
+                )
+                ORDER BY e.payload #>> '{repository,full_name}', (e.state='processing') DESC, e.inbox_position
+            )
+            ORDER BY inbox_position
+        """))
 
     def lock(self, item: Webhook) -> bool:
         return self._lock(item.delivery_id, item.claim_token) is not None

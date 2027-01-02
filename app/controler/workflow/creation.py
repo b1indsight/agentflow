@@ -10,11 +10,20 @@ from app.domain.models import CodingBackend, Flow, FlowPriority
 from app.persistence.activity import AgentInputStore
 from app.persistence.database import Database
 from app.persistence.flows import FlowStore
+from app.persistence.webhooks import WebhookStore
 
 
 class FlowService:
     def __init__(self, database: Database) -> None:
         self.database = database
+
+    def recover_missing_issue(self, repo: str, number: int, installation_id: int) -> Flow | None:
+        """Recheck history under the same reservation as webhook and operator creation."""
+        with self.database.transaction() as tx:
+            tx.serialize_issue(repo, number)
+            if FlowStore(tx).tracked_issues(repo, (number,)) or WebhookStore(tx).has_outstanding(repo, number):
+                return None
+            return FlowService(tx).create_flow(repo, number, installation_id)
 
     def create_flow(
         self, repo: str, issue_number: int | None, installation_id: int | None,

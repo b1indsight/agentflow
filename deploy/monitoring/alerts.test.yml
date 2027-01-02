@@ -2,6 +2,37 @@ rule_files:
 - alerts.yml
 evaluation_interval: 1m
 tests:
+- name: AgentFlowIssueRepair
+  interval: 1m
+  input_series:
+  - series: agentflow_issue_repair_last_timestamp_seconds{job="agentflow",instance="serve",outcome="recovered"}
+    values: _ 60+0x11
+  - series: agentflow_issue_repair_last_timestamp_seconds{job="agentflow",instance="serve",outcome="failed"}
+    values: _ 60+0x11
+  alert_rule_test:
+  - eval_time: 1m
+    alertname: AgentFlowIssueRepair
+    exp_alerts: []
+  - eval_time: 2m
+    alertname: AgentFlowIssueRepair
+    exp_alerts:
+    - exp_labels:
+        job: agentflow
+        instance: serve
+        outcome: recovered
+        severity: warning
+      exp_annotations:
+        runbook_url: https://github.com/b1indsight/agentflow/blob/main/docs/operations/runbook.md#alerts
+    - exp_labels:
+        job: agentflow
+        instance: serve
+        outcome: failed
+        severity: warning
+      exp_annotations:
+        runbook_url: https://github.com/b1indsight/agentflow/blob/main/docs/operations/runbook.md#alerts
+  - eval_time: 11m
+    alertname: AgentFlowIssueRepair
+    exp_alerts: []
 - name: AgentFlowUnavailable
   interval: 1m
   input_series:

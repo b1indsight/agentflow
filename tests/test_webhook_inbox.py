@@ -236,7 +236,7 @@ def test_poison_delivery_does_not_block_following_event_and_can_retry(store, mon
     trigger = ControlService.create_flow
 
     def unavailable(self, repo, number, installation, **kwargs):
-        if repo == "owner/repo":
+        if repo == "owner/repo" and number == 7:
             raise OperationalError("write unavailable")
         return trigger(self, repo, number, installation, **kwargs)
 
@@ -251,16 +251,60 @@ def test_poison_delivery_does_not_block_following_event_and_can_retry(store, mon
         consumer(store).sweep()
     rows = {row.delivery_id: row for row in store.webhooks.list()}
     assert rows["bad"].state == "blocked" and rows["bad"].attempts == 10
-    assert rows["later"].state == "pending"
+    assert rows["later"].state == "done"
     assert rows["good"].state == "done"
     assert store.flows.get_active_flow("owner/other", 8) is not None
-    assert store.flows.get_active_flow("owner/repo", 9) is None
+    later = store.flows.get_active_flow("owner/repo", 9)
+    assert later is not None
     monkeypatch.setattr(ControlService, "create_flow", trigger)
     assert store.webhooks.retry("bad")
     assert not store.webhooks.retry("good")
-    assert consumer(store).sweep() == 2
+    assert consumer(store).sweep() == 1
     assert store.flows.get_active_flow("owner/repo", 7) is not None
-    assert store.flows.get_active_flow("owner/repo", 9) is not None
+    assert store.flows.get_active_flow("owner/repo", 9) == later
+
+
+def test_blocked_trigger_keeps_stop_order_without_stalling_other_issues(store):
+    inbox = store.webhooks
+    receive(inbox, "trigger")
+    inbox.fail(inbox.claim(), "GitHubError", permanent=True)
+    stop = payload() | {"action": "created", "comment": {
+        "id": 77, "body": "/flow stop", "user": {"login": "alice"},
+    }}
+    inbox.receive("stop", "issue_comment", stop, "digest")
+    receive(inbox, "later", payload(8))
+    assert consumer(store).sweep() == 1
+    assert store.flows.get_active_flow("owner/repo", 8) is not None
+    assert not inbox.event_seen("stop")
+    assert inbox.retry("trigger")
+    assert consumer(store).sweep() == 2
+    assert inbox.event_seen("stop")
+    assert store.flows.get_active_flow("owner/repo", 7) is None
+
+
+def test_blocked_unidentified_issue_does_not_hold_the_repository(store):
+    broken = payload()
+    del broken["issue"]["number"]
+    receive(store.webhooks, "broken", broken)
+    receive(store.webhooks, "valid", payload(8))
+    assert consumer(store).sweep() == 1
+    assert {row.delivery_id: row.state for row in store.webhooks.list()} == {"broken": "blocked", "valid": "done"}
+
+
+def test_retry_does_not_preempt_inflight_delivery_or_reorder_pr_comments(store):
+    inbox = store.webhooks
+    repo = {"full_name": "owner/repo"}
+    inbox.receive("pr", "pull_request", {"repository": repo, "pull_request": {"number": 17}}, "pr")
+    inbox.fail(inbox.claim(), "ValueError", permanent=True)
+    inbox.receive("comment", "issue_comment", {"repository": repo, "issue": {"number": 17}}, "comment")
+    receive(inbox, "other", payload(8))
+    other = inbox.claim()
+    assert other.delivery_id == "other"
+    assert inbox.retry("pr") and inbox.claim() is None
+    assert inbox.complete(other)
+    pr = inbox.claim()
+    assert pr.delivery_id == "pr" and inbox.complete(pr)
+    assert inbox.claim().delivery_id == "comment"
 
 
 def test_failed_completion_rolls_back_business_and_notifications(store, service, monkeypatch):

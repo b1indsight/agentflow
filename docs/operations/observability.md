@@ -74,6 +74,7 @@ kubectl -n monitoring create configmap agentflow-dashboard \
 | 指标 | 类型 / 标签 | 口径 |
 | --- | --- | --- |
 | webhook_requests_total | counter / status | 本进程 HTTP 结果；含重复投递，202 不等于业务处理完成 |
+| issue_repair_last_timestamp_seconds | gauge / outcome | 本进程最近一次补建成功（recovered）或扫描、补建失败（failed）的 Unix 秒。首次发生后才出现 |
 | inbox | gauge / state | pending、processing、done、blocked 的持久记录数 |
 | jobs | gauge / kind,state | 全部保留 job 的排队、运行及终态记录数 |
 | workers | gauge / state | 数据库登记状态，online/busy 不等于当前已确认空闲 |

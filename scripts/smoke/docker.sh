@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # CI-only disposable stack; never point this at an existing deployment project.
 set -euo pipefail
+# Report the failing assertion without exposing commands or the worker token.
+trap 'printf "::error file=scripts/smoke/docker.sh,line=%s::Docker smoke check failed (exit %s)\n" "$LINENO" "$?" >&2' ERR
 : "${AGENTFLOW_SMOKE_SERVE_IMAGE:=agentflow-serve:test}"
 : "${AGENTFLOW_SMOKE_WORKER_IMAGE:=agentflow-worker:test}"
 command -v docker >/dev/null
@@ -50,6 +52,8 @@ done
 docker run --rm --env-file deploy/docker/worker.env.example --entrypoint sh "$AGENTFLOW_WORKER_IMAGE" -ec 'test -n "$CODEX_API_KEY"'
 docker run --rm --entrypoint codex "$AGENTFLOW_WORKER_IMAGE" --version
 docker run --rm --entrypoint jj "$AGENTFLOW_WORKER_IMAGE" --version
+docker run --rm --entrypoint sh "$AGENTFLOW_WORKER_IMAGE" -ec \
+  'test "$HOME" = /home/agentflow; mkdir -p "$HOME/.cache/amp"; test -w "$HOME/.cache/amp"'
 docker run --rm --entrypoint amp "$AGENTFLOW_WORKER_IMAGE" --version
 if docker run --rm --entrypoint amp "$AGENTFLOW_SERVE_IMAGE" --version >/dev/null 2>&1; then
   echo 'Serve image must not contain the Amp CLI' >&2

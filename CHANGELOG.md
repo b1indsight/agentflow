@@ -14,6 +14,10 @@
 
 - 控制台设置页沿用详情页侧栏和固定顶栏。切换[设置分类](docs/feature-walkthroughs/README.md#切换设置分类并保留草稿)可保留未保存的输入，手机从左上角打开导航。
 
+- 控制端在启动时及约每 5 分钟检查开放 Issue。对于从未创建过 Flow 的 Issue，若触发标签仍在且最近加标签的用户在白名单内，会自动补建，历史 Issue 也在检查范围内。[查看补建和告警](docs/operations/runbook.md#alerts)
+
+- 修复普通 Issue 因 GitHub SDK 的缺省字段被误判为 PR、无法创建 Flow 的问题。单条投递进入 `blocked` 后，同仓库其他 Issue 和 PR 可以继续处理。已阻塞的投递仍需[手动重试](docs/operations/webhook-inbox.md)。
+
 - Worker 内置 [Artifact 使用说明和样式指南](docs/feature-walkthroughs/workspace-skills.md#不设置来源也有两份内置技能)。无需配置共享技能仓库，已有工作区也会在下次使用时补齐。
 
 - 编码 Agent 可用 `register_artifact` 保存单文件 HTML 应用，在[会话正文中运行、查看源码或展开到文件栏](docs/feature-walkthroughs/conversation.md#在回复中运行单文件应用)。控制端和 Worker 需[配套升级至协议 v77](docs/operations/upgrade.md#从-v76-迁移至-v77)。

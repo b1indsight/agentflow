@@ -7,7 +7,7 @@ import time
 from collections.abc import Iterator
 
 from loguru import logger
-from prometheus_client import CollectorRegistry, Counter, generate_latest
+from prometheus_client import CollectorRegistry, Counter, Gauge, generate_latest
 from prometheus_client.core import GaugeMetricFamily, Metric
 from pydantic import BaseModel
 
@@ -49,6 +49,9 @@ class Metrics:
         self.errors = Counter('agentflow_metrics_snapshot_errors', 'Failed background snapshots', registry=self.registry)
         self.webhooks = Counter('agentflow_webhook_requests', 'Process HTTP requests, including redelivery',
                                 ['status'], registry=self.registry)
+        self.issue_repairs = Gauge('agentflow_issue_repair_last_timestamp_seconds',
+                                   'Last periodic Issue trigger recovery or failure',
+                                   ['outcome'], registry=self.registry)
         self.replays = Counter("agentflow_result_replay_observations", "Authenticated recovery of an already applied result", registry=self.registry)
         self.expired = Counter("agentflow_lease_expiry_transitions", "This process changed an expired assignment", ["outcome"], registry=self.registry)
         self.registry.register(self)

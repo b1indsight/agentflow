@@ -16,6 +16,13 @@ groups:
       severity: warning
     annotations:
       runbook_url: https://github.com/b1indsight/agentflow/blob/feat/m5-operations-recovery/docs/operations/runbook.md#alerts
+  - alert: AgentFlowIssueRepair
+    expr: time() - agentflow_issue_repair_last_timestamp_seconds{job="agentflow"} < 600
+    for: 1m
+    labels:
+      severity: warning
+    annotations:
+      runbook_url: https://github.com/b1indsight/agentflow/blob/main/docs/operations/runbook.md#alerts
   - alert: AgentFlowInboxOld
     expr: agentflow_oldest_age_seconds{job="agentflow",queue="inbox"} > 300
     for: 1m
