@@ -20,8 +20,13 @@ WORKFLOW_PUSH_GUIDANCE = (
 PUSH_RENEWED = "Your push credential was renewed. Continue the original task. " + WORKFLOW_PUSH_GUIDANCE
 
 
-_COMPLETION_GUIDANCE = (
+_FINISH_GUIDANCE = (
+    "Set finish.reason to needs_input when you need a user reply, waiting_flow when a Flow should trigger "
+    "the next turn, delivered when reporting a result with no reply needed, or null if unclear. "
+    "This describes intent only and does not notify or schedule anything. "
     "Set finish.wait_for only to direct child Flow IDs whose results you must await, otherwise null. "
+)
+_COMPLETION_GUIDANCE = _FINISH_GUIDANCE + (
     "To wait or answer without delivery, return finish with message and notify in final JSON, "
     "and input_request=null. notify=null inherits task defaults, [] sends nothing, "
     "and [source] with the actual identity replies to the sender. Otherwise set finish=null. "
@@ -119,7 +124,7 @@ def build_coding_prompt(task: CodingTask, *, resuming: bool = False) -> str:
                  "Ordinary push to the existing PR branch if needed; no change is acceptable.")
         prompt = add_backend_instructions(
             task.task_content, f"\n\n{rules} Target PR #{task.pr_number}, branch {task.branch}. "
-            "Set finish.wait_for only to direct child Flow IDs whose results you must await, otherwise null. "
+            f"{_FINISH_GUIDANCE}"
             "To pause return finish with message and notify (null inherits, [] suppresses) and input_request=null. "
             "Otherwise return finish=null. Return the requested JSON schema.",
         )

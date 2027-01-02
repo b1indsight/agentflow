@@ -137,6 +137,7 @@ _SCHEMA_PROBES: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("SELECT 1 WHERE strpos(pg_get_viewdef('console_facts'::regclass), 'a.awaiting_input') = 0"
          " OR strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('awaiting_input')) = 0"
          " OR strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('waiting')) > 0"
+         " OR strpos(pg_get_viewdef('console_facts'::regclass), 'finish_job_id') = 0"
          " OR strpos(pg_get_viewdef('console_facts'::regclass), 'effect_failed') = 0"
          " OR strpos(pg_get_viewdef('console_facts'::regclass), quote_literal('verification_error')) = 0"
          " OR strpos(pg_get_viewdef('console_facts'::regclass), 'prerequisite') > 0"

@@ -73,6 +73,7 @@ class Attempt(BaseModel):
     coding_model: str | None = None
     delivery: FlowDelivery | None = None
     awaiting_input: bool = False
+    finish_job_id: int | None = None
     last_revision_summary: str = ""
     revision_cycles: int = 0
     created_at: datetime = Field(default_factory=utcnow)

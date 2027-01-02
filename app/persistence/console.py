@@ -86,6 +86,8 @@ def _filters(q: str) -> tuple[str, list[object]]:
             if name == "repo" and _REPO.fullmatch(value):
                 clauses.append("lower(facts->>'repo')=%s")
                 values.append(value.lower())
+            elif name == "is" and value == "needs-input":
+                clauses.append("facts->>'finish_reason'='needs_input'")
             elif name == "is" and value in ("active", "archived"):
                 clauses.append(
                     "facts->>'lifecycle'<>'archived'"
@@ -149,6 +151,7 @@ def _summary(row: Row) -> FlowSummary:
         "pr_url": f"https://github.com/{repo}/pull/{pr}" if pr else None,
         "worker_historical": bool(facts["worker_historical"]),
         "state_version": row["state_version"],
+        "finish_preview": visible_text(facts["finish_preview"], kind="plain") if facts.get("finish_preview") else None,
     })
 
 
@@ -220,11 +223,15 @@ def _explanation(facts: Row) -> tuple[str, str]:
         return "PR 已合并，收尾尚未完成", "检查归档执行记录与原 Worker 绑定，排除阻碍后重试收尾"
     if facts["phase"] == "review":
         if facts["action"] == "awaiting_input":
-            return (
-                ("编码已暂停，未创建 PR", "有新内容时继续编码，也可以直接归档；不要求回复")
-                if facts["pr_number"] is None
-                else ("编码已暂停，等待补充输入", "有新内容时继续编码，也可以等待人工处理；不要求回复")
-            )
+            match facts.get("finish_reason"):
+                case "needs_input":
+                    return "需你回复", "请查看本轮问题，在会话中回复以继续"
+                case "waiting_flow":
+                    return "等待 Flow", "本轮预期由 Flow 的后续消息触发继续执行"
+                case "delivered":
+                    return "已交付，无需回复", "可在会话中查看完整结果"
+                case _:
+                    return "编码已暂停", "有新内容时可在会话中继续编码"
         return ("PR 已打开，当前没有待执行任务", "等待 GitHub 审核或人工合并；新修订请求会触发后续任务")
     if facts["phase"] == "queued":
         return "尚未绑定可用执行资源", "检查任务排队与 Worker 可用状态"

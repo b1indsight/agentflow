@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS attempts (
   codex_session_id TEXT,
   session_generation INTEGER NOT NULL DEFAULT 0,
   awaiting_input BOOLEAN NOT NULL DEFAULT FALSE,
+  finish_job_id BIGINT,
   last_revision_summary TEXT NOT NULL DEFAULT '',
   revision_cycles INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL,
@@ -429,6 +430,7 @@ COLUMN_ADDITIONS = {
         "ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS max_unarchived_flows"
         " INTEGER NOT NULL DEFAULT 20 CHECK (max_unarchived_flows > 0)"
     ),
+    ("attempts", "finish_job_id"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS finish_job_id BIGINT",
     ("attempts", "awaiting_input"): "ALTER TABLE attempts ADD COLUMN IF NOT EXISTS awaiting_input BOOLEAN NOT NULL DEFAULT FALSE",
     ("flows", "base_branch"): "ALTER TABLE flows ADD COLUMN IF NOT EXISTS base_branch TEXT NOT NULL DEFAULT 'main'",
     ("flow_executions", "repo_identity"): "ALTER TABLE flow_executions ADD COLUMN IF NOT EXISTS repo_identity TEXT",

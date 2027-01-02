@@ -13,6 +13,7 @@ from app.domain.models import JobKind
 from app.domain.tracing import valid_trace_id
 from app.persistence.activity import ActivityStore
 from app.persistence.attempt_archives import AttemptArchiveStore
+from app.persistence.console_schema import CONSOLE_FACTS_VIEW
 from app.persistence.history_archive import HistoryWriter
 from tests.flow_fixtures import activity_record, enqueue_job
 from tests.test_conversation_history import SESSION
@@ -203,6 +204,9 @@ def test_settled_session_archives_keep_real_ownership_or_get_an_independent_trac
                 (target_worker_id IS NOT NULL) = (kind='session_archive')
             );
         """)
+        # The archive cutover installs the view before applying pending startup additions.
+        c.execute(CONSOLE_FACTS_VIEW.replace("a.finish_job_id", "NULL::bigint"))
+        c.execute("ALTER TABLE attempts DROP COLUMN finish_job_id")
         for worker, state, attempt in [
             ("a", "done", None), ("b", "failed", None), ("c", "done", issue_flow.required_attempt_id),
         ]:

@@ -166,10 +166,16 @@ class AttemptStore(Repository):
         attempt.updated_at = self._db.now()
         self._db.exec(
             "UPDATE attempts SET revision_cycles=%s,"
-            " awaiting_input=%s,last_revision_summary=%s,"
+            " awaiting_input=%s,finish_job_id=%s,last_revision_summary=%s,"
             " updated_at=%s WHERE id=%s",
-            (attempt.revision_cycles, attempt.awaiting_input,
+            (attempt.revision_cycles, attempt.awaiting_input, attempt.finish_job_id if attempt.awaiting_input else None,
              attempt.last_revision_summary, attempt.updated_at, attempt.id),
+        )
+
+    def clear_finish(self, attempt_id: int) -> None:
+        """Accepted inputs supersede the displayed finish even before queue activation."""
+        self._db.exec(
+            "UPDATE attempts SET finish_job_id=NULL WHERE id=%s AND finish_job_id IS NOT NULL", (attempt_id,),
         )
 
     def bind_delivery(self, attempt_id: int, branch: str, *, base_branch: str | None = None) -> FlowDelivery:

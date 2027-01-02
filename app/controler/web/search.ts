@@ -5,6 +5,7 @@ export interface SearchQuery {
   terms: string[];
   repo?: string;
   lifecycle?: "active" | "archived";
+  needsInput?: true;
   status?: Phase;
   issue?: number;
   pr?: number;
@@ -39,10 +40,15 @@ export function parseSearch(
         break;
       }
       case "is":
+        if (value === "needs-input") {
+          query.needsInput = true;
+          break;
+        }
         if (value !== "active" && value !== "archived")
           return {
             ok: false,
-            error: "is: 支持 active（活跃）或 archived（已归档）。",
+            error:
+              "is: 支持 active（活跃）、archived（已归档）或 needs-input（需你回复）。",
           };
         query.lifecycle = value;
         break;
@@ -89,6 +95,7 @@ export function matchesSearch(q: SearchQuery, f: FlowSummary): boolean {
     (!q.repo || q.repo.toLowerCase() === f.repo.toLowerCase()) &&
     (!q.lifecycle ||
       (q.lifecycle === "archived") === (f.lifecycle === "archived")) &&
+    (!q.needsInput || f.finish_reason === "needs_input") &&
     (!q.status || q.status === f.phase) &&
     (!q.issue || q.issue === f.issue_number) &&
     (!q.pr || q.pr === f.pr_number) &&

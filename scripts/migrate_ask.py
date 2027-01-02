@@ -24,7 +24,7 @@ from app.contracts.receipts import ResultInbox
 from app.domain.ask import AskFailure, AskInvocation, StandaloneAskInput, StandaloneAskOutput
 from app.domain.models import Job
 from app.domain.tracing import new_trace_id
-from app.persistence.console_schema import CONSOLE_FACTS_VIEW
+from app.persistence.console_schema import CONSOLE_FACTS_VIEW, CONSOLE_REFRESH
 from app.persistence.database import (
     FLOW_TABLES,
     Row,
@@ -34,7 +34,7 @@ from app.persistence.database import (
     schema_relations,
 )
 from app.persistence.jobs import JobStore
-from app.persistence.schema import JOB_KIND_CONSTRAINT, TRACE_SCHEMA
+from app.persistence.schema import COLUMN_ADDITIONS, JOB_KIND_CONSTRAINT, TRACE_SCHEMA
 
 
 class StoredInferenceResult(ToolResult):
@@ -205,7 +205,9 @@ def migrate(database_url: str, *, apply: bool = False) -> Row:
         counts = migrate_jobs(c, apply=apply)
         if apply:
             # main selected candidate.* in a lateral join, binding the view to jobs.inference.
+            c.execute(COLUMN_ADDITIONS["attempts", "finish_job_id"])
             c.execute(CONSOLE_FACTS_VIEW)
+            c.execute(CONSOLE_REFRESH)
             c.execute(JOB_KIND_CONSTRAINT)
             c.execute("ALTER TABLE jobs DROP COLUMN inference")
             c.execute(TRACE_SCHEMA)

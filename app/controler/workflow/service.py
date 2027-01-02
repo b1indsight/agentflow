@@ -326,6 +326,7 @@ class ControlService:
             if inputs.image_budget_exceeded(flow_id):
                 raise AgentTaskRejected("image_budget_exceeded")
         inputs.record(fresh, request_id, instruction, turn)
+        AttemptStore(tx).clear_finish(fresh.required_attempt_id)
         if notification:
             JobStore(tx).enqueue_notification(fresh, notification)
             return

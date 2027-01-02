@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.contracts.protocol.execution import ArchiveResult, CodingResult
 from app.contracts.receipts import MergeArchiveNotice
-from app.domain.models import FeedbackRef, FlowDelivery, FlowState, JobState
+from app.domain.models import FeedbackRef, FinishReason, FlowDelivery, FlowState, JobState
 from app.domain.review_models import BatchState, ReviewFeedback
 from app.github import PullRequest, ReviewThread
 
@@ -105,6 +105,7 @@ class ResultPlan(FrozenModel):
     delivery: FlowDelivery | None = None
     input_request: str | None = None
     finish_summary: str | None = None
+    finish_reason: FinishReason | None = Field(default=None, exclude_if=lambda value: value is None)
     wait_for: list[int] | None = Field(default=None, exclude_if=lambda value: value is None)
     recipients: dict[str, int | None] = Field(default_factory=dict)
     review_summary: str | None = None

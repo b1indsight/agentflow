@@ -27,12 +27,31 @@ export function flowLabel({
     : label;
 }
 
+/** The pause flag alone says nothing about who should respond. */
+export function finishLabel(flow: FlowSummary): string | null {
+  if (
+    flow.lifecycle !== "review" ||
+    flow.history_only ||
+    flow.action !== "awaiting_input"
+  )
+    return null;
+  switch (flow.finish_reason) {
+    case "needs_input":
+      return "需你回复";
+    case "waiting_flow":
+      return "等待 Flow";
+    case "delivered":
+      return "已交付，无需回复";
+    default:
+      return "编码已暂停";
+  }
+}
+
 /** Execution details can expose finalization without claiming the round is already archived. */
 export function actionLabel(flow: FlowSummary): string {
   if (flow.lifecycle === "archived") return flowLabel(flow);
   if (flow.lifecycle === "finalizing") return "正在收尾（finalizing）";
   const { action } = flow;
   if (action === "archive_blocked") return "收尾受阻";
-  if (action === "awaiting_input") return "编码已暂停";
-  return action;
+  return finishLabel(flow) ?? action;
 }

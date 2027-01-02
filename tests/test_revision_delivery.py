@@ -524,12 +524,20 @@ async def test_answer_checks_only_local_commit(revision_workspace, behavior, suc
 
 
 @pytest.mark.parametrize("finish", [
+    {"message": "ok", "reason": "unknown"},
     {"message": "   "}, {"message": "ok", "notify": ["flow:0"]},
     {"message": "ok", "source": "user:alice"}, {"message": "x" * 4001},
 ])
 def test_invalid_finish_cannot_trigger_delivery(finish):
     with pytest.raises(ValidationError):
         revision_output(finish=finish)
+
+
+def test_legacy_finish_keeps_its_serialized_receipt():
+    # A new null field would change the terminal digest when an old Worker reconnects.
+    legacy = {"message": "Which limit?", "notify": ["user:alice"]}
+    output = revision_output(finish=legacy)
+    assert output.model_dump(mode="json")["finish"] == legacy
 
 
 def test_coding_output_requires_summary_and_feedback_and_rejects_extra_data():
