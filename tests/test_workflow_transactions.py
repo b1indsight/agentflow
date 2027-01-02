@@ -90,7 +90,7 @@ def test_first_job_failure_rolls_back_flow_and_attempt(store, service, monkeypat
     monkeypatch.setattr(JobStore, "enqueue_job", fail)
     with pytest.raises(RuntimeError, match="enqueue interrupted"):
         service.create_flow("owner/repo", issue, 42, task_content=content, images=[PNG_IMAGE] if content else None)
-    assert store.flows.list_flows() == []
+    assert store.flows.list_flows().items == []
     assert not store.database.exists("SELECT FROM flow_input_images")
     assert sql_all(store, "SELECT id FROM attempts") == []
     if issue:
@@ -188,9 +188,11 @@ def test_admin_cli_creates_only_valid_task_inputs(store, monkeypatch, source):
     result = runner.invoke(cli.app, ["flow", "create", "owner/repo", "--installation-id", "42", *options], input=content)
     assert result.exit_code == (1 if source == "pull_request" else 0), result.output
     if source == "pull_request":
-        assert "kind=validation" in result.output and store.flows.list_flows() == []
+        assert "kind=validation" in result.output and store.flows.list_flows().items == []
         return
-    flow, = store.flows.list_flows()
+    summary, = store.flows.list_flows().items
+    flow = store.flows.get_flow(summary.id)
+    assert flow is not None
     assert flow.issue_number == (None if source == "content" else 7)
     assert flow.task_content == (content if source == "content" else None)
     assert runner.invoke(cli.app, ["flows"]).exit_code == 0
@@ -280,7 +282,7 @@ def test_outer_commit_controls_last_slot(store, service, rollback, operation):
                 pending.result(timeout=5)
 
     assert store.flows.quota() == (len(expected), len(expected))
-    assert sorted(flow.id for flow in store.flows.list_flows()) == expected
+    assert list(store.flows.iter_flow_ids()) == expected
     owners = [{"flow_id": key} for key in expected]
     assert sql_all(store, "SELECT flow_id FROM attempts ORDER BY flow_id") == owners
     assert sql_all(store, "SELECT flow_id FROM jobs ORDER BY flow_id") == owners

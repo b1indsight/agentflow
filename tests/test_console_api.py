@@ -487,7 +487,7 @@ def test_manual_creation_rejects_invalid_input(changes):
 def test_manual_creation_invalid_input_never_writes(client, headers, store):
     payload = {"repo": "owner/repo", "installation_id": 42, "task_content": " "}
     assert client.post("/api/flows", json=payload, headers=headers).status_code == 422
-    assert store.flows.list_flows() == []
+    assert store.flows.list_flows().items == []
 
 
 @pytest.mark.parametrize("target_state,status", [("archived", 409), ("permission", 403), ("not_found", 404), ("pull_request", 422)])
@@ -512,7 +512,7 @@ def test_manual_creation_rechecks_remote_access_before_writing(console_runtime, 
                **({"issue_number": 7} if target_state == "pull_request" else {"task_content": "拒绝任务"})}
     response = client.post("/api/flows", json=payload, headers=headers)
     assert response.status_code == status
-    assert store.flows.list_flows() == []
+    assert store.flows.list_flows().items == []
 
 
 def test_creation_targets_include_new_repositories_and_continue_empty_inventory_pages(console_runtime, client, headers, store, monkeypatch):
@@ -546,7 +546,7 @@ def test_creation_targets_include_new_repositories_and_continue_empty_inventory_
     assert items == [{"repo": "owner/new-42", "installation_id": 42}, {"repo": "owner/new-43", "installation_id": 43}]
     assert client.get("/api/repos", headers=headers).json()["items"] == []
     assert client.get("/api/flow-targets?cursor=bad", headers=headers).status_code == 409
-    assert store.flows.list_flows() == []
+    assert store.flows.list_flows().items == []
 
 
 @pytest.fixture

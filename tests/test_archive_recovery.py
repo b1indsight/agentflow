@@ -51,7 +51,7 @@ async def test_archive_release_rolls_back_and_replays_atomically(store, service,
     assert store.flows.get_flow(flow.id) == archived
     assert ActivityStore(store.database).archived(flow.id, flow.required_attempt_id) == activity
     assert store.flows.get_flow_execution(flow.id).released_at is not None
-    assert flow.id not in [item.id for item in store.flows.list_flows(active_only=True)]
+    assert flow.id not in [item.id for item in store.flows.list_flows(active_only=True).items]
     assert JobSchedulingService(store.database).assign_job("worker-a", "next", "epoch-a").flow_id == other.id
 
 

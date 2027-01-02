@@ -27,6 +27,12 @@ Worker 根据持久 journal 停止执行，或用 `not_received` 确认未接单
 
 编码 Agent 由 Attempt 持有。创建或重新开工时明确选择的 Agent 随 Attempt 保存；未指定时，控制端在首次领取编码作业的事务里固定该 Worker 的控制台默认值或启动默认值。控制端按这个值选编码模型与推理强度，Worker 根据自己的授权列表选择适配器。任一 Flow 的选择均不修改 Worker 的进程默认值；Agent Worker 承接推理任务（含合并了可选 Skill 选择的启动命名推理）时同样跟随该 Flow 当前 Attempt 的 `coding_agent` 及对应后端的工具模型，仅在缺少 Flow/Attempt 归属或该 Worker 未授权该后端时回退到 Worker 排名第一的后端。
 
+### 运维命令读取 Flow
+
+[`agentflow flows`](../../app/cli.py#L149) 调用 [FlowStore.list_flows](../../app/persistence/flows.py#L558)。持久层按 ID 降序和可选的未归档条件查询，从选中的 Attempt 取得修订次数和 PR 号，跳过正文。多读的一行只用于判断能否续读。`FlowListPage` 返回本页摘要和末条展示记录的 ID，末页游标为空。CLI 负责[打印结果和下一页命令](../feature-walkthroughs/first-delivery.md#按页查看-flow)。
+
+[全量账本校验](flow-ledger.md#查看历史和校验当前行)通过 `FlowStore.iter_flow_ids` 升序分批读取 ID，独立于展示页的大小和筛选。
+
 ### 全局未归档 Flow 配额
 
 [FlowStore](../../app/persistence/flows.py) 在插入前、[ControlService.resume](../../app/controler/workflow/service.py) 在重置轮次前执行相同检查。所有写入端在事务内锁定 `runtime_settings` 单行并读取上限 N。随后用独立的 READ COMMITTED 查询判断第 N 个未归档 Flow 是否存在，找到即拒绝。只有管理命令 `agentflow flow quota` 需要精确统计全部未归档任务。锁一直保留到外层提交，涵盖首个 Attempt、可选 INITIAL 及 Agent 父子关系。归档提交自然减少用量。Worker 分配、已有任务续办与重试不取这把锁。

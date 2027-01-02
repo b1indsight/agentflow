@@ -145,18 +145,23 @@ def serve() -> None:
     )
 
 
-@app.command()
-def flows(active: bool = typer.Option(False, help="只看未终结的")) -> None:
-    """列出 flows。"""
+@app.command(help="按 ID 从大到小列出一页 Flow，下一页命令写入标准错误。")
+def flows(
+    active: Annotated[bool, typer.Option(help="只看未归档的 Flow")] = False,
+    limit: Annotated[int, typer.Option(min=1, max=200, help="每页条数")] = 50,
+    before_id: Annotated[int | None, typer.Option(min=1, max=2**63 - 1, help="只看 ID 小于此值的 Flow")] = None,
+) -> None:
+    """Mirror FlowStore.list_flows bounds before opening the database."""
     with _store() as store:
-        for f in store.flows.list_flows(active_only=active):
-            att = store.attempts.get_current_attempt(f)
-            delivery = store.attempts.get_delivery(f.id)
-            pr = f"PR#{delivery.pr_number}" if delivery and delivery.pr_number else "-"
-            cycles = att.revision_cycles if att else 0
-            target = f"{f.repo}#{f.issue_number}" if f.issue_number is not None else f.repo
-            mode = " [历史只读]" if f.history_only else ""
-            typer.echo(f"[{f.id}] {target} {f.state:<10} {pr} cycles={cycles}{mode}")
+        page = store.flows.list_flows(active_only=active, limit=limit, before_id=before_id)
+    for f in page.items:
+        pr = f"PR#{f.pr_number}" if f.pr_number else "-"
+        target = f"{f.repo}#{f.issue_number}" if f.issue_number is not None else f.repo
+        mode = " [历史只读]" if f.history_only else ""
+        typer.echo(f"[{f.id}] {target} {f.state:<10} {pr} cycles={f.revision_cycles}{mode}")
+    if page.next_before_id is not None:
+        flag = " --active" if active else ""
+        typer.echo(f"agentflow flows{flag} --limit {limit} --before-id {page.next_before_id}", err=True)
 
 
 @flow_app.command("quota")
@@ -450,10 +455,10 @@ def flow_resume(flow_id: int) -> None:
 def flow_verify(flow_id: Annotated[int | None, typer.Argument()] = None) -> None:
     """重放 Flow 事实账本并与 flows 当前行比较；只报告差异，不修改数据。"""
     with _store() as store:
-        ids = [flow_id] if flow_id is not None else [f.id for f in store.flows.list_flows()]
+        ids = [flow_id] if flow_id is not None else store.flows.iter_flow_ids()
         failed = False
         matched = 0
-        for identity in sorted(ids):
+        for identity in ids:
             try:
                 differences = store.flows.verify(identity)
             except ValueError as error:

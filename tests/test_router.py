@@ -65,7 +65,7 @@ async def test_unlabel_and_stop_comment_cancel_active_flow(
     router: DeliveryFixture, store: Store, label: str,
 ) -> None:
     router.dispatch(normalize_webhook("issues", "create-1", issue_event(action="labeled")))
-    source = store.flows.list_flows()[0]
+    source = store.flows.list_flows().items[0]
     creator = FlowService(store.database)
     first = creator.create_flow(source.repo, None, 42, task_content="first", depends_on=[source.id])
     assert first is not None

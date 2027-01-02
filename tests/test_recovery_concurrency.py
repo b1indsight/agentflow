@@ -25,8 +25,8 @@ async def pending_results(store, count):
     github = RecordingGitHub(refs={})
     subject = coordinator(store, github)
     jobs = []
-    for _ in range(count):
-        issue = len(store.flows.list_flows()) + 1
+    first_issue = store.database.scalar("SELECT count(*) FROM flows") + 1
+    for issue in range(first_issue, first_issue + count):
         flow = required(ControlService(database=store.database).create_flow("owner/repo", issue, 42))
         worker = f"worker-{flow.id}"
         register_worker(store, worker, repo=flow.repo, epoch="epoch")

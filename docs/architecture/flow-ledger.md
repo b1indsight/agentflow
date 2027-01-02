@@ -30,7 +30,7 @@
 
 `created` 给出 `repo`、`issue_number`、`installation_id`，选中首个 Attempt，并以发生时间确定 `created_at`。直接创建的任务另有 `task_content`；事实只存其 SHA-256 摘要 `task_digest`，校验时仍需提供原文。`titled` 给出 `title`。状态转换决定 `state`、`archive_reason`、`archive_summary` 和 `updated_at`；`archive` 设置 `archived_at`，保留当前 Attempt；`attempt_started` 选中新 Attempt 并清空归档字段。`titled`、`merge`、`archive_correction` 不推进生命周期的 `updated_at`。[比较列与重放规则](../../app/domain/flow_policy.py#L85-L185)
 
-`id` 是数据库分配的身份。命名作业指针 `title_job_id`、Issue 展示归属 `is_issue_owner`、历史只读标志 `history_only` 和 Flow 引用 `child_flow_ids` 都不在比较列里。因此 `verify` 成功只证明账本解释了指定字段，不能用它证明 Worker、PR 或展示同步正常。[校验实现](../../app/persistence/flows.py#L507-L532)
+`id` 是数据库分配的身份。命名作业指针 `title_job_id`、Issue 展示归属 `is_issue_owner`、历史只读标志 `history_only` 和 Flow 引用 `child_flow_ids` 都不在比较列里。因此 `verify` 成功只证明账本解释了指定字段，不能用它证明 Worker、PR 或展示同步正常。[校验实现](../../app/persistence/flows.py#L530-L556)
 
 ### 同一任务里，哪几个标识会变？
 
@@ -129,18 +129,18 @@ agentflow flow history 42
 agentflow flow verify 42
 ```
 
-`history` 按版本列出跨 Attempt 的事件摘要，也会包含快照和通知。`verify` 则在共享锁下取出当前行，只把事实交给 `replay_flow`：从起点核对任务摘要，依序检查 Attempt 归属和状态转换是否合法，再比较上文列出的字段。省略 ID 会检查全部 Flow；有差异或无法重放时以非零退出，只报告不修复。`history_only` 的旧 Flow 单独报告为跳过，不计入通过数。[CLI](../../app/cli.py#L447-L491) · [重放函数](../../app/domain/flow_policy.py#L149-L240)
+`history` 按版本列出跨 Attempt 的事件摘要，也会包含快照和通知。`verify` 则在共享锁下取出当前行，只把事实交给 `replay_flow`：从起点核对任务摘要，依序检查 Attempt 归属和状态转换是否合法，再比较上文列出的字段。省略 ID 时，[按 ID 升序分批读取](../../app/persistence/flows.py#L584)，直到开始校验时的最大 ID。每条记录单独加锁校验，各批次不共享事务快照。[最后一批的差异](../../tests/test_flow_replay.py#L165)也会报告。有差异或无法重放时以非零退出，只报告不修复。`history_only` 的旧 Flow 单独报告为跳过，不计入通过数。[CLI](../../app/cli.py#L454-L482) · [重放函数](../../app/domain/flow_policy.py#L149-L240)
 
-在源码里，[CLI 调用](../../app/cli.py#L456)的 [FlowStore.verify(42)](../../app/persistence/flows.py#L507-L532) 返回空字典才表示比较通过。有差异时，每列对应一对值，顺序是 **重放值、数据库当前值**；返回 `None` 表示跳过历史只读 Flow。找不到 Flow 或不能重放则抛出异常，不能把这两种情况统计为「无差异」。
+在源码里，[CLI 调用](../../app/cli.py#L463)的 [FlowStore.verify(42)](../../app/persistence/flows.py#L530-L556) 返回空字典才表示比较通过。有差异时，每列对应一对值，顺序是 **重放值、数据库当前值**；返回 `None` 表示跳过历史只读 Flow。找不到 Flow 或不能重放则抛出异常，不能把这两种情况统计为「无差异」。
 
 ### 看一份输出时，先判断是哪类结果
 
-`history` 的每一行是一份便于阅读的 JSON 摘要，只包含版本、发生时间、标题以及存在的若干业务字段。比如一项任务以「调查完成」为摘要归档后又重新开工，历史输出中应先有标题「Flow 归档」且有 `archive_summary`，再有「重新开工」；「Flow 创建」只有一次。展示命令省略内部 Attempt ID 等字段，不能把这份打印输出直接当作 `replay_flow` 的完整输入。重放需要存储层返回的种类、归属、时间和结构化元数据。[实际命令断言](../../tests/test_console_archive.py#L254-L266) · [历史打印字段](../../app/cli.py#L478-L491)
+`history` 的每一行是一份便于阅读的 JSON 摘要，只包含版本、发生时间、标题以及存在的若干业务字段。比如一项任务以「调查完成」为摘要归档后又重新开工，历史输出中应先有标题「Flow 归档」且有 `archive_summary`，再有「重新开工」；「Flow 创建」只有一次。展示命令省略内部 Attempt ID 等字段，不能把这份打印输出直接当作 `replay_flow` 的完整输入。重放需要存储层返回的种类、归属、时间和结构化元数据。[实际命令断言](../../tests/test_console_archive.py#L254-L266) · [历史打印字段](../../app/cli.py#L485-L499)
 
 对 `agentflow flow verify 42`，可以用下面三种例子区分「比较相等」「比较不等」「没能比较」：
 
-- 普通 Flow 42 有合法起点和整段事实，重放列与当前行一致，CLI 输出 `1 flow(s) match their ledger`，正常退出。若 42 是历史只读 Flow，会单独提示跳过，即使正常退出也不应把它算入这个 1。[计数和退出逻辑](../../app/cli.py#L447-L475)
-- 若事实能重放出标题 `A`，而当前行意外是 `B`，比较结果是 `title: ('A', 'B')`，CLI 的差异行将写 `ledger='A' stored='B'`，以 1 退出。若不同的是当前执行 ID，CLI 使用「当前执行与账本不一致」的专门提示。读者应先找出差异属于哪一列，保留这次查验结果；该命令不会把 `B` 改成 `A`。[比较列的生成](../../app/persistence/flows.py#L507-L532) · [差异展示](../../app/cli.py#L424-L438)
+- 普通 Flow 42 有合法起点和整段事实，重放列与当前行一致，CLI 输出 `1 flow(s) match their ledger`，正常退出。若 42 是历史只读 Flow，会单独提示跳过，即使正常退出也不应把它算入这个 1。[计数和退出逻辑](../../app/cli.py#L454-L482)
+- 若事实能重放出标题 `A`，而当前行意外是 `B`，比较结果是 `title: ('A', 'B')`，CLI 的差异行将写 `ledger='A' stored='B'`，以 1 退出。若不同的是当前执行 ID，CLI 使用「当前执行与账本不一致」的专门提示。读者应先找出差异属于哪一列，保留这次查验结果；该命令不会把 `B` 改成 `A`。[比较列的生成](../../app/persistence/flows.py#L530-L556) · [差异展示](../../app/cli.py#L424-L438)
 - 若缺少起点、任务正文摘要不符，或历史中把旧 Attempt 的普通转换记到了新一轮，重放没有可信的最终行。此时看到的是异常说明而非逐列差异。先查起点与按版本排列的归属；只有查明并处理数据来源问题后，再跑比较才有意义。旧轮次的 `merge` 等专门记录有自己的规则，不能仅凭「不是当前 Attempt」就把所有此类记录判作损坏。[重放起点与归属规则](../../app/domain/flow_policy.py#L149-L240)
 
 <a id="12-代价与边界"></a>
